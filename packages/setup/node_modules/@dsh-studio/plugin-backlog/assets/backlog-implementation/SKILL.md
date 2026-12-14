@@ -59,7 +59,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    From that worker's session in its own worktree, after the work and its checks pass, tick that
    section's tasks, then start the due task review with `workflows` `action: "start"`, `definitionId`
    as returned (`task-review`), and `change` plus `section`. Never enable review autostart and never
-   write a verdict.
+   write a verdict. Dispatch records the dispatched lane identities in the shared workflows lane
+   handoff; keep the dedicated implementation/change worktree separate from the automation root,
+   which keeps claims, receipts, presentations, owner approvals, and monitor records.
 6. `action: "status"` reads the current `task-review` verdict of each started lane from that lane's own
    worktree and maps it to the lane wait. Only a current `PASS` over a fully checked section completes
    a lane; a section whose assigned task is still unchecked reports pending even when an earlier PASS
@@ -74,7 +76,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    request: the code, the refreshed generated files, the checked tasks, and the review records; the
    change stays under `openspec/changes/<name>/` and the shared version does not move. The body uses
    `Refs #<n>` only and never a GitHub issue-closing keyword (`Fixes`, `Closes`, `Resolves`). The
-   monitor presents the head; the owner approves it with the standard GitHub review.
+   assembled handoff carries each lane's delivered head; the change worktree runs the host-owned
+   readiness/review checks, never the automation root's missing local evidence. The monitor presents
+   the head; the owner approves it with the standard GitHub review.
 
 ## Archive path
 
@@ -82,8 +86,11 @@ The owner's `APPROVED` review on the implementation head H1 is the one approval:
 archiving H1 and merging its verified archive-only successor H2 while the H1 approval remains in
 force. No second approval of H2 is required or requested.
 
-1. The monitor presents the implementation head. Once the owner approves it, the monitor starts the
-   integration review on the final branch and waits for its current `PASS`. Then `action:
+1. The monitor presents the implementation head. Once the owner approves it, the monitor checks
+   shared readiness (tasks, committed approvals, settled task reviews, current whole-spec PASS,
+   merged lanes, clean index, no unresolved conflict), then starts the integration review on the
+   final branch only when eligible and waits for its current `PASS`. A live task review, missing
+   approval, stale spec PASS, unmerged lane, or conflict keeps it waiting with a remedy. Then `action:
    "archive-prepare"` checks the live `APPROVED` owner review on H1 against the presented head, the
    local branch head, the live GitHub pull-request head, and the receipt digest against the current
    whole-spec `PASS`, then checks out the implementation branch.
@@ -101,8 +108,12 @@ force. No second approval of H2 is required or requested.
 
 A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
 the change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
-the affected reviews re-run, and a new approval is required. Never amend or force-push; every update
-is an ordinary commit.
+the affected reviews re-run, the conflict obligation and intervening base changes are preserved, and
+a new owner approval, fresh covering integration `PASS`, and new archive of the resulting head are
+required. A clean base update preserves the integration `PASS`; an implementation-changing remark
+invalidates it. Never amend or force-push; every update is an ordinary commit, and the monitor obtains
+`workflowsMergeGate.authorize` for the live source/base pair immediately before merging the
+implementation pull request.
 
 ## Release
 

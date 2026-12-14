@@ -203,6 +203,20 @@ export interface ReviewRecord {
     readonly worktreeDigest?: string;
     /** The snapshot tree the verdict was rendered from; a focused re-review diffs from it. */
     readonly reviewedTree?: string;
+    /** The branch commit captured with the frozen reviewed inputs, never a later head. */
+    readonly reviewedHead?: string;
+    /** The target reference associated with the integration attempt, when known. */
+    readonly baseRef?: string;
+    /** The resolved target commit associated with the integration attempt, when known. */
+    readonly baseHead?: string;
+    /** The completed resolution revision covered by a post-conflict integration verdict. */
+    readonly resolutionRevision?: {
+        readonly head: string;
+        readonly conflictAt: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    };
     /**
      * Trusted attempt thread evidence. `resumed` and `created` are written only
      * from attempt-specific provider metadata; a best-effort map comparison is
@@ -281,6 +295,13 @@ export interface FocusedReviewContext {
     readonly diffUnavailable?: string;
     /** A whole-scope integration round: its PASS contract is stricter than the shared one. */
     readonly integration?: boolean;
+    /** The outstanding conflict resolution this round exists to review. */
+    readonly conflict?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+        readonly baseRef?: string;
+        readonly reviewedHead?: string;
+    };
 }
 export interface ReviewPromptInput {
     readonly instruction: string;
@@ -387,6 +408,19 @@ export interface ReviewRunInput {
         readonly artifactDigest?: string;
         /** The digest of the change's owned surface, used for due-ness checks. */
         readonly scopeDigest?: string;
+        /** The branch commit captured with this integration snapshot. */
+        readonly reviewedHead?: string;
+        /** The applicable base reference and commit captured with the integration attempt. */
+        readonly baseRef?: string;
+        readonly baseHead?: string;
+        /** The conflict revision this integration attempt covers, when one is outstanding. */
+        readonly resolutionRevision?: {
+            readonly head: string;
+            readonly conflictAt: {
+                readonly baseHead: string;
+                readonly branchHead: string;
+            };
+        };
         /** The frozen checkout to run in; absent means the live worktree. */
         readonly reviewCwd?: string;
         /**
@@ -593,6 +627,11 @@ export declare function readSettledReviewRound(input: {
     readonly roundDigest?: string;
     /** The checked-task set the unit covers; a task or section record must match it. */
     readonly covered?: readonly string[];
+    /** The outstanding conflict resolution an integration verdict must cover. */
+    readonly conflictAt?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
 }): Promise<SettledReviewRound | undefined>;
 /**
  * Settle a review step from a verdict its unit already stored. A matching PASS

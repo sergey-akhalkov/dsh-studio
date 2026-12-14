@@ -2,8 +2,10 @@ import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promise
 import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
+  currentSpecDigest,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
+  reviewDigest,
   verifyEvidence,
   workspaceFilePresence,
 } from './evidence.js'
@@ -26,7 +28,9 @@ import {
 } from './integration-readiness.js'
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js'
 import { localRecordError } from './projection.js'
+import { scopedCommitTree } from './review-snapshot.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
+import { reviewOwnedPaths } from './tasks.js'
 
 /**
  * The durable merge state and the managed change-merge decision. The state is a
@@ -238,7 +242,8 @@ async function currentConflictCoverageError(
 ): Promise<string | undefined> {
   if (state.state !== 'review-required') return undefined
   const conflict = state.conflictAt
-  if (conflict === undefined) return 'the merge state is review-required without a conflict identity'
+  if (conflict === undefined)
+    return 'the merge state is review-required without a conflict identity'
   const resolution = isRecord(record.resolutionRevision) ? record.resolutionRevision : undefined
   const identity =
     resolution !== undefined && isRecord(resolution.conflictAt)
@@ -262,11 +267,7 @@ async function currentConflictCoverageError(
   if (attempted !== true) {
     return 'the reviewed resolution commit is not contained in the current change branch'
   }
-  const unresolved = await mergeResolutionError(
-    { workspace, state, head: current },
-    runGit,
-    signal,
-  )
+  const unresolved = await mergeResolutionError({ workspace, state, head: current }, runGit, signal)
   if (unresolved !== undefined) return unresolved
   const evidence = await verifyEvidence(
     {
@@ -306,7 +307,10 @@ export async function reconcileConflictObligation(input: {
     if (read.state?.state !== 'review-required') return { cleared: false }
     const recordRead = await integrationRecord(input.workspace, input.change)
     if (recordRead.record === undefined || recordRead.record.verdict !== 'PASS') {
-      return { cleared: false, ...(recordRead.error === undefined ? {} : { reason: recordRead.error }) }
+      return {
+        cleared: false,
+        ...(recordRead.error === undefined ? {} : { reason: recordRead.error }),
+      }
     }
     const binding = integrationBindingError(recordRead.record, input.workspace)
     if (binding !== undefined) return { cleared: false, reason: binding }
@@ -335,9 +339,7 @@ export async function reconcileConflictObligation(input: {
       branchHead: latest.state.branchHead,
       state: 'ready',
     })
-    return written.ok
-      ? { cleared: true }
-      : { cleared: false, reason: written.reason }
+    return written.ok ? { cleared: true } : { cleared: false, reason: written.reason }
   })
 }
 
@@ -943,6 +945,103 @@ export type MergeAuthorization =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string }
 
+interface MergeEvidenceCheck {
+  readonly ok: boolean
+  readonly detail?: string
+}
+
+/**
+ * Verify the integration record against the candidate worktree, or against the
+ * recorded reviewed revision when only verified automatic base merges followed
+ * it. A base merge may legitimately change owned paths; the reviewed commit is
+ * then the only tree the reviewer's digest can be checked against.
+ */
+async function verifyIntegrationEvidence(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly branchHead: string
+  readonly cleanTransition: boolean
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<MergeEvidenceCheck> {
+  const contract = {
+    kind: 'record' as const,
+    rule: INTEGRATION_RECORD,
+    change: '{name}',
+    phase: 'integration',
+    scope: 'whole',
+    verdict: 'PASS' as const,
+    digest: 'current-worktree' as const,
+    path: `.dsh/workflows/records/${INTEGRATION_RECORD}/{name}/integration.json`,
+  }
+  const current = await verifyEvidence(contract, {
+    workspace: input.workspace,
+    values: { name: input.change },
+    runGit: input.runGit,
+  })
+  if (current.ok) return { ok: true }
+  if (!input.cleanTransition) return { ok: false, detail: current.failure.detail }
+  const recordRead = await integrationRecord(input.workspace, input.change)
+  if (recordRead.record === undefined) {
+    return { ok: false, detail: recordRead.error ?? current.failure.detail }
+  }
+  const record = recordRead.record
+  let changedPlan: string[]
+  try {
+    const raw = (
+      await input.runGit(
+        [
+          'diff',
+          '--name-only',
+          input.reviewedHead,
+          input.branchHead,
+          '--',
+          `openspec/changes/${input.change}`,
+        ],
+        input.workspace,
+        input.signal,
+      )
+    ).toString('utf8')
+    changedPlan = raw
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .filter((line) => !line.startsWith(`openspec/changes/${input.change}/reviews/`))
+  } catch {
+    return { ok: false, detail: current.failure.detail }
+  }
+  if (changedPlan.length > 0) {
+    return {
+      ok: false,
+      detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
+    }
+  }
+  const plan = await readWorkspaceFile(input.workspace, `openspec/changes/${input.change}/tasks.md`)
+  if (plan === undefined) return { ok: false, detail: current.failure.detail }
+  const scoped = typeof record.scopeDigest === 'string'
+  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
+  const tree = await scopedCommitTree(
+    input.workspace,
+    join(input.workspace, 'openspec', 'changes', input.change),
+    owned,
+    input.reviewedHead,
+    input.runGit,
+    input.signal ?? AbortSignal.timeout(60_000),
+  )
+  if (tree === undefined) return { ok: false, detail: current.failure.detail }
+  const specDigest = await currentSpecDigest(input.workspace, input.change)
+  if (specDigest === undefined) return { ok: false, detail: current.failure.detail }
+  const expected = reviewDigest({ scope: 'whole', specDigest, tree })
+  if (scoped ? record.scopeDigest !== expected : record.digest !== expected) {
+    return {
+      ok: false,
+      detail: 'the whole-worktree record is stale for the change’s reviewed paths or artifacts',
+    }
+  }
+  return { ok: true }
+}
+
 function denial(reason: string): MergeAuthorization {
   return { ok: false, reason: `the managed merge is refused: ${reason}` }
 }
@@ -1139,6 +1238,7 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
     }
     const resolution = resolutionError(record, state)
     if (resolution !== undefined) return denial(resolution)
+    let cleanTransition = false
     if (reviewedHead !== branchHead) {
       const range = await firstParentCommits(
         workspace,
@@ -1179,25 +1279,22 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
           'the reviewed revision transition does not reach the proposed branch head; run a fresh integration review',
         )
       }
+      cleanTransition = true
     }
     // The managed merge accepts historical evidence only when the reviewed
     // revision and its committed implementation are established.
-    const check = await verifyEvidence(
-      {
-        kind: 'record',
-        rule: INTEGRATION_RECORD,
-        change: '{name}',
-        phase: 'integration',
-        scope: 'whole',
-        verdict: 'PASS',
-        digest: 'current-worktree',
-        path: `.dsh/workflows/records/${INTEGRATION_RECORD}/{name}/integration.json`,
-      },
-      { workspace, values: { name: change }, runGit },
-    )
+    const check = await verifyIntegrationEvidence({
+      workspace,
+      change,
+      reviewedHead,
+      branchHead,
+      cleanTransition,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
     if (!check.ok) {
       return denial(
-        `${bounded(check.failure.detail)}; run workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
+        `${bounded(check.detail ?? 'the reviewed evidence is stale')}; run workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
       )
     }
   }

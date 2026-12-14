@@ -7,13 +7,13 @@ import {
   appPushUrl,
   commitArchive,
   implementationBranch,
+  type MergeGateApi,
   type OwnerReview,
   ownerApprovalOnHead,
   prepareArchive,
   pushEnvironment,
-  type MergeGateApi,
-  resolveChangeWorkspace,
   type ReviewStatusApi,
+  resolveChangeWorkspace,
   unarchiveChange,
 } from './implementation.js'
 import {
@@ -2057,8 +2057,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           if (gate === undefined) {
             return {
               ok: false,
-              reason:
-                'the workflows merge gate service is unavailable; no merge was executed',
+              reason: 'the workflows merge gate service is unavailable; no merge was executed',
             }
           }
           const viewed = await deps.gh.run(
@@ -2076,8 +2075,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               ...(signal === undefined ? {} : { signal }),
             },
           )
-          const livePr =
-            viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
+          const livePr = viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
           if (
             !isRecord(livePr) ||
             livePr.state !== 'OPEN' ||
@@ -2097,7 +2095,8 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           if (livePr.headRefOid !== pullRequest.headRefOid) {
             return {
               ok: false,
-              reason: 'the pull-request source head moved after the decision; re-scan before merging',
+              reason:
+                'the pull-request source head moved after the decision; re-scan before merging',
             }
           }
           const fetched = await deps.git.run(
@@ -2120,10 +2119,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             ['rev-parse', `refs/heads/${livePr.headRefName}`],
             { cwd: root, ...(signal === undefined ? {} : { signal }) },
           )
-          if (
-            localBranch.exitCode !== 0 ||
-            localBranch.stdout.trim() !== livePr.headRefOid
-          ) {
+          if (localBranch.exitCode !== 0 || localBranch.stdout.trim() !== livePr.headRefOid) {
             return {
               ok: false,
               reason:
@@ -2135,10 +2131,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             ['rev-parse', `refs/remotes/origin/${livePr.baseRefName}`],
             { cwd: root, ...(signal === undefined ? {} : { signal }) },
           )
-          if (
-            remoteBase.exitCode !== 0 ||
-            remoteBase.stdout.trim() !== livePr.baseRefOid
-          ) {
+          if (remoteBase.exitCode !== 0 || remoteBase.stdout.trim() !== livePr.baseRefOid) {
             return {
               ok: false,
               reason:
@@ -2292,8 +2285,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (gate === undefined) {
           return {
             ok: false,
-            reason:
-              'the workflows merge gate service is unavailable; no base update was attempted',
+            reason: 'the workflows merge gate service is unavailable; no base update was attempted',
           }
         }
         const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
@@ -2312,11 +2304,9 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           git: deps.git,
           ...(signal === undefined ? {} : { signal }),
         })
-        if (workspace === root) {
-          const switched = await deps.git.run('git', ['switch', branch], { cwd: root })
-          if (switched.exitCode !== 0) {
-            fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
-          }
+        const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace })
+        if (switched.exitCode !== 0) {
+          fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
         }
         // A conflict is resolved against the live base, never the remote reading
         // of an earlier scan.
@@ -2395,7 +2385,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             await appPushUrl({ root, git: deps.git, ...(signal === undefined ? {} : { signal }) }),
             `refs/heads/${branch}:refs/heads/${branch}`,
           ],
-          { cwd: root, env: pushEnvironment(token) },
+          { cwd: workspace, env: pushEnvironment(token) },
         )
         if (pushed.exitCode !== 0) {
           return {
@@ -2425,7 +2415,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   at: new Date(remark.at).toISOString(),
                   ...(remark.body === undefined ? {} : { body: remark.body }),
                 },
-                }),
+              }),
           ...(remark === undefined
             ? {}
             : {

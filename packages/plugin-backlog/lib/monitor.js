@@ -1,6 +1,6 @@
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
-import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, unarchiveChange, } from './implementation.js';
+import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, resolveChangeWorkspace, unarchiveChange, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
 import { appendJournalEntry, listIssueBindings, listMonitorRecords, readApproval, readCheckoutLock, readIdentity, readIssueBinding, readMonitorRecord, readPresentation, updateIssueBinding, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
@@ -426,6 +426,29 @@ function decideEntry(entry, input) {
         };
     }
     if (archive !== undefined) {
+        if (entry.integrationStatus?.state === 'review-required') {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                ],
+                ignored,
+            };
+        }
+        if (head !== archive.h2 &&
+            head !== archive.branchHead &&
+            entry.integrationStatus !== undefined &&
+            !entry.integration) {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'an implementation edit after the archive commit requires restoring the active change for review and a new approval',
+                ],
+                ignored,
+            };
+        }
         // `h2` stays the archive commit and never moves; a base merge records the
         // new head awaiting the owner's approval beside it, so a later unarchive
         // still reverses only the archive commit's own spec sync.
@@ -530,14 +553,35 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (!entry.integration) {
+    if (!entry.integration || entry.integrationStatus?.state === 'review-required') {
+        const status = entry.integrationStatus;
+        if (status === undefined) {
+            return {
+                ...base,
+                action: 'wait',
+                reasons: [
+                    'the shared integration readiness service is unavailable; no integration review was started',
+                ],
+                ignored,
+            };
+        }
+        if (!status.readiness.ready) {
+            return {
+                ...base,
+                action: 'wait',
+                reasons: [
+                    `integration review is not yet eligible: ${status.readiness.detail}; ${status.readiness.remedy}`,
+                ],
+                ignored,
+            };
+        }
         // Recording H1 is not enough: the final branch must have its own current
-        // integration-review PASS, and nobody else starts that review.
+        // integration-review PASS, and readiness is checked before any start.
         return {
             ...base,
             action: 'review',
             reasons: [
-                'H1 is recorded; start the integration-review on the final implementation branch and wait for its current PASS',
+                'H1 is recorded; the change is ready for the integration-review start on the final implementation branch',
             ],
             ignored,
         };
@@ -815,6 +859,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
     ]);
     let receipt = 'missing';
     let integration = false;
+    let integrationStatus;
     if (split !== undefined) {
         const receipts = deps.receipts();
         if (receipts !== undefined) {
@@ -835,7 +880,19 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
                     ? 'missing'
                     : 'mismatch';
         }
-        integration = await integrationPass(deps, root, split.change);
+        const changeWorkspace = await resolveChangeWorkspace({
+            root,
+            change: split.change,
+            git: deps.git,
+            ...(signal === undefined ? {} : { signal }),
+        });
+        integration = await integrationPass(deps, changeWorkspace, split.change);
+        const reviewsService = deps.reviews();
+        if (reviewsService?.integrationStatus !== undefined) {
+            integrationStatus = await reviewsService
+                .integrationStatus(changeWorkspace, split.change)
+                .catch(() => undefined);
+        }
     }
     return {
         pullRequest: {
@@ -856,6 +913,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
         ...(monitor === undefined ? {} : { monitor }),
         receipt,
         integration,
+        ...(integrationStatus === undefined ? {} : { integrationStatus }),
     };
 }
 async function identityOf(root) {
@@ -1575,6 +1633,89 @@ export function buildMonitorTool(deps) {
                     }
                 }
                 await refreshToken();
+                if (live.decision.kind === 'implementation') {
+                    const change = live.decision.change;
+                    if (change === undefined) {
+                        return { ok: false, reason: 'the implementation merge names no change; merge refused' };
+                    }
+                    const gate = deps.mergeGate?.();
+                    if (gate === undefined) {
+                        return {
+                            ok: false,
+                            reason: 'the workflows merge gate service is unavailable; no merge was executed',
+                        };
+                    }
+                    const viewed = await deps.gh.run('gh', [
+                        'pr',
+                        'view',
+                        String(number),
+                        '--json',
+                        'headRefName,headRefOid,baseRefName,baseRefOid,state',
+                    ], {
+                        cwd: root,
+                        env: appTokenEnv(token),
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                    const livePr = viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined;
+                    if (!isRecord(livePr) ||
+                        livePr.state !== 'OPEN' ||
+                        livePr.headRefName !== pullRequest.headRefName ||
+                        livePr.baseRefName !== pullRequest.baseRefName ||
+                        typeof livePr.headRefOid !== 'string' ||
+                        typeof livePr.baseRefOid !== 'string' ||
+                        !COMMIT.test(livePr.headRefOid) ||
+                        !COMMIT.test(livePr.baseRefOid)) {
+                        return {
+                            ok: false,
+                            reason: 'the live pull-request source and base heads could not be read immediately before the merge; merge refused',
+                        };
+                    }
+                    if (livePr.headRefOid !== pullRequest.headRefOid) {
+                        return {
+                            ok: false,
+                            reason: 'the pull-request source head moved after the decision; re-scan before merging',
+                        };
+                    }
+                    const fetched = await deps.git.run('git', ['fetch', '--quiet', 'origin', livePr.baseRefName], {
+                        cwd: root,
+                        env: pushEnvironment(token),
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                    if (fetched.exitCode !== 0) {
+                        return {
+                            ok: false,
+                            reason: 'the live target base could not be fetched before the merge; merge refused',
+                        };
+                    }
+                    const localBranch = await deps.git.run('git', ['rev-parse', `refs/heads/${livePr.headRefName}`], { cwd: root, ...(signal === undefined ? {} : { signal }) });
+                    if (localBranch.exitCode !== 0 || localBranch.stdout.trim() !== livePr.headRefOid) {
+                        return {
+                            ok: false,
+                            reason: 'the local implementation branch does not match the live pull-request head; fetch and recheck before merging',
+                        };
+                    }
+                    const remoteBase = await deps.git.run('git', ['rev-parse', `refs/remotes/origin/${livePr.baseRefName}`], { cwd: root, ...(signal === undefined ? {} : { signal }) });
+                    if (remoteBase.exitCode !== 0 || remoteBase.stdout.trim() !== livePr.baseRefOid) {
+                        return {
+                            ok: false,
+                            reason: 'the live target base moved after the pull-request read; recheck the live pair and retry',
+                        };
+                    }
+                    const changeWorkspace = await resolveChangeWorkspace({
+                        root,
+                        change,
+                        git: deps.git,
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                    const authorized = await gate.authorize({
+                        workspace: changeWorkspace,
+                        change,
+                        branch: livePr.headRefName,
+                        base: `origin/${livePr.baseRefName}`,
+                    });
+                    if (!authorized.ok)
+                        return { ok: false, reason: authorized.reason };
+                }
                 const merged = await deps.gh.run('gh', ['pr', 'merge', String(number), '--merge', '--match-head-commit', pullRequest.headRefOid], {
                     cwd: root,
                     env: appTokenEnv(token),
@@ -1684,6 +1825,17 @@ export function buildMonitorTool(deps) {
             if (action === 'update') {
                 if (live.decision.action !== 'update')
                     return refusal('updated');
+                const change = live.decision.change;
+                if (change === undefined) {
+                    return { ok: false, reason: 'the update does not identify one change' };
+                }
+                const gate = deps.mergeGate?.();
+                if (gate === undefined) {
+                    return {
+                        ok: false,
+                        reason: 'the workflows merge gate service is unavailable; no base update was attempted',
+                    };
+                }
                 const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
                 const lock = await readCheckoutLock(root);
                 if (runId === '' || lock === undefined || lock.runId !== runId || lock.expiresAt <= now()) {
@@ -1693,7 +1845,13 @@ export function buildMonitorTool(deps) {
                     };
                 }
                 const branch = pullRequest.headRefName;
-                const switched = await deps.git.run('git', ['switch', branch], { cwd: root });
+                const workspace = await resolveChangeWorkspace({
+                    root,
+                    change,
+                    git: deps.git,
+                    ...(signal === undefined ? {} : { signal }),
+                });
+                const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace });
                 if (switched.exitCode !== 0) {
                     fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`);
                 }
@@ -1708,27 +1866,36 @@ export function buildMonitorTool(deps) {
                 if (fetched.exitCode !== 0) {
                     fail(`the base branch could not be fetched: ${firstLine(fetched.stderr)}`);
                 }
-                const before = (await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim();
-                const merged = await deps.git.run('git', ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`], { cwd: root });
-                if (merged.exitCode !== 0) {
-                    await deps.git.run('git', ['merge', '--abort'], { cwd: root });
+                const before = (await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })).stdout.trim();
+                const updated = await gate.baseUpdate({
+                    workspace,
+                    change,
+                    branch,
+                    base: `origin/${pullRequest.baseRefName}`,
+                    ...(signal === undefined ? {} : { signal }),
+                });
+                if (!updated.ok) {
                     return {
                         ok: false,
-                        conflict: true,
-                        reason: 'the base merge conflicts; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed',
+                        ...(updated.conflict === undefined
+                            ? {}
+                            : { conflict: true, obligation: updated.conflict }),
+                        reason: updated.conflict === undefined
+                            ? updated.reason
+                            : `${updated.reason}; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed`,
                     };
                 }
+                const head = updated.head;
                 const remark = latestRemark(live.entry, {
                     ownerLogin: live.identity.ownerLogin,
                     appLogin: live.identity.appLogin,
                 });
-                const head = (await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim();
-                if (!COMMIT.test(head) || head === before) {
+                if (!COMMIT.test(head) || updated.transition === 'no-op' || head === before) {
                     // A base merge can be a no-op. The remark content is then the whole
                     // handoff: the agent applies it on this branch, commits, and pushes.
                     return {
                         ok: true,
-                        head: before,
+                        head: COMMIT.test(head) ? head : before,
                         unchanged: true,
                         remarks: live.decision.remarks ?? [],
                         ...(remark === undefined
@@ -1742,7 +1909,11 @@ export function buildMonitorTool(deps) {
                                 },
                                 instruction: 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
                             }),
-                        revalidate: { change: live.decision.change, definition: 'integration-review' },
+                        ...(remark === undefined
+                            ? {}
+                            : {
+                                revalidate: { change, definition: 'integration-review' },
+                            }),
                     };
                 }
                 await refreshToken();
@@ -1750,7 +1921,7 @@ export function buildMonitorTool(deps) {
                     'push',
                     await appPushUrl({ root, git: deps.git, ...(signal === undefined ? {} : { signal }) }),
                     `refs/heads/${branch}:refs/heads/${branch}`,
-                ], { cwd: root, env: pushEnvironment(token) });
+                ], { cwd: workspace, env: pushEnvironment(token) });
                 if (pushed.exitCode !== 0) {
                     return {
                         ok: false,
@@ -1780,7 +1951,11 @@ export function buildMonitorTool(deps) {
                                 ...(remark.body === undefined ? {} : { body: remark.body }),
                             },
                         }),
-                    revalidate: { change: live.decision.change, definition: 'integration-review' },
+                    ...(remark === undefined
+                        ? {}
+                        : {
+                            revalidate: { change, definition: 'integration-review' },
+                        }),
                 };
             }
             if (action === 'unarchive' || action === 'archive' || action === 'commit-archive') {
@@ -1804,6 +1979,7 @@ export function buildMonitorTool(deps) {
                     git: deps.git,
                     gh: deps.gh,
                     receipts: requireReceipts(deps),
+                    ...(deps.mergeGate?.() === undefined ? {} : { mergeGate: deps.mergeGate?.() }),
                     runId,
                     job: 'monitor',
                     token,

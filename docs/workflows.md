@@ -350,3 +350,55 @@ updated, and an unreadable record is never proof of absence. Recovery writes no 
 and satisfies no human approval. When pre-existing coverage is discovered without a trustworthy
 publication boundary, recovery records only the observed successful check and its settlement;
 unavailable historical intervals such as verdict publication remain unknown.
+
+## Change integration, conflict obligations, and managed merges
+
+One OpenSpec change integrates in its own branch and worktree. Dispatched write lanes retain their
+identities and delivered heads in `.dsh/workflows/lane-handoff/<change>.json`; readiness checks
+those persisted heads with Git ancestry and never infers a merge from a missing worktree or an
+arbitrary branch name. `integration-review` becomes eligible only in the change worktree with a
+non-empty fully checked plan, a matching committed portable task-review PASS for every checked
+task, settled task reviews, a current whole-spec PASS, every dispatched lane included, no
+unresolved Git index entries, and a completed resolution for any outstanding conflict. Automatic
+admission, explicit starts, due rows, restart recovery, the agent archive gate, backlog
+automation, and status all share this decision; admission re-evaluates readiness inside the
+critical section so a stale scan cannot start a premature round. Independent changes review
+concurrently and duplicate starts coalesce on one obligation; `reviewAutostart: false` reports the
+eligible due row without launching a reviewer.
+
+The frozen integration snapshot captures `reviewedHead`, `baseRef`, `baseHead`, and, when a
+conflict is outstanding, `resolutionRevision = { head, conflictAt }` from the merge state; nothing
+is read from a later branch head at publication. A pending conflict is identified by its
+`{ baseHead, branchHead }` pair and enters live/settled coverage, scheduler and queue identity,
+resume selection, and settled status. An earlier equal-digest PASS, a superseded in-flight run,
+or a verdict-less predecessor for another resolution covers nothing. Focused integration review
+is allowed at an equal digest when the outstanding conflict resolution is not covered, including a
+verified empty tree diff; it still requires the same frozen plan, complete non-binary comparison,
+prior reviewed tree, complete prior finding inventory, and the 200-path / 400-line / 32 KiB
+bounds, otherwise the round is full. A focused integration PASS must close every prior finding
+and have zero findings (P1 included).
+
+The integration record is published first; only then, under the serialized merge-state update,
+is `review-required` cleared when the PASS binds the exact recorded conflict, the resolution
+commit covers the attempted branch and base, the reviewed inputs are current, and no newer
+conflict arrived. `FINDINGS`, `ERROR`, cancellation, stale evidence, restarts alone, and clean
+retries leave the obligation open. A covering PASS written before a crash is reconciled with the
+same checks. The agent archive gate and `workflowsReviewStatus.integrationPass` require the
+current covering PASS; the user-clicked archive remains the explicit override and grants no
+merge permission.
+
+`workflowsMergeGate.authorize({ workspace, change, branch, base })` is the fail-closed final
+decision. It verifies current task/spec/lane readiness, task and whole-spec prerequisites,
+committed reviewed inputs (including verified clean automatic base merges, even when they change
+owned paths), archive transitions, conflict coverage, an automatic merge result for the exact
+pair, and re-reads both heads before returning `{ ok: true }`. A clean verified merge, base
+update, or standard archive preserves the PASS; any unreviewed commit or unverified transition
+requires a fresh round. Base updates go through `workflowsMergeGate.baseUpdate` (which delegates to
+the durable managed base-update path and records `review-required` before aborting a real
+conflict without moving the branch). The lead's pre-execute gate parses bounded managed merge
+commands: unsafe or ambiguous merges are denied, lane assembly is untouched, base updates use the
+service, and a final change merge is authorized against the exact pair before the tools/execute
+wrapper runs the pinned merge only if both heads still match. Missing/stale evidence, moved heads,
+or an unavailable service executes nothing. `workflows status` (and the review status service)
+reports the durable `ready` or `review-required` state. Manual merges outside the engine bypass
+this boundary and must be reported as such.

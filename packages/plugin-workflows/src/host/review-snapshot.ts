@@ -925,6 +925,67 @@ export async function scopedReviewTree(
   }
 }
 
+/**
+ * The content tree of the same reviewed input set at one committed revision.
+ * Used to verify the reviewer's scoped or full digest against the reviewed
+ * commit when only verified clean base merges followed it.
+ */
+export async function scopedCommitTree(
+  cwd: string,
+  changeDir: string,
+  ownedPaths: readonly string[] | undefined,
+  commit: string,
+  runGit: GitRunner,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const root = await repositoryRoot(cwd, runGit, signal)
+    const relChange = relative(await realpath(root), await realpath(changeDir))
+      .split(sep)
+      .join('/')
+    const listed = await runGit(['ls-tree', '-r', '-z', commit], root, signal)
+    const entries: string[] = []
+    for (const record of listed.toString('utf8').split('\0')) {
+      if (record === '') continue
+      const tab = record.indexOf('\t')
+      if (tab < 0) continue
+      const meta = record.slice(0, tab).split(' ')
+      const path = record.slice(tab + 1)
+      const mode = meta[0]
+      const object = meta[2]
+      if (mode === undefined || object === undefined || path === '') continue
+      if (ignoredForDigest(path)) continue
+      if (path === relChange || path.startsWith(`${relChange}/`)) continue
+      if (ownedPaths !== undefined && !ownedPathMatches(path, ownedPaths)) continue
+      entries.push(`${mode} ${object}\t${path}\n`)
+    }
+    const scratch = resolve(
+      cwd,
+      SCRATCH_DIR,
+      `commit-${String(process.pid)}-${String(Date.now())}.index`,
+    )
+    try {
+      await mkdir(dirname(scratch), { recursive: true })
+      if (entries.length > 0) {
+        await runGit(
+          ['update-index', '--add', '--index-info'],
+          root,
+          signal,
+          { GIT_INDEX_FILE: scratch },
+          entries.join(''),
+        )
+      }
+      return (await runGit(['write-tree'], root, signal, { GIT_INDEX_FILE: scratch }))
+        .toString('utf8')
+        .trim()
+    } finally {
+      await unlink(scratch).catch(() => undefined)
+    }
+  } catch {
+    return undefined
+  }
+}
+
 /** The change-artifact signature; a whole-spec fallback tracks only its reviewed scope. */
 export async function specInputs(changeDir: string): Promise<InputSignature> {
   return inputSignature(await realpath(changeDir).catch(() => changeDir), CHANGE_INPUT_EXCLUDES)

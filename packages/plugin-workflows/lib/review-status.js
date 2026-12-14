@@ -9,6 +9,7 @@ import { SESSION_ID } from './involvement.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js';
+import { readMergeState } from './merge-authorization.js';
 import { reviewInputTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
 import { RUN_ID, reviewDurationsView, } from './runs.js';
 import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf } from './tasks.js';
@@ -27,7 +28,8 @@ export function dueReviewKey(entry) {
 }
 /** The obligation identity behind one due row: what the row is due *for*. */
 function obligationIdentity(entry) {
-    return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}`;
+    const conflict = entry.conflictAt;
+    return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}\u0000${conflict === undefined ? '' : `${conflict.baseHead}:${conflict.branchHead}`}`;
 }
 /** Replace one unit's due row: the last evaluation wins, the obligation stamp stays. */
 export function retainDueReview(previous, entry) {
@@ -92,6 +94,14 @@ export function liveReviewCovers(entry, row) {
         return false;
     if (entry.unit !== row.unit)
         return false;
+    if (row.unit === 'integration' && row.conflictAt !== undefined) {
+        const conflict = entry.conflictAt;
+        if (conflict === undefined ||
+            conflict.baseHead !== row.conflictAt.baseHead ||
+            conflict.branchHead !== row.conflictAt.branchHead) {
+            return false;
+        }
+    }
     // A whole-scope row is covered only by a review of the same reviewed inputs;
     // a missing digest is not identity. A scoped worktree review carries its
     // binding in `scopeDigest`, the identity its gate compares.
@@ -127,6 +137,14 @@ export function settledReviewCovers(entry, row) {
         return false;
     if (entry.unit !== row.unit)
         return false;
+    if (row.unit === 'integration' && row.conflictAt !== undefined) {
+        const conflict = entry.conflictAt;
+        if (conflict === undefined ||
+            conflict.baseHead !== row.conflictAt.baseHead ||
+            conflict.branchHead !== row.conflictAt.branchHead) {
+            return false;
+        }
+    }
     // A transport failure that delivered no verdict is not a settlement.
     if (entry.verdict === 'ERROR' && entry.failureClass !== 'invalid-output')
         return false;
@@ -296,6 +314,25 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
                 : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
             current = digest !== undefined && raw.digest === digest;
         }
+    }
+    const merge = await readMergeState(workspace, change).catch(() => undefined);
+    if (merge !== undefined && !merge.ok)
+        current = false;
+    if (merge?.ok === true && merge.state?.state === 'review-required') {
+        const conflict = merge.state.conflictAt;
+        const resolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined;
+        const identity = resolution !== undefined && isRecord(resolution.conflictAt)
+            ? resolution.conflictAt
+            : undefined;
+        const matches = conflict !== undefined &&
+            identity !== undefined &&
+            identity.baseHead === conflict.baseHead &&
+            identity.branchHead === conflict.branchHead &&
+            typeof resolution?.head === 'string' &&
+            raw.reviewedHead === resolution.head &&
+            raw.verdict === 'PASS';
+        if (!matches)
+            current = false;
     }
     const target = isRecord(raw.target) ? raw.target : {};
     const model = nonEmpty(target.model);
@@ -665,6 +702,10 @@ export function live(workspace, source) {
                 const scopeDigest = source.scopeDigestFor?.(run.id);
                 return scopeDigest === undefined ? {} : { scopeDigest };
             })(),
+            ...(() => {
+                const conflictAt = source.conflictAtFor?.(run.id);
+                return conflictAt === undefined ? {} : { conflictAt };
+            })(),
             ...(preview === undefined ? {} : { prompt: sanitizeReviewText(preview) }),
             state: starting ? 'starting' : liveness.state,
             attempt: stored.attempts ?? liveness.attempt ?? 1,
@@ -717,6 +758,7 @@ export function settled(workspace, facts, definitions) {
         ...(facts.digest === undefined ? {} : { digest: facts.digest }),
         ...(facts.scopeDigest === undefined ? {} : { scopeDigest: facts.scopeDigest }),
         ...(facts.failureClass === undefined ? {} : { failureClass: facts.failureClass }),
+        ...(facts.conflictAt === undefined ? {} : { conflictAt: facts.conflictAt }),
         state: 'settled',
         attempt: Math.max(1, facts.attempt),
         since: new Date(run.createdAt).toISOString(),
@@ -1027,6 +1069,17 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
             const digest = digestText !== undefined && /^[0-9a-f]{64}$/u.test(digestText) ? digestText : undefined;
             const scopeText = nonEmpty(raw.scopeDigest);
             const scopeDigest = scopeText !== undefined && /^[0-9a-f]{64}$/u.test(scopeText) ? scopeText : undefined;
+            const rawResolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined;
+            const rawConflict = rawResolution !== undefined && isRecord(rawResolution.conflictAt)
+                ? rawResolution.conflictAt
+                : undefined;
+            const conflictAt = rawConflict !== undefined &&
+                typeof rawConflict.baseHead === 'string' &&
+                /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.baseHead) &&
+                typeof rawConflict.branchHead === 'string' &&
+                /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.branchHead)
+                ? { baseHead: rawConflict.baseHead, branchHead: rawConflict.branchHead }
+                : undefined;
             // Only published failure classes cross the wire: a malformed record must
             // not smuggle an arbitrary string (a path, for example) into the feed.
             const publishedFailureClasses = new Set([
@@ -1068,6 +1121,7 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
                 ...(coveredIds.length === 0 ? {} : { covered: coveredIds }),
                 ...(digest === undefined ? {} : { digest }),
                 ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                ...(conflictAt === undefined ? {} : { conflictAt }),
                 ...(failureClass === undefined ? {} : { failureClass }),
                 title: producer?.name ?? definition?.name ?? key,
                 state: 'settled',

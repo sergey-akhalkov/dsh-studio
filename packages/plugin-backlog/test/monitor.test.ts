@@ -89,18 +89,19 @@ describe('integration readiness, base updates, and final merge authorization', (
     }
     expect(blocked.decisions[0]?.action).toBe('wait')
     expect(blocked.decisions[0]?.reasons.join(' ')).toContain('delivered no head')
-    expect(
-      await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC),
-    ).toMatchObject({ ok: false })
+    expect(await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
     current.reviews.integrationStatus = () => Promise.resolve(ready)
     const eligible = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
     expect(eligible.decisions[0]?.action).toBe('review')
-    const started = (await current.tool.execute(
-      { action: 'review', pullRequest: 5 },
-      EXEC,
-    )) as { ok?: boolean; reviewStart?: unknown; command?: string }
+    const started = (await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC)) as {
+      ok?: boolean
+      reviewStart?: unknown
+      command?: string
+    }
     expect(started.reviewStart).toEqual({ definition: 'integration-review', change: 'auth' })
     expect(started.command).toContain('workflows(action: "start"')
   })
@@ -219,7 +220,8 @@ describe('integration readiness, base updates, and final merge authorization', (
               : { ok: false as const, reason: 'the current integration-review PASS is missing' },
           )
         },
-        baseUpdate: () => Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
       },
     })
     await writeMonitorRecord(current.root, 5, {
@@ -227,10 +229,10 @@ describe('integration readiness, base updates, and final merge authorization', (
       archive: { change: 'auth', pullRequest: 5, h1: HEAD, h2: HEAD, archivedAt: APPROVED_AT },
     })
     const originalGhRun = current.gh.run.bind(current.gh)
-    current.gh.run = (async (command, args, options) => {
+    current.gh.run = async (command: string, args: readonly string[]) => {
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge') events.push('merge')
-      return await originalGhRun(command, args, options)
-    }) as typeof current.gh.run
+      return await originalGhRun(command, args)
+    }
     const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
       ok: boolean
     }
@@ -1531,9 +1533,9 @@ describe('monitor decisions', () => {
       readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
       state: 'ready' as const,
     }
-    expect(
-      implementation({ integration: false, integrationStatus: readyStatus })?.action,
-    ).toBe('review')
+    expect(implementation({ integration: false, integrationStatus: readyStatus })?.action).toBe(
+      'review',
+    )
     expect(implementation({ integration: false })?.action).toBe('wait')
     expect(implementation({ receipt: 'mismatch' })?.action).toBe('wait')
     expect(implementation({ receipt: 'mismatch', monitor: undefined })?.action).toBe('approve')
@@ -2559,15 +2561,11 @@ describe('monitor write actions', () => {
       mergeGate: () => ({
         authorize: () => Promise.resolve({ ok: true as const }),
         baseUpdate: async () => {
-          const merged = await git.run('git', ['merge', '--no-ff', 'origin/main'], {
-            cwd: current.root,
-          })
+          const merged = await git.run('git', ['merge', '--no-ff', 'origin/main'])
           if (merged.exitCode !== 0) {
             return { ok: false as const, reason: 'the automatic merge conflicts with the base' }
           }
-          const headNow = (
-            await git.run('git', ['rev-parse', 'HEAD'], { cwd: current.root })
-          ).stdout.trim()
+          const headNow = (await git.run('git', ['rev-parse', 'HEAD'])).stdout.trim()
           return { ok: true as const, head: headNow, transition: 'updated' as const }
         },
       }),

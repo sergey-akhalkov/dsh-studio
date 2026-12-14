@@ -20,7 +20,6 @@ import {
   forgetDueReviews,
   integrationReviewEvidence,
   live,
-  liveReviewCovers,
   MAX_RETAINED_REVIEWS,
   mergeSettledReviews,
   type ReviewDueEntry,
@@ -38,7 +37,6 @@ import {
   sectionVerdicts,
   settled,
   settledFromRecords,
-  settledReviewCovers,
   summaries,
   uncoveredDueReviews,
 } from '../src/host/review-status.ts'

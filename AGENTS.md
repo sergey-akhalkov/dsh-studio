@@ -45,10 +45,11 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-An intermediate commit and a lane handoff run the narrow checks; one full `pnpm check` covers an integration batch on its pinned revision. The gate runs at the configured pool (`VITEST_MAX_WORKERS` unset); a timing failure goes back to its suite, never to a lower cap.
-**Never build while a live review runs**: the dev host reloads the rebuilt plugin, interrupts its
-runs (`host process ended`), and drops the review gate. Batch fixes, build once, then review, and
-resume interrupted runs after any reload.
+Intermediate commits and lane handoffs run narrow checks; one full `pnpm check` covers an integration
+batch on its pinned revision. The gate runs at the configured pool (`VITEST_MAX_WORKERS` unset); timing
+failures return to their suite, never a lower cap.
+**Never build while a live review runs**: a dev-host reload interrupts (`host process ended`) and
+drops the gate. Batch fixes, build once, then review, and resume after reload.
 
 ## 3. Repository map: handwritten vs generated
 
@@ -100,11 +101,14 @@ its row and checkpoint legacy source, and a legacy behavior moves to `own` only 
 parity report passes (`--check` in the release gate). Rollback is a version downgrade
 ([migration](docs/workflows.md#migration-and-rollback)).
 
-A checked task needs a committed `openspec/changes/<change>/reviews/<taskId>.json` task-review PASS.
-With `archiveGate: true` the engine refuses `openspec archive` and archive moves until every checked
-task has one, and the audit prints the remedy. Run `pnpm reviews:check --change <name>` before
-archiving and `--all` before release; install the pre-push hook once per clone with
-`pnpm hooks:install` (CI runs `--all`). See
+A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; `archiveGate:
+true` also needs a current integration PASS covering conflicts. Each change has its
+branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
+tasks, approvals, spec PASS, lanes and index settle; independent changes overlap. Clean
+merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.
+Before managed merge call `workflowsMergeGate.authorize({workspace,change,branch,base})` for exact
+pair; stale evidence or moved heads execute nothing; archive click grants no merge permission. Audit
+`pnpm reviews:check --change <name>` / `--all`; hook `pnpm hooks:install`. See
 [docs/review-approval.md](docs/review-approval.md) and
 [docs/contributing.md](docs/contributing.md#review-approval-and-the-archive-gate).
 
@@ -123,13 +127,14 @@ the owner explicitly asks for local scope.
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
 the client devDependencies together, then `pnpm gen`, scoped checks, and release. The range is the
-installer's only allowlist; CI tests only the newest published version matching it (stable or rc;
-never another prerelease), so a DSH update inside the range needs no `dsh.json`/`install.ps1` edit.
+installer's only allowlist; CI tests the newest published version matching it, so an in-range DSH
+update needs no `dsh.json`/`install.ps1` edit.
 
 ## 8. Release
 
-**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision and one release at the end. One version; the pushed bump is the request; tag `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, stage the prepared tree, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
+**A push without a new version is not a release request.** Batch: one full gate per integration batch on
+its pinned revision; one release. The pushed version bump is the request; tag `v<version>`:
+`pnpm release:prepare --version X.Y.Z`, stage, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
 `pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
 Detail: [docs/releasing.md](docs/releasing.md).
 
@@ -208,9 +213,8 @@ Matrix, step list, and local reproduction:
   Desktop one, so verify there; never restart or reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
-- **Concurrent sessions are normal.** Another session may hold uncommitted changes or add changes
-  while you work: never stash, revert, or commit them; keep your own work on a branch/worktree and
-  continue your lane. A concurrent write can discard a live review - rerun it; do not stop or ask.
+- **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
+  work on your own branch/worktree. A write that discards a live review: rerun it.
 
 ## 12. Where to look
 

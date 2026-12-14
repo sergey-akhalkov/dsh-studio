@@ -20,6 +20,7 @@ import {
   composeBatches,
   dispatchLanes,
   type ImplementationCandidate,
+  laneHandoffFile,
   laneReviewStarts,
   laneReviews,
   nextVersion,
@@ -29,6 +30,7 @@ import {
   prepareArchive,
   pushEnvironment,
   type ReviewStatusApi,
+  resolveChangeWorkspace,
   selectEligibleChanges,
   startDirectImplementation,
   unarchiveChange,
@@ -4571,5 +4573,31 @@ describe('publication intent', () => {
     // The confirmed release pull request is not created again.
     expect(await release()).toMatchObject({ ok: true, number: 88 })
     expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })
+  })
+})
+
+describe('change worktree and lane handoff', () => {
+  it('resolves the dedicated implementation worktree per change', async () => {
+    const root = await tempRoot()
+    const changePath = join(dirname(root), `${basename(root)}-change-auth`)
+    const git = new Stub((_command, args) =>
+      args[0] === 'worktree' && args[1] === 'list'
+        ? ok(
+            `worktree ${root}\nbranch refs/heads/main\n\nworktree ${changePath}\nbranch refs/heads/automation/impl/auth\n\n`,
+          )
+        : ok(),
+    )
+    await expect(resolveChangeWorkspace({ root, change: 'auth', git })).resolves.toBe(changePath)
+    await expect(resolveChangeWorkspace({ root, change: 'other', git })).resolves.toBe(root)
+  })
+
+  it('writes dispatched lane identities into the shared workflows handoff', async () => {
+    const root = await dispatchedWorkspace('- [ ] 1.1 Task\n')
+    const handoff = JSON.parse(await readFile(laneHandoffFile(root, 'auth'), 'utf8')) as unknown
+    expect(handoff).toMatchObject({
+      version: 1,
+      change: 'auth',
+      lanes: [{ lane: 'auth#1' }],
+    })
   })
 })

@@ -27,11 +27,57 @@ export interface ReviewStatusApi {
     summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
     /** The current integration-review PASS the archive needs; read-only. */
     integrationPass?(workspace: string, change: string): Promise<boolean>;
+    /** The shared readiness and durable merge state from the workflows service. */
+    integrationStatus?(workspace: string, change: string): Promise<{
+        readonly readiness: {
+            readonly ready: boolean;
+            readonly state: string;
+            readonly detail: string;
+            readonly remedy: string;
+        };
+        readonly state: 'ready' | 'review-required';
+        readonly conflictAt?: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    }>;
     /**
      * The current task-review verdict of the requested tasks.md sections in one
      * workspace. A unit that never settled has no entry.
      */
     sectionVerdicts?(workspace: string, change: string, sections: readonly string[]): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>;
+}
+/** The workflows merge gate service consumed without importing its runtime. */
+export interface MergeGateApi {
+    authorize(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly branch: string;
+        readonly base: string;
+    }): Promise<{
+        readonly ok: true;
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+    }>;
+    baseUpdate(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly branch: string;
+        readonly base: string;
+        readonly signal?: AbortSignal;
+    }): Promise<{
+        readonly ok: true;
+        readonly head: string;
+        readonly transition: 'no-op' | 'updated';
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+        readonly conflict?: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    }>;
 }
 /** The read-only receipt check and the signing action the workflows Host provides. */
 export interface AutomationReceiptApi {
@@ -225,6 +271,29 @@ export declare function laneGroups(lanes: readonly string[], cap?: number): stri
 export declare function laneBranch(change: string, lane: number): string;
 /** The implementation branch of one change. */
 export declare function implementationBranch(change: string): string;
+/** The workflows lane-handoff record stored in a change worktree. */
+export declare function laneHandoffFile(workspace: string, change: string): string;
+/**
+ * Resolve the dedicated change worktree that owns the implementation branch,
+ * keeping the automation root for claims, receipts, and monitor records.
+ */
+export declare function resolveChangeWorkspace(input: {
+    readonly root: string;
+    readonly change: string;
+    readonly git: CommandRunner;
+    readonly signal?: AbortSignal;
+}): Promise<string>;
+/** Record the dispatched lanes and, when readable, their delivered lane heads. */
+export declare function writeLaneHandoff(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly git: CommandRunner;
+    readonly lanes: readonly {
+        readonly tag: string;
+        readonly worktree?: string;
+    }[];
+    readonly signal?: AbortSignal;
+}): Promise<void>;
 export interface LaneDispatch {
     readonly change: string;
     readonly lane: number;
@@ -359,6 +428,8 @@ export interface ArchiveIo {
      * plan (the monitor reads `integrationPass` before it plans the archive).
      */
     readonly reviews?: ReviewStatusApi;
+    /** The shared managed merge/base-update service, when the host provides it. */
+    readonly mergeGate?: MergeGateApi;
     readonly runId: string;
     /** The app installation token for the ordinary push. */
     readonly token: string;
@@ -469,6 +540,7 @@ export interface ImplementationToolDeps {
     readonly openspec: CommandRunner;
     readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     readonly reviews: () => ReviewStatusApi | undefined;
+    readonly mergeGate?: () => MergeGateApi | undefined;
     readonly receipts: () => AutomationReceiptApi | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
