@@ -7472,12 +7472,14 @@ export function apply(ctx, config = {}) {
          * admission time. A resumed run keeps its own earlier reservation facts;
          * a caller joining a live run never reaches this write.
          */
-        const stampReviewReservation = async (run) => {
+        const stampReviewReservation = async (run, alreadyLocked = false) => {
             const stepId = reservationStepId;
             if (stepId === undefined)
                 return run;
             const admittedAt = journal.time();
-            return withRunLock(run.id, async () => {
+            // A resume path already holds the run's lifecycle lock; taking it again
+            // would wait on itself. The fresh path takes it here.
+            const stamp = async () => {
                 const current = await readAuthenticatedRun(input.workspace, run.id, input.auth);
                 if (current === undefined)
                     return run;
@@ -7490,7 +7492,8 @@ export function apply(ctx, config = {}) {
                 });
                 const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false);
                 return published ? stamped : current;
-            });
+            };
+            return alreadyLocked ? stamp() : withRunLock(run.id, stamp);
         };
         /**
          * A stop that lands after the fresh run's rename must not leave a running
@@ -7904,7 +7907,7 @@ export function apply(ctx, config = {}) {
                         resumedReviewUnits.set(`${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`, current.id);
                         decision = {
                             kind: 'started',
-                            run: await stampReviewReservation(nextRun),
+                            run: await stampReviewReservation(nextRun, true),
                             generation: runGeneration(current.id),
                             resumed: true,
                         };
@@ -7950,7 +7953,7 @@ export function apply(ctx, config = {}) {
                 resumedReviewUnits.set(`${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`, current.id);
                 decision = {
                     kind: 'started',
-                    run: await stampReviewReservation(rebound),
+                    run: await stampReviewReservation(rebound, true),
                     generation: runGeneration(current.id),
                     resumed: true,
                 };
