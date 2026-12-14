@@ -391,7 +391,13 @@ function main(): number {
       installedDump = dump()
       const problems = [
         ...checkSetupRows(setupRows, installedDump),
-        ...checkSetupDefaults(setupDefaults, ownerIds, installedDump),
+        ...checkSetupDefaults(
+          setupDefaults,
+          ownerIds,
+          installedDump,
+          ownerExplicitDisabled,
+          ownerExplicitConfig,
+        ),
       ]
       if (problems.length > 0) throw new Error(problems.join('; '))
     })

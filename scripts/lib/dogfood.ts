@@ -408,8 +408,10 @@ function sameConfig(left: unknown, right: unknown): boolean {
  * Check that setup defaults still take effect where the owner patch does not
  * override the row. The composed config is parsed and compared structurally to
  * the shipped config, so a changed tool name or a predicate moved to another
- * row fails. An owner patched row replaces the whole setup config, so it is the
- * owner's block, not this check, that proves precedence there.
+ * row fails. An owner patched row with its own config replaces the whole setup
+ * config, so it is the owner's block, not this check, that proves precedence
+ * there. For the two rows whose owner patch sets only `disabled`, the inherited
+ * config still has to match the new shipped defaults.
  */
 export function checkSetupDefaults(
   defaults: ReadonlyArray<{
@@ -419,11 +421,18 @@ export function checkSetupDefaults(
   }>,
   ownerRows: readonly string[],
   installedDump: string,
+  explicitDisabled: ReadonlySet<string> = new Set(),
+  explicitConfig: ReadonlySet<string> = new Set(),
 ): string[] {
   const ownerRowSet = new Set(ownerRows)
   const problems: string[] = []
   for (const entry of defaults) {
-    if (ownerRowSet.has(entry.id)) continue
+    const ownerPatched = ownerRowSet.has(entry.id)
+    const inheritsChangedDefaults =
+      OWNER_DISABLED_INHERITS_CONFIG.has(entry.id) &&
+      explicitDisabled.has(entry.id) &&
+      !explicitConfig.has(entry.id)
+    if (ownerPatched && !inheritsChangedDefaults) continue
     const block = dumpEntryBlock(installedDump, entry.id)
     if (block === undefined) {
       problems.push(`setup default row "${entry.id}" is missing from the composed profile`)

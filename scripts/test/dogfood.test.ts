@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { stringify as stringifyYaml } from 'yaml'
 import {
   checkBundleSelection,
   checkOwnerDependenciesPreserved,
@@ -29,6 +30,7 @@ import {
   retiredOwnerRowsForProfile,
   retiredOwnerRowsNotice,
 } from '../lib/dogfood.ts'
+import { parseDefaults } from '../lib/generate.ts'
 import { rootDir } from '../lib/workspace.ts'
 
 function profileSnapshot(directory: string): Record<string, string> {
@@ -935,6 +937,96 @@ describe('checkSetupDefaults', () => {
     expect(checkSetupDefaults([{ id: 'dsh-setup-adapter', disabled: false }], [], mixed)).toEqual(
       [],
     )
+  })
+})
+
+describe('checkSetupDefaults for owner-only disabled rows', () => {
+  const setupDefaults = parseDefaults(
+    readFileSync(join(rootDir, 'packages', 'setup', 'defaults.yml'), 'utf8'),
+  )
+  const lazy = setupDefaults.find((entry) => entry.id === 'dsh-studio-mcp-lazy')
+  const observability = setupDefaults.find((entry) => entry.id === 'dsh-studio-observability')
+  if (lazy === undefined || observability === undefined) {
+    throw new Error('the shipped defaults lack the lazy MCP or observability row')
+  }
+  const ownerRows = ['dsh-studio-mcp-lazy', 'dsh-studio-observability']
+  const explicitDisabled = new Set(ownerRows)
+  const row = (
+    entry: { id: string; config?: Record<string, unknown> },
+    overrides: { disabled?: boolean; config?: Record<string, unknown> } = {},
+  ): string =>
+    stringifyYaml(
+      [
+        {
+          id: entry.id,
+          disabled: false,
+          config: entry.config,
+          ...overrides,
+        },
+      ],
+      { lineWidth: 0, minContentWidth: 0 },
+    )
+  const newDump = [row(lazy), row(observability)].join('\n')
+
+  it('checks inherited config against the new defaults for both rows', () => {
+    expect(
+      checkSetupDefaults([lazy, observability], ownerRows, newDump, explicitDisabled, new Set()),
+    ).toEqual([])
+  })
+
+  it('still allows migrating from old inherited defaults to the new ones', () => {
+    const legacyLazy = {
+      id: lazy.id,
+      config: {
+        servers: [
+          { serverName: 'nuphus-mcp', transport: 'stdio', command: 'nuphus-mcp' },
+          ...((lazy.config?.servers as Array<Record<string, unknown>>) ?? []),
+        ],
+      },
+    }
+    const legacyObservability = {
+      id: observability.id,
+      config: {
+        rows: [
+          { id: 'nuphus-mcp', label: 'Nuphus MCP', kind: 'guidance' },
+          ...((observability.config?.rows as Array<Record<string, unknown>>) ?? []),
+        ],
+      },
+    }
+    const oldDump = [row(legacyLazy), row(legacyObservability)].join('\n')
+    expect(
+      checkOwnerRowsPreserved(ownerRows, oldDump, newDump, explicitDisabled, new Set(), new Set()),
+    ).toEqual([])
+    expect(
+      checkSetupDefaults([lazy, observability], ownerRows, newDump, explicitDisabled, new Set()),
+    ).toEqual([])
+  })
+
+  it('rejects empty servers when the owner only disabled the lazy row', () => {
+    const broken = [row(lazy, { config: { servers: [] } }), row(observability)].join('\n')
+    expect(
+      checkSetupDefaults([lazy, observability], ownerRows, broken, explicitDisabled, new Set()),
+    ).toContain('setup default "dsh-studio-mcp-lazy" does not match the shipped config')
+  })
+
+  it('rejects an empty observability map when the owner only disabled that row', () => {
+    const broken = [row(lazy), row(observability, { config: { rows: [] } })].join('\n')
+    expect(
+      checkSetupDefaults([lazy, observability], ownerRows, broken, explicitDisabled, new Set()),
+    ).toContain('setup default "dsh-studio-observability" does not match the shipped config')
+  })
+
+  it('keeps an explicitly owner-set config outside the setup defaults comparison', () => {
+    const ownerConfig = [row(lazy, { config: { servers: [] } }), row(observability)].join('\n')
+    expect(
+      checkSetupDefaults(
+        [lazy, observability],
+        ownerRows,
+        ownerConfig,
+        explicitDisabled,
+        new Set(['dsh-studio-mcp-lazy']),
+      ),
+    ).toEqual([])
   })
 })
 
