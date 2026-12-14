@@ -196,4 +196,83 @@ describe('mergeMarketVersions', () => {
     const merged = mergeMarketVersions([], [entry('0.1.0')])
     expect(merged).toEqual([])
   })
+
+  it('withdraws every version and icon of a removed package while keeping continuing history', () => {
+    const previousCommit = '1111111111111111111111111111111111111111'
+    const olderCommit = '2222222222222222222222222222222222222222'
+    const withdrawn = (version: string, commit: string, publishTimestamp: number): MarketPlugin => {
+      const built = buildMarketPlugin(
+        {
+          manifest: plugin({
+            name: '@dsh-studio/plugin-withdrawn',
+            version,
+            engines: { dsh: '>=0.2.2-rc.2 <0.3.0' },
+          }),
+          relativeDir: 'packages/plugin-withdrawn',
+          meta: META,
+          icon: 'icons/plugin-withdrawn.svg',
+        },
+        { ...SOURCE, commit, publishTimestamp },
+      )
+      if (built === undefined) throw new Error(`failed to build withdrawn ${version}`)
+      return built
+    }
+    const continuingOld = (
+      version: string,
+      commit: string,
+      publishTimestamp: number,
+    ): MarketPlugin => {
+      const built = buildMarketPlugin(
+        {
+          manifest: plugin({ version, engines: { dsh: '>=0.2.1-rc.3 <0.3.0' } }),
+          relativeDir: 'packages/plugin-a',
+          meta: META,
+        },
+        { ...SOURCE, commit, publishTimestamp },
+      )
+      if (built === undefined) throw new Error(`failed to build continuing ${version}`)
+      return built
+    }
+    const current = buildMarketPlugin(
+      {
+        manifest: plugin({ version: '0.3.0', engines: { dsh: '>=0.2.2-rc.2 <0.3.0' } }),
+        relativeDir: 'packages/plugin-a',
+        meta: META,
+      },
+      SOURCE,
+    )
+    if (current === undefined) throw new Error('failed to build current continuing version')
+    const continuingBase = continuingOld('0.2.0', previousCommit, 1_700_000_000)
+    const continuingOlder = continuingOld('0.1.0', olderCommit, 1_600_000_000)
+    const withdrawnBase = withdrawn('0.4.0', previousCommit, 1_700_000_100)
+    const withdrawnOlder = withdrawn('0.3.1', olderCommit, 1_600_000_100)
+    const previousContinuing: MarketPlugin = {
+      ...continuingBase,
+      versions: [
+        ...continuingBase.versions,
+        ...(continuingOlder.versions[0] === undefined ? [] : [continuingOlder.versions[0]]),
+      ],
+    }
+    const previous = [
+      {
+        ...withdrawnBase,
+        versions: [
+          ...withdrawnBase.versions,
+          ...(withdrawnOlder.versions[0] === undefined ? [] : [withdrawnOlder.versions[0]]),
+        ],
+      },
+      previousContinuing,
+    ]
+
+    const merged = mergeMarketVersions([current], previous)
+
+    expect(merged.map((item) => item.name)).toEqual(['@dsh-studio/plugin-a'])
+    expect(merged[0]?.versions.map((version) => version.version)).toEqual([
+      '0.3.0',
+      '0.2.0',
+      '0.1.0',
+    ])
+    expect(merged[0]?.versions.slice(1)).toEqual(previousContinuing.versions)
+    expect(JSON.stringify(merged)).not.toContain('plugin-withdrawn')
+  })
 })

@@ -132,6 +132,58 @@ export function assertGoalContinuityDefaults(row: string, label: string): void {
   }
 }
 
+const SERENA_ARGS = [
+  '--from',
+  'serena-agent==1.7.0',
+  'serena',
+  'start-mcp-server',
+  '--context=vscode',
+  '--enable-web-dashboard=false',
+  '--enable-gui-log-window=false',
+]
+
+/** Validate the fresh Serena-only lazy composition and the removed integration's absence. */
+export function assertSerenaComposition(dump: string, label: string): void {
+  const lazyRow = rowBlock(dump, 'dsh-studio-mcp-lazy')
+  if (lazyRow === '') throw new Error(`${label}: dsh-studio-mcp-lazy row is missing`)
+  if (rowHasLine(lazyRow, 'disabled: true')) throw new Error(`${label}: lazy MCP row is disabled`)
+  const servers = rowConfig(lazyRow).servers
+  if (!Array.isArray(servers) || servers.length !== 1) {
+    throw new Error(
+      `${label}: expected exactly one lazy MCP server, got ${String(Array.isArray(servers) ? servers.length : servers)}`,
+    )
+  }
+  const server = servers[0]
+  if (typeof server !== 'object' || server === null || Array.isArray(server)) {
+    throw new Error(`${label}: lazy MCP server is not an object`)
+  }
+  const actual = server as Record<string, unknown>
+  const expectedKeys = ['args', 'command', 'serverName', 'toolCallTimeoutMs', 'transport']
+  if (
+    JSON.stringify(Object.keys(actual).sort()) !== JSON.stringify(expectedKeys) ||
+    actual.serverName !== 'serena' ||
+    actual.transport !== 'stdio' ||
+    actual.command !== 'uvx' ||
+    JSON.stringify(actual.args) !== JSON.stringify(SERENA_ARGS) ||
+    actual.toolCallTimeoutMs !== 120000
+  ) {
+    throw new Error(`${label}: lazy MCP server must be the complete shipped serena object`)
+  }
+  const guidance = rowBlock(dump, 'dsh-studio-serena-guidance')
+  if (guidance === '' || rowHasLine(guidance, 'disabled: true')) {
+    throw new Error(`${label}: enabled dsh-studio-serena-guidance row is missing`)
+  }
+  if (rowBlock(dump, 'dsh-studio-nuphus-guidance') !== '') {
+    throw new Error(`${label}: removed dsh-studio-nuphus-guidance row is mounted`)
+  }
+  if (/nuphus/iu.test(dump)) {
+    throw new Error(`${label}: composed dump still mentions a removed Nuphus identifier`)
+  }
+  if (dump.includes('@deepseek-ai/dsh-mcp-client')) {
+    throw new Error(`${label}: composed dump mounts a static MCP adapter row`)
+  }
+}
+
 function failure(result: RunResult): Error {
   return new Error(
     `exit ${String(result.status)}\n${tail(result.stdout)}\n${tail(result.stderr)}`.trim(),
@@ -271,7 +323,6 @@ function main(): number {
         if (dump.status !== 0) throw failure(dump)
         for (const marker of [
           'dsh-studio-mcp-lazy',
-          'dsh-studio-nuphus-guidance',
           'dsh-studio-serena-guidance',
           'dsh-studio-goal-continuity',
           'preset-goal-reviewer',
@@ -435,30 +486,8 @@ function main(): number {
         assertCodexRouteDefaults(row, 'dsh-studio-codex-subagent')
       })
 
-      step('ship both lazy servers with enabled guidance rows and no static adapter', () => {
-        const lazy = rowBlock(dump.stdout, 'dsh-studio-mcp-lazy')
-        for (const expected of [
-          'serverName: nuphus-mcp',
-          'serverName: serena',
-          'command: nuphus-mcp',
-          'command: uvx',
-          '--confirm-write',
-          'serena-agent==1.7.0',
-          '--context=vscode',
-          'toolCallTimeoutMs: 120000',
-        ]) {
-          if (!lazy.includes(expected)) throw new Error(`lazy row lacks "${expected}"`)
-        }
-        for (const id of ['dsh-studio-nuphus-guidance', 'dsh-studio-serena-guidance']) {
-          const row = rowBlock(dump.stdout, id)
-          if (row === '') throw new Error(`${id} row is missing`)
-          if (rowHasLine(row, 'disabled: true')) throw new Error(`${id} row is disabled`)
-        }
-        for (const id of ['dsh-setup-nuphus-mcp', 'dsh-setup-serena']) {
-          if (rowBlock(dump.stdout, id) !== '') {
-            throw new Error(`static adapter row "${id}" is mounted`)
-          }
-        }
+      step('ship only serena with enabled guidance and no static adapter', () => {
+        assertSerenaComposition(dump.stdout, 'fresh profile')
       })
 
       const overlay = (name: string, text: string): string => {
@@ -502,21 +531,17 @@ function main(): number {
           '--profile',
           'ci',
           '--patch',
-          overlay('upgrade-enable.yml', '- id: dsh-setup-nuphus-mcp\n  disabled: false\n'),
+          overlay('upgrade-enable.yml', '- id: dsh-setup-serena\n  disabled: false\n'),
           '--dump-config',
         ],
         env,
       )
       step('compose a stale static-row override as a no-op', () => {
         if (staleEnable.status !== 0) throw failure(staleEnable)
-        if (rowBlock(staleEnable.stdout, 'dsh-setup-nuphus-mcp') !== '') {
+        if (rowBlock(staleEnable.stdout, 'dsh-setup-serena') !== '') {
           throw new Error('the removed static row reappeared from a profile override')
         }
-        if (
-          !rowBlock(staleEnable.stdout, 'dsh-studio-mcp-lazy').includes('serverName: nuphus-mcp')
-        ) {
-          throw new Error('lazy Nuphus entry was lost')
-        }
+        assertSerenaComposition(staleEnable.stdout, 'stale override profile')
       })
 
       const optOut = run(
@@ -533,9 +558,14 @@ function main(): number {
       step('compose the documented opt-out with an empty lazy list', () => {
         if (optOut.status !== 0) throw failure(optOut)
         const lazy = rowBlock(optOut.stdout, 'dsh-studio-mcp-lazy')
-        if (!lazy.includes('servers: []')) throw new Error('lazy servers list is not empty')
-        if (lazy.includes('serverName: nuphus-mcp') || lazy.includes('serverName: serena'))
+        if (lazy === '') throw new Error('lazy proxy row was removed')
+        const servers = rowConfig(lazy).servers
+        if (!Array.isArray(servers) || servers.length !== 0) {
           throw new Error('a server stayed in the lazy list')
+        }
+        if (rowBlock(optOut.stdout, 'dsh-studio-serena-guidance') === '') {
+          throw new Error('Serena guidance row was lost from the opt-out composition')
+        }
       })
 
       const goalContinuityDisabled = run(

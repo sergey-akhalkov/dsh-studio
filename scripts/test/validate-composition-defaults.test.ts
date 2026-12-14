@@ -5,6 +5,7 @@ import { rootDir } from '../lib/workspace.ts'
 import {
   assertCodexRouteDefaults,
   assertGoalContinuityDefaults,
+  assertSerenaComposition,
   rowBlock,
 } from '../validate-composition.ts'
 
@@ -59,5 +60,86 @@ describe('setup Codex route defaults', () => {
     const wrongEffort = codexRow.replace('reasoningEffort: xhigh', 'reasoningEffort: high')
     expect(wrongEffort).not.toBe(codexRow)
     expect(() => assertCodexRouteDefaults(wrongEffort, 'defaults.yml')).toThrow(/reasoningEffort/u)
+  })
+})
+
+describe('setup Serena-only composition validation', () => {
+  const clean = [
+    '- id: dsh-studio-mcp-lazy',
+    "  name: '@dsh-studio/plugin-mcp-lazy'",
+    '  config:',
+    '    servers:',
+    '      - serverName: serena',
+    '        transport: stdio',
+    '        command: uvx',
+    '        args:',
+    '          - --from',
+    '          - serena-agent==1.7.0',
+    '          - serena',
+    '          - start-mcp-server',
+    '          - --context=vscode',
+    '          - --enable-web-dashboard=false',
+    '          - --enable-gui-log-window=false',
+    '        toolCallTimeoutMs: 120000',
+    '- id: dsh-studio-serena-guidance',
+    "  name: '@dsh-studio/plugin-serena'",
+    '- id: dsh-studio-observability',
+    "  name: '@dsh-studio/plugin-observability'",
+    '  config:',
+    '    rows:',
+    '      - id: mcp-lazy',
+    '        kind: signal',
+    '      - id: serena',
+    '        kind: guidance',
+    '',
+  ].join('\n')
+
+  it('accepts exactly one complete Serena server and enabled guidance', () => {
+    expect(() => assertSerenaComposition(clean, 'fixture')).not.toThrow()
+  })
+
+  it('rejects a second lazy server or a removed Nuphus signal', () => {
+    const extra = clean.replace(
+      '        toolCallTimeoutMs: 120000\n- id: dsh-studio-serena-guidance',
+      '        toolCallTimeoutMs: 120000\n      - serverName: nuphus-mcp\n        transport: stdio\n        command: nuphus-mcp\n        toolCallTimeoutMs: 120000\n- id: dsh-studio-serena-guidance',
+    )
+    expect(extra).not.toBe(clean)
+    expect(() => assertSerenaComposition(extra, 'fixture')).toThrow(/exactly one lazy MCP server/u)
+    expect(() =>
+      assertSerenaComposition(
+        clean.replace(
+          '      - id: serena\n        kind: guidance',
+          '      - id: nuphus-mcp\n        kind: guidance',
+        ),
+        'fixture',
+      ),
+    ).toThrow(/removed Nuphus identifier/u)
+  })
+
+  it('rejects incomplete Serena settings, missing guidance, and static adapters', () => {
+    expect(() =>
+      assertSerenaComposition(
+        clean.replace('toolCallTimeoutMs: 120000', 'toolCallTimeoutMs: 1000'),
+        'fixture',
+      ),
+    ).toThrow(/complete shipped serena object/u)
+    expect(() =>
+      assertSerenaComposition(
+        clean.replace(
+          "  name: '@dsh-studio/plugin-serena'",
+          "  name: '@deepseek-ai/dsh-mcp-client'",
+        ),
+        'fixture',
+      ),
+    ).toThrow(/static MCP adapter/u)
+    expect(() =>
+      assertSerenaComposition(
+        clean.replace(
+          "- id: dsh-studio-serena-guidance\n  name: '@dsh-studio/plugin-serena'\n",
+          '',
+        ),
+        'fixture',
+      ),
+    ).toThrow(/enabled dsh-studio-serena-guidance/u)
   })
 })

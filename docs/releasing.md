@@ -181,6 +181,12 @@ each currently published package — preserving its commit, publish time, and en
 the version being released. A missing previous document is the expected first release; an unreadable
 or invalid one fails the job so the previous deployment stays in place.
 
+Version accumulation applies only to packages still published by the current release. A package
+absent from the current workspace is withdrawn from the next generated index together with every
+previously listed version, and its icon is not copied into the publication artifact. Continuing
+packages keep accumulating their eligible history; earlier setup versions retain their original
+immutable source references even when their historical distribution contained a now-withdrawn plugin.
+
 ## Rollback
 
 The Pages artifact of an earlier successful run still names its own tag. Re-run that release run
