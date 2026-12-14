@@ -86,6 +86,8 @@ export interface AutomationReceiptApi {
         readonly reason: string;
     }>;
 }
+/** The live time source every safe-point check reads; never a pinned number. */
+type Clock = () => number;
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
     readonly id: number | string;
@@ -161,6 +163,8 @@ export interface SelectionInput {
     /** The run that holds the checkout lock; selection switches the checkout. */
     readonly runId: string;
     readonly now?: number;
+    /** The live clock the lock re-verification reads; never the pinned `now`. */
+    readonly clock?: Clock;
     readonly signal?: AbortSignal;
 }
 /**
@@ -213,6 +217,8 @@ export interface DispatchInput {
     readonly receipts: AutomationReceiptApi;
     readonly signal?: AbortSignal;
     readonly now?: number;
+    /** The live clock every pre-write lock check reads; never the pinned `now`. */
+    readonly clock?: Clock;
 }
 /**
  * Create the implementation branch and one worktree per lane. The lane workers
@@ -289,6 +295,8 @@ export interface ImplementationPullRequestInput {
     /** The run that holds the checkout lock; a lost lock publishes nothing. */
     readonly runId: string;
     readonly now?: number;
+    /** The live clock every pre-write lock check reads; never the pinned `now`. */
+    readonly clock?: Clock;
     readonly signal?: AbortSignal;
 }
 export interface OpenedPullRequest {
@@ -322,7 +330,14 @@ export interface ArchiveIo {
     readonly runId: string;
     /** The app installation token for the ordinary push. */
     readonly token: string;
+    /**
+     * The job that acquired the checkout lock. The implementation tool names it;
+     * the monitor's shared path leaves it to the run id alone.
+     */
+    readonly job?: string;
     readonly now?: number;
+    /** The live clock every pre-write lock check reads; never the pinned `now`. */
+    readonly clock?: Clock;
     readonly signal?: AbortSignal;
 }
 /**
@@ -395,6 +410,8 @@ export interface ReleasePullRequestInput extends ReleaseInput {
     readonly body: string;
     /** The run that holds the checkout lock; a lost lock publishes nothing. */
     readonly runId: string;
+    /** The live clock every pre-write lock check reads; never the pinned `now`. */
+    readonly clock?: Clock;
 }
 /** Open the one app-authored release pull request; the owner merges it. */
 export declare function openReleasePullRequest(input: ReleasePullRequestInput): Promise<{

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
@@ -5,7 +6,7 @@ import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js';
-import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, readApproval, readCheckoutLock, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
+import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
  * selection reads the fetched remote target branch's exact tree, composes the
@@ -36,6 +37,8 @@ function fail(message) {
 function firstLine(text) {
     return text.trim().split('\n')[0]?.trim() ?? '';
 }
+/** The job that makes every publication this file records. */
+const PUBLICATION_JOB = 'implementation';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -296,16 +299,22 @@ function liveClaim(records, now) {
  */
 export async function selectEligibleChanges(input) {
     const now = input.now ?? Date.now();
-    const lock = await readCheckoutLock(input.root);
-    if (lock === undefined || lock.runId !== input.runId || lock.expiresAt <= now) {
-        fail('acquire the checkout lock with backlog_lock for this run before selecting; no live lock of this run was found');
-    }
+    // The lock is this run's authority over HEAD: a lost or foreign lock refuses
+    // before the fetched tree is read, and it is re-verified before the switch.
+    const refused = await checkoutRefusal({
+        root: input.root,
+        runId: input.runId,
+        git: input.git,
+        job: PUBLICATION_JOB,
+        action: 'selection',
+        clock: input.clock,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (refused !== undefined)
+        fail(refused);
     // The owner's main checkout is never a job workspace: a selection that
     // switched HEAD there would write in the checkout the design forbids.
-    const binding = await readTaskBinding(input.root);
-    if (binding === undefined || !samePath(binding.checkout, input.root)) {
-        fail('run the implementation job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout');
-    }
+    await requireTaskBinding(input.root);
     const { sha, changes } = await readTargetTree({
         root: input.root,
         git: input.git,
@@ -317,6 +326,19 @@ export async function selectEligibleChanges(input) {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
+    // The lock can expire or be taken while the tree is read: verify it again
+    // immediately before the switch that moves HEAD.
+    const beforeSwitch = await checkoutRefusal({
+        root: input.root,
+        runId: input.runId,
+        git: input.git,
+        job: PUBLICATION_JOB,
+        action: 'selection switch',
+        clock: input.clock,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (beforeSwitch !== undefined)
+        fail(beforeSwitch);
     const switched = await input.git.run('git', ['switch', '--detach', sha], options);
     if (switched.exitCode !== 0) {
         fail(`the selected target revision could not be checked out: ${firstLine(switched.stderr)}`);
@@ -536,8 +558,26 @@ export async function dispatchLanes(input) {
     if (!receipt.ok) {
         fail(`the receipt of "${input.change}" at ${input.sha} no longer passes: ${receipt.reason}; re-select the change before dispatch`);
     }
+    // The lock is this run's authority over the checkout's refs: verify it again
+    // immediately before each ref write, at the exact revision the selection
+    // verified, never at a freshly read HEAD.
+    const guardRefs = async (action) => {
+        const refused = await checkoutRefusal({
+            root: input.root,
+            runId: input.runId,
+            git: input.git,
+            job: PUBLICATION_JOB,
+            action,
+            expectedRevision: input.sha,
+            clock: input.clock,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (refused !== undefined)
+            fail(refused);
+    };
     const existing = await input.git.run('git', ['rev-parse', '--verify', '--quiet', branch], options);
     if (existing.exitCode !== 0) {
+        await guardRefs('dispatch branch creation');
         const created = await input.git.run('git', ['branch', branch, input.sha], options);
         if (created.exitCode !== 0) {
             fail(`the implementation branch could not be created: ${firstLine(created.stderr)}`);
@@ -578,6 +618,7 @@ export async function dispatchLanes(input) {
         }
         const worktree = worktreePath(input.root, input.change, lane);
         const laneBranchName = laneBranch(input.change, lane);
+        await guardRefs('lane worktree creation');
         const added = await input.git.run('git', ['worktree', 'add', '-b', laneBranchName, worktree, branch], options);
         if (added.exitCode !== 0) {
             fail(`lane ${String(lane)} worktree could not be created: ${firstLine(added.stderr)}`);
@@ -697,20 +738,29 @@ export async function appPushUrl(input) {
     return url;
 }
 /**
- * Why a publication must not write: this run no longer holds a live checkout
- * lock, or the checkout is no longer on the branch and revision it selected.
- * Undefined means the publication may proceed.
+ * The automation checkout the bootstrap recorded. The owner's main checkout is
+ * never a job workspace, so a mutating action refuses before it writes.
+ */
+async function requireTaskBinding(root) {
+    const binding = await readTaskBinding(root);
+    if (binding === undefined || !samePath(binding.checkout, root)) {
+        fail('run the implementation job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout');
+    }
+}
+/**
+ * Why a safe point must not write: this run no longer holds a live checkout
+ * lock, or the checkout moved off the branch and revision the operation acts
+ * on. Undefined means the operation may proceed.
  */
 async function checkoutRefusal(input) {
     const ownership = await verifyCheckoutLock({
         root: input.root,
         runId: input.runId,
         git: input.git,
+        ...(input.job === undefined ? {} : { job: input.job }),
         ...(input.expectedBranch === undefined ? {} : { expectedBranch: input.expectedBranch }),
         ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
-        // shortcut: the caller pinned one action time; pass a clock that keeps the
-        // pinned reading until an action needs a later check.
-        ...(input.now === undefined ? {} : { now: () => input.now ?? Date.now() }),
+        now: input.clock ?? Date.now,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (ownership.owned)
@@ -725,6 +775,230 @@ async function checkoutRefusal(input) {
                     ? `the checkout branch is "${ownership.actual ?? ''}", not "${ownership.expected ?? ''}"`
                     : `the checkout revision is "${ownership.actual ?? ''}", not "${ownership.expected ?? ''}"`;
     return `${state}; acquire the checkout lock with backlog_lock for run "${input.runId}" before the ${input.action}`;
+}
+/** The destination and revision one recorded publication fact carries. */
+function publicationTuple(entry) {
+    const destination = entry.data?.['destination'];
+    const revision = entry.data?.['revision'];
+    if (typeof destination !== 'string' || typeof revision !== 'string')
+        return undefined;
+    return { destination, revision };
+}
+/**
+ * The confirmed fact of this run's publication slot. A different destination or
+ * a different revision under one slot is a second publication of the same
+ * intent, so it refuses and names the recorded tuple instead of sending.
+ */
+async function recordedPublication(root, input) {
+    const journal = await readJournal(root);
+    const facts = (journal?.entries ?? []).filter((entry) => entry.kind === 'publication' &&
+        entry.key === input.slot &&
+        (entry.owner?.job ?? PUBLICATION_JOB) === PUBLICATION_JOB &&
+        (entry.owner?.runId ?? entry.runId ?? '') === input.runId);
+    for (const fact of facts) {
+        const tuple = publicationTuple(fact);
+        if (tuple === undefined)
+            continue;
+        if (tuple.destination === input.destination && tuple.revision === input.revision)
+            continue;
+        fail(`run "${input.runId}" already recorded the publication of "${tuple.destination}" at ${tuple.revision} (${fact.phase}); "${input.destination}" at ${input.revision} is a different destination or revision, so nothing was published — retry the recorded tuple or start a new run`);
+    }
+    return facts.find((fact) => fact.phase === 'confirmed');
+}
+/**
+ * Record the publication intent before the external action and return its fresh
+ * attempt, or the confirmed fact a repeat must not send again. An unconfirmed
+ * intent is what a retry resumes.
+ */
+async function beginPublication(root, input) {
+    const confirmed = await recordedPublication(root, input);
+    if (confirmed !== undefined)
+        return { state: 'confirmed', entry: confirmed };
+    const attempt = randomUUID();
+    await appendJournalEntry(root, {
+        kind: 'publication',
+        key: input.slot,
+        phase: 'attempted',
+        runId: input.runId,
+        owner: { job: PUBLICATION_JOB, runId: input.runId },
+        attempt,
+        ...(input.change === undefined ? {} : { change: input.change }),
+        data: {
+            destination: input.destination,
+            revision: input.revision,
+            ...(input.branch === undefined ? {} : { branch: input.branch }),
+        },
+    });
+    return { state: 'attempted', attempt };
+}
+/** Confirm the tuple under the same attempt after the action and its read-back succeeded. */
+async function confirmPublication(root, input) {
+    await appendJournalEntry(root, {
+        kind: 'publication',
+        key: input.slot,
+        phase: 'confirmed',
+        runId: input.runId,
+        owner: { job: PUBLICATION_JOB, runId: input.runId },
+        attempt: input.attempt,
+        ...(input.change === undefined ? {} : { change: input.change }),
+        data: {
+            destination: input.destination,
+            revision: input.revision,
+            ...(input.branch === undefined ? {} : { branch: input.branch }),
+            ...(input.number === undefined ? {} : { number: input.number }),
+            ...(input.url === undefined ? {} : { url: input.url }),
+            ...(input.issues === undefined ? {} : { issues: [...input.issues] }),
+        },
+    });
+}
+/** The pull-request read-back a confirmed implementation publication carries. */
+function openedFromPublication(entry, branch, head) {
+    const number = entry.data?.['number'];
+    const url = entry.data?.['url'];
+    if (typeof number !== 'number' || typeof url !== 'string') {
+        fail(`the confirmed publication in slot "${entry.key}" carries no read-back; inspect the journal`);
+    }
+    const recorded = entry.data?.['issues'];
+    return {
+        number,
+        url,
+        branch,
+        head,
+        issues: Array.isArray(recorded)
+            ? recorded.filter((issue) => typeof issue === 'number')
+            : [],
+    };
+}
+/** Whether a recorded task-id list is the same coverage in any order. */
+function sameTaskIds(value, ids) {
+    if (!Array.isArray(value) || value.length !== ids.length)
+        return false;
+    const seen = new Set(value);
+    return ids.every((id) => seen.has(id));
+}
+/**
+ * Whether the journal proves this run already consumed exactly this review for
+ * this assignment: the retry of a failed publication resumes that intent
+ * instead of refusing its own earlier consumption.
+ */
+async function reviewConsumedFor(input) {
+    const journal = await readJournal(input.root);
+    return (journal?.entries ?? []).some((entry) => entry.kind === 'review' &&
+        entry.phase === 'consumed' &&
+        entry.key === input.reviewId &&
+        (entry.runId ?? '') === input.runId &&
+        entry.data?.['assignment'] === input.assignment &&
+        sameTaskIds(entry.data?.['coverage'], input.coverage));
+}
+/** The attempt of this run's unconfirmed intent for the exact publication tuple. */
+async function pendingPublication(root, input) {
+    const journal = await readJournal(root);
+    const matching = (journal?.entries ?? []).filter((entry) => {
+        if (entry.kind !== 'publication' ||
+            entry.key !== input.slot ||
+            entry.phase !== 'attempted' ||
+            (entry.owner?.job ?? PUBLICATION_JOB) !== PUBLICATION_JOB ||
+            (entry.owner?.runId ?? entry.runId ?? '') !== input.runId) {
+            return false;
+        }
+        const tuple = publicationTuple(entry);
+        return tuple?.destination === input.destination && tuple.revision === input.revision;
+    });
+    return matching[matching.length - 1]?.attempt;
+}
+/** Read one attempted publication's external state: its target, not its record. */
+async function observePublication(input, fact) {
+    const tuple = publicationTuple(fact);
+    const branch = fact.data?.['branch'];
+    if (tuple === undefined || typeof branch !== 'string') {
+        return {
+            outcome: 'unresolved',
+            detail: 'the attempt records no destination, revision, and branch',
+        };
+    }
+    const signal = input.signal === undefined ? {} : { signal: input.signal };
+    if (tuple.destination.startsWith('pr/')) {
+        const token = await input.token();
+        const listed = await input.gh.run('gh', ['pr', 'list', '--state', 'all', '--head', branch, '--limit', '1', '--json', 'number,url'], { cwd: input.root, env: appTokenEnv(token), ...signal });
+        if (listed.exitCode !== 0) {
+            return { outcome: 'unresolved', detail: firstLine(listed.stderr) };
+        }
+        const parsed = parseJson(listed.stdout, 'gh pr list');
+        const found = Array.isArray(parsed) ? parsed.find(isRecord) : undefined;
+        if (found === undefined)
+            return { outcome: 'refused' };
+        return {
+            outcome: 'confirmed',
+            ...(typeof found.number === 'number' ? { number: found.number } : {}),
+            ...(typeof found.url === 'string' ? { url: found.url } : {}),
+        };
+    }
+    if (tuple.destination.startsWith('branch/')) {
+        const pushUrl = await appPushUrl({ root: input.root, git: input.git, ...signal }).catch(() => undefined);
+        if (pushUrl === undefined) {
+            return { outcome: 'unresolved', detail: 'the origin remote could not be read' };
+        }
+        const token = await input.token();
+        const remote = await input.git.run('git', ['ls-remote', pushUrl, `refs/heads/${branch}`], {
+            cwd: input.root,
+            env: pushEnvironment(token),
+            ...signal,
+        });
+        if (remote.exitCode !== 0) {
+            return { outcome: 'unresolved', detail: firstLine(remote.stderr) };
+        }
+        const line = remote.stdout.trim().split('\n')[0]?.trim() ?? '';
+        if (line === '')
+            return { outcome: 'refused' };
+        const observed = line.split(/\s+/u)[0] ?? '';
+        return observed === tuple.revision ? { outcome: 'confirmed' } : { outcome: 'published' };
+    }
+    return { outcome: 'unresolved', detail: `"${tuple.destination}" is not a known destination` };
+}
+/**
+ * Reconcile the unfinished publications of an expired implementation run with
+ * the tracker: each attempt is journaled as confirmed, published, or refused
+ * from what the external target shows, so the next owner can take the expired
+ * lease instead of being refused for an outcome nobody wrote. A claim stays the
+ * claim tool's own confirmation, and an unreadable target stays unresolved.
+ */
+async function reconcileExpiredPublications(input) {
+    await reconcileExpiration(input.root, {
+        ...(input.clock === undefined ? {} : { clock: input.clock }),
+        confirm: async (_fact, unfinished) => {
+            let resolved = true;
+            for (const work of unfinished) {
+                const entry = work.entry;
+                if (work.kind !== 'publication' || entry === undefined) {
+                    resolved = false;
+                    continue;
+                }
+                const observation = await observePublication(input, entry);
+                if (observation.outcome === 'unresolved') {
+                    resolved = false;
+                    continue;
+                }
+                const tuple = publicationTuple(entry);
+                await appendJournalEntry(input.root, {
+                    kind: 'publication',
+                    key: entry.key,
+                    phase: observation.outcome,
+                    ...(entry.runId === undefined ? {} : { runId: entry.runId }),
+                    ...(entry.owner === undefined ? {} : { owner: entry.owner }),
+                    ...(entry.attempt === undefined ? {} : { attempt: entry.attempt }),
+                    ...(entry.change === undefined ? {} : { change: entry.change }),
+                    ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+                    data: {
+                        destination: tuple?.destination ?? '',
+                        revision: tuple?.revision ?? '',
+                        ...(observation.number === undefined ? {} : { number: observation.number }),
+                        ...(observation.url === undefined ? {} : { url: observation.url }),
+                    },
+                });
+            }
+            return resolved;
+        },
+    });
 }
 function fixesOf(text) {
     const issues = [];
@@ -782,13 +1056,38 @@ export async function openImplementationPullRequest(input) {
         root: input.root,
         runId,
         git: input.git,
+        job: PUBLICATION_JOB,
         action: 'implementation pull request',
         expectedBranch: branch,
-        ...(input.now === undefined ? {} : { now: input.now }),
+        clock: input.clock,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (refused !== undefined)
         fail(refused);
+    // The revision the operation publishes is read once here and verified again
+    // before every external write, never re-read at the write itself.
+    const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], options);
+    if (headRead.exitCode !== 0) {
+        fail(`the implementation branch head could not be read: ${firstLine(headRead.stderr)}`);
+    }
+    const baseHead = headRead.stdout.trim();
+    if (!COMMIT.test(baseHead))
+        fail('the implementation branch carries no commit to publish');
+    const slot = `implementation-pr/${change}`;
+    const destination = `pr/implementation/${change}`;
+    const confirmed = await recordedPublication(input.root, {
+        runId,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+        change,
+    });
+    if (confirmed !== undefined) {
+        // A confirmed tuple never sends the external action again: the recorded
+        // read-back is the answer, and a moved head was refused above.
+        return openedFromPublication(confirmed, branch, baseHead);
+    }
     const status = await input.git.run('git', ['status', '--porcelain'], options);
     if (status.exitCode !== 0)
         fail(`the working-tree status could not be read: ${firstLine(status.stderr)}`);
@@ -859,6 +1158,37 @@ export async function openImplementationPullRequest(input) {
     if (CLOSING_KEYWORD.test(body)) {
         fail('the pull-request body must not contain a GitHub issue-closing keyword (Fixes, Closes, Resolves); it uses "Refs #<n>"');
     }
+    /** Read one pull request back and verify the tuple this publication promises. */
+    const readBack = async (number, url) => {
+        const viewed = await input.gh.run('gh', ['pr', 'view', String(number), '--json', 'number,headRefName,baseRefName,body,state,url'], {
+            cwd: input.root,
+            env: appTokenEnv(input.token),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (viewed.exitCode !== 0) {
+            fail(`the created implementation pull request could not be read back: ${firstLine(viewed.stderr)}`);
+        }
+        const read = parseJson(viewed.stdout, 'gh pr view');
+        if (!isRecord(read) || read.number !== number) {
+            fail('the created implementation pull request read back another number');
+        }
+        if (read.headRefName !== branch ||
+            read.baseRefName !== TARGET_BRANCH ||
+            read.state !== 'OPEN') {
+            fail('the created implementation pull request read back the wrong branch pair or state');
+        }
+        const readBody = typeof read.body === 'string' ? read.body : '';
+        if (CLOSING_KEYWORD.test(readBody)) {
+            fail('the created implementation pull request read back with a GitHub issue-closing keyword');
+        }
+        for (const issue of issues) {
+            if (!readBody.includes(`Refs #${String(issue)}`)) {
+                fail(`the created pull request read back without "Refs #${String(issue)}"`);
+            }
+        }
+        const readUrl = typeof read.url === 'string' && read.url !== '' ? read.url : url;
+        return { number, url: readUrl };
+    };
     const existing = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--head', branch, '--json', 'number'], {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -869,6 +1199,37 @@ export async function openImplementationPullRequest(input) {
     }
     const existingList = parseJson(existing.stdout, 'gh pr list');
     if (Array.isArray(existingList) && existingList.length > 0) {
+        const listed = existingList.find((entry) => isRecord(entry) && typeof entry.number === 'number');
+        const number = isRecord(listed) && typeof listed.number === 'number' ? listed.number : undefined;
+        // A create whose read-back was lost is not a second pull request: this
+        // run's journaled intent for the same tuple is confirmed by reading the one
+        // that exists, so an interrupted publication is reconciled, not blocked.
+        const attempt = typeof number === 'number'
+            ? await pendingPublication(input.root, {
+                runId,
+                slot,
+                destination,
+                revision: baseHead,
+                branch,
+                change,
+            })
+            : undefined;
+        if (typeof number === 'number' && attempt !== undefined) {
+            const recovered = await readBack(number, '');
+            await confirmPublication(input.root, {
+                runId,
+                attempt,
+                slot,
+                destination,
+                revision: baseHead,
+                branch,
+                change,
+                number,
+                url: recovered.url,
+                issues,
+            });
+            return { number, url: recovered.url, branch, head: baseHead, issues };
+        }
         fail(`an implementation pull request already exists for ${branch}; one pull request per change`);
     }
     const pushUrl = await appPushUrl(input);
@@ -907,9 +1268,21 @@ export async function openImplementationPullRequest(input) {
             typeof assigned.key !== 'string') {
             fail(`the lane assignment of "${change}" is unreadable; dispatch the change again`);
         }
+        const reviewId = `${change}/${String(assigned.lane)}@${reviewAt}`;
+        // A retry of this same publication resumes the review it already consumed
+        // for this exact assignment instead of refusing its own earlier write.
+        if (await reviewConsumedFor({
+            root: input.root,
+            runId,
+            reviewId,
+            assignment: assigned.key,
+            coverage: covered,
+        })) {
+            continue;
+        }
         const consumed = await consumeReviewEvidence(input.root, {
             runId,
-            reviewId: `${change}/${String(assigned.lane)}@${reviewAt}`,
+            reviewId,
             assignment: assigned.key,
             coverage: covered,
             result: 'PASS',
@@ -918,23 +1291,42 @@ export async function openImplementationPullRequest(input) {
             fail(`the task review of "${change}" cannot complete this assignment: ${consumed.detail}`);
         }
     }
+    // The branch push is one publication of the exact revision read above: a
+    // confirmed tuple is never pushed again, and a retry resumes its intent.
+    const branchPublication = {
+        slot: `implementation-branch/${change}`,
+        destination: `branch/implementation/${change}`,
+        revision: baseHead,
+        branch,
+        change,
+    };
     const beforePush = await checkoutRefusal({
         root: input.root,
         runId,
         git: input.git,
-        action: 'implementation pull request',
+        job: PUBLICATION_JOB,
+        action: 'implementation branch push',
         expectedBranch: branch,
-        ...(input.now === undefined ? {} : { now: input.now }),
+        expectedRevision: baseHead,
+        clock: input.clock,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (beforePush !== undefined)
         fail(beforePush);
-    const pushed = await input.git.run('git', ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`], {
-        ...options,
-        env: pushEnvironment(input.token),
-    });
-    if (pushed.exitCode !== 0) {
-        fail(`the implementation branch could not be pushed: ${firstLine(pushed.stderr)}`);
+    const branchClaim = await beginPublication(input.root, { runId, ...branchPublication });
+    if (branchClaim.state === 'attempted') {
+        const pushed = await input.git.run('git', ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`], {
+            ...options,
+            env: pushEnvironment(input.token),
+        });
+        if (pushed.exitCode !== 0) {
+            fail(`the implementation branch could not be pushed: ${firstLine(pushed.stderr)}`);
+        }
+        await confirmPublication(input.root, {
+            runId,
+            attempt: branchClaim.attempt,
+            ...branchPublication,
+        });
     }
     const refs = issues.map((issue) => `Refs #${String(issue)}`).join('\n');
     const pullRequestBody = body === '' ? `${refs}\n` : `${body}\n\n${refs}\n`;
@@ -942,13 +1334,26 @@ export async function openImplementationPullRequest(input) {
         root: input.root,
         runId,
         git: input.git,
+        job: PUBLICATION_JOB,
         action: 'implementation pull request',
         expectedBranch: branch,
-        ...(input.now === undefined ? {} : { now: input.now }),
+        expectedRevision: baseHead,
+        clock: input.clock,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (beforeCreate !== undefined)
         fail(beforeCreate);
+    const prClaim = await beginPublication(input.root, {
+        runId,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+        change,
+    });
+    if (prClaim.state === 'confirmed') {
+        return openedFromPublication(prClaim.entry, branch, baseHead);
+    }
     const created = await input.gh.run('gh', [
         'pr',
         'create',
@@ -971,45 +1376,43 @@ export async function openImplementationPullRequest(input) {
         fail(`the implementation pull request could not be created: ${firstLine(created.stderr)}`);
     }
     const number = pullRequestNumber(created.stdout);
-    const viewed = await input.gh.run('gh', ['pr', 'view', String(number), '--json', 'number,headRefName,baseRefName,body,state'], {
-        cwd: input.root,
-        env: appTokenEnv(input.token),
+    const recovered = await readBack(number, created.stdout.trim());
+    // The read-back confirmed the tuple: the publication is recorded as
+    // confirmed under the attempt its intent opened.
+    await confirmPublication(input.root, {
+        runId,
+        attempt: prClaim.attempt,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+        change,
+        number,
+        url: recovered.url,
+        issues,
+    });
+    return { number, url: recovered.url, branch, head: baseHead, issues };
+}
+/** The lock's verdict reason, or undefined when this run still owns the checkout. */
+async function lockRefusal(input, action, expected) {
+    return checkoutRefusal({
+        root: input.root,
+        runId: input.runId,
+        git: input.git,
+        ...(input.job === undefined ? {} : { job: input.job }),
+        action,
+        ...(expected?.branch === undefined ? {} : { expectedBranch: expected.branch }),
+        ...(expected?.revision === undefined ? {} : { expectedRevision: expected.revision }),
+        // shortcut: the monitor shares this path and supplies only a pinned time;
+        // the implementation tool always passes its live clock.
+        clock: input.clock ?? (() => input.now ?? Date.now()),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if (viewed.exitCode !== 0) {
-        fail(`the created implementation pull request could not be read back: ${firstLine(viewed.stderr)}`);
-    }
-    const read = parseJson(viewed.stdout, 'gh pr view');
-    if (!isRecord(read) || read.number !== number) {
-        fail('the created implementation pull request read back another number');
-    }
-    if (read.headRefName !== branch || read.baseRefName !== TARGET_BRANCH || read.state !== 'OPEN') {
-        fail('the created implementation pull request read back the wrong branch pair or state');
-    }
-    const readBody = typeof read.body === 'string' ? read.body : '';
-    if (CLOSING_KEYWORD.test(readBody)) {
-        fail('the created implementation pull request read back with a GitHub issue-closing keyword');
-    }
-    for (const issue of issues) {
-        if (!readBody.includes(`Refs #${String(issue)}`)) {
-            fail(`the created pull request read back without "Refs #${String(issue)}"`);
-        }
-    }
-    const head = await input.git.run('git', ['rev-parse', 'HEAD'], options);
-    return {
-        number,
-        url: created.stdout.trim(),
-        branch,
-        head: head.stdout.trim(),
-        issues,
-    };
 }
 async function requireLock(input) {
-    const now = input.now ?? Date.now();
-    const lock = await readCheckoutLock(input.root);
-    if (lock === undefined || lock.runId !== input.runId || lock.expiresAt <= now) {
-        fail('acquire the checkout lock with backlog_lock for this run before the archive work; no live lock of this run was found');
-    }
+    const refused = await lockRefusal(input, 'archive work');
+    if (refused !== undefined)
+        fail(refused);
 }
 function archivePreparationFile(root, pullRequest) {
     return join(stateDirectory(root), 'archives', `${String(pullRequest)}.json`);
@@ -1039,6 +1442,11 @@ async function requireIntegrationPass(input) {
 }
 async function checkoutImplementationBranch(input) {
     const branch = implementationBranch(input.change);
+    // The switch moves HEAD: the lock and its owner are verified immediately
+    // before it, never from a reading taken when the stage started.
+    const refused = await lockRefusal(input, 'archive checkout');
+    if (refused !== undefined)
+        fail(refused);
     const switched = await input.git.run('git', ['switch', branch], {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -1269,6 +1677,14 @@ export async function commitArchive(input) {
             reason: 'the archive left changes outside openspec/changes and openspec/specs; nothing was committed',
         };
     }
+    // The index and the commit are written only while this run still owns the
+    // checkout on the owner-approved H1 the archive is made on.
+    const beforeCommit = await lockRefusal(input, 'archive commit', {
+        branch,
+        revision: input.h1,
+    });
+    if (beforeCommit !== undefined)
+        return { ok: false, reason: beforeCommit };
     const staged = await input.git.run('git', ['add', '-A', 'openspec/changes', 'openspec/specs'], {
         cwd: input.root,
     });
@@ -1285,16 +1701,36 @@ export async function commitArchive(input) {
             reason: 'the archive commit did not produce a new head; nothing was pushed',
         };
     }
-    const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], {
-        cwd: input.root,
-        env: pushEnvironment(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
-    if (pushed.exitCode !== 0) {
-        return {
-            ok: false,
-            reason: `the archive commit could not be pushed: ${firstLine(pushed.stderr)}`,
-        };
+    // The push publishes H2 under one journal tuple: the intent is recorded
+    // before the external action, and a confirmed tuple is never pushed again.
+    const publication = {
+        slot: `archive/${String(input.pullRequest)}`,
+        destination: `branch/archive/${input.change}`,
+        revision: h2,
+        branch,
+        change: input.change,
+    };
+    const beforePush = await lockRefusal(input, 'archive push', { branch, revision: h2 });
+    if (beforePush !== undefined)
+        return { ok: false, reason: beforePush };
+    const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication });
+    if (pushedClaim.state === 'attempted') {
+        const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], {
+            cwd: input.root,
+            env: pushEnvironment(input.token),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (pushed.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the archive commit could not be pushed: ${firstLine(pushed.stderr)}`,
+            };
+        }
+        await confirmPublication(input.root, {
+            runId: input.runId,
+            attempt: pushedClaim.attempt,
+            ...publication,
+        });
     }
     const record = {
         change: input.change,
@@ -1337,6 +1773,15 @@ export async function unarchiveChange(input) {
     if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
         return { ok: false, reason: `the checkout is not on ${branch}; nothing was restored` };
     }
+    // The restore edits the index and commits relative to the head it starts on:
+    // read it once and re-verify that same revision before every write.
+    const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root });
+    if (headRead.exitCode !== 0)
+        return { ok: false, reason: firstLine(headRead.stderr) };
+    const baseHead = headRead.stdout.trim();
+    if (!COMMIT.test(baseHead)) {
+        return { ok: false, reason: 'the checkout carries no readable head; nothing was restored' };
+    }
     const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === input.change);
     if (archived.length !== 1 || archived[0] === undefined) {
         return {
@@ -1344,6 +1789,9 @@ export async function unarchiveChange(input) {
             reason: `the archive directory does not name exactly one "${input.change}" archive`,
         };
     }
+    const beforeMove = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
+    if (beforeMove !== undefined)
+        return { ok: false, reason: beforeMove };
     const moved = await input.git.run('git', ['mv', repositoryPath(`archive/${archived[0]}`), repositoryPath(input.change)], { cwd: input.root });
     if (moved.exitCode !== 0)
         return { ok: false, reason: firstLine(moved.stderr) };
@@ -1359,6 +1807,9 @@ export async function unarchiveChange(input) {
     }
     if (diff.stdout.trim() !== '') {
         const patch = join(input.root, '.dsh', 'backlog', `unarchive-${String(input.pullRequest)}.patch`);
+        const beforeApply = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
+        if (beforeApply !== undefined)
+            return { ok: false, reason: beforeApply };
         await writeFile(patch, diff.stdout, 'utf8');
         const applied = await input.git.run('git', ['apply', '--reverse', '--index', patch], {
             cwd: input.root,
@@ -1371,21 +1822,44 @@ export async function unarchiveChange(input) {
             };
         }
     }
+    const beforeCommit = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
+    if (beforeCommit !== undefined)
+        return { ok: false, reason: beforeCommit };
     const committed = await input.git.run('git', ['commit', '-m', `fix(openspec): restore ${input.change} after the owner remark`], { cwd: input.root });
     if (committed.exitCode !== 0)
         return { ok: false, reason: firstLine(committed.stderr) };
     const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root });
     const restored = head.stdout.trim();
-    const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], {
-        cwd: input.root,
-        env: pushEnvironment(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
-    if (pushed.exitCode !== 0) {
-        return {
-            ok: false,
-            reason: `the restored head could not be pushed: ${firstLine(pushed.stderr)}`,
-        };
+    // The restored head is one publication of this remark: intent before the
+    // push, confirmation after it, and a confirmed tuple is never pushed again.
+    const publication = {
+        slot: `unarchive/${String(input.pullRequest)}`,
+        destination: `branch/unarchive/${input.change}`,
+        revision: restored,
+        branch,
+        change: input.change,
+    };
+    const beforePush = await lockRefusal(input, 'unarchive push', { branch, revision: restored });
+    if (beforePush !== undefined)
+        return { ok: false, reason: beforePush };
+    const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication });
+    if (pushedClaim.state === 'attempted') {
+        const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], {
+            cwd: input.root,
+            env: pushEnvironment(input.token),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (pushed.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the restored head could not be pushed: ${firstLine(pushed.stderr)}`,
+            };
+        }
+        await confirmPublication(input.root, {
+            runId: input.runId,
+            attempt: pushedClaim.attempt,
+            ...publication,
+        });
     }
     await writeMonitorRecord(input.root, input.pullRequest, {
         ...monitor,
@@ -1675,17 +2149,51 @@ export async function openReleasePullRequest(input) {
             reason: 'the release pull request needs the run that holds the checkout lock',
         };
     }
-    const releaseRefusal = () => checkoutRefusal({
+    const branch = `${RELEASE_PREFIX}${input.version}`;
+    const releaseRefusal = (expected) => checkoutRefusal({
         root: input.root,
         runId,
         git: input.git,
+        job: PUBLICATION_JOB,
         action: 'release pull request',
-        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(expected === undefined
+            ? {}
+            : { expectedBranch: expected.branch, expectedRevision: expected.revision }),
+        clock: input.clock,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     const refused = await releaseRefusal();
     if (refused !== undefined)
         return { ok: false, reason: refused };
+    // The release head the operation publishes is read once here and verified
+    // again before each external write, never re-read at the write itself.
+    const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root });
+    if (headRead.exitCode !== 0)
+        return { ok: false, reason: firstLine(headRead.stderr) };
+    const baseHead = headRead.stdout.trim();
+    if (!COMMIT.test(baseHead)) {
+        return { ok: false, reason: 'the release branch carries no commit to publish' };
+    }
+    const slot = `release-pr/${input.version}`;
+    const destination = `pr/release/${input.version}`;
+    const confirmed = await recordedPublication(input.root, {
+        runId,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+    });
+    if (confirmed !== undefined) {
+        // A confirmed tuple never sends the external action again.
+        const number = confirmed.data?.['number'];
+        if (typeof number !== 'number') {
+            return {
+                ok: false,
+                reason: `the confirmed publication of "${destination}" at ${baseHead} carries no pull request number; inspect the journal`,
+            };
+        }
+        return { ok: true, number };
+    }
     // Publish only a decision that is still current: a merge landing after the
     // caller's plan can turn open into stop (a removed requirement) or none.
     const plan = await planRelease(input);
@@ -1701,7 +2209,6 @@ export async function openReleasePullRequest(input) {
     if (status.stdout.trim() !== '') {
         return { ok: false, reason: 'the release branch has uncommitted files; commit them first' };
     }
-    const branch = `${RELEASE_PREFIX}${input.version}`;
     const open = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'], { cwd: input.root, env: appTokenEnv(input.token) });
     const openList = parseJson(open.stdout, 'gh pr list');
     if (Array.isArray(openList) &&
@@ -1710,20 +2217,53 @@ export async function openReleasePullRequest(input) {
             entry.headRefName.startsWith(RELEASE_PREFIX))) {
         return { ok: false, reason: 'a release pull request is already open; one release per batch' };
     }
-    const beforePush = await releaseRefusal();
+    // The release branch push is one publication of the head read above: the
+    // intent is journaled before it, and a confirmed tuple is never pushed again.
+    const publication = {
+        slot: `release/${input.version}`,
+        destination: `branch/release/${input.version}`,
+        revision: baseHead,
+        branch,
+    };
+    const beforePush = await releaseRefusal({ branch, revision: baseHead });
     if (beforePush !== undefined)
         return { ok: false, reason: beforePush };
-    const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], { cwd: input.root, env: pushEnvironment(input.token) });
-    if (pushed.exitCode !== 0) {
-        return {
-            ok: false,
-            reason: `the release branch could not be pushed: ${firstLine(pushed.stderr)}`,
-        };
+    const pushedClaim = await beginPublication(input.root, { runId, ...publication });
+    if (pushedClaim.state === 'attempted') {
+        const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], { cwd: input.root, env: pushEnvironment(input.token) });
+        if (pushed.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the release branch could not be pushed: ${firstLine(pushed.stderr)}`,
+            };
+        }
+        await confirmPublication(input.root, {
+            runId,
+            attempt: pushedClaim.attempt,
+            ...publication,
+        });
     }
     const title = `Release v${input.version}`;
-    const beforeCreate = await releaseRefusal();
+    const beforeCreate = await releaseRefusal({ branch, revision: baseHead });
     if (beforeCreate !== undefined)
         return { ok: false, reason: beforeCreate };
+    const prClaim = await beginPublication(input.root, {
+        runId,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+    });
+    if (prClaim.state === 'confirmed') {
+        const recorded = prClaim.entry.data?.['number'];
+        if (typeof recorded !== 'number') {
+            return {
+                ok: false,
+                reason: `the confirmed publication of "${destination}" at ${baseHead} carries no pull request number; inspect the journal`,
+            };
+        }
+        return { ok: true, number: recorded };
+    }
     const created = await input.gh.run('gh', [
         'pr',
         'create',
@@ -1744,7 +2284,17 @@ export async function openReleasePullRequest(input) {
             reason: `the release pull request could not be created: ${firstLine(created.stderr)}`,
         };
     }
-    return { ok: true, number: pullRequestNumber(created.stdout) };
+    const number = pullRequestNumber(created.stdout);
+    await confirmPublication(input.root, {
+        runId,
+        attempt: prClaim.attempt,
+        slot,
+        destination,
+        revision: baseHead,
+        branch,
+        number,
+    });
+    return { ok: true, number };
 }
 const OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
@@ -1752,6 +2302,17 @@ const OUTPUT = {
         { type: 'text', text: JSON.stringify(value, null, 2) },
     ],
 };
+/** Every action that writes state, refs, commits, or an external publication. */
+const MUTATING_ACTIONS = new Set([
+    'select',
+    'plan',
+    'dispatch',
+    'open',
+    'open-release',
+    'archive-prepare',
+    'archive-commit',
+    'unarchive',
+]);
 function requireReceipts(deps) {
     const receipts = deps.receipts();
     if (receipts === undefined) {
@@ -1831,6 +2392,10 @@ export function buildImplementationTool(deps) {
                 throw new Error('backlog implementation: arguments must be an object');
             const action = typeof args.action === 'string' ? args.action : '';
             const root = deps.resolveRoot(exec);
+            // Every mutating action runs only in the automation checkout the
+            // bootstrap recorded; the owner's main checkout is never a job workspace.
+            if (MUTATING_ACTIONS.has(action))
+                await requireTaskBinding(root);
             const config = readConfig(root);
             const signal = exec.signal;
             const token = () => deps.token(root, signal);
@@ -1838,6 +2403,17 @@ export function buildImplementationTool(deps) {
                 const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
                 if (runId === '')
                     throw new Error('backlog implementation: select needs the runId that holds the checkout lock');
+                // An interrupted publication of the previous run is reconciled with the
+                // tracker before this selection writes: the expired lease is released
+                // only once its external outcome is readable.
+                await reconcileExpiredPublications({
+                    root,
+                    git: deps.git,
+                    gh: deps.gh,
+                    token,
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
+                    ...(signal === undefined ? {} : { signal }),
+                });
                 return selectEligibleChanges({
                     root,
                     config,
@@ -1848,6 +2424,7 @@ export function buildImplementationTool(deps) {
                     receipts: requireReceipts(deps),
                     runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
             }
@@ -1865,6 +2442,7 @@ export function buildImplementationTool(deps) {
                     receipts: requireReceipts(deps),
                     runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
                 const job = config.jobs.find((entry) => entry.id === 'implementation');
@@ -1893,6 +2471,7 @@ export function buildImplementationTool(deps) {
                     runId,
                     receipts: requireReceipts(deps),
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
                 return {
@@ -1914,6 +2493,16 @@ export function buildImplementationTool(deps) {
                 if (runId === '') {
                     throw new Error('backlog implementation: open needs the runId that holds the checkout lock');
                 }
+                // A create whose confirmation was lost is reconciled before this run
+                // publishes again; an unconfirmed intent is resumed, never duplicated.
+                await reconcileExpiredPublications({
+                    root,
+                    git: deps.git,
+                    gh: deps.gh,
+                    token,
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
+                    ...(signal === undefined ? {} : { signal }),
+                });
                 return openImplementationPullRequest({
                     root,
                     config,
@@ -1925,6 +2514,7 @@ export function buildImplementationTool(deps) {
                     reviews: requireReviews(deps),
                     runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(typeof args.body === 'string' ? { body: args.body } : {}),
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -1967,6 +2557,7 @@ export function buildImplementationTool(deps) {
                     token: await token(),
                     runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
             }
@@ -1987,9 +2578,11 @@ export function buildImplementationTool(deps) {
                     gh: deps.gh,
                     receipts: requireReceipts(deps),
                     runId,
+                    job: PUBLICATION_JOB,
                     token: await token(),
                     ...(action === 'unarchive' ? {} : { reviews: requireReviews(deps) }),
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 };
                 if (action === 'archive-prepare')
