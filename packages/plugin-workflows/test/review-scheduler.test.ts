@@ -36,7 +36,14 @@ import {
   settled,
   settledFromRecords,
 } from '../src/host/review-status.ts'
-import { createRun, type ReviewPhases, type WorkflowRun } from '../src/host/runs.ts'
+import {
+  createRun,
+  mergeReviewPhases,
+  type ReviewPhases,
+  resetReviewActivation,
+  stampReviewPhase,
+  type WorkflowRun,
+} from '../src/host/runs.ts'
 import { sectionRecordId } from '../src/host/tasks.ts'
 
 /** A test-only OS-lock fault on one approval path; `undefined` passes through. */
@@ -1097,6 +1104,93 @@ it('retries a transient review start before settling', async () => {
   ) as Record<string, unknown>
   expect(record.attempts).toBe(2)
   scheduler.dispose()
+})
+
+it('keeps each retry attempt’s own activation and settlement facts', async () => {
+  const scenario = async (
+    confirmSecond: boolean,
+  ): Promise<{
+    readonly activations: readonly (number | undefined)[]
+    readonly stored: WorkflowRun
+  }> => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    let calls = 0
+    const activations: (number | undefined)[] = []
+    let stored = runFor(def)
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 2,
+        maxAttempts: 2,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      {
+        persistRun: async (_workspace, run) => {
+          stored = {
+            ...run,
+            steps: run.steps.map((step) => {
+              const before = stored.steps.find((entry) => entry.id === step.id)
+              const phases = mergeReviewPhases(before?.phases, step.phases)
+              return phases === undefined ? step : { ...step, phases }
+            }),
+          }
+          return stored
+        },
+        discardSnapshot: async () => undefined,
+        persistReviewPhases: async (_workspace, _runId, stepId, phases) => {
+          if (phases.activationAt !== undefined) activations.push(phases.activationAt)
+          stored = stampReviewPhase(stored, stepId, phases)
+        },
+        resetReviewActivation: async (_workspace, _runId, stepId) => {
+          stored = resetReviewActivation(stored, stepId)
+        },
+      },
+    )
+    const runner = {
+      run: async () => {
+        calls += 1
+        if (calls === 1) throw new Error('active child limit reached')
+        return { childId: 'child-2', completed: true, text: fencedPASS(digest) }
+      },
+      awaitStart: async () => (calls === 1 ? 100 : confirmSecond ? 200 : undefined),
+    }
+    const run = runFor(def)
+    await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: {
+        run,
+        definition: def,
+        step: def.steps[0] as Definition['steps'][number],
+        reviewer: reviewers(),
+        runner,
+        context: { workspace: root, values: { name: 'auth' } },
+        change: 'auth',
+        prepared: { specDigest: digest },
+        timeoutMs: 5_000,
+        session: 'session-1',
+      },
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => stored.steps[0]?.state === 'done')
+    scheduler.dispose()
+    return { activations, stored }
+  }
+  // The verdict attempt's own confirmation replaces the failed attempt's.
+  const confirmed = await scenario(true)
+  expect(confirmed.activations).toEqual([100, 200])
+  expect(confirmed.stored.steps[0]?.phases?.activationAt).toBe(200)
+  expect(confirmed.stored.steps[0]?.phases?.verdictAt).toBeTypeOf('number')
+  // A retry without confirmation cannot inherit the superseded attempt's.
+  const unconfirmed = await scenario(false)
+  expect(unconfirmed.activations).toEqual([100])
+  expect(unconfirmed.stored.steps[0]?.phases?.activationAt).toBeUndefined()
 })
 
 it('hands a diagnostic-less reviewer stop to the configured fallback', async () => {
