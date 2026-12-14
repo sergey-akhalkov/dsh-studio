@@ -1,0 +1,1442 @@
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { CommandRunner } from '../src/host/command.ts'
+import { type BacklogConfig, DEFAULT_LABELS } from '../src/host/config.ts'
+import {
+  buildDependencyTool,
+  type CheckedRow,
+  type DependencySeams,
+  dependencyReportFile,
+} from '../src/host/dependency.ts'
+import { acquireCheckoutLock, acquireLease } from '../src/host/state.ts'
+
+const NOW = Date.parse('2026-11-28T12:00:00.000Z')
+const JOB = 'dependency-update'
+const SHA = 'a'.repeat(40)
+const OTHER_SHA = 'b'.repeat(40)
+
+const INVENTORY = 'packages/plugin-dependencies/dependencies.yml'
+const INVENTORY_MODULE = 'packages/plugin-dependencies/src/host/inventory.generated.ts'
+
+const HINDSIGHT_MANIFEST = 'packages/plugin-hindsight/package.json'
+const MCP_MANIFEST = 'packages/plugin-mcp-lazy/package.json'
+const WORKFLOWS_MANIFEST = 'packages/plugin-workflows/package.json'
+const CODEX_MANIFEST = 'packages/plugin-codex-subagent/package.json'
+const CODEX_NOTICE = 'packages/plugin-codex-subagent/NOTICE'
+const DEFAULTS = 'packages/setup/defaults.yml'
+const ROOT_MANIFEST = 'package.json'
+
+const CONFIG: BacklogConfig = {
+  tracker: 'github',
+  checkoutPath: '/automation',
+  app: { appId: '', installationId: '', privateKeySecret: '' },
+  labels: DEFAULT_LABELS,
+  jobs: [],
+}
+
+const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
+
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+})
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dep-'))
+  roots.push(root)
+  return root
+}
+
+/** One inventory row in a test checkout. */
+interface FixtureRow {
+  readonly id: string
+  readonly shape: string
+  readonly pinned: string | null
+  readonly range?: string
+  readonly bundled?: readonly { readonly package: string; readonly version: string }[]
+}
+
+/** One row's procedure expectations. */
+interface RowCase {
+  readonly id: string
+  readonly current: string
+  readonly target: string
+  readonly range?: string
+  readonly fixtures: Readonly<Record<string, string>>
+  readonly changed: readonly string[]
+  readonly steps: readonly string[]
+  readonly extras?: readonly FixtureRow[]
+}
+
+/** The shared upstream-and-Hindsight manifest fixture. */
+function hindsightManifest(withFflate = true): string {
+  return `${JSON.stringify(
+    {
+      name: '@dsh-studio/plugin-hindsight',
+      dependencies: {
+        '@vectorize-io/hindsight-coding-agents': '0.8.2',
+        ...(withFflate ? { fflate: '0.8.3' } : {}),
+      },
+    },
+    null,
+    2,
+  )}\n`
+}
+
+const CODEX_MANIFEST_TEXT = `${JSON.stringify(
+  {
+    name: '@dsh-studio/plugin-codex-subagent',
+    dependencies: {
+      '@deepseek-ai/schemastery': '~3.18.5',
+      '@openai/codex': '0.177.3',
+    },
+  },
+  null,
+  2,
+)}\n`
+
+const CODEX_NOTICE_TEXT = [
+  '# NOTICE',
+  '',
+  'The package declares the pinned npm release `@openai/codex` `0.177.3`',
+  '(Apache-2.0, Copyright OpenAI) as a runtime dependency.',
+  '',
+].join('\n')
+
+const DEFAULTS_TEXT = [
+  '    servers:',
+  '      dsh-studio-mcp-lazy:',
+  '        args:',
+  '          - run',
+  '          - --from',
+  '          - serena-agent==1.7.0',
+  '          - serena',
+  '',
+].join('\n')
+
+const ROOT_MANIFEST_TEXT = `${JSON.stringify(
+  {
+    name: 'dsh-studio',
+    packageManager: 'pnpm@11.28.5',
+    engines: { pnpm: '>=11.28.5 <12' },
+  },
+  null,
+  2,
+)}\n`
+
+const MANIFEST_STEPS = ['pnpm install', 'pnpm build', 'pnpm gen', 'pnpm validate:repo']
+const CODEX_FORK: FixtureRow = {
+  id: 'codex-fork',
+  shape: 'fork',
+  pinned: '0.2.1-rc.3',
+  bundled: [{ package: '@openai/codex', version: '0.177.3' }],
+}
+
+const ROW_CASES: readonly RowCase[] = [
+  {
+    id: 'hindsight-package',
+    current: '0.8.2',
+    target: '0.8.4',
+    fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+    changed: [HINDSIGHT_MANIFEST, INVENTORY],
+    steps: MANIFEST_STEPS,
+  },
+  {
+    id: 'fflate',
+    current: '0.8.3',
+    target: '0.8.5',
+    fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+    changed: [HINDSIGHT_MANIFEST, INVENTORY],
+    steps: MANIFEST_STEPS,
+  },
+  {
+    id: 'mcp-client',
+    current: '2.2.0',
+    target: '2.3.0',
+    fixtures: {
+      [MCP_MANIFEST]: `${JSON.stringify(
+        {
+          name: '@dsh-studio/plugin-mcp-lazy',
+          dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+        },
+        null,
+        2,
+      )}\n`,
+    },
+    changed: [MCP_MANIFEST, INVENTORY],
+    steps: MANIFEST_STEPS,
+  },
+  {
+    id: 'yaml',
+    current: '2.9.1',
+    target: '2.10.0',
+    fixtures: {
+      [WORKFLOWS_MANIFEST]: `${JSON.stringify(
+        { name: '@dsh-studio/plugin-workflows', dependencies: { yaml: '2.9.1' } },
+        null,
+        2,
+      )}\n`,
+    },
+    changed: [WORKFLOWS_MANIFEST, INVENTORY],
+    steps: MANIFEST_STEPS,
+  },
+  {
+    id: 'schemastery',
+    current: '3.18.5',
+    target: '3.19.0',
+    range: '~3.18.5',
+    fixtures: { [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT },
+    changed: [CODEX_MANIFEST, INVENTORY],
+    steps: MANIFEST_STEPS,
+  },
+  {
+    id: 'openai-codex',
+    current: '0.177.3',
+    target: '0.178.0',
+    fixtures: { [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT, [CODEX_NOTICE]: CODEX_NOTICE_TEXT },
+    changed: [CODEX_MANIFEST, CODEX_NOTICE, INVENTORY],
+    steps: MANIFEST_STEPS,
+    extras: [CODEX_FORK],
+  },
+  {
+    id: 'serena-agent',
+    current: '1.7.0',
+    target: '1.8.0',
+    fixtures: { [DEFAULTS]: DEFAULTS_TEXT },
+    changed: [DEFAULTS, INVENTORY],
+    steps: ['pnpm gen', 'pnpm validate:repo'],
+  },
+  {
+    id: 'pnpm',
+    current: '11.28.5',
+    target: '11.28.6',
+    fixtures: { [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT },
+    changed: [ROOT_MANIFEST, INVENTORY],
+    steps: ['pnpm install', 'pnpm validate:repo'],
+  },
+]
+
+/** The inventory module the checkout carries, in its generated form. */
+function inventoryModule(rows: readonly FixtureRow[]): string {
+  const document = {
+    version: 1,
+    prerequisiteCoverage: [],
+    exclusions: { build: [], host: [] },
+    rows: rows.map((row) => ({
+      id: row.id,
+      name: row.id,
+      usedBy: 'test',
+      group: 'bundled',
+      shape: row.shape,
+      pinned: row.pinned,
+      ...(row.range === undefined ? {} : { range: row.range }),
+      source: { kind: 'npm', package: row.id },
+      owner: { document: INVENTORY, field: 'pinned' },
+      update: { class: 'edit', command: `edit ${row.id} {target}`, followUp: [] },
+      risk: 'test',
+      ...(row.bundled === undefined
+        ? {}
+        : {
+            fork: {
+              upstream: '@deepseek-ai/dsh-subagent-codex',
+              notice: CODEX_NOTICE,
+              bundled: row.bundled,
+            },
+          }),
+    })),
+  }
+  return [
+    '// Generated from dependencies.yml by scripts/generate.ts; do not edit.',
+    "import type { Inventory } from './inventory.js'",
+    '',
+    `export const INVENTORY: Inventory = ${JSON.stringify(document, null, 2)}`,
+    '',
+  ].join('\n')
+}
+
+/** The inventory's owning document, with one block per row. */
+function inventoryYaml(rows: readonly FixtureRow[]): string {
+  const blocks = rows.map((row) => {
+    const lines = [`  - id: ${row.id}`, `    shape: ${row.shape}`]
+    if (row.pinned !== null) lines.push(`    pinned: ${row.pinned}`)
+    if (row.range !== undefined) lines.push(`    range: "${row.range}"`)
+    if (row.bundled !== undefined) {
+      lines.push('    fork:', '      bundled:')
+      for (const entry of row.bundled) {
+        lines.push(`        - package: "${entry.package}"`, `          version: ${entry.version}`)
+      }
+    }
+    return lines.join('\n')
+  })
+  return `version: 1\n\nrows:\n${blocks.join('\n')}\n`
+}
+
+async function writeCheckout(
+  root: string,
+  input: {
+    readonly fixtures: Readonly<Record<string, string>>
+    readonly rows: readonly FixtureRow[]
+  },
+): Promise<void> {
+  for (const [path, text] of Object.entries(input.fixtures)) {
+    const target = join(root, path)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, text, 'utf8')
+  }
+  await mkdir(dirname(join(root, INVENTORY_MODULE)), { recursive: true })
+  await writeFile(join(root, INVENTORY_MODULE), inventoryModule(input.rows), 'utf8')
+  await writeFile(join(root, INVENTORY), inventoryYaml(input.rows), 'utf8')
+}
+
+/** The harness's stubbed seams and the calls they recorded. */
+interface Harness {
+  readonly seams: DependencySeams
+  readonly calls: string[]
+  readonly ghCalls: (readonly string[])[]
+  readonly checkCalls: unknown[]
+}
+
+interface HarnessOptions {
+  readonly rows: readonly CheckedRow[]
+  readonly branch?: string
+  readonly heads?: readonly string[]
+  readonly exits?: Readonly<Record<string, number>>
+  readonly pullRequests?: readonly { readonly number: number; readonly headRefName: string }[]
+  readonly now?: () => number
+}
+
+function harness(root: string, options: HarnessOptions): Harness {
+  const calls: string[] = []
+  const ghCalls: (readonly string[])[] = []
+  const checkCalls: unknown[] = []
+  const heads = options.heads ?? [SHA]
+  let headIndex = 0
+  const now = options.now ?? (() => NOW)
+  const git: CommandRunner = {
+    run(_command, args) {
+      if (args[1] === '--abbrev-ref') {
+        return Promise.resolve({ exitCode: 0, stdout: `${options.branch ?? 'main'}\n`, stderr: '' })
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        const sha = heads[Math.min(headIndex, heads.length - 1)] ?? SHA
+        headIndex += 1
+        return Promise.resolve({ exitCode: 0, stdout: `${sha}\n`, stderr: '' })
+      }
+      return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unexpected git command' })
+    },
+  }
+  const run: CommandRunner = {
+    run(command, args) {
+      const line = [command, ...args].join(' ')
+      calls.push(line)
+      const step = line.includes('validate:repo')
+        ? 'validate:repo'
+        : line.includes('install')
+          ? 'install'
+          : line.includes('build')
+            ? 'build'
+            : 'gen'
+      const exitCode = options.exits?.[step] ?? 0
+      return Promise.resolve({
+        exitCode,
+        stdout: exitCode === 0 ? '' : 'boom',
+        stderr: exitCode === 0 ? '' : 'boom',
+      })
+    },
+  }
+  const gh: CommandRunner = {
+    run(_command, args) {
+      ghCalls.push([...args])
+      return Promise.resolve({
+        exitCode: 0,
+        stdout: JSON.stringify(options.pullRequests ?? []),
+        stderr: '',
+      })
+    },
+  }
+  const seams: DependencySeams = {
+    resolveRoot: () => root,
+    readConfig: () => CONFIG,
+    git,
+    gh,
+    run,
+    check(input) {
+      checkCalls.push(input)
+      return Promise.resolve({
+        checkedAt: new Date(now()).toISOString(),
+        complete: true,
+        rows: options.rows,
+      })
+    },
+    now,
+  }
+  return { seams, calls, ghCalls, checkCalls }
+}
+
+function normalization(line: string): string {
+  const stripped = line.replaceAll('"', '')
+  return /pnpm .*$/u.exec(stripped)?.[0] ?? stripped
+}
+
+async function call(
+  tool: ToolDefinition,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return (await tool.execute(args, exec)) as Record<string, unknown>
+}
+
+/** Every checkout file except the run state. */
+async function snapshot(root: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>()
+  const walk = async (directory: string, prefix: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.name === '.dsh') continue
+      const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      if (entry.isDirectory()) await walk(join(directory, entry.name), path)
+      else files.set(path, await readFile(join(directory, entry.name), 'utf8'))
+    }
+  }
+  await walk(root, '')
+  return files
+}
+
+function changedFiles(before: Map<string, string>, after: Map<string, string>): string[] {
+  const changed: string[] = []
+  for (const [path, text] of after) if (before.get(path) !== text) changed.push(path)
+  for (const path of before.keys()) if (!after.has(path)) changed.push(path)
+  return changed.sort()
+}
+
+/** A valid assessment record. */
+function assessment(
+  row: string,
+  current: string,
+  target: string,
+  findings: readonly Record<string, unknown>[] = [],
+  sha = SHA,
+): Record<string, unknown> {
+  return {
+    row,
+    sha,
+    current,
+    target,
+    sources: ['https://example.test/releases'],
+    comparison: findings.length === 0 ? 'no-overlap' : 'findings',
+    ...(findings.length === 0 ? {} : { findings }),
+  }
+}
+
+function retired(capability = 'desktop computer use', change = 'remove-nuphus-mcp-plugin') {
+  return {
+    capability,
+    local: '@dsh-studio/plugin-nuphus-mcp',
+    decision: 'retire',
+    replacement: 'DSH Computer Use',
+    rationale: 'The target exposes the required desktop workflows through its own tool.',
+    change,
+  }
+}
+
+function retained(gap = 'the Windows-only screenshot crop', evidence = 'manual capture on 11') {
+  return {
+    capability: 'browser capture',
+    local: '@dsh-studio/plugin-nuphus-mcp',
+    decision: 'retain',
+    rationale: 'The target lacks one required workflow.',
+    gap,
+    evidence,
+  }
+}
+
+/** One checkout with a single selected row, ready for a procedure test. */
+async function checkoutFor(
+  testCase: RowCase,
+): Promise<{ root: string; harness: Harness; tool: ToolDefinition }> {
+  const root = await tempRoot()
+  const rows: FixtureRow[] = [
+    {
+      id: testCase.id,
+      shape: 'release',
+      pinned: testCase.current,
+      ...(testCase.range === undefined ? {} : { range: testCase.range }),
+    },
+    ...(testCase.extras ?? []),
+  ]
+  await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+  const checked: CheckedRow[] = [
+    {
+      id: testCase.id,
+      state: 'update',
+      current: testCase.current,
+      target: testCase.target,
+      latest: testCase.target,
+      detail: `Update ${testCase.current} to ${testCase.target}.`,
+      releaseAvailable: true,
+    },
+    ...(testCase.extras ?? []).map(
+      (extra): CheckedRow => ({
+        id: extra.id,
+        state: 'current',
+        current: extra.pinned,
+        target: null,
+        latest: null,
+        detail: 'The newest published release is not newer.',
+        releaseAvailable: true,
+      }),
+    ),
+  ]
+  const harnessed = harness(root, { rows: checked })
+  return { root, harness: harnessed, tool: buildDependencyTool(harnessed.seams) }
+}
+
+async function reportOf(root: string): Promise<ReportJson> {
+  return JSON.parse(await readFile(dependencyReportFile(root), 'utf8')) as ReportJson
+}
+
+/** The report fields the tests read. */
+interface ReportJson {
+  readonly sha: string
+  readonly completedAt?: string
+  readonly selected: readonly string[]
+  readonly rows: readonly { readonly id: string }[]
+  readonly skipped: readonly {
+    readonly id: string
+    readonly state: string
+    readonly reason: string
+  }[]
+  readonly assessments: readonly {
+    readonly row: string
+    readonly comparison: string
+    readonly sources: readonly string[]
+    readonly findings?: readonly { readonly capability: string; readonly decision: string }[]
+  }[]
+  readonly deferred: readonly {
+    readonly row: string
+    readonly plugin: string
+    readonly capability: string
+    readonly change?: string
+    readonly status: string
+    readonly deferredRows: readonly string[]
+    readonly migration: string
+    readonly verification: string
+    readonly nextAction: string
+  }[]
+  readonly procedures: readonly {
+    readonly row: string
+    readonly documents: readonly string[]
+    readonly commands: readonly string[]
+  }[]
+  readonly gates: readonly {
+    readonly command: string
+    readonly exitCode: number
+    readonly firstError?: string
+  }[]
+}
+
+describe('dependency check', () => {
+  it('records every row and selects only an admissible update', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        [HINDSIGHT_MANIFEST]: hindsightManifest(),
+        [WORKFLOWS_MANIFEST]: `${JSON.stringify(
+          { name: '@dsh-studio/plugin-workflows', dependencies: { yaml: '2.9.1' } },
+          null,
+          2,
+        )}\n`,
+      },
+      rows: [
+        { id: 'hindsight-package', shape: 'release', pinned: '0.8.2' },
+        { id: 'yaml', shape: 'release', pinned: '2.9.1' },
+        { id: 'mcp-client', shape: 'release', pinned: '2.2.0' },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'hindsight-package',
+          state: 'update',
+          current: '0.8.2',
+          target: '0.8.4',
+          latest: '0.8.4',
+          detail: 'Update 0.8.2 to 0.8.4.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'yaml',
+          state: 'current',
+          current: '2.9.1',
+          target: null,
+          latest: '2.9.1',
+          detail: 'The newest published release is not newer.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'mcp-client',
+          state: 'could-not-check',
+          current: '2.2.0',
+          target: null,
+          latest: null,
+          detail: 'Could not check MCP client SDK: the source is unreachable.',
+          releaseAvailable: false,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    const checked = await call(tool, { action: 'check', runId: 'run-1' })
+
+    expect(checked).toMatchObject({
+      ok: true,
+      action: 'check',
+      sha: SHA,
+      selected: [{ id: 'hindsight-package', current: '0.8.2', target: '0.8.4' }],
+    })
+    expect(checked.skipped).toEqual([
+      {
+        id: 'yaml',
+        state: 'current',
+        reason: 'The newest published release is not newer.',
+      },
+      {
+        id: 'mcp-client',
+        state: 'could-not-check',
+        reason: 'Could not check MCP client SDK: the source is unreachable.',
+      },
+    ])
+    // The shared check received the checkout's own inventory document.
+    expect(harnessed.checkCalls).toHaveLength(1)
+    expect(
+      (harnessed.checkCalls[0] as { inventory: { rows: { id: string }[] } }).inventory.rows.map(
+        (row) => row.id,
+      ),
+    ).toEqual(['hindsight-package', 'yaml', 'mcp-client'])
+
+    const report = await reportOf(root)
+    expect(report.rows.map((row) => row.id)).toEqual(['hindsight-package', 'yaml', 'mcp-client'])
+    expect(report.selected).toEqual(['hindsight-package'])
+    expect(report.sha).toBe(SHA)
+    expect(report.gates).toEqual([])
+  })
+
+  it('refuses a stale check when the checkout moves while the inventory is checked', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
+    })
+    const harnessed = harness(root, {
+      heads: [SHA, OTHER_SHA],
+      rows: [
+        {
+          id: 'hindsight-package',
+          state: 'update',
+          current: '0.8.2',
+          target: '0.8.4',
+          latest: '0.8.4',
+          detail: 'Update 0.8.2 to 0.8.4.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    const checked = await call(tool, { action: 'check', runId: 'run-1' })
+
+    expect(checked).toMatchObject({ ok: false, reason: 'stale' })
+    expect(String(checked.remedy)).toMatch(/moved from a{40} to b{40}/u)
+    expect(existsSync(dependencyReportFile(root))).toBe(false)
+  })
+
+  it('refuses a second scheduler that holds the dependency lease', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
+    })
+    await acquireLease({ root, job: JOB, runId: 'holder', ttlMs: 60_000, now: NOW })
+    const harnessed = harness(root, { rows: [] })
+    const tool = buildDependencyTool(harnessed.seams)
+    const checked = await call(tool, { action: 'check', runId: 'run-1' })
+
+    expect(checked).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(checked.remedy)).toMatch(/held by run "holder"/u)
+    expect(harnessed.checkCalls).toHaveLength(0)
+    expect(existsSync(dependencyReportFile(root))).toBe(false)
+  })
+
+  it('waits for a busy checkout lock and checks the expected branch', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
+    })
+    const harnessed = harness(root, {
+      now: () => Date.now(),
+      rows: [
+        {
+          id: 'hindsight-package',
+          state: 'update',
+          current: '0.8.2',
+          target: '0.8.4',
+          latest: '0.8.4',
+          detail: 'Update 0.8.2 to 0.8.4.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const holder = await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'holder',
+      git: harnessed.seams.git,
+      ttlMs: 100,
+      waitMs: 0,
+      now: () => Date.now(),
+    })
+    expect(holder).toMatchObject({ acquired: true })
+
+    const tool = buildDependencyTool(harnessed.seams)
+    const started = Date.now()
+    const checked = await call(tool, {
+      action: 'check',
+      runId: 'run-1',
+      expectedBranch: 'main',
+      waitSeconds: 2,
+      ttlMinutes: 1,
+    })
+    const elapsed = Date.now() - started
+
+    expect(checked).toMatchObject({ ok: true, action: 'check', branch: 'main' })
+    expect(elapsed).toBeGreaterThanOrEqual(150)
+  })
+
+  it('refuses a checkout on an unexpected branch', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
+    })
+    const harnessed = harness(root, { branch: 'main', rows: [] })
+    const tool = buildDependencyTool(harnessed.seams)
+    const checked = await call(tool, {
+      action: 'check',
+      runId: 'run-1',
+      expectedBranch: 'automation/dependencies/2026-11-28',
+      waitSeconds: 0,
+    })
+
+    expect(checked).toMatchObject({ ok: false, reason: 'branch' })
+    expect(String(checked.remedy)).toMatch(
+      /is on "main", not the expected "automation\/dependencies\/2026-11-28"/u,
+    )
+    expect(existsSync(dependencyReportFile(root))).toBe(false)
+  })
+})
+
+describe('dependency procedures', () => {
+  it.each([...ROW_CASES])(
+    'updates only the owning document, the inventory, and the lockfile for $id',
+    async (testCase) => {
+      const { root, harness: harnessed, tool } = await checkoutFor(testCase)
+      const checked = await call(tool, { action: 'check', runId: 'run-1' })
+      expect(checked.ok).toBe(true)
+      const before = await snapshot(root)
+
+      const prepared = await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      })
+
+      expect(prepared).toMatchObject({ ok: true, action: 'prepare', sha: SHA, ready: true })
+      const after = await snapshot(root)
+      expect(changedFiles(before, after)).toEqual([...testCase.changed].sort())
+      for (const path of testCase.changed) {
+        expect(after.get(path)).toContain(testCase.target)
+      }
+      expect(harnessed.calls.map(normalization)).toEqual(testCase.steps)
+
+      const report = await reportOf(root)
+      expect(report.procedures).toHaveLength(1)
+      expect(report.procedures[0]).toMatchObject({ row: testCase.id, commands: testCase.steps })
+      expect([...(report.procedures[0]?.documents ?? [])].sort()).toEqual(
+        [...testCase.changed].sort(),
+      )
+      expect(report.gates.map((gate) => gate.command)).toEqual(testCase.steps)
+      expect(report.gates.every((gate) => gate.exitCode === 0)).toBe(true)
+      // The assessment was persisted before any procedure.
+      expect(report.assessments).toHaveLength(1)
+      expect(report.assessments[0]).toMatchObject({
+        row: testCase.id,
+        comparison: 'no-overlap',
+        sources: ['https://example.test/releases'],
+      })
+    },
+  )
+
+  it('refuses a selected row without a Host-owned procedure and writes nothing', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'openspec-assets', shape: 'release', pinned: '1.15.0' }],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'openspec-assets',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.16.0',
+          latest: '1.16.0',
+          detail: 'Update 1.15.0 to 1.16.0.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('openspec-assets', '1.15.0', '1.16.0')],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'procedure' })
+    expect(String(prepared.remedy)).toMatch(
+      /Row "openspec-assets" has no Host-owned update procedure/u,
+    )
+    expect(harnessed.calls).toHaveLength(0)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('refuses an open on a row without a Host-owned procedure', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'openspec-assets', shape: 'release', pinned: '1.15.0' }],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'openspec-assets',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.16.0',
+          latest: '1.16.0',
+          detail: 'Update 1.15.0 to 1.16.0.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+
+    expect(opened).toMatchObject({ ok: false, reason: 'procedure' })
+    expect(String(opened.remedy)).toMatch(/Row "openspec-assets" has no Host-owned/u)
+    expect(harnessed.ghCalls).toHaveLength(0)
+  })
+
+  it('keeps a missing pin from writing any document', async () => {
+    const root = await tempRoot()
+    const testCase = ROW_CASES[0] as RowCase
+    const flatCase = ROW_CASES[1] as RowCase
+    await writeCheckout(root, {
+      // The fflate pin is absent, so its planned edit cannot be located.
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest(false) },
+      rows: [
+        { id: testCase.id, shape: 'release', pinned: testCase.current },
+        { id: flatCase.id, shape: 'release', pinned: flatCase.current },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: flatCase.id,
+          state: 'update',
+          current: flatCase.current,
+          target: flatCase.target,
+          latest: flatCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment(testCase.id, testCase.current, testCase.target),
+        assessment(flatCase.id, flatCase.current, flatCase.target),
+      ],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'edit' })
+    expect(String(prepared.remedy)).toMatch(/no longer carries/u)
+    expect(harnessed.calls).toHaveLength(0)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+    expect((await reportOf(root)).procedures).toEqual([])
+  })
+})
+
+describe('dependency publication guards', () => {
+  async function prepared(tool: ToolDefinition, testCase: RowCase): Promise<void> {
+    const checked = await call(tool, { action: 'check', runId: 'run-1' })
+    expect(checked.ok).toBe(true)
+    const preparedResult = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(preparedResult.ok).toBe(true)
+  }
+
+  it('names a failed gate and keeps its assessment on record', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    const rows: FixtureRow[] = [{ id: testCase.id, shape: 'release', pinned: testCase.current }]
+    await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+    const harnessed = harness(root, {
+      exits: { 'validate:repo': 1 },
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const failed = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+
+    expect(failed).toMatchObject({ ok: false, reason: 'command' })
+    expect(String(failed.remedy)).toMatch(/`pnpm validate:repo` exited 1: boom/u)
+    const report = await reportOf(root)
+    expect(report.gates.at(-1)).toMatchObject({
+      command: 'pnpm validate:repo',
+      exitCode: 1,
+      firstError: 'boom',
+    })
+    expect(report.assessments).toHaveLength(1)
+    expect(report.procedures).toHaveLength(1)
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: false, reason: 'gate' })
+    expect(String(opened.remedy)).toMatch(/`pnpm validate:repo` exited 1: boom/u)
+    expect(harnessed.ghCalls).toHaveLength(0)
+  })
+
+  it('refuses an already-open dependency pull request', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    const rows: FixtureRow[] = [{ id: testCase.id, shape: 'release', pinned: testCase.current }]
+    await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+      pullRequests: [{ number: 7, headRefName: 'automation/dependencies/2026-11-28' }],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await prepared(tool, testCase)
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+
+    expect(opened).toMatchObject({ ok: false, reason: 'pull-request' })
+    expect(String(opened.remedy)).toMatch(/#7.*automation\/dependencies\/2026-11-28/u)
+    expect(harnessed.ghCalls[0]).toContain('dependencies-updates')
+  })
+
+  it('reports readiness when every guard passes and creates nothing', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    const rows: FixtureRow[] = [{ id: testCase.id, shape: 'release', pinned: testCase.current }]
+    await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await prepared(tool, testCase)
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+
+    expect(opened).toMatchObject({ ok: true, action: 'open', ready: true, pullRequest: null })
+    expect(String(opened.note)).toMatch(/created by the publication path/u)
+    expect(harnessed.ghCalls).toHaveLength(1)
+  })
+
+  it('refuses an open whose applied procedure recorded no gate result', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    const rows: FixtureRow[] = [{ id: testCase.id, shape: 'release', pinned: testCase.current }]
+    await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await prepared(tool, testCase)
+    // A crash between the applied edits and the commands leaves the report
+    // without a gate result; no pull request may open on that state.
+    const report = JSON.parse(await readFile(dependencyReportFile(root), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    await writeFile(
+      dependencyReportFile(root),
+      `${JSON.stringify({ ...report, gates: [] }, null, 2)}\n`,
+      'utf8',
+    )
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+
+    expect(opened).toMatchObject({ ok: false, reason: 'gate' })
+    expect(String(opened.remedy)).toMatch(/recorded no gate; run action "prepare"/u)
+    expect(harnessed.ghCalls).toHaveLength(0)
+  })
+})
+
+describe('upstream replacement review', () => {
+  it('refuses an assessment without a source and writes nothing', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const { root, harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [{ ...assessment(testCase.id, testCase.current, testCase.target), sources: [] }],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(prepared.remedy)).toMatch(/has no source; record the release notes/u)
+    expect(harnessed.calls).toHaveLength(0)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('refuses one undecided finding in the last row and applies nothing', async () => {
+    const root = await tempRoot()
+    const first = ROW_CASES[0] as RowCase
+    const second = ROW_CASES[1] as RowCase
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [
+        { id: first.id, shape: 'release', pinned: first.current },
+        { id: second.id, shape: 'release', pinned: second.current },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [first, second].map(
+        (row): CheckedRow => ({
+          id: row.id,
+          state: 'update',
+          current: row.current,
+          target: row.target,
+          latest: row.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        }),
+      ),
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment(first.id, first.current, first.target),
+        assessment(second.id, second.current, second.target, [
+          {
+            capability: 'export',
+            local: '@dsh-studio/plugin-hindsight',
+            decision: 'maybe',
+            rationale: 'The upstream page is shorter.',
+          },
+        ]),
+      ],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(prepared.remedy)).toMatch(/Row "fflate" finding "export" has no decision/u)
+    expect(harnessed.calls).toHaveLength(0)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('refuses a retain decision without a demonstrated gap', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment(testCase.id, testCase.current, testCase.target, [
+          {
+            capability: 'memory recall',
+            local: '@dsh-studio/plugin-hindsight',
+            decision: 'retain',
+            rationale: 'The target looks narrower.',
+          },
+        ]),
+      ],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(prepared.remedy)).toMatch(/without a demonstrated gap/u)
+    expect(harnessed.calls).toHaveLength(0)
+  })
+
+  it('applies a row whose retain decision names the gap and its evidence', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target, [retained()])],
+    })
+
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+    expect(harnessed.calls.length).toBe(4)
+  })
+
+  it('defers a retire finding and its dependent row to the OpenSpec process', async () => {
+    const root = await tempRoot()
+    const routine = ROW_CASES[0] as RowCase
+    await writeCheckout(root, {
+      fixtures: routine.fixtures,
+      rows: [
+        { id: 'dsh-engine', shape: 'range', pinned: null },
+        { id: 'nuphus-mcp', shape: 'presence', pinned: null },
+        { id: routine.id, shape: 'release', pinned: routine.current },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'dsh-engine',
+          state: 'update',
+          current: '0.2.2-rc.2',
+          target: '0.3.0',
+          latest: '0.3.0',
+          detail: 'Update the runtime.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'nuphus-mcp',
+          state: 'installed',
+          current: null,
+          target: null,
+          latest: null,
+          detail: 'Installed.',
+          releaseAvailable: true,
+        },
+        {
+          id: routine.id,
+          state: 'update',
+          current: routine.current,
+          target: routine.target,
+          latest: routine.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired()]),
+        assessment(routine.id, routine.current, routine.target),
+      ],
+    })
+
+    expect(prepared).toMatchObject({
+      ok: true,
+      applied: [{ row: routine.id }],
+      completed: false,
+      ready: true,
+    })
+    const report = await reportOf(root)
+    expect(report.deferred).toHaveLength(1)
+    expect(report.deferred[0]).toMatchObject({
+      row: 'dsh-engine',
+      plugin: '@dsh-studio/plugin-nuphus-mcp',
+      capability: 'desktop computer use',
+      change: 'remove-nuphus-mcp-plugin',
+      status: 'pending',
+      deferredRows: ['nuphus-mcp'],
+    })
+    expect(report.deferred[0]?.migration).toMatch(/existing OpenSpec change/u)
+    expect(report.deferred[0]?.verification).toMatch(/covers `desktop computer use`/u)
+    expect(report.deferred[0]?.nextAction).toMatch(/does not create another one/u)
+    // Only the unrelated routine row ran, and nothing of the deferred row did.
+    expect(harnessed.calls.length).toBe(4)
+    expect(changedFiles(before, await snapshot(root))).toEqual([...routine.changed].sort())
+
+    // A restart with the same assessment links the same change, never a second one.
+    const restarted = await call(tool, {
+      action: 'prepare',
+      runId: 'run-2',
+      assessments: [
+        assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired()]),
+        assessment(routine.id, routine.current, routine.target),
+      ],
+    })
+    expect(restarted).toMatchObject({ ok: true, applied: [] })
+    expect(harnessed.calls.length).toBe(4)
+    expect((await reportOf(root)).deferred).toHaveLength(1)
+  })
+
+  it('records a retire decision and a justified retain for the residual behavior', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [
+        { id: 'dsh-engine', shape: 'range', pinned: null },
+        { id: 'nuphus-mcp', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'dsh-engine',
+          state: 'update',
+          current: '0.2.2-rc.2',
+          target: '0.3.0',
+          latest: '0.3.0',
+          detail: 'Update the runtime.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'nuphus-mcp',
+          state: 'installed',
+          current: null,
+          target: null,
+          latest: null,
+          detail: 'Installed.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired(), retained()])],
+    })
+
+    expect(prepared).toMatchObject({ ok: true, applied: [], completed: true, ready: false })
+    const report = await reportOf(root)
+    expect(report.completedAt).toBeDefined()
+    expect(report.assessments[0]?.findings).toMatchObject([
+      { capability: 'desktop computer use', decision: 'retire' },
+      { capability: 'browser capture', decision: 'retain' },
+    ])
+    expect(report.deferred).toHaveLength(1)
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: true, ready: false, pullRequest: null })
+    expect(String(opened.note)).toMatch(/pending item/u)
+    expect((await reportOf(root)).deferred[0]?.status).toBe('pending')
+  })
+
+  it('binds the evidence to the fetched sha, current value, and target', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const staleSha = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target, [], OTHER_SHA)],
+    })
+    expect(staleSha).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(staleSha.remedy)).toMatch(/binds fetched sha b{40}/u)
+
+    const staleTarget = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, '9.9.9')],
+    })
+    expect(staleTarget).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(staleTarget.remedy)).toMatch(/binds target 9\.9\.9/u)
+    expect(harnessed.calls).toHaveLength(0)
+  })
+
+  it('reuses a matching record on restart and refuses changed inputs', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const first = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(first).toMatchObject({ ok: true })
+    expect(harnessed.calls.length).toBe(4)
+
+    const restarted = await call(tool, { action: 'prepare', runId: 'run-2' })
+    expect(restarted).toMatchObject({ ok: true, applied: [], ready: true })
+    expect(harnessed.calls.length).toBe(4)
+
+    const changed = await call(tool, {
+      action: 'prepare',
+      runId: 'run-3',
+      assessments: [assessment(testCase.id, testCase.current, '9.9.9')],
+    })
+    expect(changed).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(changed.remedy)).toMatch(/binds target 9\.9\.9/u)
+  })
+
+  it('refuses a prepare after the checkout moved past the fetched tree', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: testCase.fixtures,
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const harnessed = harness(root, {
+      heads: [SHA, SHA, OTHER_SHA],
+      rows: [
+        {
+          id: testCase.id,
+          state: 'update',
+          current: testCase.current,
+          target: testCase.target,
+          latest: testCase.target,
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'stale' })
+    expect(String(prepared.remedy)).toMatch(/HEAD moved from a{40} to b{40}/u)
+    expect(harnessed.calls).toHaveLength(0)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('blocks completion without a pull request on stale evidence', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [
+        { id: 'dsh-engine', shape: 'range', pinned: null },
+        { id: 'nuphus-mcp', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'dsh-engine',
+          state: 'update',
+          current: '0.2.2-rc.2',
+          target: '0.3.0',
+          latest: '0.3.0',
+          detail: 'Update the runtime.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'nuphus-mcp',
+          state: 'installed',
+          current: null,
+          target: null,
+          latest: null,
+          detail: 'Installed.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired()], OTHER_SHA)],
+    })
+
+    expect(prepared).toMatchObject({ ok: false, reason: 'assessment' })
+    const report = await reportOf(root)
+    expect(report.completedAt).toBeUndefined()
+    expect(report.deferred).toEqual([])
+  })
+})
