@@ -975,6 +975,7 @@ function sectionReviewOf(
   return {
     key: section.key,
     title: section.title,
+    headingOrdinal: section.headingOrdinal,
     recordId,
     covered: covered.map((task) => ({ id: task.id, number: task.number, text: task.text })),
     unchecked: section.unchecked.map((task) => ({

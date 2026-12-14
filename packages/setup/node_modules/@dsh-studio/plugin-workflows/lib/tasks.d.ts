@@ -65,6 +65,8 @@ export declare function unfinishedPreambleTasks(markdown: string): number;
 export interface TaskSection {
     readonly key: string;
     readonly title: string;
+    /** Level-2 heading ordinal in document order; 0 for the untitled leading group. */
+    readonly headingOrdinal: number;
     readonly tasks: readonly NumberedTaskLine[];
     readonly covered: readonly NumberedTaskLine[];
     readonly unchecked: readonly NumberedTaskLine[];
