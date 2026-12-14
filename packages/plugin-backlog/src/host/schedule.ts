@@ -24,13 +24,19 @@ export interface ScheduleTask {
   readonly prompt?: string
   readonly rrule?: string
   readonly status?: string
+  readonly sessionId?: string
 }
 
 /** A fresh-session delivery target that captures the automation checkout. */
-export interface NewSessionTarget {
-  readonly kind: 'new'
-  readonly create: { readonly cwd: string }
-}
+export type NewSessionTarget =
+  | {
+      readonly kind: 'new'
+      readonly create: { readonly cwd: string }
+    }
+  | {
+      readonly kind: 'new_once'
+      readonly create: { readonly cwd: string }
+    }
 
 /** The rrule timing form; the schedule subset requires one DTSTART and one RRULE line. */
 export interface RruleTiming {
@@ -186,7 +192,10 @@ export const OLD_RETRO_REMEDY =
 const PAGE_SIZE = 100
 const MAX_PAGES = 20
 
-async function listAll(schedule: ScheduleApi, signal?: AbortSignal): Promise<ScheduleTask[]> {
+export async function listAllTasks(
+  schedule: ScheduleApi,
+  signal?: AbortSignal,
+): Promise<ScheduleTask[]> {
   const tasks: ScheduleTask[] = []
   let offset = 0
   for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -199,6 +208,8 @@ async function listAll(schedule: ScheduleApi, signal?: AbortSignal): Promise<Sch
   }
   return tasks
 }
+
+const listAll = listAllTasks
 
 /** A task the Host still runs; a paused or ended task is not active. */
 function isActiveTask(task: ScheduleTask): boolean {

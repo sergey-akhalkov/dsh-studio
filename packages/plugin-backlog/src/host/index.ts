@@ -15,6 +15,7 @@ import {
   readPrivateKey,
 } from './github.js'
 import { type AutomationReceiptApi, buildImplementationTool } from './implementation.js'
+import type { IssueSessionApi } from './issue-delivery.js'
 import { buildMonitorTool } from './monitor.js'
 import { PROJECT_EVIDENCE_SERVICE, type ProjectEvidenceApi } from './performance-contract.js'
 import { buildPerformanceEvidenceTool } from './performance-evidence.js'
@@ -103,13 +104,13 @@ const SKILLS: readonly SkillAsset[] = [
     name: 'backlog-implementation',
     directory: 'backlog-implementation',
     description:
-      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the H2 approval, merge on green, and open the batched release pull request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the single-approval archive-only H2 merge on green, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
   },
   {
     name: 'backlog-monitor',
     directory: 'backlog-monitor',
     description:
-      'Backlog monitor job: process every open automation pull request. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the implementation H1/H2 approvals, the archive and unarchive path, the remark update, the conflict base merge, the check wait, and the one escalation per stall or repeated failure.',
+      'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
   },
 ]
 
@@ -293,6 +294,48 @@ export function apply(ctx: Context): void {
   }
   const performanceSources = createPerformanceSources({ projectEvidence })
   const boundMainRoot = (exec: ToolRunContext): string | undefined => mainRootOf(workspaceOf(exec))
+  const sessions = (): IssueSessionApi | undefined => {
+    try {
+      const controller = ctx.get('sessionController') as
+        | {
+            prompt?: IssueSessionApi['prompt']
+            list?: (request?: unknown) => Promise<{
+              readonly items: readonly {
+                readonly sessionId?: string
+                readonly id?: string
+                readonly status?: string
+                readonly archived?: boolean
+              }[]
+            }>
+            create?: (request: {
+              readonly requestId?: string
+              readonly cwd?: string
+              readonly content?: readonly { readonly type: 'text'; readonly text: string }[]
+            }) => Promise<{ readonly sessionId?: string }>
+          }
+        | undefined
+      if (controller?.prompt === undefined) return undefined
+      return {
+        prompt: controller.prompt.bind(controller),
+        ...(controller.list === undefined
+          ? {}
+          : { list: () => controller.list?.({}) ?? Promise.resolve({ items: [] }) }),
+        ...(controller.create === undefined
+          ? {}
+          : {
+              create: async (request, _signal) => {
+                const created = await controller.create?.(request)
+                if (created === undefined || typeof created.sessionId !== 'string') {
+                  throw new Error('the session controller established no readable session id')
+                }
+                return { sessionId: created.sessionId }
+              },
+            }),
+      }
+    } catch {
+      return undefined
+    }
+  }
 
   const tools: ToolDefinition[] = [
     buildConfigTool(seams),
@@ -364,6 +407,14 @@ export function apply(ctx: Context): void {
       receipts,
       readConfig,
       now: () => Date.now(),
+      sessions,
+      schedule: () => {
+        try {
+          return ctx.get('schedule') as ReturnType<HostSeams['schedule']>
+        } catch {
+          return undefined
+        }
+      },
     }),
   ]
   for (const tool of tools) ctx.tools.register(tool)

@@ -1,7 +1,7 @@
 /**
  * Fake `gh` for the session-retro acceptance driver. Installed behind a small
  * `gh.exe` launcher on Windows (and a shell shim elsewhere) so the shipped
- * `scripts/session-retro.ts` spawns it exactly as it spawns the real CLI.
+ * bundled publisher spawns it exactly as it spawns the real CLI.
  *
  * State is one JSON file under `DSH_FAKE_GH_DIR`; every invocation appends its
  * argv to `calls.jsonl` before it runs, so the driver can assert the exact

@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { isAppAuthored, ownerApprovalOf } from '../src/host/approval.ts'
 import {
+  appAccountOf,
   appJwt,
   appLoginOf,
   appTokenEnv,
   type CredentialRecord,
   fetchGithubApi,
+  installationTokenProvider,
+  isAppAccount,
   isAppLogin,
   mintInstallationToken,
   privateKeyOf,
@@ -156,6 +159,39 @@ describe('GitHub App identity', () => {
     expect(api.requests[0]).toMatchObject({ method: 'GET', path: '/app' })
   })
 
+  it('resolves the stable app account id with its bot login', async () => {
+    const api = fakeApi([{ status: 200, data: { slug: 'dsh-agent', id: 4242 } }])
+    expect(await appAccountOf({ appId: '12345', privateKey: PRIVATE_PEM, api })).toEqual({
+      login: 'dsh-agent[bot]',
+      id: 4242,
+    })
+  })
+
+  it('renews installation tokens at operation boundaries without owner fallback', async () => {
+    let now = Date.parse('2026-12-12T12:00:00.000Z')
+    let mints = 0
+    const provider = installationTokenProvider({
+      now: () => now,
+      mint: () => {
+        mints += 1
+        return Promise.resolve({
+          token: `ghs_${String(mints)}`,
+          expiresAt: new Date(now + 10 * 60 * 1000).toISOString(),
+        })
+      },
+    })
+    expect(await provider.token()).toBe('ghs_1')
+    expect(await provider.token()).toBe('ghs_1')
+    now += 5 * 60 * 1000 + 1
+    expect(await provider.token()).toBe('ghs_2')
+    expect(mints).toBe(2)
+    const failing = installationTokenProvider({
+      now: () => now,
+      mint: () => Promise.reject(new Error('the private key secret is missing')),
+    })
+    await expect(failing.token()).rejects.toThrow(/private key secret is missing/u)
+  })
+
   it('uses fetch without a shell and reports a structured status', async () => {
     const original = globalThis.fetch
     const calls: Array<{ url: string; init: RequestInit }> = []
@@ -271,6 +307,30 @@ describe('owner approval review', () => {
     expect(
       ownerApprovalOf({ ...common, reviews: [review({ state: 'CHANGES_REQUESTED' })] }),
     ).toBeUndefined()
+  })
+
+  it('recognizes both bot login representations and rejects mismatched identifiers', () => {
+    expect(isAppAccount({ login: 'dsh-agent[bot]' }, 'dsh-agent[bot]')).toBe(true)
+    expect(isAppAccount({ login: 'app/dsh-agent' }, 'dsh-agent[bot]')).toBe(true)
+    expect(isAppAccount({ login: 'dsh-agent' }, 'dsh-agent[bot]')).toBe(false)
+    expect(isAppAccount({ login: 'dsh-agent', type: 'Bot' }, 'dsh-agent[bot]')).toBe(true)
+    expect(
+      isAppAccount({ login: 'dsh-agent[bot]', id: 999 }, { login: 'dsh-agent[bot]', id: 4242 }),
+    ).toBe(false)
+    expect(
+      isAppAccount({ login: 'renamed-bot', id: 4242 }, { login: 'dsh-agent[bot]', id: 4242 }),
+    ).toBe(true)
+    expect(isAppAccount({ login: 'dsh-agent-human' }, 'dsh-agent[bot]')).toBe(false)
+  })
+
+  it('recognizes the app review in both representations in ownerApprovalOf', () => {
+    const common = { ownerLogin, appLogin, presentation }
+    for (const user of [{ login: 'dsh-agent[bot]' }, { login: 'app/dsh-agent' }]) {
+      expect(ownerApprovalOf({ ...common, reviews: [review({ user })] })).toBeUndefined()
+    }
+    expect(isAppAuthored({ user: { login: 'app/dsh-agent' } }, 'dsh-agent[bot]')).toBe(true)
+    expect(isAppAuthored({ user: { login: 'dsh-agent[bot]' } }, 'dsh-agent[bot]')).toBe(true)
+    expect(isAppAuthored({ user: { login: 'dsh-agent' } }, 'dsh-agent[bot]')).toBe(false)
   })
 
   it('never processes the same review twice and takes the newest accepted one', () => {

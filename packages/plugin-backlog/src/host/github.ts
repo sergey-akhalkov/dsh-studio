@@ -35,6 +35,20 @@ export interface InstallationToken {
   readonly expiresAt: string
 }
 
+/** The installed app's authenticated identity, including its stable account id when GitHub reports it. */
+export interface AppAccount {
+  readonly login: string
+  readonly id?: number | string
+}
+
+/** One GitHub account reference as API or CLI responses carry it. */
+export interface GithubAccount {
+  readonly login?: unknown
+  readonly id?: unknown
+  readonly type?: unknown
+  readonly is_bot?: unknown
+}
+
 const API_BASE = 'https://api.github.com'
 
 function base64url(value: string | Buffer): string {
@@ -170,8 +184,19 @@ export async function appLoginOf(input: {
   readonly now?: number
   readonly signal?: AbortSignal
 }): Promise<string> {
+  return (await appAccountOf(input)).login
+}
+
+/** Resolve the installed app's login and stable account id from the authenticated app record. */
+export async function appAccountOf(input: {
+  readonly appId: string
+  readonly privateKey: string
+  readonly api: GithubApi
+  readonly now?: number
+  readonly signal?: AbortSignal
+}): Promise<AppAccount> {
   const jwt = appJwt(input.appId, input.privateKey, input.now ?? Date.now())
-  const response = await input.api.request<{ slug?: unknown }>({
+  const response = await input.api.request<{ slug?: unknown; id?: unknown }>({
     method: 'GET',
     path: '/app',
     token: jwt,
@@ -182,7 +207,13 @@ export async function appLoginOf(input: {
       `backlog: the GitHub App identity was refused (HTTP ${String(response.status)}); check the app id and private key secret`,
     )
   }
-  return `${response.data.slug}[bot]`
+  const id = response.data.id
+  const numericId =
+    typeof id === 'number' || (typeof id === 'string' && id.trim() !== '') ? id : undefined
+  return {
+    login: `${response.data.slug}[bot]`,
+    ...(numericId === undefined ? {} : { id: numericId }),
+  }
 }
 
 /**
@@ -198,6 +229,63 @@ export function isAppLogin(login: string, appLogin: string, isBot?: boolean): bo
   const slug = app.endsWith('[bot]') ? app.slice(0, -5) : app
   if (login === app || login === `app/${slug}`) return true
   return isBot === true && (login === slug || login === `app/${slug}`)
+}
+
+/**
+ * Whether a GitHub account is the configured app. A stable account id, when
+ * both sides report one, decides first; otherwise the two supported bot login
+ * forms are recognized and a bare slug needs independent bot evidence.
+ */
+export function isAppAccount(
+  account: GithubAccount | undefined,
+  app: string | AppAccount,
+  evidence: { readonly isBot?: boolean } = {},
+): boolean {
+  if (account === undefined) return false
+  const expectedLogin = typeof app === 'string' ? app : app.login
+  const expectedId = typeof app === 'string' ? undefined : app.id
+  if (
+    account.id !== undefined &&
+    account.id !== null &&
+    expectedId !== undefined &&
+    String(account.id) !== String(expectedId)
+  ) {
+    return false
+  }
+  if (typeof account.login !== 'string') return false
+  const bot = evidence.isBot === true || account.is_bot === true || account.type === 'Bot'
+  if (
+    account.id !== undefined &&
+    expectedId !== undefined &&
+    String(account.id) === String(expectedId)
+  ) {
+    return true
+  }
+  return isAppLogin(account.login, expectedLogin, bot)
+}
+
+/**
+ * Mint installation tokens lazily and renew them when the previous token is
+ * expired or near expiry. There is no fallback identity: a failed mint throws.
+ */
+export function installationTokenProvider(input: {
+  readonly mint: () => Promise<InstallationToken>
+  readonly now?: () => number
+  readonly renewBeforeMs?: number
+}): { token(): Promise<string> } {
+  const now = input.now ?? Date.now
+  const margin = input.renewBeforeMs ?? 5 * 60 * 1000
+  let current: { readonly value: string; readonly renewAt: number } | undefined
+  return {
+    async token(): Promise<string> {
+      if (current !== undefined && now() < current.renewAt) return current.value
+      const minted = await input.mint()
+      const expires = Date.parse(minted.expiresAt)
+      const renewAt = Number.isNaN(expires) ? now() : expires - margin
+      current = { value: minted.token, renewAt }
+      return minted.token
+    },
+  }
 }
 
 /**

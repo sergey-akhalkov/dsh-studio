@@ -4,7 +4,7 @@ import type { CommandRunner } from './command.js'
 import { commandInvocation } from './command.js'
 import type { BacklogConfig } from './config.js'
 import {
-  appLoginOf,
+  appAccountOf,
   appTokenEnv,
   type CredentialReader,
   type GithubApi,
@@ -40,6 +40,7 @@ export type PreflightResult =
       readonly repository: string
       readonly ownerLogin: string
       readonly appLogin: string
+      readonly appAccountId?: number | string
     }
   | { readonly ok: false; readonly remedy: string }
 
@@ -119,14 +120,17 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
   }
 
   let appLogin: string
+  let appAccountId: number | string | undefined
   try {
-    appLogin = await appLoginOf({
+    const account = await appAccountOf({
       appId: input.config.app.appId,
       privateKey,
       api: input.api,
       ...(input.now === undefined ? {} : { now: input.now }),
       ...(signal === undefined ? {} : { signal }),
     })
+    appLogin = account.login
+    appAccountId = account.id
   } catch (error) {
     return failure(messageOf(error))
   }
@@ -217,6 +221,15 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     input.config.labels.automation,
     input.config.labels.exploratory,
     input.config.labels.refactoring,
+    input.config.labels.explore,
+    input.config.labels.exploreDone,
+    input.config.labels.propose,
+    input.config.labels.proposeDone,
+    input.config.labels.changeProposal,
+    input.config.labels.applyReady,
+    input.config.labels.apply,
+    input.config.labels.changeApplying,
+    input.config.labels.applyDone,
   ]) {
     if (!labelNames.includes(label)) {
       return failure(`Create the missing label "${label}" with \`gh label create "${label}"\``)
@@ -306,7 +319,13 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     }
   }
 
-  return { ok: true, repository, ownerLogin, appLogin }
+  return {
+    ok: true,
+    repository,
+    ownerLogin,
+    appLogin,
+    ...(appAccountId === undefined ? {} : { appAccountId }),
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

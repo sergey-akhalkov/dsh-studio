@@ -5,7 +5,8 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildBoard, buildBoardTool, type PullRequestInfo } from '../src/host/board.ts'
 import type { CommandRunner } from '../src/host/command.ts'
-import { writeApproval, writeClaimRecord } from '../src/host/state.ts'
+import { parseBacklogConfig } from '../src/host/config.ts'
+import { writeApproval, writeClaimRecord, writeIssueBinding } from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -39,6 +40,95 @@ const implementation: PullRequestInfo = {
 }
 
 describe('owner board', () => {
+  it('shows every participating issue stage, linked pull requests, H1 approval, archive progress and next owner action without starting a session or writing GitHub', async () => {
+    const binding = (issue: number, sessionId: string) => ({
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue,
+      checkout: '/automation',
+      taskId: `task-${String(issue)}`,
+      sessionId,
+      status: 'active' as const,
+      change: 'one',
+      participation: 'label-driven',
+      stage: 'apply',
+      stageHistory: [
+        {
+          stage: 'propose',
+          event: `propose-${String(issue)}`,
+          status: 'completed',
+          at: '2026-12-12T10:00:00Z',
+        },
+      ],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-12-12T09:00:00Z',
+      updatedAt: '2026-12-12T12:00:00Z',
+    })
+    const rows = buildBoard(
+      [
+        { ...proposal, state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z' },
+        { ...implementation, state: 'OPEN', headRefOid: 'head-2' },
+      ],
+      {
+        approvals: {
+          12: { reviewId: 5, commitSha: 'head-2', approvedAt: '2026-12-12T12:00:00Z' },
+        },
+        archives: {
+          12: {
+            change: 'one',
+            pullRequest: 12,
+            h1: 'head-2',
+            h2: 'head-3',
+            archivedAt: '2026-12-12T12:30:00Z',
+          },
+        },
+        issues: [binding(7, 'session-7'), binding(8, 'session-8')],
+      },
+    )
+    const issueRows = rows.filter((row) => row.issue !== undefined)
+    expect(issueRows.map((row) => row.issue)).toEqual([7, 8])
+    for (const row of issueRows) {
+      expect(row).toMatchObject({
+        change: 'one',
+        issue: row.issue,
+        stage: 'apply',
+        linkedChange: 'one',
+        proposal: '#11 merged',
+        implementation: '#12 open',
+      })
+      expect(row.state).toContain('H1 head-2 approved')
+      expect(row.state).toContain('archive head-3 pending checks')
+      expect(row.state).toMatch(/issue #\d+ stage apply/u)
+      expect(row.nextAction).toMatch(/archive checks|Approve|Wait/u)
+    }
+    const root = await tempRoot()
+    await mkdir(join(root, '.dsh', 'backlog'), { recursive: true })
+    await writeIssueBinding(root, {
+      ...binding(9, 'session-9'),
+      status: 'suspended',
+      blockedReason: 'the bound session is missing',
+    })
+    const tool = buildBoardTool({
+      resolveRoot: () => root,
+      gh: {
+        run: () => Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' }),
+      },
+      token: () => Promise.resolve('token'),
+      readConfig: () => {
+        const config = parseBacklogConfig(undefined, root)
+        return { ...config, checkoutPath: root }
+      },
+    })
+    const result = (await tool.execute({}, {} as ToolRunContext)) as {
+      rows: Array<{ issue?: number; nextAction: string; state: string }>
+    }
+    expect(result.rows[0]).toMatchObject({ issue: 9 })
+    expect(result.rows[0]?.nextAction).toMatch(/Recover the bound session of issue #9/u)
+    expect(result.rows[0]?.state).toMatch(/blocked: the bound session is missing/u)
+  })
+
   it('shows both pull requests and the next owner action for one change', () => {
     const rows = buildBoard([proposal, implementation], {
       approvals: {

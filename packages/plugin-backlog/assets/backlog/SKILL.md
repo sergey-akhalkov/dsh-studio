@@ -89,6 +89,26 @@ without its required label.
 - `app` is required for the preflight; `repository` defaults to `gh repo view`; `checkout` defaults to
   a sibling directory `<main>-automation`.
 - `labels.approval` is the owner's selection gate. The automation never sets it.
+- The nine OpenSpec labels are configured defaults: `openspec-explore`, `openspec-explore-done`,
+  `openspec-propose`, `openspec-propose-done`, `openspec-change-proposal`, `openspec-apply-ready`,
+  `openspec-apply`, `openspec-change-applying`, and `openspec-apply-done`. Only authenticated owner
+  label events request a stage; status labels grant no authority. The preflight requires all nine
+  plus the existing approval, automation, discovery, and priority labels.
+
+## Issue sessions and single-approval archive
+
+Each participating issue gets one persistent Harness task (`target: new_once`) and one unique
+repository/issue/task/session binding in the automation checkout. The first delivery records the
+session id before further deliveries; later stages and remarks are queued to that same session,
+serialized per issue and parallel across issues. The optional public `sessionId` marker in the issue
+description is maintained only by the Host marker operation (preserving owner text and unrelated
+markers), is verified against local ownership before delivery, and never grants authority.
+
+One owner approval of the presented implementation head H1 authorizes the archive-only successor H2
+and its merge while the approval remains live; no H2 approval is requested. The monitor rechecks the
+H1 approval before archive publication and before merge, restores the active change on a late remark
+or revoked approval, and reports incompatible branch protection without bypass. Release pull
+requests remain owner-merged; removals stop for the owner's major decision.
 
 ## Writes, claims, and state
 

@@ -26,10 +26,13 @@ Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entr
    `candidates` and `skipped`, and the target branch, and records the selected issue set for the run.
    Only an open issue with the approval label can enter `candidates`; an issue named by a live
    proposal pull request, by an active change's `Fixes #<n>` on the target branch, or by an archived
-   change whose release closeout has not closed it is reported and skipped, and everything past the
-   per-run cap is reported too. Never draft an issue the owner has not approved, and never set the
-   approval label yourself.
-3. **Create the plan branch.** For each change you propose (at most the cap):
+   change whose release closeout has not closed it is reported and skipped. Never draft an issue the
+   owner has not approved, and never set the approval label yourself. There is no change-count cap:
+   every eligible issue is considered. An authenticated owner `openspec-propose` label event supplies
+   its own selection authority without `approved for work`; foreign label events and status-only
+   labels grant nothing. The most advanced applicable owner request wins, and `openspec-apply` enters
+   the direct implementation path instead of the proposal job.
+3. **Create the plan branch.** For every selected eligible change (no change-count cap):
    `backlog_proposal` with `action: "prepare"`, `name: <change-name>`, `runId: <this run>`. It creates
    `automation/change/<name>` from the fetched target branch and writes `.openspec.yaml` with the plan
    `created` date. It refuses unless this run's selection recorded a candidate, and if the branch or
@@ -57,6 +60,11 @@ Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entr
    branch, or a non-app author.
 8. **Release the lock and report.** Report the candidates, the skipped issues with their reasons, the
    pull requests you opened, and the review outcome. The owner's next action is the GitHub review.
+9. **Read every discussion page.** For `openspec-propose`, read the issue URL, every comment page
+   (including exploration reports), and every covered issue of a shared change. Publish the plan-only
+   `openspec-change-proposal` pull request with exact standalone `Refs #<n>` lines and no closing
+   keyword, repair any missing issue backlink and verify it, then replace `openspec-propose` with
+   `openspec-propose-done` (add and confirm the destination before removing the consumed label).
 
 ## Boundaries
 

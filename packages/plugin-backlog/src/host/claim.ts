@@ -262,15 +262,18 @@ export interface ClaimReleaseInput {
   readonly attempt?: string
   readonly now?: number
   readonly signal?: AbortSignal
+  /** Confirmation that the implementation pull request and its association exist. */
+  readonly confirmHandoff?: () => Promise<boolean> | boolean
 }
 
 /**
  * Release a claim by deleting its ref; a live claim is released only by its
  * owner run, and a late release of an earlier attempt never clears a newer one.
  */
-export async function releaseClaim(
-  input: ClaimReleaseInput,
-): Promise<{ readonly released: boolean; readonly reason?: 'absent' | 'not-owner' }> {
+export async function releaseClaim(input: ClaimReleaseInput): Promise<{
+  readonly released: boolean
+  readonly reason?: 'absent' | 'not-owner' | 'unconfirmed'
+}> {
   if (!REPOSITORY.test(input.repository))
     throw new Error('backlog: the repository must be "owner/name"')
   if (!CHANGE.test(input.change)) throw new Error(`backlog: "${input.change}" is not a change name`)
@@ -283,6 +286,9 @@ export async function releaseClaim(
   if (record.expiresAt > now && record.runId !== input.runId) {
     return { released: false, reason: 'not-owner' }
   }
+  if (input.confirmHandoff !== undefined && !(await input.confirmHandoff())) {
+    return { released: false, reason: 'unconfirmed' }
+  }
   const status = await deleteRef(input, input.change)
   if (status !== 204 && status !== 404) {
     throw new Error(
@@ -291,6 +297,45 @@ export async function releaseClaim(
   }
   await clearClaimRecord(input.root, input.change, record.runId, record.attempt)
   return { released: true }
+}
+
+/**
+ * Renew one live, confirmed claim owned by the run. An expired or unresolved
+ * claim is never revived; the owner must reconcile it instead.
+ */
+export async function renewClaim(input: {
+  readonly root: string
+  readonly change: string
+  readonly runId: string
+  readonly ttlMs: number
+  readonly attempt?: string
+  readonly now?: number
+}): Promise<
+  | { readonly renewed: true; readonly claim: ClaimRecord }
+  | {
+      readonly renewed: false
+      readonly reason: 'absent' | 'not-owner' | 'expired' | 'unresolved'
+      readonly claim?: ClaimRecord
+    }
+> {
+  const now = input.now ?? Date.now()
+  const record = await readClaimRecord(input.root, input.change)
+  if (record === undefined) return { renewed: false, reason: 'absent' }
+  if (
+    record.runId !== input.runId ||
+    (input.attempt !== undefined && record.attempt !== input.attempt)
+  ) {
+    return { renewed: false, reason: 'not-owner', claim: record }
+  }
+  if (record.expiresAt <= now) return { renewed: false, reason: 'expired', claim: record }
+  if (record.refSha === undefined) return { renewed: false, reason: 'unresolved', claim: record }
+  const claim: ClaimRecord = {
+    ...record,
+    acquiredAt: record.acquiredAt,
+    expiresAt: Math.max(record.expiresAt, now + input.ttlMs),
+  }
+  await writeClaimRecord(input.root, claim)
+  return { renewed: true, claim }
 }
 
 /**

@@ -15,6 +15,14 @@ import {
   unarchiveChange,
 } from './implementation.js'
 import {
+  deliverIssueWork,
+  ensureIssueTask,
+  type IssueSessionApi,
+  recordIssueStage,
+} from './issue-delivery.js'
+import { transitionIssueLabels } from './publisher.js'
+import type { ScheduleApi } from './schedule.js'
+import {
   type ApprovalRecord,
   type IdentityRecord,
   type MonitorRecord,
@@ -22,6 +30,7 @@ import {
   readApproval,
   readCheckoutLock,
   readIdentity,
+  readIssueBinding,
   readMonitorRecord,
   readPresentation,
   writeApproval,
@@ -49,6 +58,11 @@ export interface MonitorCheck {
   readonly name: string
   readonly status: string
   readonly conclusion: string | null
+  /** The check run identity, used to group jobs of one workflow attempt. */
+  readonly id?: number | string
+  readonly runId?: number | string
+  readonly runAttempt?: number
+  readonly headSha?: string
 }
 
 /** One owner comment, the remark surface besides a review: an issue or a code review comment. */
@@ -56,7 +70,11 @@ export interface MonitorComment {
   readonly id: number
   readonly login: string
   readonly createdAt: string
+  readonly updatedAt?: string
   readonly body?: string
+  readonly kind?: 'issue' | 'review'
+  readonly threadId?: number
+  readonly inReplyTo?: number
 }
 
 /** One open automation pull request and the state the monitor read for it. */
@@ -105,6 +123,8 @@ export interface MonitorDecision {
   readonly reasons: readonly string[]
   /** The review-filter outcomes the owner may need to see. */
   readonly ignored: readonly string[]
+  /** Every outstanding owner remark, identified by event identity and revision. */
+  readonly remarks?: readonly MonitorRemark[]
 }
 
 export interface MonitorSnapshot {
@@ -190,11 +210,64 @@ export function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean {
   )
 }
 
-interface RemarkRead {
+const FAILED_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'failure',
+  'timed_out',
+  'cancelled',
+  'startup_failure',
+  'action_required',
+])
+
+/**
+ * The distinct failed check-attempt identities on one head. Repeated polls of
+ * the same attempt and multiple failed jobs in that attempt produce one key;
+ * a rerun or a new head produces another.
+ */
+export function failedAttemptKeys(checks: readonly MonitorCheck[], fallbackHead: string): string[] {
+  const keys = new Set<string>()
+  for (const check of checks) {
+    if (
+      check.status !== 'completed' ||
+      check.conclusion === null ||
+      !FAILED_CONCLUSIONS.has(check.conclusion)
+    ) {
+      continue
+    }
+    const head = check.headSha ?? fallbackHead
+    const run = check.runId ?? check.id ?? check.name
+    const attempt = check.runAttempt ?? 1
+    keys.add(`${head}:${String(run)}:${String(attempt)}`)
+  }
+  return [...keys].sort()
+}
+
+export interface MonitorRemark {
+  readonly id: string
+  readonly login: string
   readonly at: number
   readonly reason: string
   readonly kind: 'review' | 'comment'
   readonly body?: string
+  readonly revision: string
+  readonly threadId?: number
+}
+
+function remarkDigest(text: string | undefined): string {
+  let hash = 0
+  for (let index = 0; index < (text ?? '').length; index += 1) {
+    hash = (hash * 31 + (text ?? '').charCodeAt(index)) >>> 0
+  }
+  return hash.toString(16)
+}
+
+function remarkRevisionOf(remark: {
+  readonly kind: 'review' | 'comment'
+  readonly id: string
+  readonly sourceState?: string
+  readonly at: number
+  readonly body?: string
+}): string {
+  return `${remark.id}:${remark.sourceState ?? remark.kind}:${String(remark.at)}:${remarkDigest(remark.body)}`
 }
 
 /**
@@ -204,43 +277,119 @@ interface RemarkRead {
  * an approval, or the archive commit superseded never decides the next action
  * again.
  */
-function latestRemark(
+export function outstandingRemarks(
   entry: MonitorEntry,
   identity: MonitorSnapshot['identity'],
-): RemarkRead | undefined {
-  let newest: RemarkRead | undefined
+): MonitorRemark[] {
+  const remarks: MonitorRemark[] = []
   const boundary = parseTime(entry.monitor?.remarksProcessedAt ?? '')
+  const processed = entry.monitor?.processedRemarks ?? {}
   const consider = (
+    id: string,
+    login: string,
     at: number,
     reason: string,
     kind: 'review' | 'comment',
+    sourceState: string,
     body?: string,
   ): void => {
-    if (Number.isNaN(at) || at <= 0 || at <= boundary) return
-    if (newest === undefined || at > newest.at) {
-      newest = { at, reason, kind, ...(body === undefined || body.trim() === '' ? {} : { body }) }
-    }
+    if (Number.isNaN(at) || at <= 0) return
+    const revision = remarkRevisionOf({
+      kind,
+      id,
+      sourceState,
+      at,
+      ...(body === undefined ? {} : { body }),
+    })
+    if (processed[id] === revision) return
+    if (processed[id] === undefined && at <= boundary) return
+    remarks.push({
+      id,
+      login,
+      at,
+      reason,
+      kind,
+      revision,
+      ...(body === undefined || body.trim() === '' ? {} : { body }),
+    })
   }
   for (const review of entry.reviews) {
     if (review.login !== identity.ownerLogin || isAppLogin(review.login, identity.appLogin))
       continue
     if (review.state === 'CHANGES_REQUESTED') {
       // A changes-requested review on an earlier head still reworks the branch.
-      consider(parseTime(review.submittedAt), 'changes-requested review', 'review', review.body)
+      consider(
+        `review:${String(review.id)}`,
+        review.login,
+        parseTime(review.submittedAt),
+        'changes-requested review',
+        'review',
+        review.state,
+        review.body,
+      )
       continue
     }
     // A substantive COMMENTED review asks for a fix without requesting changes;
     // a bare COMMENTED carries its substance in the inline review comments.
     if (review.state === 'COMMENTED' && (review.body ?? '').trim() !== '') {
-      consider(parseTime(review.submittedAt), 'commented review', 'review', review.body)
+      consider(
+        `review:${String(review.id)}`,
+        review.login,
+        parseTime(review.submittedAt),
+        'commented review',
+        'review',
+        review.state,
+        review.body,
+      )
     }
   }
   for (const comment of entry.comments) {
     if (comment.login !== identity.ownerLogin) continue
     if (isAppLogin(comment.login, identity.appLogin)) continue
-    consider(parseTime(comment.createdAt), 'owner comment', 'comment', comment.body)
+    const at = parseTime(comment.updatedAt ?? comment.createdAt)
+    const id =
+      comment.kind === 'review'
+        ? `review-comment:${String(comment.threadId ?? comment.id)}`
+        : `comment:${String(comment.id)}`
+    consider(
+      id,
+      comment.login,
+      at,
+      'owner comment',
+      'comment',
+      comment.updatedAt ?? comment.createdAt,
+      comment.body,
+    )
   }
-  return newest
+  return remarks.sort((left, right) => left.at - right.at || left.id.localeCompare(right.id))
+}
+
+function latestRemark(
+  entry: MonitorEntry,
+  identity: MonitorSnapshot['identity'],
+): MonitorRemark | undefined {
+  const all = outstandingRemarks(entry, identity)
+  return all[all.length - 1]
+}
+
+/** The hidden marker an app reply carries to confirm one remark revision. */
+export function replyMarker(remark: Pick<MonitorRemark, 'id' | 'revision'>): string {
+  return `<!-- dsh-studio:backlog-reply remark=${encodeURIComponent(remark.id)} revision=${encodeURIComponent(remark.revision)} -->`
+}
+
+/** Confirm that an app-authored reply exists for one owner remark. */
+export function remarkReplyConfirmed(
+  entry: MonitorEntry,
+  remark: MonitorRemark,
+  appLogin: string,
+): boolean {
+  const marker = replyMarker(remark)
+  return entry.comments.some(
+    (comment) =>
+      comment.login !== '' &&
+      isAppLogin(comment.login, appLogin) &&
+      (comment.body ?? '').includes(marker),
+  )
 }
 
 /** Why the monitor must not automate this pull request, or undefined when it may. */
@@ -289,7 +438,15 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
-  const base = { number: entry.pullRequest.number, kind: kind.kind, change: kind.change, head }
+  const remarks = outstandingRemarks(entry, input.identity)
+  const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined
+  const base = {
+    number: entry.pullRequest.number,
+    kind: kind.kind,
+    change: kind.change,
+    head,
+    ...(remarks.length === 0 ? {} : { remarks }),
+  }
   const green = monitorChecksGreen(entry.checks)
   const presentation = entry.presentation
   const approval = acceptedMonitorApproval({
@@ -299,11 +456,16 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
     appLogin: input.identity.appLogin,
   })
   const remark = latestRemark(entry, input.identity)
+  const archiveRemark = [...remarks]
+    .filter((candidate) => archive !== undefined && candidate.at > parseTime(archive.archivedAt))
+    .sort((left, right) => right.at - left.at)[0]
   const approvalAt = approval === undefined ? 0 : parseTime(approval.submittedAt)
   const remarkWins = remark !== undefined && remark.at > approvalAt
-  const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined
 
-  if (presentation === undefined || presentation.headSha !== head) {
+  if (
+    presentation === undefined ||
+    (presentation.headSha !== head && !(archive !== undefined && archive.h2 === head))
+  ) {
     // A new head invalidates the previous approval; the monitor presents it.
     return {
       ...base,
@@ -319,11 +481,11 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
   // An owner remark after the archive commit cancels the pending merge and
   // restores the change, even when the same head was approved afterwards: the
   // restore, the re-run reviews, and a new approval cycle come first.
-  if (archive !== undefined && remark !== undefined && remark.at > parseTime(archive.archivedAt)) {
+  if (archive !== undefined && archiveRemark !== undefined) {
     return {
       ...base,
       action: 'unarchive',
-      reasons: [`${remark.reason} after the archive commit cancels the pending merge`],
+      reasons: [`${archiveRemark.reason} after the archive commit cancels the pending merge`],
       ignored,
     }
   }
@@ -359,6 +521,24 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ...base,
       action: 'wait',
       reasons: ['a pull-request check is red or still running'],
+      ignored,
+    }
+  }
+  if (
+    archive !== undefined &&
+    head === archive.h2 &&
+    archive.branchHead === undefined &&
+    (entry.approval === undefined ||
+      entry.approval.commitSha !== archive.h1 ||
+      approval === undefined ||
+      String(approval.id) !== String(entry.approval.reviewId))
+  ) {
+    return {
+      ...base,
+      action: 'wait',
+      reasons: [
+        'the recorded H1 approval is dismissed, superseded, or no longer live; the archive merge is cancelled and no H2 approval is requested',
+      ],
       ignored,
     }
   }
@@ -437,18 +617,67 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
         ignored,
       }
     }
-    if (!processed || entry.approval?.commitSha !== head) {
+    const branchChanged = archive.branchHead !== undefined && head === archive.branchHead
+    if (branchChanged) {
+      if (!processed || entry.approval?.commitSha !== head) {
+        return {
+          ...base,
+          action: 'approve',
+          reasons: ['the base-merge head awaits the owner approval; record its approval'],
+          ignored,
+        }
+      }
       return {
         ...base,
-        action: 'approve',
-        reasons: ['the owner approved the head awaiting the merge; record its approval'],
+        action: 'merge',
+        reasons: [
+          'the owner approved the revised head after the base merge and its checks are green',
+        ],
+        ignored,
+      }
+    }
+    // A base merge or any other implementation change after H1 invalidates the
+    // original approval: only the exact verified archive-only H2 inherits it.
+    if (head !== archive.h2) {
+      return {
+        ...base,
+        action: 'update',
+        reasons: [
+          'the head is not the verified archive-only successor of H1; the archive state is stale',
+        ],
+        ignored,
+      }
+    }
+    if (entry.receipt !== 'match') {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: ['H1 adoption evidence no longer verifies; the archive merge is blocked'],
+        ignored,
+      }
+    }
+    const recorded = entry.approval
+    if (
+      recorded === undefined ||
+      recorded.commitSha !== archive.h1 ||
+      approval === undefined ||
+      String(approval.id) !== String(recorded.reviewId)
+    ) {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: [
+          'the recorded H1 approval is dismissed, superseded, or no longer live; the archive merge is cancelled and no H2 approval is requested',
+        ],
         ignored,
       }
     }
     return {
       ...base,
       action: 'merge',
-      reasons: ['the owner approved the head awaiting the merge and its checks are green'],
+      reasons: [
+        'the standing H1 approval authorizes the verified archive-only H2 and its checks are green; no H2 approval is needed',
+      ],
       ignored,
     }
   }
@@ -525,6 +754,8 @@ export interface MonitorToolDeps {
   readonly reviews: () => ReviewStatusApi | undefined
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
+  readonly sessions?: () => IssueSessionApi | undefined
+  readonly schedule?: () => ScheduleApi | undefined
 }
 
 const OUTPUT = {
@@ -680,10 +911,12 @@ async function readComments(
     {
       path: `/repos/${repository}/issues/${number}/comments`,
       what: `the comments of #${number}`,
+      kind: 'issue' as const,
     },
     {
       path: `/repos/${repository}/pulls/${number}/comments`,
       what: `the review comments of #${number}`,
+      kind: 'review' as const,
     },
   ]
   const comments: MonitorComment[] = []
@@ -707,6 +940,12 @@ async function readComments(
         id: entry.id,
         login: user.login,
         createdAt: entry.created_at,
+        ...(typeof entry.updated_at === 'string' ? { updatedAt: entry.updated_at } : {}),
+        kind: list.kind,
+        ...(typeof entry.in_reply_to_id === 'number' ? { inReplyTo: entry.in_reply_to_id } : {}),
+        ...(list.kind === 'review'
+          ? { threadId: typeof entry.in_reply_to_id === 'number' ? entry.in_reply_to_id : entry.id }
+          : {}),
         ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
       })
     }
@@ -736,6 +975,17 @@ async function readChecks(
       name: entry.name,
       status: entry.status,
       conclusion: typeof entry.conclusion === 'string' ? entry.conclusion : null,
+      ...(typeof entry.id === 'number' || typeof entry.id === 'string' ? { id: entry.id } : {}),
+      ...(isRecord(entry.check_suite) &&
+      (typeof entry.check_suite.id === 'number' || typeof entry.check_suite.id === 'string')
+        ? { runId: entry.check_suite.id }
+        : {}),
+      ...(typeof entry.run_attempt === 'number'
+        ? { runAttempt: entry.run_attempt }
+        : isRecord(entry.check_suite) && typeof entry.check_suite.run_attempt === 'number'
+          ? { runAttempt: entry.check_suite.run_attempt }
+          : {}),
+      ...(typeof entry.head_sha === 'string' ? { headSha: entry.head_sha } : {}),
     })
   }
   return checks
@@ -983,6 +1233,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           'unarchive',
           'escalate',
           'commit-archive',
+          'confirm-reply',
         ],
         description: 'Which monitor step to run.',
       },
@@ -1000,14 +1251,18 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
       const root = deps.resolveRoot(exec)
       const config = readConfig(root)
       const signal = exec.signal
-      const token = await deps.token(root, signal)
+      let token = await deps.token(root, signal)
+      const refreshToken = async (): Promise<string> => {
+        token = await deps.token(root, signal)
+        return token
+      }
       const repository = await repositoryOf(deps, root, token, config, signal)
       if (action === 'scan') {
         const { identity, entries } = await readSnapshot(deps, root, token, repository, signal)
-        // Two consecutive red observations are the repeated-failure escalation.
+        // Count one distinct completed failed check-attempt per head; repeated
+        // polls of the same attempt and multiple jobs of one attempt are one.
         for (const entry of entries) {
           const state = entry.monitor ?? {}
-          if (state.escalatedAt !== undefined) continue
           if (
             foreignPullRequest(entry, {
               entries,
@@ -1018,13 +1273,29 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           ) {
             continue
           }
-          if (!monitorChecksGreen(entry.checks)) {
+          if (monitorChecksGreen(entry.checks)) {
+            if ((state.failures ?? 0) !== 0 || state.failureKey !== undefined) {
+              await writeMonitorRecord(root, entry.pullRequest.number, {
+                ...state,
+                failures: 0,
+                failureKey: undefined,
+              })
+            }
+            continue
+          }
+          const failed = failedAttemptKeys(entry.checks, entry.pullRequest.headRefOid)
+          if (failed.length > 0) {
+            const attemptKey = failed.join('|')
+            if (state.failureKey === attemptKey) continue
             await writeMonitorRecord(root, entry.pullRequest.number, {
               ...state,
               failures: (state.failures ?? 0) + 1,
+              failureKey: attemptKey,
             })
           }
         }
+        // Renew the installation credential at the next operation boundary.
+        await refreshToken()
         const refreshed = await readSnapshot(deps, root, token, repository, signal)
         const decisions = planMonitor({
           entries: refreshed.entries,
@@ -1035,13 +1306,106 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           repository,
           now: now(),
         })
-        return { repository, decisions }
+        const issueEvents = await readAllPages({
+          api: deps.api,
+          token,
+          path: `/repos/${repository}/issues/events`,
+          what: 'the issue label events',
+          ...(signal === undefined ? {} : { signal }),
+        })
+        const requestLabels = new Map<string, 'explore' | 'propose' | 'apply'>([
+          [config.labels.explore, 'explore'],
+          [config.labels.propose, 'propose'],
+          [config.labels.apply, 'apply'],
+        ])
+        const issueRequests: Array<Record<string, unknown>> = []
+        const deliveries: Array<Record<string, unknown>> = []
+        const seen = new Set<string>()
+        for (const event of issueEvents) {
+          if (event.event !== 'labeled') continue
+          const label =
+            isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
+          const stage = requestLabels.get(label)
+          if (stage === undefined) continue
+          const actor =
+            isRecord(event.actor) && typeof event.actor.login === 'string' ? event.actor.login : ''
+          if (actor !== refreshed.identity.ownerLogin) continue
+          const issue =
+            isRecord(event.issue) && typeof event.issue.number === 'number'
+              ? event.issue.number
+              : undefined
+          if (issue === undefined || issue <= 0) continue
+          const eventId = String(
+            typeof event.id === 'number' || typeof event.id === 'string'
+              ? event.id
+              : `${label}:${typeof event.created_at === 'string' ? event.created_at : ''}`,
+          )
+          const key = `${String(issue)}:${eventId}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          issueRequests.push({ issue, stage, eventId, label, actor })
+          try {
+            const schedule = deps.schedule?.()
+            if (schedule !== undefined) {
+              await ensureIssueTask({
+                root,
+                registryRoot: root,
+                repository,
+                issue,
+                schedule,
+                ...(signal === undefined ? {} : { signal }),
+                now,
+              })
+            }
+            const session = deps.sessions?.()
+            if (session !== undefined) {
+              const url = `https://github.com/${repository}/issues/${String(issue)}`
+              const delivery = await deliverIssueWork({
+                root,
+                repository,
+                issue,
+                stage,
+                event: eventId,
+                prompt: `The owner requested openspec-${stage === 'apply' ? 'apply' : stage} for issue ${url}. Read the issue and its full discussion and follow the ${stage} protocol.`,
+                session,
+                ...(signal === undefined ? {} : { signal }),
+                now,
+              })
+              deliveries.push({ issue, stage, eventId, ...delivery })
+            }
+            const binding = await readIssueBinding(root, issue)
+            if (
+              binding !== undefined &&
+              !binding.stageHistory.some(
+                (entry) => entry.stage === stage && entry.event === eventId,
+              )
+            ) {
+              await recordIssueStage({
+                root,
+                issue,
+                stage,
+                event: eventId,
+                status: 'requested',
+                now,
+              })
+            }
+          } catch (error) {
+            deliveries.push({
+              issue,
+              stage,
+              eventId,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+        return { repository, decisions, issueRequests, deliveries }
       }
       const number = pullRequestNumber(args)
       // Every public write re-reads the authoritative state first: the head, the
       // reviews, the remarks, the checks, the receipt, the author, and the head
       // repository decided here, not at the earlier read.
       const live = await readLive(deps, root, repository, token, number, now(), signal)
+      await refreshToken()
       const refusal = (attempt: string): { readonly ok: false; readonly reason: string } => ({
         ok: false,
         reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
@@ -1185,6 +1549,32 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         return { escalated: true }
       }
       const pullRequest = live.entry.pullRequest
+      if (action === 'confirm-reply') {
+        const pending = (live.decision.remarks ?? []).filter(
+          (remark) => !remarkReplyConfirmed(live.entry, remark, live.identity.appLogin),
+        )
+        const confirmed = (live.decision.remarks ?? []).filter((remark) =>
+          remarkReplyConfirmed(live.entry, remark, live.identity.appLogin),
+        )
+        if (confirmed.length > 0) {
+          await writeMonitorRecord(root, number, {
+            ...records,
+            processedRemarks: {
+              ...(records?.processedRemarks ?? {}),
+              ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
+            },
+          })
+        }
+        return {
+          ok: pending.length === 0,
+          confirmed: confirmed.map((remark) => remark.id),
+          pending: pending.map((remark) => ({
+            id: remark.id,
+            revision: remark.revision,
+            marker: replyMarker(remark),
+          })),
+        }
+      }
       if (action === 'merge') {
         // Only a current merge decision writes: an unprocessed remark, a
         // dismissed review, a missing receipt, or an absent check set refuses
@@ -1202,7 +1592,85 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (merged.exitCode !== 0) {
           fail(`pull request #${String(number)} could not be merged: ${firstLine(merged.stderr)}`)
         }
-        return { ok: true, merged: number }
+        const viewed = await deps.gh.run(
+          'gh',
+          ['pr', 'view', String(number), '--json', 'state,body'],
+          {
+            cwd: root,
+            env: appTokenEnv(token),
+            ...(signal === undefined ? {} : { signal }),
+          },
+        )
+        const confirmedMerge =
+          viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
+        if (!isRecord(confirmedMerge) || confirmedMerge.state !== 'MERGED') {
+          return {
+            ok: false,
+            reason: `the merge of pull request #${String(number)} is not confirmed by GitHub; issue transitions stay pending`,
+          }
+        }
+        const body = typeof confirmedMerge.body === 'string' ? confirmedMerge.body : ''
+        const covered = body
+          .split(/\r?\n/u)
+          .map((line) => /^Refs #(\d+)$/u.exec(line.trim())?.[1])
+          .filter((value): value is string => value !== undefined)
+          .map(Number)
+        if (live.decision.kind === 'proposal' && live.decision.change !== undefined) {
+          const fetchedTarget = await deps.git.run('git', ['fetch', '--quiet', 'origin', 'main'], {
+            cwd: root,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          const planOnTarget =
+            fetchedTarget.exitCode === 0
+              ? await deps.git.run(
+                  'git',
+                  [
+                    'cat-file',
+                    '-e',
+                    `origin/main:openspec/changes/${live.decision.change}/proposal.md`,
+                  ],
+                  { cwd: root },
+                )
+              : fetchedTarget
+          if (planOnTarget.exitCode !== 0) {
+            return {
+              ok: false,
+              reason: `the merged proposal plan of "${live.decision.change}" is not confirmed on the fetched target; readiness labels stay pending`,
+            }
+          }
+        }
+        const transitions: Array<Record<string, unknown>> = []
+        for (const issue of covered) {
+          try {
+            const transition =
+              live.decision.kind === 'proposal'
+                ? await transitionIssueLabels({
+                    root,
+                    issue,
+                    add: [config.labels.applyReady],
+                    remove: [],
+                    token,
+                    gh: deps.gh,
+                    ...(signal === undefined ? {} : { signal }),
+                  })
+                : await transitionIssueLabels({
+                    root,
+                    issue,
+                    add: [config.labels.applyDone],
+                    remove: [config.labels.apply, config.labels.applyReady],
+                    token,
+                    gh: deps.gh,
+                    ...(signal === undefined ? {} : { signal }),
+                  })
+            transitions.push({ issue, action: transition.action })
+          } catch (error) {
+            transitions.push({
+              issue,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+        return { ok: true, merged: number, transitions }
       }
       if (action === 'review') {
         if (live.decision.action !== 'review') return refusal('started')
@@ -1279,6 +1747,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             ok: true,
             head: before,
             unchanged: true,
+            remarks: live.decision.remarks ?? [],
             ...(remark === undefined
               ? {}
               : {
@@ -1317,11 +1786,11 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           ...(records?.archive === undefined
             ? {}
             : { archive: { ...records.archive, branchHead: head } }),
-          remarksProcessedAt: new Date(now()).toISOString(),
         })
         return {
           ok: true,
           head,
+          remarks: live.decision.remarks ?? [],
           ...(remark === undefined
             ? {}
             : {
@@ -1357,8 +1826,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           gh: deps.gh,
           receipts: requireReceipts(deps),
           runId,
+          job: 'monitor',
           token,
           now: now(),
+          clock: now,
           ...(signal === undefined ? {} : { signal }),
         }
         if (action === 'unarchive') return unarchiveChange(io)

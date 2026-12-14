@@ -935,6 +935,10 @@ export interface MonitorRecord {
   readonly failures?: number
   /** The newest owner remark already handled; an older remark never re-triggers. */
   readonly remarksProcessedAt?: string
+  /** Processed owner remark revisions by GitHub event identity. */
+  readonly processedRemarks?: Readonly<Record<string, string>>
+  /** The check attempt identity of the last counted failed attempt. */
+  readonly failureKey?: string
   /** The archive commit state of an implementation pull request. */
   readonly archive?: ArchiveRecord
 }
@@ -956,6 +960,7 @@ export function writeMonitorRecord(
 
 export interface IdentityRecord {
   readonly appLogin: string
+  readonly appAccountId?: number | string
   readonly ownerLogin: string
   readonly monitorLogin: string
 }
@@ -968,6 +973,8 @@ export interface IdentityRecord {
 export interface SelectionRecord {
   readonly runId: string
   readonly candidates: readonly number[]
+  /** Explicit owner-request stage per issue, recorded with the selection. */
+  readonly requests?: Readonly<Record<string, string>>
 }
 
 /** The one selection record; the checkout lock serializes proposal runs. */
@@ -2307,4 +2314,288 @@ export async function consumeReviewEvidence(
     }
   }
   return { consumed: true, entry: appended.entry }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent issue bindings, stage participation, and queued deliveries
+// ---------------------------------------------------------------------------
+
+/** One queued or completed delivery to an issue's persistent session. */
+export interface IssueDeliveryRecord {
+  readonly id: string
+  readonly stage: string
+  readonly event: string
+  readonly attempt: string
+  readonly status: 'queued' | 'delivered' | 'confirmed' | 'failed' | 'suspended'
+  readonly prompt: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly sessionId?: string
+}
+
+/** One stage fact retained for the issue's history and the owner board. */
+export interface IssueStageRecord {
+  readonly stage: string
+  readonly event: string
+  readonly status: string
+  readonly at: string
+  readonly change?: string
+  readonly pullRequest?: number
+  readonly report?: string
+}
+
+/**
+ * The unique repository/issue/task/session binding. The local record is
+ * authoritative; a public issue marker is only a routing hint verified against
+ * this record before any delivery.
+ */
+export interface IssueBinding {
+  readonly version: 1
+  readonly repository: string
+  readonly issue: number
+  readonly checkout: string
+  readonly taskId?: string
+  readonly sessionId?: string
+  readonly coordinator?: string
+  readonly change?: string
+  readonly stage?: string
+  readonly participation?: string
+  readonly status: 'reserved' | 'active' | 'completed' | 'suspended'
+  readonly blockedReason?: string
+  readonly marker?: string
+  readonly stageHistory: readonly IssueStageRecord[]
+  readonly deliveries: readonly IssueDeliveryRecord[]
+  readonly pendingWrites: readonly {
+    readonly intentId: string
+    readonly destination: string
+    readonly revision: string
+    readonly marker: string
+  }[]
+  readonly replies: readonly { readonly threadId: string; readonly appReplyId: string }[]
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export function issueBindingFile(root: string, issue: number): string {
+  assertIssueNumber(issue)
+  return recordFile(root, 'issues', String(issue))
+}
+
+function issueBindingRecord(value: unknown): IssueBinding | undefined {
+  if (!isRecord(value)) return undefined
+  if (
+    value.version !== 1 ||
+    typeof value.repository !== 'string' ||
+    value.repository.trim() === '' ||
+    typeof value.issue !== 'number' ||
+    !Number.isSafeInteger(value.issue) ||
+    value.issue <= 0 ||
+    typeof value.checkout !== 'string' ||
+    typeof value.status !== 'string' ||
+    !['reserved', 'active', 'completed', 'suspended'].includes(value.status) ||
+    !Array.isArray(value.stageHistory) ||
+    !Array.isArray(value.deliveries) ||
+    !Array.isArray(value.pendingWrites) ||
+    !Array.isArray(value.replies) ||
+    typeof value.createdAt !== 'string' ||
+    typeof value.updatedAt !== 'string'
+  ) {
+    return undefined
+  }
+  return value as unknown as IssueBinding
+}
+
+export async function readIssueBinding(
+  root: string,
+  issue: number,
+): Promise<IssueBinding | undefined> {
+  const value = await readEphemeral<unknown>(issueBindingFile(root, issue))
+  if (value === undefined) return undefined
+  return issueBindingRecord(value)
+}
+
+export async function listIssueBindings(root: string): Promise<IssueBinding[]> {
+  let names: string[]
+  try {
+    names = await readdir(join(stateDirectory(root), 'issues'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const bindings: IssueBinding[] = []
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue
+    const value = await readEphemeral<unknown>(join(stateDirectory(root), 'issues', name))
+    const binding = issueBindingRecord(value)
+    if (binding !== undefined) bindings.push(binding)
+  }
+  return bindings
+}
+
+export async function writeIssueBinding(root: string, binding: IssueBinding): Promise<void> {
+  await writeJsonFile(issueBindingFile(root, binding.issue), binding)
+}
+
+/**
+ * Mutate one binding under its own state lock. A missing or unreadable record
+ * fails closed instead of installing a fresh conversation.
+ */
+export async function updateIssueBinding(
+  root: string,
+  issue: number,
+  update: (binding: IssueBinding) => IssueBinding | Promise<IssueBinding>,
+): Promise<IssueBinding> {
+  const file = issueBindingFile(root, issue)
+  return withStateLock(file, async () => {
+    const stored = await readIssueBinding(root, issue)
+    if (stored === undefined) {
+      throw new Error(`backlog: issue #${String(issue)} has no readable binding; inspect the state`)
+    }
+    const next = await update(stored)
+    await writeIssueBinding(root, next)
+    return next
+  })
+}
+
+export interface IssueReservationInput {
+  readonly root: string
+  readonly repository: string
+  readonly issue: number
+  readonly checkout: string
+  readonly now?: () => number
+}
+
+/**
+ * Reserve one issue before creating a task. The reservation is unique in both
+ * directions: one issue has one conversation, and a session belongs to one issue.
+ */
+export async function reserveIssueBinding(input: IssueReservationInput): Promise<{
+  readonly binding: IssueBinding
+  readonly created: boolean
+}> {
+  assertIssueNumber(input.issue)
+  const file = issueBindingFile(input.root, input.issue)
+  return withStateLock(file, async () => {
+    const existing = await readIssueBinding(input.root, input.issue)
+    const at = new Date((input.now ?? Date.now)()).toISOString()
+    if (existing !== undefined) {
+      if (existing.repository !== input.repository) {
+        throw new Error(
+          `backlog: issue #${String(input.issue)} is bound to repository ${existing.repository}, not ${input.repository}`,
+        )
+      }
+      if (existing.checkout !== input.checkout) {
+        throw new Error(
+          `backlog: issue #${String(input.issue)} is bound to checkout ${existing.checkout}, not ${input.checkout}`,
+        )
+      }
+      return { binding: existing, created: false }
+    }
+    const binding: IssueBinding = {
+      version: 1,
+      repository: input.repository,
+      issue: input.issue,
+      checkout: input.checkout,
+      status: 'reserved',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: at,
+      updatedAt: at,
+    }
+    await writeIssueBinding(input.root, binding)
+    await appendJournalEntry(input.root, {
+      kind: 'reservation',
+      key: `${input.repository}#${String(input.issue)}`,
+      phase: 'confirmed',
+      issue: input.issue,
+      data: {
+        repository: input.repository,
+        issue: input.issue,
+        checkout: input.checkout,
+      },
+      at,
+    })
+    return { binding, created: true }
+  })
+}
+
+/** Bind the dedicated task and then the first established session to one issue. */
+export async function bindIssueTask(
+  root: string,
+  issue: number,
+  taskId: string,
+): Promise<IssueBinding> {
+  if (taskId.trim() === '') throw new Error('backlog: an issue task id is required')
+  return updateIssueBinding(root, issue, (binding) => {
+    if (binding.taskId !== undefined && binding.taskId !== taskId) {
+      throw new Error(
+        `backlog: issue #${String(issue)} already has task ${binding.taskId}; refusing task ${taskId}`,
+      )
+    }
+    return {
+      ...binding,
+      taskId,
+      updatedAt: new Date().toISOString(),
+    }
+  })
+}
+
+export async function recordIssueSession(
+  root: string,
+  issue: number,
+  sessionId: string,
+  now: () => number = Date.now,
+): Promise<IssueBinding> {
+  if (sessionId.trim() === '') throw new Error('backlog: an issue session id is required')
+  for (const other of await listIssueBindings(root)) {
+    if (other.issue !== issue && other.sessionId === sessionId) {
+      throw new Error(
+        `backlog: session "${sessionId}" is already bound to issue #${String(other.issue)}; refusing the conflict`,
+      )
+    }
+  }
+  const updated = await updateIssueBinding(root, issue, (binding) => ({
+    ...binding,
+    sessionId,
+    status:
+      binding.status === 'suspended'
+        ? 'active'
+        : binding.status === 'reserved'
+          ? 'active'
+          : binding.status,
+    updatedAt: new Date(now()).toISOString(),
+  }))
+  await appendJournalEntry(root, {
+    kind: 'participation',
+    key: `${updated.repository}#${String(issue)}/session`,
+    phase: 'confirmed',
+    issue,
+    data: { sessionId, taskId: updated.taskId ?? null },
+    at: updated.updatedAt,
+  })
+  return updated
+}
+
+export async function suspendIssueBinding(
+  root: string,
+  issue: number,
+  reason: string,
+): Promise<IssueBinding> {
+  return updateIssueBinding(root, issue, (binding) => ({
+    ...binding,
+    status: 'suspended',
+    blockedReason: reason,
+    updatedAt: new Date().toISOString(),
+  }))
+}
+
+/** Mark an issue completed while retaining its task/session binding for reopening. */
+export async function completeIssueBinding(root: string, issue: number): Promise<IssueBinding> {
+  return updateIssueBinding(root, issue, (binding) => ({
+    ...binding,
+    status: 'completed',
+    updatedAt: new Date().toISOString(),
+  }))
 }

@@ -2,10 +2,11 @@
 name: backlog-implementation
 description: >
   Backlog implementation job: select the merged changes whose receipt matches the current whole-spec
-  PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task
-  reviews explicitly, open one app-authored implementation pull request per change, run the owner H1
-  approval, the shell archive and the H2 approval, merge on green, and open the batched release pull
-  request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review
+  PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane,
+  start the task reviews explicitly, open one app-authored implementation pull request per change,
+  run the owner H1 approval, the shell archive and the single-approval archive-only H2 merge on
+  green, and open or update the batched release pull request. Also supports direct `openspec-apply`
+  entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review
   verdict and never force-pushes.
 ---
 
@@ -18,7 +19,8 @@ the work and stops at the owner's review.
 ## Inputs
 
 - Registry: `.dsh/backlog.json` in the automation checkout. Read it fresh each run.
-- Job: the `implementation` entry (`cap` is the per-batch change cap; the lane cap is fixed at four).
+- Job: the `implementation` entry (legacy `cap` values do not limit the number of changes; the lane
+  cap is fixed at four).
 - Tools: `backlog_implementation`, `backlog_claim`, `backlog_lock`, `backlog_config`, plus the
   `workflows` tool for review starts.
 
@@ -39,10 +41,11 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    task, a failed `openspec validate <name> --strict`, a receipt that does not match the current
    whole-spec `PASS`, an open implementation pull request, or a live claim. Select nothing else, and
    start no worker for a skipped change.
-3. `action: "plan"` composes the one batch this tick may start: the change cap, the lane cap, no two
-   changes sharing a package or a capability, and the oldest plan by `.openspec.yaml` created date
-   winning a capped slot. A plan whose own section count exceeds the lane cap is deferred, never
-   started as an over-limit batch. Everything not in the batch waits for a later tick.
+3. `action: "plan"` composes the tick's conflict-aware groups with no change-count cap: no two changes
+   sharing a package or a capability, and the oldest plan by `.openspec.yaml` created date first. A
+   wide change proceeds in successive groups of at most four concurrent lanes; remaining eligible
+   work stays queued for the next group or tick. Label-driven issues awaiting an explicit
+   `openspec-apply` request are deferred while nightly-only eligible plans proceed.
 4. Claim each change of the batch with `backlog_claim` (`action: "create"`, the full 40-character
    target SHA, the run id). A live claim refuses the change; never replace it. Release the claim with
    `action: "release"` only after the implementation pull request is open.
@@ -75,8 +78,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
 
 ## Archive path
 
-The owner's `APPROVED` review on the implementation head H1 is the permission to archive; it never
-authorizes the archive commit's merge.
+The owner's `APPROVED` review on the implementation head H1 is the one approval: it authorizes
+archiving H1 and merging its verified archive-only successor H2 while the H1 approval remains in
+force. No second approval of H2 is required or requested.
 
 1. The monitor presents the implementation head. Once the owner approves it, the monitor starts the
    integration review on the final branch and waits for its current `PASS`. Then `action:
@@ -90,8 +94,10 @@ authorizes the archive commit's merge.
    the live `APPROVED` owner review on H1 — verifies the change moved under
    `openspec/changes/archive/`, commits the archive and the synced specs as one commit, and pushes it
    as H2. A moved branch, a dismissed review, or a replaced receipt refuses the commit and pushes
-   nothing. The monitor presents H2; the owner approves H2 with a new standard review. A green check
-   set and the H2 approval are the merge permission; the monitor merges, not this job.
+   nothing. The monitor retains the H1 approval, waits for green checks on the verified archive-only
+   H2, and merges on that standing approval; it never requests H2 approval. Only after the merge does
+   it add and confirm `openspec-apply-done` on every covered issue and remove the consumed apply
+   labels.
 
 A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
 the change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
@@ -103,8 +109,19 @@ is an ordinary commit.
 After an implementation pull request merges, `action: "release"` reports whether a new merge exists
 after the last release and whether a release pull request is open. Open one release pull request only
 when a new merge exists and no release PR is open. Patch for fixes and documentation, minor for a new
-capability; a removed capability or requirement stops the run and asks the owner for the major version.
+capability; a removed capability or requirement (including in an archived delta spec) stops the run
+and asks the owner for the major version. If an app-owned release pull request is already open,
+recompute the merged set and update that same branch and pull request in place.
 
 Prepare the release on its branch with the repository's `pnpm release:prepare --version X.Y.Z`, then
 `pnpm build` and `pnpm gen`, commit, and run `action: "open-release"` with the version. The app authors
 the release pull request and the owner merges it; the app never merges a release pull request.
+
+## Direct application
+
+An authenticated owner `openspec-apply` label event for an issue without an adopted proposal starts
+direct entry through `action: "direct-apply"`: record the authorization against the event, covered
+issues, change, and fetched target revision, reconcile any existing work first, and prepare the
+complete dated plan and implementation together on one implementation branch. No prior receipt or
+proposal pull request is required, no artificial earlier stage is recorded, and the request grants
+no archive or merge authority; the owner still approves the implementation head H1.

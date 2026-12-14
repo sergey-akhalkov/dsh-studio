@@ -1,10 +1,11 @@
 ---
 name: backlog-monitor
 description: >
-  Backlog monitor job: process every open automation pull request. Use for the presentation head, the
-  owner APPROVED review filter, the host-signing receipt, the proposal merge, the implementation
-  H1/H2 approvals, the archive and unarchive path, the remark update, the conflict base merge, the
-  check wait, and the one escalation per stall or repeated failure.
+  Backlog monitor job: process every open automation pull request and owner issue label events. Use
+  for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal
+  merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark
+  replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or
+  repeated failure.
 ---
 
 # Backlog monitor job
@@ -41,6 +42,15 @@ run each planned action once.
   new presentation, a new review, and a new approval.
 - A review is processed once. The monitor record holds the processed review ids and the processed-remark
   boundary.
+- Owner remarks are tracked by GitHub event identity and revision, never by one newest timestamp:
+  two comments with equal timestamps are both routed, an edited remark is a new revision, and an app
+  reply carrying the matching reply marker must be confirmed before the remark is recorded handled.
+- `scan` also enumerates every page of issue label events and accepts `openspec-explore`,
+  `openspec-propose`, or `openspec-apply` only from an authenticated owner event, delivering the
+  request to the issue's persistent session. An incomplete page stops the affected decision.
+- Installation credentials are renewed at operation boundaries; there is no owner-credential fallback.
+  Distinct failed CI attempts are counted by head, workflow run identity, and run attempt, not by
+  polling frequency or the number of failed jobs.
 - The approval record names the review's own commit, which is the presented and current head. Every
   write re-reads the head, the reviews, the remarks, the checks, and the receipt first: `present`,
   `approve`, `merge`, `update`, `unarchive`, and `archive` run only while the current decision names
@@ -63,8 +73,9 @@ run each planned action once.
 
 ## Implementation path
 
-1. H1: the owner's `APPROVED` review on the presented implementation head is the permission to arrange
-   the archive. It never authorizes the H2 merge. When the receipt does not match the current
+1. H1: the owner's `APPROVED` review on the presented implementation head is the one approval; it
+   authorizes the archive and the verified archive-only H2 merge while it remains valid. When the
+   receipt does not match the current
    whole-spec `PASS`, the monitor re-presents the plan B head; the owner approves it, `approve` signs
    the B receipt, and the archive resumes.
 2. After H1 is recorded, `action: "review"` returns the explicit `workflows` start for
@@ -80,9 +91,11 @@ run each planned action once.
 3. `commit-archive` reads the same H1 binding again immediately before the commit — including a live
    `APPROVED` owner review on H1 — and pushes the archive commit as H2 — one commit on the same branch.
    A branch that moved, a dismissed review, or a replaced receipt refuses the commit and pushes
-   nothing. The merge waits for the owner's `APPROVED` review on H2 and every check on H2 to pass.
-   `action: "merge"` refuses a head that is neither the recorded archive commit nor the recorded head
-   awaiting that approval.
+   nothing. The monitor retains the H1 presentation and approval, waits for every required check on
+   the verified archive-only H2 to pass, and merges against the expected H2 without asking for a
+   second approval. If the H1 approval is revoked or superseded before merge, the merge is cancelled.
+   After a confirmed merge it confirms the target plan and adds/removes the owner stage labels on
+   every covered issue. Repository protection that would dismiss H1 is reported, never bypassed.
 4. A remark after the archive commit but before the merge: `action: "unarchive"` restores the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
    applies to nothing. A remark the owner approved afterwards still restores first: the order is the

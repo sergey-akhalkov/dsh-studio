@@ -52,6 +52,36 @@ describe('backlog registry', () => {
     expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
   })
 
+  it('defaults include the nine OpenSpec stage labels', () => {
+    expect(DEFAULT_LABELS).toMatchObject({
+      explore: 'openspec-explore',
+      exploreDone: 'openspec-explore-done',
+      propose: 'openspec-propose',
+      proposeDone: 'openspec-propose-done',
+      changeProposal: 'openspec-change-proposal',
+      applyReady: 'openspec-apply-ready',
+      apply: 'openspec-apply',
+      changeApplying: 'openspec-change-applying',
+      applyDone: 'openspec-apply-done',
+    })
+    const resolved = config(
+      JSON.stringify({
+        labels: {
+          explore: 'explore-me',
+          proposeDone: 'proposed',
+          changeApplying: 'applying-now',
+        },
+      }),
+    )
+    expect(resolved.labels.explore).toBe('explore-me')
+    expect(resolved.labels.proposeDone).toBe('proposed')
+    expect(resolved.labels.changeApplying).toBe('applying-now')
+    expect(resolved.labels.exploreDone).toBe('openspec-explore-done')
+    expect(() => config(JSON.stringify({ labels: { explore: '  ' } }))).toThrow(
+      /"labels\.explore" must be a non-empty string/u,
+    )
+  })
+
   it('ships the dependency update job disabled with its own skill and nightly cadence', () => {
     const resolved = config(undefined)
     const dependency = resolved.jobs.filter((job) => job.kind === 'dependency-update')

@@ -12,8 +12,12 @@ import {
   PublicationRejectedError,
   type PublishInput,
   publishDraft,
+  publishStageReport,
+  readIssueSessionMarker,
   SANITIZER_RULES,
   sanitizePublicContent,
+  transitionIssueLabels,
+  writeIssueSessionMarker,
 } from '../src/host/publisher.ts'
 import { readPublication, writeIdentity, writePublication } from '../src/host/state.ts'
 
@@ -82,6 +86,8 @@ class FakeGithub {
   ignoreLabelEdit = false
   /** Hide the app's own comments from every view, like a stub that lost them. */
   hideAppComments = false
+  /** Fail the next issue edit that writes a body without changing it. */
+  ignoreBodyEdit = false
   /** Answer the next issue lists with JSON null, like a partial tracker response. */
   nullLists = 0
   /** Create the issue but fail the call, like a lost create response. */
@@ -215,6 +221,13 @@ class FakeGithub {
           if (label !== '' && !this.ignoreLabelEdit && !issue.labels.includes(label)) {
             issue.labels.push(label)
           }
+        }
+        if (args[index] === '--remove-label') {
+          const label = args[index + 1] ?? ''
+          issue.labels = issue.labels.filter((entry) => entry !== label)
+        }
+        if (args[index] === '--body') {
+          if (!this.ignoreBodyEdit) issue.body = args[index + 1] ?? ''
         }
       }
       return { exitCode: 0, stdout: '', stderr: '' }
@@ -2179,5 +2192,213 @@ describe('issue publisher', () => {
     ).toMatchObject({ action: 'unchanged', issue: 1 })
     expect(issue.comments).toHaveLength(2)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+})
+
+describe('stage reports, routing marker, and label transitions', () => {
+  it('writes the bounded Host sessionId marker preserving owner text and unrelated markers', async () => {
+    const { root, github } = await setup()
+    const issue = github.seed({
+      title: 'Issue',
+      body: 'Owner description.\n\n<!-- unrelated keep=me -->',
+      labels: ['automation'],
+    })
+    const first = await writeIssueSessionMarker({
+      root,
+      issue: issue.number,
+      sessionId: 'session-12345678',
+      token: 'ghs_app',
+      gh: github.runner,
+    })
+    expect(first.action).toBe('updated')
+    expect(issue.body).toContain('Owner description.')
+    expect(issue.body).toContain('<!-- unrelated keep=me -->')
+    expect(issue.body).toContain('<!-- dsh-studio:backlog-session sessionId=session-12345678 -->')
+    const editsBefore = callsOf(github, 'issue', 'edit').length
+    const repeated = await writeIssueSessionMarker({
+      root,
+      issue: issue.number,
+      sessionId: 'session-12345678',
+      token: 'ghs_app',
+      gh: github.runner,
+    })
+    expect(repeated.action).toBe('unchanged')
+    expect(callsOf(github, 'issue', 'edit')).toHaveLength(editsBefore)
+    await expect(
+      writeIssueSessionMarker({
+        root,
+        issue: issue.number,
+        sessionId: 'bad id',
+        token: 'ghs_app',
+        gh: github.runner,
+      }),
+    ).rejects.toThrow(/malformed|bounded/u)
+    expect(readIssueSessionMarker(issue.body)).toEqual({
+      ok: true,
+      sessionId: 'session-12345678',
+    })
+    expect(
+      readIssueSessionMarker('<!-- dsh-studio:backlog-session sessionId=bad id -->'),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('publishes one sanitized exploration report mentioning the owner with a report marker', async () => {
+    const { root, github } = await setup()
+    const issue = github.seed({ title: 'Explore me', body: 'Owner text', labels: ['automation'] })
+    const report = await publishStageReport({
+      root,
+      issue: issue.number,
+      stage: 'explore',
+      event: 'label-event-1',
+      ownerLogin: 'owner',
+      body: '@owner Findings: the failure reproduces on a warm cache. Possible approach: reuse the cache key.',
+      token: 'ghs_app',
+      gh: github.runner,
+      identity: IDENTITY,
+    })
+    expect(report.action).toBe('commented')
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]?.body).toContain('@owner')
+    expect(issue.comments[0]?.body).toContain(report.marker)
+    expect(issue.comments[0]?.author?.login).toBe('app/dsh-agent')
+    const repeated = await publishStageReport({
+      root,
+      issue: issue.number,
+      stage: 'explore',
+      event: 'label-event-1',
+      ownerLogin: 'owner',
+      body: '@owner Findings: the failure reproduces on a warm cache. Possible approach: reuse the cache key.',
+      token: 'ghs_app',
+      gh: github.runner,
+      identity: IDENTITY,
+    })
+    expect(repeated.action).toBe('unchanged')
+    expect(issue.comments).toHaveLength(1)
+    await expect(
+      publishStageReport({
+        root,
+        issue: issue.number,
+        stage: 'explore',
+        event: 'label-event-2',
+        ownerLogin: 'owner',
+        body: 'No owner mention here',
+        token: 'ghs_app',
+        gh: github.runner,
+        identity: IDENTITY,
+      }),
+    ).rejects.toThrow(/mention/u)
+    await expect(
+      publishStageReport({
+        root,
+        issue: issue.number,
+        stage: 'explore',
+        event: 'label-event-3',
+        ownerLogin: 'owner',
+        body: '@owner token ghp_AAAAAAAAAAAAAAAAAAAAAAAA',
+        token: 'ghs_app',
+        gh: github.runner,
+        identity: IDENTITY,
+      }),
+    ).rejects.toBeInstanceOf(PublicationRejectedError)
+  })
+
+  it('does not duplicate an exploration report after an uncertain write', async () => {
+    const { root, github } = await setup()
+    const issue = github.seed({ title: 'Explore me', body: 'Owner text', labels: ['automation'] })
+    github.failAfterComment = true
+    await expect(
+      publishStageReport({
+        root,
+        issue: issue.number,
+        stage: 'explore',
+        event: 'label-event-1',
+        ownerLogin: 'owner',
+        body: '@owner Findings: one report.',
+        token: 'ghs_app',
+        gh: github.runner,
+        identity: IDENTITY,
+      }),
+    ).rejects.toThrow(/transient read failure/u)
+    expect(issue.comments).toHaveLength(1)
+    const recovered = await publishStageReport({
+      root,
+      issue: issue.number,
+      stage: 'explore',
+      event: 'label-event-1',
+      ownerLogin: 'owner',
+      body: '@owner Findings: one report.',
+      token: 'ghs_app',
+      gh: github.runner,
+      identity: IDENTITY,
+    })
+    expect(recovered.action).toBe('unchanged')
+    expect(issue.comments).toHaveLength(1)
+  })
+
+  it('requires the destination label confirmed before removing the consumed label and resumes each interrupted replacement', async () => {
+    const { root, github } = await setup()
+    const issue = github.seed({
+      title: 'Issue',
+      body: 'Owner text',
+      labels: ['openspec-propose', 'unrelated'],
+    })
+    github.ignoreLabelEdit = true
+    await expect(
+      transitionIssueLabels({
+        root,
+        issue: issue.number,
+        add: ['openspec-propose-done'],
+        remove: ['openspec-propose'],
+        token: 'ghs_app',
+        gh: github.runner,
+      }),
+    ).rejects.toThrow(/did not confirm the destination label/u)
+    expect(issue.labels).toContain('openspec-propose')
+    expect(issue.labels).toContain('unrelated')
+    github.ignoreLabelEdit = false
+    const changed = await transitionIssueLabels({
+      root,
+      issue: issue.number,
+      add: ['openspec-propose-done'],
+      remove: ['openspec-propose'],
+      token: 'ghs_app',
+      gh: github.runner,
+    })
+    expect(changed.action).toBe('changed')
+    expect(issue.labels).toEqual(['unrelated', 'openspec-propose-done'])
+    // Destination already present, consumed label still present: resume removal.
+    issue.labels.push('openspec-propose')
+    const resumed = await transitionIssueLabels({
+      root,
+      issue: issue.number,
+      add: ['openspec-propose-done'],
+      remove: ['openspec-propose'],
+      token: 'ghs_app',
+      gh: github.runner,
+    })
+    expect(resumed.action).toBe('changed')
+    expect(issue.labels).not.toContain('openspec-propose')
+    expect(issue.labels).toContain('openspec-propose-done')
+    expect(issue.labels).toContain('unrelated')
+  })
+
+  it('still refuses session identifiers, transcripts, private paths and credentials in ordinary publications', async () => {
+    const { root, github, config } = await setup()
+    for (const body of [
+      'sessionId=abcdef123456',
+      'assistant: personal session message',
+      ['See C:', '\\\\', 'Users', '\\', 'owner', '\\', 'private.txt'].join(''),
+      'client_secret=synthetic-example',
+    ]) {
+      await expect(
+        publishDraft(
+          input(root, github, config, {
+            occurrence: `rejected-${body}`,
+            body,
+          }),
+        ),
+      ).rejects.toBeInstanceOf(PublicationRejectedError)
+    }
+    expect(github.calls).toEqual([])
   })
 })

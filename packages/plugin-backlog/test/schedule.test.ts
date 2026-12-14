@@ -4,6 +4,13 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import {
+  assignSharedChange,
+  deliverIssueWork,
+  ensureIssueTask,
+  type IssueSessionApi,
+  verifyIssueSessionMarker,
+} from '../src/host/issue-delivery.ts'
+import {
   applyBacklogTasks,
   backlogTaskMarker,
   backlogTaskTitle,
@@ -12,7 +19,12 @@ import {
   type ScheduleApi,
   type ScheduleTask,
 } from '../src/host/schedule.ts'
-import { readTaskBinding } from '../src/host/state.ts'
+import {
+  completeIssueBinding,
+  readIssueBinding,
+  readTaskBinding,
+  recordIssueSession,
+} from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -43,6 +55,7 @@ interface RecordedCreate {
   prompt: string
   rrule: string
   cwd: string
+  targetKind: string
 }
 
 interface RecordedEdit {
@@ -77,6 +90,7 @@ class FakeSchedule implements ScheduleApi {
       prompt: request.prompt,
       rrule: request.timing.rrule,
       cwd: request.target.create.cwd,
+      targetKind: request.target.kind,
     })
     const task: FakeTask = {
       id: `task-${String(this.next)}`,
@@ -732,6 +746,431 @@ describe('bootstrap and sync', () => {
       schedule.tasks.some((task) => task.title === backlogTaskTitle('dependency-update')),
     ).toBe(false)
     expect((await readTaskBinding(checkout))?.jobs['dependency-update']).toBeUndefined()
+  })
+})
+
+describe('persistent issue sessions', () => {
+  const repository = 'owner/name'
+
+  async function issueSetup() {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(undefined, ROOT)
+    const first = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    return { schedule, checkout, config, first }
+  }
+
+  it('reserves the issue before creating one persistent new_once task', async () => {
+    const { schedule, checkout, first } = await issueSetup()
+    const second = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    expect(first.created).toBe(true)
+    expect(second.created).toBe(false)
+    expect(second.taskId).toBe(first.taskId)
+    expect(schedule.creates).toHaveLength(1)
+    expect(schedule.creates[0]?.targetKind).toBe('new_once')
+    expect(schedule.creates[0]?.cwd).toBe(checkout)
+    expect(schedule.creates[0]?.title).toBe('Backlog issue #7')
+    const binding = await readIssueBinding(checkout, 7)
+    expect(binding).toMatchObject({
+      repository,
+      issue: 7,
+      checkout,
+      taskId: first.taskId,
+      status: 'reserved',
+    })
+  })
+
+  it('records the first delivery session before accepting further work', async () => {
+    const { checkout, first } = await issueSetup()
+    const prompts: Array<{ requestId: string; sessionId: string; text: string }> = []
+    let created = 0
+    const session: IssueSessionApi = {
+      prompt: (request) => {
+        prompts.push({
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          text: request.content[0]?.text ?? '',
+        })
+        return Promise.resolve({ accepted: true })
+      },
+      create: (request) => {
+        created += 1
+        expect(request.cwd).toBe(checkout)
+        return Promise.resolve({ sessionId: 'session-first-7' })
+      },
+    }
+    const firstDelivery = await deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'explore',
+      event: 'issue-label-event-1',
+      prompt: 'explore https://github.com/owner/name/issues/7',
+      session,
+    })
+    expect(firstDelivery.sessionId).toBe('session-first-7')
+    expect(created).toBe(1)
+    expect(prompts).toHaveLength(0)
+    expect((await readIssueBinding(checkout, 7))?.sessionId).toBe('session-first-7')
+    const second = await deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'propose',
+      event: 'issue-label-event-2',
+      prompt: 'propose https://github.com/owner/name/issues/7',
+      session,
+    })
+    expect(second.sessionId).toBe('session-first-7')
+    expect(created).toBe(1)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionId).toBe('session-first-7')
+    expect(prompts[0]?.text).toContain('/issues/7')
+    // A replay of the same stage event is idempotent.
+    const replay = await deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'propose',
+      event: 'issue-label-event-2',
+      prompt: 'propose https://github.com/owner/name/issues/7',
+      session,
+    })
+    expect(replay.repeated).toBe(true)
+    expect(prompts).toHaveLength(1)
+    expect(first.taskId).toBeTruthy()
+  })
+
+  it('serializes deliveries per issue and runs independent issues in parallel', async () => {
+    const { schedule, checkout } = await issueSetup()
+    const second = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 8,
+      schedule,
+    })
+    await recordIssueSession(checkout, 7, 'session-issue-7')
+    await recordIssueSession(checkout, 8, 'session-issue-8')
+    const order: string[] = []
+    let activeIssue7 = 0
+    let maxIssue7 = 0
+    const gates: Array<() => void> = []
+    const session: IssueSessionApi = {
+      prompt: (request) => {
+        const issue = request.sessionId === 'session-issue-7' ? 7 : 8
+        order.push(`start-${String(issue)}-${request.requestId.split('/')[1] ?? ''}`)
+        if (issue === 7) {
+          activeIssue7 += 1
+          maxIssue7 = Math.max(maxIssue7, activeIssue7)
+        }
+        return new Promise((resolve) => {
+          gates.push(() => {
+            if (issue === 7) activeIssue7 -= 1
+            order.push(`end-${String(issue)}-${request.requestId.split('/')[1] ?? ''}`)
+            resolve({ accepted: true })
+          })
+        })
+      },
+    }
+    const first = deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'explore',
+      event: 'event-a',
+      prompt: 'first',
+      session,
+    })
+    const second7 = deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'propose',
+      event: 'event-b',
+      prompt: 'second',
+      session,
+    })
+    const independent = deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 8,
+      stage: 'explore',
+      event: 'event-c',
+      prompt: 'other issue',
+      session,
+    })
+    for (let attempt = 0; attempt < 200 && gates.length < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    // Issue 7 has one active delivery; the independent issue started in parallel.
+    expect(order.some((entry) => entry.startsWith('start-7'))).toBe(true)
+    expect(order.some((entry) => entry.startsWith('start-8'))).toBe(true)
+    expect(maxIssue7).toBe(1)
+    let settled = false
+    const all = Promise.all([first, second7, independent]).then(() => {
+      settled = true
+    })
+    for (let attempt = 0; attempt < 2000 && !settled; attempt += 1) {
+      while (gates.length > 0) gates.shift()?.()
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    await all
+    // The second issue-7 delivery started only after the first finished.
+    const startA = order.findIndex((entry) => entry.startsWith('start-7-explore'))
+    const endA = order.findIndex((entry) => entry.startsWith('end-7-explore'))
+    const startB = order.findIndex((entry) => entry.startsWith('start-7-propose'))
+    expect(startA).toBeGreaterThanOrEqual(0)
+    expect(endA).toBeGreaterThan(startA)
+    expect(startB).toBeGreaterThan(endA)
+    expect(maxIssue7).toBe(1)
+    expect((await readIssueBinding(checkout, 8))?.deliveries[0]?.status).toBe('confirmed')
+    expect(second.taskId).toBeTruthy()
+  })
+
+  it('suspends a missing or inconsistent bound session without replacement', async () => {
+    const { schedule, checkout, first } = await issueSetup()
+    await recordIssueSession(checkout, 7, 'session-bound-7')
+    const session: IssueSessionApi = {
+      prompt: () => Promise.resolve({ accepted: true }),
+      list: () => Promise.resolve({ items: [] }),
+    }
+    await expect(
+      deliverIssueWork({
+        root: checkout,
+        repository,
+        issue: 7,
+        stage: 'explore',
+        event: 'event-1',
+        prompt: 'explore',
+        session,
+      }),
+    ).rejects.toThrow(/suspended without creating a replacement/u)
+    const suspended = await readIssueBinding(checkout, 7)
+    expect(suspended?.status).toBe('suspended')
+    expect(suspended?.sessionId).toBe('session-bound-7')
+    expect(suspended?.taskId).toBe(first.taskId)
+    const createsBefore = schedule.creates.length
+    await expect(
+      ensureIssueTask({
+        root: checkout,
+        registryRoot: ROOT,
+        repository,
+        issue: 7,
+        schedule,
+      }),
+    ).rejects.toThrow(/suspended/u)
+    expect(schedule.creates).toHaveLength(createsBefore)
+    expect((await readIssueBinding(checkout, 7))?.sessionId).toBe('session-bound-7')
+  })
+
+  it('rejects a copied, malformed or unverifiable sessionId marker', async () => {
+    const { checkout, first } = await issueSetup()
+    await recordIssueSession(checkout, 7, 'session-original-7')
+    const binding = await readIssueBinding(checkout, 7)
+    expect(
+      verifyIssueSessionMarker({
+        body: 'Issue text\n\n<!-- dsh-studio:backlog-session sessionId=session-other-9 -->',
+        binding,
+        repository,
+        issue: 7,
+        checkout,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      verifyIssueSessionMarker({
+        body: 'Issue text\n\n<!-- dsh-studio:backlog-session sessionId=bad id -->',
+        binding,
+        repository,
+        issue: 7,
+        checkout,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      verifyIssueSessionMarker({
+        body: '<!-- dsh-studio:backlog-session sessionId=session-original-7 -->',
+        binding: undefined,
+        repository,
+        issue: 7,
+        checkout,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      verifyIssueSessionMarker({
+        body: '<!-- dsh-studio:backlog-session sessionId=session-original-7 -->',
+        binding,
+        repository,
+        issue: 7,
+        checkout,
+      }),
+    ).toEqual({ ok: true })
+    let prompted = 0
+    await expect(
+      deliverIssueWork({
+        root: checkout,
+        repository,
+        issue: 7,
+        stage: 'explore',
+        event: 'event-copied',
+        prompt: 'explore',
+        issueBody: 'Copied\n\n<!-- dsh-studio:backlog-session sessionId=session-copied-2 -->',
+        session: {
+          prompt: () => {
+            prompted += 1
+            return Promise.resolve({ accepted: true })
+          },
+        },
+      }),
+    ).rejects.toThrow(/conflicts with the locally bound session/u)
+    expect(prompted).toBe(0)
+    const after = await readIssueBinding(checkout, 7)
+    expect(after?.sessionId).toBe('session-original-7')
+    expect(after?.status).toBe('suspended')
+    expect(first.taskId).toBe(after?.taskId)
+  })
+
+  it('reopening a completed issue reuses its original session', async () => {
+    const { schedule, checkout, first } = await issueSetup()
+    await recordIssueSession(checkout, 7, 'session-original-7')
+    await completeIssueBinding(checkout, 7)
+    expect((await readIssueBinding(checkout, 7))?.status).toBe('completed')
+    const repeated = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    expect(repeated.created).toBe(false)
+    expect(repeated.taskId).toBe(first.taskId)
+    expect(repeated.binding.sessionId).toBe('session-original-7')
+    expect(schedule.creates).toHaveLength(1)
+    const prompts: string[] = []
+    const result = await deliverIssueWork({
+      root: checkout,
+      repository,
+      issue: 7,
+      stage: 'apply',
+      event: 'event-reopened',
+      prompt: 'openspec-apply',
+      session: {
+        prompt: (request) => {
+          prompts.push(request.sessionId)
+          return Promise.resolve({ accepted: true })
+        },
+      },
+    })
+    expect(result.sessionId).toBe('session-original-7')
+    expect(prompts).toEqual(['session-original-7'])
+  })
+
+  it('groups compatible issues into one change with one coordinator session and separate bindings', async () => {
+    const { schedule, checkout } = await issueSetup()
+    await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 8,
+      schedule,
+    })
+    await recordIssueSession(checkout, 7, 'session-issue-7')
+    await recordIssueSession(checkout, 8, 'session-issue-8')
+    const bindings = await assignSharedChange({
+      root: checkout,
+      change: 'shared-change',
+      issues: [7, 8],
+      coordinatorIssue: 7,
+    })
+    expect(bindings).toHaveLength(2)
+    expect(bindings.map((binding) => binding.issue)).toEqual([7, 8])
+    expect(bindings.every((binding) => binding.change === 'shared-change')).toBe(true)
+    expect(bindings.every((binding) => binding.coordinator === 'session-issue-7')).toBe(true)
+    expect(bindings.map((binding) => binding.sessionId)).toEqual([
+      'session-issue-7',
+      'session-issue-8',
+    ])
+    expect(bindings.map((binding) => binding.taskId)).toEqual(['task-1', 'task-2'])
+    await expect(
+      assignSharedChange({
+        root: checkout,
+        change: 'another-change',
+        issues: [7],
+        coordinatorIssue: 7,
+      }),
+    ).rejects.toThrow(/already participates in change "shared-change"/u)
+  })
+
+  it('registry sync preserves issue tasks and installation creates no schedules', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const issue = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    expect(schedule.creates).toHaveLength(1)
+    expect(schedule.creates[0]?.targetKind).toBe('new_once')
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          { id: 'proposal', enabled: true },
+          { id: 'exploratory', enabled: false },
+          { id: 'refactoring', enabled: false },
+          { id: 'implementation', enabled: false },
+          { id: 'monitor', enabled: true },
+        ],
+      }),
+      ROOT,
+    )
+    const first = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(first.created.sort()).toEqual(['monitor', 'proposal'])
+    expect(schedule.tasks.some((task) => task.id === issue.taskId)).toBe(true)
+    expect((await readIssueBinding(checkout, 7))?.taskId).toBe(issue.taskId)
+    const disabled = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          { id: 'proposal', enabled: false },
+          { id: 'exploratory', enabled: false },
+          { id: 'refactoring', enabled: false },
+          { id: 'implementation', enabled: false },
+          { id: 'monitor', enabled: false },
+        ],
+      }),
+      ROOT,
+    )
+    const removed = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(removed.removed.sort()).toEqual(['monitor', 'proposal'])
+    expect(schedule.tasks.map((task) => task.id)).toEqual([issue.taskId])
+    // Disabling registry jobs preserves the issue binding and session for recovery.
+    expect(await readIssueBinding(checkout, 7)).toMatchObject({
+      taskId: issue.taskId,
+      repository,
+      issue: 7,
+    })
   })
 })
 

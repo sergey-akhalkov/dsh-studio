@@ -153,11 +153,13 @@ checkout; each ends at an owner gate.
   the owner main checkout (see below).
 
 The implementation and monitor jobs are the second half of the loop: the implementation job selects
-merged changes whose signed receipt digest matches the current whole-spec `PASS`, composes capped
-batches in lane worktrees, starts each due review explicitly, opens one app-authored implementation
-pull request per change on `automation/impl/<name>`, archives through the standard gate, and merges on
-green after the owner's second approval; the monitor processes every open automation pull request,
-handles remarks and conflicts without force-push, and escalates once per stall.
+merged changes whose signed receipt digest matches the current whole-spec `PASS` (and supports direct
+`openspec-apply` entry without an earlier proposal or receipt), composes uncapped conflict-aware
+batches with bounded lane concurrency in lane worktrees, starts each due review explicitly, opens one
+app-authored implementation pull request per change on `automation/impl/<name>` with the
+`openspec-change-applying` label, archives through the standard gate, and merges on green; the
+monitor processes every open automation pull request and owner issue label events, handles remarks
+and conflicts without force-push, and escalates once per stall or repeated failed check attempt.
 
 ## Owner review and approvals
 
@@ -170,11 +172,14 @@ head invalidates the approval.
 - **Proposal approval**: the monitor verifies the current whole-spec `PASS` computed from the approved
   review's commit tree and the green checks, signs the adoption receipt for that `PASS` digest, and
   merges with the app's token.
-- **Implementation approval**: the owner's APPROVED review on the implementation head H1 is the
-  permission to archive; the job then starts the integration review, compares the receipt digest with
-  the current `PASS` immediately before the archive command, runs the standard `openspec archive`
-  through the shell gate, waits for the owner's APPROVED review of the archive commit H2, waits for
-  green checks, and only then merges. H1 never authorizes the H2 merge.
+- **Implementation approval (single approval)**: the owner's APPROVED review on the implementation
+  head H1 authorizes archiving H1 and merging its verified archive-only successor H2 while the H1
+  approval remains valid. The job starts the integration review, compares the receipt digest with the
+  current `PASS` immediately before the archive command, runs the standard `openspec archive`
+  through the shell gate, creates H2 as the sole child of H1, waits for green checks on H2, and
+  merges against H2 without asking for a second approval. Revoking or superseding H1 before
+  publication or merge cancels the transition; repository protection that would dismiss H1 is
+  reported, never bypassed. Issue closure stays with release closeout.
 - A receipt for another plan, a stale `PASS`, or a red check refuses the archive or the merge; a
   remark after the archive restores the change and requires a new approval. A conflict is resolved by
   merging the base into the branch with a normal push; the automation never force-pushes.
@@ -184,8 +189,58 @@ head invalidates the approval.
 ## The owner board
 
 `backlog_board` is the read-only owner view: for each change it lists the proposal pull request, the
-implementation pull request, the current state, and the next owner action. It reads local state and
-GitHub without starting an agent session, and never writes.
+implementation pull request, the current state, and the next owner action; for each participating
+issue it also shows the stage, linked change and pull requests, H1 approval, archive progress,
+blocked reason, and next owner action. It reads local state and GitHub without starting an agent
+session, and never writes.
+
+## Issue-driven stages and persistent sessions
+
+The nine configurable labels default to `openspec-explore`, `openspec-explore-done`,
+`openspec-propose`, `openspec-propose-done`, `openspec-change-proposal`, `openspec-apply-ready`,
+`openspec-apply`, `openspec-change-applying`, and `openspec-apply-done`. Preflight requires all nine
+plus the existing approval, automation, discovery, and priority labels. Only authenticated owner
+label events on an issue request `openspec-explore`, `openspec-propose`, or `openspec-apply`; status
+labels and foreign accounts grant no authority. Label replacements add and confirm the destination
+label before removing the consumed request label, preserve unrelated labels, and resume after an
+interruption.
+
+Each participating issue has one persistent Harness task (`target: new_once`) in the automation
+checkout and one unique repository/issue/task/session binding. The first delivery records the
+session id before further deliveries; later stages, decisions, and review remarks are queued to that
+same session, serialized per issue and parallel across independent issues. A missing, archived, or
+inconsistent bound session suspends delivery for that issue without creating a replacement. The
+Host may write a bounded `sessionId` routing marker into the issue description while preserving the
+owner's text and unrelated markers; the marker is verified against the local binding and never
+grants authority, and ordinary publications still reject session identifiers, transcripts, private
+paths, and credentials.
+
+The monitor polls on the registry's monitor cadence (30 minutes by default), reads every page of
+issue events, discussion, reviews, comments, checks, and pending transitions, and stops an affected
+decision on incomplete evidence. Remark identity and edits are tracked per GitHub event/revision,
+and a reply is confirmed before the remark is marked handled. Installation tokens are renewed at
+operation boundaries with no owner-credential fallback. Discovery publication caps remain; proposal
+and implementation change-count caps no longer limit selection, while conflict exclusions and the
+four-lane bound remain.
+
+## Activation hold, migration, and recovery
+
+`dsh-studio-backlog` ships `disabled: true` and installation or row activation creates no schedule.
+Activation requires explicit owner action after #55 is closed, the regression and isolated
+acceptance evidence is recorded, the GitHub App is installed with the documented permissions and
+private-key profile secret, the machine-local registry is configured, the nine labels are verified,
+and repository protection permits the approved H1 to remain effective for the verified archive-only
+H2. Bootstrap from a normal session in the main checkout is the explicit start; it provisions or
+reuses the clean automation checkout and creates one task per enabled registry job plus one monitor.
+
+Existing registry values, job ids, owned schedules, discovery caps, checkout, completed tasks,
+review evidence, and receipts are preserved. Before resuming, reconcile owned schedules, issue
+bindings, app-authored pull requests, claims, pending publications, and archive transitions; a
+legacy H2 approval wait resumes only after verifying the original live H1 approval and exact
+archive-only successor. For rollback disable the backlog row and its owned registry and issue tasks;
+the automation checkout, GitHub resources, issue bindings, review evidence, and private progress
+remain available for recovery, and in-progress archives are reconciled against their recorded
+approval protocol before an older version resumes.
 
 ## Retrospective row and migration
 
