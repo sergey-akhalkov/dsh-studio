@@ -286,11 +286,14 @@ export async function acquireLease(input) {
             return grantLease(input.root, lease);
         // A corrupt or vanished record is an ambiguous result: fail closed instead
         // of granting ownership over a record this run cannot read.
-        const stored = await readJsonFile(file);
-        if (stored === undefined) {
+        const raw = await readJsonFile(file);
+        if (raw === undefined) {
             throw new Error(`backlog: the lease record "${file}" vanished while it was acquired; inspect it`);
         }
-        if (!isLeaseRecord(stored)) {
+        // A record written before attempts existed is read with its legacy attempt,
+        // not refused: its expiry is journaled and reconciled like a current one.
+        const stored = leaseRecord(raw);
+        if (stored === undefined) {
             throw new Error(`backlog: the lease record "${file}" is unreadable; inspect or remove it`);
         }
         // Read the clock again after the state lock and the record read: a lease
@@ -330,7 +333,7 @@ async function leaseReconciled(root, lease) {
 export async function releaseLease(root, job, runId, attempt, now = Date.now) {
     const file = leaseFile(root, job);
     return withStateLock(file, async () => {
-        const lease = await readEphemeral(file);
+        const lease = leaseRecord(await readEphemeral(file));
         if (lease === undefined)
             return false;
         if (lease.job !== job || lease.runId !== runId || lease.attempt !== attempt)
@@ -352,7 +355,7 @@ export async function releaseLease(root, job, runId, attempt, now = Date.now) {
 }
 /** Read a job lease and whether it is still live. */
 export async function readLease(root, job, now = Date.now) {
-    const lease = await readEphemeral(leaseFile(root, job));
+    const lease = leaseRecord(await readEphemeral(leaseFile(root, job)));
     if (lease === undefined)
         return undefined;
     return { active: lease.expiresAt > now(), lease };
@@ -1120,11 +1123,12 @@ export async function acquireIssueDispatch(request) {
             return grantDispatch(request.root, dispatch);
         // A corrupt or vanished record is an ambiguous result: fail closed instead
         // of granting ownership over a record this run cannot read.
-        const stored = await readJsonFile(file);
-        if (stored === undefined) {
+        const raw = await readJsonFile(file);
+        if (raw === undefined) {
             throw new Error(`backlog: the dispatch record "${file}" vanished while it was acquired; inspect it`);
         }
-        if (!isDispatchRecord(stored)) {
+        const stored = dispatchRecord(raw);
+        if (stored === undefined) {
             throw new Error(`backlog: the dispatch record "${file}" is unreadable; inspect or remove it`);
         }
         // The clock is read again after the lock and the record read.
@@ -1166,7 +1170,7 @@ export async function releaseIssueDispatch(root, issue, delivery, runId, attempt
     assertIssueNumber(issue);
     const file = dispatchFile(root, issue);
     return withStateLock(file, async () => {
-        const dispatch = await readEphemeral(file);
+        const dispatch = dispatchRecord(await readEphemeral(file));
         if (dispatch === undefined)
             return false;
         if (dispatch.delivery !== delivery ||
@@ -1194,35 +1198,76 @@ export async function releaseIssueDispatch(root, issue, delivery, runId, attempt
 /** Read an issue's dispatch and whether it is still live. */
 export async function readIssueDispatch(root, issue, now = Date.now) {
     assertIssueNumber(issue);
-    const dispatch = await readEphemeral(dispatchFile(root, issue));
+    const dispatch = dispatchRecord(await readEphemeral(dispatchFile(root, issue)));
     if (dispatch === undefined)
         return undefined;
     return { active: dispatch.expiresAt > now(), dispatch };
 }
-function isLeaseRecord(value) {
-    if (!isRecord(value))
-        return false;
-    return (typeof value.job === 'string' &&
-        typeof value.runId === 'string' &&
-        typeof value.checkout === 'string' &&
-        typeof value.attempt === 'string' &&
-        typeof value.acquiredAt === 'number' &&
-        typeof value.expiresAt === 'number');
+/**
+ * The attempt a record written before attempts existed carries. It is derived
+ * from the owner, so the migration read is deterministic and the expiry is
+ * journaled (and reconciled) exactly like a current one.
+ */
+function legacyAttempt(runId) {
+    return `${runId}@legacy`;
 }
-function isDispatchRecord(value) {
+/**
+ * The lease a stored value describes, or undefined when it is unreadable. A
+ * record written by an older version has no attempt and is read with its
+ * deterministic legacy attempt instead of being refused as corrupt.
+ */
+function leaseRecord(value) {
     if (!isRecord(value))
-        return false;
-    return (typeof value.issue === 'number' &&
-        typeof value.delivery === 'string' &&
-        value.delivery.trim() !== '' &&
-        typeof value.runId === 'string' &&
-        typeof value.stage === 'string' &&
-        typeof value.checkout === 'string' &&
-        typeof value.attempt === 'string' &&
-        typeof value.startedAt === 'number' &&
-        (value.taskId === undefined || typeof value.taskId === 'string') &&
-        (value.sessionId === undefined || typeof value.sessionId === 'string') &&
-        typeof value.expiresAt === 'number');
+        return undefined;
+    if (typeof value.job !== 'string' ||
+        typeof value.runId !== 'string' ||
+        typeof value.checkout !== 'string' ||
+        (value.attempt !== undefined && typeof value.attempt !== 'string') ||
+        typeof value.acquiredAt !== 'number' ||
+        typeof value.expiresAt !== 'number') {
+        return undefined;
+    }
+    return {
+        job: value.job,
+        runId: value.runId,
+        checkout: value.checkout,
+        attempt: typeof value.attempt === 'string' ? value.attempt : legacyAttempt(value.runId),
+        acquiredAt: value.acquiredAt,
+        expiresAt: value.expiresAt,
+    };
+}
+/**
+ * The dispatch a stored value describes, with the same legacy-attempt migration
+ * as {@link leaseRecord}.
+ */
+function dispatchRecord(value) {
+    if (!isRecord(value))
+        return undefined;
+    if (typeof value.issue !== 'number' ||
+        typeof value.delivery !== 'string' ||
+        value.delivery.trim() === '' ||
+        typeof value.runId !== 'string' ||
+        typeof value.stage !== 'string' ||
+        typeof value.checkout !== 'string' ||
+        (value.attempt !== undefined && typeof value.attempt !== 'string') ||
+        typeof value.startedAt !== 'number' ||
+        (value.taskId !== undefined && typeof value.taskId !== 'string') ||
+        (value.sessionId !== undefined && typeof value.sessionId !== 'string') ||
+        typeof value.expiresAt !== 'number') {
+        return undefined;
+    }
+    return {
+        issue: value.issue,
+        delivery: value.delivery,
+        runId: value.runId,
+        stage: value.stage,
+        checkout: value.checkout,
+        attempt: typeof value.attempt === 'string' ? value.attempt : legacyAttempt(value.runId),
+        startedAt: value.startedAt,
+        expiresAt: value.expiresAt,
+        ...(value.taskId === undefined ? {} : { taskId: value.taskId }),
+        ...(value.sessionId === undefined ? {} : { sessionId: value.sessionId }),
+    };
 }
 /** The full lease identity one expired journal fact recorded, or undefined. */
 function leaseFromJournal(entry) {
@@ -1233,13 +1278,11 @@ function leaseFromJournal(entry) {
         job: data['job'],
         runId: data['runId'],
         checkout: data['checkout'],
-        // shortcut: an entry written before attempts existed carries none; it is
-        // reconciled under its own identity and never matches a live record.
-        attempt: typeof data['attempt'] === 'string' ? data['attempt'] : '',
+        attempt: data['attempt'],
         acquiredAt: data['acquiredAt'],
         expiresAt: data['expiresAt'],
     };
-    return isLeaseRecord(candidate) ? candidate : undefined;
+    return leaseRecord(candidate);
 }
 /** The full dispatch identity one expired journal fact recorded, or undefined. */
 function dispatchFromJournal(entry) {
@@ -1252,16 +1295,16 @@ function dispatchFromJournal(entry) {
         runId: data['runId'] ?? entry.runId,
         stage: data['stage'],
         checkout: data['checkout'],
-        attempt: typeof data['attempt'] === 'string' ? data['attempt'] : '',
+        attempt: data['attempt'],
         startedAt: data['startedAt'],
         expiresAt: data['expiresAt'],
         ...(data['taskId'] === undefined ? {} : { taskId: data['taskId'] }),
         ...(data['sessionId'] === undefined ? {} : { sessionId: data['sessionId'] }),
     };
-    return isDispatchRecord(candidate) ? candidate : undefined;
+    return dispatchRecord(candidate);
 }
 /** Every readable record of one ephemeral kind; a corrupt record reads as absent. */
-async function listEphemeralRecords(root, kind, valid) {
+async function listEphemeralRecords(root, kind, parse) {
     let names;
     try {
         names = await readdir(join(stateDirectory(root), kind));
@@ -1276,8 +1319,9 @@ async function listEphemeralRecords(root, kind, valid) {
         if (!name.endsWith('.json'))
             continue;
         const record = await readEphemeral(join(stateDirectory(root), kind, name));
-        if (record !== undefined && valid(record))
-            records.push(record);
+        const parsed = record === undefined ? undefined : parse(record);
+        if (parsed !== undefined)
+            records.push(parsed);
     }
     return records;
 }
@@ -1374,11 +1418,11 @@ async function unfinishedWork(root, entries, runId) {
 export async function reconcileExpiration(root, options = {}) {
     const clock = options.clock ?? Date.now;
     // Persist every expiry the owning operation did not record before it died.
-    for (const lease of await listEphemeralRecords(root, 'leases', isLeaseRecord)) {
+    for (const lease of await listEphemeralRecords(root, 'leases', leaseRecord)) {
         if (lease.expiresAt <= clock())
             await journalExpiredLease(root, lease);
     }
-    for (const dispatch of await listEphemeralRecords(root, 'dispatches', isDispatchRecord)) {
+    for (const dispatch of await listEphemeralRecords(root, 'dispatches', dispatchRecord)) {
         if (dispatch.expiresAt <= clock())
             await journalExpiredDispatch(root, dispatch);
     }

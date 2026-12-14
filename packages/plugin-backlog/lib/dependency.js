@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
-import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
+import { acquireLease, appendJournalEntry, ensureStateDirectory, readTaskBinding, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
 /**
  * The dependency update job: one Host-owned procedure per inventory row, the
  * upstream-replacement assessment gate, and the per-run report under
@@ -1189,18 +1189,6 @@ async function openAction(seams, root, signal) {
 async function withRun(seams, root, runId, options, action) {
     const ttlMinutes = options.ttlMinutes !== undefined && options.ttlMinutes > 0 ? options.ttlMinutes : 30;
     const ttlMs = ttlMinutes * 60_000;
-    // A dead run's expired lease frees the slot only after its expiry is
-    // reconciled; the batch itself is re-validated against the working tree by
-    // this run's own action, so only external unfinished work would block it.
-    const expired = await readLease(root, JOB, seams.now);
-    if (expired !== undefined && !expired.active) {
-        // shortcut: the dependency job holds no remote claim; lane B/D replace this
-        // empty-work confirmation when its batch facts gain an external check.
-        await reconcileExpiration(root, {
-            clock: seams.now,
-            confirm: async (_fact, unfinished) => unfinished.length === 0,
-        });
-    }
     const lease = await acquireLease({
         root,
         job: JOB,
