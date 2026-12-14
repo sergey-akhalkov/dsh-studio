@@ -388,6 +388,20 @@ function replaceFile(file: string, text: string): void {
   renameSync(temporary, file)
 }
 
+/** Publish calls this process runs one after another; the recovery plan is shared. */
+let publishQueue: Promise<void> = Promise.resolve()
+
+// shortcut: the queue serializes publish calls in this process; two Host
+// processes on one checkout still stage the shared recovery plan concurrently.
+function serializePublish<T>(run: () => Promise<T>): Promise<T> {
+  const result = publishQueue.then(() => run())
+  publishQueue = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the
  * bundle, so a checkout outside this repository never needs a copied script;
@@ -448,16 +462,18 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
         writeFileSync(incoming, text, 'utf8')
         try {
-          // The publisher mints the installation token before it reads or saves
-          // the plan, so a failed mint would lose the submission with its
-          // incoming file. Persist it at the recovery location first and keep
-          // the plan it replaces for the publisher's rejection rollback.
-          const stash = recoveryStashFile(file)
-          if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
-          else rmSync(stash, { force: true })
-          replaceFile(file, text)
-          argv.push('--plan', incoming)
-          return await runPublisher(deps, root, action, argv)
+          return await serializePublish(async () => {
+            // The publisher mints the installation token before it reads or
+            // saves the plan, so a failed mint would lose the submission with
+            // its incoming file. Persist it at the recovery location first and
+            // keep the plan it replaces for the publisher's rejection rollback.
+            const stash = recoveryStashFile(file)
+            if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
+            else rmSync(stash, { force: true })
+            replaceFile(file, text)
+            argv.push('--plan', incoming)
+            return runPublisher(deps, root, action, argv)
+          })
         } finally {
           rmSync(incoming, { force: true })
         }

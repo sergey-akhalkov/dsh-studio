@@ -3230,6 +3230,82 @@ describe('session_retro_publish tool', () => {
     expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=token-loss-0001 -->')
   })
 
+  it('serializes concurrent publications so one call cannot apply another call’s plan', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight' }, {} as never)
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { sessionRace: 9 } })}\n`,
+      'utf8',
+    )
+
+    // Each call holds its token until the test releases it, so a second call is
+    // inside its staging while the first one publishes.
+    const gates: Array<{ promise: Promise<string>; release: () => void }> = []
+    const gated = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => {
+        let resolveToken: (token: string) => void = () => undefined
+        const promise = new Promise<string>((resolve) => {
+          resolveToken = resolve
+        })
+        gates.push({ promise, release: () => resolveToken(APP_TOKEN) })
+        return promise
+      },
+    })
+    const waitForGate = async (count: number): Promise<void> => {
+      for (let attempt = 0; attempt < 400 && gates.length < count; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      expect(gates.length).toBeGreaterThanOrEqual(count)
+    }
+    const planA = JSON.stringify(planFor(window, [safeCandidate('race-plan-a0001', 1)]))
+    const planB = JSON.stringify(planFor(window, [safeCandidate('race-plan-b0001', 2)]))
+    const first = gated.execute({ action: 'publish', root, plan: planA }, {} as never)
+    const second = gated.execute({ action: 'publish', root, plan: planB }, {} as never)
+    await waitForGate(1)
+    gates[0]?.release()
+    const firstResult = (await first) as { created: number[] }
+    await waitForGate(2)
+    gates[1]?.release()
+    const secondError = await second.then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+
+    // The first call applied and committed only its own plan.
+    expect(firstResult.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=race-plan-a0001 -->')
+    expect(fake.issues[0]?.body).not.toContain('race-plan-b0001')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.processed).toEqual({ sessionRace: 9 })
+    expect(committed.lastCutoff).toBe(window.to)
+    expect(committed.recentWindows).toHaveLength(1)
+    expect(committed.recentWindows[0]?.id).toBe(window.id)
+    expect(committed.recentWindows[0]?.plan).toMatch(/^[0-9a-f]{64}$/u)
+    expect(existsSync(positions)).toBe(false)
+
+    // The second call finds its window committed and never applies its plan.
+    expect(secondError).toBeInstanceOf(Error)
+    expect(secondError?.message).toMatch(/does not match the pending window/u)
+    const after = loadProgress(progressFile(root))
+    expect(after.recentWindows).toHaveLength(1)
+    expect(after.pending?.id).not.toBe(window.id)
+  })
+
   it('refuses a relative root and a publish without a plan', async () => {
     const tool = buildPublishTool({ resolveRoot: unusableRoot, now: () => NOW })
     await expect(
