@@ -41,6 +41,7 @@ interface WorkspaceState {
   version: number
   readonly retained: Map<string, RetainedValue>
   readonly running: Map<string, RunningRead>
+  lastObservation?: string
 }
 
 /** Most workspaces whose reads stay retained; the least recently used is dropped. */
@@ -146,6 +147,19 @@ export class WorkspaceReads {
     for (const entry of kept)
       state.retained.set(entry.name, { version: state.version, value: entry.value })
     return state.version
+  }
+
+  /** Touch one workspace state, creating it and evicting the least recently used. */
+  /**
+   * Record one observation token. Returns true for a token not applied before,
+   * so a new save advances the version once while a duplicate notification of
+   * the same save from another session can join the current post-write read.
+   */
+  applyObservation(workspace: string, token: string): boolean {
+    const state = this.state(workspace)
+    if (state.lastObservation === token) return false
+    state.lastObservation = token
+    return true
   }
 
   /** Touch one workspace state, creating it and evicting the least recently used. */

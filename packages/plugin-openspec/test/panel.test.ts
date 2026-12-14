@@ -154,6 +154,7 @@ import {
   matchesQuery,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observationFreshness,
   openSpecTarget,
   openSpecTitle,
   parseTaskGroups,
@@ -1586,6 +1587,31 @@ describe('OpenSpec panel data layer', () => {
     expect(fileAddress('s1', 'openspec/changes/add-auth/specs/auth/spec.md')).toBe(
       'dsh-resource://file/session/s1/openspec/changes/add-auth/specs/auth/spec.md',
     )
+  })
+
+  it('builds stable observation tokens from relative paths and live versions', () => {
+    const tasks = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
+    const proposal = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
+    const token = observationFreshness([
+      [tasks, 'v2'],
+      [proposal, 'v1'],
+    ])
+    expect(token).toEqual(
+      observationFreshness([
+        [fileAddress('s2', 'openspec/changes/add-auth/proposal.md'), 'v1'],
+        [fileAddress('s2', 'openspec/changes/add-auth/tasks.md'), 'v2'],
+      ]),
+    )
+    expect(token).not.toEqual(
+      observationFreshness([
+        [tasks, 'v3'],
+        [proposal, 'v1'],
+      ]),
+    )
+    expect(observationFreshness([[tasks, undefined]])).not.toEqual(
+      observationFreshness([[tasks, 'v2']]),
+    )
+    expect(observationFreshness([])).toBe(true)
   })
 
   it('remembers the root segment in injected storage', () => {
@@ -5954,6 +5980,112 @@ describe('OpenSpec panel snapshot paint', () => {
     ).toBe(true)
     writer.destroy()
     reader.destroy()
+  })
+
+  it('sends a new observation token for a second save during a held row verification', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const doneRow = { ...activeRow, completedTasks: 2, status: 'complete', phase: 'complete' }
+      const held = deferred<Response>()
+      let rowCalls = 0
+      let version = 0
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          if (rowCalls === 1) return held.promise
+          return Promise.resolve(response({ row: doneRow, workspace: 'w', version: 3 }))
+        }
+        if (target.includes('fresh=1')) version += 1
+        return Promise.resolve(
+          response({
+            changes: [activeRow],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            pending: [],
+            workspace: 'w',
+            version,
+          }),
+        )
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (observation === undefined) throw new Error('change-list observation missing')
+      const mounted = mount(ChangeListObservation as never, observation.props as never)
+      mounted.render()
+      const versions: Record<string, string> = {}
+      const useResource = (address: string): ResourceFacts => ({
+        status: 'live',
+        value: { version: versions[address] ?? 'v1' },
+      })
+      const watches = new Map<string, Mounted<never>>()
+      const sync = (): void => {
+        for (const element of nodes(mounted.tree).filter((node) => node.type === FileWatch)) {
+          const address = element.props.address as string
+          const props = { ...element.props, useResource }
+          const existing = watches.get(address)
+          if (existing === undefined) {
+            const created = mount(FileWatch as never, props as never)
+            created.render()
+            watches.set(address, created)
+          } else {
+            existing.render(props as never)
+          }
+        }
+      }
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      const tasksAddress = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
+      versions[tasksAddress] = 'v2'
+      const first = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (first === undefined) throw new Error('change-list observation missing')
+      mounted.render(first.props as never)
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(rowCalls).toBe(1)
+
+      // The second save lands while the first row read is still held.
+      versions[tasksAddress] = 'v3'
+      const second = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (second === undefined) throw new Error('change-list observation missing')
+      mounted.render(second.props as never)
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(rowCalls).toBe(2)
+      const rowUrls = fetchMock.mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.includes('row=add-auth'))
+      expect(rowUrls[0]).toContain('observe=')
+      expect(rowUrls[1]).toContain('observe=')
+      expect(rowUrls[1]).not.toBe(rowUrls[0])
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+
+      // The held first verification completes last and cannot restore 1/2.
+      held.resolve(response({ row: activeRow, workspace: 'w', version: 2 }))
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+      for (const watch of watches.values()) watch.destroy()
+      mounted.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

@@ -80,6 +80,7 @@ import {
   mergeChangeParts,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observationFreshness,
   observedChange,
   onBindingNotice,
   openSpecTarget,
@@ -994,7 +995,7 @@ export function FileWatch(props: {
   readonly address: string
   readonly useResource: UseResource
   settle(address: string, observable: boolean, continuous: boolean): void
-  change(): void
+  change(version?: string): void
 }): null {
   const file = props.useResource(props.address)
   const state = useRef<WatchState>({ settled: false, live: false })
@@ -1019,24 +1020,25 @@ export function FileWatch(props: {
       settled.current(props.address, true, continuity === 'continued')
       // A resumed view whose remembered version already moved sees the same
       // signal a live bump would produce: one changed report after settling.
-      if (continuity === 'changed') changed.current()
+      if (continuity === 'changed') changed.current(version)
       return
     }
     if (status === 'live') {
       if (!current.live) {
-        changed.current()
+        if (version !== undefined) rememberObservedVersion(props.address, version)
+        changed.current(version)
         current.baseline = version
         current.live = true
       } else if (version !== current.baseline) {
         current.baseline = version
         if (version !== undefined) rememberObservedVersion(props.address, version)
-        changed.current()
+        changed.current(version)
       }
       return
     }
     if (current.live) {
       current.live = false
-      changed.current()
+      changed.current(undefined)
     }
   }, [status, version])
   return null
@@ -1613,11 +1615,15 @@ export function ChangeListObservation(props: {
   readonly rows: readonly ChangeRow[]
   readonly useResource: UseResource
   /** One affected active row after its files changed. */
-  refreshRow(name: string): void
+  refreshRow(name: string, fresh?: ReadFreshness): void
   /** Reconcile active CLI membership after a directory membership event. */
-  reconcile(): void
+  reconcile(fresh?: ReadFreshness): void
 }): ReactNode {
-  const batch = useRef({ names: new Set<string>(), membership: false })
+  const batch = useRef({
+    names: new Set<string>(),
+    membership: false,
+    versions: new Map<string, string | undefined>(),
+  })
   const latest = useRef(props)
   latest.current = props
   const disposed = useRef(false)
@@ -1629,12 +1635,13 @@ export function ChangeListObservation(props: {
   )
   const notify = useLiveReload(() => {
     const pending = batch.current
-    batch.current = { names: new Set(), membership: false }
+    batch.current = { names: new Set(), membership: false, versions: new Map() }
+    const fresh = observationFreshness([...pending.versions.entries()])
     if (pending.membership) {
-      latest.current.reconcile()
+      latest.current.reconcile(fresh)
       return
     }
-    for (const name of pending.names) latest.current.refreshRow(name)
+    for (const name of pending.names) latest.current.refreshRow(name, fresh)
   })
   const observation = useObservation(() => {
     // Subscriptions became ready without proven continuity: reconcile membership.
@@ -1645,10 +1652,11 @@ export function ChangeListObservation(props: {
   const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
   const addresses = [...fileAddresses, ...directoryAddresses]
   observation.add(addresses)
-  const changed = (address: string): void => {
+  const changed = (address: string, version?: string): void => {
     if (disposed.current) return
     const target = observedChange(props.sessionId, address)
     if (target === undefined) return
+    batch.current.versions.set(address, version)
     if ('membership' in target) batch.current.membership = true
     else batch.current.names.add(target.name)
     notify()
@@ -1659,7 +1667,7 @@ export function ChangeListObservation(props: {
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={() => changed(address)}
+      change={(version) => changed(address, version)}
     />
   ))
 }
@@ -1669,10 +1677,15 @@ export function DirectoryObservation(props: {
   readonly sessionId: string
   readonly path: string
   readonly useResource: UseResource
-  reload(): void
+  reload(fresh?: ReadFreshness): void
 }): ReactNode {
-  const notify = useLiveReload(props.reload)
-  const observation = useObservation(notify)
+  const dirty = useRef(new Map<string, string | undefined>())
+  const notify = useLiveReload(() => {
+    const entries = [...dirty.current.entries()]
+    dirty.current.clear()
+    props.reload(entries.length > 0 ? observationFreshness(entries) : true)
+  })
+  const observation = useObservation(() => notify())
   const address = fileAddress(props.sessionId, props.path)
   observation.add([address])
   return (
@@ -1680,7 +1693,10 @@ export function DirectoryObservation(props: {
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={observation.change}
+      change={(version) => {
+        dirty.current.set(address, version)
+        observation.change()
+      }}
     />
   )
 }
@@ -1905,10 +1921,10 @@ export function RootBody(props: RootBodyProps): ReactNode {
   // membership, enriches only that row, and shares the progress read with an
   // open detail. A failed read falls back to the full list read.
   const rowSequences = useRef(new Map<string, number>())
-  const refreshRow = (name: string): void => {
+  const refreshRow = (name: string, fresh: ReadFreshness = true): void => {
     const current = (rowSequences.current.get(name) ?? 0) + 1
     rowSequences.current.set(name, current)
-    requestActiveRow(sessionId, name, true).then(
+    requestActiveRow(sessionId, name, fresh).then(
       (response) => {
         // A newer write's read owns this row; an obsolete reply changes nothing.
         if (rowSequences.current.get(name) !== current) return
@@ -2078,7 +2094,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           rows={knownRows.current}
           useResource={useResource}
           refreshRow={refreshRow}
-          reconcile={() => changes.reload(true)}
+          reconcile={(fresh) => changes.reload(fresh ?? true)}
         />
       ) : null}
       {segment === 'specs' ? (
@@ -2086,7 +2102,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           path="openspec/specs"
           useResource={useResource}
-          reload={() => capabilities.reload(true)}
+          reload={(fresh) => capabilities.reload(fresh ?? true)}
         />
       ) : null}
       <RootView
@@ -2206,8 +2222,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     // The change name and family are fixed for the tab's lifetime.
   }, [])
   useTabRefresh(tab, () => read.reload('verify'))
-  const notify = useLiveReload(() => read.reload(true))
-  const observation = useObservation(notify)
+  const dirty = useRef(new Map<string, string | undefined>())
+  const notify = useLiveReload(() => {
+    const entries = [...dirty.current.entries()]
+    dirty.current.clear()
+    read.reload(entries.length > 0 ? observationFreshness(entries) : true)
+  })
+  const observation = useObservation(() => notify())
   const labels = useMarkdownLabels(t)
   // Keep every delta ever reported for this body's lifetime: a response that
   // omits a deleted file must not unmount its watch, or recreation is missed.
@@ -2237,7 +2258,10 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           address={address}
           useResource={useResource}
           settle={observation.settle}
-          change={observation.change}
+          change={(version) => {
+            dirty.current.set(address, version)
+            observation.change()
+          }}
         />
       ))}
       {readContent(
@@ -2350,10 +2374,15 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     // The capability id is fixed for the tab's lifetime.
   }, [])
   useTabRefresh(tab, () => read.reload('verify'))
-  const notify = useLiveReload(() => read.reload(true))
-  const observation = useObservation(notify)
-  const labels = useMarkdownLabels(t)
+  const dirty = useRef(new Map<string, string | undefined>())
   const address = fileAddress(sessionId, capabilitySpecPath(id))
+  const notify = useLiveReload(() => {
+    const entries = [...dirty.current.entries()]
+    dirty.current.clear()
+    read.reload(entries.length > 0 ? observationFreshness(entries) : true)
+  })
+  const observation = useObservation(() => notify())
+  const labels = useMarkdownLabels(t)
   observation.add([address])
   const useResource = props.useResource ?? noResource
   return (
@@ -2362,7 +2391,10 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
         address={address}
         useResource={useResource}
         settle={observation.settle}
-        change={observation.change}
+        change={(version) => {
+          dirty.current.set(address, version)
+          observation.change()
+        }}
       />
       {readContent(
         read.state,

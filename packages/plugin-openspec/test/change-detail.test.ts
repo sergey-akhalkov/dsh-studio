@@ -3214,6 +3214,94 @@ describe('openspec read routes', () => {
     expect(spawnMock).toHaveBeenCalledTimes(2)
   })
 
+  it('advances once per new observation token and joins the same save from another session', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const initial = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    expect(((await (await initial).json()) as { version: number }).version).toBe(0)
+
+    const token1 = encodeURIComponent('openspec/changes/add-auth/tasks.md@v1')
+    const token2 = encodeURIComponent('openspec/changes/add-auth/tasks.md@v2')
+    // First save: a fresh read starts at version 1 and stays held.
+    const save1 = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token1}`,
+    )
+    expect(children).toHaveLength(2)
+    // Second save arrives while the first read is still running: a new token
+    // advances to version 2 and starts its own post-write read.
+    const save2 = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token2}`,
+    )
+    expect(children).toHaveLength(3)
+    // Another session observing the same save shares that read without a CLI run.
+    const joined = harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&active=1&fresh=1&version=0&observe=${token2}`,
+    )
+    expect(children).toHaveLength(3)
+
+    complete(
+      children[2] as FakeChild,
+      0,
+      listOutput(cwd, [{ name: 'add-auth', completedTasks: 2, totalTasks: 2, status: 'complete' }]),
+    )
+    const save2Body = (await (await save2).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(save2Body.version).toBe(2)
+    expect(save2Body.changes[0]).toMatchObject({ completedTasks: 2, status: 'complete' })
+    const joinedBody = (await (await joined).json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(joinedBody.version).toBe(2)
+    expect(joinedBody.changes[0]?.completedTasks).toBe(2)
+
+    // The old first save's 1/2 completion arrives last and cannot be published.
+    complete(
+      children[1] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    const save1Body = (await (await save1).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(save1Body.version).toBe(2)
+    expect(save1Body.changes[0]).toMatchObject({ completedTasks: 2, status: 'complete' })
+    const cached = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const cachedBody = (await (await cached).json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(cachedBody.version).toBe(2)
+    expect(cachedBody.changes[0]?.completedTasks).toBe(2)
+    expect(spawnMock).toHaveBeenCalledTimes(3)
+  })
+
   it('reuses one capability inventory for the inventory, count and named validation', async () => {
     const cwd = workspace()
     writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')

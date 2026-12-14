@@ -1959,11 +1959,38 @@ export function clearReads(): void {
  * `'verify'` forces the source even when the displayed version is stale, so a
  * user Retry never joins a snapshot from before the cause was fixed.
  */
-export type ReadFreshness = boolean | 'verify'
+export type ReadFreshness = boolean | 'verify' | ObservedFreshness
+
+/** One observation-token freshness: the sorted live file versions of a save batch. */
+export interface ObservedFreshness {
+  readonly observe: string
+}
+
+/**
+ * Build one observation token from the live file versions that triggered a
+ * view's batch. Paths are workspace-relative so two sessions observing one
+ * save produce the same token.
+ */
+export function observationFreshness(
+  entries: readonly (readonly [string, string | undefined])[],
+): ReadFreshness {
+  if (entries.length === 0) return true
+  const parts = entries
+    .map(([address, version]) => {
+      const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
+      return `${match?.[1] ?? address}@${version ?? 'absent'}`
+    })
+    .sort()
+  return { observe: parts.join('\n') }
+}
 
 /** The query fragment a read sends so the Host can reconcile or verify. */
 function freshness(sessionId: string, fresh: ReadFreshness): string {
   if (fresh === false) return ''
+  if (typeof fresh === 'object') {
+    const version = versionOf(sessionId)
+    return `&fresh=1${version === undefined ? '' : `&version=${String(version)}`}&observe=${encodeURIComponent(fresh.observe)}`
+  }
   // A forced check carries no remembered version: sending an older one would
   // let the Host join a post-write read instead of checking the source.
   if (fresh === 'verify') return '&fresh=1'

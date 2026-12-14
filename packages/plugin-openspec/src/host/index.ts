@@ -599,6 +599,18 @@ function routeRead<T>(
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
   const observed = params.get('version')
+  const observe = params.get('observe')
+  if (fresh && observe !== null) {
+    if (reads.applyObservation(workspace, observe)) {
+      // A newly observed save advances the version even while an earlier read
+      // is still running, so that obsolete completion cannot publish.
+      reads.invalidate(workspace, keep)
+      return reads.read(workspace, name, () => run(true), { fresh: true })
+    }
+    // Another session's notification of the same save joins the current
+    // post-write read instead of advancing the version a second time.
+    return reads.read(workspace, name, () => run(false), { fresh: false })
+  }
   const current = reads.versionOf(workspace)
   const reconcile = fresh && (observed === null || observed === String(current))
   if (reconcile) reads.invalidate(workspace, keep)
