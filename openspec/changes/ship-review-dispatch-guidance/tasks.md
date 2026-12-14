@@ -22,7 +22,7 @@ the design and can proceed independently.
 
 - [x] 3.1 Run `openspec validate ship-review-dispatch-guidance --strict` and check both deltas against their accepted requirements. Verify the existing batch-start contract, provider configuration, `reviewAutostart: false`, and review gate semantics remain unchanged.
 - [x] 3.2 Run `pnpm gen` and commit the generated setup copies. Verify each packaged guidance asset matches its source byte for byte, `pnpm gen:check` passes, and no unrelated generated differences are included.
-- [ ] 3.3 Verify the packaged setup in an isolated session with a throwaway `DSH_HOME` and a project without local guidance. Confirm the working contract contains both tactics before any skill loads and the loaded apply skill agrees. Check one workspace with several due units and separate lane worktrees against the existing batch and worktree behavior. Verify a current portable approval travels with its branch while the originating run remains local.
+- [x] 3.3 Verify the packaged setup in an isolated session with a throwaway `DSH_HOME` and a project without local guidance. Confirm the working contract contains both tactics before any skill loads and the loaded apply skill agrees. Check one workspace with several due units and separate lane worktrees against the existing batch and worktree behavior. Verify a current portable approval travels with its branch while the originating run remains local.
 - [ ] 3.4 After live reviews settle, run `pnpm validate:repo` and use the integration batch's single `pnpm check` on the pinned combined revision. Verify the checks pass and generated output remains clean. Record the tested revision and results.
 
 ### Workflow follow-up
