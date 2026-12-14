@@ -82,6 +82,12 @@ class FakeGithub {
   ignoreLabelEdit = false
   /** Hide the app's own comments from every view, like a stub that lost them. */
   hideAppComments = false
+  /** Answer the next issue lists with JSON null, like a partial tracker response. */
+  nullLists = 0
+  /** Create the issue but fail the call, like a lost create response. */
+  loseCreate = false
+  /** Omit the comment array from every issue view, like a partial tracker response. */
+  hideCommentArray = false
   /** Delay every labelled list, widening the window a concurrent read could use. */
   listDelayMs = 0
   private next = 1
@@ -136,6 +142,10 @@ class FakeGithub {
   } {
     const [area, action] = args
     if (area === 'issue' && action === 'list') {
+      if (this.nullLists > 0) {
+        this.nullLists -= 1
+        return { exitCode: 0, stdout: 'null', stderr: '' }
+      }
       const labelIndex = args.indexOf('--label')
       const label = labelIndex === -1 ? undefined : (args[labelIndex + 1] ?? '')
       const limitIndex = args.indexOf('--limit')
@@ -167,6 +177,11 @@ class FakeGithub {
         'OPEN',
         APP_AUTHOR,
       )
+      // The response can be lost after the tracker accepted the create.
+      if (this.loseCreate) {
+        this.loseCreate = false
+        return { exitCode: 1, stdout: '', stderr: 'create response lost' }
+      }
       return {
         exitCode: 0,
         stdout: `https://github.com/owner/name/issues/${String(issue.number)}\n`,
@@ -229,10 +244,14 @@ class FakeGithub {
             number: issue.number,
             state: issue.state,
             labels: issue.labels.map((name) => ({ name })),
-            comments: visible.map((comment) => ({
-              body: comment.body,
-              ...(comment.author === undefined ? {} : { author: comment.author }),
-            })),
+            ...(this.hideCommentArray
+              ? {}
+              : {
+                  comments: visible.map((comment) => ({
+                    body: comment.body,
+                    ...(comment.author === undefined ? {} : { author: comment.author }),
+                  })),
+                }),
           }),
           stderr: '',
         }
@@ -1587,7 +1606,7 @@ describe('issue publisher', () => {
     })
   })
 
-  it('publishes another finding at the search bound when the note has a number', async () => {
+  it('stops at the search bound when a new finding’s absence is unproven', async () => {
     const root = await tempRoot()
     await writeIdentity(root, IDENTITY)
     const github = new FakeGithub()
@@ -1607,22 +1626,24 @@ describe('issue publisher', () => {
       /transient read failure/u,
     )
     const fingerprint = fingerprintOf('exploratory', call.title)
-    // The unlabelled full list reaches its bound, but the only unfinished create
-    // has a saved number, so no marker search is needed to publish this one.
+    // The unfinished create has a saved number, but the new finding has no
+    // record at all: only a complete label-independent marker search proves it
+    // absent, and the unlabelled list reaches its bound.
     for (let index = 0; index < 1000; index += 1) {
       github.seed({ title: `noise ${String(index)}`, body: 'unrelated', labels: [] })
     }
-    const other = await publishDraft(
-      input(root, github, config, {
-        ...call,
-        title: 'Slow test suite',
-        body: 'The suite takes 90 seconds on a warm cache.',
-        labels: ['priority:1'],
-        occurrence: 'window-2',
-      }),
-    )
-    expect(other).toMatchObject({ action: 'created' })
-    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    await expect(
+      publishDraft(
+        input(root, github, config, {
+          ...call,
+          title: 'Slow test suite',
+          body: 'The suite takes 90 seconds on a warm cache.',
+          labels: ['priority:1'],
+          occurrence: 'window-2',
+        }),
+      ),
+    ).rejects.toThrow(/1000-issue bound/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
     expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
       issue: 1,
     })
@@ -1963,6 +1984,104 @@ describe('issue publisher', () => {
     const { root, github, config } = await setup()
     await expect(publishDraft(input(root, github, config, { runId: '' }))).rejects.toThrow(
       /run id is required/u,
+    )
+    expect(github.calls).toHaveLength(0)
+  })
+
+  it('refuses a null issue list instead of creating a second issue', async () => {
+    const { root, github, config } = await setup()
+    const call = input(root, github, config)
+    // The create reaches the tracker but its response is lost, so the retry has
+    // only a marker search to prove the unfinished create absent.
+    github.loseCreate = true
+    await expect(publishDraft(call)).rejects.toThrow(/creating the issue failed/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    // A null list is not an empty list: absence is unproven, so no create runs.
+    github.nullLists = 2
+    await expect(publishDraft(call)).rejects.toThrow(/issue list could not be read/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(github.issues).toHaveLength(1)
+  })
+
+  it('refuses to comment when the issue view carries no comment array', async () => {
+    const { root, github, config } = await setup()
+    await publishDraft(input(root, github, config))
+    const second = input(root, github, config, {
+      occurrence: 'window-2',
+      body: 'The checkout is still slow.',
+    })
+    // The comment is delivered, then its read-back fails and records nothing.
+    github.failAfterComment = true
+    await expect(publishDraft(second)).rejects.toThrow(/transient read failure/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    // A view without the comment array proves nothing: the retry must not send
+    // the same comment again.
+    github.hideCommentArray = true
+    await expect(publishDraft(second)).rejects.toThrow(/comments of issue #1 could not be read/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+  })
+
+  it('finds the marker-carrying issue under another label instead of duplicating it', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    // The issue lost the job label, so the labelled search cannot see it; only
+    // its own marker proves the finding is already published.
+    const existing = github.seed({
+      title,
+      body: `The original finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+      labels: ['priority:P2'],
+    })
+    const result = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))
+    expect(result).toMatchObject({ action: 'commented', issue: existing.number })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+    expect(existing.comments).toHaveLength(1)
+    expect(existing.labels).toContain('exploratory testing')
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      findings: { [fingerprint]: { issue: existing.number } },
+    })
+  })
+
+  it('keeps the confirmed issue updatable when a quoted foreign marker precedes its own', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const foreign = issueMarker('exploratory', '0123456789abcdef')
+    const real = github.seed({
+      title,
+      body: `Quoted from another issue: ${foreign}\n\n${issueMarker('exploratory', fingerprint)}`,
+      state: 'CLOSED',
+    })
+    // An unrelated app-authored issue carries a copy of this finding's marker;
+    // the recorded target, not the copy, is this finding's publication.
+    const copy = github.seed({
+      title: 'Unrelated tracking issue',
+      body: `The finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+    })
+    await writePublication(root, 'exploratory', {
+      findings: {
+        [fingerprint]: { issue: real.number, lastOccurrence: 'window-0', updatedAt: 'now' },
+      },
+      runs: {},
+    })
+    const result = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))
+    expect(result).toMatchObject({ action: 'reopened', issue: real.number })
+    expect(real.comments).toHaveLength(1)
+    expect(copy.comments).toHaveLength(0)
+    // A genuine repeat against the recorded target sends nothing new.
+    expect(
+      await publishDraft(input(root, github, config, { occurrence: 'window-1' })),
+    ).toMatchObject({ action: 'unchanged', issue: real.number })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+    expect(real.comments).toHaveLength(1)
+    expect(copy.comments).toHaveLength(0)
+  })
+
+  it('refuses a draft that carries the reserved publisher marker', async () => {
+    const { root, github, config } = await setup()
+    const body = `The checkout is slow. Quoted from another issue: ${issueMarker('exploratory', '0123456789abcdef')}`
+    await expect(publishDraft(input(root, github, config, { body }))).rejects.toThrow(
+      /reserved publisher marker.*dsh-studio:backlog/u,
     )
     expect(github.calls).toHaveLength(0)
   })

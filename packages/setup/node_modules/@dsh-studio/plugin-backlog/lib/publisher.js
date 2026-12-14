@@ -303,9 +303,18 @@ export function fingerprintOf(job, title) {
     const normalized = title.trim().replace(/\s+/gu, ' ').toLowerCase();
     return createHash('sha256').update(`${job}\n${normalized}`).digest('hex').slice(0, 16);
 }
-const MARKER = /<!-- dsh-studio:backlog job=([^ ]+) fingerprint=([0-9a-f]+) -->/u;
+const MARKER = /<!-- dsh-studio:backlog job=([^ ]+) fingerprint=([0-9a-f]+) -->/gu;
+// The publisher's own markers are reserved: a draft that already carries one
+// would publish another finding's marker as its own.
+const RESERVED_MARKER = /<!--\s*dsh-studio:backlog/u;
 function issueMarker(job, fingerprint) {
     return `<!-- dsh-studio:backlog job=${job} fingerprint=${fingerprint} -->`;
+}
+/** Whether the body carries this finding's own marker; a quoted foreign one never hides it. */
+function carriesOwnMarker(body, job, fingerprint) {
+    if (typeof body !== 'string')
+        return false;
+    return [...body.matchAll(MARKER)].some((match) => match[1] === job && match[2] === fingerprint);
 }
 function commentMarker(job, fingerprint, occurrence) {
     // The occurrence never appears publicly: only its irreversible digest does,
@@ -336,14 +345,16 @@ function labelNames(labels) {
         .map((label) => (typeof label.name === 'string' ? label.name : ''))
         .filter((name) => name !== '');
 }
+/** A missing or non-array comment list is unreadable, never "no comments". */
+function commentsOf(issue, number) {
+    if (!Array.isArray(issue.comments)) {
+        throw new Error(`backlog publish: the comments of issue #${String(number)} could not be read (gh returned no comment array); check the tracker response and retry`);
+    }
+    return issue.comments;
+}
 function matchingIssues(issues, job, fingerprint, identity) {
-    return issues.filter((issue) => {
-        const match = typeof issue.body === 'string' ? MARKER.exec(issue.body) : null;
-        if (match === null || match[1] !== job || match[2] !== fingerprint)
-            return false;
-        // A copied marker is not a publication: only the app's own issue counts.
-        return isAppAuthor(issue, identity);
-    });
+    // A copied marker is not a publication: only the app's own issue counts.
+    return issues.filter((issue) => carriesOwnMarker(issue.body, job, fingerprint) && isAppAuthor(issue, identity));
 }
 function issueNumberOf(createOutput) {
     const match = /\/issues\/(\d+)\s*$/u.exec(createOutput.trim());
@@ -438,7 +449,7 @@ async function readBackIssue(input, number, identity, options) {
         const markerText = options.commentMarker;
         // Only the app's own comment confirms the app's publication: an owner
         // quote of the marker is public text, not the comment the app sent.
-        const seen = (issue.comments ?? []).some((comment) => typeof comment.body === 'string' &&
+        const seen = commentsOf(issue, number).some((comment) => typeof comment.body === 'string' &&
             comment.body.includes(markerText) &&
             isAppAuthor(comment, identity));
         if (!seen) {
@@ -455,11 +466,13 @@ async function readBackIssue(input, number, identity, options) {
     }
     return issue;
 }
-function assertCreateReadBack(issue, identity, number, title, marker, labels) {
+function assertCreateReadBack(issue, identity, number, title, job, fingerprint, labels) {
     if (issue.title !== title) {
         throw new Error(`backlog publish: the created issue #${String(number)} read back a different title`);
     }
-    if (typeof issue.body !== 'string' || !issue.body.includes(marker)) {
+    // The same check the re-read uses: this finding's own marker, wherever a
+    // quoted foreign one sits in the text.
+    if (!carriesOwnMarker(issue.body, job, fingerprint)) {
         throw new Error(`backlog publish: the created issue #${String(number)} read back without its marker`);
     }
     const seen = labelNames(issue.labels);
@@ -495,7 +508,12 @@ async function listIssues(input, label) {
         ], input.token, input.root, input.signal);
         ensureSuccess(listed, 'listing the canonical issues');
         const parsed = parseJson(listed.stdout, 'gh issue list');
-        issues = Array.isArray(parsed) ? parsed : [];
+        // An unreadable list proves nothing about absence: only a JSON array may
+        // decide that an issue does not exist.
+        if (!Array.isArray(parsed)) {
+            throw new Error('backlog publish: the issue list could not be read (gh returned no JSON array); check the tracker response and retry; nothing was sent');
+        }
+        issues = parsed;
         if (issues.length < limit)
             return { issues, complete: true };
         if (limit >= LIST_MAX)
@@ -524,11 +542,9 @@ async function recordedIssueOf(input, stored, job, fingerprint, identity, what) 
     if (issue.number !== stored) {
         throw new Error(`backlog publish: the read-back of the ${what} #${String(stored)} reported another number; nothing was sent`);
     }
-    const marker = typeof issue.body === 'string' ? MARKER.exec(issue.body) : null;
-    if (marker === null ||
-        marker[1] !== job ||
-        marker[2] !== fingerprint ||
-        !isAppAuthor(issue, identity)) {
+    // The publisher's own marker may follow a quoted foreign one: only the
+    // marker for this finding proves the issue is its publication.
+    if (!carriesOwnMarker(issue.body, job, fingerprint) || !isAppAuthor(issue, identity)) {
         // The owner can edit the description; the number still names this finding's
         // publication, and creating again would duplicate it.
         throw new Error(`backlog publish: the ${what} #${String(stored)} no longer carries this finding's marker from the app; restore the marker in the issue description or reconcile the saved publication record; nothing was sent`);
@@ -550,7 +566,7 @@ async function readIssueComments(input, number) {
     return {
         state: issue.state,
         labels: labelNames(issue.labels),
-        comments: issue.comments ?? [],
+        comments: commentsOf(issue, number),
     };
 }
 /**
@@ -693,7 +709,7 @@ async function createDraft(context) {
     // issue, so a retry reconciles it even after the issue loses its label.
     await writePublication(input.root, jobId, publicationRecord(record.findings, record.runs, { ...(record.pending ?? {}), [fingerprint]: { ...pending, issue: number } }, record.pendingEvents));
     const readBack = await readBackIssue(input, number, context.identity, { expectState: 'OPEN' });
-    assertCreateReadBack(readBack, context.identity, number, title, marker, labels);
+    assertCreateReadBack(readBack, context.identity, number, title, context.jobId, context.fingerprint, labels);
     const next = withoutPending({
         ...record,
         findings: {
@@ -721,7 +737,7 @@ async function confirmCreate(context, pending, canonical) {
     // The unfinished create's own title and labels are the expected values: the
     // new event may carry another priority label or an exact title spelling
     // that only its fingerprint normalizes.
-    pending.title ?? context.title, context.marker, pending.labels ?? context.labels);
+    pending.title ?? context.title, context.jobId, context.fingerprint, pending.labels ?? context.labels);
     const used = context.record.runs[pending.runId] ?? 0;
     const next = withoutPending({
         ...context.record,
@@ -833,6 +849,12 @@ export async function publishDraft(input) {
     const sanitized = sanitizePublicContent(`${title}\n${input.body}`);
     if (!sanitized.ok)
         throw new PublicationRejectedError(sanitized.rule);
+    // The marker the publisher appends is its own evidence. A draft that already
+    // carries one would read as another finding's publication, so it is refused
+    // before any read or write names a target.
+    if (RESERVED_MARKER.test(`${title}\n${input.body}`)) {
+        throw new Error('backlog publish: the draft carries the reserved publisher marker "<!-- dsh-studio:backlog ... -->"; remove it, because only the publisher writes its own marker; nothing was sent');
+    }
     const fingerprint = fingerprintOf(job.id, title);
     const marker = issueMarker(job.id, fingerprint);
     const labels = labelsForJob(input.config, job.id, input.labels ?? []);
@@ -884,18 +906,22 @@ export async function publishDraft(input) {
                 // absence is not proven, so no create may run.
                 throw new Error(`backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`);
             }
-            // A labelled list cannot prove an unfinished create absent: the issue may
-            // have lost its label. Only a complete marker search proves absence, and
-            // only a note without a saved number needs one: a numbered note is
-            // reconciled from its own issue and never spends the search bound.
-            const needsMarkerSearch = record.pending !== undefined &&
-                Object.values(record.pending).some((entry) => entry.issue === undefined);
-            if (canonical === undefined && needsMarkerSearch) {
+            if (canonical === undefined) {
+                // The label is a scope hint, not the identity: an issue that lost it,
+                // or never carried it, still carries this finding's marker. Only a
+                // complete unlabelled marker search proves absence before a create.
                 const all = await listIssues(input);
                 if (!all.complete) {
-                    throw new Error(`backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving an unfinished create absent; nothing was sent`);
+                    throw new Error(`backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`);
                 }
                 record = withoutAbsentMarker(record, job.id, all.issues, identity);
+                // A surviving unfinished create of this finding is not confirmed from
+                // the search: its own labels cannot be read back, so it stops the
+                // publication below instead of being adopted.
+                if (record.pending?.[fingerprint] === undefined) {
+                    const found = matchingIssues(all.issues, job.id, fingerprint, identity);
+                    canonical = found.find((issue) => issue.state === 'OPEN') ?? found[0];
+                }
             }
         }
         const unfinished = record.pending?.[fingerprint];
