@@ -360,8 +360,11 @@ export declare function writeLocalReviewRecord(workspace: string, record: Review
 export declare function writePortableApproval(workspace: string, record: ReviewRecord, cancelled?: () => boolean): Promise<ReviewWrite>;
 /** A review's runner: it can report when the target actually started. */
 export interface ReviewSubagentRunner extends SubagentRunner {
-    /** Resolves once the most recent target activation is published; rejects on a start failure. */
-    awaitStart?(): Promise<void>;
+    /**
+     * Resolves once the most recent target activation is published, with its
+     * epoch time; rejects on a start failure.
+     */
+    awaitStart?(): Promise<number | undefined>;
 }
 export interface ReviewRunInput {
     readonly run: WorkflowRun;
@@ -639,8 +642,12 @@ export interface ReviewAttemptOutcome {
     readonly result: ReviewAttemptResult;
 }
 export interface ReviewAttemptHandle {
-    /** Resolves when the target actually started; rejects with the raw start failure. */
-    readonly started: Promise<void>;
+    /**
+     * Resolves when the target actually started, with the confirmed activation
+     * time; rejects with the raw start failure. A runner that cannot confirm its
+     * own activation resolves without a time.
+     */
+    readonly started: Promise<number | undefined>;
     /** The attempt result; it never rejects. */
     readonly result: Promise<ReviewAttemptOutcome>;
     readonly now: number;

@@ -199,6 +199,31 @@ function reviewDefinition(): ReturnType<typeof validateDefinition> {
   })
 }
 
+/** The task review plus the owned completion-coverage step. */
+function completionDefinition(): ReturnType<typeof validateDefinition> {
+  const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+    settings: Record<string, unknown>
+    steps: Array<Record<string, unknown>>
+  }
+  // The completion coverage check binds every checked task to the shipped
+  // task-review rule; the definition keeps its own id for the record store.
+  raw.settings.gateIdentity = 'task-review'
+  const reviewStep = raw.steps[0]!
+  reviewStep.next = 'complete-review'
+  const evidence = reviewStep.evidence as Record<string, unknown>
+  evidence.rule = 'task-review'
+  raw.steps.push({
+    id: 'complete-review',
+    title: 'Confirm the completion coverage',
+    executor: 'main',
+    prompt: 'Confirm the portable task-review PASS coverage for every checked task.',
+    evidence: { kind: 'check', source: 'task-review-coverage' },
+    next: 'end',
+    blockTurnClose: true,
+  })
+  return validateDefinition(raw)
+}
+
 /** A whole-scope review definition that settles a stored FINDINGS/PASS round. */
 // The review phase names the stable unit key, so a harness test picks a phase
 // no shipped definition uses instead of sharing the built-in spec-review unit.
@@ -294,6 +319,8 @@ function delayedReviewHost(
      * count only the unit under test.
      */
     readonly autoPassLabels?: readonly string[]
+    /** A controlled delay between the tool request and its Host admission. */
+    readonly askDelayMs?: number
   } = {},
 ): DelayedReviewHost {
   const listeners = new Map<string, Listener[]>()
@@ -342,12 +369,17 @@ function delayedReviewHost(
       }
       if (name === 'userQuestions') {
         return {
-          ask: async (request: { questions: ReadonlyArray<{ id: string }> }) => ({
-            answers: request.questions.map((question) => ({
-              id: question.id,
-              selected: ['yes'],
-            })),
-          }),
+          ask: async (request: { questions: ReadonlyArray<{ id: string }> }) => {
+            if (options.askDelayMs !== undefined) {
+              await new Promise((resolve) => setTimeout(resolve, options.askDelayMs))
+            }
+            return {
+              answers: request.questions.map((question) => ({
+                id: question.id,
+                selected: ['yes'],
+              })),
+            }
+          },
         }
       }
       if (name === 'subagents') {
@@ -3470,6 +3502,248 @@ describe('due review feed', () => {
       }
     } finally {
       for (const release of host.releases) release()
+    }
+  }, 120_000)
+})
+
+describe('review-cycle reservation timestamps', () => {
+  it('records the request before admission and keeps the winner on a duplicate', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    // The high-risk confirmation makes a controlled delay between the tool
+    // request and the Host admission, so the measured interval must include it.
+    const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+      settings: Record<string, unknown>
+    }
+    raw.settings.risk = 'high'
+    const definition = validateDefinition(raw)
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 60 })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(started?.text).toContain('started')
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      const phasesOf = async (): Promise<Record<string, number | undefined> | undefined> =>
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )?.phases
+      const first = await phasesOf()
+      expect(first?.requestedAt).toBeTypeOf('number')
+      expect(first?.admittedAt).toBeTypeOf('number')
+      expect((first?.admittedAt ?? 0) - (first?.requestedAt ?? 0)).toBeGreaterThanOrEqual(40)
+
+      // A duplicate start joins the winner and preserves its established facts.
+      const duplicate = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(duplicate?.text).toContain(runId)
+      expect(await phasesOf()).toEqual(first)
+      expect(await readAuthenticatedRun(workspace, runId, auth)).toBeDefined()
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 120_000)
+
+  it('records preparation, confirmed activation, verdict, and settlement on the run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      const reviewStep = async (): Promise<
+        { phases?: Record<string, number | undefined>; reviewMode?: string } | undefined
+      > =>
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )
+      await waitFor(async () => (await reviewStep())?.phases?.activationAt !== undefined, 20_000)
+      const live = await reviewStep()
+      // The mode is visible before the verdict; every boundary precedes the next.
+      expect(live?.reviewMode).toMatch(/snapshot|live/u)
+      expect(live?.phases?.requestedAt).toBeTypeOf('number')
+      expect(live?.phases?.admittedAt).toBeTypeOf('number')
+      expect(live?.phases?.snapshotPreparedAt).toBeTypeOf('number')
+      expect(live?.phases?.activationAt).toBeTypeOf('number')
+      expect(live?.phases?.verdictAt).toBeUndefined()
+      expect(live!.phases!.admittedAt!).toBeGreaterThanOrEqual(live!.phases!.requestedAt!)
+      expect(live!.phases!.snapshotPreparedAt!).toBeGreaterThanOrEqual(live!.phases!.admittedAt!)
+      expect(live!.phases!.activationAt!).toBeGreaterThanOrEqual(live!.phases!.snapshotPreparedAt!)
+      host.releases[0]?.()
+      await waitFor(async () => (await reviewStep())?.phases?.verdictAt !== undefined, 20_000)
+      const settled = await reviewStep()
+      expect(settled?.phases?.verdictAt).toBeTypeOf('number')
+      expect(settled?.phases?.settledAt).toBeTypeOf('number')
+      expect(settled?.phases?.activationAt).toBe(live?.phases?.activationAt)
+      expect(settled?.phases?.snapshotPreparedAt).toBe(live?.phases?.snapshotPreparedAt)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 120_000)
+
+  it('settles a pending completion step from the published approval without a model turn', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      const runOf = async (): Promise<WorkflowRun | undefined> =>
+        readAuthenticatedRun(workspace, runId, auth)
+      // While the reviewer is held, the completion obligation stays open: the
+      // published approval does not exist yet.
+      expect((await runOf())?.steps.find((step) => step.id === 'complete-review')?.state).toBe(
+        'open',
+      )
+      host.releases[0]?.()
+      await waitFor(async () => (await runOf())?.status === 'completed', 30_000)
+      const completed = await runOf()
+      const review = completed?.steps.find((step) => step.id === 'review')
+      expect(review?.state).toBe('done')
+      expect(review?.phases?.verdictAt).toBeTypeOf('number')
+      expect(review?.phases?.coverageAt).toBeTypeOf('number')
+      expect(review?.phases?.settledAt).toBeTypeOf('number')
+      expect(completed?.steps.find((step) => step.id === 'complete-review')?.state).toBe('done')
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 120_000)
+
+  it('re-evaluates a waiting completion when another publication supplies the last approval', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    // A second checked task has no approval yet, so the completion waits.
+    const secondText = 'Second task'
+    await writeFile(
+      join(workspace, 'openspec/changes/auth/tasks.md'),
+      `# Tasks\n\n## 1. Engine (lane 1, owns \`src/**\`)\n\n- [x] 1.1 Task\n- [x] 1.2 ${secondText}\n`,
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'second task'], { cwd: workspace, stdio: 'ignore' })
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const firstTask = taskIdOf('Task')
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      host.releases[0]?.()
+      // The first task's PASS is not enough: the second checked task keeps the
+      // completion obligation open without starting another reviewer.
+      const reviewDone = async (): Promise<boolean> =>
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )?.state === 'done'
+      await waitFor(reviewDone, 30_000)
+      expect(
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'complete-review',
+        )?.state,
+      ).toBe('open')
+      // Another lane publishes the remaining approval; the existing watcher
+      // path settles the waiting run without its session taking a turn.
+      const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+      const first = JSON.parse(
+        await readFile(join(reviews, `${firstTask}.json`), 'utf8'),
+      ) as Record<string, unknown>
+      const secondTask = taskIdOf(secondText)
+      await writeFile(
+        join(reviews, `${secondTask}.json`),
+        `${JSON.stringify({ ...first, taskId: secondTask }, null, 2)}\n`,
+        'utf8',
+      )
+      // The watcher's scan is debounced; retrigger it until the waiting run
+      // settles, as the next real change event would.
+      const deadline = Date.now() + 30_000
+      while (
+        Date.now() < deadline &&
+        (await readAuthenticatedRun(workspace, runId, auth))?.status !== 'completed'
+      ) {
+        for (const trigger of host.watchTriggers) trigger.changed()
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
+      expect((await readAuthenticatedRun(workspace, runId, auth))?.status).toBe('completed')
+      expect(host.digests).toHaveLength(1)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
     }
   }, 120_000)
 })

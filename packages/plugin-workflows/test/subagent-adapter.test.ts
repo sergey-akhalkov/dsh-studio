@@ -267,7 +267,10 @@ describe('adapter start and teardown signals', () => {
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(started).toBe(false)
     publish?.()
-    await runner.awaitStart?.()
+    const activatedAt = await runner.awaitStart?.()
+    // The confirmation carries the actual activation time, not just a signal.
+    expect(activatedAt).toBeTypeOf('number')
+    expect(activatedAt ?? 0).toBeLessThanOrEqual(Date.now())
     expect(started).toBe(true)
     await running
   })

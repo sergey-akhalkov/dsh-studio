@@ -26,6 +26,143 @@ export const STEP_STATES = ['open', 'done', 'blocked', 'failed', 'cancelled'];
 /** The review input modes; preparation records the one it selected. */
 export const REVIEW_MODES = ['snapshot', 'live'];
 /**
+ * The bounded review-cycle boundaries. Each value is the epoch millisecond at
+ * the named event; an event the engine never observed stays absent.
+ */
+export const REVIEW_PHASE_KEYS = [
+    'requestedAt',
+    'admittedAt',
+    'snapshotPreparedAt',
+    'activationAt',
+    'verdictAt',
+    'coverageAt',
+    'settledAt',
+];
+/** Keep only finite, non-negative phase timestamps; drop an unusable object. */
+export function reviewPhasesOf(value) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    const record = value;
+    const phases = {};
+    for (const key of REVIEW_PHASE_KEYS) {
+        const at = record[key];
+        if (typeof at === 'number' && Number.isFinite(at) && at >= 0)
+            phases[key] = at;
+    }
+    return Object.keys(phases).length === 0 ? undefined : phases;
+}
+/**
+ * Merge one observed boundary into a review step. A cycle-level event that was
+ * already observed keeps its time, so a repeated settlement, a recovery, or a
+ * stale write cannot replace it; a replacement attempt clears its own facts.
+ */
+export function stampReviewPhase(run, stepId, patch) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => 
+        // An observed event keeps its time; only a cleared replacement attempt
+        // can observe the key again.
+        step.id === stepId ? { ...step, phases: { ...patch, ...step.phases } } : step),
+    };
+}
+/**
+ * Merge a run write's phase facts with the durable ones. A cycle-level or
+ * settlement event keeps its established time; the attempt-scoped preparation
+ * and activation belong to the later preparation, so an older snapshot's
+ * activation never attaches to a replacement attempt.
+ */
+export function mergeReviewPhases(stored, incoming) {
+    if (stored === undefined)
+        return incoming;
+    if (incoming === undefined)
+        return stored;
+    const merged = { ...incoming, ...stored };
+    const storedPreparation = stored.snapshotPreparedAt;
+    const incomingPreparation = incoming.snapshotPreparedAt;
+    if (storedPreparation !== undefined && (incomingPreparation ?? -1) <= storedPreparation) {
+        merged.snapshotPreparedAt = storedPreparation;
+        if (stored.activationAt === undefined)
+            delete merged.activationAt;
+    }
+    else if (incomingPreparation !== undefined) {
+        merged.snapshotPreparedAt = incomingPreparation;
+        if (incoming.activationAt === undefined)
+            delete merged.activationAt;
+        else
+            merged.activationAt = incoming.activationAt;
+    }
+    return Object.keys(merged).length === 0 ? undefined : merged;
+}
+/** The review-cycle intervals the read boundary derives from the boundaries. */
+export const REVIEW_INTERVALS = [
+    'admission',
+    'snapshotPreparation',
+    'providerActivation',
+    'reviewerExecution',
+    'verdictToCoverage',
+    'coverageToSettlement',
+    'postVerdictCompletion',
+    'totalCycle',
+];
+/**
+ * Derive measured intervals from the recorded boundaries. Only present, finite,
+ * ordered endpoints produce an interval; equal timestamps are a measured zero,
+ * and anything missing or out of order stays unknown.
+ */
+export function reviewDurations(phases) {
+    const durations = {};
+    const between = (from, to) => from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to)
+        ? undefined
+        : to >= from
+            ? to - from
+            : undefined;
+    const intervals = [
+        ['admission', phases?.requestedAt, phases?.admittedAt],
+        ['snapshotPreparation', phases?.admittedAt, phases?.snapshotPreparedAt],
+        ['providerActivation', phases?.snapshotPreparedAt, phases?.activationAt],
+        ['reviewerExecution', phases?.activationAt, phases?.verdictAt],
+        ['verdictToCoverage', phases?.verdictAt, phases?.coverageAt],
+        ['coverageToSettlement', phases?.coverageAt, phases?.settledAt],
+        ['postVerdictCompletion', phases?.verdictAt, phases?.settledAt],
+        ['totalCycle', phases?.requestedAt, phases?.settledAt],
+    ];
+    for (const [name, from, to] of intervals) {
+        const measured = between(from, to);
+        if (measured !== undefined)
+            durations[name] = measured;
+    }
+    return durations;
+}
+/**
+ * Drop a replaced attempt's own facts. The cycle-level request and admission
+ * stay, and a later confirmed activation stamps the replacement attempt.
+ */
+export function resetReviewAttemptPhases(run, stepId) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => {
+            if (step.id !== stepId || step.phases === undefined)
+                return step;
+            const { snapshotPreparedAt: _prepared, activationAt: _activation, ...rest } = step.phases;
+            const { phases: _old, ...bare } = step;
+            return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest };
+        }),
+    };
+}
+/** Drop a superseded attempt's confirmed activation, keeping its preparation. */
+export function resetReviewActivation(run, stepId) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => {
+            if (step.id !== stepId || step.phases?.activationAt === undefined)
+                return step;
+            const { activationAt: _activation, ...rest } = step.phases;
+            const { phases: _old, ...bare } = step;
+            return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest };
+        }),
+    };
+}
+/**
  * The producer-owned failure vocabulary. The editor renders the stored value
  * verbatim and never derives a class from a message; executors and gates embed
  * their structured reason in the message, so a known reason token wins before
@@ -247,8 +384,20 @@ function normalizeStoredRun(record) {
     if (!legacy && !(typeof definition === 'object' && definition !== null))
         return undefined;
     const { definitionName, definitionVersion, ...rest } = record;
+    // A bounded phase object is the only accepted shape; a malformed one is
+    // dropped so no reader can project an arbitrary value as a measurement.
+    const steps = Array.isArray(rest.steps)
+        ? rest.steps.map((step) => {
+            if (typeof step !== 'object' || step === null)
+                return step;
+            const { phases: raw, ...base } = step;
+            const phases = reviewPhasesOf(raw);
+            return phases === undefined ? base : { ...base, phases };
+        })
+        : rest.steps;
     return {
         ...rest,
+        steps,
         definition: definitionRefOf(definition, definitionName, definitionVersion),
     };
 }

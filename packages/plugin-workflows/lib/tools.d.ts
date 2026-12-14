@@ -97,6 +97,11 @@ export interface WorkflowsToolHost {
     listRuns(): Promise<readonly WorkflowRun[]>;
     /** One authenticated run in the workspace, or undefined. */
     readRun(runId: string): Promise<WorkflowRun | undefined>;
+    /**
+     * One authenticated run read without initiating or retrying recovery, for
+     * the observational `status` action.
+     */
+    readRunForStatus?(runId: string): Promise<WorkflowRun | undefined>;
     /** Trusted session observations the evidence verifier may consume. */
     evidenceContext?(run: WorkflowRun, step: Step): Partial<EvidenceContext>;
     /** Write the owned progress note; absent means this host cannot record one. */

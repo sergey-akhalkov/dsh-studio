@@ -37,7 +37,7 @@ interface PendingTeardown {
 }
 
 interface StartWaiter {
-  resolve(): void
+  resolve(at: number): void
   reject(error: unknown): void
 }
 
@@ -85,6 +85,8 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
   const pendingTeardowns: PendingTeardown[] = []
   let startState: 'idle' | 'started' | 'failed' = 'idle'
   let startError: unknown
+  /** The confirmed activation time of the most recent attempt. */
+  let startedAt: number | undefined
   const startWaiters: StartWaiter[] = []
   // The owning review unit is bound to its subagent tree root, not to a
   // delegate that happened to invoke the review tool. DSH publishes
@@ -102,8 +104,9 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
   const settleStart = (error?: unknown): void => {
     startState = error === undefined ? 'started' : 'failed'
     startError = error
+    if (startState === 'started') startedAt = Date.now()
     for (const waiter of startWaiters.splice(0)) {
-      if (startState === 'started') waiter.resolve()
+      if (startState === 'started') waiter.resolve(startedAt ?? Date.now())
       else waiter.reject(error)
     }
   }
@@ -176,10 +179,10 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     // activation rejects with its cause so the queue can classify and retry it.
     awaitStart: () =>
       startState === 'started'
-        ? Promise.resolve()
+        ? Promise.resolve(startedAt)
         : startState === 'failed'
           ? Promise.reject(startError)
-          : new Promise<void>((resolve, reject) => {
+          : new Promise<number>((resolve, reject) => {
               startWaiters.push({ resolve, reject })
             }),
     // A dispose failure is preserved, never swallowed: the scheduler keeps the
@@ -202,6 +205,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     run: async (request, signal) => {
       startState = 'idle'
       startError = undefined
+      startedAt = undefined
       const controller = signal ?? new AbortController().signal
       // A missing provider is a run-time review failure with the target id and
       // the recovery action, not the provider's bare "no provider" message. A

@@ -296,6 +296,54 @@ describe('workflows tool', () => {
     expect(text.length).toBeLessThanOrEqual(1200)
   })
 
+  it('reports measured review-cycle intervals without retrying recovery', async () => {
+    const run = {
+      ...runFor('/workspace'),
+      steps: [
+        {
+          id: 'review',
+          state: 'done' as const,
+          reviewMode: 'live' as const,
+          fallbackReason: 'scratch-ignore',
+          phases: {
+            requestedAt: 100,
+            admittedAt: 150,
+            snapshotPreparedAt: 200,
+            activationAt: 300,
+            verdictAt: 400,
+            coverageAt: 450,
+            settledAt: 500,
+          },
+        },
+      ],
+    }
+    const target = host([definition('model-start')], [run])
+    let statusReads = 0
+    let recoveringReads = 0
+    target.readRunForStatus = async (runId) => {
+      statusReads += 1
+      return runId === run.id ? run : undefined
+    }
+    const readRun = target.readRun
+    target.readRun = async (runId) => {
+      recoveringReads += 1
+      return await readRun(runId)
+    }
+    const text = await executeWorkflowsTool({ action: 'status', runId: run.id }, target)
+    expect(text).toContain(`run ${run.id}`)
+    expect(text).toContain('mode live (scratch-ignore)')
+    expect(text).toContain('admission=50ms')
+    expect(text).toContain('snapshotPreparation=50ms')
+    expect(text).toContain('providerActivation=100ms')
+    expect(text).toContain('reviewerExecution=100ms')
+    expect(text).toContain('verdictToCoverage=50ms')
+    expect(text).toContain('coverageToSettlement=50ms')
+    expect(text).toContain('postVerdictCompletion=100ms')
+    expect(text).toContain('totalCycle=400ms')
+    expect(statusReads).toBe(1)
+    expect(recoveringReads).toBe(0)
+  })
+
   it('refuses a text claim, a raw script, and a non-verifiable evidence kind', async () => {
     const target = host([definition('model-start')], [runFor('/workspace')])
     await expect(

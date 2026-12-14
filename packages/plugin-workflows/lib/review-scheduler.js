@@ -7,7 +7,7 @@ import { reviewDigest } from './evidence.js';
 import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewFreshRoundCommand, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
 import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
-import { setRunStatus, settleStep } from './runs.js';
+import { setRunStatus, settleStep, stampReviewPhase, } from './runs.js';
 function liveIdentity(input) {
     return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}`;
 }
@@ -988,6 +988,9 @@ export class ReviewScheduler {
         const timeoutMs = this.host.readTimeoutMs?.() ?? entry.request.timeoutMs;
         entry.request = { ...entry.request, timeoutMs };
         // The attempt's own record carries the transport attempt it settled.
+        await this.host
+            .resetReviewActivation?.(entry.workspace, entry.run.id, entry.request.step.id)
+            .catch(() => undefined);
         const attempt = await beginReviewAttempt(this.attemptRequest(entry));
         // Disposal can land while the asynchronous preparation reads its inputs.
         if (this.disposed || !this.queue.owns(entry.file.id)) {
@@ -1002,6 +1005,9 @@ export class ReviewScheduler {
             this.previews.set(entry.run.id, attempt.promptPreview);
         }
         let timer;
+        // The confirmed activation of this attempt: only the runner's own
+        // confirmation supplies it, never the startup wait alone.
+        let activationAt;
         try {
             // The acceptance deadline is cleared only by this success, after the
             // provider activation is published; a failed start reaches the queue's
@@ -1009,7 +1015,10 @@ export class ReviewScheduler {
             // activation must not outlive the timeout: publish and quarantine it.
             const started = await new Promise((resolve, reject) => {
                 timer = setTimeout(() => resolve('timeout'), timeoutMs);
-                attempt.started.then(() => resolve('started'), (error) => reject(error));
+                attempt.started.then((confirmedAt) => {
+                    activationAt = confirmedAt;
+                    resolve('started');
+                }, (error) => reject(error));
             });
             if (started === 'timeout') {
                 if (this.disposed || !this.queue.owns(entry.file.id))
@@ -1030,6 +1039,13 @@ export class ReviewScheduler {
                 this.rememberSettled(entry, state, failure, failure?.record?.settledAt);
                 this.quarantine(entry, state);
                 return;
+            }
+            if (activationAt !== undefined) {
+                await this.host
+                    .persistReviewPhases?.(entry.workspace, entry.run.id, entry.request.step.id, {
+                    activationAt,
+                })
+                    .catch(() => undefined);
             }
         }
         catch (error) {
@@ -1579,7 +1595,20 @@ export class ReviewScheduler {
                 thread: outcome.thread,
             }).catch(() => ({ run: entry.run }));
         });
-        await this.host.persistRun(entry.workspace, result.run).catch(() => undefined);
+        // A published terminal record is the authoritative verdict boundary. A
+        // review with no later obligation in this run settles at the same boundary;
+        // a pending completion step stamps its own settlement later.
+        let publishedRun = result.run;
+        if (result.record !== undefined) {
+            const stepId = entry.request.step.id;
+            publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: now });
+            const index = publishedRun.steps.findIndex((step) => step.id === stepId);
+            const later = index < 0 ? [] : publishedRun.steps.slice(index + 1);
+            if (later.every((step) => step.state === 'done' || step.state === 'cancelled')) {
+                publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: now });
+            }
+        }
+        await this.host.persistRun(entry.workspace, publishedRun).catch(() => undefined);
         if (!this.disposed && !this.fenced.has(entry.run.id))
             this.host.onRecordedReview?.(entry.workspace, result, entry.request.step.id);
         const state = result.discarded === true

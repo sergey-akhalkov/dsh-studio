@@ -45,6 +45,153 @@ export type StepState = (typeof STEP_STATES)[number]
 export const REVIEW_MODES = ['snapshot', 'live'] as const
 export type ReviewMode = (typeof REVIEW_MODES)[number]
 
+/**
+ * The bounded review-cycle boundaries. Each value is the epoch millisecond at
+ * the named event; an event the engine never observed stays absent.
+ */
+export const REVIEW_PHASE_KEYS = [
+  'requestedAt',
+  'admittedAt',
+  'snapshotPreparedAt',
+  'activationAt',
+  'verdictAt',
+  'coverageAt',
+  'settledAt',
+] as const
+export type ReviewPhaseKey = (typeof REVIEW_PHASE_KEYS)[number]
+export type ReviewPhases = { readonly [key in ReviewPhaseKey]?: number }
+
+/** Keep only finite, non-negative phase timestamps; drop an unusable object. */
+export function reviewPhasesOf(value: unknown): ReviewPhases | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  const phases: { -readonly [key in ReviewPhaseKey]?: number } = {}
+  for (const key of REVIEW_PHASE_KEYS) {
+    const at = record[key]
+    if (typeof at === 'number' && Number.isFinite(at) && at >= 0) phases[key] = at
+  }
+  return Object.keys(phases).length === 0 ? undefined : phases
+}
+
+/**
+ * Merge one observed boundary into a review step. A cycle-level event that was
+ * already observed keeps its time, so a repeated settlement, a recovery, or a
+ * stale write cannot replace it; a replacement attempt clears its own facts.
+ */
+export function stampReviewPhase(
+  run: WorkflowRun,
+  stepId: string,
+  patch: ReviewPhases,
+): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) =>
+      // An observed event keeps its time; only a cleared replacement attempt
+      // can observe the key again.
+      step.id === stepId ? { ...step, phases: { ...patch, ...step.phases } } : step,
+    ),
+  }
+}
+
+/**
+ * Merge a run write's phase facts with the durable ones. A cycle-level or
+ * settlement event keeps its established time; the attempt-scoped preparation
+ * and activation belong to the later preparation, so an older snapshot's
+ * activation never attaches to a replacement attempt.
+ */
+export function mergeReviewPhases(
+  stored: ReviewPhases | undefined,
+  incoming: ReviewPhases | undefined,
+): ReviewPhases | undefined {
+  if (stored === undefined) return incoming
+  if (incoming === undefined) return stored
+  const merged: { -readonly [key in ReviewPhaseKey]?: number } = { ...incoming, ...stored }
+  const storedPreparation = stored.snapshotPreparedAt
+  const incomingPreparation = incoming.snapshotPreparedAt
+  if (storedPreparation !== undefined && (incomingPreparation ?? -1) <= storedPreparation) {
+    merged.snapshotPreparedAt = storedPreparation
+    if (stored.activationAt === undefined) delete merged.activationAt
+  } else if (incomingPreparation !== undefined) {
+    merged.snapshotPreparedAt = incomingPreparation
+    if (incoming.activationAt === undefined) delete merged.activationAt
+    else merged.activationAt = incoming.activationAt
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged
+}
+
+/** The review-cycle intervals the read boundary derives from the boundaries. */
+export const REVIEW_INTERVALS = [
+  'admission',
+  'snapshotPreparation',
+  'providerActivation',
+  'reviewerExecution',
+  'verdictToCoverage',
+  'coverageToSettlement',
+  'postVerdictCompletion',
+  'totalCycle',
+] as const
+export type ReviewInterval = (typeof REVIEW_INTERVALS)[number]
+export type ReviewDurations = { readonly [key in ReviewInterval]?: number }
+
+/**
+ * Derive measured intervals from the recorded boundaries. Only present, finite,
+ * ordered endpoints produce an interval; equal timestamps are a measured zero,
+ * and anything missing or out of order stays unknown.
+ */
+export function reviewDurations(phases: ReviewPhases | undefined): ReviewDurations {
+  const durations: { -readonly [key in ReviewInterval]?: number } = {}
+  const between = (from: number | undefined, to: number | undefined): number | undefined =>
+    from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to)
+      ? undefined
+      : to >= from
+        ? to - from
+        : undefined
+  const intervals: ReadonlyArray<[ReviewInterval, number | undefined, number | undefined]> = [
+    ['admission', phases?.requestedAt, phases?.admittedAt],
+    ['snapshotPreparation', phases?.admittedAt, phases?.snapshotPreparedAt],
+    ['providerActivation', phases?.snapshotPreparedAt, phases?.activationAt],
+    ['reviewerExecution', phases?.activationAt, phases?.verdictAt],
+    ['verdictToCoverage', phases?.verdictAt, phases?.coverageAt],
+    ['coverageToSettlement', phases?.coverageAt, phases?.settledAt],
+    ['postVerdictCompletion', phases?.verdictAt, phases?.settledAt],
+    ['totalCycle', phases?.requestedAt, phases?.settledAt],
+  ]
+  for (const [name, from, to] of intervals) {
+    const measured = between(from, to)
+    if (measured !== undefined) durations[name] = measured
+  }
+  return durations
+}
+
+/**
+ * Drop a replaced attempt's own facts. The cycle-level request and admission
+ * stay, and a later confirmed activation stamps the replacement attempt.
+ */
+export function resetReviewAttemptPhases(run: WorkflowRun, stepId: string): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) => {
+      if (step.id !== stepId || step.phases === undefined) return step
+      const { snapshotPreparedAt: _prepared, activationAt: _activation, ...rest } = step.phases
+      const { phases: _old, ...bare } = step
+      return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest }
+    }),
+  }
+}
+
+/** Drop a superseded attempt's confirmed activation, keeping its preparation. */
+export function resetReviewActivation(run: WorkflowRun, stepId: string): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) => {
+      if (step.id !== stepId || step.phases?.activationAt === undefined) return step
+      const { activationAt: _activation, ...rest } = step.phases
+      const { phases: _old, ...bare } = step
+      return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest }
+    }),
+  }
+}
+
 /** What satisfied one step. */
 export interface RunEvidence {
   readonly kind: string
@@ -84,6 +231,8 @@ export interface RunStep {
    * may still carry its legacy free-form text.
    */
   readonly fallbackReason?: string
+  /** The bounded review-cycle boundaries observed for this review step. */
+  readonly phases?: ReviewPhases
   /** The producer-owned failure class of a blocked or failed step. */
   readonly failureClass?: string
   /** The structured review settlement this step was last written from. */
@@ -445,8 +594,19 @@ function normalizeStoredRun(record: Record<string, unknown>): WorkflowRun | unde
   const legacy = typeof definition === 'string'
   if (!legacy && !(typeof definition === 'object' && definition !== null)) return undefined
   const { definitionName, definitionVersion, ...rest } = record
+  // A bounded phase object is the only accepted shape; a malformed one is
+  // dropped so no reader can project an arbitrary value as a measurement.
+  const steps = Array.isArray(rest.steps)
+    ? rest.steps.map((step) => {
+        if (typeof step !== 'object' || step === null) return step
+        const { phases: raw, ...base } = step as Record<string, unknown>
+        const phases = reviewPhasesOf(raw)
+        return phases === undefined ? base : { ...base, phases }
+      })
+    : rest.steps
   return {
     ...rest,
+    steps,
     definition: definitionRefOf(definition, definitionName, definitionVersion),
   } as unknown as WorkflowRun
 }
