@@ -286,15 +286,6 @@ export interface WorktreeHost {
 /** Build the routes and the per-repository targets over injected Host seams. */
 export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const now = options.now ?? Date.now
-  // The full facts read walks every checkout (the nested-checkout scans dominate
-  // a tool admission). The read-only guard and views reuse one read briefly;
-  // every destructive path reads fresh on its own.
-  const repositoryFactsTtlMs = 30_000
-  const repositoryFactsCache = new Map<string, { facts: RepositoryFacts; at: number }>()
-  const invalidateRepositoryFacts = (): void => {
-    repositoryFactsCache.clear()
-  }
-  /** Remove one checkout; a checkout this plugin removed is never served cached. */
   const removeTrackedCheckout = async (
     primary: string,
     path: string,
@@ -302,7 +293,6 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     signal?: AbortSignal,
   ): Promise<void> => {
     await options.remove(primary, path, force, signal)
-    invalidateRepositoryFacts()
   }
   const targets = new Map<string, Target>()
   const identities = new Map<string, Promise<RepositoryIdentity>>()
@@ -412,13 +402,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // scan of one workspace excludes all of them, so a nested linked checkout of
   // another known repository is counted once by the workspace that owns it.
   const knownCheckouts = new Set<string>()
-  const trackedRepository = async (workspace: string): Promise<RepositoryFacts> => {
-    const at = now()
-    const cached = repositoryFactsCache.get(workspace)
-    if (cached !== undefined && at - cached.at < repositoryFactsTtlMs) return cached.facts
+  // Route-host fallback for a host without the inventory view: always fresh facts.
+  const freshRepository = async (workspace: string): Promise<RepositoryFacts> => {
     const facts = await options.readRepository(workspace, 'full')
     for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
-    repositoryFactsCache.set(workspace, { facts, at: now() })
     return facts
   }
   /**
@@ -560,7 +547,6 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     knownCheckouts.clear()
     for (const path of next) knownCheckouts.add(path)
-    if (changed) invalidateRepositoryFacts()
     // A new exclusion nested inside a retained root moves that root's bounds;
     // a registration in a neighboring directory moves none.
     retireBoundsContaining(appeared)
@@ -1489,20 +1475,16 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     config: options.config,
     now,
     workspaceOf: options.workspaceOf,
-    readRepository: trackedRepository,
-    readCandidate: async (workspace, path, expectedCommonDir, expectedCommonId) => {
-      const candidate = await readCandidateWorktree(
+    readRepository: freshRepository,
+    readCandidate: async (workspace, path, expectedCommonDir, expectedCommonId) =>
+      readCandidateWorktree(
         workspace,
         path,
         gitOptions,
         undefined,
         expectedCommonDir,
         expectedCommonId,
-      )
-      // A fresh destructive read also proves the topology changed or not.
-      invalidateRepositoryFacts()
-      return candidate
-    },
+      ),
     readStatus: (path) => readStatusSnapshot(path, gitOptions),
     liveAgentCount: options.liveAgentCount,
     ...(options.runGit === undefined ? {} : { git: gitOptions }),
@@ -1658,8 +1640,6 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // A pause or a newer resume that landed during the verification wins.
     if (disposed || token !== generation) return
     paused = false
-    // A provider restore may follow external topology changes; resume on fresh facts.
-    invalidateRepositoryFacts()
     for (const target of targets.values()) {
       if (!target.discovered) continue
       // A retained target arms only after its identity verified; a target a

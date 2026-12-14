@@ -631,8 +631,8 @@ describe('candidate refresh', () => {
     try {
       await host.routes.readRepository(root)
       await host.routes.readRepository(root)
-      expect(fullReads).toBe(1)
-      // The cached facts still list the checkout; the destructive read does not.
+      expect(fullReads).toBe(2)
+      // The fresh read is not served for the destructive check; the candidate is read again.
       git(root, ['worktree', 'remove', '--force', lane])
       await expect(host.routes.readCandidate(root, lane)).resolves.toBeUndefined()
     } finally {
@@ -1398,17 +1398,15 @@ describe('cached inventory', () => {
     }
   })
 
-  it('reuses the repository facts within the cache ttl and re-reads after it', async () => {
+  it('reads fresh fallback facts on every routes.readRepository call', async () => {
     const primary = await newDirectory()
     const identity = identityOf(primary)
-    const lane = join(primary, '..', 'lane-cache-ttl')
-    const clock = new FakeClock(Date.UTC(2026, 10, 26, 0, 0))
+    const lane = join(primary, '..', 'lane-fallback-fresh')
     let fullReads = 0
     const host = repositoryHost(
       identity,
       repository(primary, identity.commonDir, [worktree(lane)]),
       {
-        now: () => clock.now(),
         readRepository: async (_workspace, depth) => {
           if (depth === 'full') fullReads += 1
           return repository(primary, identity.commonDir, [
@@ -1420,21 +1418,17 @@ describe('cached inventory', () => {
     try {
       await host.routes.readRepository(primary)
       await host.routes.readRepository(primary)
-      // Two read-only facts reads inside the ttl share one full-facts read.
-      expect(fullReads).toBe(1)
-      await clock.advance(30_000)
-      await host.routes.readRepository(primary)
-      // The ttl expiry forces a fresh read.
+      // The routes-host fallback never serves cached facts.
       expect(fullReads).toBe(2)
     } finally {
       host.dispose()
     }
   })
 
-  it('clears the cached facts when the plugin removes a checkout', async () => {
+  it('never serves cached fallback facts after a checkout is removed', async () => {
     const primary = await newDirectory()
     const identity = identityOf(primary)
-    const lane = join(primary, '..', 'lane-cache-removed')
+    const lane = join(primary, '..', 'lane-fallback-removed')
     let fullReads = 0
     const removed: string[] = []
     const host = repositoryHost(
@@ -1453,12 +1447,11 @@ describe('cached inventory', () => {
     try {
       await host.routes.readRepository(primary)
       await host.routes.readRepository(primary)
-      expect(fullReads).toBe(1)
+      expect(fullReads).toBe(2)
       await host.routes.remove(primary, lane, false)
       expect(removed).toEqual([lane])
       await host.routes.readRepository(primary)
-      // The removal cleared the entry: the read after it is never served stale.
-      expect(fullReads).toBe(2)
+      expect(fullReads).toBe(3)
     } finally {
       host.dispose()
     }

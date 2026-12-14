@@ -794,7 +794,6 @@ var CodexAppServerWire = class {
 	fatal = Promise.withResolvers();
 	threadId;
 	turnId;
-	pendingTurnId;
 	turnCompleted;
 	earlyTurnNotifications = [];
 	lastFinalAnswer;
@@ -810,7 +809,9 @@ var CodexAppServerWire = class {
 	lastUsageSnapshot;
 	diagnosticOrder = 0;
 	observationOrder = 0;
-	pendingDiagnostic;
+	pendingDiagnostics = [];
+	progressWaiters = [];
+	progressVersion = 0;
 	inputEnded = false;
 	terminalObserved = false;
 	closed = false;
@@ -1075,6 +1076,19 @@ var CodexAppServerWire = class {
 		this.closed = true;
 		this.input.off("end", this.onInputEnd);
 		this.transport.close();
+		this.notifyProgress();
+	}
+	/** Signal that transcript-bearing progress may have changed. */
+	notifyProgress() {
+		this.progressVersion += 1;
+		const waiters = this.progressWaiters.splice(0);
+		for (const resolve of waiters) resolve();
+	}
+	/** Resolves on the next progress signal; the adapter drains and compares its cursor. */
+	waitForProgress() {
+		return new Promise((resolve) => {
+			this.progressWaiters.push(resolve);
+		});
 	}
 	async guarded(pending, signal) {
 		return raceAbort(Promise.race([this.fatal.promise, pending]), signal);
@@ -1092,51 +1106,43 @@ var CodexAppServerWire = class {
 		this.inputEnded = true;
 		this.fail(/* @__PURE__ */ new Error("subagent-codex: app-server protocol stream closed"));
 	};
-	/**
-	* Remember the provisional current turn before `turn/start` answers. A
-	* notification never calls this: a cold-resumed thread replays the previous
-	* turn's notifications, so only a pre-response server request or the
-	* `turn/start` response may name the new turn.
-	*/
-	observePendingTurnId(id) {
-		if (this.turnCompleted === void 0) throw new Error("subagent-codex: app-server referenced a turn before turn/start");
-		if (this.pendingTurnId !== void 0 && this.pendingTurnId !== id) throw new Error("subagent-codex: app-server referenced conflicting turns");
-		this.pendingTurnId = id;
-	}
+	/** The `turn/start` response is the only source of the active turn id. */
 	commitTurnId(id) {
-		if (this.pendingTurnId !== void 0 && this.pendingTurnId !== id) throw new Error("subagent-codex: turn/start response did not match the active turn");
 		this.turnId = id;
-		const pendingDiagnostic = this.pendingDiagnostic;
-		this.pendingDiagnostic = void 0;
-		if (pendingDiagnostic !== void 0) this.recordDiagnostic(pendingDiagnostic.request, pendingDiagnostic.decision, pendingDiagnostic.reason, pendingDiagnostic.order);
+		const pendingDiagnostics = this.pendingDiagnostics;
+		this.pendingDiagnostics = [];
+		for (const pendingDiagnostic of pendingDiagnostics) {
+			if (pendingDiagnostic.turnId !== id) continue;
+			this.recordDiagnostic(pendingDiagnostic.request, pendingDiagnostic.decision, pendingDiagnostic.reason, pendingDiagnostic.order);
+		}
 		const notifications = this.earlyTurnNotifications.splice(0);
 		for (const notification of notifications) this.handleNotification(notification.method, notification.params, notification.order);
 	}
 	/**
-	* Validate the request's thread and turn association.
-	* @returns `true` when the matching turn is still provisional, so the caller
-	* defers its diagnostic until `commitTurnId()`.
+	* Validate the request's thread and turn association. Before `turn/start`
+	* answers, only the thread is checked and the request's turn id is held with
+	* its diagnostic; `commitTurnId()` keeps only the diagnostic matching the
+	* response.
+	* @returns the pre-response turn id to defer the diagnostic for, or `false`.
 	*/
 	validateRunIds(params, nullableTurn = false) {
 		if (params.threadId !== this.threadId) throw new Error("subagent-codex: app-server request referenced another thread");
 		if (nullableTurn && params.turnId === null) return false;
 		const id = string(params.turnId, "server request turn id");
-		if (this.turnId === void 0) {
-			this.observePendingTurnId(id);
-			return true;
-		}
+		if (this.turnId === void 0) return id;
 		if (id !== this.turnId) throw new Error("subagent-codex: app-server request referenced another turn");
 		return false;
 	}
-	recordRequestDiagnostic(provisional, request, decision, reason) {
+	recordRequestDiagnostic(provisionalTurnId, request, decision, reason) {
 		const order = this.nextObservationOrder();
-		if (provisional) {
-			this.pendingDiagnostic = {
+		if (provisionalTurnId !== false) {
+			this.pendingDiagnostics.push({
 				order,
+				turnId: provisionalTurnId,
 				request,
 				decision,
 				reason
-			};
+			});
 			return;
 		}
 		this.recordDiagnostic(request, decision, reason, order);
@@ -1233,6 +1239,7 @@ var CodexAppServerWire = class {
 			const itemId = string(params.itemId, "item/agentMessage/delta item id");
 			const delta = string(params.delta, "item/agentMessage/delta text");
 			this.pendingAssistant.set(itemId, `${this.pendingAssistant.get(itemId) ?? ""}${delta}`);
+			this.notifyProgress();
 			return;
 		}
 		if (method === "item/completed") {
@@ -1249,6 +1256,7 @@ var CodexAppServerWire = class {
 				return;
 			}
 			if (id !== this.turnId) return;
+			this.notifyProgress();
 			const item = object(params.item, "item/completed item");
 			this.recordDeclinedItem(item, order);
 			if (item.type === "agentMessage") {
@@ -1640,32 +1648,6 @@ function isInvalidCredential(facts) {
 	return facts.httpStatus === 401 || facts.unauthorized === true;
 }
 /**
-* Project observed transcript text as one DSH reasoning block.
-* @param text - joined transcript text, possibly empty.
-* @returns the ordered block chunks.
-*/
-function* transcriptReasoningChunks(text) {
-	if (text.length === 0) return;
-	yield {
-		type: "block-start",
-		index: 0,
-		blockType: "reasoning"
-	};
-	yield {
-		type: "reasoning-delta",
-		index: 0,
-		text
-	};
-	yield {
-		type: "block-end",
-		index: 0,
-		block: {
-			type: "reasoning",
-			text
-		}
-	};
-}
-/**
 * Project the selected final answer as one DSH text block.
 * @param text - non-blank selected answer.
 * @returns the ordered block chunks.
@@ -1834,19 +1816,78 @@ async function* streamCodexAdapter(options, spec) {
 		category: "unknown",
 		codexVersion: codex.version
 	};
+	let reasoningOpen = false;
+	let reasoningClosed = false;
+	let emittedTranscript = "";
+	/** Deltas for text beyond the monotonic cursor; the transcript is emitted once. */
+	const progressChunks = () => {
+		const chunks = [];
+		if (reasoningClosed) return chunks;
+		const target = wire.collectTranscript();
+		if (target.length > emittedTranscript.length && target.startsWith(emittedTranscript)) {
+			if (!reasoningOpen) {
+				reasoningOpen = true;
+				chunks.push({
+					type: "block-start",
+					index: 0,
+					blockType: "reasoning"
+				});
+			}
+			const text = target.slice(emittedTranscript.length);
+			emittedTranscript = target;
+			chunks.push({
+				type: "reasoning-delta",
+				index: 0,
+				text
+			});
+		}
+		return chunks;
+	};
+	/** Close reasoning block 0 exactly once, after its deltas. */
+	const closeReasoning = () => {
+		if (!reasoningOpen || reasoningClosed) return void 0;
+		reasoningClosed = true;
+		return {
+			type: "block-end",
+			index: 0,
+			block: {
+				type: "reasoning",
+				text: emittedTranscript
+			}
+		};
+	};
 	let stage = "initialize";
 	try {
 		wire.start();
 		await Promise.race([wire.initialize(runAbort.signal), processFailure, stderrFailure.promise]);
 		stage = "thread-start";
 		if (spec.threadId === void 0) {
-			const threadId = await Promise.race([wire.startThread(spec.cwd, runAbort.signal, false), processFailure, stderrFailure.promise]);
-			spec.rememberThread?.(threadId);
+			const ephemeral = spec.ephemeral === true;
+			const threadId = await Promise.race([wire.startThread(spec.cwd, runAbort.signal, ephemeral), processFailure, stderrFailure.promise]);
+			if (!ephemeral) spec.rememberThread?.(threadId);
 		} else await Promise.race([wire.resumeThread(spec.threadId, spec.cwd, runAbort.signal), processFailure, stderrFailure.promise]);
 		stage = "turn";
-		const terminal = await Promise.race([wire.runTurn(texts, runAbort.signal), publishedProcessFailure, stderrFailure.promise]);
+		let turnDone = false;
+		let turnResult;
+		let turnFailure;
+		const turnSettled = Promise.race([wire.runTurn(texts, runAbort.signal), publishedProcessFailure, stderrFailure.promise]).then((value) => {
+			turnDone = true;
+			turnResult = value;
+		}, (error) => {
+			turnDone = true;
+			turnFailure = error;
+		});
+		while (!turnDone) {
+			const seenProgress = wire.progressVersion;
+			yield* progressChunks();
+			if (turnDone) break;
+			if (wire.progressVersion !== seenProgress) continue;
+			await Promise.race([turnSettled, wire.waitForProgress()]);
+		}
+		yield* progressChunks();
+		if (turnFailure !== void 0) throw turnFailure;
+		const terminal = turnResult;
 		const usage = wire.collectUsage();
-		const transcript = wire.collectTranscript();
 		const answer = wire.requireAnswer();
 		let disposeFailure;
 		try {
@@ -1854,7 +1895,9 @@ async function* streamCodexAdapter(options, spec) {
 		} catch (error) {
 			disposeFailure = error;
 		}
-		yield* transcriptReasoningChunks(transcript);
+		yield* progressChunks();
+		const successBlockEnd = closeReasoning();
+		if (successBlockEnd !== void 0) yield successBlockEnd;
 		yield* answerTextChunks(answer[0].text);
 		if (usage !== void 0) yield {
 			type: "usage",
@@ -1875,15 +1918,16 @@ async function* streamCodexAdapter(options, spec) {
 		};
 	} catch (error) {
 		const usage = wire.collectUsage();
-		const transcript = wire.collectTranscript();
 		const answer = wire.collectOutput();
+		yield* progressChunks();
 		let disposeFailure;
 		try {
 			await dispose();
 		} catch (disposeError) {
 			disposeFailure = disposeError;
 		}
-		yield* transcriptReasoningChunks(transcript);
+		const failureBlockEnd = closeReasoning();
+		if (failureBlockEnd !== void 0) yield failureBlockEnd;
 		if (answer.length > 0) yield* answerTextChunks(answer[0].text);
 		if (usage !== void 0) yield {
 			type: "usage",
@@ -1978,6 +2022,8 @@ var CodexCliLlmAdapter = class extends LlmAdapter {
 		const sessionId = options.sessionId === void 0 ? void 0 : String(options.sessionId);
 		const model = options.model === CODEX_DEFAULT_MODEL ? void 0 : options.model;
 		const reasoningEffort = options.reasoningEffort === void 0 ? void 0 : String(options.reasoningEffort);
+		// Auxiliary requests (session-title etc.) never inherit or overwrite a child's conversation thread.
+		const auxiliary = options.purpose !== void 0;
 		let cwd;
 		try {
 			cwd = this.childSessionCwd(sessionId);
@@ -1996,10 +2042,11 @@ var CodexCliLlmAdapter = class extends LlmAdapter {
 			codexPath: this.config.codexPath,
 			env: this.config.env,
 			graceMs: this.config.disposeGraceMs,
-			threadId: findVisibleThread(cwd, sessionId, storedModel, storedEffort, VISIBLE_CODEX_SANDBOX),
-			rememberThread: (threadId) => {
+			...auxiliary ? { ephemeral: true } : {},
+			threadId: auxiliary ? void 0 : findVisibleThread(cwd, sessionId, storedModel, storedEffort, VISIBLE_CODEX_SANDBOX),
+			...auxiliary ? {} : { rememberThread: (threadId) => {
 				rememberVisibleThread(cwd, sessionId, threadId, storedModel, storedEffort, VISIBLE_CODEX_SANDBOX);
-			},
+			} },
 			spawn: (spawnSpec) => this.ctx.subprocess.spawn(spawnSpec)
 		});
 	}

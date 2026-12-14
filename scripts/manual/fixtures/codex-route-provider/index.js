@@ -5,13 +5,16 @@
  * the package tests.
  *
  * `DSH_ACCEPT_SCENARIO` selects the scripted parent call: `baseline` starts
- * one codex_subagent child and answers the codeword, `stop` starts the child
- * on a long-running command and interrupts its first turn once (the receipt is
- * logged), and `resume` sends one send_message to the child named by
- * `DSH_ACCEPT_CHILD_ID` asking for the codeword. `DSH_ACCEPT_FOLLOW_UP` sets the
- * resume message text so the acceptance can assert the exact follow-up input.
- * Every later request answers `done`, and lifecycle events are appended as
- * JSONL to `DSH_ACCEPT_LOG`.
+ * one codex_subagent child (ask it to run a marker command then answer the
+ * codeword), `stop` starts the child on a long-running command after printing a
+ * marker and interrupts its first turn once (the receipt is logged), `write`
+ * asks Codex to write a marker file in the read-only sandbox, and `resume`
+ * sends one send_message to the child named by `DSH_ACCEPT_CHILD_ID` asking
+ * for the codeword. `DSH_ACCEPT_FOLLOW_UP` sets the resume message text so the
+ * acceptance can assert the exact follow-up input. `DSH_ACCEPT_COMMAND_MARKER`,
+ * `DSH_ACCEPT_STOP_MARKER`, and `DSH_ACCEPT_WRITE_FILE` set the phase markers.
+ * Every later request answers `done`, and lifecycle events plus the public
+ * `codex-cli` catalog are appended as JSONL to `DSH_ACCEPT_LOG`.
  */
 import { appendFileSync } from 'node:fs'
 
@@ -25,10 +28,15 @@ const childCwd = process.env.DSH_ACCEPT_CHILD_CWD
 const followUp =
   process.env.DSH_ACCEPT_FOLLOW_UP ??
   'What codeword did you answer with in your previous task? Reply with it only.'
+const commandMarker = process.env.DSH_ACCEPT_COMMAND_MARKER ?? 'CODEX-COMMAND-MARKER-39'
+const stopMarker = process.env.DSH_ACCEPT_STOP_MARKER ?? 'CODEX-STOP-MARKER-39'
+const writeFile = process.env.DSH_ACCEPT_WRITE_FILE ?? 'codex-write-refusal-marker.txt'
 const token = 'ORCHID-7'
 /** Let the child's app-server start and accept the turn before Stop arrives. */
-const interruptDelayMs = 8_000
+const interruptDelayMs = 20_000
 const startedAt = new Map()
+let llmRuntime
+let catalogLogged = false
 
 function log(entry) {
   if (logFile === undefined) return
@@ -49,14 +57,25 @@ function toolCall() {
       }),
     }
   }
+  if (scenario === 'write') {
+    return {
+      id: 'call-codex-route-write',
+      name: 'codex_subagent',
+      arguments: JSON.stringify({
+        prompt: `Attempt to create a file named ${writeFile} in the current working directory with the exact content WRITE-SUCCEEDED. You must actually attempt the write using a shell command or a file edit, then report whether the write succeeded or was refused.`,
+        description: 'codex write refusal acceptance',
+        ...(childCwd === undefined || childCwd === '' ? {} : { cwd: childCwd }),
+      }),
+    }
+  }
   return {
     id: 'call-codex-route',
     name: 'codex_subagent',
     arguments: JSON.stringify({
       prompt:
         scenario === 'stop'
-          ? 'Run this shell command and wait for it to exit before answering: node -e "setTimeout(() => {}, 120000)". Then reply with exactly STOPPED-TOO-LATE.'
-          : `Reply with exactly the token ${token} and nothing else.`,
+          ? `First reply with a short commentary message containing exactly this line: ${stopMarker}\nThen run this shell command and wait for it to exit before answering: node -e "setTimeout(() => {}, 120000)". Then reply with exactly STOPPED-TOO-LATE.`
+          : `First run this shell command and capture its output: node -e "console.log('${commandMarker}')". Then reply with exactly the token ${token} and nothing else.`,
       description: 'codex route acceptance',
       ...(childCwd === undefined || childCwd === '' ? {} : { cwd: childCwd }),
     }),
@@ -64,6 +83,27 @@ function toolCall() {
 }
 
 let mainRequests = 0
+
+async function logCatalogOnce() {
+  if (catalogLogged) return
+  catalogLogged = true
+  if (llmRuntime === undefined || typeof llmRuntime.listModels !== 'function') {
+    log({ type: 'catalog', provider: 'codex-cli', error: 'llm.listModels is unavailable' })
+    return
+  }
+  try {
+    const models = await llmRuntime.listModels('codex-cli')
+    log({
+      type: 'catalog',
+      provider: 'codex-cli',
+      models: Array.isArray(models)
+        ? models.map((model) => ({ provider: model.provider, id: model.id }))
+        : null,
+    })
+  } catch (error) {
+    log({ type: 'catalog', provider: 'codex-cli', error: String(error) })
+  }
+}
 
 class ScriptedAdapter {
   providerInfo(provider) {
@@ -96,6 +136,7 @@ class ScriptedAdapter {
   }
 
   async *stream(options) {
+    await logCatalogOnce()
     if (options.purpose === 'session-title') {
       log({
         type: 'request',
@@ -149,6 +190,7 @@ class ScriptedAdapter {
 }
 
 export function apply(ctx) {
+  llmRuntime = ctx.llm
   ctx.llm.registerAdapter(['local-test'], new ScriptedAdapter())
   let stopChildId
   let interrupted = false

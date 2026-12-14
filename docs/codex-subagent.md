@@ -182,12 +182,17 @@ calling Agent, it fails with a clear error and starts no child.
 
 The child transcript shows Codex's assistant messages, completed commands with their output and exit
 code, file changes with their diffs, and reasoning when Codex reports it. The adapter projects that
-readable transcript as a **reasoning block** and the selected final answer as the **text block**, so
-the child row renders the transcript while the model result and the native settlement notice carry
-the answer only. The adapter emits no tool-call chunks, so DSH never executes a Codex command as a
-DSH tool and no native tool cards appear. DSH assembles the child's system prompt and tool schemas,
-but the adapter does not forward them: Codex receives only the task text and keeps its own thread
-context. A turn with no selected final answer fails instead of returning an empty answer.
+readable transcript as an incrementally streamed **reasoning block** and the selected final answer
+as the **text block**, so the child row renders the transcript while the model result and the native
+settlement notice carry the answer only. Completed items and assistant deltas are published while
+the turn is active: the reasoning block opens on the first live delta, uses one monotonic cursor with
+no repeated fragments, and closes exactly once on completion or Stop, so the already-received
+transcript is durable even when the parent stops accepting chunks after Stop. The transcript never
+becomes the closing answer; only the selected final answer is emitted as the text block. The adapter
+emits no tool-call chunks, so DSH never executes a Codex command as a DSH tool and no native tool
+cards appear. DSH assembles the child's system prompt and tool schemas, but the adapter does not
+forward them: Codex receives only the task text and keeps its own thread context. A turn with no
+selected final answer fails instead of returning an empty answer.
 
 The child always starts with a complete route. A row `model` is used; without one the tool passes
 the documented sentinel `codex-default`, which the adapter maps to the user's Codex configuration by
@@ -212,18 +217,35 @@ failure fails the turn instead of silently starting over, and the adapter never 
 child's thread. The store is local scratch: deleting it loses follow-up continuity, not the child
 Session or its transcript; Codex's own rollout stays in Codex's session store. One DSH model request
 maps to at most one Codex turn; the adapter disables automatic retries and has no fallback route.
+An auxiliary request carrying a DSH `purpose` (for example the runtime's `session-title` request)
+never looks up, resumes, or overwrites the child's stored conversation thread: it starts its own
+`ephemeral: true` thread in the same child cwd with the same route, model, and effort, and leaves
+the thread store unchanged. Only an ordinary request without `purpose` uses the persistent child
+thread.
+
+The active turn id is owned only by the `turn/start` response. A cold-resumed thread may replay a
+previous turn's notifications or server requests before that response arrives; such a request is
+answered unattended and its diagnostic, usage, and notifications are kept with that request's turn
+id and dropped when the committed response names a different turn.
 
 ### Permissions, usage, and sensitivity
 
-Codex runs the child in the fixed **read-only** sandbox under its non-interactive approvals. DSH
-approvals do not cover Codex commands, and DSH's sandbox does not extend inside Codex, so the
-read-only Codex sandbox is the permission boundary for Codex-sandboxed operations. The integration
-registers no write route or write provider, so no Codex-sandboxed operation edits files; the former
-`codex-subagent-write` capability stays removed. A user-configured MCP server named in `~/.codex`
-runs outside that sandbox with its own permissions and approvals, so a write-capable MCP server is
-outside this read-only guarantee. Token usage appears only when the pinned app-server reports usable
-counts; the adapter never estimates or invents totals, and native status and duration remain
-available when usage is absent.
+The single active adapter path — both visible `codex_subagent` children and review children started
+through `spawn` with `agentOptions.provider: codex-cli` — fixes the local Codex permission mode to
+`approve-for-me`. Every `thread/start` and `thread/resume` sends `approvalPolicy: 'on-request'`,
+`approvalsReviewer: 'auto_review'`, and `sandbox: 'read-only'`. The active path never sends
+`approvalPolicy: 'never'`; that older external-provider path is removed. Codex's auto-reviewer
+handles approvals without a UI, and the adapter answers any remaining interactive server requests
+itself: command/file approval requests are declined, or cancelled when Codex offers that decision;
+permission grants are denied, user-input requests get an empty response, and MCP elicitations are
+declined. DSH approvals do not cover Codex commands, and DSH's sandbox does not extend inside Codex,
+so the read-only Codex sandbox is the permission boundary for Codex-sandboxed operations. The
+integration registers no write route or write provider, so no Codex-sandboxed operation edits files;
+the former `codex-subagent-write` capability stays removed. A user-configured MCP server named in
+`~/.codex` runs outside that sandbox with its own permissions and approvals, so a write-capable MCP
+server is outside this read-only guarantee. Token usage appears only when the pinned app-server
+reports usable counts; the adapter never estimates or invents totals, and native status and duration
+remain available when usage is absent.
 The durable child transcript can contain command output, file content, or diffs Codex read, so it is
 as sensitive as any native tool transcript; the adapter adds no credential and writes none to the
 thread store or logs. Child `stderr` is drained and never forwarded, and failure diagnostics use
@@ -250,10 +272,13 @@ Example:
     reasoningEffort: xhigh
 ```
 
-Subscription, auth, sandbox defaults, MCP servers, and skills come from the
-bundled CLI and the user's Codex home. The visible child uses `codex-default`
-when `model` is unset. The row registers the internal adapter, the status tool, and the visible
-tool; a profile patch replaces the whole `config` object.
+Subscription, auth, MCP servers, and skills come from the bundled CLI and the
+user's Codex home. Sandbox, approval policy, and approval reviewer are not taken
+from the user's config: the active adapter path sends `sandbox: 'read-only'`,
+`approvalPolicy: 'on-request'`, and `approvalsReviewer: 'auto_review'` as above.
+The visible child uses `codex-default` when `model` is unset. The row registers
+the internal adapter, the status tool, and the visible tool; a profile patch
+replaces the whole `config` object.
 
 ## App-server compatibility
 
@@ -301,8 +326,12 @@ The live acceptance has two paths, neither part of `pnpm test` or CI:
   and the Codex thread rollout recording the child working directory `thread/start` received. The
   report also records the native catalog row, the descriptor route, the child request header, the
   `subagent/start`/`subagent/end` lifecycle (`local: true`, `stopReason: "completed"`, duration),
-  token usage, and the Codex thread-store record. It needs the owner's Codex login and the installed
-  DSH CLI (`DSH_CLI` overrides the discovery).
+  token usage, and the Codex thread-store record. Its stop phase also checks a live reasoning marker
+  persisted in the stopped child Session; its write-refusal phase asks Codex to write a marker file
+  in a throwaway workspace, checks the marker and workspace are unchanged, and requires
+  refusal/failure evidence in the child Session; headless checks cover the empty public `codex-cli`
+  catalog and a command-output marker staying out of the parent settlement. It needs the owner's
+  Codex login and the installed DSH CLI (`DSH_CLI` overrides the discovery).
 
 ## Cost
 

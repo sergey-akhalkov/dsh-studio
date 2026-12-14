@@ -1357,7 +1357,9 @@ walk, so neither a list refresh landing during its identity check nor a replacem
 cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation compares the fresh registration with every
 saved record, keeps `prunable` paths excluded, temporarily excludes an unreadable registration's whole
 last-known set (cleared only when a registration read re-confirms it, never by a display snapshot), and
-re-measures only the roots whose walk bounds moved. When the display snapshot is newer than the deep one, its
+re-measures only the roots whose walk bounds moved. Agent pre-step admission only registers the workspace
+identity with no full facts read, and the routes-host list fallback without the inventory view reads fresh
+facts on every call; only the inventory cache serves `list` and `overview`. When the display snapshot is newer than the deep one, its
 status inventory is
 overlaid on the deep row, so a stale deep read cannot hide a detected edit; a deep row measured against
 another base is not merged. Every removal route verifies

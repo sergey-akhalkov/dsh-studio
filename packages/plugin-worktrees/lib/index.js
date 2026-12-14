@@ -70,18 +70,8 @@ function withoutPrunable(facts) {
 /** Build the routes and the per-repository targets over injected Host seams. */
 export function createWorktreeHost(options) {
     const now = options.now ?? Date.now;
-    // The full facts read walks every checkout (the nested-checkout scans dominate
-    // a tool admission). The read-only guard and views reuse one read briefly;
-    // every destructive path reads fresh on its own.
-    const repositoryFactsTtlMs = 30_000;
-    const repositoryFactsCache = new Map();
-    const invalidateRepositoryFacts = () => {
-        repositoryFactsCache.clear();
-    };
-    /** Remove one checkout; a checkout this plugin removed is never served cached. */
     const removeTrackedCheckout = async (primary, path, force, signal) => {
         await options.remove(primary, path, force, signal);
-        invalidateRepositoryFacts();
     };
     const targets = new Map();
     const identities = new Map();
@@ -194,15 +184,11 @@ export function createWorktreeHost(options) {
     // scan of one workspace excludes all of them, so a nested linked checkout of
     // another known repository is counted once by the workspace that owns it.
     const knownCheckouts = new Set();
-    const trackedRepository = async (workspace) => {
-        const at = now();
-        const cached = repositoryFactsCache.get(workspace);
-        if (cached !== undefined && at - cached.at < repositoryFactsTtlMs)
-            return cached.facts;
+    // Route-host fallback for a host without the inventory view: always fresh facts.
+    const freshRepository = async (workspace) => {
         const facts = await options.readRepository(workspace, 'full');
         for (const worktree of facts.worktrees)
             knownCheckouts.add(worktree.checkout.path);
-        repositoryFactsCache.set(workspace, { facts, at: now() });
         return facts;
     };
     /**
@@ -347,8 +333,6 @@ export function createWorktreeHost(options) {
         knownCheckouts.clear();
         for (const path of next)
             knownCheckouts.add(path);
-        if (changed)
-            invalidateRepositoryFacts();
         // A new exclusion nested inside a retained root moves that root's bounds;
         // a registration in a neighboring directory moves none.
         retireBoundsContaining(appeared);
@@ -1202,13 +1186,8 @@ export function createWorktreeHost(options) {
         config: options.config,
         now,
         workspaceOf: options.workspaceOf,
-        readRepository: trackedRepository,
-        readCandidate: async (workspace, path, expectedCommonDir, expectedCommonId) => {
-            const candidate = await readCandidateWorktree(workspace, path, gitOptions, undefined, expectedCommonDir, expectedCommonId);
-            // A fresh destructive read also proves the topology changed or not.
-            invalidateRepositoryFacts();
-            return candidate;
-        },
+        readRepository: freshRepository,
+        readCandidate: async (workspace, path, expectedCommonDir, expectedCommonId) => readCandidateWorktree(workspace, path, gitOptions, undefined, expectedCommonDir, expectedCommonId),
         readStatus: (path) => readStatusSnapshot(path, gitOptions),
         liveAgentCount: options.liveAgentCount,
         ...(options.runGit === undefined ? {} : { git: gitOptions }),
@@ -1353,8 +1332,6 @@ export function createWorktreeHost(options) {
         if (disposed || token !== generation)
             return;
         paused = false;
-        // A provider restore may follow external topology changes; resume on fresh facts.
-        invalidateRepositoryFacts();
         for (const target of targets.values()) {
             if (!target.discovered)
                 continue;
