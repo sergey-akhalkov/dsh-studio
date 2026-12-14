@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { GithubApi } from './github.js'
 import {
   type ClaimRecord,
@@ -58,22 +59,34 @@ async function deleteRef(
   return response.status
 }
 
-async function clearOwnClaim(root: string, change: string, runId: string): Promise<void> {
-  const record = await readClaimRecord(root, change)
-  if (record?.runId === runId) await clearClaimRecord(root, change)
+async function clearOwnClaim(
+  root: string,
+  change: string,
+  runId: string,
+  attempt: string,
+): Promise<void> {
+  await clearClaimRecord(root, change, runId, attempt)
 }
 
-interface RemoteRef {
+export interface RemoteRef {
   readonly status: number
   readonly ref?: string
   readonly sha?: string
 }
 
+export interface ClaimRefInput {
+  readonly repository: string
+  readonly change: string
+  readonly token: string
+  readonly api: GithubApi
+  readonly signal?: AbortSignal
+}
+
 /** Read the existing claim ref; 404 means the ref is absent. */
-async function readRef(input: ClaimCreateInput, change: string): Promise<RemoteRef> {
+export async function readClaimRef(input: ClaimRefInput): Promise<RemoteRef> {
   const response = await input.api.request<{ ref?: unknown; object?: { sha?: unknown } }>({
     method: 'GET',
-    path: refPath(input.repository, change),
+    path: refPath(input.repository, input.change),
     token: input.token,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
@@ -139,14 +152,14 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
     // The lease is still ours but the response was lost: the ref may already
     // exist. Compare it with the record before re-creating, and keep the record
     // whenever the outcome is not known.
-    const remote = await readRef(input, input.change)
+    const remote = await readClaimRef(input)
     if (remote.status === 200) {
       if (remote.ref === claimRef(input.change) && remote.sha === input.sha) {
         const claim: ClaimRecord = { ...existing, refSha: input.sha }
         await writeClaimRecord(input.root, claim)
         return { created: true, claim }
       }
-      await clearOwnClaim(input.root, input.change, input.runId)
+      await clearOwnClaim(input.root, input.change, input.runId, existing.attempt)
       return { created: false, reason: 'ref-exists', status: 200 }
     }
     if (remote.status !== 404) {
@@ -172,6 +185,7 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
     ref: claimRef(input.change),
     sha: input.sha,
     runId: input.runId,
+    attempt: randomUUID(),
     acquiredAt: now,
     expiresAt: now + input.ttlMs,
   }
@@ -191,7 +205,7 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
       sha: response.data.object?.sha,
     }
     if (readBack.ref !== pending.ref || readBack.sha !== input.sha) {
-      await clearOwnClaim(input.root, input.change, input.runId)
+      await clearOwnClaim(input.root, input.change, input.runId, pending.attempt)
       throw new Error(
         `backlog: the Create Reference response for "${pending.ref}" did not read back the requested ref and commit`,
       )
@@ -205,7 +219,7 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
     // create itself made: compare it again and keep the record while the
     // outcome is unknown, so a later release can delete the ref it owns.
     if (pendingRetry !== undefined) {
-      const remote = await readRef(input, input.change)
+      const remote = await readClaimRef(input)
       if (
         remote.status === 200 &&
         remote.ref === claimRef(input.change) &&
@@ -222,16 +236,16 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
       }
       if (remote.status === 200) {
         // Another run's ref answered: this run never made it.
-        await clearOwnClaim(input.root, input.change, input.runId)
+        await clearOwnClaim(input.root, input.change, input.runId, pending.attempt)
         return { created: false, reason: 'ref-exists', status: response.status }
       }
       return { created: false, reason: 'ref-exists', status: response.status }
     }
     // Another run won the ref; never overwrite its record with ours.
-    await clearOwnClaim(input.root, input.change, input.runId)
+    await clearOwnClaim(input.root, input.change, input.runId, pending.attempt)
     return { created: false, reason: 'ref-exists', status: response.status }
   }
-  await clearOwnClaim(input.root, input.change, input.runId)
+  await clearOwnClaim(input.root, input.change, input.runId, pending.attempt)
   throw new Error(
     `backlog: the claim ref "${pending.ref}" could not be created (HTTP ${String(response.status)}); check the app contents write permission`,
   )
@@ -244,11 +258,16 @@ export interface ClaimReleaseInput {
   readonly token: string
   readonly api: GithubApi
   readonly runId?: string
+  /** The exact claim attempt being released; omitted, the record itself names it. */
+  readonly attempt?: string
   readonly now?: number
   readonly signal?: AbortSignal
 }
 
-/** Release a claim by deleting its ref; a live claim is released only by its owner run. */
+/**
+ * Release a claim by deleting its ref; a live claim is released only by its
+ * owner run, and a late release of an earlier attempt never clears a newer one.
+ */
 export async function releaseClaim(
   input: ClaimReleaseInput,
 ): Promise<{ readonly released: boolean; readonly reason?: 'absent' | 'not-owner' }> {
@@ -258,6 +277,9 @@ export async function releaseClaim(
   const record = await readClaimRecord(input.root, input.change)
   if (record === undefined) return { released: false, reason: 'absent' }
   const now = input.now ?? Date.now()
+  if (input.attempt !== undefined && record.attempt !== input.attempt) {
+    return { released: false, reason: 'not-owner' }
+  }
   if (record.expiresAt > now && record.runId !== input.runId) {
     return { released: false, reason: 'not-owner' }
   }
@@ -267,7 +289,7 @@ export async function releaseClaim(
       `backlog: the claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`,
     )
   }
-  await clearClaimRecord(input.root, input.change)
+  await clearClaimRecord(input.root, input.change, record.runId, record.attempt)
   return { released: true }
 }
 
@@ -278,11 +300,11 @@ export async function releaseClaim(
 export async function holdsOpenClaim(
   root: string,
   runId: string,
-  now: number = Date.now(),
+  now: () => number = Date.now,
 ): Promise<boolean> {
   const records = await listClaimRecords(root)
   return records.some(
-    (record) => record.runId === runId && (record.refSha === undefined || record.expiresAt > now),
+    (record) => record.runId === runId && (record.refSha === undefined || record.expiresAt > now()),
   )
 }
 
@@ -290,10 +312,10 @@ export async function holdsOpenClaim(
 export async function activeClaim(
   root: string,
   change: string,
-  now: number = Date.now(),
+  now: () => number = Date.now,
 ): Promise<ClaimRecord | undefined> {
   const record = await readClaimRecord(root, change)
-  if (record === undefined || record.refSha === undefined || record.expiresAt <= now)
+  if (record === undefined || record.refSha === undefined || record.expiresAt <= now())
     return undefined
   return record
 }

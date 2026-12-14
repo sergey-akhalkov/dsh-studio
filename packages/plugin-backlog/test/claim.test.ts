@@ -95,7 +95,10 @@ describe('implementation claim', () => {
       },
     ])
     expect(result).toMatchObject({ created: true, claim: { refSha: SHA, runId: 'run-1' } })
-    expect(await activeClaim(root, 'one', 2_000)).toMatchObject({ runId: 'run-1', refSha: SHA })
+    expect(await activeClaim(root, 'one', () => 2_000)).toMatchObject({
+      runId: 'run-1',
+      refSha: SHA,
+    })
   })
 
   it('refuses a second live claim without touching the ref', async () => {
@@ -202,7 +205,10 @@ describe('implementation claim', () => {
       method: 'GET',
       path: '/repos/owner/name/git/ref/heads/automation/claim/one',
     })
-    expect(await activeClaim(root, 'one', 2_500)).toMatchObject({ runId: 'run-1', refSha: SHA })
+    expect(await activeClaim(root, 'one', () => 2_500)).toMatchObject({
+      runId: 'run-1',
+      refSha: SHA,
+    })
   })
 
   it('keeps the record when the first create completes during the retry POST', async () => {
@@ -385,6 +391,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 9_000,
     })
@@ -416,6 +423,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 9_000,
     })
@@ -442,6 +450,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 2_000,
       refSha: SHA,
@@ -499,6 +508,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 10_000,
       expiresAt: 20_000,
       refSha: SHA,
@@ -532,7 +542,7 @@ describe('implementation claim', () => {
     })
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
     // A later tick can select the change again: no record and no live claim.
-    expect(await activeClaim(root, 'one', 12_000)).toBeUndefined()
+    expect(await activeClaim(root, 'one', () => 12_000)).toBeUndefined()
   })
 
   it('releases an expired claim without an owner and refuses a bad identity', async () => {
@@ -543,6 +553,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 2_000,
       refSha: SHA,

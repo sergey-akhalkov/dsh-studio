@@ -11,6 +11,10 @@ import type { CommandRunner } from './command.js'
  * claims, publications, the durable journal, issue dispatches, and run reports.
  * Every write is atomic; a lease, dispatch, or lock that expired is recovered,
  * while persisted records are never silently reset.
+ *
+ * A record's stable owner is the (job, runId) pair; every acquisition mints a
+ * fresh `attempt` beside it, so a late release or renewal of an earlier attempt
+ * never touches the record a newer acquisition installed.
  */
 
 /** State directory of one checkout. */
@@ -223,10 +227,18 @@ async function withStateLock<T>(
   }
 }
 
+/** The ownership pair one fact or record belongs to. */
+export interface Owner {
+  readonly job: string
+  readonly runId: string
+}
+
 export interface LeaseRecord {
   readonly job: string
   readonly runId: string
   readonly checkout: string
+  /** Minted on every acquisition; a release names the exact attempt it owns. */
+  readonly attempt: string
   readonly acquiredAt: number
   readonly expiresAt: number
 }
@@ -242,9 +254,14 @@ function leaseJournalData(lease: LeaseRecord): Record<string, JournalValue> {
     job: lease.job,
     runId: lease.runId,
     checkout: lease.checkout,
+    attempt: lease.attempt,
     acquiredAt: lease.acquiredAt,
     expiresAt: lease.expiresAt,
   }
+}
+
+function leaseOwner(lease: LeaseRecord): Owner {
+  return { job: lease.job, runId: lease.runId }
 }
 
 /** Persist an expired lease's full identity before anything replaces it. */
@@ -254,6 +271,8 @@ async function journalExpiredLease(root: string, lease: LeaseRecord): Promise<vo
     key: `${lease.job}/${lease.runId}`,
     phase: 'expired',
     runId: lease.runId,
+    owner: leaseOwner(lease),
+    attempt: lease.attempt,
     data: leaseJournalData(lease),
   })
 }
@@ -273,27 +292,40 @@ async function grantLease(
     key: `${lease.job}/${lease.runId}`,
     phase: 'confirmed',
     runId: lease.runId,
+    owner: leaseOwner(lease),
+    attempt: lease.attempt,
     data: leaseJournalData(lease),
   })
   return { acquired: true, lease }
 }
 
-/** Acquire or refresh one job lease; a live lease of another run is refused. */
+/**
+ * Acquire or refresh one job lease; a live lease of another run is refused. An
+ * expired lease is never replaced before its full identity is journaled and its
+ * expiration is reconciled, so a dead run's unfinished claims are checked first.
+ */
 export async function acquireLease(input: {
   readonly root: string
   readonly job: string
   readonly runId: string
   readonly ttlMs: number
-  readonly now?: number
-}): Promise<{ readonly acquired: boolean; readonly lease: LeaseRecord }> {
-  const now = input.now ?? Date.now()
+  readonly now?: () => number
+}): Promise<{
+  readonly acquired: boolean
+  readonly lease: LeaseRecord
+  /** Set when the expired previous attempt still waits for reconciliation. */
+  readonly expired?: boolean
+}> {
+  const clock = input.now ?? Date.now
+  const startedAt = clock()
   const file = leaseFile(input.root, input.job)
   const lease: LeaseRecord = {
     job: input.job,
     runId: input.runId,
     checkout: input.root,
-    acquiredAt: now,
-    expiresAt: now + input.ttlMs,
+    attempt: randomUUID(),
+    acquiredAt: startedAt,
+    expiresAt: startedAt + input.ttlMs,
   }
   // The first writer wins. Under the one exclusive operation, a run that lost
   // the create re-reads the winner's record, so two simultaneous starts of an
@@ -311,29 +343,68 @@ export async function acquireLease(input: {
     if (!isLeaseRecord(stored)) {
       throw new Error(`backlog: the lease record "${file}" is unreadable; inspect or remove it`)
     }
+    // Read the clock again after the state lock and the record read: a lease
+    // that ran out during either must not be treated as live.
+    const now = clock()
     if (stored.expiresAt > now && (stored.job !== input.job || stored.runId !== input.runId)) {
       return { acquired: false, lease: stored }
     }
     // An expired record is persisted with its full identity before its slot is
-    // replaced, so a restart still reconciles the run it belonged to.
-    if (stored.expiresAt <= now) await journalExpiredLease(input.root, stored)
+    // replaced, so a restart still reconciles the run it belonged to. Until
+    // that reconciliation an expired lease authorizes no dependent work.
+    if (stored.expiresAt <= now) {
+      await journalExpiredLease(input.root, stored)
+      if (!(await leaseReconciled(input.root, stored))) {
+        return { acquired: false, lease: stored, expired: true }
+      }
+    }
     await writeJsonFile(file, lease)
     return grantLease(input.root, lease)
   })
 }
 
-/** Release one job lease when this run owns it. */
-export async function releaseLease(root: string, job: string, runId: string): Promise<boolean> {
+/** Whether the journal records this exact lease attempt's expiry as reconciled. */
+async function leaseReconciled(root: string, lease: LeaseRecord): Promise<boolean> {
+  const journal = await readJournal(root)
+  return (
+    journal?.entries.some(
+      (entry) =>
+        entry.kind === 'lease' &&
+        entry.phase === 'consumed' &&
+        entry.key === `${lease.job}/${lease.runId}` &&
+        (entry.owner?.job ?? '') === lease.job &&
+        (entry.owner?.runId ?? entry.runId ?? '') === lease.runId &&
+        (entry.attempt ?? '') === lease.attempt,
+    ) === true
+  )
+}
+
+/**
+ * Release one job lease when this exact attempt owns it. An expired lease is
+ * released only after its expiration was reconciled, so a late release never
+ * drops the unfinished work its identity records.
+ */
+export async function releaseLease(
+  root: string,
+  job: string,
+  runId: string,
+  attempt: string,
+  now: () => number = Date.now,
+): Promise<boolean> {
   const file = leaseFile(root, job)
   return withStateLock(file, async () => {
     const lease = await readEphemeral<LeaseRecord>(file)
-    if (lease === undefined || lease.runId !== runId) return false
+    if (lease === undefined) return false
+    if (lease.job !== job || lease.runId !== runId || lease.attempt !== attempt) return false
+    if (lease.expiresAt <= now() && !(await leaseReconciled(root, lease))) return false
     await unlink(file)
     await appendJournalEntry(root, {
       kind: 'lease',
       key: `${job}/${runId}`,
       phase: 'released',
       runId,
+      owner: leaseOwner(lease),
+      attempt: lease.attempt,
       data: leaseJournalData(lease),
     })
     return true
@@ -344,17 +415,19 @@ export async function releaseLease(root: string, job: string, runId: string): Pr
 export async function readLease(
   root: string,
   job: string,
-  now: number = Date.now(),
+  now: () => number = Date.now,
 ): Promise<LeaseState | undefined> {
   const lease = await readEphemeral<LeaseRecord>(leaseFile(root, job))
   if (lease === undefined) return undefined
-  return { active: lease.expiresAt > now, lease }
+  return { active: lease.expiresAt > now(), lease }
 }
 
 export interface LockRecord {
   readonly job: string
   readonly runId: string
   readonly checkout: string
+  /** Minted on every acquisition; a renewal or release names the exact attempt. */
+  readonly attempt: string
   readonly acquiredAt: number
   readonly expiresAt: number
   readonly pid: number
@@ -429,31 +502,47 @@ async function branchOf(request: LockRequest): Promise<string> {
   return result.stdout.trim()
 }
 
-/** Whether a lock record belongs to this exact (job, runId) owner. */
-function ownsLock(lock: LockRecord, job: string | undefined, runId: string): boolean {
-  return lock.runId === runId && (job === undefined || lock.job === job)
+/** Whether a lock record belongs to this exact (job, runId, attempt) owner. */
+function ownsLock(
+  lock: LockRecord,
+  job: string | undefined,
+  runId: string,
+  attempt?: string,
+): boolean {
+  return (
+    lock.runId === runId &&
+    (job === undefined || lock.job === job) &&
+    (attempt === undefined || lock.attempt === attempt)
+  )
 }
 
 async function tryAcquireLock(
   request: LockRequest,
-  now: number,
-): Promise<{ readonly created: boolean; readonly holder?: LockRecord }> {
+  clock: () => number,
+): Promise<
+  | { readonly created: true; readonly lock: LockRecord }
+  | { readonly created: false; readonly holder?: LockRecord }
+> {
   const file = checkoutLockFile(request.root)
   const lock: LockRecord = {
     job: request.job,
     runId: request.runId,
     checkout: request.root,
-    acquiredAt: now,
-    expiresAt: now + request.ttlMs,
+    attempt: randomUUID(),
+    acquiredAt: clock(),
+    expiresAt: clock() + request.ttlMs,
     pid: process.pid,
   }
   return withStateLock(file, async () => {
-    if (await createJsonFile(file, lock)) return { created: true }
+    if (await createJsonFile(file, lock)) return { created: true, lock }
     // Re-read inside the exclusive operation: the lock another run installed
     // after our first check is live, so its owner is never replaced.
     const existing = await readEphemeral<LockRecord>(file)
+    const now = clock()
     // A live lock of another run is refused; this run refreshes its own, so a
-    // restarted Host resumes without waiting for its lease to expire.
+    // restarted Host resumes without waiting for its lease to expire. A same-run
+    // refresh installs a new attempt, so the previous attempt can never renew
+    // or release it.
     if (
       existing !== undefined &&
       existing.expiresAt > now &&
@@ -463,7 +552,7 @@ async function tryAcquireLock(
     }
     // An expired (or unreadable ephemeral) holder is gone by contract.
     await writeJsonFile(file, lock)
-    return { created: true }
+    return { created: true, lock }
   })
 }
 
@@ -480,7 +569,7 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
   const deadline = now() + request.waitMs
   for (;;) {
     request.signal?.throwIfAborted()
-    const attempt = await tryAcquireLock(request, now())
+    const attempt = await tryAcquireLock(request, now)
     if (attempt.created) {
       // A resumed operation verifies the branch and the revision it selected:
       // waiting for the owner released the lock, so another session may have
@@ -490,7 +579,7 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
       let revision: string | undefined
       if (request.expectedRevision === undefined) {
         branch = await branchOf(request).catch(async (error: unknown) => {
-          await releaseCheckoutLock(request.root, request.runId, request.job)
+          await releaseCheckoutLock(request.root, request.runId, request.job, attempt.lock.attempt)
           throw error
         })
       } else {
@@ -499,18 +588,18 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
           git: request.git,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         }).catch(async (error: unknown) => {
-          await releaseCheckoutLock(request.root, request.runId, request.job)
+          await releaseCheckoutLock(request.root, request.runId, request.job, attempt.lock.attempt)
           throw error
         })
         branch = head.branch
         revision = head.revision
       }
       if (request.expectedBranch !== undefined && branch !== request.expectedBranch) {
-        await releaseCheckoutLock(request.root, request.runId, request.job)
+        await releaseCheckoutLock(request.root, request.runId, request.job, attempt.lock.attempt)
         return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch }
       }
       if (request.expectedRevision !== undefined && revision !== request.expectedRevision) {
-        await releaseCheckoutLock(request.root, request.runId, request.job)
+        await releaseCheckoutLock(request.root, request.runId, request.job, attempt.lock.attempt)
         return {
           acquired: false,
           reason: 'revision',
@@ -524,7 +613,7 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
       const lock = await readEphemeral<LockRecord>(checkoutLockFile(request.root))
       if (
         lock === undefined ||
-        !ownsLock(lock, request.job, request.runId) ||
+        !ownsLock(lock, request.job, request.runId, attempt.lock.attempt) ||
         lock.expiresAt <= now()
       ) {
         return {
@@ -552,37 +641,44 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
   }
 }
 
-/** Extend a held checkout lock; false when this run no longer owns it. */
+/**
+ * Extend a held checkout lock. False when the record is missing, belongs to
+ * another (job, runId, attempt), or already expired: only a new acquisition
+ * may grant an expired lock, never a renewal.
+ */
 export async function renewCheckoutLock(
   root: string,
   runId: string,
   job: string,
+  attempt: string,
   ttlMs: number,
-  now: number = Date.now(),
+  now: () => number = Date.now,
 ): Promise<boolean> {
   const file = checkoutLockFile(root)
   return withStateLock(file, async () => {
     const lock = await readEphemeral<LockRecord>(file)
-    if (lock === undefined || !ownsLock(lock, job, runId)) return false
-    await writeJsonFile(file, { ...lock, expiresAt: now + ttlMs })
+    if (lock === undefined || !ownsLock(lock, job, runId, attempt)) return false
+    const at = now()
+    if (lock.expiresAt <= at) return false
+    await writeJsonFile(file, { ...lock, expiresAt: at + ttlMs })
     return true
   })
 }
 
 /**
- * Release the checkout lock when this run owns it. The job narrows ownership to
- * the exact (job, runId) pair; a caller that omits it falls back to the run id
- * alone for the older call sites that predate the pair.
+ * Release the checkout lock when this exact attempt owns it. A late release
+ * from an earlier attempt never removes the record a newer attempt installed.
  */
 export async function releaseCheckoutLock(
   root: string,
   runId: string,
-  job?: string,
+  job: string,
+  attempt: string,
 ): Promise<boolean> {
   const file = checkoutLockFile(root)
   return withStateLock(file, async () => {
     const lock = await readEphemeral<LockRecord>(file)
-    if (lock === undefined || !ownsLock(lock, job, runId)) return false
+    if (lock === undefined || !ownsLock(lock, job, runId, attempt)) return false
     await unlink(file)
     return true
   })
@@ -598,13 +694,14 @@ export function holdCheckoutLock(
   root: string,
   runId: string,
   job: string,
+  attempt: string,
   ttlMs: number,
   now: () => number = Date.now,
   signal?: AbortSignal,
 ): () => void {
   const heartbeat = setInterval(
     () => {
-      void renewCheckoutLock(root, runId, job, ttlMs, now())
+      void renewCheckoutLock(root, runId, job, attempt, ttlMs, now)
         .then((owned) => {
           if (!owned) clearInterval(heartbeat)
         })
@@ -669,6 +766,7 @@ export async function withCheckoutLock<T>(
     request.root,
     request.runId,
     request.job,
+    result.lock.attempt,
     request.ttlMs,
     now,
   )
@@ -676,7 +774,7 @@ export async function withCheckoutLock<T>(
     return { acquired: true, value: await action(result.branch, result.lock) }
   } finally {
     stopHeartbeat()
-    await releaseCheckoutLock(request.root, request.runId, request.job)
+    await releaseCheckoutLock(request.root, request.runId, request.job, result.lock.attempt)
   }
 }
 
@@ -701,11 +799,13 @@ export interface LockVerifyRequest {
   readonly runId: string
   /** The job that acquired the lock; omitted, the run id alone names the owner. */
   readonly job?: string
+  /** The attempt this caller acquired; omitted, any live attempt of the run owns it. */
+  readonly attempt?: string
   readonly git: CommandRunner
   readonly expectedBranch?: string
   readonly expectedRevision?: string
-  /** A pinned time, or a clock read again after the slow HEAD read. */
-  readonly now?: number | (() => number)
+  /** A clock read again after the slow HEAD read. */
+  readonly now?: () => number
   readonly signal?: AbortSignal
 }
 
@@ -715,11 +815,10 @@ export interface LockVerifyRequest {
  * lost the lock stops before it changes the checkout or publishes its result.
  */
 export async function verifyCheckoutLock(request: LockVerifyRequest): Promise<LockOwnership> {
-  const pinned = request.now
-  const clock = typeof pinned === 'function' ? pinned : (): number => pinned ?? Date.now()
+  const clock = request.now ?? Date.now
   const lock = await readCheckoutLock(request.root)
   if (lock === undefined) return { owned: false, reason: 'missing' }
-  if (!ownsLock(lock, request.job, request.runId)) {
+  if (!ownsLock(lock, request.job, request.runId, request.attempt)) {
     return { owned: false, reason: 'foreign', holder: lock }
   }
   if (lock.expiresAt <= clock()) {
@@ -738,7 +837,7 @@ export async function verifyCheckoutLock(request: LockVerifyRequest): Promise<Lo
   // before claiming the protected action is still ours.
   const current = await readCheckoutLock(request.root)
   if (current === undefined) return { owned: false, reason: 'missing' }
-  if (!ownsLock(current, request.job, request.runId)) {
+  if (!ownsLock(current, request.job, request.runId, request.attempt)) {
     return { owned: false, reason: 'foreign', holder: current }
   }
   if (current.expiresAt <= clock()) {
@@ -979,6 +1078,8 @@ export interface ClaimRecord {
   readonly ref: string
   readonly sha: string
   readonly runId: string
+  /** Minted on every claim grant; a takeover installs a new attempt. */
+  readonly attempt: string
   readonly acquiredAt: number
   readonly expiresAt: number
   /** Set after the GitHub Create Reference response was read back. */
@@ -1012,11 +1113,22 @@ export async function listClaimRecords(root: string): Promise<ClaimRecord[]> {
   return records
 }
 
-/** Remove a released claim record. */
-export async function clearClaimRecord(root: string, change: string): Promise<void> {
+/**
+ * Remove a released claim record only while it is still the exact (run, attempt)
+ * observed. A late clear from an earlier attempt never removes a newer record.
+ */
+export async function clearClaimRecord(
+  root: string,
+  change: string,
+  runId: string,
+  attempt: string,
+): Promise<boolean> {
+  const record = await readClaimRecord(root, change)
+  if (record === undefined || record.runId !== runId || record.attempt !== attempt) return false
   await unlink(recordFile(root, 'claims', change)).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   })
+  return true
 }
 
 /** One create that reached the tracker but whose read-back has not confirmed it yet. */
@@ -1187,7 +1299,12 @@ export type JournalValue =
   | readonly JournalValue[]
   | { readonly [key: string]: JournalValue }
 
-/** One recorded fact. Its kind, key, and phase are its stable identity. */
+/**
+ * One recorded fact. Its kind, key, phase, owner pair, and attempt are its
+ * dedup identity: a re-delivery under the same stable key with a new attempt is
+ * a new fact, while `owner` and `attempt` stay absent on entries written before
+ * they existed.
+ */
 export interface JournalEntry {
   readonly seq: number
   readonly at: string
@@ -1197,6 +1314,8 @@ export interface JournalEntry {
   readonly runId?: string
   readonly issue?: number
   readonly change?: string
+  readonly owner?: Owner
+  readonly attempt?: string
   readonly data?: Readonly<Record<string, JournalValue>>
 }
 
@@ -1214,6 +1333,8 @@ export interface JournalInput {
   readonly runId?: string
   readonly issue?: number
   readonly change?: string
+  readonly owner?: Owner
+  readonly attempt?: string
   readonly data?: Readonly<Record<string, JournalValue>>
   /** The time the fact happened; defaults to now. */
   readonly at?: string
@@ -1260,6 +1381,8 @@ const JOURNAL_ENTRY_KEYS: ReadonlySet<string> = new Set([
   'runId',
   'issue',
   'change',
+  'owner',
+  'attempt',
   'data',
 ])
 
@@ -1270,6 +1393,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The path of the one journal under the automation checkout's state. */
 export function journalFile(root: string): string {
   return join(stateDirectory(root), 'journal.json')
+}
+
+/** The first reason one owner pair is unusable, or undefined when it is valid. */
+function journalOwnerError(owner: unknown, label: string): string | undefined {
+  if (!isRecord(owner)) return `${label} owner is not an object`
+  for (const key of Object.keys(owner)) {
+    if (key !== 'job' && key !== 'runId') return `${label} owner has the unknown field "${key}"`
+  }
+  if (typeof owner.job !== 'string' || owner.job.trim() === '') {
+    return `${label} owner job is not a non-empty string`
+  }
+  if (typeof owner.runId !== 'string' || owner.runId.trim() === '') {
+    return `${label} owner run id is not a non-empty string`
+  }
+  return undefined
 }
 
 /** The first reason one journal entry is unusable, or undefined when it is valid. */
@@ -1310,6 +1448,13 @@ function journalEntryError(value: unknown, previousSeq: number): string | undefi
     (typeof value.change !== 'string' || value.change.trim() === '')
   ) {
     return 'a journal entry change is not a non-empty string'
+  }
+  if (value.owner !== undefined) {
+    const error = journalOwnerError(value.owner, 'a journal entry')
+    if (error !== undefined) return error
+  }
+  if (value.attempt !== undefined && (typeof value.attempt !== 'string' || value.attempt === '')) {
+    return 'a journal entry attempt is not a non-empty string'
   }
   if (value.data !== undefined && !isRecord(value.data))
     return 'a journal entry data is not an object'
@@ -1366,6 +1511,13 @@ function journalInputError(input: JournalInput): string | undefined {
   ) {
     return 'the change name is empty'
   }
+  if (input.owner !== undefined) {
+    const error = journalOwnerError(input.owner, 'the')
+    if (error !== undefined) return error
+  }
+  if (input.attempt !== undefined && (typeof input.attempt !== 'string' || input.attempt === '')) {
+    return 'the attempt is empty'
+  }
   if (
     input.at !== undefined &&
     (typeof input.at !== 'string' || Number.isNaN(Date.parse(input.at)))
@@ -1375,10 +1527,35 @@ function journalInputError(input: JournalInput): string | undefined {
   return undefined
 }
 
+/** The key of one fact without its phase: kind, key, owner pair, and attempt. */
+function journalFactKey(fact: {
+  readonly kind: JournalKind
+  readonly key: string
+  readonly owner?: Owner
+  readonly attempt?: string
+}): string {
+  const owner = fact.owner
+  return [fact.kind, fact.key, owner?.job ?? '', owner?.runId ?? '', fact.attempt ?? ''].join(
+    '\u0000',
+  )
+}
+
+/** The dedup identity of one fact: its key and its phase. */
+function journalIdentity(fact: {
+  readonly kind: JournalKind
+  readonly key: string
+  readonly phase: JournalPhase
+  readonly owner?: Owner
+  readonly attempt?: string
+}): string {
+  return `${fact.phase}\u0000${journalFactKey(fact)}`
+}
+
 /**
- * Append one fact. The same kind, key, and phase is one fact: a retried append
- * returns the recovered entry instead of recording it twice, so a restart can
- * reconcile before acting. An unusable journal fails; it is never replaced.
+ * Append one fact. The same kind, key, phase, owner pair, and attempt is one
+ * fact: a retried append returns the recovered entry instead of recording it
+ * twice, while the same stable key under a new attempt is a new fact. An
+ * unusable journal fails; it is never replaced.
  */
 export async function appendJournalEntry(
   root: string,
@@ -1389,10 +1566,8 @@ export async function appendJournalEntry(
   const file = journalFile(root)
   return withStateLock(file, async () => {
     const record = (await readJournal(root)) ?? { version: JOURNAL_VERSION, entries: [] }
-    const existing = record.entries.find(
-      (entry) =>
-        entry.kind === input.kind && entry.key === input.key && entry.phase === input.phase,
-    )
+    const identity = journalIdentity(input)
+    const existing = record.entries.find((entry) => journalIdentity(entry) === identity)
     if (existing !== undefined) return { appended: false, entry: existing }
     const entry: JournalEntry = {
       seq: (record.entries[record.entries.length - 1]?.seq ?? 0) + 1,
@@ -1403,6 +1578,8 @@ export async function appendJournalEntry(
       ...(input.runId === undefined ? {} : { runId: input.runId }),
       ...(input.issue === undefined ? {} : { issue: input.issue }),
       ...(input.change === undefined ? {} : { change: input.change }),
+      ...(input.owner === undefined ? {} : { owner: input.owner }),
+      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
       ...(input.data === undefined ? {} : { data: input.data }),
     }
     // shortcut: one atomically rewritten JSON file; rotate it once a checkout's
@@ -1424,6 +1601,8 @@ export interface DispatchRecord {
   readonly runId: string
   readonly stage: string
   readonly checkout: string
+  /** Minted on every grant; a released dispatch names the exact attempt. */
+  readonly attempt: string
   readonly startedAt: number
   readonly expiresAt: number
   readonly taskId?: string
@@ -1445,7 +1624,7 @@ export interface DispatchRequest {
   readonly ttlMs: number
   readonly taskId?: string
   readonly sessionId?: string
-  readonly now?: number
+  readonly now?: () => number
 }
 
 export interface DispatchAcquisition {
@@ -1479,11 +1658,16 @@ function dispatchJournalData(dispatch: DispatchRecord): Record<string, JournalVa
     runId: dispatch.runId,
     stage: dispatch.stage,
     checkout: dispatch.checkout,
+    attempt: dispatch.attempt,
     startedAt: dispatch.startedAt,
     expiresAt: dispatch.expiresAt,
     ...(dispatch.taskId === undefined ? {} : { taskId: dispatch.taskId }),
     ...(dispatch.sessionId === undefined ? {} : { sessionId: dispatch.sessionId }),
   }
+}
+
+function dispatchOwner(dispatch: DispatchRecord): Owner {
+  return { job: dispatch.stage, runId: dispatch.runId }
 }
 
 /** Persist an expired delivery's full identity before anything replaces it. */
@@ -1494,6 +1678,8 @@ async function journalExpiredDispatch(root: string, dispatch: DispatchRecord): P
     phase: 'expired',
     runId: dispatch.runId,
     issue: dispatch.issue,
+    owner: dispatchOwner(dispatch),
+    attempt: dispatch.attempt,
     data: dispatchJournalData(dispatch),
   })
 }
@@ -1506,20 +1692,26 @@ async function grantDispatch(root: string, dispatch: DispatchRecord): Promise<Di
     phase: 'confirmed',
     runId: dispatch.runId,
     issue: dispatch.issue,
+    owner: dispatchOwner(dispatch),
+    attempt: dispatch.attempt,
     data: dispatchJournalData(dispatch),
   })
   return { acquired: true, dispatch }
 }
 
-/** Whether the journal records this delivery's expiry as reconciled. */
-async function dispatchReconciled(root: string, issue: number, delivery: string): Promise<boolean> {
+/** Whether the journal records this exact delivery attempt's expiry as reconciled. */
+async function dispatchReconciled(root: string, dispatch: DispatchRecord): Promise<boolean> {
+  const owner = dispatchOwner(dispatch)
   const journal = await readJournal(root)
   return (
     journal?.entries.some(
       (entry) =>
         entry.kind === 'dispatch' &&
         entry.phase === 'consumed' &&
-        entry.key === dispatchKey(issue, delivery),
+        entry.key === dispatchKey(dispatch.issue, dispatch.delivery) &&
+        (entry.owner?.job ?? '') === owner.job &&
+        (entry.owner?.runId ?? entry.runId ?? '') === owner.runId &&
+        (entry.attempt ?? '') === dispatch.attempt,
     ) === true
   )
 }
@@ -1532,7 +1724,8 @@ export async function acquireIssueDispatch(request: DispatchRequest): Promise<Di
   if (request.delivery.trim() === '') {
     throw new Error('backlog: an issue dispatch needs a delivery identity')
   }
-  const now = request.now ?? Date.now()
+  const clock = request.now ?? Date.now
+  const startedAt = clock()
   const file = dispatchFile(request.root, request.issue)
   const dispatch: DispatchRecord = {
     issue: request.issue,
@@ -1540,8 +1733,9 @@ export async function acquireIssueDispatch(request: DispatchRequest): Promise<Di
     runId: request.runId,
     stage: request.stage,
     checkout: request.root,
-    startedAt: now,
-    expiresAt: now + request.ttlMs,
+    attempt: randomUUID(),
+    startedAt,
+    expiresAt: startedAt + request.ttlMs,
     ...(request.taskId === undefined ? {} : { taskId: request.taskId }),
     ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
   }
@@ -1561,15 +1755,22 @@ export async function acquireIssueDispatch(request: DispatchRequest): Promise<Di
     if (!isDispatchRecord(stored)) {
       throw new Error(`backlog: the dispatch record "${file}" is unreadable; inspect or remove it`)
     }
+    // The clock is read again after the lock and the record read.
+    const now = clock()
     if (stored.expiresAt > now) {
       // One active delivery per issue: only the same delivery and stage may
-      // repeat, and that repeat keeps the stage, task, and session it recorded.
+      // repeat, and that repeat keeps the stage, task, and session it recorded
+      // while it installs a new attempt.
       if (
         stored.delivery === request.delivery &&
         stored.runId === request.runId &&
         stored.stage === request.stage
       ) {
-        const renewed: DispatchRecord = { ...stored, expiresAt: now + request.ttlMs }
+        const renewed: DispatchRecord = {
+          ...stored,
+          attempt: randomUUID(),
+          expiresAt: clock() + request.ttlMs,
+        }
         await writeJsonFile(file, renewed)
         return grantDispatch(request.root, renewed)
       }
@@ -1579,7 +1780,7 @@ export async function acquireIssueDispatch(request: DispatchRequest): Promise<Di
     // persisted and its unfinished work is reconciled: a new delivery is
     // refused while the previous one is only expired.
     await journalExpiredDispatch(request.root, stored)
-    if (!(await dispatchReconciled(request.root, request.issue, stored.delivery))) {
+    if (!(await dispatchReconciled(request.root, stored))) {
       return { acquired: false, dispatch: stored, expired: true }
     }
     await writeJsonFile(file, dispatch)
@@ -1587,19 +1788,32 @@ export async function acquireIssueDispatch(request: DispatchRequest): Promise<Di
   })
 }
 
-/** Release one issue dispatch by its delivery identity; an expired one waits for reconciliation. */
+/**
+ * Release one issue dispatch by its owner pair and attempt; an expired one
+ * waits for its reconciliation, and a late release of an earlier attempt never
+ * removes the delivery a newer attempt installed.
+ */
 export async function releaseIssueDispatch(
   root: string,
   issue: number,
   delivery: string,
-  now: number = Date.now(),
+  runId: string,
+  attempt: string,
+  now: () => number = Date.now,
 ): Promise<boolean> {
   assertIssueNumber(issue)
   const file = dispatchFile(root, issue)
   return withStateLock(file, async () => {
     const dispatch = await readEphemeral<DispatchRecord>(file)
-    if (dispatch === undefined || dispatch.delivery !== delivery) return false
-    if (dispatch.expiresAt <= now && !(await dispatchReconciled(root, issue, dispatch.delivery))) {
+    if (dispatch === undefined) return false
+    if (
+      dispatch.delivery !== delivery ||
+      dispatch.runId !== runId ||
+      dispatch.attempt !== attempt
+    ) {
+      return false
+    }
+    if (dispatch.expiresAt <= now() && !(await dispatchReconciled(root, dispatch))) {
       return false
     }
     await unlink(file)
@@ -1609,6 +1823,8 @@ export async function releaseIssueDispatch(
       phase: 'released',
       runId: dispatch.runId,
       issue,
+      owner: dispatchOwner(dispatch),
+      attempt: dispatch.attempt,
       data: dispatchJournalData(dispatch),
     })
     return true
@@ -1619,18 +1835,12 @@ export async function releaseIssueDispatch(
 export async function readIssueDispatch(
   root: string,
   issue: number,
-  now: number = Date.now(),
+  now: () => number = Date.now,
 ): Promise<DispatchState | undefined> {
   assertIssueNumber(issue)
   const dispatch = await readEphemeral<DispatchRecord>(dispatchFile(root, issue))
   if (dispatch === undefined) return undefined
-  return { active: dispatch.expiresAt > now, dispatch }
-}
-
-/** What one restart reconciled; every returned record is now journaled as expired. */
-export interface ExpirationReconciliation {
-  readonly leases: readonly LeaseRecord[]
-  readonly dispatches: readonly DispatchRecord[]
+  return { active: dispatch.expiresAt > now(), dispatch }
 }
 
 function isLeaseRecord(value: unknown): value is LeaseRecord {
@@ -1639,6 +1849,7 @@ function isLeaseRecord(value: unknown): value is LeaseRecord {
     typeof value.job === 'string' &&
     typeof value.runId === 'string' &&
     typeof value.checkout === 'string' &&
+    typeof value.attempt === 'string' &&
     typeof value.acquiredAt === 'number' &&
     typeof value.expiresAt === 'number'
   )
@@ -1653,6 +1864,7 @@ function isDispatchRecord(value: unknown): value is DispatchRecord {
     typeof value.runId === 'string' &&
     typeof value.stage === 'string' &&
     typeof value.checkout === 'string' &&
+    typeof value.attempt === 'string' &&
     typeof value.startedAt === 'number' &&
     (value.taskId === undefined || typeof value.taskId === 'string') &&
     (value.sessionId === undefined || typeof value.sessionId === 'string') &&
@@ -1668,6 +1880,9 @@ function leaseFromJournal(entry: JournalEntry): LeaseRecord | undefined {
     job: data['job'],
     runId: data['runId'],
     checkout: data['checkout'],
+    // shortcut: an entry written before attempts existed carries none; it is
+    // reconciled under its own identity and never matches a live record.
+    attempt: typeof data['attempt'] === 'string' ? data['attempt'] : '',
     acquiredAt: data['acquiredAt'],
     expiresAt: data['expiresAt'],
   }
@@ -1684,6 +1899,7 @@ function dispatchFromJournal(entry: JournalEntry): DispatchRecord | undefined {
     runId: data['runId'] ?? entry.runId,
     stage: data['stage'],
     checkout: data['checkout'],
+    attempt: typeof data['attempt'] === 'string' ? data['attempt'] : '',
     startedAt: data['startedAt'],
     expiresAt: data['expiresAt'],
     ...(data['taskId'] === undefined ? {} : { taskId: data['taskId'] }),
@@ -1715,71 +1931,203 @@ async function listEphemeralRecords<T>(
 }
 
 /**
+ * One piece of a dead run's work whose external state an expiry must reconcile
+ * before a new attempt may replace it.
+ */
+export interface UnfinishedWork {
+  readonly kind: 'claim' | 'dispatch' | 'publication'
+  readonly key: string
+  readonly change?: string
+  readonly issue?: number
+  readonly owner?: Owner
+  readonly attempt?: string
+  /** The journal fact, when one recorded this work. */
+  readonly entry?: JournalEntry
+  /** The persisted claim record, when one survived a lost response. */
+  readonly claim?: ClaimRecord
+}
+
+/** One expired fact whose unfinished work the caller did not confirm settled. */
+export interface UnreconciledExpiration {
+  readonly kind: 'lease' | 'dispatch'
+  readonly fact: JournalEntry
+  readonly unfinished: readonly UnfinishedWork[]
+}
+
+/** What one restart reconciled; every returned record is now journaled as expired. */
+export interface ExpirationReconciliation {
+  readonly leases: readonly LeaseRecord[]
+  readonly dispatches: readonly DispatchRecord[]
+  /** Expired facts left unconsumed because their external state was not confirmed. */
+  readonly unreconciled: readonly UnreconciledExpiration[]
+}
+
+export interface ExpirationReconcileOptions {
+  readonly clock?: () => number
+  /**
+   * Check the external state of one expired fact's unfinished work. The fact is
+   * consumed only when this answers true; without it nothing is consumed.
+   */
+  readonly confirm?: (fact: JournalEntry, unfinished: readonly UnfinishedWork[]) => Promise<boolean>
+}
+
+function journalRunId(entry: JournalEntry): string | undefined {
+  return entry.owner?.runId ?? entry.runId
+}
+
+/** Whether `other` settles the work `entry` recorded, at the same identity. */
+function settlesWork(entry: JournalEntry, other: JournalEntry): boolean {
+  if (other === entry) return false
+  if (other.kind !== entry.kind || other.key !== entry.key) return false
+  if ((other.owner?.job ?? '') !== (entry.owner?.job ?? '')) return false
+  if ((other.owner?.runId ?? other.runId ?? '') !== (entry.owner?.runId ?? entry.runId ?? '')) {
+    return false
+  }
+  if ((other.attempt ?? '') !== (entry.attempt ?? '')) return false
+  if (entry.kind === 'publication') {
+    return other.phase === 'confirmed' || other.phase === 'published' || other.phase === 'refused'
+  }
+  if (entry.kind === 'dispatch') {
+    return other.phase === 'released' || other.phase === 'refused' || other.phase === 'expired'
+  }
+  return other.phase === 'released' || other.phase === 'refused' || other.phase === 'consumed'
+}
+
+/** The unfinished work one dead run left in the journal and in its claim records. */
+async function unfinishedWork(
+  root: string,
+  entries: readonly JournalEntry[],
+  runId: string | undefined,
+): Promise<UnfinishedWork[]> {
+  if (runId === undefined) return []
+  const work: UnfinishedWork[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    if (entry.kind !== 'claim' && entry.kind !== 'dispatch' && entry.kind !== 'publication') {
+      continue
+    }
+    if (journalRunId(entry) !== runId) continue
+    if (entry.phase === 'expired' || entry.phase === 'consumed') continue
+    if (entries.some((other) => settlesWork(entry, other))) continue
+    const identity = journalIdentity(entry)
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    work.push({
+      kind: entry.kind,
+      key: entry.key,
+      ...(entry.change === undefined ? {} : { change: entry.change }),
+      ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+      ...(entry.owner === undefined ? {} : { owner: entry.owner }),
+      ...(entry.attempt === undefined ? {} : { attempt: entry.attempt }),
+      entry,
+    })
+  }
+  // A persisted claim record outlives its lost Create Reference response: the
+  // journal may hold no claim fact for it at all.
+  for (const record of await listClaimRecords(root)) {
+    if (record.runId !== runId) continue
+    const known = work.some(
+      (fact) =>
+        fact.kind === 'claim' &&
+        fact.change === record.change &&
+        (fact.attempt ?? '') === record.attempt,
+    )
+    if (known) continue
+    const settled = entries.some(
+      (entry) =>
+        entry.kind === 'claim' &&
+        entry.change === record.change &&
+        journalRunId(entry) === record.runId &&
+        (entry.attempt ?? '') === record.attempt &&
+        (entry.phase === 'released' || entry.phase === 'refused' || entry.phase === 'consumed'),
+    )
+    if (settled) continue
+    work.push({
+      kind: 'claim',
+      key: `${record.change}/${record.runId}`,
+      change: record.change,
+      owner: { job: 'implementation', runId: record.runId },
+      attempt: record.attempt,
+      claim: record,
+    })
+  }
+  return work
+}
+
+/**
  * Reconcile every expired lease and issue dispatch once. An expired record is
  * first journaled with its full identity — even when a later acquisition has
- * already replaced its file — then the journal records the reconciliation, so
- * a new owner never replaces an expiry whose identity was not persisted, and a
- * dispatch waits for the reconciliation before a new delivery is granted.
+ * already replaced its file — then its unfinished work is computed from the
+ * journal, and only a caller that confirmed that external state lets the fact
+ * be consumed. Without a confirmation nothing is consumed (fail closed), so a
+ * new attempt never replaces an expiry whose work was not checked.
  */
 export async function reconcileExpiration(
   root: string,
-  now: number = Date.now(),
+  options: ExpirationReconcileOptions = {},
 ): Promise<ExpirationReconciliation> {
+  const clock = options.clock ?? Date.now
   // Persist every expiry the owning operation did not record before it died.
   for (const lease of await listEphemeralRecords(root, 'leases', isLeaseRecord)) {
-    if (lease.expiresAt <= now) await journalExpiredLease(root, lease)
+    if (lease.expiresAt <= clock()) await journalExpiredLease(root, lease)
   }
   for (const dispatch of await listEphemeralRecords(root, 'dispatches', isDispatchRecord)) {
-    if (dispatch.expiresAt <= now) await journalExpiredDispatch(root, dispatch)
+    if (dispatch.expiresAt <= clock()) await journalExpiredDispatch(root, dispatch)
   }
-  // Every recorded expiry is reconciled exactly once, including a lease whose
-  // record a later acquisition already replaced.
+  // Every recorded expiry is reconciled exactly once per attempt, including a
+  // lease whose record a later acquisition already replaced.
   const journal = await readJournal(root)
   const entries = journal?.entries ?? []
   const consumed = new Set(
-    entries
-      .filter((entry) => entry.phase === 'consumed')
-      .map((entry) => `${entry.kind}\u0000${entry.key}`),
+    entries.filter((entry) => entry.phase === 'consumed').map(journalFactKey),
   )
   const leases: LeaseRecord[] = []
   const dispatches: DispatchRecord[] = []
+  const unreconciled: UnreconciledExpiration[] = []
   for (const entry of entries) {
     if (entry.phase !== 'expired' || (entry.kind !== 'lease' && entry.kind !== 'dispatch')) continue
-    if (consumed.has(`${entry.kind}\u0000${entry.key}`)) continue
+    if (consumed.has(journalFactKey(entry))) continue
+    let lease: LeaseRecord | undefined
+    let dispatch: DispatchRecord | undefined
     if (entry.kind === 'lease') {
-      const lease = leaseFromJournal(entry)
+      lease = leaseFromJournal(entry)
       if (lease === undefined) {
         throw new Error(
           `backlog: the journal's expired lease "${entry.key}" carries no full identity; inspect it`,
         )
       }
-      await appendJournalEntry(root, {
-        kind: 'lease',
-        key: entry.key,
-        phase: 'consumed',
-        ...(entry.runId === undefined ? {} : { runId: entry.runId }),
-        data: { reconciledAt: now },
-      })
-      leases.push(lease)
-      continue
+    } else {
+      dispatch = dispatchFromJournal(entry)
+      if (dispatch === undefined) {
+        throw new Error(
+          `backlog: the journal's expired dispatch "${entry.key}" carries no full identity; inspect it`,
+        )
+      }
     }
-    const dispatch = dispatchFromJournal(entry)
-    if (dispatch === undefined) {
-      throw new Error(
-        `backlog: the journal's expired dispatch "${entry.key}" carries no full identity; inspect it`,
-      )
+    const unfinished = await unfinishedWork(root, entries, journalRunId(entry))
+    if (unfinished.length > 0) {
+      const confirmed =
+        options.confirm === undefined ? false : await options.confirm(entry, unfinished)
+      if (!confirmed) {
+        unreconciled.push({ kind: entry.kind, fact: entry, unfinished })
+        continue
+      }
     }
     await appendJournalEntry(root, {
-      kind: 'dispatch',
+      kind: entry.kind,
       key: entry.key,
       phase: 'consumed',
       ...(entry.runId === undefined ? {} : { runId: entry.runId }),
-      issue: dispatch.issue,
-      data: { reconciledAt: now },
+      ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+      ...(entry.change === undefined ? {} : { change: entry.change }),
+      ...(entry.owner === undefined ? {} : { owner: entry.owner }),
+      ...(entry.attempt === undefined ? {} : { attempt: entry.attempt }),
+      data: { reconciledAt: clock() },
     })
-    dispatches.push(dispatch)
+    if (lease !== undefined) leases.push(lease)
+    if (dispatch !== undefined) dispatches.push(dispatch)
   }
-  return { leases, dispatches }
+  return { leases, dispatches, unreconciled }
 }
 
 /** The tasks one recorded assignment dispatched, or undefined without a task list. */

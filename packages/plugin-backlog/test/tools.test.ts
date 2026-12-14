@@ -11,11 +11,14 @@ import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
 import {
   acquireLease,
+  journalFile,
+  leaseFile,
   readClaimRecord,
   readJournal,
   readLease,
   readTaskBinding,
   writeClaimRecord,
+  writeTaskBinding,
 } from '../src/host/state.ts'
 import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
@@ -753,17 +756,22 @@ describe('backlog claim tool', () => {
     readonly createFailure?: (ref: string) => number | 'throw' | undefined
     /** Force a Delete Reference status; a failing one leaves the ref in place. */
     readonly deleteFailure?: (ref: string) => number | undefined
+    /** The automation checkout the task binding records; null leaves it absent. */
+    readonly binding?: string | null
   }
 
   /** A claim-capable harness: a mintable token, a fake ref store, and a clock. */
-  function claimWriter(
+  async function claimWriter(
     root: string,
     options: ClaimWriterOptions = {},
-  ): {
+  ): Promise<{
     seams: HostSeams
     calls: ClaimCall[]
     clock: { now: number }
-  } {
+  }> {
+    if (options.binding !== null) {
+      await writeTaskBinding(root, { checkout: options.binding ?? root, jobs: {} })
+    }
     const calls: ClaimCall[] = []
     const clock = { now: 1_000 }
     const refs = new Map<string, string>()
@@ -851,11 +859,17 @@ describe('backlog claim tool', () => {
     }
   }
 
-  function claimHarness(root: string): {
+  async function claimHarness(
+    root: string,
+    options: { readonly binding?: string | null } = {},
+  ): Promise<{
     seams: HostSeams
     requests: RecordedRequest[]
     credentialReads: string[]
-  } {
+  }> {
+    if (options.binding !== null) {
+      await writeTaskBinding(root, { checkout: options.binding ?? root, jobs: {} })
+    }
     const requests: RecordedRequest[] = []
     const credentialReads: string[] = []
     const unused: CommandRunner = {
@@ -892,7 +906,7 @@ describe('backlog claim tool', () => {
   it('refuses a claim write when the tracker has no adapter, before any token', async () => {
     const root = await tempRoot()
     await config(root, { tracker: 'onedev' })
-    const harness = claimHarness(root)
+    const harness = await claimHarness(root)
     const tool = buildClaimTool(harness.seams)
     const result = (await tool.execute(
       { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-c' },
@@ -910,8 +924,14 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    await acquireLease({ root, job: 'implementation', runId: 'run-b', ttlMs: 60_000, now: 1_000 })
-    const harness = claimHarness(root)
+    await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-b',
+      ttlMs: 60_000,
+      now: () => 1_000,
+    })
+    const harness = await claimHarness(root)
     const tool = buildClaimTool(harness.seams)
     const result = (await tool.execute(
       { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-c' },
@@ -929,7 +949,7 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    const harness = claimWriter(root)
+    const harness = await claimWriter(root)
     const tool = buildClaimTool(harness.seams)
     const first = (await tool.execute(
       { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b' },
@@ -937,7 +957,7 @@ describe('backlog claim tool', () => {
     )) as Record<string, unknown>
     expect(first).toMatchObject({ action: 'create', created: true })
     // The run owns the implementation lease for the rest of the run.
-    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toMatchObject({
       active: true,
       lease: { runId: 'run-b' },
     })
@@ -960,13 +980,14 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    const harness = claimWriter(root)
+    const harness = await claimWriter(root)
     const tool = buildClaimTool(harness.seams)
     const created = (await tool.execute(
       { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b' },
       exec,
     )) as Record<string, unknown>
     expect(created).toMatchObject({ created: true })
+    const record = await readClaimRecord(root, 'one')
     // The real Host write is journaled, not only the tests' direct appends.
     const journal = await readJournal(root)
     expect(
@@ -977,8 +998,17 @@ describe('backlog claim tool', () => {
     ])
     expect(journal?.entries[1]).toMatchObject({
       change: 'one',
+      owner: { job: 'implementation', runId: 'run-b' },
+      attempt: record?.attempt,
       data: { ref: 'refs/heads/automation/claim/one', sha: 'a'.repeat(40) },
     })
+    // The acquisition attempt is journaled as its own field, never folded into
+    // the stable key.
+    expect(journal?.entries[0]).toMatchObject({
+      owner: { job: 'implementation', runId: 'run-b' },
+    })
+    expect(journal?.entries[0]?.attempt).toMatch(/^[0-9a-f-]{36}$/u)
+    expect(journal?.entries[0]?.attempt).not.toBe(record?.attempt)
   })
 
   it('requires a run id for release and cleans up an expired claim after the lease', async () => {
@@ -987,7 +1017,7 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    const harness = claimWriter(root)
+    const harness = await claimWriter(root)
     const tool = buildClaimTool(harness.seams)
     await expect(tool.execute({ action: 'release', change: 'one' }, exec)).rejects.toThrow(
       /need a runId/u,
@@ -997,6 +1027,7 @@ describe('backlog claim tool', () => {
       exec,
     )) as Record<string, unknown>
     expect(created).toMatchObject({ created: true })
+    const r1 = await readClaimRecord(root, 'one')
     // A live lease still owns the change, so another run deletes nothing.
     const refused = (await tool.execute(
       { action: 'release', change: 'one', runId: 'run-c' },
@@ -1013,8 +1044,18 @@ describe('backlog claim tool', () => {
     expect(cleaned).toMatchObject({ action: 'release', released: true })
     expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(1)
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
+    // The released fact keeps the expired owner's identity and recorded commit.
+    expect(
+      (await readJournal(root))?.entries.find(
+        (entry) => entry.kind === 'claim' && entry.phase === 'released',
+      ),
+    ).toMatchObject({
+      runId: 'run-b',
+      attempt: r1?.attempt,
+      data: { sha: 'a'.repeat(40), expiresAt: 61_000 },
+    })
     // The cleanup run released its own lease with the claim.
-    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toBeUndefined()
   })
 
   it('never releases a live claim record that another run owns', async () => {
@@ -1028,11 +1069,12 @@ describe('backlog claim tool', () => {
       ref: 'refs/heads/automation/claim/one',
       sha: 'a'.repeat(40),
       runId: 'run-b',
+      attempt: 'attempt-b',
       acquiredAt: 1_000,
       expiresAt: 9_000,
       refSha: 'a'.repeat(40),
     })
-    const harness = claimWriter(root)
+    const harness = await claimWriter(root)
     const tool = buildClaimTool(harness.seams)
     const result = (await tool.execute(
       { action: 'release', change: 'one', runId: 'run-c' },
@@ -1049,7 +1091,7 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    const harness = claimWriter(root)
+    const harness = await claimWriter(root)
     const tool = buildClaimTool(harness.seams)
     const create = (change: string, sha: string) =>
       tool.execute({ action: 'create', change, sha, runId: 'run-a' }, exec)
@@ -1062,7 +1104,7 @@ describe('backlog claim tool', () => {
       >,
     ).toMatchObject({ released: true })
     // Gamma is still active for run-a, so its lease must survive the release.
-    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toMatchObject({
       active: true,
       lease: { runId: 'run-a' },
     })
@@ -1078,7 +1120,7 @@ describe('backlog claim tool', () => {
         unknown
       >,
     ).toMatchObject({ released: true })
-    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toBeUndefined()
   })
 
   it('keeps the lease when the release DELETE fails and the claim stays active', async () => {
@@ -1088,7 +1130,7 @@ describe('backlog claim tool', () => {
       app: { appId: '12345', installationId: '67890' },
     })
     const failure: { delete?: number } = { delete: 503 }
-    const harness = claimWriter(root, { deleteFailure: () => failure.delete })
+    const harness = await claimWriter(root, { deleteFailure: () => failure.delete })
     const tool = buildClaimTool(harness.seams)
     expect(
       await tool.execute(
@@ -1099,7 +1141,7 @@ describe('backlog claim tool', () => {
     await expect(
       tool.execute({ action: 'release', change: 'alpha', runId: 'run-a' }, exec),
     ).rejects.toThrow(/could not be deleted \(HTTP 503\)/u)
-    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toMatchObject({
       active: true,
       lease: { runId: 'run-a' },
     })
@@ -1113,7 +1155,7 @@ describe('backlog claim tool', () => {
       >,
     ).toMatchObject({ released: true })
     expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
-    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toBeUndefined()
   })
 
   it('releases the lease when the first create is refused and leaves no claim', async () => {
@@ -1123,7 +1165,7 @@ describe('backlog claim tool', () => {
       app: { appId: '12345', installationId: '67890' },
     })
     const failure: { create?: number } = { create: 422 }
-    const harness = claimWriter(root, { createFailure: () => failure.create })
+    const harness = await claimWriter(root, { createFailure: () => failure.create })
     const tool = buildClaimTool(harness.seams)
     const refused = (await tool.execute(
       { action: 'create', change: 'alpha', sha: 'a'.repeat(40), runId: 'run-a' },
@@ -1131,7 +1173,7 @@ describe('backlog claim tool', () => {
     )) as Record<string, unknown>
     expect(refused).toMatchObject({ created: false, reason: 'ref-exists', status: 422 })
     expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
-    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toBeUndefined()
     // The next run is not refused for another change by a phantom lease.
     failure.create = undefined
     expect(
@@ -1148,7 +1190,7 @@ describe('backlog claim tool', () => {
       repository: 'owner/name',
       app: { appId: '12345', installationId: '67890' },
     })
-    const harness = claimHarness(root)
+    const harness = await claimHarness(root)
     const tool = buildClaimTool(harness.seams)
     await expect(
       tool.execute(
@@ -1157,7 +1199,7 @@ describe('backlog claim tool', () => {
       ),
     ).rejects.toThrow(/private key secret "dsh-studio-backlog\/github-app" is missing/u)
     expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
-    expect(await readLease(root, 'implementation', 1_000)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => 1_000)).toBeUndefined()
   })
 
   it('keeps the lease when a create response is lost and its record stays unresolved', async () => {
@@ -1167,7 +1209,7 @@ describe('backlog claim tool', () => {
       app: { appId: '12345', installationId: '67890' },
     })
     const failure: { create?: 'throw' } = { create: 'throw' }
-    const harness = claimWriter(root, {
+    const harness = await claimWriter(root, {
       createFailure: () => (failure.create === undefined ? undefined : 'throw'),
     })
     const tool = buildClaimTool(harness.seams)
@@ -1179,7 +1221,7 @@ describe('backlog claim tool', () => {
     ).rejects.toThrow(/connection reset/u)
     expect(await readClaimRecord(root, 'gamma')).toMatchObject({ runId: 'run-a' })
     expect((await readClaimRecord(root, 'gamma'))?.refSha).toBeUndefined()
-    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toMatchObject({
       active: true,
       lease: { runId: 'run-a' },
     })
@@ -1197,6 +1239,90 @@ describe('backlog claim tool', () => {
         unknown
       >,
     ).toMatchObject({ released: true })
-    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    expect(await readLease(root, 'implementation', () => harness.clock.now)).toBeUndefined()
+  })
+
+  it.each([
+    ['no task binding', null],
+    ['a task binding for another checkout', '../owner-checkout'],
+  ])('refuses a claim write with %s before any state write or token', async (_label, binding) => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = await claimHarness(root, { binding })
+    const tool = buildClaimTool(harness.seams)
+    const result = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(result).toMatchObject({ ok: false, reason: 'binding' })
+    expect(String(result.remedy)).toMatch(
+      /automation checkout recorded by "backlog_admin" with action "bootstrap"/u,
+    )
+    // No state was written and no token or tracker call was made.
+    expect(existsSync(leaseFile(root, 'implementation'))).toBe(false)
+    expect(existsSync(journalFile(root))).toBe(false)
+    expect(harness.requests).toHaveLength(0)
+    expect(harness.credentialReads).toHaveLength(0)
+  })
+
+  it('reads an expired owner’s claim ref before taking over its change', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const failure: { create?: 'throw' } = { create: 'throw' }
+    const harness = await claimWriter(root, {
+      createFailure: () => failure.create,
+    })
+    const tool = buildClaimTool(harness.seams)
+    // r1's Create Reference answer is lost: the record stays without refSha but
+    // with the commit it recorded.
+    await expect(
+      tool.execute(
+        { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-1', ttlMinutes: 1 },
+        exec,
+      ),
+    ).rejects.toThrow(/connection reset/u)
+    const r1 = await readClaimRecord(root, 'one')
+    expect(r1).toMatchObject({ runId: 'run-1' })
+    expect(r1?.refSha).toBeUndefined()
+    // The lease and the claim expire; the next run takes the change over.
+    harness.clock.now += 61_000
+    failure.create = undefined
+    const checkpoint = harness.calls.length
+    const created = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-2', ttlMinutes: 60 },
+      exec,
+    )) as Record<string, unknown>
+    expect(created).toMatchObject({ created: true, claim: { runId: 'run-2' } })
+    // The takeover reads the ref before it deletes or creates one.
+    expect(
+      harness.calls
+        .slice(checkpoint)
+        .filter((call) => call.path.startsWith('/repos/owner/name/git/'))
+        .map((call) => `${call.method} ${call.path}`),
+    ).toEqual([
+      'GET /repos/owner/name/git/ref/heads/automation/claim/one',
+      'DELETE /repos/owner/name/git/refs/heads/automation/claim/one',
+      'POST /repos/owner/name/git/refs',
+    ])
+    // r1's recorded SHA survives in the journal before any record is replaced.
+    const journal = (await readJournal(root))?.entries ?? []
+    const observation = journal.find((entry) => entry.kind === 'claim' && entry.phase === 'expired')
+    expect(observation).toMatchObject({
+      key: 'one/run-1',
+      attempt: r1?.attempt,
+      owner: { job: 'implementation', runId: 'run-1' },
+      data: { sha: 'a'.repeat(40), observed: 'absent' },
+    })
+    // The expired lease is consumed only after that check.
+    const consumed = journal.find((entry) => entry.kind === 'lease' && entry.phase === 'consumed')
+    expect(consumed).toBeDefined()
+    expect(observation?.seq).toBeLessThan(consumed?.seq ?? 0)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-2' })
   })
 })

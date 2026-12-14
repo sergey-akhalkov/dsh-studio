@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { provisionAutomationCheckout, validateAutomationCheckout } from './checkout.js'
-import { activeClaim, claimRef, createClaim, holdsOpenClaim, releaseClaim } from './claim.js'
+import { provisionAutomationCheckout, samePath, validateAutomationCheckout } from './checkout.js'
+import { activeClaim, createClaim, holdsOpenClaim, readClaimRef, releaseClaim } from './claim.js'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, copyRegistryToCheckout } from './config.js'
 import {
@@ -18,12 +18,19 @@ import {
   acquireCheckoutLock,
   acquireLease,
   appendJournalEntry,
+  type ClaimRecord,
   checkoutLockFile,
   ensureStateDirectory,
   holdCheckoutLock,
+  type JournalValue,
+  readCheckoutLock,
   readClaimRecord,
+  readLease,
+  readTaskBinding,
+  reconcileExpiration,
   releaseCheckoutLock,
   releaseLease,
+  type UnfinishedWork,
   writeIdentity,
 } from './state.js'
 
@@ -97,6 +104,76 @@ async function repositoryOf(
 
 function failure(action: string, remedy: string, extra: Record<string, unknown> = {}) {
   return { ok: false, action, remedy, ...extra }
+}
+
+/**
+ * Journal one claim record's full identity before its file is replaced or
+ * cleared, so the commit it recorded never disappears from every record.
+ */
+async function journalClaimFact(
+  root: string,
+  record: ClaimRecord,
+  phase: 'expired' | 'released',
+  extra: Readonly<Record<string, JournalValue>> = {},
+): Promise<void> {
+  await appendJournalEntry(root, {
+    kind: 'claim',
+    key: `${record.change}/${record.runId}`,
+    phase,
+    change: record.change,
+    runId: record.runId,
+    owner: { job: 'implementation', runId: record.runId },
+    attempt: record.attempt,
+    data: {
+      ref: record.ref,
+      sha: record.sha,
+      ...(record.refSha === undefined ? {} : { refSha: record.refSha }),
+      acquiredAt: record.acquiredAt,
+      expiresAt: record.expiresAt,
+      ...extra,
+    },
+  })
+}
+
+/**
+ * The external check an expired implementation lease must pass before a claim
+ * tool replaces it: every unfinished claim of the expired owner is read from
+ * the tracker and journaled with the commit its record carried. Only a ref that
+ * is absent or still owned by the expired record is settled.
+ */
+async function confirmExpiredClaims(input: {
+  readonly root: string
+  readonly repository: string
+  readonly token: string
+  readonly api: GithubApi
+  readonly unfinished: readonly UnfinishedWork[]
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  for (const work of input.unfinished) {
+    if (work.kind !== 'claim' || work.change === undefined) return false
+    const record = work.claim ?? (await readClaimRecord(input.root, work.change))
+    if (record === undefined) return false
+    const remote = await readClaimRef({
+      repository: input.repository,
+      change: record.change,
+      token: input.token,
+      api: input.api,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const observed =
+      remote.status === 404 ? 'absent' : remote.status === 200 ? 'present' : 'unreadable'
+    await journalClaimFact(input.root, record, 'expired', {
+      observed,
+      ...(remote.sha === undefined ? {} : { observedSha: remote.sha }),
+    })
+    if (remote.status === 404) {
+      await journalClaimFact(input.root, record, 'released', { observed })
+      continue
+    }
+    if (remote.status === 200 && remote.ref === record.ref && remote.sha === record.sha) continue
+    return false
+  }
+  return true
 }
 
 /** The read-only registry tool. */
@@ -302,7 +379,7 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
       const config = seams.readConfig(root)
       if (action === 'read') {
         const claim = await readClaimRecord(root, change)
-        const active = await activeClaim(root, change, seams.now())
+        const active = await activeClaim(root, change, seams.now)
         return { action, change, claim: claim ?? null, active: active !== undefined }
       }
       const runId = typeof record.runId === 'string' ? record.runId.trim() : ''
@@ -326,14 +403,54 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
           remedy: `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`,
         }
       }
+      // A claim write belongs to the automation checkout the owner recorded: a
+      // root without that binding is never written to, before any token or ref.
+      const binding = await readTaskBinding(root)
+      if (binding === undefined || !samePath(binding.checkout, root)) {
+        return {
+          ok: false,
+          action,
+          reason: 'binding',
+          remedy:
+            'Run the claim in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout',
+        }
+      }
       const minutes =
         typeof record.ttlMinutes === 'number' && record.ttlMinutes > 0 ? record.ttlMinutes : 60
+      // An expired implementation lease authorizes no claim write until its
+      // owner's unfinished claims were checked against the tracker; the check
+      // journals the expired record's commit before anything replaces it.
+      const previous = await readLease(root, 'implementation', seams.now)
+      if (previous !== undefined && !previous.active) {
+        const checkToken = await appToken(seams, root, exec.signal)
+        const checkRepository = await repositoryOf(seams, root, config, checkToken, exec.signal)
+        const reconciled = await reconcileExpiration(root, {
+          clock: seams.now,
+          confirm: (_fact, unfinished) =>
+            confirmExpiredClaims({
+              root,
+              repository: checkRepository,
+              token: checkToken,
+              api: seams.api,
+              unfinished,
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            }),
+        })
+        if (reconciled.unreconciled.length > 0) {
+          return {
+            ok: false,
+            action,
+            reason: 'expired',
+            remedy: `The expired implementation lease of run "${previous.lease.runId}" still carries unfinished work the tracker did not confirm; resolve that claim before writing another`,
+          }
+        }
+      }
       const lease = await acquireLease({
         root,
         job: 'implementation',
         runId,
         ttlMs: minutes * 60_000,
-        now: seams.now(),
+        now: seams.now,
       })
       if (!lease.acquired) {
         return {
@@ -350,6 +467,10 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
           // The release call is also the cleanup path for a claim whose run is
           // gone: once the stale lease expired, this run acquires it and deletes
           // the ref the crashed run left behind.
+          const existing = await readClaimRecord(root, change)
+          if (existing !== undefined && existing.expiresAt <= seams.now()) {
+            await journalClaimFact(root, existing, 'expired', { observed: 'superseded' })
+          }
           const released = await releaseClaim({
             root,
             repository,
@@ -357,20 +478,18 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
             token,
             api: seams.api,
             runId,
+            ...(existing === undefined ? {} : { attempt: existing.attempt }),
             now: seams.now(),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
-          if (released.released) {
-            await appendJournalEntry(root, {
-              kind: 'claim',
-              key: `${change}/${runId}`,
-              phase: 'released',
-              change,
-              runId,
-              data: { ref: claimRef(change) },
-            })
+          if (released.released && existing !== undefined) {
+            await journalClaimFact(root, existing, 'released', {})
           }
           return { action, ...released }
+        }
+        const previousClaim = await readClaimRecord(root, change)
+        if (previousClaim !== undefined && previousClaim.expiresAt <= seams.now()) {
+          await journalClaimFact(root, previousClaim, 'expired', { observed: 'superseded' })
         }
         const created = await createClaim({
           root,
@@ -391,10 +510,13 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
             phase: 'confirmed',
             change,
             runId,
+            owner: { job: 'implementation', runId },
+            attempt: created.claim.attempt,
             data: {
               ref: created.claim.ref,
               sha: created.claim.sha,
               expiresAt: created.claim.expiresAt,
+              attempt: created.claim.attempt,
             },
           })
         }
@@ -403,8 +525,8 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
         // The lease covers the run's claims, not one call: a create that left
         // no claim must not block the next run, while a kept record (a failed
         // release or an unknown create outcome) keeps the lease.
-        if (!(await holdsOpenClaim(root, runId, seams.now()))) {
-          await releaseLease(root, 'implementation', runId)
+        if (!(await holdsOpenClaim(root, runId, seams.now))) {
+          await releaseLease(root, 'implementation', runId, lease.lease.attempt, seams.now)
         }
       }
     },
@@ -418,7 +540,7 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
    * session's protected operation runs between tool calls; release stops it.
    * The timer is unref'd, so a dead Host still lets the lease expire.
    */
-  const held = new Map<string, () => void>()
+  const held = new Map<string, { readonly stop: () => void; readonly attempt: string }>()
   const keyOf = (root: string, job: string, runId: string): string =>
     `${root}\u0000${job}\u0000${runId}`
   return {
@@ -470,9 +592,14 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
       const root = seams.resolveRoot(exec)
       if (action === 'release') {
         const key = keyOf(root, job, runId)
-        held.get(key)?.()
+        const entry = held.get(key)
+        entry?.stop()
         held.delete(key)
-        const released = await releaseCheckoutLock(root, runId, job)
+        // A restarted Host has no timer entry: the record itself names the
+        // attempt this run still owns.
+        const attempt = entry?.attempt ?? (await readCheckoutLock(root))?.attempt
+        const released =
+          attempt === undefined ? false : await releaseCheckoutLock(root, runId, job, attempt)
         return { action, released, lock: checkoutLockFile(root) }
       }
       const ttlSeconds =
@@ -501,14 +628,17 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
         // release the lock before any heartbeat renews it for an abandoned run.
         const signal = exec.signal
         if (signal?.aborted) {
-          await releaseCheckoutLock(root, runId, job)
+          await releaseCheckoutLock(root, runId, job, result.lock.attempt)
           signal.throwIfAborted()
         }
         // Extend the lock on the tool's own path, where the protected operation
         // outlives this call; withCheckoutLock's heartbeat covers the other path.
         const key = keyOf(root, job, runId)
-        held.get(key)?.()
-        held.set(key, holdCheckoutLock(root, runId, job, ttlMs, seams.now, signal))
+        held.get(key)?.stop()
+        held.set(key, {
+          stop: holdCheckoutLock(root, runId, job, result.lock.attempt, ttlMs, seams.now, signal),
+          attempt: result.lock.attempt,
+        })
       }
       return { action, ...result }
     },

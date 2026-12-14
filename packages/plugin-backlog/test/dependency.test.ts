@@ -685,7 +685,7 @@ describe('dependency check', () => {
       fixtures: {},
       rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
     })
-    await acquireLease({ root, job: JOB, runId: 'holder', ttlMs: 60_000, now: NOW })
+    await acquireLease({ root, job: JOB, runId: 'holder', ttlMs: 60_000, now: () => NOW })
     const harnessed = harness(root, { rows: [] })
     const tool = buildDependencyTool(harnessed.seams)
     const checked = await call(tool, { action: 'check', runId: 'run-1' })
@@ -797,7 +797,7 @@ describe('dependency write boundary', () => {
 
       expect(harnessed.checkCalls).toHaveLength(0)
       expect(existsSync(dependencyReportFile(root))).toBe(false)
-      expect(await readLease(root, JOB, NOW)).toBeUndefined()
+      expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
       expect(changedFiles(before, await snapshot(root))).toEqual([])
     },
   )
@@ -808,7 +808,7 @@ describe('dependency run ownership', () => {
     const testCase = ROW_CASES[0] as RowCase
     const { root, harness: harnessed, tool } = await checkoutFor(testCase)
     expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
-    expect(await readLease(root, JOB, NOW)).toMatchObject({
+    expect(await readLease(root, JOB, () => NOW)).toMatchObject({
       active: true,
       lease: { runId: 'run-1' },
     })
@@ -831,7 +831,7 @@ describe('dependency run ownership', () => {
       assessments: [assessment(testCase.id, testCase.current, testCase.target)],
     })
     expect(prepared).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
-    expect(await readLease(root, JOB, NOW)).toMatchObject({
+    expect(await readLease(root, JOB, () => NOW)).toMatchObject({
       active: true,
       lease: { runId: 'run-1' },
     })
@@ -840,7 +840,7 @@ describe('dependency run ownership', () => {
       ok: true,
       ready: true,
     })
-    expect(await readLease(root, JOB, NOW)).toBeUndefined()
+    expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
   })
 
   it('journals the confirmed batch and its completion', async () => {

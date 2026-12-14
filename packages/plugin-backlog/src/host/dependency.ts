@@ -1636,7 +1636,7 @@ async function withRun(
     job: JOB,
     runId,
     ttlMs,
-    now: seams.now(),
+    now: seams.now,
   })
   if (!lease.acquired) {
     return failure(
@@ -1664,7 +1664,7 @@ async function withRun(
   )
   if (!lock.acquired) {
     // The checkout was never touched, so this run owns no batch to hold.
-    await releaseLease(root, JOB, runId)
+    await releaseLease(root, JOB, runId, lease.lease.attempt, seams.now)
     if (lock.reason === 'branch') {
       return failure(
         'run',
@@ -1680,7 +1680,9 @@ async function withRun(
   }
   // The lease covers the whole batch: check, prepare, and open are one run's
   // work, so only a finished batch (or a dead run's expiry) frees the slot.
-  if (lock.value.outcome.finished) await releaseLease(root, JOB, runId)
+  if (lock.value.outcome.finished) {
+    await releaseLease(root, JOB, runId, lease.lease.attempt, seams.now)
+  }
   // The branch is read only after the lock is acquired; the result carries it
   // so the run can prove which branch the procedures edited.
   return { ...lock.value.outcome.result, branch: lock.value.branch }
