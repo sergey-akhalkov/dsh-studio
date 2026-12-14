@@ -33,6 +33,7 @@ import {
   SignalLog,
   waitForDirectoryEmpty,
   waitForFileContent,
+  waitForSignal,
 } from './settlement-signal.ts'
 
 const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
@@ -3427,12 +3428,27 @@ describe('due review feed', { timeout: 300_000 }, () => {
       // The old round settles PASS at its own worktree; the moved obligation is
       // still due and still names its explicit start.
       host.releases[0]?.()
-      await host.signals.waitForReview(
-        (status) =>
-          status.workspace === workspace &&
-          status.run.definition.id === 'integration-review' &&
-          status.verdict === 'PASS' &&
-          status.recordPath !== undefined,
+      const recordPath = join(
+        workspace,
+        '.dsh',
+        'workflows',
+        'records',
+        'integration-review',
+        'auth',
+        'integration.json',
+      )
+      await waitForFileContent(recordPath, (text) => {
+        if (text === undefined) return false
+        try {
+          return (JSON.parse(text) as { verdict?: string }).verdict === 'PASS'
+        } catch {
+          return false
+        }
+      })
+      await waitForSignal(async () =>
+        (await readFeed()).settled.some(
+          (entry) => entry.unit === 'integration' && entry.verdict === 'PASS',
+        ),
       )
       const after = await readFeed()
       expect(
