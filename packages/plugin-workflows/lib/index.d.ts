@@ -2,8 +2,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
-import { type JournalInput } from './journal.js';
+import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
 import { type SectionReview } from './review.js';
+import { type ReviewSettlementStatus } from './review-scheduler.js';
+import { type WorkflowRun } from './runs.js';
 import { type DefinitionEvent } from './triggers.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export declare const name = "@dsh-studio/plugin-workflows";
@@ -99,6 +101,18 @@ export interface WorkflowsConfig {
     /** The review executor's timeout settings. */
     readonly timeouts?: Readonly<Record<string, unknown>>;
 }
+/**
+ * Optional test-only observation hooks. Production passes none; a throwing
+ * observer is contained so it never alters a write, error, gate or retry.
+ */
+export interface WorkflowsObservers {
+    /** Called once after a run file is durably published, with its snapshot. */
+    readonly runPersisted?: (workspace: string, run: WorkflowRun) => void;
+    /** Called once after a record is durably appended to the session journal. */
+    readonly journalAppended?: (workspace: string, record: JournalRecord, evaluations: readonly TriggerEvaluationRecord[]) => void;
+    /** Called after the host's internal review settlement handling. */
+    readonly reviewSettled?: (status: ReviewSettlementStatus) => void;
+}
 /** Whether a start may run a reviewer: explicit always, automatic only when enabled. */
 export declare function reviewAutostartAllows(explicit: boolean, autostart: boolean | undefined): boolean;
 /**
@@ -117,5 +131,5 @@ export declare function reviewAdmissionAllows(activated: Step | undefined, expli
  * would otherwise turn into the default value.
  */
 export declare const Config: ReturnType<typeof z.object>;
-export declare function apply(ctx: Context, config?: WorkflowsConfig): void;
+export declare function apply(ctx: Context, config?: WorkflowsConfig, observers?: WorkflowsObservers): void;
 export {};
