@@ -2952,6 +2952,55 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     }
     return settledById
   }
+  /**
+   * Deterministic task-review completion: an authoritative PASS publication or
+   * a reused accepted PASS lets the engine settle the owned coverage step from
+   * current portable evidence, without another model turn. The run lock makes a
+   * concurrent ordinary advance observe the settled state and do nothing.
+   */
+  const advanceEligibleCompletion = async (workspace: string, change: string): Promise<void> => {
+    const auth = storedAuth
+    if (auth === undefined || pluginDisposed) return
+    let runs: WorkflowRun[]
+    try {
+      runs = await listAuthenticatedRuns(workspace, auth)
+    } catch {
+      return
+    }
+    const definitions = await definitionsFor(workspace).catch(() => [])
+    for (const run of runs) {
+      if (run.context.name !== change) continue
+      if (run.status !== 'running' && run.status !== 'blocked') continue
+      const definition = definitions.find((entry) => entry.id === run.definition.id)
+      if (definition === undefined) continue
+      const reviewStep = definition.steps.find((step) => step.executor === 'review')
+      if (reviewStep === undefined) continue
+      const pending = pendingStep(run)
+      const coverage = definition.steps.find((step) => step.id === pending)
+      if (coverage?.evidence?.source !== 'task-review-coverage') continue
+      await withRunLock(run.id, async () => {
+        const current = await readAuthenticatedRun(workspace, run.id, auth)
+        if (current === undefined) return
+        if (current.status !== 'running' && current.status !== 'blocked') return
+        // A published review is settled before this check. The pending step is
+        // coverage, which settles only from verified evidence: it dispatches no
+        // reviewer, so the scheduler's teardown lag is not a reason to wait.
+        if (endedRunIds.has(current.id) || disposalFenced.has(current.id)) return
+        const settled = await reconcileRecoveredRun(workspace, current)
+        if (settled === undefined || settled === current) return
+        // Only current verified coverage settles: a missing, stale, or
+        // mismatched approval leaves the obligation open with its refusal.
+        const review = settled.steps.find((step) => step.id === reviewStep.id)
+        const coverageStep = settled.steps.find((step) => step.id === pending)
+        if (review?.state !== 'done' || coverageStep?.state !== 'done') return
+        const stamped = stampReviewPhase(settled, reviewStep.id, {
+          coverageAt: journal.time(),
+          settledAt: journal.time(),
+        })
+        await writeCommit(workspace, stamped, auth)
+      }).catch(() => undefined)
+    }
+  }
   /** Mark unfinished runs from a previous process interrupted, never completed. */
   const recoveries = new Map<string, Promise<void>>()
   // Runs whose recovery write failed: a retry pass touches only these ids, so a
@@ -4705,6 +4754,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // invalidate the live review that published it.
         if (!/^openspec\/changes\/[^/]+\/reviews\//u.test(event.path.replaceAll('\\\\', '/'))) {
           mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
+        }
+        // A portable approval publication can supply the last required current
+        // evidence for another session's waiting task review.
+        if (/^openspec\/changes\/[^/]+\/reviews\//u.test(event.path.replaceAll('\\\\', '/'))) {
+          void advanceEligibleCompletion(workspace, event.change)
         }
         const session = activeSession.get(workspace)
         if (session === undefined) return
@@ -6847,7 +6901,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       return fallback.ok ? fallback.reviewer : undefined
     },
     onSettled: rememberSettledReview,
-    onRecordedReview: retainTerminalReview,
+    onRecordedReview: (targetWorkspace, result, stepId) => {
+      retainTerminalReview(targetWorkspace, result, stepId)
+      // An accepted PASS is the publication boundary for the deterministic
+      // coverage check: the pending completion step may settle without a
+      // later model turn, including when another session supplied it.
+      if (result.record?.verdict !== 'PASS') return
+      const change = result.run.context.name
+      if (typeof change === 'string') void advanceEligibleCompletion(targetWorkspace, change)
+    },
     persistRun: async (targetWorkspace, settledRun) => {
       const auth = storedAuth
       if (auth === undefined) return settledRun
@@ -12992,6 +13054,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         await recoverIfNeeded(workspace)
         return readAuthenticatedRun(workspace, runId, auth)
       },
+      // The observational status read: no recovery, no advancement, no write.
+      readRunForStatus: async (runId) => readAuthenticatedRun(workspace, runId, auth),
       dueReviewStarts: async () => {
         const sessionId = String(agent.session.id)
         // The feed read seeds this session's due rows from its persisted
@@ -13319,7 +13383,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         } finally {
           release()
         }
-        if (!dispatchNow) return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
+        if (!dispatchNow) {
+          // A reused PASS already carried by this run can settle its pending
+          // coverage step from current portable evidence, with no new turn.
+          if (reviewStep !== undefined && typeof run.context.name === 'string') {
+            void advanceEligibleCompletion(workspace, run.context.name)
+          }
+          return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
+        }
         const admitsReview = reviewStep !== undefined
         try {
           // A model start executes its first step now: a review dispatch admits

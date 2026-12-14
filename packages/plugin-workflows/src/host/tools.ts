@@ -5,7 +5,7 @@ import { collectEvidencePaths, type EvidenceContext, verifyEvidence } from './ev
 import type { HumanQuestionService } from './executors.js'
 import type { HostAuth } from './host-auth.js'
 import { type NoteInput, PROGRESS_STATUSES, type ProgressStatus } from './notes.js'
-import { liveSlotCount, type WorkflowRun } from './runs.js'
+import { liveSlotCount, reviewDurations, type WorkflowRun } from './runs.js'
 
 /**
  * The model-facing `workflows` tool. It is a bounded control surface: list,
@@ -111,6 +111,11 @@ export interface WorkflowsToolHost {
   listRuns(): Promise<readonly WorkflowRun[]>
   /** One authenticated run in the workspace, or undefined. */
   readRun(runId: string): Promise<WorkflowRun | undefined>
+  /**
+   * One authenticated run read without initiating or retrying recovery, for
+   * the observational `status` action.
+   */
+  readRunForStatus?(runId: string): Promise<WorkflowRun | undefined>
   /** Trusted session observations the evidence verifier may consume. */
   evidenceContext?(run: WorkflowRun, step: Step): Partial<EvidenceContext>
   /** Write the owned progress note; absent means this host cannot record one. */
@@ -488,7 +493,9 @@ export async function executeWorkflowsTool(
     }
     case 'status': {
       if (request.runId === undefined) fail('status needs a runId')
-      const run = await host.readRun(request.runId)
+      // A status read never retries a failed recovery: the durable state is
+      // reported as written, and the next eligible engine event still owns it.
+      const run = await (host.readRunForStatus ?? host.readRun).call(host, request.runId)
       if (run === undefined) fail(`run "${request.runId}" is not authenticated`)
       const current = run.steps.find((step) => step.state === 'open' || step.state === 'blocked')
       // The liveness token follows the unchanged prefix so an older parser keeps
@@ -504,6 +511,25 @@ export async function executeWorkflowsTool(
                   ? `waiting on ${liveness.waitingOn ?? 'a live review'}`
                   : `orphaned${liveness.reason === undefined ? '' : `: ${liveness.reason}`}`
             }`
+      const review = run.steps.find(
+        (step) =>
+          step.reviewMode !== undefined ||
+          (step.phases !== undefined && Object.keys(step.phases).length > 0),
+      )
+      const durations = reviewDurations(review?.phases)
+      const measured = Object.entries(durations)
+        .map(([interval, value]) => `${interval}=${String(value)}ms`)
+        .join(' ')
+      const diagnostics = [
+        ...(review?.reviewMode === undefined
+          ? []
+          : [
+              `mode ${review.reviewMode}${
+                review.fallbackReason === undefined ? '' : ` (${review.fallbackReason})`
+              }`,
+            ]),
+        ...(measured === '' ? [] : [`cycle ${measured}`]),
+      ]
       return bounded(
         `run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
           .map(
@@ -512,7 +538,7 @@ export async function executeWorkflowsTool(
                 step.attempts === undefined ? '' : ` (attempts ${String(step.attempts)})`
               }`,
           )
-          .join(' ')}`,
+          .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}`,
       )
     }
     case 'evidence': {

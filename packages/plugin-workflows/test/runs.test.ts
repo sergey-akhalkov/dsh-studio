@@ -54,6 +54,7 @@ import {
   requestStep,
   resetReviewAttemptPhases,
   reviewContextWithinBound,
+  reviewDurations,
   runLimitExceeded,
   runPath,
   runStoreRevision,
@@ -385,6 +386,29 @@ describe('run store', () => {
         { snapshotPreparedAt: 10_000 },
       ),
     ).toEqual({ snapshotPreparedAt: 10_000 })
+  })
+
+  it('derives only measured review-cycle intervals and reports the rest as unknown', () => {
+    // Equal observed endpoints are a measured zero, not missing data.
+    expect(reviewDurations({ requestedAt: 100, admittedAt: 100 })).toEqual({ admission: 0 })
+    // An absent activation leaves its own and the execution interval unknown.
+    expect(
+      reviewDurations({
+        requestedAt: 100,
+        admittedAt: 200,
+        snapshotPreparedAt: 300,
+        verdictAt: 400,
+      }),
+    ).toEqual({ admission: 100, snapshotPreparation: 100 })
+    // An outstanding settlement keeps the post-verdict intervals unknown.
+    expect(reviewDurations({ verdictAt: 400, coverageAt: 450, activationAt: 300 })).toEqual({
+      reviewerExecution: 100,
+      verdictToCoverage: 50,
+    })
+    // Out-of-order endpoints are invalid, never a negative measurement.
+    expect(reviewDurations({ requestedAt: 500, admittedAt: 100 })).toEqual({})
+    // A legacy run without the optional object has no measurements.
+    expect(reviewDurations(undefined)).toEqual({})
   })
 
   it('prunes expired terminal runs first and keeps open runs and receipts', async () => {

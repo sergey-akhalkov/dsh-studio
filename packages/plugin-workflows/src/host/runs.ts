@@ -119,6 +119,50 @@ export function mergeReviewPhases(
   return Object.keys(merged).length === 0 ? undefined : merged
 }
 
+/** The review-cycle intervals the read boundary derives from the boundaries. */
+export const REVIEW_INTERVALS = [
+  'admission',
+  'snapshotPreparation',
+  'providerActivation',
+  'reviewerExecution',
+  'verdictToCoverage',
+  'coverageToSettlement',
+  'postVerdictCompletion',
+  'totalCycle',
+] as const
+export type ReviewInterval = (typeof REVIEW_INTERVALS)[number]
+export type ReviewDurations = { readonly [key in ReviewInterval]?: number }
+
+/**
+ * Derive measured intervals from the recorded boundaries. Only present, finite,
+ * ordered endpoints produce an interval; equal timestamps are a measured zero,
+ * and anything missing or out of order stays unknown.
+ */
+export function reviewDurations(phases: ReviewPhases | undefined): ReviewDurations {
+  const durations: { -readonly [key in ReviewInterval]?: number } = {}
+  const between = (from: number | undefined, to: number | undefined): number | undefined =>
+    from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to)
+      ? undefined
+      : to >= from
+        ? to - from
+        : undefined
+  const intervals: ReadonlyArray<[ReviewInterval, number | undefined, number | undefined]> = [
+    ['admission', phases?.requestedAt, phases?.admittedAt],
+    ['snapshotPreparation', phases?.admittedAt, phases?.snapshotPreparedAt],
+    ['providerActivation', phases?.snapshotPreparedAt, phases?.activationAt],
+    ['reviewerExecution', phases?.activationAt, phases?.verdictAt],
+    ['verdictToCoverage', phases?.verdictAt, phases?.coverageAt],
+    ['coverageToSettlement', phases?.coverageAt, phases?.settledAt],
+    ['postVerdictCompletion', phases?.verdictAt, phases?.settledAt],
+    ['totalCycle', phases?.requestedAt, phases?.settledAt],
+  ]
+  for (const [name, from, to] of intervals) {
+    const measured = between(from, to)
+    if (measured !== undefined) durations[name] = measured
+  }
+  return durations
+}
+
 /**
  * Drop a replaced attempt's own facts. The cycle-level request and admission
  * stay, and a later confirmed activation stamps the replacement attempt.
