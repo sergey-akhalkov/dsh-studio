@@ -21,9 +21,10 @@ import {
   legacyBundles,
   patchExplicitDisabled,
   patchRowIds,
-  RETIRED_ADAPTER_ROWS,
+  RETIRED_OWNER_ROWS,
   readBundles,
   retainedArchivePaths,
+  retiredOwnerRowsNotice,
 } from '../lib/dogfood.ts'
 import { rootDir } from '../lib/workspace.ts'
 
@@ -226,7 +227,7 @@ describe('checkOwnerRowsPreserved', () => {
   })
 })
 
-describe('checkOwnerRowsPreserved retired adapter rows', () => {
+describe('checkOwnerRowsPreserved retired owner rows', () => {
   const nuphusRow =
     "- id: dsh-setup-nuphus-mcp\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: nuphus-mcp\n"
   const serenaRow =
@@ -239,14 +240,14 @@ describe('checkOwnerRowsPreserved retired adapter rows', () => {
         nuphusRow,
         '',
         undefined,
-        RETIRED_ADAPTER_ROWS,
+        RETIRED_OWNER_ROWS,
       ),
     ).toEqual([])
   })
 
   it('allows a retired adapter row that is absent from both dumps', () => {
     expect(
-      checkOwnerRowsPreserved(['dsh-setup-serena'], '', '', undefined, RETIRED_ADAPTER_ROWS),
+      checkOwnerRowsPreserved(['dsh-setup-serena'], '', '', undefined, RETIRED_OWNER_ROWS),
     ).toEqual([])
   })
 
@@ -257,15 +258,15 @@ describe('checkOwnerRowsPreserved retired adapter rows', () => {
         serenaRow,
         serenaRow.replace('serverName: serena', 'serverName: other'),
         undefined,
-        RETIRED_ADAPTER_ROWS,
+        RETIRED_OWNER_ROWS,
       ),
     ).toEqual(['owner row "dsh-setup-serena" changed after installation'])
   })
 
   it('still fails when a non-retired owner-patched row disappears', () => {
-    expect(
-      checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_ADAPTER_ROWS),
-    ).toEqual(['owner row "ui-theme" disappeared after installation'])
+    expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
+      'owner row "ui-theme" disappeared after installation',
+    ])
   })
 
   it('accepts the orphaned delegation row but still fails for an active missing row', () => {
@@ -276,12 +277,78 @@ describe('checkOwnerRowsPreserved retired adapter rows', () => {
         delegation,
         '',
         undefined,
-        RETIRED_ADAPTER_ROWS,
+        RETIRED_OWNER_ROWS,
       ),
     ).toEqual([])
+    expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
+      'owner row "ui-theme" disappeared after installation',
+    ])
+  })
+
+  it('accepts the legacy goal-continuity row when it is absent from both dumps', () => {
     expect(
-      checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_ADAPTER_ROWS),
-    ).toEqual(['owner row "ui-theme" disappeared after installation'])
+      checkOwnerRowsPreserved(['dsh-setup-goal-continuity'], '', '', undefined, RETIRED_OWNER_ROWS),
+    ).toEqual([])
+  })
+
+  it('accepts the legacy goal-continuity row when it disappears after installation', () => {
+    const legacy = '- id: dsh-setup-goal-continuity\n  config:\n    autoGoal: substantial\n'
+    expect(
+      checkOwnerRowsPreserved(
+        ['dsh-setup-goal-continuity'],
+        legacy,
+        '',
+        undefined,
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual([])
+  })
+
+  it('still reports a disappeared active dsh-studio-goal-continuity row', () => {
+    const current = '- id: dsh-studio-goal-continuity\n  config:\n    autoGoal: substantial\n'
+    expect(
+      checkOwnerRowsPreserved(
+        ['dsh-studio-goal-continuity'],
+        current,
+        '',
+        undefined,
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual(['owner row "dsh-studio-goal-continuity" disappeared after installation'])
+  })
+
+  it('keeps every active owner row required alongside the legacy goal row', () => {
+    const baseline = `${DUMP}- id: dsh-studio-goal-continuity\n  config:\n    autoGoal: substantial\n`
+    expect(
+      checkOwnerRowsPreserved(
+        ['ui-theme', 'dsh-studio-goal-continuity'],
+        baseline,
+        '',
+        undefined,
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual([
+      'owner row "ui-theme" disappeared after installation',
+      'owner row "dsh-studio-goal-continuity" disappeared after installation',
+    ])
+  })
+})
+
+describe('retiredOwnerRowsNotice', () => {
+  it('lists retired rows and warns that the legacy goal config is not migrated', () => {
+    const notice = retiredOwnerRowsNotice([
+      'ui-theme',
+      'dsh-setup-nuphus-mcp',
+      'dsh-setup-goal-continuity',
+    ])
+    expect(notice.rows).toEqual(['dsh-setup-nuphus-mcp', 'dsh-setup-goal-continuity'])
+    expect(notice.warning).toContain('not migrated')
+    expect(notice.warning).toContain('dsh-studio-goal-continuity')
+    expect(notice.warning).toContain('docs/install.md#retarget-profile-patch-overrides')
+  })
+
+  it('reports nothing when no retired rows are present', () => {
+    expect(retiredOwnerRowsNotice(['ui-theme'])).toEqual({ rows: [] })
   })
 })
 

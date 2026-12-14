@@ -55,7 +55,9 @@ function main(): number {
       `release-prepare: the release closeout plan could not be computed (${error instanceof Error ? error.message : String(error)}); run pnpm issues:close`,
     )
   }
-  console.log('next: pnpm build && pnpm validate, then commit and tag v' + version)
+  console.log(
+    `next: stage the prepared tree; pnpm build && pnpm validate; commit and push main (CI tags v${version})`,
+  )
   return 0
 }
 

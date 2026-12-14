@@ -923,8 +923,10 @@ default instead of a hard-coded constant, while unrelated behavior is not made c
 The always-on working contract SHALL direct a narrow check for each intermediate commit and lane
 handoff, and one full repository gate per integration batch on its pinned revision. A check SHALL
 cover the revision to which its result is attributed. A longer check SHALL be launched once and
-observed on the same handle. A configured verification command SHALL take precedence over this
-cadence.
+observed on the same handle; that handle SHALL belong to the session that launched the job, and
+another session MUST NOT be required to obtain or reuse it. A recorded verification outcome SHALL
+name the pinned commit, the command, and its result. A configured verification command SHALL take
+precedence over this cadence.
 
 #### Scenario: Narrow check per intermediate commit
 
@@ -978,7 +980,13 @@ cadence.
 
 - **WHEN** another session advances `main` after the batch commit was pinned
 - **THEN** the existing run finishes against the pinned commit and the later merge awaits the next batch gate
-- **AND** sessions checking the pinned commit use the same running job
+- **AND** only the session that launched the existing job observes or reuses its handle
+
+#### Scenario: A second session has no job handle
+
+- **WHEN** a session other than the one that launched the batch gate checks the same pinned commit without a recorded outcome naming the commit, command, and result
+- **THEN** it cannot obtain or reuse the running job handle and does not treat the batch as verified
+- **AND** it relies on the recorded outcome or leaves the batch unverified until the owning session reports it
 
 #### Scenario: The batch gate fails
 

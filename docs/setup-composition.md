@@ -125,8 +125,11 @@ both homes exist. The setup never reads or rewrites the profile patch.
 
 1. Edit `packages/setup/defaults.yml`.
 2. Run `pnpm gen` and commit the regenerated setup patch.
-3. Run `pnpm check`. An entry may target a shipped row or a row the setup inserts, and may carry
-   `config`, `disabled`, or both; a `dsh-studio-*` id must name an inserted row, and ids are unique.
+3. Run `pnpm validate:repo` (and `pnpm validate:composition` for an affected composition); a full
+   `pnpm check` is reserved for an integration batch on its pinned revision or a release tree, per
+   the [verification cadence](contributing.md#verification-cadence-and-measured-baseline). An entry
+   may target a shipped row or a row the setup inserts, and may carry `config`, `disabled`, or both;
+   a `dsh-studio-*` id must name an inserted row, and ids are unique.
 
 Defaults describe the baseline every machine receives. Machine-specific values — credentials, proxy
 settings, a personal model list — stay in the profile's own patch and are never committed.

@@ -27,11 +27,36 @@ export const SETUP_BUNDLE = '@dsh-studio/setup'
  * on the disappearance. `dsh-setup-delegation-rules` has no plugin package, so
  * an orphaned entry is the intended no-op.
  */
-export const RETIRED_ADAPTER_ROWS: ReadonlySet<string> = new Set([
+export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-setup-nuphus-mcp',
   'dsh-setup-serena',
   'dsh-setup-delegation-rules',
+  // The pre-rebrand id of dsh-studio-goal-continuity: accepted as retired, but
+  // its owner config is never migrated; the manual retarget is in docs/install.md.
+  'dsh-setup-goal-continuity',
 ])
+
+/** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */
+export const LEGACY_GOAL_CONTINUITY_ROW = 'dsh-setup-goal-continuity'
+
+export interface RetiredOwnerRowsNotice {
+  rows: string[]
+  warning?: string
+}
+
+/**
+ * Notice for retired owner-patch rows: list every retired id, and warn that the
+ * legacy goal-continuity override is not migrated automatically.
+ */
+export function retiredOwnerRowsNotice(ownerIds: readonly string[]): RetiredOwnerRowsNotice {
+  const rows = ownerIds.filter((id) => RETIRED_OWNER_ROWS.has(id))
+  if (!rows.includes(LEGACY_GOAL_CONTINUITY_ROW)) return { rows }
+  return {
+    rows,
+    warning:
+      'dsh-setup-goal-continuity is retired: its owner config is not migrated to dsh-studio-goal-continuity. Retarget the override by hand as described in docs/install.md#retarget-profile-patch-overrides; the installer never edits the profile patch.',
+  }
+}
 
 /** Profile directory name used for the throwaway copy. Never `desktop`. */
 export const DOGFOOD_PROFILE = 'owner-copy'
@@ -239,7 +264,7 @@ function quoteOrBare(value: string): string {
  * A setup migration may add a row-level `disabled: true` that the owner patch
  * did not set; that inherited state change alone is allowed. An explicit
  * owner `disabled` value, and every other field, must still survive unchanged.
- * A retired adapter row may disappear (or be absent from both dumps): the
+ * A retired owner row may disappear (or be absent from both dumps): the
  * caller reports the retirement instead of treating it as a lost owner row.
  */
 export function checkOwnerRowsPreserved(

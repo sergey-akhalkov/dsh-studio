@@ -122,14 +122,14 @@ the owner explicitly asks for local scope.
 ## 7. Change DSH support
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
-the client devDependencies together, then `pnpm gen`, `pnpm check`, and release. The range is the
+the client devDependencies together, then `pnpm gen`, scoped checks, and release. The range is the
 installer's only allowlist; CI tests only the newest published version matching it (stable or rc;
 never another prerelease), so a DSH update inside the range needs no `dsh.json`/`install.ps1` edit.
 
 ## 8. Release
 
-**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision, one release at the end, never per change. One version; the pushed bump is the request and the tag is `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
+**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision and one release at the end. One version; the pushed bump is the request; tag `v<version>`:
+`pnpm release:prepare --version X.Y.Z`, stage the prepared tree, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
 `pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
 Detail: [docs/releasing.md](docs/releasing.md).
 

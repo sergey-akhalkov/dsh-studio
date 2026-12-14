@@ -172,6 +172,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     permissions:
+      actions: read
       contents: read
       pages: write
       id-token: write
@@ -201,13 +202,30 @@ jobs:
       - name: Generate the market publication artifact
         run: node scripts/generate-market.ts --previous .tmp/previous-index.json
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+      # Reuse the single live Pages artifact of this run on a rerun; never upload
+      # a second one. The token only lists artifacts and cannot delete or write.
+      - name: Select the Pages artifact for this run
+        id: artifact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/pages-artifact.ts select
 
       - name: Upload Pages artifact
+        id: upload
+        if: steps.artifact.outputs.exists != 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: market
+
+      # Wait until the API lists the expected artifact id before deploying it.
+      - name: Wait for the Pages artifact to become visible
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.artifact.outputs.exists == 'true' && steps.artifact.outputs.artifact_id || steps.upload.outputs.artifact_id }}
+        run: node scripts/pages-artifact.ts wait
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
 
       # Deployment is the last step: any earlier failure leaves the previously
       # published index in place.

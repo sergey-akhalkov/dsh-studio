@@ -86,8 +86,10 @@ green run verifies only that commit. A failed gate leaves the batch unverified, 
 reports the failing step, uses the narrow checks to tell an individual regression from an
 interaction, then obtains one full pass on the corrected revision. A code or shipped-asset change
 after a passing gate needs the applicable check again; a verdict-only round changes neither and runs
-nothing. A session asked about the same pinned commit reuses the running job handle instead of
-starting another gate.
+nothing. Only the session that launched a background verification job holds its handle and observes
+or reuses that run; another session cannot obtain the handle. A session without the handle relies on
+a recorded outcome naming the pinned commit, command, and result, and otherwise leaves the batch
+unverified until the owning session reports that outcome.
 
 `.github/workflows/release.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
@@ -489,8 +491,9 @@ Update all of these together:
    `pnpm validate:repo` fails while they differ from `dsh.json`.
 3. `engines.dsh` in **every** plugin manifest (and the generated setup manifest via `pnpm gen`).
 4. Client devDependencies pinned to the new DSH client packages; refresh `pnpm-lock.yaml`.
-5. Run `pnpm gen`, `pnpm check`, and the full validation; release a new set version.
-   Never patch or reuse an already-published tag.
+5. Run `pnpm gen`, scoped checks for the touched paths and affected callers, and `pnpm validate:repo`.
+   A release runs `pnpm validate` on the prepared tree as the batch gate
+   ([releasing.md](releasing.md)); never patch or reuse an already-published tag.
 
 The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
 the newest published DSH version satisfying the range (stable or rc; other prereleases never enter),
@@ -510,18 +513,26 @@ One version identifies the whole set; the tag must be exactly `v<version>`.
 
 ```sh
 pnpm release:prepare --version X.Y.Z
+git status --short
+git add package.json packages/*/package.json packages/setup
 pnpm build
 pnpm validate
 pnpm validate:composition
 pnpm validate:installer
+pnpm dogfood
 git diff --exit-code
 pnpm gen:check
-# commit version bump + regenerated setup manifest/vendored copies
-git tag vX.Y.Z
-git push origin main vX.Y.Z
+pnpm issues:close
+# commit the checked index (version bump + regenerated setup manifest/vendored copies)
+git push origin main
 ```
 
-Re-check `install.ps1` before tagging. It resolves the setup version from the market index or the
+`git diff --exit-code` compares the worktree with the staged prepared tree; review and stage any
+legitimate tracked output from the build or validation steps and repeat until the diff is clean.
+`pnpm gen:check` catches generated drift. The pushed commit is the release request; CI tags
+`v<version>`, publishes, and closes the fixed issues. Never push a tag by hand.
+
+Re-check `install.ps1` before releasing. It resolves the setup version from the market index or the
 newest `v*` tag at run time, so a normal release needs no version edit there; do not add a setup
 version constant. Include it in the release commit only when `dsh.json` changes (the
 `$DshEngineRange`, `$ShippedBundles`, `$RegistryBundles` values), when the installer behavior or

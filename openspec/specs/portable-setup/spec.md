@@ -75,12 +75,12 @@ The installer MUST NOT modify the profile's own patch file or its non-bundle set
 
 ### Requirement: Non-destructive owner-profile verification
 
-The repository SHALL provide a dogfood command that verifies the installer against a copy of the current machine's Desktop profile. The command MUST NOT write that profile, stop or restart the running Harness, or disturb any Harness home outside the throwaway copy. The installer MUST refuse to close the Harness whose process tree hosts the calling shell. The command's owner-row preservation check SHALL treat `dsh-setup-nuphus-mcp`, `dsh-setup-serena`, and the removed `dsh-setup-delegation-rules` as explicitly retired rows that may disappear from the composed copy, while every other owner-patched row MUST keep its effective config. When the copied profile still depends on or selects the legacy setup or a standalone `@dsh-setup/plugin-*` bundle, the command MUST stop before composing or installing, name the legacy bundles, and direct the user to the copy-only migration rehearsal; it MUST NOT remove the legacy bundle, edit the copied patch, or migrate the profile. Before composing the copy, the command SHALL copy every retained archive the copied manifest references to the same relative path in the throwaway profile.
+The repository SHALL provide a dogfood command that verifies the installer against a copy of the current machine's Desktop profile. The command MUST NOT write that profile, stop or restart the running Harness, or disturb any Harness home outside the throwaway copy. The installer MUST refuse to close the Harness whose process tree hosts the calling shell. The command's owner-row preservation check SHALL treat `dsh-setup-nuphus-mcp`, `dsh-setup-serena`, the removed `dsh-setup-delegation-rules`, and the pre-rebrand `dsh-setup-goal-continuity` as explicitly retired rows that may disappear from the composed copy, while every other owner-patched row MUST keep its effective config. Accepting `dsh-setup-goal-continuity` as retired MUST NOT migrate its owner config; the command SHALL warn that the config is not migrated automatically and point to the manual retarget procedure. When the copied profile still depends on or selects the legacy setup or a standalone `@dsh-setup/plugin-*` bundle, the command MUST stop before composing or installing, name the legacy bundles, and direct the user to the copy-only migration rehearsal; it MUST NOT remove the legacy bundle, edit the copied patch, or migrate the profile. Before composing the copy, the command SHALL copy every retained archive the copied manifest references to the same relative path in the throwaway profile.
 
 #### Scenario: Dogfood on the owner's machine
 
 - **WHEN** a developer runs the documented dogfood command from a shell hosted by the running Harness and the copied profile depends on or selects no legacy bundle
-- **THEN** the installer runs against a throwaway copy of the profile, the composed copy shows the setup rows and defaults effective, every owner-patched row except the retired rows (the retired adapters and the removed delegation row) keeps its effective config, the retired rows may be absent, and the live profile's files are byte-identical afterwards
+- **THEN** the installer runs against a throwaway copy of the profile, the composed copy shows the setup rows and defaults effective, every owner-patched row except the retired rows (the retired adapters, the removed delegation row, and the legacy goal-continuity row) keeps its effective config, the retired rows may be absent, and the live profile's files are byte-identical afterwards
 
 #### Scenario: Live install from a hosted shell
 
@@ -101,6 +101,11 @@ The repository SHALL provide a dogfood command that verifies the installer again
 
 - **WHEN** the migrated owner profile's patch retains a retired adapter override and the orphaned `dsh-setup-delegation-rules` entry while every active owner-patched row keeps its effective config
 - **THEN** the run accepts both retired overrides and reports no failure for either
+
+#### Scenario: Legacy goal row accepted as retired, active current row still required
+
+- **WHEN** the owner profile's patch still targets `dsh-setup-goal-continuity`, the composed copy has no row with that id, and every active owner-patched row including `dsh-studio-goal-continuity` keeps its effective config
+- **THEN** the dogfood check accepts the legacy row as retired, warns that its owner config is not migrated automatically, and still fails when an active owner-patched row disappears
 
 #### Scenario: Packed installation copied
 

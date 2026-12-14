@@ -1688,7 +1688,11 @@ exact record shape, refusal matrix, and file semantics are in
    `locale/en.json`.
 3. Add the package to the root `tsconfig.json` references.
 4. Run `pnpm gen` and commit the generated patches.
-5. Run `pnpm check`; it type-checks, lints, builds, and tests the package.
+5. Run scoped checks for the new package and its affected callers: `pnpm build` when the package
+   emits `lib/**`, `pnpm exec biome check <touched-files>`,
+   `pnpm exec vitest run packages/plugin-<name>/test`, and `pnpm validate:repo`. The full
+   `pnpm check` runs only for an integration batch on its pinned revision or a release tree; see
+   [verification cadence](contributing.md#verification-cadence-and-measured-baseline).
 6. Add a test under `test/` for each behavior the package promises.
 
 ## Development loop
