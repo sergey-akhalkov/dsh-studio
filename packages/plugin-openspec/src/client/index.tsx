@@ -43,6 +43,7 @@ import {
   type CapabilityInventory,
   type CapabilitySummary,
   type ChangeBodies,
+  type ChangeCliProgress,
   type ChangeDetail,
   type ChangeExtraResponse,
   type ChangeHeaderResponse,
@@ -66,6 +67,7 @@ import {
   deltaCapabilities,
   EXPLORE_DRAFT,
   fileAddress,
+  forgetObservedVersion,
   type HistoryEntry,
   hasArtifact,
   holdSessionBinding,
@@ -74,12 +76,15 @@ import {
   isComplete,
   isoDate,
   LOADING,
+  lastReadForWorkspace,
   matchesQuery,
   mergeCapabilityDetail,
   mergeChangeDetail,
   mergeChangeParts,
+  notifyRowChanged,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observationContinuous,
   observationFreshness,
   observedChange,
   onBindingNotice,
@@ -117,6 +122,7 @@ import {
   requestChangeDeltas,
   requestChangeFast,
   requestChangeList,
+  requestChangeProgress,
   requestChangeRest,
   requestChangeTasks,
   requestLiveReviews,
@@ -963,13 +969,18 @@ function usePartialRead<T, F, X>(options: {
  * Publish the tab's refresh command and re-read on the hidden -> visible edge.
  * One registration per body; the effect cleanup disposes it.
  */
-function useTabRefresh(tab: TabFace, reload: () => void): void {
-  const latest = useRef(reload)
-  latest.current = reload
-  useEffect(() => tab.actions.bindCommands({ refresh: () => latest.current() }), [tab.actions])
+function useTabRefresh(tab: TabFace, verify: () => void, resume: () => void): void {
+  const latestVerify = useRef(verify)
+  latestVerify.current = verify
+  const latestResume = useRef(resume)
+  latestResume.current = resume
+  useEffect(
+    () => tab.actions.bindCommands({ refresh: () => latestVerify.current() }),
+    [tab.actions],
+  )
   const wasVisible = useRef(tab.visible)
   useEffect(() => {
-    if (tab.visible && !wasVisible.current) latest.current()
+    if (tab.visible && !wasVisible.current) latestResume.current()
     wasVisible.current = tab.visible
   }, [tab.visible])
 }
@@ -1038,6 +1049,7 @@ export function FileWatch(props: {
     }
     if (current.live) {
       current.live = false
+      forgetObservedVersion(props.address)
       changed.current(undefined)
     }
   }, [status, version])
@@ -1151,73 +1163,153 @@ function useLiveReload(reload: () => void): () => void {
 /** Live-review poll cadence; a review runs for tens of seconds at minimum. */
 const LIVE_REVIEW_POLL_MS = 4000
 
+interface LiveReviewSubscriber {
+  readonly role: 'list' | 'detail'
+  active(): boolean
+  publish(live: Readonly<Record<string, readonly ReviewLiveEntry[]>>): void
+  settled(entries: readonly ReviewLiveEntry[]): void
+}
+
+interface LiveReviewHub {
+  readonly subscribers: Set<LiveReviewSubscriber>
+  live: Readonly<Record<string, readonly ReviewLiveEntry[]>>
+  observed: readonly ReviewLiveEntry[]
+  timer?: ReturnType<typeof setTimeout>
+  polling: boolean
+  stopped: boolean
+}
+
+const liveReviewHubs = new Map<string, LiveReviewHub>()
+
+function liveReviewHub(sessionId: string): LiveReviewHub {
+  const existing = liveReviewHubs.get(sessionId)
+  if (existing !== undefined) return existing
+  const created: LiveReviewHub = {
+    subscribers: new Set(),
+    live: {},
+    observed: [],
+    polling: false,
+    stopped: false,
+  }
+  liveReviewHubs.set(sessionId, created)
+  return created
+}
+
+function hubIsActive(hub: LiveReviewHub): boolean {
+  for (const subscriber of hub.subscribers) if (subscriber.active()) return true
+  return false
+}
+
+function syncLiveReviewHub(hub: LiveReviewHub, sessionId: string): void {
+  if (hub.stopped) return
+  if (!hubIsActive(hub)) {
+    if (hub.timer !== undefined) clearTimeout(hub.timer)
+    hub.timer = undefined
+    return
+  }
+  if (!hub.polling && hub.timer === undefined) void pollLiveReviews(hub, sessionId)
+}
+
+async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<void> {
+  if (hub.polling || hub.stopped || !hubIsActive(hub)) return
+  hub.polling = true
+  if (hub.timer !== undefined) {
+    clearTimeout(hub.timer)
+    hub.timer = undefined
+  }
+  try {
+    const entries = await requestLiveReviews(sessionId)
+    if (liveReviewHubs.get(sessionId) !== hub || !hubIsActive(hub)) return
+    if (entries === undefined) {
+      // A confirmed 404 means no engine: drop the last entries so a stopped
+      // poll leaves no spinner behind.
+      hub.stopped = true
+      hub.live = {}
+      hub.observed = []
+      for (const subscriber of hub.subscribers) subscriber.publish({})
+      return
+    }
+    // A prototype-less record keeps a valid change name such as "constructor"
+    // from colliding with Object.prototype.
+    const byChange: Record<string, ReviewLiveEntry[]> = Object.create(null)
+    for (const entry of entries) {
+      const current = byChange[entry.change]
+      if (current === undefined) byChange[entry.change] = [entry]
+      else current.push(entry)
+    }
+    hub.live = byChange
+    for (const subscriber of hub.subscribers) subscriber.publish(byChange)
+    const done = settledReviews(hub.observed, entries)
+    hub.observed = entries
+    if (done.length > 0) {
+      const active = [...hub.subscribers].filter((subscriber) => subscriber.active())
+      const lists = active.filter((subscriber) => subscriber.role === 'list')
+      // A visible list owns the one debounced row refresh; an open detail only
+      // takes over when no visible list is polling.
+      for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done)
+    }
+  } catch {
+    // A failed read keeps the last state; the next tick retries.
+  } finally {
+    hub.polling = false
+    if (liveReviewHubs.get(sessionId) === hub && !hub.stopped && hubIsActive(hub)) {
+      hub.timer = setTimeout(() => {
+        hub.timer = undefined
+        void pollLiveReviews(hub, sessionId)
+      }, LIVE_REVIEW_POLL_MS)
+    }
+  }
+}
+
 /**
- * The engine's live reviews for this workspace, keyed by change. The poll runs
- * only while the Changes segment is visible; a 404 (no workflows plugin) stops
- * it and drops the last state, a failed read keeps the last state, and a change
- * whose live review settled triggers one debounced list re-read because a
- * verdict-only write changes no watched artifact. The observed runs survive a
- * visibility pause, so the first resumed poll still detects a settle.
+ * The engine's live reviews for this workspace, keyed by change. One poll per
+ * session is shared by the visible list and any open change detail; a 404
+ * stops it and drops the last state, a failed read keeps the last state, and a
+ * change whose live review settled notifies the active observer once.
  */
 function useLiveReviews(
   sessionId: string,
   active: boolean,
   onSettled: (entries: readonly ReviewLiveEntry[]) => void,
+  role: 'list' | 'detail' = 'list',
 ): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
   const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
   const settled = useRef(onSettled)
   settled.current = onSettled
-  // The last runs this session observed; a ref so pausing the poll keeps them.
-  const observed = useRef<{ sessionId: string; entries: readonly ReviewLiveEntry[] }>({
-    sessionId,
-    entries: [],
-  })
+  const activeRef = useRef(active)
+  activeRef.current = active
   useEffect(() => {
-    if (!active) return undefined
-    let stopped = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const poll = async (): Promise<void> => {
-      try {
-        const entries = await requestLiveReviews(sessionId)
-        if (stopped) return
-        if (entries === undefined) {
-          // A confirmed 404 means no engine: drop the last entries so a
-          // stopped poll leaves no spinner behind.
-          stopped = true
-          setLive({})
-          observed.current = { sessionId, entries: [] }
-          return
-        }
-        // A prototype-less record keeps a valid change name such as
-        // "constructor" from colliding with Object.prototype.
-        const byChange: Record<string, ReviewLiveEntry[]> = Object.create(null)
-        for (const entry of entries) {
-          const current = byChange[entry.change]
-          if (current === undefined) byChange[entry.change] = [entry]
-          else current.push(entry)
-        }
-        setLive(byChange)
-        const previous = observed.current.sessionId === sessionId ? observed.current.entries : []
-        const done = settledReviews(previous, entries)
-        observed.current = { sessionId, entries }
-        if (done.length > 0) settled.current(done)
-      } catch {
-        // A failed read keeps the last state; the next tick retries.
-      } finally {
-        if (!stopped) timer = setTimeout(() => void poll(), LIVE_REVIEW_POLL_MS)
+    const hub = liveReviewHub(sessionId)
+    const subscriber: LiveReviewSubscriber = {
+      role,
+      active: () => activeRef.current,
+      publish: setLive,
+      settled: (entries) => settled.current(entries),
+    }
+    hub.subscribers.add(subscriber)
+    setLive(hub.live)
+    syncLiveReviewHub(hub, sessionId)
+    return () => {
+      hub.subscribers.delete(subscriber)
+      if (hub.subscribers.size === 0) {
+        if (hub.timer !== undefined) clearTimeout(hub.timer)
+        hub.timer = undefined
+        liveReviewHubs.delete(sessionId)
+      } else {
+        syncLiveReviewHub(hub, sessionId)
       }
     }
-    void poll()
-    return () => {
-      stopped = true
-      if (timer !== undefined) clearTimeout(timer)
-    }
+  }, [sessionId, role])
+  useEffect(() => {
+    activeRef.current = active
+    const hub = liveReviewHubs.get(sessionId)
+    if (hub !== undefined) syncLiveReviewHub(hub, sessionId)
   }, [sessionId, active])
   return live
 }
 
 /** One named read a change detail performs after its first paint. */
-type ChangePart = 'bodies' | 'deltas' | 'tasks' | 'commit'
+type ChangePart = 'bodies' | 'deltas' | 'tasks' | 'commit' | 'progress'
 
 interface ChangeReadOptions {
   readonly sessionId?: string
@@ -1228,6 +1320,8 @@ interface ChangeReadOptions {
   readonly deltas: () => Promise<PartRead<readonly Delta[]>>
   readonly tasks: () => Promise<PartRead<readonly TaskFile[]>>
   readonly commit: () => Promise<PartRead<CommitFact | null>>
+  readonly progress: () => Promise<PartRead<ChangeCliProgress>>
+  readonly onProgress?: (workspace?: string) => void
 }
 
 /** The named reads the selected artifact needs; the commit fact always does. */
@@ -1238,6 +1332,7 @@ function changePartsFor(
 ): readonly ChangePart[] {
   const kind = artifact ?? detail.initial ?? initialArtifact(detail)
   const parts: ChangePart[] = ['bodies', 'commit']
+  if ((detail.pending ?? []).includes('progress')) parts.push('progress')
   if (kind === 'specs' && !archived) parts.push('deltas')
   if (kind === 'tasks') parts.push('tasks')
   return parts
@@ -1327,7 +1422,9 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
           ? options.deltas()
           : part === 'tasks'
             ? options.tasks()
-            : options.commit()
+            : part === 'progress'
+              ? options.progress()
+              : options.commit()
     void read.then(
       (value) => {
         if (sequence.current !== current) return
@@ -1358,6 +1455,12 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             taskFiles: value.value as readonly TaskFile[],
             ...tagged,
           }
+        else if (part === 'progress')
+          parts.current = {
+            ...parts.current,
+            progress: value.value as ChangeCliProgress,
+            ...tagged,
+          }
         else
           parts.current = { ...parts.current, commit: value.value as CommitFact | null, ...tagged }
         failures.current.delete(part)
@@ -1365,6 +1468,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
           failures.current.size === 0 ? undefined : [...failures.current.values()].join(' '),
         )
         publish()
+        if (part === 'progress') options.onProgress?.(workspace)
         settlePart(part)
       },
       (error: unknown) => {
@@ -2001,11 +2105,32 @@ export function RootBody(props: RootBodyProps): ReactNode {
     if (start === 'archive') loadArchive()
     // The initial segment is fixed for the tab's lifetime.
   }, [])
-  useTabRefresh(tab, () => {
-    if (segment === 'specs') capabilities.reload('verify')
-    else if (segment === 'archive') archive.reload('verify')
-    else changes.reload('verify')
-  })
+  useTabRefresh(
+    tab,
+    () => {
+      if (segment === 'specs') capabilities.reload('verify')
+      else if (segment === 'archive') archive.reload('verify')
+      else changes.reload('verify')
+    },
+    () => {
+      if (segment === 'specs') {
+        if (!observationContinuous([fileAddress(sessionId, 'openspec/specs')])) {
+          capabilities.reload('verify')
+        }
+        return
+      }
+      if (segment === 'archive') {
+        archive.reload('verify')
+        return
+      }
+      const rows = knownRows.current
+      const addresses = [
+        ...changeListWatchAddresses(sessionId, rows),
+        ...changeListDirectoryAddresses(sessionId, rows),
+      ]
+      if (!observationContinuous(addresses)) changes.reload('verify')
+    },
+  )
   const choose = (next: RootSegment): void => {
     setSegment(next)
     writeSegment(storage, sessionId, next)
@@ -2031,6 +2156,14 @@ export function RootBody(props: RootBodyProps): ReactNode {
           setPreviewFailure(undefined)
           totalsRequests.current.clear()
           previewRequests.current.clear()
+          return
+        }
+        if (notice.kind === 'row') {
+          const mine =
+            notice.workspace === undefined
+              ? notice.sessionId === sessionId
+              : notice.workspace === workspaceOf(sessionId)
+          if (mine) refreshRow(notice.name, false)
           return
         }
         if (notice.kind === 'confirmed') return
@@ -2184,6 +2317,10 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     deltas: () => requestChangeDeltas(sessionId, name, archived),
     tasks: () => requestChangeTasks(sessionId, name, archived),
     commit: () => requestChangeCommit(sessionId, name, archived),
+    progress: () => requestChangeProgress(sessionId, name, archived),
+    ...(archived
+      ? {}
+      : { onProgress: (workspace?: string) => notifyRowChanged(sessionId, workspace, name) }),
   })
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
@@ -2221,7 +2358,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     read.reload()
     // The change name and family are fixed for the tab's lifetime.
   }, [])
-  useTabRefresh(tab, () => read.reload('verify'))
+  useTabRefresh(
+    tab,
+    () => read.reload('verify'),
+    () => {
+      if (!observationContinuous(addresses)) read.reload('verify')
+    },
+  )
   const dirty = useRef(new Map<string, string | undefined>())
   const notify = useLiveReload(() => {
     const entries = [...dirty.current.entries()]
@@ -2229,6 +2372,36 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
   const observation = useObservation(() => notify())
+  const changeWorkspace = workspaceOf(sessionId)
+  const listSnapshot =
+    changeWorkspace === undefined
+      ? undefined
+      : lastReadForWorkspace<ChangeListResponse>(changeWorkspace, 'changes')
+  const enginePresent =
+    listSnapshot?.reviewAvailable === true ||
+    listSnapshot?.changes.some((row) => row.archived !== true && row.review !== undefined) === true
+  const settledNames = useRef(new Set<string>())
+  const settleReload = useLiveReload(() => {
+    const names = [...settledNames.current]
+    settledNames.current.clear()
+    for (const settledName of names) {
+      notifyRowChanged(sessionId, workspaceOf(sessionId), settledName)
+    }
+  })
+  useLiveReviews(
+    sessionId,
+    tab.visible && enginePresent,
+    (entries: readonly ReviewLiveEntry[]) => {
+      let mine = false
+      for (const entry of entries) {
+        if (entry.change !== name) continue
+        settledNames.current.add(name)
+        mine = true
+      }
+      if (mine) settleReload()
+    },
+    'detail',
+  )
   const labels = useMarkdownLabels(t)
   // Keep every delta ever reported for this body's lifetime: a response that
   // omits a deleted file must not unmount its watch, or recreation is missed.
@@ -2243,9 +2416,16 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const addresses = archived
     ? []
     : [
-        ...changeWatchPaths(name, [...knownDeltas.current]).map((path) =>
-          fileAddress(sessionId, path),
-        ),
+        ...changeWatchPaths(
+          name,
+          [...knownDeltas.current],
+          [
+            ...(read.state.phase === 'ready' ? (read.state.value.taskFilePaths ?? []) : []),
+            ...(read.state.phase === 'ready'
+              ? (read.state.value.taskFiles ?? []).map((file) => file.path)
+              : []),
+          ],
+        ).map((path) => fileAddress(sessionId, path)),
         fileAddress(sessionId, `openspec/changes/${name}/specs`),
       ]
   observation.add(addresses)
@@ -2373,7 +2553,15 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     read.reload()
     // The capability id is fixed for the tab's lifetime.
   }, [])
-  useTabRefresh(tab, () => read.reload('verify'))
+  useTabRefresh(
+    tab,
+    () => read.reload('verify'),
+    () => {
+      if (!observationContinuous([fileAddress(sessionId, capabilitySpecPath(id))])) {
+        read.reload('verify')
+      }
+    },
+  )
   const dirty = useRef(new Map<string, string | undefined>())
   const address = fileAddress(sessionId, capabilitySpecPath(id))
   const notify = useLiveReload(() => {

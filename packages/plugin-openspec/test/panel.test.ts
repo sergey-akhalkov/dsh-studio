@@ -6087,6 +6087,173 @@ describe('OpenSpec panel snapshot paint', () => {
       vi.useRealTimers()
     }
   })
+
+  it('shows a saved schema task file before CLI progress and refreshes row and detail counts', async () => {
+    vi.useFakeTimers()
+    try {
+      const planPath = 'openspec/changes/add-auth/plan.md'
+      const planAddress = fileAddress('s1', planPath)
+      let saved = false
+      let rowCalls = 0
+      const progress = deferred<Response>()
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          return Promise.resolve(
+            response({
+              row: row('add-auth', 'complete', 2, 2, EMPTY_PRESENCE, { phase: 'complete' }),
+              workspace: 'w',
+              version: 1,
+            }),
+          )
+        }
+        if (target.includes(CHANGES_PATH)) {
+          return Promise.resolve(
+            response({
+              changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+              archived: [],
+              counts: { active: 1, archived: 0, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            }),
+          )
+        }
+        if (target.includes('part=tasks')) {
+          return Promise.resolve(
+            response({
+              taskFiles: [
+                {
+                  path: planPath,
+                  body: saved ? '- [x] one\n- [x] TWO-NEW\n' : '- [x] one\n- [ ] two\n',
+                  modified: '2026-11-05T15:20:00',
+                },
+              ],
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        if (target.includes('part=bodies')) {
+          return Promise.resolve(
+            response({
+              bodies: {
+                artifacts: { proposal: '# Why', design: null, tasks: null },
+                specs: [],
+              },
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        if (target.includes('part=commit')) {
+          return Promise.resolve(response({ commit: null, workspace: 'w', version: saved ? 1 : 0 }))
+        }
+        if (target.includes('part=progress')) return progress.promise
+        if (target.includes('fast=1')) {
+          return Promise.resolve(
+            response({
+              change: {
+                name: 'add-auth',
+                status: 'in-progress',
+                completedTasks: 1,
+                totalTasks: 2,
+                artifacts: { proposal: '# Why', design: null, tasks: null },
+                specs: [],
+                modified: saved ? '2026-11-05T15:20:00' : '2026-11-05T14:03:00',
+                presence: { proposal: true, design: false, tasks: false, specs: 0 },
+                initial: 'tasks',
+              },
+              pending: saved
+                ? ['bodies', 'deltas', 'tasks', 'commit', 'progress']
+                : ['bodies', 'deltas', 'tasks', 'commit'],
+              parts: true,
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        return Promise.resolve(response({ error: `unexpected ${target}` }, false))
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const root = mount(
+        RootBody as never,
+        rootBodyProps({ tab: fakeTab(ROOT_ADDRESS, false).tab }) as never,
+      )
+      root.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      const rootText = (): string => textOf(RootView(viewProps(root.tree, RootView) as never))
+      expect(rootText()).toContain('add-auth')
+
+      const tab = fakeTab(changeAddress('add-auth'))
+      const body = mount(
+        ChangeBody as never,
+        changeProps({ tab: tab.tab, initialArtifact: 'tasks' }) as never,
+      )
+      const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+      const shown = (): ChangeDetail => view().change as ChangeDetail
+      body.render()
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(shown().taskFiles?.[0]?.body).toBe('- [x] one\n- [ ] two\n')
+      const planWatch = nodes(body.tree).find(
+        (node) => node.type === FileWatch && node.props.address === planAddress,
+      )
+      if (planWatch === undefined) throw new Error('schema task file watch missing')
+
+      // Save the schema-defined task file; the new text arrives before progress.
+      saved = true
+      ;(planWatch.props.change as (version?: string) => void)('v2')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(shown().taskFiles?.[0]?.body).toContain('TWO-NEW')
+      expect(textOf(ChangeView(view() as never))).toContain('TWO-NEW')
+      expect(shown().completedTasks).toBe(1)
+      const observationUrl = fetchMock.mock.calls
+        .map(([url]) => String(url))
+        .find((url) => url.includes('observe='))
+      expect(observationUrl).toBeDefined()
+      expect(observationUrl).not.toContain('part=')
+
+      // Releasing the shared active progress read updates the open detail and row.
+      progress.resolve(
+        response({
+          progress: { status: 'complete', completedTasks: 2, totalTasks: 2, phase: 'complete' },
+          workspace: 'w',
+          version: 1,
+        }),
+      )
+      await settle()
+      body.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      expect(shown().completedTasks).toBe(2)
+      expect(shown().totalTasks).toBe(2)
+      expect(rowCalls).toBe(1)
+      const rowUrl = String(
+        fetchMock.mock.calls
+          .map(([url]) => String(url))
+          .find((url) => url.includes('row=add-auth')),
+      )
+      expect(rowUrl).not.toContain('fresh=1')
+      expect(rootText()).toContain('2/2')
+      root.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('OpenSpec change view', () => {
@@ -8727,6 +8894,226 @@ describe('OpenSpec live observation', () => {
     body.render()
     expect(fetchMock).toHaveBeenCalledTimes(3)
     body.destroy()
+  })
+
+  it('skips the source check on a continuous return, rechecks after a gap, and verifies on manual Refresh', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn(async (_url: string) =>
+        response({ change: FULL, workspace: 'w', version: 0 }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const fake = fakeTab(changeAddress('add-auth'))
+      const props = changeProps({ tab: fake.tab, useResource: liveV1 })
+      const body = mount(ChangeBody as never, props as never)
+      body.render()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const watches = new Map<string, WatchMount>()
+      syncWatches(body.tree, watches, liveV1, body)
+      // The first observation settles without proven continuity: one reconcile.
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Returning to a continuously observed view with matching versions runs no CLI check.
+      body.render({ ...props, tab: { ...fake.tab, visible: false } } as never)
+      body.render({ ...props, tab: { ...fake.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Manual Refresh still verifies the source.
+      fake.commands[0]?.refresh?.()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      expect(String(fetchMock.mock.calls[2]?.[0])).toContain('fresh=1')
+
+      // Losing observation while hidden makes the return recheck its source.
+      body.render({ ...props, tab: { ...fake.tab, visible: false } } as never)
+      const lost = (): ResourceFacts => ({ status: 'none' })
+      syncWatches(body.tree, watches, lost, body)
+      body.render({ ...props, useResource: lost, tab: { ...fake.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock.mock.calls.length).toBe(4)
+      expect(String(fetchMock.mock.calls[3]?.[0])).toContain('fresh=1')
+      destroyWatches(watches)
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('polls live reviews for a visible detail with the list hidden and refreshes the affected row once', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveEntry = {
+        session: 's1',
+        runId: 'run-detail-live',
+        change: 'add-auth',
+        definition: 'spec-review',
+        unit: 'spec',
+        state: 'live',
+        attempt: 1,
+        since: '2026-11-19T10:00:00.000Z',
+      }
+      let live: unknown[] = [liveEntry]
+      let rowCalls = 0
+      let rowUrl = ''
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          rowUrl = target
+          return response({
+            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE),
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        if (target.includes(CHANGES_PATH)) {
+          return response({
+            changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            reviewAvailable: true,
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        if (target.includes('fast=1')) return response({ change: FULL, workspace: 'w', version: 0 })
+        return response({ error: `unexpected ${target}` }, false)
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const liveCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('reviews/live')).length
+      const listCalls = (): number =>
+        fetchMock.mock.calls.filter(
+          ([url]) => String(url).includes(CHANGES_PATH) && !String(url).includes('row='),
+        ).length
+      const rootTab = fakeTab(ROOT_ADDRESS, false)
+      const rootProps = rootBodyProps({ tab: rootTab.tab })
+      const root = mount(RootBody as never, rootProps as never)
+      root.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      expect(liveCalls()).toBe(0)
+      expect(listCalls()).toBe(1)
+
+      const detailTab = fakeTab(changeAddress('add-auth'))
+      const detailProps = changeProps({ tab: detailTab.tab })
+      const detail = mount(ChangeBody as never, detailProps as never)
+      detail.render()
+      await settle()
+      detail.render()
+      await settle()
+      detail.render()
+      expect(liveCalls()).toBe(1)
+
+      // The review settles without any artifact edit; the hidden list still updates its row.
+      live = []
+      vi.advanceTimersByTime(4000)
+      await settle()
+      expect(liveCalls()).toBe(2)
+      vi.advanceTimersByTime(300)
+      await settle()
+      detail.render()
+      root.render()
+      expect(rowCalls).toBe(1)
+      expect(rowUrl).not.toContain('fresh=1')
+      expect(listCalls()).toBe(1)
+
+      // With both views visible the session hub still runs one poll, not two.
+      live = [liveEntry]
+      rootTab.tab.visible = true
+      root.render(rootProps as never)
+      await settle()
+      vi.advanceTimersByTime(4000)
+      await settle()
+      expect(liveCalls()).toBe(3)
+
+      // Hiding both stops the timer; unmounting stops it as well.
+      live = []
+      rootTab.tab.visible = false
+      detailTab.tab.visible = false
+      root.render(rootProps as never)
+      detail.render({ ...detailProps, tab: detailTab.tab } as never)
+      await settle()
+      const afterHide = liveCalls()
+      vi.advanceTimersByTime(8000)
+      await settle()
+      expect(liveCalls()).toBe(afterHide)
+      detail.destroy()
+      root.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips the list source check on a continuous return and rechecks after a gap', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const fetchMock = vi.fn(async (_url: string) =>
+        response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const tab = fakeTab(ROOT_ADDRESS)
+      const props = rootBodyProps({ tab: tab.tab })
+      const body = mount(RootBody as never, props as never)
+      body.render()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const obs = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
+      obs.render()
+      const watches = new Map<string, WatchMount>()
+      syncWatches(obs.tree, watches, liveV1, body)
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      body.render({ ...props, tab: { ...tab.tab, visible: false } } as never)
+      body.render({ ...props, tab: { ...tab.tab, visible: true } } as never)
+      await settle()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      tab.commands[0]?.refresh?.()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+
+      body.render({ ...props, tab: { ...tab.tab, visible: false } } as never)
+      const lost = (): ResourceFacts => ({ status: 'none' })
+      syncWatches(obs.tree, watches, lost, body)
+      body.render({ ...props, useResource: lost, tab: { ...tab.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock.mock.calls.length).toBe(4)
+      expect(String(fetchMock.mock.calls[3]?.[0])).toContain('fresh=1')
+      destroyWatches(watches)
+      obs.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

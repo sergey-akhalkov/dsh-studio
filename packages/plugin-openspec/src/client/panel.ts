@@ -335,6 +335,14 @@ export interface ChangeExtraResponse {
   readonly version?: number
 }
 
+/** The Active CLI progress of one change, confirmed after its text paints. */
+export interface ChangeCliProgress {
+  readonly status: string
+  readonly completedTasks: number
+  readonly totalTasks: number
+  readonly phase?: Phase
+}
+
 /**
  * One named change part and the binding its own response confirmed. A part
  * read for another workspace or an older version never merges into the header.
@@ -568,13 +576,20 @@ export function capabilitySpecPath(id: string): string {
   return `openspec/specs/${id}/spec.md`
 }
 
-/** Every file a change view observes: its artifacts plus each loaded delta. */
-export function changeWatchPaths(name: string, capabilities: readonly string[]): string[] {
+/** Every file a change view observes: its artifacts, loaded deltas and task files. */
+export function changeWatchPaths(
+  name: string,
+  capabilities: readonly string[],
+  taskPaths: readonly string[] = [],
+): string[] {
   return [
-    changeArtifactPath(name, 'proposal'),
-    changeArtifactPath(name, 'design'),
-    changeArtifactPath(name, 'tasks'),
-    ...capabilities.map((capability) => deltaSpecPath(name, capability)),
+    ...new Set([
+      changeArtifactPath(name, 'proposal'),
+      changeArtifactPath(name, 'design'),
+      changeArtifactPath(name, 'tasks'),
+      ...capabilities.map((capability) => deltaSpecPath(name, capability)),
+      ...taskPaths,
+    ]),
   ]
 }
 
@@ -1668,6 +1683,7 @@ export interface ChangeParts {
   readonly deltas?: readonly Delta[]
   readonly taskFiles?: readonly TaskFile[]
   readonly commit?: CommitFact | null
+  readonly progress?: ChangeCliProgress
   /** The Host-issued workspace identity these parts were read for. */
   readonly workspace?: string
   /** The workspace data version these parts describe. */
@@ -1680,6 +1696,7 @@ function partSettled(part: string, parts: ChangeParts): boolean {
   if (part === 'deltas') return parts.deltas !== undefined || parts.bodies?.deltas !== undefined
   if (part === 'tasks') return parts.taskFiles !== undefined
   if (part === 'commit') return parts.commit !== undefined
+  if (part === 'progress') return parts.progress !== undefined
   return false
 }
 
@@ -1703,7 +1720,8 @@ export function mergeChangeParts(detail: ChangeDetail, parts: ChangeParts): Chan
     parts.bodies === undefined &&
     parts.deltas === undefined &&
     parts.taskFiles === undefined &&
-    parts.commit === undefined
+    parts.commit === undefined &&
+    parts.progress === undefined
   ) {
     return detail
   }
@@ -1739,6 +1757,14 @@ export function mergeChangeParts(detail: ChangeDetail, parts: ChangeParts): Chan
     ...(parts.deltas === undefined ? {} : { deltas: parts.deltas }),
     ...(taskFiles === undefined ? {} : { taskFiles }),
     ...(parts.commit === undefined ? {} : { commit: parts.commit }),
+    ...(parts.progress === undefined
+      ? {}
+      : {
+          status: parts.progress.status,
+          completedTasks: parts.progress.completedTasks,
+          totalTasks: parts.progress.totalTasks,
+          ...(parts.progress.phase === undefined ? {} : { phase: parts.progress.phase }),
+        }),
     // A schema-defined task path may carry the newest time the header had not seen.
     modified: newestOf([detail.modified, ...(taskFiles ?? []).map((file) => file.modified)]),
     pending: (detail.pending ?? []).filter((part) => !partSettled(part, parts)),
@@ -1795,6 +1821,13 @@ export type BindingNotice =
       readonly workspace?: string
       readonly version?: number
     }
+  /** One active row's progress was confirmed by another view of this workspace. */
+  | {
+      readonly kind: 'row'
+      readonly sessionId: string
+      readonly workspace?: string
+      readonly name: string
+    }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
 
@@ -1810,6 +1843,20 @@ export function onBindingNotice(listener: (notice: BindingNotice) => void): () =
 
 function notifyBinding(notice: BindingNotice): void {
   for (const listener of [...bindingListeners]) listener(notice)
+}
+
+/** Ask mounted list views of one workspace to refresh one affected active row. */
+export function notifyRowChanged(
+  sessionId: string,
+  workspace: string | undefined,
+  name: string,
+): void {
+  notifyBinding({
+    kind: 'row',
+    sessionId,
+    ...(workspace === undefined ? {} : { workspace }),
+    name,
+  })
 }
 
 /**
@@ -1888,6 +1935,19 @@ export function rememberObservedVersion(
   observedVersions.set(address, version)
   if (remembered === undefined) return 'first'
   return remembered === version ? 'continued' : 'changed'
+}
+
+/** Forget one observed resource version when its observation is lost. */
+export function forgetObservedVersion(address: string): void {
+  observedVersions.delete(address)
+}
+
+/**
+ * Whether every watched address currently has a live remembered version, so
+ * a visible return needs no source recheck.
+ */
+export function observationContinuous(addresses: readonly string[]): boolean {
+  return addresses.length > 0 && addresses.every((address) => observedVersions.has(address))
 }
 
 /** One page-memory key: workspace, view, item and family. */
@@ -2333,7 +2393,7 @@ function changePartPath(
   sessionId: string,
   name: string,
   archived: boolean,
-  part: 'bodies' | 'deltas' | 'tasks' | 'commit',
+  part: 'bodies' | 'deltas' | 'tasks' | 'commit' | 'progress',
 ): string {
   return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
     archived ? '&archived=1' : ''
@@ -2448,6 +2508,45 @@ export async function requestChangeCommit(
       const version = integer(body.version)
       return {
         value: commit,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read one change's Active CLI progress after its known text has painted. */
+export async function requestChangeProgress(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<PartRead<ChangeCliProgress>> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'progress'),
+    'The OpenSpec change progress request failed',
+    'The OpenSpec change progress response was not understood.',
+    (body) => {
+      if (!isRecord(body.progress)) return undefined
+      const progress = body.progress
+      if (typeof progress.status !== 'string') return undefined
+      const completedTasks = integer(progress.completedTasks)
+      const totalTasks = integer(progress.totalTasks)
+      if (completedTasks === undefined || totalTasks === undefined) return undefined
+      const phase = decodePhase(progress.phase)
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        value: {
+          status: progress.status,
+          completedTasks,
+          totalTasks,
+          ...(phase === undefined ? {} : { phase }),
+        },
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
