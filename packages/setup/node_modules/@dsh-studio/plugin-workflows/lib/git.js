@@ -205,3 +205,182 @@ export async function worktreeDigest(cwd, runGit, signal) {
     }
     return hashParts(parts);
 }
+/** A commit id in either the SHA-1 or the SHA-256 object format. */
+export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+/** Resolve one non-empty reference to its commit id; undefined when unreadable. */
+export async function resolveCommit(cwd, ref, runGit, signal) {
+    if (ref.trim() === '')
+        return undefined;
+    try {
+        const raw = (await runGit(['rev-parse', '--verify', `${ref}^{commit}`], cwd, signal))
+            .toString('utf8')
+            .trim();
+        return COMMIT_ID.test(raw) ? raw : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** One commit's parents and tree; undefined when the commit cannot be read. */
+export async function commitIdentity(cwd, commit, runGit, signal) {
+    if (!COMMIT_ID.test(commit))
+        return undefined;
+    try {
+        const raw = (await runGit(['cat-file', 'commit', commit], cwd, signal)).toString('utf8');
+        const header = raw.slice(0, raw.indexOf('\n\n') < 0 ? raw.length : raw.indexOf('\n\n'));
+        const parents = [];
+        let tree;
+        for (const line of header.split('\n')) {
+            if (line.startsWith('tree '))
+                tree = line.slice('tree '.length).trim();
+            if (line.startsWith('parent '))
+                parents.push(line.slice('parent '.length).trim());
+        }
+        if (tree === undefined || !COMMIT_ID.test(tree))
+            return undefined;
+        return { id: commit, parents, tree };
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Whether `ancestor` is contained in `descendant`'s history. False for a proven
+ * non-ancestor; undefined when git cannot decide (missing objects, bad refs).
+ */
+export async function isAncestor(cwd, ancestor, descendant, runGit, signal) {
+    if (!COMMIT_ID.test(ancestor) || !COMMIT_ID.test(descendant))
+        return undefined;
+    try {
+        await runGit(['merge-base', '--is-ancestor', ancestor, descendant], cwd, signal);
+        return true;
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // `merge-base --is-ancestor` exits 1 for the ordinary "not an ancestor"
+        // answer; any other failure is an unreadable comparison.
+        return /exit 1\b/u.test(message) ? false : undefined;
+    }
+}
+/** The paths Git reports as unmerged in the index; undefined when unreadable. */
+export async function unmergedPaths(cwd, runGit, signal) {
+    let raw;
+    try {
+        raw = await runGit(['ls-files', '-u', '-z'], cwd, signal);
+    }
+    catch {
+        return undefined;
+    }
+    const paths = new Set();
+    for (const record of raw.toString('utf8').split('\0')) {
+        const tab = record.indexOf('\t');
+        if (tab !== -1)
+            paths.add(record.slice(tab + 1));
+    }
+    return [...paths];
+}
+/**
+ * The tree Git produces by merging `left` and `right` automatically. Undefined
+ * when the automatic merge conflicts or cannot be computed: the caller refuses
+ * rather than reading a partial result.
+ */
+export async function automaticMergeTree(cwd, left, right, runGit, signal) {
+    if (!COMMIT_ID.test(left) || !COMMIT_ID.test(right))
+        return undefined;
+    try {
+        const raw = (await runGit(['merge-tree', '--write-tree', left, right], cwd, signal))
+            .toString('utf8')
+            .trim();
+        const tree = raw.split(/\s+/u)[0] ?? '';
+        return COMMIT_ID.test(tree) ? tree : undefined;
+    }
+    catch {
+        // A conflict exits non-zero; so does a pair Git cannot merge at all.
+        return undefined;
+    }
+}
+/** The committed changes between two commits, without rename detection. */
+export async function commitChanges(cwd, from, to, runGit, signal) {
+    if (!COMMIT_ID.test(from) || !COMMIT_ID.test(to))
+        return undefined;
+    let raw;
+    try {
+        // Rename detection is off deliberately: the archive move must be visible as
+        // a deletion plus an addition so its content can be compared path by path.
+        raw = await runGit(['diff', '--name-status', '-z', '--no-renames', from, to], cwd, signal);
+    }
+    catch {
+        return undefined;
+    }
+    const tokens = raw.toString('utf8').split('\0');
+    const changes = [];
+    for (let index = 0; index < tokens.length; index += 1) {
+        const status = tokens[index] ?? '';
+        if (status === '')
+            continue;
+        const path = tokens[index + 1] ?? '';
+        if (path === '')
+            return undefined;
+        changes.push({ status: status[0] ?? '', path });
+        index += 1;
+    }
+    return changes;
+}
+/** The regular blobs under an optional pathspec in one commit's tree. */
+export async function treeBlobs(cwd, commit, pathspec, runGit, signal) {
+    if (!COMMIT_ID.test(commit))
+        return undefined;
+    if (pathspec.some((path) => path === '' || path.startsWith('-') || path.includes('\0'))) {
+        return undefined;
+    }
+    let raw;
+    try {
+        raw = await runGit(['ls-tree', '-r', '-z', '--full-tree', commit, '--', ...pathspec], cwd, signal);
+    }
+    catch {
+        return undefined;
+    }
+    const blobs = [];
+    for (const record of raw.toString('utf8').split('\0')) {
+        if (record === '')
+            continue;
+        const tab = record.indexOf('\t');
+        if (tab === -1)
+            continue;
+        const meta = record.slice(0, tab).split(' ');
+        // A symlink is not regular file content; the digest walk skips it too.
+        if (meta[1] !== 'blob' || meta[0] === '120000')
+            continue;
+        const blob = meta[2] ?? '';
+        if (!COMMIT_ID.test(blob))
+            return undefined;
+        blobs.push({ path: record.slice(tab + 1), blob });
+    }
+    return blobs;
+}
+/** The bytes of one blob; undefined when it cannot be read. */
+export async function readBlob(cwd, blob, runGit, signal) {
+    try {
+        return await runGit(['cat-file', 'blob', blob], cwd, signal);
+    }
+    catch {
+        return undefined;
+    }
+}
+/** The first-parent commits from `from` (exclusive) to `to` (inclusive). */
+export async function firstParentCommits(cwd, from, to, runGit, signal) {
+    if (!COMMIT_ID.test(from) || !COMMIT_ID.test(to))
+        return undefined;
+    try {
+        const raw = (await runGit(['rev-list', '--first-parent', '--reverse', `${from}..${to}`], cwd, signal))
+            .toString('utf8')
+            .trim();
+        if (raw === '')
+            return [];
+        const ids = raw.split('\n').map((line) => line.trim());
+        return ids.every((id) => COMMIT_ID.test(id)) ? ids : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}

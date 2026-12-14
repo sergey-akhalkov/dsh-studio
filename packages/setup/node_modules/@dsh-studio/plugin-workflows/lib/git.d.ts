@@ -31,3 +31,46 @@ export declare function implementationFingerprint(cwd: string, runGit: GitRunner
  * engine's own `.dsh` and `.tmp` state. Undefined when git cannot read the tree.
  */
 export declare function worktreeDigest(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/** A commit id in either the SHA-1 or the SHA-256 object format. */
+export declare const COMMIT_ID: RegExp;
+/** One commit's identity: its parent ids and its tree id. */
+export interface CommitIdentity {
+    readonly id: string;
+    readonly parents: readonly string[];
+    readonly tree: string;
+}
+/** Resolve one non-empty reference to its commit id; undefined when unreadable. */
+export declare function resolveCommit(cwd: string, ref: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/** One commit's parents and tree; undefined when the commit cannot be read. */
+export declare function commitIdentity(cwd: string, commit: string, runGit: GitRunner, signal?: AbortSignal): Promise<CommitIdentity | undefined>;
+/**
+ * Whether `ancestor` is contained in `descendant`'s history. False for a proven
+ * non-ancestor; undefined when git cannot decide (missing objects, bad refs).
+ */
+export declare function isAncestor(cwd: string, ancestor: string, descendant: string, runGit: GitRunner, signal?: AbortSignal): Promise<boolean | undefined>;
+/** The paths Git reports as unmerged in the index; undefined when unreadable. */
+export declare function unmergedPaths(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string[] | undefined>;
+/**
+ * The tree Git produces by merging `left` and `right` automatically. Undefined
+ * when the automatic merge conflicts or cannot be computed: the caller refuses
+ * rather than reading a partial result.
+ */
+export declare function automaticMergeTree(cwd: string, left: string, right: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/** One changed path between two commits: its status letter and path. */
+export interface CommitChange {
+    readonly status: string;
+    readonly path: string;
+}
+/** The committed changes between two commits, without rename detection. */
+export declare function commitChanges(cwd: string, from: string, to: string, runGit: GitRunner, signal?: AbortSignal): Promise<CommitChange[] | undefined>;
+/** One path's blob id in a commit's tree. */
+export interface TreeBlob {
+    readonly path: string;
+    readonly blob: string;
+}
+/** The regular blobs under an optional pathspec in one commit's tree. */
+export declare function treeBlobs(cwd: string, commit: string, pathspec: readonly string[], runGit: GitRunner, signal?: AbortSignal): Promise<TreeBlob[] | undefined>;
+/** The bytes of one blob; undefined when it cannot be read. */
+export declare function readBlob(cwd: string, blob: string, runGit: GitRunner, signal?: AbortSignal): Promise<Buffer | undefined>;
+/** The first-parent commits from `from` (exclusive) to `to` (inclusive). */
+export declare function firstParentCommits(cwd: string, from: string, to: string, runGit: GitRunner, signal?: AbortSignal): Promise<string[] | undefined>;

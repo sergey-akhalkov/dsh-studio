@@ -2,7 +2,7 @@
   "v": 1,
   "id": "integration-review",
   "name": "Integration review",
-  "description": "Run the whole-worktree integration review once the change's task list is complete; a required review that iterates until a current PASS.",
+  "description": "Run the whole-worktree integration review once the assembled change is ready for integration; a required review that iterates until a current PASS.",
   "version": 1,
   "trigger": {
     "kind": "turn.stopping",
@@ -10,7 +10,7 @@
     "mode": "active",
     "dedupe": "turn",
     "condition": {
-      "and": [{ "var": "session.involved" }, { "var": "session.completed" }]
+      "and": [{ "var": "session.involved" }, { "var": "change.integration.ready" }]
     }
   },
   "settings": {

@@ -16,6 +16,8 @@ const STATIC_PATHS: ReadonlySet<string> = new Set([
   'event.command',
   'event.path',
   'change.name',
+  'change.integration',
+  'change.integration.ready',
   'change.tasks',
   'change.tasks.checked',
   'change.tasks.unchecked',

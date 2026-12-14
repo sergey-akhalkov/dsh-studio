@@ -29,6 +29,10 @@ export interface ConditionContext {
     readonly event: ConditionEvent;
     readonly change: {
         readonly name: string;
+        /** The shared integration-readiness decision; absent when not evaluated. */
+        readonly integration?: {
+            readonly ready: boolean;
+        };
         readonly tasks: {
             readonly checked: readonly string[];
             readonly unchecked: readonly string[];
@@ -70,6 +74,12 @@ export interface ConditionContextInput {
     readonly changedSpec?: boolean;
     /** Whether this turn completed the tracked work. */
     readonly completed?: boolean;
+    /**
+     * The shared integration-readiness decision the host evaluated for this
+     * change. Absent means the readiness was not established, so an integration
+     * condition never fires from an unchecked default.
+     */
+    readonly integrationReady?: boolean;
 }
 /** Build the one bounded context every condition for this event evaluates over. */
 export declare function buildConditionContext(input: ConditionContextInput): Promise<ConditionContext>;

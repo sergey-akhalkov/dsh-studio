@@ -134,6 +134,36 @@ describe('condition schema', () => {
 })
 
 describe('condition context', () => {
+  it('carries the integration readiness the host evaluated', async () => {
+    const root = await workspace()
+    const ready = await buildConditionContext({
+      workspace: root,
+      change: 'auth',
+      event: { kind: 'turn.stopping' },
+      integrationReady: true,
+    })
+    expect(ready.change.integration).toEqual({ ready: true })
+    expect(evaluateCondition({ var: 'change.integration.ready' }, ready)).toBe(true)
+    const notReady = await buildConditionContext({
+      workspace: root,
+      change: 'auth',
+      event: { kind: 'turn.stopping' },
+      integrationReady: false,
+    })
+    expect(notReady.change.integration).toEqual({ ready: false })
+    expect(evaluateCondition({ var: 'change.integration.ready' }, notReady)).toBe(false)
+    // A context built without the decision never reports readiness.
+    const absent = await buildConditionContext({
+      workspace: root,
+      change: 'auth',
+      event: { kind: 'turn.stopping' },
+    })
+    expect(absent.change.integration).toBeUndefined()
+    expect(evaluateCondition({ var: 'change.integration.ready' }, absent)).toBe(false)
+    // The completion value keeps its existing meaning for other definitions.
+    expect(absent.session.completed).toBe(false)
+  })
+
   it('carries the tasks, lanes, records, digests, and session involvement', async () => {
     const root = await workspace()
     const digest = await currentSpecDigest(root, 'auth')
@@ -281,12 +311,19 @@ describe('condition schema completeness', () => {
         and: [
           { '==': [{ var: 'records.spec.pass' }, true] },
           { '==': [{ var: 'records.tasks.0123456789abcdef.verdict' }, 'PASS'] },
+          { '==': [{ var: 'change.integration.ready' }, true] },
           { '==': [{ var: 'change.lanes.0.title' }, 'x'] },
           { '==': [{ var: 'digests.worktree' }, 'a'] },
           { missing: ['records.spec.digest'] },
         ],
       }),
     ).not.toThrow()
+  })
+
+  it('refuses an unknown field below the integration readiness value', () => {
+    expect(() =>
+      validateCondition({ '==': [{ var: 'change.integration.state' }, 'ready'] }),
+    ).toThrow(/unknown context field/u)
   })
 })
 

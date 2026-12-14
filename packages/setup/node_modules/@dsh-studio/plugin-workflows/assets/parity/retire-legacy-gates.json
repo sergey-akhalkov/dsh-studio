@@ -1,13 +1,13 @@
 {
   "v": 1,
   "change": "retire-legacy-gates",
-  "at": "2026-12-05T13:41:12.730Z",
+  "at": "2026-12-14T00:47:36.062Z",
   "baseline": "794e2efcc17c963f692a7c9d188789917b47593b1737af10a9617a1cf1d8586e",
   "templates": {
     "retro": "sha256-e4df72e46947fb54cad338495b65489155da181bb77130158360ae549e1a8566",
     "spec-review": "sha256-74d2276b44aff9c1b1005e6ac2256094c265edddf352d40105221d2c94491c0d",
     "task-review": "sha256-32bf4b008e896dea05fd9417bb6c78fa23f6e1713988bf4600a007721ac369bc",
-    "integration-review": "sha256-788b3193841a43a595ea351c9db84d00639a8f45e2824ffd83e79e68655198cb",
+    "integration-review": "sha256-ccd4d4b0ab3ee7da403ac724d2907cf70abca66bb32a0896e88c4822cdc75c59",
     "verify": "sha256-aa4d7cc8b135703effc0c24b80fb0da2b122097c38482f95ca1411fe6a52012c"
   },
   "settings": {

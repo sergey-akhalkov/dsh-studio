@@ -6,6 +6,7 @@ import { parseDocument } from 'yaml';
 import { CHANGE_NAME, parseOpenspecCommand } from './command-parse.js';
 import { globMatches } from './evaluate.js';
 import { isInside } from './fs-change.js';
+import { COMMIT_ID, commitChanges, ignoredForDigest, isAncestor, resolveCommit, } from './git.js';
 import { bindingAcceptsProvider, readPortableApproval, reviewerBinding, taskReviewCoverage, } from './parity.js';
 import { checkpointRecordError, localRecordError, portableRecordError } from './projection.js';
 import { containsHarnessState, reviewInputTree, scopedReviewTree } from './review-snapshot.js';
@@ -517,6 +518,77 @@ export async function scopedCurrentWorktreeDigest(workspace, change, specDigest,
     const tree = await scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, runGit, AbortSignal.timeout(60_000)).catch(() => undefined);
     return tree === undefined ? undefined : reviewDigest({ scope: 'whole', specDigest, tree });
 }
+/**
+ * Whether one repository-relative path is inside a reviewed owned surface.
+ * Mirrors the digest scoping in review-snapshot.ts so the committed comparison
+ * and the worktree digest cover the same files.
+ */
+function ownedPathMatches(path, owned) {
+    const escapeRegex = (text) => text.replace(/[.+^${}()|[\]\\]/gu, '\\$&');
+    return owned.some((raw) => {
+        const pattern = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+        if (pattern === '')
+            return false;
+        const regexText = pattern
+            .split('/')
+            .map((segment) => segment === '**'
+            ? '.*'
+            : segment
+                .split('*')
+                .map((part) => escapeRegex(part))
+                .join('[^/]*'))
+            .join('/');
+        return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path);
+    });
+}
+/**
+ * The committed-input check for an integration record that names its reviewed
+ * revision. The reviewed commit must be contained in the current branch, and no
+ * reviewed implementation path may have changed since it. A worktree that
+ * merely matches the record cannot authorize a different committed tree.
+ */
+export async function reviewedRevisionError(input) {
+    if (typeof input.reviewedHead !== 'string' || !COMMIT_ID.test(input.reviewedHead)) {
+        return 'field "reviewedHead" must be a commit id';
+    }
+    if (input.runGit === undefined) {
+        return 'the reviewed revision needs the host git runner; the record cannot be verified here';
+    }
+    const head = await resolveCommit(input.workspace, 'HEAD', input.runGit);
+    if (head === undefined)
+        return 'the current branch head cannot be read';
+    const ancestor = await isAncestor(input.workspace, input.reviewedHead, head, input.runGit);
+    if (ancestor === undefined) {
+        return 'the reviewed revision cannot be compared with the current branch';
+    }
+    if (!ancestor)
+        return 'the reviewed revision is not contained in the current branch';
+    const changes = await commitChanges(input.workspace, input.reviewedHead, head, input.runGit);
+    if (changes === undefined)
+        return 'the changes since the reviewed revision cannot be read';
+    const changeDirectory = `openspec/changes/${input.change}`;
+    let owned;
+    if (typeof input.record.scopeDigest === 'string') {
+        const plan = await readWorkspaceFile(input.workspace, `${changeDirectory}/tasks.md`);
+        if (plan === undefined) {
+            return 'the plan needed to scope the reviewed revision cannot be read';
+        }
+        owned = reviewOwnedPaths(plan.text, {});
+    }
+    const changed = changes
+        .map((entry) => entry.path)
+        .filter((path) => {
+        if (ignoredForDigest(path))
+            return false;
+        // The change artifacts have their own normalized digest comparison.
+        if (path === changeDirectory || path.startsWith(`${changeDirectory}/`))
+            return false;
+        return owned === undefined ? true : ownedPathMatches(path, owned);
+    });
+    return changed.length === 0
+        ? undefined
+        : `the reviewed implementation changed after the PASS: ${changed.slice(0, 3).join(', ')}`;
+}
 function mismatch(detail, path, item) {
     return failure('record-mismatch', detail, path, item);
 }
@@ -745,6 +817,19 @@ async function recordCheck(evidence, context, item) {
                     ? 'the whole-worktree record is stale for the current worktree or change artifacts'
                     : 'the whole-spec record is stale for the current change artifacts', path.text, item);
             }
+        }
+        // A record that names its reviewed revision must be backed by the branch's
+        // committed inputs, not only by a matching worktree.
+        if (worktreeBound && record.reviewedHead !== undefined) {
+            const reviewed = await reviewedRevisionError({
+                workspace: context.workspace,
+                change: change.text,
+                reviewedHead: record.reviewedHead,
+                record,
+                ...(context.runGit === undefined ? {} : { runGit: context.runGit }),
+            });
+            if (reviewed !== undefined)
+                return mismatch(reviewed, path.text, item);
         }
     }
     else if (evidence.digest !== undefined && record.digest !== evidence.digest) {

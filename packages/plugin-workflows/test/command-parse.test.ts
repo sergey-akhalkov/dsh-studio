@@ -6,6 +6,7 @@ import {
   matchPathTemplate,
   normalizeCommand,
   parseArchiveCommand,
+  parseMergeCommand,
   parseOpenspecCommand,
 } from '../src/host/command-parse.ts'
 
@@ -560,5 +561,92 @@ describe('content-agnostic trigger matching', () => {
     ).toEqual({
       capture: 'auth',
     })
+  })
+})
+
+describe('managed merge command parser', () => {
+  const context = { branch: 'chg/auth', base: 'main' }
+
+  it('distinguishes lane assembly, a base update, and the change merge', () => {
+    expect(parseMergeCommand('git merge lane/rcbm', context)).toEqual({
+      kind: 'managed-merge',
+      merge: 'lane-assembly',
+      source: 'lane/rcbm',
+      noFf: false,
+    })
+    expect(parseMergeCommand('git merge main', context)).toEqual({
+      kind: 'managed-merge',
+      merge: 'base-update',
+      source: 'main',
+      noFf: false,
+    })
+    expect(parseMergeCommand('git merge origin/main', context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'base-update',
+    })
+    expect(parseMergeCommand('git merge chg/auth', context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'change-merge',
+    })
+    expect(parseMergeCommand('git merge --no-ff -m "merge auth" lane/rcbm', context)).toMatchObject(
+      {
+        kind: 'managed-merge',
+        merge: 'lane-assembly',
+        noFf: true,
+      },
+    )
+    expect(parseMergeCommand('git merge "main"', context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'base-update',
+    })
+  })
+
+  it('recognizes the conflict recovery controls alone', () => {
+    expect(parseMergeCommand('git merge --abort', context)).toEqual({
+      kind: 'merge-control',
+      action: 'abort',
+    })
+    expect(parseMergeCommand('git merge --continue', context)).toEqual({
+      kind: 'merge-control',
+      action: 'continue',
+    })
+    expect(parseMergeCommand('git merge --abort main', context)).toMatchObject({
+      kind: 'merge-unsafe',
+    })
+  })
+
+  it('refuses ambiguous or unsafe managed merges', () => {
+    for (const command of [
+      'git merge',
+      'git merge main lane/rcbm',
+      'git merge feature',
+      'git merge --squash main',
+      'git merge --no-commit main',
+      'git merge -s ours main',
+      'git merge --ff-only main',
+      'git merge ../main',
+      'git merge main..lane/x',
+      'git merge main && rm -rf openspec',
+      'git merge main; echo done',
+      'git merge $(whoami)',
+      'git -C . merge main',
+      'git --git-dir .git merge main',
+    ]) {
+      expect(parseMergeCommand(command, context), command).toMatchObject({ kind: 'merge-unsafe' })
+    }
+  })
+
+  it('leaves unrelated Git commands and literal prose arguments untouched', () => {
+    for (const command of [
+      'git status',
+      'git commit -m "merge main"',
+      'git log --grep merge',
+      'git checkout main',
+      'echo "git merge main"',
+      'pwsh -c "git merge main"',
+      '',
+    ]) {
+      expect(parseMergeCommand(command, context), command).toBeUndefined()
+    }
   })
 })

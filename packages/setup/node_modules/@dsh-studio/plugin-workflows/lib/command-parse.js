@@ -466,3 +466,131 @@ export function isNonArchiveOpenSpecCommand(command) {
         return false;
     return NON_ARCHIVE_SUBCOMMANDS.has((tokens[index + 1] ?? '').toLowerCase());
 }
+/** A bounded, validated Git reference token; never a path, revision expression, or flag. */
+function safeMergeRef(token) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(token))
+        return false;
+    if (token.includes('..') || token.includes('//'))
+        return false;
+    if (token.endsWith('/') || token.endsWith('.') || token.endsWith('.lock'))
+        return false;
+    return true;
+}
+/** The ref a short branch form may also be written as. */
+function sameRef(source, wanted) {
+    if (wanted === undefined)
+        return false;
+    return source === wanted || source === `refs/heads/${wanted}` || source === `heads/${wanted}`;
+}
+/**
+ * Recognize one bounded `git merge` command for a managed change integration.
+ * The result distinguishes the lane assembly into the change branch, the base
+ * update of that branch, and the final change-to-target merge. A merge-shaped
+ * command whose source or options cannot be classified safely is `merge-unsafe`
+ * so the caller can refuse it before execution; anything that is not a merge of
+ * one known ref is left untouched.
+ */
+export function parseMergeCommand(command, context = {}) {
+    const trimmed = command.trim();
+    if (trimmed === '')
+        return undefined;
+    // A compound command or a substitution can hide a second mutation; a merge
+    // behind one is never a managed merge.
+    if (isCompound(trimmed)) {
+        const tokens = tokenize(trimmed);
+        const git = (tokens?.[0] ?? '').toLowerCase().replace(/\.exe$/u, '') === 'git';
+        const hidesMerge = git &&
+            ((tokens?.[1] ?? '').toLowerCase() === 'merge' ||
+                ['-c', '--git-dir', '--work-tree', '-C'].includes((tokens?.[1] ?? '').toLowerCase()));
+        return hidesMerge
+            ? { kind: 'merge-unsafe', detail: 'the command is compound or carries a shell control' }
+            : undefined;
+    }
+    const tokens = tokenize(trimmed);
+    if (tokens === undefined)
+        return undefined;
+    const name = (tokens[0] ?? '').toLowerCase().replace(/\.exe$/u, '');
+    if (name !== 'git')
+        return undefined;
+    if (tokens[1] !== 'merge') {
+        // `git -C <path> merge …` names a managed merge behind a Git directory
+        // option; it cannot be verified against this workspace.
+        const global = tokens[1]?.toLowerCase();
+        const hidesMerge = global !== undefined &&
+            (global === '-c' || global === '--git-dir' || global === '--work-tree' || global === '-C') &&
+            tokens.slice(2).some((token) => token.toLowerCase() === 'merge');
+        return hidesMerge
+            ? {
+                kind: 'merge-unsafe',
+                detail: 'a merge behind a Git directory or work-tree option cannot be verified',
+            }
+            : undefined;
+    }
+    let source;
+    let noFf = false;
+    let control;
+    for (let index = 2; index < tokens.length; index += 1) {
+        const token = tokens[index] ?? '';
+        if (token === '--abort' || token === '--continue') {
+            if (tokens.length !== 3) {
+                return { kind: 'merge-unsafe', detail: `"${token}" must stand alone` };
+            }
+            control = token === '--abort' ? 'abort' : 'continue';
+            continue;
+        }
+        if (token === '--no-ff') {
+            noFf = true;
+            continue;
+        }
+        if (token === '--no-edit' ||
+            token === '--edit' ||
+            token === '--no-verify' ||
+            token === '--ff') {
+            continue;
+        }
+        if (token === '-m' || token === '--message') {
+            // The message is one quoted token; an unquoted multi-word message is
+            // decomposed by the tokenizer and reads as extra refs, which is refused.
+            if (tokens[index + 1] === undefined) {
+                return { kind: 'merge-unsafe', detail: 'the merge message is missing' };
+            }
+            index += 1;
+            continue;
+        }
+        if (token.startsWith('-')) {
+            return {
+                kind: 'merge-unsafe',
+                detail: `the merge option "${token}" is not a plain managed merge`,
+            };
+        }
+        if (source !== undefined) {
+            return { kind: 'merge-unsafe', detail: 'the merge names more than one source' };
+        }
+        source = token;
+    }
+    if (control !== undefined)
+        return { kind: 'merge-control', action: control };
+    if (source === undefined) {
+        return { kind: 'merge-unsafe', detail: 'the merge names no source reference' };
+    }
+    if (!safeMergeRef(source)) {
+        return {
+            kind: 'merge-unsafe',
+            detail: `the merge source "${source}" is not a bounded reference`,
+        };
+    }
+    if (sameRef(source, context.branch)) {
+        return { kind: 'managed-merge', merge: 'change-merge', source, noFf };
+    }
+    if (sameRef(source, context.base) ||
+        (context.base !== undefined && source === `origin/${context.base}`)) {
+        return { kind: 'managed-merge', merge: 'base-update', source, noFf };
+    }
+    if (/^lane\//u.test(source)) {
+        return { kind: 'managed-merge', merge: 'lane-assembly', source, noFf };
+    }
+    return {
+        kind: 'merge-unsafe',
+        detail: `the merge source "${source}" is neither the change branch, the base, nor a lane branch`,
+    };
+}

@@ -1,5 +1,5 @@
 import type { Evidence } from './definitions.js';
-import type { GitRunner } from './git.js';
+import { type GitRunner } from './git.js';
 import type { RunEvidence } from './runs.js';
 /**
  * The evidence verifier. It is a pure-ish function over the workspace and the
@@ -160,6 +160,19 @@ export declare function reviewDigest(input: {
 }): string;
 /** The scoped whole-worktree digest a scoped integration record binds. */
 export declare function scopedCurrentWorktreeDigest(workspace: string, change: string, specDigest: string | undefined, runGit: GitRunner): Promise<string | undefined>;
+/**
+ * The committed-input check for an integration record that names its reviewed
+ * revision. The reviewed commit must be contained in the current branch, and no
+ * reviewed implementation path may have changed since it. A worktree that
+ * merely matches the record cannot authorize a different committed tree.
+ */
+export declare function reviewedRevisionError(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly reviewedHead: unknown;
+    readonly record: Readonly<Record<string, unknown>>;
+    readonly runGit?: GitRunner;
+}): Promise<string | undefined>;
 /** The logical `shell` tool maps to the host's registered foreground shell. */
 export declare function hostToolName(name: string): string;
 /** Whether an observed tool is the declared tool; `shell` matches the host shell. */
