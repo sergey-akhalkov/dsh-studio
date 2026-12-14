@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   checkBundleSelection,
+  checkOwnerDependenciesPreserved,
   checkOwnerRowsPreserved,
   checkSetupDefaults,
   checkSetupRows,
@@ -25,6 +26,7 @@ import {
   RETIRED_OWNER_ROWS,
   readBundles,
   retainedArchivePaths,
+  retiredOwnerRowsForProfile,
   retiredOwnerRowsNotice,
 } from '../lib/dogfood.ts'
 import { rootDir } from '../lib/workspace.ts'
@@ -516,6 +518,152 @@ describe.skipIf(process.platform !== 'win32')('dogfood caller retired log', () =
       rmSync(home, { recursive: true, force: true })
     }
   }, 120_000)
+
+  it('does not report an active standalone Nuphus guidance row as retired', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dogfood-standalone-log-'))
+    try {
+      const profile = join(home, 'profiles', 'standalone-copy')
+      mkdirSync(profile, { recursive: true })
+      writeFileSync(
+        join(profile, 'package.json'),
+        `${JSON.stringify({
+          name: 'owner-copy-test',
+          dependencies: { '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2' },
+          dsh: { profile: { bundles: ['@dsh-studio/plugin-nuphus-mcp'] } },
+        })}\n`,
+      )
+      writeFileSync(
+        join(profile, 'cordis.patch.yml'),
+        '- id: dsh-studio-nuphus-guidance\n  config:\n    alwaysOn: false\n',
+      )
+      const stub = join(home, 'dsh-stub.cmd')
+      writeFileSync(stub, '@exit /b 1\r\n')
+      const result = spawnSync(process.execPath, [join(rootDir, 'scripts', 'dogfood.ts')], {
+        cwd: rootDir,
+        env: {
+          ...process.env,
+          DSH_HOME: home,
+          DSH_PROFILE: 'standalone-copy',
+          DSH_CLI: stub,
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+      })
+      const output = `${result.stdout}\n${result.stderr}`
+      expect(output).not.toContain('retired owner rows in the owner patch')
+      expect(output).not.toContain('dsh-studio-nuphus-guidance')
+      const snapshot = /owner profile snapshot (\.tmp\/dogfood-snapshot-[^\s]+)/u.exec(output)?.[1]
+      if (snapshot !== undefined) rmSync(join(rootDir, snapshot), { recursive: true, force: true })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 120_000)
+})
+
+describe('independently selected standalone Nuphus profile', () => {
+  const packageName = '@dsh-studio/plugin-nuphus-mcp'
+  const rowId = 'dsh-studio-nuphus-guidance'
+  const standaloneRow = [
+    `- id: ${rowId}`,
+    `  name: '${packageName}'`,
+    '  config:',
+    '    alwaysOn: false',
+    '    ownerMarker: keep-custom-guidance',
+  ].join('\n')
+  const ownerManifest = {
+    dependencies: {
+      [packageName]: '7.0.0-rc2',
+      'huashu-design': 'github:example/huashu#937',
+    },
+    dsh: {
+      profile: {
+        bundles: [
+          '@deepseek-ai/dsh-base',
+          '@deepseek-ai/dsh-web-app',
+          packageName,
+          'huashu-design',
+        ],
+      },
+    },
+  }
+  const installedManifest = {
+    dependencies: {
+      ...ownerManifest.dependencies,
+      '@dsh-studio/setup': 'github:example/setup#abc&path:/packages/setup',
+    },
+    dsh: {
+      profile: {
+        bundles: [...ownerManifest.dsh.profile.bundles, '@dsh-studio/setup'],
+      },
+    },
+  }
+
+  it('keeps the active standalone row out of retirement while the package is selected', () => {
+    const retired = retiredOwnerRowsForProfile(ownerManifest)
+    expect(retired.has(rowId)).toBe(false)
+    expect(retired.has('dsh-setup-nuphus-guidance')).toBe(true)
+    expect(retiredOwnerRowsNotice([rowId, 'dsh-setup-nuphus-guidance'], retired)).toEqual({
+      rows: ['dsh-setup-nuphus-guidance'],
+    })
+    expect(retiredOwnerRowsForProfile({ dsh: { profile: { bundles: [] } } }).has(rowId)).toBe(true)
+  })
+
+  it('preserves the dependency, bundle selection, row, and owner config after installation', () => {
+    const retired = retiredOwnerRowsForProfile(ownerManifest)
+    expect(legacyBundles(ownerManifest)).toEqual([])
+    expect(
+      checkBundleSelection(readBundles(ownerManifest), readBundles(installedManifest), []),
+    ).toEqual([])
+    expect(
+      checkOwnerDependenciesPreserved(ownerManifest, installedManifest, ['huashu-design']),
+    ).toEqual([])
+    expect(
+      checkOwnerRowsPreserved(
+        [rowId],
+        standaloneRow,
+        standaloneRow,
+        new Set(),
+        retired,
+        new Set([rowId]),
+      ),
+    ).toEqual([])
+  })
+
+  it('rejects loss of the standalone row, owner config, dependency, or selection', () => {
+    const retired = retiredOwnerRowsForProfile(ownerManifest)
+    expect(
+      checkOwnerRowsPreserved([rowId], standaloneRow, '', new Set(), retired, new Set([rowId])),
+    ).toEqual([`owner row "${rowId}" disappeared after installation`])
+    expect(
+      checkOwnerRowsPreserved(
+        [rowId],
+        standaloneRow,
+        standaloneRow.replace('alwaysOn: false', 'alwaysOn: true'),
+        new Set(),
+        retired,
+        new Set([rowId]),
+      ),
+    ).toEqual([`owner row "${rowId}" changed after installation`])
+    const withoutDependency = {
+      ...installedManifest,
+      dependencies: {
+        'huashu-design': 'github:example/huashu#937',
+        '@dsh-studio/setup': installedManifest.dependencies['@dsh-studio/setup'],
+      },
+    }
+    expect(
+      checkOwnerDependenciesPreserved(ownerManifest, withoutDependency, ['huashu-design']),
+    ).toContain(
+      `owner dependency "${packageName}" in dependencies changed or disappeared after installation`,
+    )
+    expect(
+      checkBundleSelection(
+        readBundles(ownerManifest),
+        ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'huashu-design', '@dsh-studio/setup'],
+        [],
+      ),
+    ).toContain(`bundle "${packageName}" was removed or reordered`)
+  })
 })
 
 describe('legacyBundles', () => {
