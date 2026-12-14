@@ -1652,3 +1652,26 @@ job adopted that journal so a lost lock, an old PASS without coverage, an unavai
 and a refused receipt all stop publication; the retro publisher saves its validated plan before every
 repeated external check. Remaining and recorded: issue 62 (seven P0 in the dependency Host tool),
 two `implementation.ts` paths that still read the lock by run id alone, and the two P1 in issue 61.
+The parallel pass ended with the gate green and the automation class still open. Final state on `fab9cc403`:
+`pnpm validate`, `validate:composition` and `validate:installer` all exit zero. Closed and verified
+during the pass: issues 58, 59 and 60; section 2 of the issue publisher at `PASS`; the journal from
+task 16.1 implemented, reviewed, hardened and adopted by the implementation job and by the dependency
+tool, which closed three of the four section 8 P0 and all four section 3 P0 by mechanism rather than by
+patch.
+
+What is open, with reproductions, is one model error rather than a list of unrelated bugs. The journal,
+the implementation job and the dependency tool each key ownership on a single identifier, so a stale or
+expired owner keeps authority: an expired lease authorises work before its predecessor is reconciled, a
+renewal extends an already expired lock, a publication lets the verified revision change, and the claim
+and implementation tools still accept a run started from the main checkout because they do not check the
+automation-checkout binding that the dependency tool now does. The same shape appears in the retro
+publisher, where positions are recorded without the plan that published them and a partially observed
+window can overwrite `fullyObserved`. The lists are in issue 55's last comments, issue 61, issue 62 and
+the section 5 and 8 task-review records.
+
+The next change should separate three identities the code currently conflates: the stable event or
+request, the acquisition attempt, and the owner as `(job, runId)`. Every check then needs the current
+clock as a function, every renewal must refuse to extend an expired lease, and every dependent operation
+must re-verify binding, owner, branch and expected revision immediately before it acts. Until that lands,
+`dsh-studio-backlog` must stay disabled: these are the paths that can move the owner's checkout or
+publish an archive without a current approval.
