@@ -15,6 +15,8 @@ import { defaultGit } from '../src/host/git.ts'
 import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
   createSettledReviewCache,
+  enrichLiveReviewDiagnostics,
+  enrichSettledReviewDiagnostics,
   forgetDueReviews,
   integrationReviewEvidence,
   live,
@@ -2080,5 +2082,116 @@ describe('due review units', () => {
     }
     expect(uncoveredDueReviews([due], [live], [])).toEqual([due])
     expect(uncoveredDueReviews([due], [{ ...live, covered: ['a', 'b'] }], [])).toEqual([])
+  })
+})
+
+describe('review-cycle diagnostics projection', () => {
+  it('projects verified live and settled diagnostics and strips unverified values', async () => {
+    const phases = { requestedAt: 100, admittedAt: 150, snapshotPreparedAt: 200 }
+    const run = withStep(reviewRun({ definition: 'task-review' }), {
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      phases,
+    })
+    const [entry] = live('/workspace', source([candidate(run, { state: 'live', attempt: 1 })]))
+    expect(entry).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      durations: {
+        admission: 50,
+        snapshotPreparation: 50,
+        providerActivation: 'unknown',
+        reviewerExecution: 'unknown',
+        verdictToCoverage: 'unknown',
+        coverageToSettlement: 'unknown',
+        postVerdictCompletion: 'unknown',
+        totalCycle: 'unknown',
+      },
+    })
+    const verified = await enrichLiveReviewDiagnostics(
+      '/workspace',
+      [{ ...entry!, session: run.session, runId: run.id }],
+      shipped,
+      async (_workspace, runId) => (runId === run.id ? run : undefined),
+    )
+    expect(verified[0]).toMatchObject({ reviewMode: 'live', fallbackReason: 'scratch-ignore' })
+    const stripped = await enrichLiveReviewDiagnostics(
+      '/workspace',
+      verified,
+      shipped,
+      async () => undefined,
+    )
+    expect(stripped[0]).not.toHaveProperty('reviewMode')
+    expect(stripped[0]).not.toHaveProperty('fallbackReason')
+    expect(stripped[0]).not.toHaveProperty('durations')
+
+    const settledRun = withStep(reviewRun({ definition: 'spec-review' }), {
+      reviewMode: 'snapshot',
+      phases: { requestedAt: 100, admittedAt: 100, settledAt: 200 },
+    })
+    const settledEntry = settled(
+      '/workspace',
+      {
+        run: settledRun,
+        verdict: 'PASS',
+        findings: 0,
+        classes: [],
+        attempt: 1,
+        stepId: 'review',
+        settledAt: 200,
+      },
+      shipped,
+    )
+    expect(settledEntry).toMatchObject({
+      reviewMode: 'snapshot',
+      durations: { admission: 0, totalCycle: 100 },
+    })
+    expect(settledEntry?.durations).not.toHaveProperty('verdictToCoverage')
+  })
+
+  it('revalidates diagnostics on every read of a warm history cache', async () => {
+    const run = withStep(reviewRun({ definition: 'spec-review' }), {
+      reviewMode: 'snapshot',
+      phases: { requestedAt: 10, admittedAt: 20 },
+    })
+    const baseEntry = settled(
+      '/workspace',
+      {
+        run: withStep(run, { reviewMode: undefined, phases: undefined }),
+        verdict: 'PASS',
+        findings: 0,
+        classes: [],
+        attempt: 1,
+        stepId: 'review',
+        settledAt: 30,
+      },
+      shipped,
+    )!
+    const cache = createSettledReviewCache({
+      read: async () => [baseEntry],
+      ttlMs: 60_000,
+      now: () => 1,
+    })
+    let trusted: WorkflowRun | undefined = run
+    const lookup = async (_workspace: string, runId: string) =>
+      runId === run.id ? trusted : undefined
+    const first = await enrichSettledReviewDiagnostics(
+      '/workspace',
+      await cache.entriesFor('/workspace', shipped),
+      shipped,
+      lookup,
+    )
+    expect(first[0]).toMatchObject({ reviewMode: 'snapshot', durations: { admission: 10 } })
+    // The cache stays warm while the authenticated read refuses the modified run.
+    trusted = undefined
+    const second = await enrichSettledReviewDiagnostics(
+      '/workspace',
+      await cache.entriesFor('/workspace', shipped),
+      shipped,
+      lookup,
+    )
+    expect(second[0]).not.toHaveProperty('reviewMode')
+    expect(second[0]).not.toHaveProperty('durations')
+    expect(second[0]?.verdict).toBe('PASS')
   })
 })

@@ -163,6 +163,34 @@ export function reviewDurations(phases: ReviewPhases | undefined): ReviewDuratio
   return durations
 }
 
+/** A read-only interval value: a measured millisecond count or unknown. */
+export type ReviewDurationValue = number | 'unknown'
+export type ReviewDurationsView = { readonly [key in ReviewInterval]?: ReviewDurationValue }
+
+/**
+ * The bounded read-boundary projection of every applicable interval. Missing,
+ * non-finite, or out-of-order endpoints stay `unknown`; equal observed
+ * endpoints are a measured zero. A review without a coverage obligation has no
+ * coverage measurements.
+ */
+export function reviewDurationsView(
+  phases: ReviewPhases | undefined,
+  coverageObligation: boolean,
+): ReviewDurationsView {
+  const measured = reviewDurations(phases)
+  const view: { -readonly [key in ReviewInterval]?: ReviewDurationValue } = {}
+  for (const interval of REVIEW_INTERVALS) {
+    if (
+      !coverageObligation &&
+      (interval === 'verdictToCoverage' || interval === 'coverageToSettlement')
+    ) {
+      continue
+    }
+    view[interval] = measured[interval] ?? 'unknown'
+  }
+  return view
+}
+
 /**
  * Drop a replaced attempt's own facts. The cycle-level request and admission
  * stay, and a later confirmed activation stamps the replacement attempt.

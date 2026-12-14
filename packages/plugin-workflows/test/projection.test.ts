@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CheckpointHarness } from '../../plugin-goal-continuity/test/checkpoint-harness.ts'
+import { HostAuth } from '../src/host/host-auth.ts'
 import {
   hashSession,
   RECORDS_DIR,
@@ -12,6 +13,7 @@ import {
   sessionRuns,
   workspaceRuns,
 } from '../src/host/projection.ts'
+import { createRun, readAuthenticatedRun, writeRun } from '../src/host/runs.ts'
 
 const fixtures = fileURLToPath(new URL('./fixtures', import.meta.url))
 const TEMP_DIRECTORIES: string[] = []
@@ -411,5 +413,127 @@ describe('native review projection', () => {
     await sessionRuns(workspace, 'session-1')
     const after = await Promise.all(files.map(fileHash))
     expect(after).toEqual(before)
+  })
+})
+
+describe('authenticated review diagnostics projection', () => {
+  const KEY = 'a'.repeat(64)
+  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+
+  it('projects verified mode, category, and durations from the matching step', async () => {
+    const workspace = await tempWorkspace()
+    const base = createRun({
+      definition: 'task-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      id: 'run-latency',
+    })
+    const run = {
+      ...base,
+      steps: base.steps.map((step) =>
+        step.id === 'review'
+          ? {
+              ...step,
+              reviewMode: 'live' as const,
+              fallbackReason: 'unmerged-index',
+              phases: {
+                requestedAt: 100,
+                admittedAt: 150,
+                snapshotPreparedAt: 150,
+                activationAt: 200,
+                verdictAt: 300,
+                coverageAt: 350,
+                settledAt: 400,
+              },
+            }
+          : step,
+      ),
+    }
+    await writeRun(workspace, run, auth)
+    const lookup = (target: string, id: string) => readAuthenticatedRun(target, id, auth)
+    const rawOnly = await workspaceRuns(workspace)
+    expect(rawOnly.find((row) => row.source === 'workflow')?.steps[0]).not.toHaveProperty(
+      'reviewMode',
+    )
+    const runs = await workspaceRuns(workspace, lookup)
+    const step = runs
+      .find((row) => row.source === 'workflow')
+      ?.steps.find((row) => row.id === 'review')
+    expect(step).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'unmerged-index',
+      durations: {
+        admission: 50,
+        snapshotPreparation: 0,
+        providerActivation: 50,
+        reviewerExecution: 100,
+        verdictToCoverage: 50,
+        coverageToSettlement: 50,
+        postVerdictCompletion: 100,
+        totalCycle: 300,
+      },
+    })
+  })
+
+  it('omits tampered or unauthenticated diagnostics and keeps separate steps apart', async () => {
+    const workspace = await tempWorkspace()
+    const base = createRun({
+      definition: 'spec-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review-a', 'review-b'],
+      now: 1_000,
+      id: 'run-two',
+    })
+    const run = {
+      ...base,
+      steps: [
+        {
+          ...base.steps[0]!,
+          reviewMode: 'snapshot' as const,
+          phases: { requestedAt: 100, admittedAt: 120 },
+        },
+        {
+          ...base.steps[1]!,
+          reviewMode: 'live' as const,
+          fallbackReason: 'scratch-ignore' as const,
+          phases: { requestedAt: 200, admittedAt: 260 },
+        },
+      ],
+    }
+    const file = join(workspace, '.dsh/workflows/runs/run-two.json')
+    await writeRun(workspace, run, auth)
+    const lookup = (target: string, id: string) => readAuthenticatedRun(target, id, auth)
+    const verified = (await sessionRuns(workspace, 'session-1', lookup)).find(
+      (row) => row.source === 'workflow',
+    )
+    expect(verified?.steps[0]?.durations).toMatchObject({
+      admission: 20,
+      snapshotPreparation: 'unknown',
+    })
+    expect(verified?.steps[0]?.durations).not.toHaveProperty('verdictToCoverage')
+    expect(verified?.steps[1]).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      durations: { admission: 60 },
+    })
+    // A modified signed file supplies no diagnostic fields at all.
+    const tampered = (await readFile(file, 'utf8')).replace(
+      '"admittedAt": 120',
+      '"admittedAt": 999',
+    )
+    await writeFile(file, tampered, 'utf8')
+    const after = (await sessionRuns(workspace, 'session-1', lookup)).find(
+      (row) => row.source === 'workflow',
+    )
+    expect(after?.steps[0]).not.toHaveProperty('reviewMode')
+    expect(after?.steps[0]).not.toHaveProperty('durations')
+    expect(after?.steps[1]).not.toHaveProperty('fallbackReason')
   })
 })

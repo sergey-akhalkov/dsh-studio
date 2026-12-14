@@ -1,4 +1,11 @@
-import type { ReviewEntry, ReviewFindingClassCount, SettledReviewEntry } from './review-store.ts'
+import {
+  REVIEW_DIAGNOSTIC_INTERVALS,
+  REVIEW_FALLBACK_CATEGORIES,
+  type ReviewDiagnosticDurations,
+  type ReviewEntry,
+  type ReviewFindingClassCount,
+  type SettledReviewEntry,
+} from './review-store.ts'
 
 /**
  * The review panel's pure part: the trigger count, the newest-first order, the
@@ -164,6 +171,43 @@ export interface ReviewRowView {
   readonly prompt?: string
   /** The explicit start a due unit names. */
   readonly command?: string
+  /** The selected input mode for a self-owned live or settled row. */
+  readonly reviewMode?: 'snapshot' | 'live'
+  /** The fixed fallback category, never legacy free text. */
+  readonly fallbackReason?: string
+  /** Fixed human-readable mode, category explanation, and phase durations. */
+  readonly diagnostics?: readonly string[]
+}
+
+/** Fixed human-readable mode/category lines; unknown text is never rendered. */
+export function reviewDiagnosticLines(
+  entry: {
+    readonly reviewMode?: string
+    readonly fallbackReason?: string
+    readonly durations?: ReviewDiagnosticDurations
+  },
+  t: (key: string) => string,
+): string[] {
+  const lines: string[] = []
+  if (entry.reviewMode === 'snapshot' || entry.reviewMode === 'live') {
+    const noteKey = `review.mode.${entry.reviewMode}.note`
+    const note = t(noteKey)
+    lines.push(
+      `${t('review.mode')}: ${t(`review.mode.${entry.reviewMode}`)}${note === noteKey ? '' : ` — ${note}`}`,
+    )
+  }
+  if ((REVIEW_FALLBACK_CATEGORIES as readonly string[]).includes(String(entry.fallbackReason))) {
+    const key = `review.fallback.${String(entry.fallbackReason)}`
+    lines.push(t(key))
+  }
+  for (const interval of REVIEW_DIAGNOSTIC_INTERVALS) {
+    const value = entry.durations?.[interval]
+    if (value === undefined) continue
+    const label = t(`review.interval.${interval}`)
+    const text = value === 'unknown' ? t('review.unknown') : `${String(value)} ms`
+    lines.push(`${label}: ${text}`)
+  }
+  return lines
 }
 
 /** The change and the review type on a row's muted second line. */
@@ -212,6 +256,7 @@ export function reviewRowView(entry: ReviewEntry, t: (key: string) => string): R
     }
   }
   if (entry.state === 'settled') {
+    const diagnostics = reviewDiagnosticLines(entry, t)
     return {
       title,
       secondary,
@@ -219,9 +264,15 @@ export function reviewRowView(entry: ReviewEntry, t: (key: string) => string): R
       statusLabel: entry.verdict,
       spinner: false,
       ...settledDetail(entry, t),
+      ...(entry.reviewMode === 'snapshot' || entry.reviewMode === 'live'
+        ? { reviewMode: entry.reviewMode }
+        : {}),
+      ...(entry.fallbackReason === undefined ? {} : { fallbackReason: entry.fallbackReason }),
+      ...(diagnostics.length === 0 ? {} : { diagnostics }),
     }
   }
   const waiting = entry.state === 'waiting'
+  const diagnostics = waiting ? [] : reviewDiagnosticLines(entry, t)
   return {
     title,
     secondary,
@@ -229,6 +280,15 @@ export function reviewRowView(entry: ReviewEntry, t: (key: string) => string): R
     statusLabel: waiting ? t('panel.status.waiting') : t('panel.status.running'),
     spinner: !waiting,
     ...(entry.prompt === undefined || waiting ? {} : { prompt: entry.prompt }),
+    ...(waiting
+      ? {}
+      : {
+          ...(entry.reviewMode === 'snapshot' || entry.reviewMode === 'live'
+            ? { reviewMode: entry.reviewMode }
+            : {}),
+          ...(entry.fallbackReason === undefined ? {} : { fallbackReason: entry.fallbackReason }),
+          ...(diagnostics.length === 0 ? {} : { diagnostics }),
+        }),
   }
 }
 

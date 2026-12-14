@@ -29,8 +29,18 @@ import {
 } from './parity.js'
 import { localRecordError } from './projection.js'
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js'
-import { reviewInputTree } from './review-snapshot.js'
-import { RUN_ID, type WorkflowRun } from './runs.js'
+import {
+  reviewInputTree,
+  type SnapshotFallbackCategory,
+  snapshotFallbackCategoryOf,
+} from './review-snapshot.js'
+import {
+  type ReviewDurationsView,
+  RUN_ID,
+  type RunStep,
+  reviewDurationsView,
+  type WorkflowRun,
+} from './runs.js'
 import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf } from './tasks.js'
 import type { ReviewLiveness } from './tools.js'
 
@@ -112,6 +122,12 @@ export interface ReviewLiveEntry {
   readonly title?: string
   /** The bounded, path-redacted assignment preview of the running attempt. */
   readonly prompt?: string
+  /** The selected input mode recorded on the authenticated review step. */
+  readonly reviewMode?: 'snapshot' | 'live'
+  /** The fixed fallback category recorded with a live review. */
+  readonly fallbackReason?: SnapshotFallbackCategory
+  /** Measured or unknown review-cycle intervals; absent without diagnostics. */
+  readonly durations?: ReviewDurationsView
 }
 
 /** One repeated finding class and its count on a settled record. */
@@ -805,6 +821,157 @@ function unitOf(step: Step): ReviewLiveEntry['unit'] {
   return step.review?.phase === 'integration' ? 'integration' : 'spec'
 }
 
+function coverageObligationOf(definition: Definition | undefined): boolean {
+  return (definition?.steps ?? []).some(
+    (step) => step.evidence?.kind === 'check' && step.evidence.source === 'task-review-coverage',
+  )
+}
+
+/** One review step's bounded diagnostics; legacy or absent facts expose nothing. */
+function stepDiagnostics(
+  step: RunStep | undefined,
+  definition: Definition | undefined,
+): Pick<ReviewLiveEntry, 'reviewMode' | 'fallbackReason' | 'durations'> {
+  if (step === undefined) return {}
+  if (
+    step.reviewMode === undefined &&
+    step.fallbackReason === undefined &&
+    step.phases === undefined
+  ) {
+    return {}
+  }
+  const reviewMode =
+    step.reviewMode === 'snapshot' || step.reviewMode === 'live' ? step.reviewMode : undefined
+  const fallbackReason = snapshotFallbackCategoryOf(step.fallbackReason)
+  return {
+    ...(reviewMode === undefined ? {} : { reviewMode }),
+    ...(fallbackReason === undefined ? {} : { fallbackReason }),
+    durations: reviewDurationsView(
+      step.phases,
+      coverageObligationOf(definition) || step.phases?.coverageAt !== undefined,
+    ),
+  }
+}
+
+function reviewStepFor(
+  definition: Definition,
+  unit: ReviewLiveEntry['unit'],
+  run: WorkflowRun,
+): Step | undefined {
+  const steps = definition.steps.filter(
+    (step) => step.executor === 'review' && unitOf(step) === unit,
+  )
+  if (steps.length <= 1)
+    return steps[0] ?? definition.steps.find((step) => step.executor === 'review')
+  // A run with several steps of the same unit: the pending one is executing,
+  // otherwise the one whose stored step carries diagnostics.
+  return (
+    steps.find((step) => {
+      const stored = run.steps.find((entry) => entry.id === step.id)
+      return stored !== undefined && (stored.state === 'open' || stored.state === 'blocked')
+    }) ??
+    steps.find((step) => {
+      const stored = run.steps.find((entry) => entry.id === step.id)
+      return stored !== undefined && stepDiagnostics(stored, definition).durations !== undefined
+    }) ??
+    steps[0]
+  )
+}
+
+type DiagnosticFields = {
+  readonly reviewMode?: ReviewLiveEntry['reviewMode']
+  readonly fallbackReason?: ReviewLiveEntry['fallbackReason']
+  readonly durations?: ReviewLiveEntry['durations']
+}
+
+function withoutDiagnostics<T extends DiagnosticFields>(entry: T): T {
+  const { reviewMode: _mode, fallbackReason: _reason, durations: _durations, ...rest } = entry
+  return rest as T
+}
+
+type AuthenticatedRunReader = (workspace: string, runId: string) => Promise<WorkflowRun | undefined>
+
+/** Resolve one entry's diagnostics from the authenticated run's own step. */
+async function verifiedDiagnostics(
+  workspace: string,
+  entry: Pick<
+    ReviewLiveEntry,
+    | 'runId'
+    | 'session'
+    | 'change'
+    | 'definition'
+    | 'unit'
+    | 'reviewMode'
+    | 'fallbackReason'
+    | 'durations'
+  >,
+  definitions: readonly Definition[],
+  authenticatedRun: AuthenticatedRunReader,
+): Promise<Pick<ReviewLiveEntry, 'reviewMode' | 'fallbackReason' | 'durations'>> {
+  const definition = definitions.find((candidate) => candidate.id === entry.definition)
+  if (definition === undefined) return {}
+  const run = await authenticatedRun(workspace, entry.runId).catch(() => undefined)
+  if (
+    run === undefined ||
+    run.id !== entry.runId ||
+    run.definition.id !== definition.id ||
+    run.context.name !== entry.change ||
+    (entry.session !== '' && run.session !== entry.session)
+  ) {
+    return {}
+  }
+  const step = reviewStepFor(definition, entry.unit, run)
+  if (step === undefined) return {}
+  return stepDiagnostics(
+    run.steps.find((candidate) => candidate.id === step.id),
+    definition,
+  )
+}
+
+function withVerifiedDiagnostics<T extends DiagnosticFields>(
+  entry: T,
+  diagnostics: Pick<ReviewLiveEntry, 'reviewMode' | 'fallbackReason' | 'durations'>,
+): T {
+  return { ...withoutDiagnostics(entry), ...diagnostics }
+}
+
+/**
+ * Re-read the authenticated run for every live row at the read boundary, so a
+ * modified or removed run file supplies no stale or forged diagnostics.
+ */
+export async function enrichLiveReviewDiagnostics(
+  workspace: string,
+  entries: readonly ReviewLiveEntry[],
+  definitions: readonly Definition[],
+  authenticatedRun: AuthenticatedRunReader,
+): Promise<ReviewLiveEntry[]> {
+  return await Promise.all(
+    entries.map(async (entry) =>
+      withVerifiedDiagnostics(
+        entry,
+        await verifiedDiagnostics(workspace, entry, definitions, authenticatedRun),
+      ),
+    ),
+  )
+}
+
+/** Re-read the authenticated run for every retained row at the read boundary. */
+export async function enrichSettledReviewDiagnostics(
+  workspace: string,
+  entries: readonly ReviewSettledEntry[],
+  definitions: readonly Definition[],
+  authenticatedRun: AuthenticatedRunReader,
+): Promise<ReviewSettledEntry[]> {
+  return await Promise.all(
+    entries.map(async (entry) =>
+      withVerifiedDiagnostics(
+        entry,
+        await verifiedDiagnostics(workspace, entry, definitions, authenticatedRun),
+      ),
+    ),
+  )
+}
+
 /**
  * The bounded label the live route may return. User text never carries a machine
  * path off the host: the requesting workspace is the path the route knows, and a
@@ -935,6 +1102,7 @@ export function live(workspace: string, source: ReviewLiveSource): ReviewLiveEnt
       state: starting ? 'starting' : liveness.state,
       attempt: stored.attempts ?? liveness.attempt ?? 1,
       since: new Date(run.createdAt).toISOString(),
+      ...stepDiagnostics(stored, definition),
     }
     // A unit can be both running and waited on; the first entry a client picks
     // for that unit must be the running one, never its waiter.
@@ -969,6 +1137,7 @@ export function settled(
   const label = labelOf(workspace, change, run.context)
   const unitKey = unitKeyOf(run.context)
   const covered = coveredIdsOf(run.context)
+  const stored = run.steps.find((entry) => entry.id === step.id)
   return {
     session: run.session,
     runId: run.id,
@@ -990,6 +1159,7 @@ export function settled(
     findings: Math.max(0, facts.findings),
     classes: facts.classes.slice(0, MAX_CLASSES),
     settledAt: new Date(facts.settledAt).toISOString(),
+    ...stepDiagnostics(stored, definition),
   }
 }
 
@@ -1061,6 +1231,15 @@ export function mergeSettledReviews(
         : {}),
       ...(prior.failureClass === undefined && entry.failureClass !== undefined
         ? { failureClass: entry.failureClass }
+        : {}),
+      ...(prior.reviewMode === undefined && entry.reviewMode !== undefined
+        ? { reviewMode: entry.reviewMode }
+        : {}),
+      ...(prior.fallbackReason === undefined && entry.fallbackReason !== undefined
+        ? { fallbackReason: entry.fallbackReason }
+        : {}),
+      ...(prior.durations === undefined && entry.durations !== undefined
+        ? { durations: entry.durations }
         : {}),
     })
   }
@@ -1169,6 +1348,7 @@ export function createSettledReviewCache(options: SettledReviewCacheOptions): Se
 export async function settledFromRecords(
   workspace: string,
   definitions: readonly Definition[],
+  authenticatedRun?: AuthenticatedRunReader,
 ): Promise<ReviewSettledEntry[]> {
   const files = await recordFiles(join(workspace, '.dsh', 'workflows', 'records'))
   // The record's `time` is the attempt start, but the panel's order is the run
@@ -1369,6 +1549,21 @@ export async function settledFromRecords(
         failureText !== undefined && publishedFailureClasses.has(failureText)
           ? failureText
           : undefined
+      const diagnostics =
+        suppliedRunId === undefined || authenticatedRun === undefined
+          ? {}
+          : await verifiedDiagnostics(
+              workspace,
+              {
+                runId: suppliedRunId,
+                session,
+                change,
+                definition: producer?.id ?? key,
+                unit,
+              },
+              definitions,
+              authenticatedRun,
+            )
       entries.push({
         session,
         runId,
@@ -1390,6 +1585,7 @@ export async function settledFromRecords(
         findings: findings.length,
         classes: concentratedFindingClasses(findings as readonly { class?: unknown }[]).classes,
         settledAt: settledAtFinal,
+        ...diagnostics,
       })
     } catch {}
   }

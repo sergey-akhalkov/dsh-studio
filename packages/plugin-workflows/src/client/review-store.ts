@@ -37,6 +37,36 @@ export function liveSessions(ids: Iterable<string>, active?: string, start = 0):
 
 export type LiveReviewState = 'starting' | 'live' | 'waiting'
 
+export const REVIEW_DIAGNOSTIC_INTERVALS = [
+  'admission',
+  'snapshotPreparation',
+  'providerActivation',
+  'reviewerExecution',
+  'verdictToCoverage',
+  'coverageToSettlement',
+  'postVerdictCompletion',
+  'totalCycle',
+] as const
+
+export const REVIEW_FALLBACK_CATEGORIES = [
+  'repo-root',
+  'change-outside-root',
+  'scratch-ignore',
+  'unmerged-index',
+  'tree',
+  'commit',
+  'worktree',
+  'artifact-copy',
+  'digest',
+  'thread-context',
+] as const
+
+export type ReviewDiagnosticDurations = Readonly<
+  Partial<Record<(typeof REVIEW_DIAGNOSTIC_INTERVALS)[number], number | 'unknown'>>
+>
+
+export type ReviewFallbackCategory = (typeof REVIEW_FALLBACK_CATEGORIES)[number]
+
 /** One repeated finding class and its count on a settled review. */
 export interface ReviewFindingClassCount {
   readonly class: string
@@ -66,6 +96,12 @@ export interface LiveReviewEntry {
   readonly title?: string
   /** The bounded, path-redacted input prompt of the running attempt. */
   readonly prompt?: string
+  /** The selected review input mode, when authenticated diagnostics exist. */
+  readonly reviewMode?: 'snapshot' | 'live'
+  /** The fixed live-fallback category, never free-form text. */
+  readonly fallbackReason?: ReviewFallbackCategory
+  /** Measured or unknown review-cycle intervals. */
+  readonly durations?: ReviewDiagnosticDurations
 }
 
 /** One settled review the panel retains until the owner clears it. */
@@ -154,6 +190,14 @@ function decodeEntry(value: unknown): LiveReviewEntry | undefined {
   const prompt = nonEmpty(value.prompt)
   const digest = nonEmpty(value.digest)
   const covered = stringList(value.covered)
+  const reviewMode =
+    value.reviewMode === 'snapshot' || value.reviewMode === 'live' ? value.reviewMode : undefined
+  const fallbackReason = (REVIEW_FALLBACK_CATEGORIES as readonly string[]).includes(
+    String(value.fallbackReason),
+  )
+    ? (value.fallbackReason as ReviewFallbackCategory)
+    : undefined
+  const durations = decodeDurations(value.durations)
   return {
     session,
     runId,
@@ -169,7 +213,29 @@ function decodeEntry(value: unknown): LiveReviewEntry | undefined {
     since,
     ...(title === undefined ? {} : { title }),
     ...(prompt === undefined ? {} : { prompt }),
+    ...(reviewMode === undefined ? {} : { reviewMode }),
+    ...(fallbackReason === undefined ? {} : { fallbackReason }),
+    ...(durations === undefined ? {} : { durations }),
   }
+}
+
+function decodeDurations(value: unknown): ReviewDiagnosticDurations | undefined {
+  if (!isRecord(value)) return undefined
+  const durations: Partial<
+    Record<(typeof REVIEW_DIAGNOSTIC_INTERVALS)[number], number | 'unknown'>
+  > = {}
+  let any = false
+  for (const key of REVIEW_DIAGNOSTIC_INTERVALS) {
+    const raw = value[key]
+    if (raw === 'unknown') {
+      durations[key] = 'unknown'
+      any = true
+    } else if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      durations[key] = raw
+      any = true
+    }
+  }
+  return any ? durations : undefined
 }
 
 function decodeClasses(value: unknown): ReviewFindingClassCount[] | undefined {

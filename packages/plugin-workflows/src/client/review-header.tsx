@@ -619,6 +619,16 @@ export function ReviewsControl(props: {
                                 {row.classes === undefined ? null : (
                                   <p className="dsh-wf-reviews-classes">{row.classes}</p>
                                 )}
+                                {row.diagnostics === undefined ? null : (
+                                  <ul
+                                    className="dsh-wf-reviews-diagnostics"
+                                    data-review-diagnostics={row.reviewMode}
+                                  >
+                                    {row.diagnostics.map((line) => (
+                                      <li key={line}>{line}</li>
+                                    ))}
+                                  </ul>
+                                )}
                                 {entry.state === 'settled' ? null : entry.state === 'due' ? (
                                   <>
                                     <div className="dsh-wf-reviews-prompt-head">

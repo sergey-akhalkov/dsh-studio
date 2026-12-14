@@ -6,7 +6,7 @@ import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
 import type { PhaseSpan } from './phases.js'
-import { type RunView, sessionRuns } from './projection.js'
+import { type AuthenticatedRunLookup, type RunView, sessionRuns } from './projection.js'
 import type { WorkflowReceipt } from './receipts.js'
 import { redactPayload, redactValue } from './redact.js'
 import type { InstalledDefinition, InstalledTrigger } from './registry.js'
@@ -102,8 +102,14 @@ export interface WorkflowApiServices {
   >
   /** The authenticated receipts of one workspace. */
   readonly receiptsFor?: (workspace: string) => Promise<readonly WorkflowReceipt[]>
+  /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
+  readonly readAuthenticatedRun?: AuthenticatedRunLookup
   /** The live/waiting reviews and the settled tail of one workspace. */
-  readonly reviewFeedFor?: (workspace: string, sessions?: readonly string[]) => Promise<ReviewFeed>
+  readonly reviewFeedFor?: (
+    workspace: string,
+    sessions?: readonly string[],
+    authenticatedRun?: AuthenticatedRunLookup,
+  ) => Promise<ReviewFeed>
   /** Stop one admitted live review run of the workspace; false when it is not live. */
   readonly cancelReviewFor?: (workspace: string, session: string, runId: string) => Promise<boolean>
 }
@@ -360,7 +366,11 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       const definition = url.searchParams.get('definition')
       const order = url.searchParams.get('order')
       const run = url.searchParams.get('run')
-      let runs: RunView[] = await sessionRuns(resolved.workspace, resolved.session)
+      let runs: RunView[] = await sessionRuns(
+        resolved.workspace,
+        resolved.session,
+        services.readAuthenticatedRun,
+      )
       if (source !== null && source !== '') runs = runs.filter((entry) => entry.source === source)
       if (definition !== null && definition !== '') {
         runs = runs.filter((entry) => entry.definition?.id === definition)
@@ -701,6 +711,7 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
         const feed = (await services.reviewFeedFor?.(
           workspace,
           single === undefined ? [...sessions] : [single],
+          services.readAuthenticatedRun,
         )) ?? { live: [], settled: [] }
         for (const entry of feed.live) {
           // The workspace form reports every review in the workspace; the list

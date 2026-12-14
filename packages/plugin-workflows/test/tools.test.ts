@@ -86,6 +86,7 @@ function host(
     sessionExecuting,
     listRuns: async () => runs,
     readRun: async (runId) => runs.find((run) => run.id === runId),
+    readRunForStatus: async (runId) => runs.find((run) => run.id === runId),
     startRun: async (entry) => {
       calls.starts += 1
       const run = createRun({
@@ -1035,5 +1036,64 @@ describe('note action', () => {
         host([]),
       ),
     ).rejects.toThrow(/cannot record a progress note/u)
+  })
+})
+
+describe('observational review diagnostics', () => {
+  it('reports equal endpoints as zero and missing or invalid intervals as unknown', async () => {
+    const run = {
+      ...runFor('/workspace'),
+      steps: [
+        {
+          id: 'review',
+          state: 'open' as const,
+          phases: { requestedAt: 500, admittedAt: 100, snapshotPreparedAt: 100 },
+          reviewMode: 'live' as const,
+          fallbackReason: 'raw error /secret/path',
+        },
+      ],
+    }
+    const target = host([definition('model-start')], [run])
+    const text = await executeWorkflowsTool({ action: 'status', runId: run.id }, target)
+    expect(text).toContain('mode live')
+    expect(text).not.toContain('raw error')
+    expect(text).toContain('admission=unknown')
+    expect(text).toContain('snapshotPreparation=0ms')
+    expect(text).toContain('providerActivation=unknown')
+    expect(text).toContain('reviewerExecution=unknown')
+    expect(text).toContain('postVerdictCompletion=unknown')
+    expect(text).toContain('totalCycle=unknown')
+    expect(text).not.toContain('verdictToCoverage')
+    const equal = {
+      ...run,
+      steps: [
+        {
+          id: 'review',
+          state: 'open' as const,
+          phases: { requestedAt: 100, admittedAt: 100 },
+          reviewMode: 'snapshot' as const,
+        },
+      ],
+    }
+    const equalText = await executeWorkflowsTool(
+      { action: 'status', runId: equal.id },
+      host([definition('model-start')], [equal]),
+    )
+    expect(equalText).toContain('mode snapshot')
+    expect(equalText).toContain('admission=0ms')
+    expect(equalText).toContain('snapshotPreparation=unknown')
+  })
+
+  it('refuses status when no observational authenticated lookup is supplied', async () => {
+    const run = runFor('/workspace')
+    const target = host([definition('model-start')], [run])
+    delete target.readRunForStatus
+    await expect(executeWorkflowsTool({ action: 'status', runId: run.id }, target)).rejects.toThrow(
+      /authenticated run lookup/u,
+    )
+    target.readRunForStatus = async () => undefined
+    await expect(executeWorkflowsTool({ action: 'status', runId: run.id }, target)).rejects.toThrow(
+      /not authenticated/u,
+    )
   })
 })

@@ -1531,3 +1531,69 @@ describe('startup recovery retry', { timeout: 300_000 }, () => {
     expect((await readAuthenticatedRun(workspace, resumedRun.id, auth))?.status).toBe('running')
   })
 })
+
+describe('completion evidence phases and deferral', { timeout: 300_000 }, () => {
+  it('stamps observed coverage and settlement times without inventing a verdict time', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    const runId = await crashedRun(workspace)
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    apply(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    await waitForRunStatus(workspace, runId, (run) => run.status !== 'running')
+    const settled = await readAuthenticatedRun(workspace, runId, auth)
+    const review = settled?.steps.find((step) => step.id === 'review')
+    expect(settled?.status).toBe('completed')
+    expect(review?.phases?.coverageAt).toBeTypeOf('number')
+    expect(review?.phases?.settledAt).toBeTypeOf('number')
+    expect(review?.phases?.verdictAt).toBeUndefined()
+    expect(review?.phases?.settledAt).toBe(review?.phases?.coverageAt)
+  })
+
+  it('keeps completion open while unchecked tasks defer coverage', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n- [ ] 1.2 Later task\n',
+      'utf8',
+    )
+    const runId = await crashedRun(workspace)
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    apply(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    await waitForRunStatus(workspace, runId, (run) => run.status !== 'running')
+    const settled = await readAuthenticatedRun(workspace, runId, auth)
+    expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+    expect(settled?.status).not.toBe('completed')
+    expect(settled?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeUndefined()
+  })
+
+  it('settles a published record and current coverage after a crash with zero activations', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    const run = await crashedReview(workspace, { verdict: 'PASS' })
+    const activations: string[] = []
+    const host = fakeHost(workspace, {
+      subagents: {
+        getProvider: () => ({ capabilities: { agentOptions: false } }),
+        startActivation: async () => {
+          activations.push('started')
+          throw new Error('recovery must not activate a reviewer')
+        },
+      },
+    })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await waitForRunStatus(workspace, run.id, (current) => current.status === 'completed')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const settled = await readAuthenticatedRun(workspace, run.id, auth)
+    expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+    expect(settled?.session).toBe(CRASHED_SESSION)
+    expect(activations).toEqual([])
+    expect(settled?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeTypeOf(
+      'number',
+    )
+  })
+})

@@ -869,6 +869,40 @@ describe('Workflows Client half', () => {
     expect(backed).toBe(1)
   })
 
+  it('renders fixed review diagnostics and unknown intervals in run detail', () => {
+    const module = loadModule()
+    const detail = renderTree(
+      module.RunDetailPage?.({
+        run: runView({
+          steps: [
+            {
+              id: 'review',
+              title: 'Review',
+              state: 'open',
+              reviewMode: 'live',
+              fallbackReason: 'scratch-ignore',
+              durations: {
+                admission: 50,
+                snapshotPreparation: 'unknown',
+                providerActivation: 'unknown',
+                verdictToCoverage: 'unknown',
+              },
+            },
+          ],
+          violations: undefined,
+        }),
+        t: translate,
+        onBack: () => {},
+      }),
+    )
+    const text = childText(detail)
+    expect(text).toContain('review.mode: review.mode.live')
+    expect(text).toContain('review.fallback.scratch-ignore')
+    expect(text).toContain('review.interval.admission: 50 ms')
+    expect(text).toContain('review.interval.providerActivation: review.unknown')
+    expect(text).not.toContain('data-fallback-reason')
+  })
+
   it('restores the list scroll position and focus to the originating row', () => {
     const module = loadModule()
     const focused: string[] = []

@@ -10,6 +10,7 @@ import {
   type RunView,
   type Translate,
 } from './panel.tsx'
+import { reviewDiagnosticLines } from './review-panel-view.ts'
 import { durationText } from './run-history.tsx'
 
 /**
@@ -135,21 +136,28 @@ export function RunDetailPage(props: {
                 <td>{step.at === undefined ? '—' : formatTime(step.at, t)}</td>
                 <td>{evidenceCell(step, session)}</td>
                 <td>
+                  {(() => {
+                    const lines = reviewDiagnosticLines(step, t)
+                    return lines.length === 0 ? null : (
+                      <ul
+                        className="dsh-wf-review-diagnostics"
+                        data-review-diagnostics={step.reviewMode}
+                      >
+                        {lines.map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    )
+                  })()}
                   {step.failureClass === undefined ? null : (
                     <span data-failure-class={step.failureClass}>{step.failureClass}</span>
                   )}
                   {step.reason === undefined ? null : (
                     <span className="dsh-wf-error"> {step.reason}</span>
                   )}
-                  {step.fallbackReason === undefined ? null : (
-                    <span className="dsh-wf-error" data-fallback-reason={step.fallbackReason}>
-                      {' '}
-                      {step.fallbackReason}
-                    </span>
-                  )}
                   {step.failureClass === undefined &&
                   step.reason === undefined &&
-                  step.fallbackReason === undefined
+                  reviewDiagnosticLines(step, t).length === 0
                     ? '—'
                     : null}
                 </td>
