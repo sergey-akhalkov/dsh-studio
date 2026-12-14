@@ -750,12 +750,53 @@ describe('cliDisplay', () => {
 })
 
 describe('recompositionTrigger', () => {
-  it('adds a standalone comment line without touching the last value', () => {
-    expect(recompositionTrigger('- id: x\n  config:\n    preference: dark', 1)).toBe(
-      '\n# dev rebuild 1\n',
+  it('returns the full patch with one standalone comment and keeps the last value', () => {
+    expect(recompositionTrigger('- id: x\n  config:\n    preference: dark')).toBe(
+      '- id: x\n  config:\n    preference: dark\n# dev rebuild 1\n',
     )
-    expect(recompositionTrigger('[]\n', 2)).toBe('# dev rebuild 2\n')
-    expect(recompositionTrigger('', 3)).toBe('# dev rebuild 3\n')
+    expect(recompositionTrigger('[]\n')).toBe('[]\n# dev rebuild 1\n')
+    expect(recompositionTrigger('')).toBe('# dev rebuild 1\n')
+  })
+
+  it('replaces the previous trigger on each rebuild and continues its number', () => {
+    const first = recompositionTrigger('- id: x\n')
+    expect(first).toBe('- id: x\n# dev rebuild 1\n')
+    const second = recompositionTrigger(first)
+    expect(second).toBe('- id: x\n# dev rebuild 2\n')
+    expect(second.match(/# dev rebuild/gu)).toHaveLength(1)
+  })
+
+  it('folds legacy stacked triggers into one above the highest, keeping YAML and user comments', () => {
+    const legacy = [
+      '- id: keep # user comment',
+      '# dev rebuild 2',
+      '',
+      '# dev rebuild 9  ',
+      '  disabled: true # nested',
+      '  # dev rebuild 99',
+      '# user note',
+      '',
+    ].join('\n')
+    expect(recompositionTrigger(legacy)).toBe(
+      [
+        '- id: keep # user comment',
+        '',
+        '  disabled: true # nested',
+        '  # dev rebuild 99',
+        '# user note',
+        '# dev rebuild 10',
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('continues above an existing marker after a restart and handles CRLF', () => {
+    const restarted = recompositionTrigger('- id: x\n# dev rebuild 1\n')
+    expect(restarted).toBe('- id: x\n# dev rebuild 2\n')
+    expect(recompositionTrigger('a: 1\r\n# dev rebuild 4\r\n')).toBe('a: 1\r\n# dev rebuild 5\n')
+    expect(recompositionTrigger('a: 1\n# dev rebuild 4\nb: 2')).toBe(
+      'a: 1\nb: 2\n# dev rebuild 5\n',
+    )
   })
 })
 
@@ -1458,6 +1499,17 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         id: 'keep',
         name: '@deepseek-ai/dsh-keep',
       })
+
+      // A second Host rebuild replaces the marker instead of appending another.
+      const evenLater = new Date(Date.now() + 9000)
+      utimesSync(nested, evenLater, evenLater)
+      await waitFor(
+        () => harness.logs.filter((line) => line.includes('host rebuild detected')).length >= 2,
+      )
+      const rebuilt = readFileSync(patchPath, 'utf8')
+      expect(rebuilt).toContain('- id: keep\n  name: "@deepseek-ai/dsh-keep"\n# dev rebuild')
+      expect(rebuilt.match(/# dev rebuild/gu)).toHaveLength(1)
+      expect(rebuilt.endsWith('# dev rebuild 2\n')).toBe(true)
 
       second.controller?.abort()
       expect(await second.run).toBe(130)

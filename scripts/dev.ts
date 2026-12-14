@@ -1,14 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import type { Dirent } from 'node:fs'
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkCli, cliSpawnLine, quoteShellArgument, resolveDshCli } from './lib/cli.ts'
@@ -566,7 +558,6 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   options.signal?.addEventListener('abort', onAbort, { once: true })
 
   let snapshot = artifactSnapshot(packages)
-  let rebuildCounter = 0
   let pendingHost = false
   let pendingClient = false
   let pendingNeedsGen = false
@@ -596,10 +587,9 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     const wasDeferred = deferredDetail !== undefined
     options.beforeTriggerWrite?.()
     if (stopped) return
-    rebuildCounter += 1
     try {
       const current = readFileSync(paths.patchPath, 'utf8')
-      appendFileSync(paths.patchPath, recompositionTrigger(current, rebuildCounter), 'utf8')
+      writeFileSync(paths.patchPath, recompositionTrigger(current), 'utf8')
       pendingHost = false
       pendingNeedsGen = false
       holdingRuns = []
