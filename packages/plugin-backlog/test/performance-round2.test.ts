@@ -1,10 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type {
   Candidate,
+  FrozenPublicationIntent,
   PerformanceObservation,
   ProjectEvidenceApi,
   ProjectEvidenceMeasurement,
@@ -36,7 +38,9 @@ import {
   readPerformanceWindowRecords,
   recordPerformanceRejection,
 } from '../src/host/performance-window.ts'
+import { buildPublishTool } from '../src/host/publisher.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
+import { writeIdentity } from '../src/host/state.ts'
 import {
   BOUND_ROOT,
   CONFIG,
@@ -245,6 +249,199 @@ describe('round2 schedule and window regressions', () => {
       context(T + 6 * DAY + MINUTE),
     )
     expect(missed).toMatchObject({ ok: true, discarded: [T + 4 * DAY] })
+  })
+
+  it('refuses incomplete or unpublishable freeze intents and leaves the window claimed', async () => {
+    const automation = tempDir('perf-freeze-p0-')
+    const context = {
+      checkoutPath: automation,
+      config: CONFIG,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now: T + MINUTE,
+      runStart: T + MINUTE,
+      callerSessionId: 'session-1',
+    }
+    expect(
+      await executePerformanceWindow({ action: 'claim', runId: 'run-1', attempt: 'a1' }, context),
+    ).toMatchObject({ ok: true })
+    const occurrence = performanceWindowKey(T)
+    const valid = frozenIntent({
+      window: { instant: T, from: T - DAY, to: T, label: 'current' },
+      title: TITLE,
+      fingerprint: performanceFingerprint(TITLE),
+      occurrence,
+      runId: 'run-1',
+      body: BODY,
+      labels: LABELS,
+      ...publicationDigests({ title: TITLE, body: BODY, labels: LABELS, occurrence }),
+    })
+    const { body: _body, labels: _labels, ...incomplete } = valid
+    for (const bad of [
+      incomplete as FrozenPublicationIntent,
+      { ...valid, labels: ['Performance-Optimization'] },
+      { ...valid, bodyDigest: 'a'.repeat(64) },
+      { ...valid, labels: [...LABELS, CONFIG.labels.apply] },
+    ]) {
+      expect(
+        await executePerformanceWindow(
+          { action: 'freeze', runId: 'run-1', attempt: 'a1', intent: bad },
+          context,
+        ),
+      ).toMatchObject({ ok: false, reason: 'intent' })
+      expect((await readPerformanceWindowRecords(automation))[0]?.state).toBe('claimed')
+    }
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'run-1', attempt: 'a1', intent: valid },
+        context,
+      ),
+    ).toMatchObject({
+      ok: true,
+      record: { state: 'pending', selection: { body: BODY, labels: LABELS } },
+    })
+  })
+
+  it('retains research sessions across lease handoff and completion', async () => {
+    const automation = tempDir('perf-history-')
+    const context = (now: number, callerSessionId: string) => ({
+      checkoutPath: automation,
+      config: CONFIG,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now,
+      runStart: now,
+      callerSessionId,
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'run-1', attempt: 'a1', leaseTtlMs: 1_000 },
+        context(T + MINUTE, 'session-1'),
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'run-2', attempt: 'a2', leaseTtlMs: 60_000 },
+        context(T + 2 * MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({
+      ok: true,
+      record: { state: 'claimed', researchSessions: ['session-1', 'session-2'] },
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'run-2', attempt: 'a2', outcome: 'quiet' },
+        context(T + 2 * MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({
+      ok: true,
+      record: { state: 'quiet', researchSessions: ['session-1', 'session-2'] },
+    })
+  })
+
+  it('recovers missed windows after an INTERVAL change with the same DTSTART', async () => {
+    const automation = tempDir('perf-interval-change-')
+    const daily = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'performance-tuning',
+            enabled: true,
+            rrule: 'DTSTART:20261213T030000Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+      automation,
+    )
+    const base = {
+      checkoutPath: automation,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+    }
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'r1', attempt: 'a1' },
+        { ...base, config: daily, now: T + MINUTE, runStart: T + MINUTE },
+      ),
+    ).toMatchObject({ ok: true, record: { instant: T } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'r1', attempt: 'a1', outcome: 'quiet' },
+        { ...base, config: daily, now: T + MINUTE, runStart: T + MINUTE },
+      ),
+    ).toMatchObject({ ok: true })
+    const everyTwo = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'performance-tuning',
+            enabled: true,
+            rrule: 'DTSTART:20261213T030000Z\nRRULE:FREQ=DAILY;INTERVAL=2',
+          },
+        ],
+      }),
+      automation,
+    )
+    const later = T + 5 * DAY + MINUTE
+    const recovered = await executePerformanceWindow(
+      { action: 'recover' },
+      { ...base, config: everyTwo, now: later, runStart: later },
+    )
+    expect(recovered).toMatchObject({ ok: true, discarded: [T + DAY, T + 3 * DAY] })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'r2', attempt: 'a2' },
+        { ...base, config: everyTwo, now: later, runStart: later },
+      ),
+    ).toMatchObject({ ok: true, record: { instant: T + 5 * DAY } })
+  })
+
+  it('passes the logical run id to rejection handling while the session id remains the cap run', async () => {
+    const automation = tempDir('perf-publisher-logical-')
+    await writeIdentity(automation, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const rejected: Array<Record<string, unknown>> = []
+    const tool = buildPublishTool({
+      resolveRoot: () => automation,
+      readConfig: () => CONFIG,
+      token: () => Promise.resolve('ghs_app'),
+      gh: {
+        run: () => Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unexpected external call' }),
+      },
+      guard: () => undefined,
+      onRejected: (value) => {
+        rejected.push(value)
+      },
+    })
+    const leaked = ['C:', 'Users', 'private', 'project', 'file.ts'].join('\\')
+    await expect(
+      tool.execute(
+        {
+          job: 'performance-tuning',
+          title: 'Leaked draft',
+          body: `Open ${leaked} to inspect.`,
+          labels: ['performance-optimization'],
+          occurrence: '20261214T030000Z',
+          runId: 'run-1',
+        },
+        {
+          signal: new AbortController().signal,
+          agent: { id: 'session-1' },
+        } as unknown as ToolRunContext,
+      ),
+    ).rejects.toThrow(/machine path/u)
+    expect(rejected).toMatchObject([
+      {
+        jobId: 'performance-tuning',
+        occurrence: '20261214T030000Z',
+        runId: 'session-1',
+        logicalRunId: 'run-1',
+        rule: 'machine path',
+      },
+    ])
   })
 
   it('rejects a trailing-space frozen title, stores safe replay text, and records terminal sanitizer rejection', async () => {

@@ -140,6 +140,18 @@ function isCursor(record: PerformanceWindowRecord): boolean {
   return isTerminal(record) || record.state === 'discarded'
 }
 
+/** Whether a recorded window belongs to the active recurrence grid. */
+function recordBelongsToSchedule(record: PerformanceWindowRecord, recurrence: Recurrence): boolean {
+  if (record.schedule !== undefined) {
+    return (
+      record.schedule.first === recurrence.first &&
+      record.schedule.intervalMs === recurrence.intervalMs
+    )
+  }
+  const offset = record.instant - recurrence.first
+  return offset >= 0 && offset % recurrence.intervalMs === 0
+}
+
 /**
  * Resolve `T` in the one deterministic order: resume an unfinished window,
  * then the next recurrence after the last completed or discarded one, then the
@@ -165,7 +177,7 @@ export function resolveWindowInstant(input: {
   // Completed windows before a new DTSTART stay in the journal as history of
   // the previous schedule and do not count as a missed period of the new grid.
   const cursors = records.filter(
-    (record) => isCursor(record) && record.instant >= input.recurrence.first,
+    (record) => isCursor(record) && recordBelongsToSchedule(record, input.recurrence),
   )
   const last = cursors.at(-1)
   if (last === undefined) return { status: 'first', instant: latest }

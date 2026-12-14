@@ -58,8 +58,9 @@ committed contracts. The serial integration tail owns shared Host registration a
       with durable window ownership under `.dsh/backlog/performance/` using the existing lease and atomic
       state mechanisms. Model states `claimed -> pending (frozen) -> published` and `claimed -> quiet`:
       `freeze` atomically records the derived bounds, mode, type, stable id, canonical title, fingerprint,
-      occurrence, logical run identity, publication intent, and body/metadata digests; it is idempotent
-      for the same digest and refuses a different one. `complete(published)` requires the owner's frozen
+      occurrence, logical run identity, publication intent, body/metadata digests, and the verified safe
+      body and publishable labels (required; incomplete/unpublishable intents fail and keep `claimed`);
+      it is idempotent for the same digest and refuses a different one. `complete(published)` requires the owner's frozen
       `pending` window after a confirmed publisher result; `quiet` is only `claimed -> quiet` and does
       not need the publisher. `recover` is available only to the bound caller with an enabled job, refuses
       while a claimed/pending window exists or on ambiguity, and atomically writes `discarded` cursor marks

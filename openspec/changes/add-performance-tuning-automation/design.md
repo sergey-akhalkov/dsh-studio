@@ -469,8 +469,12 @@ exact lower-case `performance-optimization`; it conflicts case-insensitively wit
 `labels.explore`, `labels.propose`, or `labels.apply`, and a draft may not carry any owner label from
 those fields. The shared publisher receives no ranking logic; the shared cap counts new issues per run
 while the performance window decision also covers comments and reopens. Published, quiet, and rejected
-windows are terminal. A window record from a previous schedule (instant before the current DTSTART)
-stays valid history and is not required to lie on the new grid.
+windows are terminal. A window record stores the recurrence grid that claimed or marked it; records
+from a previous schedule (including an INTERVAL change with the same DTSTART) stay valid history and
+are not required to lie on the new grid. Recovery marks missed instants on the active grid strictly
+after the newest legacy boundary. The freeze requires non-empty verified body and exact lower-case
+publishable labels with matching digests and no config owner-label conflict; a missing or
+unpublishable intent is refused without changing `claimed`.
 
 Performance recurrence accepts `FREQ=DAILY` with optional positive `INTERVAL`, calculated from the
 current DTSTART; unsupported RRULE parameters are refused during registry validation and before any

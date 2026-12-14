@@ -304,6 +304,8 @@ describe('performance tuning acceptance in a throwaway workspace', () => {
       fingerprint: performanceFingerprint(title),
       candidateId: 'winning',
       occurrence,
+      body,
+      labels: ['performance-optimization'],
       bodyDigest: digests.bodyDigest,
       metadataDigest: digests.metadataDigest,
     })

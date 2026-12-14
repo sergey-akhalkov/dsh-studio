@@ -645,6 +645,8 @@ describe('frozen intent guard and publisher integration', () => {
       fingerprint: performanceFingerprint(TITLE),
       occurrence: '20261214T030000Z',
       runId: 'run-1',
+      body,
+      labels: LABELS,
       ...digests,
       ...intentOverrides,
     })
@@ -991,6 +993,8 @@ describe('frozen intent guard and publisher integration', () => {
       occurrence: nextKey,
       runId: 'run-2',
       intent: 'comment',
+      body: nextBody,
+      labels: LABELS,
       ...nextDigests,
     })
     expect(
@@ -1039,6 +1043,8 @@ describe('frozen intent guard and publisher integration', () => {
       occurrence: thirdKey,
       runId: 'run-3',
       intent: 'comment',
+      body: thirdBody,
+      labels: LABELS,
       ...publicationDigests({
         title: TITLE,
         body: thirdBody,
@@ -1285,6 +1291,8 @@ describe('frozen intent guard and publisher integration', () => {
       candidateId: 'gap-1',
       title: otherTitle,
       fingerprint: performanceFingerprint(otherTitle),
+      body: otherBody,
+      labels: LABELS,
       ...otherDigests,
     })
     const switched = await executePerformanceWindow(

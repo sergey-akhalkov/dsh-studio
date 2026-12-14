@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { PERFORMANCE_JOB, WINDOW_LABELS, } from './performance-contract.js';
+import { PERFORMANCE_JOB, PERFORMANCE_LABEL, WINDOW_LABELS, } from './performance-contract.js';
 import { recurrenceOf, resolveWindowInstant, windowBounds, } from './performance-evidence.js';
-import { publicationBodyDigest, publicationMetadataDigest } from './performance-publication.js';
+import { performanceDraftLabelsConflict, publicationBodyDigest, publicationMetadataDigest, } from './performance-publication.js';
 import { fingerprintOf } from './publisher.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js';
@@ -212,25 +212,29 @@ function isValidIntent(value) {
         return false;
     if (typeof metadataDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(metadataDigest))
         return false;
-    if (value.body !== undefined) {
-        if (typeof value.body !== 'string' || value.body.trim() === '')
-            return false;
-        if (publicationBodyDigest(value.body) !== bodyDigest)
-            return false;
+    if (typeof value.body !== 'string' || value.body.trim() === '')
+        return false;
+    if (publicationBodyDigest(value.body) !== bodyDigest)
+        return false;
+    if (!Array.isArray(value.labels) ||
+        value.labels.length === 0 ||
+        value.labels.some((label) => typeof label !== 'string' || label.trim() === '' || label !== label.trim())) {
+        return false;
     }
-    if (value.labels !== undefined) {
-        if (!Array.isArray(value.labels) || value.labels.some((label) => typeof label !== 'string')) {
-            return false;
-        }
-        const expectedMetadata = publicationMetadataDigest({
-            jobId: PERFORMANCE_JOB,
-            title,
-            labels: value.labels,
-            occurrence,
-        });
-        if (expectedMetadata !== metadataDigest)
-            return false;
+    const labels = value.labels;
+    if (!labels.includes(PERFORMANCE_LABEL))
+        return false;
+    if (labels.some((label) => label !== PERFORMANCE_LABEL && label.toLowerCase() === PERFORMANCE_LABEL)) {
+        return false;
     }
+    const expectedMetadata = publicationMetadataDigest({
+        jobId: PERFORMANCE_JOB,
+        title,
+        labels,
+        occurrence,
+    });
+    if (expectedMetadata !== metadataDigest)
+        return false;
     return true;
 }
 function selectionBelongsToWindow(selection, instant) {
@@ -342,6 +346,13 @@ async function claimWindow(request, context, auth, records) {
                 return { ok: true, action: 'claim', record: published, records: next, replayed: true };
             }
         }
+        const researchSessions = [
+            ...new Set([
+                ...(existing.researchSessions ?? []),
+                ...(existing.owner?.sessionId === undefined ? [] : [existing.owner.sessionId]),
+                ...(context.callerSessionId === undefined ? [] : [context.callerSessionId]),
+            ]),
+        ];
         const reconciled = {
             ...existing,
             state: existing.state,
@@ -354,6 +365,8 @@ async function claimWindow(request, context, auth, records) {
                     ? {}
                     : { sessionId: context.callerSessionId ?? existing.owner?.sessionId }),
             },
+            ...(researchSessions.length === 0 ? {} : { researchSessions }),
+            schedule: existing.schedule ?? auth.recurrence,
             leaseExpiresAt: context.now + ttl,
             updatedAt: nowIso,
             ...(request.report === undefined ? {} : { report: request.report }),
@@ -378,6 +391,10 @@ async function claimWindow(request, context, auth, records) {
             attempt: request.attempt?.trim() || randomUUID(),
             ...(context.callerSessionId === undefined ? {} : { sessionId: context.callerSessionId }),
         },
+        ...(context.callerSessionId === undefined
+            ? {}
+            : { researchSessions: [context.callerSessionId] }),
+        schedule: auth.recurrence,
         leaseExpiresAt: context.now + ttl,
         updatedAt: nowIso,
         ...(request.report === undefined ? {} : { report: request.report }),
@@ -394,14 +411,21 @@ async function claimWindow(request, context, auth, records) {
 async function freezeWindow(request, context, records) {
     const intent = request.intent;
     if (!isValidIntent(intent)) {
-        return failure('intent', 'Pass the complete frozen publication intent: canonical title, fingerprint, occurrence, run id, window bounds and label, mode, type, publication intent, and body/metadata digests');
+        return failure('intent', 'Pass the complete frozen publication intent: canonical title, fingerprint, occurrence, run id, window bounds and label, mode, type, publication intent, body, publishable labels, and matching body/metadata digests');
+    }
+    const labelRefusal = performanceDraftLabelsConflict(context.config, intent.labels);
+    if (labelRefusal !== undefined) {
+        return failure('intent', `The frozen publication intent has unpublishable labels: ${labelRefusal}; the window stays claimed`);
     }
     const instant = intent.window.instant;
     const record = records.find((entry) => entry.instant === instant);
     if (record === undefined) {
         return failure('no-window', 'Claim the derived performance window with performance_window action "claim" before freezing a publication intent');
     }
-    if (record.state === 'published' || record.state === 'quiet' || record.state === 'discarded') {
+    if (record.state === 'published' ||
+        record.state === 'quiet' ||
+        record.state === 'rejected' ||
+        record.state === 'discarded') {
         return failure('terminal', `The window ${performanceWindowKey(instant)} is already ${record.state}; it cannot be frozen`);
     }
     if (record.owner?.runId !== request.runId || record.owner?.attempt !== request.attempt) {
@@ -510,9 +534,16 @@ async function recoverWindows(context, auth, records) {
     if (records.some(isUnfinished)) {
         return failure('unfinished-window', 'Resolve the claimed or pending window before recovering missed periods; recover never touches an unfinished window');
     }
+    const belongsToSchedule = (record) => {
+        if (record.schedule !== undefined) {
+            return (record.schedule.first === auth.recurrence.first &&
+                record.schedule.intervalMs === auth.recurrence.intervalMs);
+        }
+        return onGrid(record.instant, auth.recurrence);
+    };
     const unique = new Set(records.map((record) => record.instant));
     if (unique.size !== records.length ||
-        records.some((record) => record.instant >= auth.recurrence.first && !onGrid(record.instant, auth.recurrence))) {
+        records.some((record) => belongsToSchedule(record) && !onGrid(record.instant, auth.recurrence))) {
         return failure('ambiguous-journal', 'The performance window journal is inconsistent with its daily UTC recurrence; inspect .dsh/backlog/performance/ before recovering');
     }
     const step = auth.recurrence.intervalMs;
@@ -524,8 +555,8 @@ async function recoverWindows(context, auth, records) {
     if (records.some((record) => record.instant > latest)) {
         return failure('ambiguous-journal', 'The journal records a window after the latest recurrence; inspect .dsh/backlog/performance/ before recovering');
     }
-    const active = records.filter((record) => isCursor(record) && record.instant >= auth.recurrence.first);
-    const legacy = records.filter((record) => isCursor(record) && record.instant < auth.recurrence.first);
+    const active = records.filter((record) => isCursor(record) && belongsToSchedule(record));
+    const legacy = records.filter((record) => isCursor(record) && !belongsToSchedule(record));
     const last = active.at(-1);
     if (last === undefined && legacy.length === 0) {
         return { ok: true, action: 'recover', records, discarded: [] };
@@ -534,7 +565,12 @@ async function recoverWindows(context, auth, records) {
         return { ok: true, action: 'recover', records, discarded: [] };
     }
     const missed = [];
-    const start = last === undefined ? auth.recurrence.first : last.instant + step;
+    const legacyLatest = legacy.reduce((value, record) => Math.max(value, record.instant), Number.NEGATIVE_INFINITY);
+    const legacyStart = legacyLatest === Number.NEGATIVE_INFINITY || legacyLatest < auth.recurrence.first
+        ? auth.recurrence.first
+        : auth.recurrence.first +
+            (Math.floor((legacyLatest - auth.recurrence.first) / step) + 1) * step;
+    const start = last === undefined ? legacyStart : last.instant + step;
     for (let instant = start; instant < latest; instant += step) {
         if (records.some((record) => record.instant === instant)) {
             return failure('ambiguous-journal', 'The journal has a record at a missed recurrence instant; inspect .dsh/backlog/performance/ before recovering');
@@ -545,6 +581,7 @@ async function recoverWindows(context, auth, records) {
     const added = missed.map((instant) => ({
         instant,
         state: 'discarded',
+        schedule: auth.recurrence,
         updatedAt: nowIso,
     }));
     // All discard marks are replaced in one atomic file write, so a failed write
@@ -605,14 +642,17 @@ export async function recordPerformanceRejection(input) {
     try {
         return await withStateLock(lockFile(input.checkoutPath), async () => {
             const records = await readPerformanceWindowRecords(input.checkoutPath);
+            const occurrence = input.occurrence?.trim();
+            const logicalRunId = input.runId?.trim();
+            if (occurrence === undefined && logicalRunId === undefined) {
+                return failure('no-window', 'A terminal rejection must identify the frozen occurrence or logical run identity');
+            }
             const candidates = records.filter((record) => record.state === 'pending' &&
                 record.selection !== undefined &&
-                ((input.occurrence !== undefined &&
-                    record.selection.occurrence === input.occurrence.trim()) ||
-                    (input.runId !== undefined && record.owner?.runId === input.runId.trim())) &&
-                (input.runId === undefined ||
-                    record.selection.runId === input.runId.trim() ||
-                    record.owner?.runId === input.runId.trim()));
+                (occurrence === undefined || record.selection.occurrence === occurrence) &&
+                (logicalRunId === undefined ||
+                    record.selection.runId === logicalRunId ||
+                    record.owner?.runId === logicalRunId));
             const record = candidates.length === 1 ? candidates[0] : undefined;
             if (record === undefined) {
                 return failure('no-window', 'There is no single matching pending performance window to reject');
@@ -649,6 +689,8 @@ const INTENT_KEYS = [
     'intent',
     'bodyDigest',
     'metadataDigest',
+    'body',
+    'labels',
 ];
 function intentFromArgs(value) {
     if (!isRecord(value))

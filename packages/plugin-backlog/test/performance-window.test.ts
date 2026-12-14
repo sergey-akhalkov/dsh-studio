@@ -20,7 +20,15 @@ import {
 } from '../src/host/performance-window.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import { readPublication, writePublication } from '../src/host/state.ts'
-import { BOUND_ROOT, CONFIG, DAY, frozenIntent, MINUTE, T } from './fixtures/performance/index.ts'
+import {
+  BOUND_ROOT,
+  CONFIG,
+  DAY,
+  frozenIntent,
+  MINUTE,
+  RECURRENCE,
+  T,
+} from './fixtures/performance/index.ts'
 
 type WindowContext = Parameters<typeof executePerformanceWindow>[1]
 
@@ -152,7 +160,7 @@ describe('performance window ownership', () => {
         action: 'freeze',
         runId: 'run-b',
         attempt: 'b1',
-        intent: intent({ bodyDigest: 'c'.repeat(64) }),
+        intent: intent({ candidateId: 'different-candidate' }),
       },
       context(),
     )
@@ -349,7 +357,7 @@ describe('missed-period recovery', () => {
     await mkdir(ambiguousDirectory, { recursive: true })
     await writeFile(
       performanceWindowFile(root, T - 3 * DAY + 1),
-      `${JSON.stringify(publishedAt(T - 3 * DAY + 1))}\n`,
+      `${JSON.stringify({ ...publishedAt(T - 3 * DAY + 1), schedule: RECURRENCE })}\n`,
     )
     const ambiguous = await executePerformanceWindow({ action: 'recover' }, context())
     expect(ambiguous).toMatchObject({ ok: false, reason: 'ambiguous-journal' })

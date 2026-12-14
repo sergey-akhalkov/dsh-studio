@@ -69,6 +69,13 @@ export interface PerformancePublishGuardInput {
 }
 /** The shared approval-label collision remedy for the enabled performance job. */
 export declare function performanceLabelConflict(config: BacklogConfig): string | undefined;
+/**
+ * Refuse a performance publication that does not match a pending frozen intent.
+ * Other jobs pass through untouched. The check reads only the private journal,
+ * before any token or GitHub call, and returns one reason string on refusal.
+ */
+/** Whether draft labels can be published by the enabled performance job under this config. */
+export declare function performanceDraftLabelsConflict(config: BacklogConfig, rawLabels: readonly string[]): string | undefined;
 export declare function performancePublishGuard(input: PerformancePublishGuardInput): Promise<string | undefined>;
 /** Refuse an actual publisher operation that contradicts the frozen intent kind. */
 export declare function performanceOperationGuard(input: PerformancePublishGuardInput & {

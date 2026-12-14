@@ -157,18 +157,41 @@ export function frozenIntent(
     .update(`performance-tuning\n${title.trim().replace(/\s+/gu, ' ').toLowerCase()}`)
     .digest('hex')
     .slice(0, 16)
+  const window = overrides.window ?? { instant: T, from: T - DAY, to: T, label: 'current' }
+  const occurrence =
+    overrides.occurrence ??
+    new Date(window.instant)
+      .toISOString()
+      .replaceAll('-', '')
+      .replaceAll(':', '')
+      .replace(/\.\d{3}Z$/u, 'Z')
+  const body = overrides.body ?? '## 1. Expected daily impact\n\nSynthetic verified body.'
+  const labels = overrides.labels ?? ['performance-optimization']
+  const bodyDigest = createHash('sha256').update(body).digest('hex')
+  const metadataDigest = createHash('sha256')
+    .update(
+      JSON.stringify({
+        job: 'performance-tuning',
+        title: title.trim(),
+        labels: [...new Set(labels)].sort(),
+        occurrence,
+      }),
+    )
+    .digest('hex')
   return {
-    window: { instant: T, from: T - DAY, to: T, label: 'current' },
+    window,
     mode: 'confirmed',
     type: 'optimization',
     candidateId: 'candidate-1',
     title,
     fingerprint,
-    occurrence: '20261214T030000Z',
+    occurrence,
     runId: 'run-1',
     intent: 'create',
-    bodyDigest: 'a'.repeat(64),
-    metadataDigest: 'b'.repeat(64),
+    body,
+    labels,
+    bodyDigest,
+    metadataDigest,
     ...overrides,
   }
 }
