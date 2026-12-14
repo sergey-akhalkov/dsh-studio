@@ -1166,7 +1166,7 @@ describe('persistent issue sessions', () => {
       registryRoot: ROOT,
       schedule,
     })
-    expect(first.created.sort()).toEqual(['monitor', 'proposal'])
+    expect([...first.created].sort()).toEqual(['monitor', 'proposal'])
     expect(schedule.tasks.some((task) => task.id === issue.taskId)).toBe(true)
     expect((await readIssueBinding(checkout, 7))?.taskId).toBe(issue.taskId)
     const disabled = parseBacklogConfig(
@@ -1187,7 +1187,7 @@ describe('persistent issue sessions', () => {
       registryRoot: ROOT,
       schedule,
     })
-    expect(removed.removed.sort()).toEqual(['monitor', 'proposal'])
+    expect([...removed.removed].sort()).toEqual(['monitor', 'proposal'])
     expect(schedule.tasks.map((task) => task.id)).toEqual([issue.taskId])
     // Disabling registry jobs preserves the issue binding and session for recovery.
     expect(await readIssueBinding(checkout, 7)).toMatchObject({
@@ -1430,5 +1430,76 @@ describe('performance-tuning task delivery', () => {
     expect(schedule.tasks.some((task) => task.id === performanceId)).toBe(false)
     expect((await readTaskBinding(checkout))?.jobs['performance-tuning']).toBeUndefined()
     expect(schedule.tasks.map((task) => task.id).sort()).toEqual(otherIds.sort())
+  })
+})
+
+describe('daily release scheduling', () => {
+  it('creates one release task on explicit enable, updates it on sync, and removes it when disabled', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const disabled = parseBacklogConfig(undefined, ROOT)
+    const initial = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(initial.created).not.toContain('release')
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('release'))).toBe(
+      false,
+    )
+    expect(initial.tasks.filter((task) => task.title === backlogTaskTitle('monitor'))).toHaveLength(
+      1,
+    )
+    const enabled = configWith([{ id: 'release', enabled: true }])
+    const created = await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(created.created).toEqual(['release'])
+    const releaseCreate = schedule.creates.filter(
+      (create) => create.title === backlogTaskTitle('release'),
+    )
+    expect(releaseCreate).toHaveLength(1)
+    expect(releaseCreate[0]).toMatchObject({
+      title: 'Backlog: release',
+      rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+      cwd: checkout,
+      targetKind: 'new',
+    })
+    expect(releaseCreate[0]?.prompt).toContain(backlogTaskMarker('release', checkout, REGISTRY))
+    expect(releaseCreate[0]?.prompt).toContain('scheduled release protocol')
+    expect(releaseCreate[0]?.prompt).toContain('Never create tags or GitHub Releases')
+    expect(releaseCreate[0]?.prompt).toContain('backlog_release')
+    const rrule = 'DTSTART:20270101T061500Z\nRRULE:FREQ=WEEKLY'
+    const changed = configWith([{ id: 'release', enabled: true, rrule }])
+    const updated = await applyBacklogTasks({
+      config: changed,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(updated.updated).toEqual(['release'])
+    expect(updated.created).toEqual([])
+    expect(
+      schedule.tasks.filter((task) => task.title === backlogTaskTitle('release')),
+    ).toHaveLength(1)
+    expect(schedule.tasks.find((task) => task.title === backlogTaskTitle('release'))?.rrule).toBe(
+      rrule,
+    )
+    const off = configWith([{ id: 'release', enabled: false }])
+    const removed = await applyBacklogTasks({
+      config: off,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(removed.removed).toEqual(['release'])
+    expect(schedule.tasks.some((task) => task.title === backlogTaskTitle('release'))).toBe(false)
+    expect(
+      schedule.tasks.filter((task) => task.title === backlogTaskTitle('monitor')),
+    ).toHaveLength(1)
   })
 })

@@ -11,13 +11,14 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 /** Repository-relative path of the registry document. */
 export const CONFIG_RELATIVE_PATH = join('.dsh', 'backlog.json')
 
-/** The five job kinds; a monitor is one registry entry of its own kind. */
+/** The six job kinds; a monitor is one registry entry of its own kind. */
 export const JOB_KINDS = [
   'proposal',
   'discovery',
   'implementation',
   'dependency-update',
   'monitor',
+  'release',
 ] as const
 
 export type JobKind = (typeof JOB_KINDS)[number]
@@ -161,6 +162,14 @@ export const DEFAULT_JOBS: readonly JobConfig[] = [
     skill: 'backlog-dependency-update',
     enabled: false,
     rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY',
+    cap: 1,
+  },
+  {
+    id: 'release',
+    kind: 'release',
+    skill: 'backlog-release',
+    enabled: false,
+    rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
     cap: 1,
   },
 ]

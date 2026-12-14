@@ -3,6 +3,9 @@ import { appTokenEnv, isAppLogin } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, unarchiveChange, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
+import { releaseMonitorDecision } from './release-monitor.js';
+import { readReleaseState } from './release-state.js';
+import { observeRelease } from './release-status.js';
 import { appendJournalEntry, listIssueBindings, listMonitorRecords, readApproval, readCheckoutLock, readIdentity, readIssueBinding, readMonitorRecord, readPresentation, updateIssueBinding, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
 /** The automation branch a pull request belongs to. */
 export function pullRequestKind(headRefName) {
@@ -923,7 +926,7 @@ export function buildMonitorTool(deps) {
     const now = deps.now ?? Date.now;
     return {
         name: 'backlog_monitor',
-        description: 'Run the automation monitor steps. "scan" reads every open automation pull request and reports the planned action for each, including the ignored app/foreign/stale reviews; "present" posts and records the head the owner must review; "approve" records the owner\'s APPROVED review and signs the workflows receipt; "review" returns the explicit integration-review start an approved implementation head needs; "archive" prepares/commits the archive after the standard shell `openspec archive` command; "merge" merges only an owner-approved head with green checks; "update" fetches the live base, resolves a conflict by an ordinary base merge, and hands a remark to the agent; "unarchive" restores the change after a late remark; "escalate" tells the owner once. It never force-pushes and never writes a review verdict.',
+        description: 'Run the automation monitor steps. "scan" reads every open automation pull request and reports the planned action for each, including the ignored app/foreign/stale reviews, and read-only release observation for any unfinished daily release; "present" posts and records the head the owner must review; "approve" records the owner\'s APPROVED review and signs the workflows receipt; "review" returns the explicit integration-review start an approved implementation head needs; "archive" prepares/commits the archive after the standard shell `openspec archive` command; "merge" merges only an owner-approved head with green checks; "update" fetches the live base, resolves a conflict by an ordinary base merge, and hands a remark to the agent; "unarchive" restores the change after a late remark; "escalate" tells the owner once. The scan never builds, pushes, initiates releases, or merges release pull requests. It never force-pushes and never writes a review verdict.',
         parameters: {
             action: {
                 type: 'string',
@@ -1351,6 +1354,55 @@ export function buildMonitorTool(deps) {
                         });
                     }
                 }
+                const releases = [];
+                try {
+                    const releaseState = await readReleaseState(root);
+                    if (releaseState !== undefined) {
+                        try {
+                            const observed = await observeRelease({
+                                root,
+                                git: deps.git,
+                                gh: deps.gh,
+                                token,
+                                repository,
+                                state: releaseState,
+                                now: now(),
+                                ...(signal === undefined ? {} : { signal }),
+                            });
+                            const decisionState = observed.state ?? releaseState;
+                            const releaseDecision = releaseMonitorDecision(decisionState, now());
+                            releases.push({
+                                phase: decisionState.phase,
+                                decision: releaseDecision.decision,
+                                reason: releaseDecision.reason,
+                                observation: {
+                                    found: observed.found,
+                                    phase: observed.phase,
+                                    reason: observed.reason,
+                                    tag: observed.tag,
+                                    release: observed.release,
+                                    workflowRun: observed.workflowRun,
+                                    issues: observed.issues,
+                                    recoveryStage: observed.recoveryStage,
+                                    incident: observed.incident,
+                                    uncertain: observed.uncertain,
+                                },
+                            });
+                        }
+                        catch (error) {
+                            releases.push({
+                                phase: releaseState.phase,
+                                decision: 'observe',
+                                error: error instanceof Error ? error.message : String(error),
+                            });
+                        }
+                    }
+                }
+                catch (error) {
+                    releases.push({
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
                 return {
                     repository,
                     decisions,
@@ -1359,6 +1411,7 @@ export function buildMonitorTool(deps) {
                     legacyConversions,
                     trackedReconciled,
                     remarkDeliveries,
+                    releases,
                 };
             }
             const number = pullRequestNumber(args);

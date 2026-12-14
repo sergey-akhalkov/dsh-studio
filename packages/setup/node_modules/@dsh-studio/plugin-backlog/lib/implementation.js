@@ -6,6 +6,7 @@ import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
+import { planReleaseWindow } from './release.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -2381,287 +2382,60 @@ export async function writeCloseoutPlan(root, change, issues) {
         recordedAt: new Date().toISOString(),
     });
 }
-export function nextVersion(current, bump) {
-    const text = current.trim();
-    // The repository releases SemVer, including a prerelease suffix such as
-    // `7.0.0-rc.1` (scripts/release-prepare.ts accepts the same shape). Build
-    // metadata (`+build.4`) is not a prerelease: a patch batch still increments.
-    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(text);
-    if (match === null)
-        fail(`the root version "${current}" is not a semver version`);
-    const major = Number(match[1]);
-    const minor = Number(match[2]);
-    const patch = Number(match[3]);
-    const stable = `${String(major)}.${String(minor)}.${String(patch)}`;
-    const prerelease = match[4] !== undefined;
-    if (bump === 'minor')
-        return `${String(major)}.${String(minor + 1)}.0`;
-    // A prerelease releases its own core version on a patch batch; a stable
-    // version increments the patch.
-    return prerelease ? stable : `${String(major)}.${String(minor)}.${String(patch + 1)}`;
-}
-/** Whether a merged change adds a capability or removes one, from its proposal. */
-function sectionBody(text, heading) {
-    const lines = text.split(/\r?\n/u);
-    const start = lines.findIndex((line) => line.trim() === heading);
-    if (start === -1)
-        return '';
-    const body = [];
-    for (const line of lines.slice(start + 1)) {
-        if (/^###\s+/u.test(line))
-            break;
-        body.push(line);
-    }
-    return body.join('\n');
-}
-function classifyChange(text) {
-    const newCapabilities = sectionBody(text, '### New Capabilities');
-    const removed = sectionBody(text, '### Removed Capabilities');
-    const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || /^#{2,}\s+ADDED Requirements\s*$/mu.test(text);
-    // A removed requirement is a major decision exactly like a removed
-    // capability; the delta heading alone must stop the release.
-    const major = removed.trim() !== ''
-        ? 'a removed capability'
-        : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
-            ? 'a removed requirement'
-            : undefined;
-    return { addsCapability, major };
-}
+export { nextVersion } from './release.js';
 /**
- * Fetch the target branch and resolve the exact commit the release class is
- * read from. A stale local `origin/main` must never decide a patch release.
- */
-async function fetchedTarget(input) {
-    const options = {
-        cwd: input.root,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    };
-    const fetched = await input.git.run('git', ['fetch', '--quiet', 'origin', TARGET_BRANCH], options);
-    if (fetched.exitCode !== 0) {
-        fail(`the target branch could not be fetched: ${firstLine(fetched.stderr)}`);
-    }
-    const resolved = await input.git.run('git', ['rev-parse', `origin/${TARGET_BRANCH}`], options);
-    const sha = resolved.stdout.trim();
-    if (resolved.exitCode !== 0 || !COMMIT.test(sha)) {
-        fail(`the fetched target branch has no readable commit: ${firstLine(resolved.stderr)}`);
-    }
-    return sha;
-}
-/**
- * The proposal and delta specs of one change as the fetched target tree
- * carries them. A merged implementation change lives under
- * `openspec/changes/archive/`, so the active directory alone would classify it
- * as a fix. An enumeration or read error is reported, never read as absence.
- */
-async function changeArtifacts(input, directory, sha, options) {
-    const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', sha, '--', directory], options);
-    if (listed.exitCode !== 0) {
-        return {
-            error: `the merged change tree of ${directory} could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
-        };
-    }
-    const paths = listed.stdout
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter((line) => line !== '');
-    const proposal = `${directory}/proposal.md`;
-    if (!paths.includes(proposal)) {
-        return {
-            error: `the merged change ${directory} carries no proposal.md at ${sha}; the release class cannot be decided`,
-        };
-    }
-    const texts = [];
-    for (const path of [
-        proposal,
-        ...paths.filter((entry) => entry.startsWith(`${directory}/specs/`) && entry.endsWith('/spec.md')),
-    ]) {
-        const shown = await input.git.run('git', ['show', `${sha}:${path}`], options);
-        if (shown.exitCode !== 0) {
-            return {
-                error: `the artifact ${path} of ${directory} could not be read from ${sha}: ${firstLine(shown.stderr)}`,
-            };
-        }
-        texts.push(shown.stdout);
-    }
-    return { text: texts.join('\n') };
-}
-/** The archive directory of a merged change, when the fetched tree carries one. */
-async function archivedDirectory(input, change, sha, options) {
-    const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', sha, '--', 'openspec/changes/archive'], options);
-    if (listed.exitCode !== 0) {
-        return {
-            error: `the archived change tree could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
-        };
-    }
-    const matches = new Set();
-    for (const path of listed.stdout.split(/\r?\n/u)) {
-        const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path);
-        const name = match?.[1];
-        if (name === undefined)
-            continue;
-        if (archivedChangeName(name) === change) {
-            matches.add(`openspec/changes/archive/${name}`);
-        }
-    }
-    return { directory: [...matches].sort().at(-1) };
-}
-/**
- * Recompute the release batch: the implementation pull requests merged after
- * the last release, the open release pull request, and the version rule. The
- * app never opens a release without a new merge and never merges one itself; a
- * major change stops for the owner.
+ * Recompute the batched release plan through the shared daily release planner:
+ * the same published window, classification, issue attribution, and version
+ * decision the daily job uses. A major change stops for the owner; an open
+ * release pull request is updated in place by the owner-controlled path.
  */
 export async function planRelease(input) {
-    const options = {
-        cwd: input.root,
+    const window = await planReleaseWindow({
+        root: input.root,
+        git: input.git,
+        gh: input.gh,
+        token: input.token,
+        runner: input.runner ?? input.git,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
-    };
-    const listed = await input.gh.run('gh', [
-        'pr',
-        'list',
-        '--state',
-        'merged',
-        '--limit',
-        '100',
-        '--json',
-        'number,headRefName,mergedAt,title,author',
-    ], { ...options, env: appTokenEnv(input.token) });
-    if (listed.exitCode !== 0)
-        fail(`the merged pull-request list could not be read: ${firstLine(listed.stderr)}`);
-    const parsed = parseJson(listed.stdout, 'gh pr list');
-    const merged = [];
-    const identity = await readIdentity(input.root);
-    if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
-            if (!isRecord(entry))
-                continue;
-            if (typeof entry.number !== 'number' ||
-                typeof entry.headRefName !== 'string' ||
-                typeof entry.mergedAt !== 'string') {
-                continue;
-            }
-            const author = isRecord(entry.author) && typeof entry.author.login === 'string'
-                ? entry.author.login
-                : undefined;
-            if (author !== undefined &&
-                identity !== undefined &&
-                !isAppLogin(author, identity.appLogin)) {
-                continue;
-            }
-            merged.push({
-                number: entry.number,
-                headRefName: entry.headRefName,
-                mergedAt: entry.mergedAt,
-                title: typeof entry.title === 'string' ? entry.title : '',
-            });
-        }
+    });
+    const merged = window.pullRequests
+        .filter((pullRequest) => pullRequest.automation)
+        .map((pullRequest) => pullRequest.number);
+    if (window.decision === 'no_changes') {
+        return { action: 'none', reason: window.reason, merged: [] };
     }
-    const lastRelease = merged
-        .filter((entry) => entry.headRefName.startsWith(RELEASE_PREFIX))
-        .map((entry) => Date.parse(entry.mergedAt))
-        .filter((value) => !Number.isNaN(value))
-        .sort((left, right) => right - left)[0];
-    const implementations = merged
-        .filter((entry) => entry.headRefName.startsWith(IMPLEMENTATION_PREFIX))
-        .filter((entry) => lastRelease === undefined || Date.parse(entry.mergedAt) > lastRelease)
-        .sort((left, right) => Date.parse(left.mergedAt) - Date.parse(right.mergedAt));
-    if (implementations.length === 0) {
-        return {
-            action: 'none',
-            reason: 'no implementation pull request merged after the last release',
-            merged: [],
-        };
-    }
-    const open = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,body'], { ...options, env: appTokenEnv(input.token) });
-    if (open.exitCode !== 0)
-        fail(`the open pull-request list could not be read: ${firstLine(open.stderr)}`);
-    const openList = parseJson(open.stdout, 'gh pr list');
-    const openRelease = Array.isArray(openList)
-        ? openList.find((entry) => isRecord(entry) &&
-            typeof entry.headRefName === 'string' &&
-            entry.headRefName.startsWith(RELEASE_PREFIX))
-        : undefined;
-    // Every merged artifact is read from the commit fetched now, so a stale ref
-    // cannot hide a removed requirement behind a patch publication.
-    const sha = await fetchedTarget(input);
-    let bump = 'patch';
-    const majors = [];
-    const unreadable = [];
-    for (const entry of implementations) {
-        const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length);
-        if (!CHANGE_NAME.test(change))
-            continue;
-        const archived = await archivedDirectory(input, change, sha, options);
-        if (archived.error !== undefined) {
-            return {
-                action: 'stop',
-                reason: archived.error,
-                merged: implementations.map((item) => item.number),
-            };
-        }
-        const artifacts = await changeArtifacts(input, archived.directory ?? `openspec/changes/${change}`, sha, options);
-        if (artifacts.error !== undefined) {
-            return {
-                action: 'stop',
-                reason: artifacts.error,
-                merged: implementations.map((item) => item.number),
-            };
-        }
-        const text = artifacts.text ?? '';
-        if (text.trim() === '') {
-            unreadable.push(change);
-            continue;
-        }
-        const classified = classifyChange(text);
-        if (classified.major !== undefined)
-            majors.push(`${change}: ${classified.major}`);
-        if (classified.addsCapability)
-            bump = 'minor';
-    }
-    if (unreadable.length > 0) {
+    if (window.decision === 'blocked') {
         return {
             action: 'stop',
-            reason: `the merged change artifacts of ${unreadable.join(', ')} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`,
-            merged: implementations.map((entry) => entry.number),
+            reason: window.reason,
+            merged,
+            ...(window.classification === 'breaking' && window.blockers.length > 0
+                ? { major: window.blockers.join('; ') }
+                : {}),
         };
     }
-    const packageFile = await input.git.run('git', ['show', `${sha}:package.json`], options);
-    if (packageFile.exitCode !== 0)
-        fail(`the root package.json could not be read: ${firstLine(packageFile.stderr)}`);
-    let current = '';
-    try {
-        const parsedVersion = JSON.parse(packageFile.stdout);
-        current =
-            isRecord(parsedVersion) && typeof parsedVersion.version === 'string'
-                ? parsedVersion.version
-                : '';
-    }
-    catch {
-        fail('the root package.json is not valid JSON');
-    }
-    if (majors.length > 0) {
-        return {
-            action: 'stop',
-            reason: `a merged change removes a capability or requirement (${majors.join('; ')}); choose the major version yourself`,
-            merged: implementations.map((entry) => entry.number),
-            major: majors.join('; '),
-        };
-    }
-    const version = nextVersion(current, bump);
     return {
-        action: openRelease === undefined ? 'open' : 'update',
-        reason: openRelease === undefined
-            ? `a new implementation merge exists after the last release; open one ${bump} release`
-            : `an open release pull request exists; recompute it as ${bump} ${version}`,
-        merged: implementations.map((entry) => entry.number),
-        bump,
-        version,
+        action: window.competingReleasePullRequest === undefined ? 'open' : 'update',
+        reason: window.reason,
+        merged,
+        ...(window.bump === undefined ? {} : { bump: window.bump }),
+        ...(window.version === undefined ? {} : { version: window.version }),
+        ...(window.deferred ? { deferred: true } : {}),
+        ...(window.competingReleasePullRequest === undefined
+            ? {}
+            : { competingReleasePullRequest: window.competingReleasePullRequest }),
     };
 }
 /** Open the one app-authored release pull request; the owner merges it. */
 export async function openReleasePullRequest(input) {
     if (!/^\d+\.\d+\.\d+$/u.test(input.version)) {
         return { ok: false, reason: `"${input.version}" is not an X.Y.Z version` };
+    }
+    if (input.config.jobs.some((job) => job.kind === 'release' && job.enabled)) {
+        return {
+            ok: false,
+            reason: 'the daily release job is enabled; owner release pull-request creation is rejected and releases run through backlog_release prepare and publish',
+        };
     }
     const runId = input.runId.trim();
     if (runId === '') {

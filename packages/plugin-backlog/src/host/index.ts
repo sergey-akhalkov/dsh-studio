@@ -38,6 +38,8 @@ import {
 } from './performance-window.js'
 import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
+import type { ReleaseReviewService } from './release-gate.js'
+import { buildReleaseTool } from './release-tool.js'
 import type { ScheduleApi } from './schedule.js'
 import { taskBindingFile } from './state.js'
 import {
@@ -125,6 +127,12 @@ const SKILLS: readonly SkillAsset[] = [
     directory: 'backlog-monitor',
     description:
       'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+  },
+  {
+    name: 'backlog-release',
+    directory: 'backlog-release',
+    description:
+      'Backlog daily release job: plan, prepare, publish, and reconcile a release of all published changes on main. Use for the read-only planning, the Host-owned version and notes decisions, the complete local release gate, the guarded GitHub App fast-forward push, CI publication and issue closure recovery, and the two-hour escalation; it never overrides Host decisions, pushes tags, or initiates a release while the release job is disabled.',
   },
 ]
 
@@ -312,6 +320,18 @@ export function apply(ctx: Context): void {
   const receipts = (): AutomationReceiptApi | undefined => {
     try {
       return ctx.get('workflowsAutomationReceipt') as AutomationReceiptApi | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const releaseReviews = (): ReleaseReviewService | undefined => {
+    try {
+      const service = ctx.get('workflowsReviewStatus') as
+        | { readonly live?: (workspace: string) => Promise<readonly unknown[]> }
+        | undefined
+      if (service === undefined || typeof service.live !== 'function') return undefined
+      const live = service.live.bind(service)
+      return { live: (workspace) => live(workspace) }
     } catch {
       return undefined
     }
@@ -542,6 +562,15 @@ export function apply(ctx: Context): void {
           return undefined
         }
       },
+    }),
+    buildReleaseTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      token,
+      readConfig,
+      reviews: releaseReviews,
+      now: () => Date.now(),
     }),
   ]
   for (const tool of tools) ctx.tools.register(tool)

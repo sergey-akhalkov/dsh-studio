@@ -15,6 +15,7 @@ import { createPerformanceSources, readProjectReviewEvidence, readVitestMeasurem
 import { buildPerformanceWindowTool, readPerformanceWindowRecords, recordPerformanceRejection, } from './performance-window.js';
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
+import { buildReleaseTool } from './release-tool.js';
 import { taskBindingFile } from './state.js';
 import { buildAdminTool, buildClaimTool, buildConfigTool, buildLockTool, } from './tools.js';
 /**
@@ -74,6 +75,11 @@ const SKILLS = [
         name: 'backlog-monitor',
         directory: 'backlog-monitor',
         description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+    },
+    {
+        name: 'backlog-release',
+        directory: 'backlog-release',
+        description: 'Backlog daily release job: plan, prepare, publish, and reconcile a release of all published changes on main. Use for the read-only planning, the Host-owned version and notes decisions, the complete local release gate, the guarded GitHub App fast-forward push, CI publication and issue closure recovery, and the two-hour escalation; it never overrides Host decisions, pushes tags, or initiates a release while the release job is disabled.',
     },
 ];
 const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url));
@@ -241,6 +247,18 @@ export function apply(ctx) {
     const receipts = () => {
         try {
             return ctx.get('workflowsAutomationReceipt');
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const releaseReviews = () => {
+        try {
+            const service = ctx.get('workflowsReviewStatus');
+            if (service === undefined || typeof service.live !== 'function')
+                return undefined;
+            const live = service.live.bind(service);
+            return { live: (workspace) => live(workspace) };
         }
         catch {
             return undefined;
@@ -455,6 +473,15 @@ export function apply(ctx) {
                     return undefined;
                 }
             },
+        }),
+        buildReleaseTool({
+            resolveRoot: workspaceOf,
+            gh: defaultCommandRunner,
+            git: defaultCommandRunner,
+            token,
+            readConfig,
+            reviews: releaseReviews,
+            now: () => Date.now(),
         }),
     ];
     for (const tool of tools)

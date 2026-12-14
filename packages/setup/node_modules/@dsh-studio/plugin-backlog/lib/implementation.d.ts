@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type IssueDiscussionComment } from './proposal.js';
+import { type ReleaseBump } from './release.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -422,7 +423,8 @@ export declare function unarchiveChange(input: ArchiveIo): Promise<{
 export declare function closeoutPlanFile(root: string, change: string): string;
 /** Record the closeout plan naming every issue an archived change resolves. */
 export declare function writeCloseoutPlan(root: string, change: string, issues: readonly number[]): Promise<void>;
-export type ReleaseBump = 'patch' | 'minor';
+export type { ReleaseBump } from './release.js';
+export { nextVersion } from './release.js';
 export interface ReleasePlan {
     readonly action: 'none' | 'open' | 'update' | 'stop';
     readonly reason: string;
@@ -430,21 +432,23 @@ export interface ReleasePlan {
     readonly bump?: ReleaseBump;
     readonly version?: string;
     readonly major?: string;
+    readonly deferred?: boolean;
+    readonly competingReleasePullRequest?: number;
 }
-export declare function nextVersion(current: string, bump: ReleaseBump): string;
 export interface ReleaseInput {
     readonly root: string;
     readonly git: CommandRunner;
     readonly gh: CommandRunner;
     readonly token: string;
+    readonly runner?: CommandRunner;
     readonly now?: number;
     readonly signal?: AbortSignal;
 }
 /**
- * Recompute the release batch: the implementation pull requests merged after
- * the last release, the open release pull request, and the version rule. The
- * app never opens a release without a new merge and never merges one itself; a
- * major change stops for the owner.
+ * Recompute the batched release plan through the shared daily release planner:
+ * the same published window, classification, issue attribution, and version
+ * decision the daily job uses. A major change stops for the owner; an open
+ * release pull request is updated in place by the owner-controlled path.
  */
 export declare function planRelease(input: ReleaseInput): Promise<ReleasePlan>;
 export interface ReleasePullRequestInput extends ReleaseInput {

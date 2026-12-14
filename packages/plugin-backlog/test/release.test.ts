@@ -75,6 +75,11 @@ interface Scenario {
   readonly labels?: readonly unknown[]
   readonly concerns?: readonly string[]
   readonly script?: CommandResult
+  readonly bodiesError?: boolean
+  readonly releasesRaw?: string
+  readonly mergedRaw?: string
+  readonly openRaw?: string
+  readonly issuesRaw?: string
 }
 
 function changeNameOf(directory: string): string {
@@ -142,6 +147,8 @@ function scenarioFixture(input: Scenario): {
         return ok(archived.map((entry) => `\n${entry.directory}/proposal.md\n`).join(''))
       }
       const withBody = (args[1] ?? '').includes('%b')
+      if (withBody && input.bodiesError === true)
+        return failed('the commit bodies could not be read')
       return ok(
         commits
           .map(
@@ -157,6 +164,7 @@ function scenarioFixture(input: Scenario): {
   const gh = new Stub((command, args) => {
     if (command !== 'gh') return failed(`unexpected command ${command}`)
     if (args[0] === 'release' && args[1] === 'list') {
+      if (input.releasesRaw !== undefined) return ok(input.releasesRaw)
       return ok(
         JSON.stringify(
           input.releases ?? [
@@ -171,9 +179,17 @@ function scenarioFixture(input: Scenario): {
       )
     }
     if (args[0] === 'pr' && args[1] === 'list') {
+      if (args.includes('merged') && input.mergedRaw !== undefined) return ok(input.mergedRaw)
+      if (!args.includes('merged') && input.openRaw !== undefined) return ok(input.openRaw)
       return ok(JSON.stringify(args.includes('merged') ? (input.merged ?? []) : (input.open ?? [])))
     }
-    if (args[0] === 'issue' && args[1] === 'list') return ok(JSON.stringify(input.labels ?? []))
+    if (args[0] === 'issue' && args[1] === 'list') {
+      if (input.issuesRaw !== undefined) return ok(input.issuesRaw)
+      const defaultLabels = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].map(
+        (issue) => ({ number: issue, labels: [] }),
+      )
+      return ok(JSON.stringify(input.labels ?? defaultLabels))
+    }
     return failed(`unexpected gh ${args[0] ?? ''}`)
   })
   const windowIssues = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].sort(
@@ -666,6 +682,89 @@ describe('release window planning', () => {
       expect(['release', 'pr', 'issue'].includes(call.args[0] ?? '')).toBe(true)
       expect(call.args[1]).toBe('list')
     }
+  })
+
+  it('fails closed when the commit bodies cannot be read', async () => {
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT, bodiesError: true })
+    await expect(
+      planReleaseWindow({
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      }),
+    ).rejects.toThrow(/commit bodies could not be read/u)
+  })
+
+  it('fails closed when a completed issue has no readable label state', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+        },
+      ],
+      labels: [],
+    })
+    await expect(
+      planReleaseWindow({
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      }),
+    ).rejects.toThrow(/labels of completed issue #7/u)
+  })
+
+  it.each([
+    ['releases', { releasesRaw: '{"not":"a list"}' }, /gh release list did not return a list/u],
+    ['merged pull requests', { mergedRaw: '{"not":"a list"}' }, /did not return a list/u],
+    ['open pull requests', { openRaw: '{"not":"a list"}' }, /did not return a list/u],
+    ['issue labels', { issuesRaw: '{"not":"a list"}' }, /gh issue list did not return a list/u],
+  ])('fails closed when the %s response is not a list', async (_label, raw, expected) => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+        },
+      ],
+      ...raw,
+    })
+    await expect(
+      planReleaseWindow({
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      }),
+    ).rejects.toThrow(expected)
+  })
+
+  it('refuses a release list at the page limit instead of silently truncating', async () => {
+    const releases = Array.from({ length: 100 }, (_, index) => ({
+      tagName: `v6.0.${String(index)}`,
+      isDraft: false,
+      isPrerelease: false,
+      publishedAt: '2026-12-01T00:00:00Z',
+    }))
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT, releases })
+    await expect(
+      planReleaseWindow({
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      }),
+    ).rejects.toThrow(/page limit/u)
   })
 })
 
