@@ -16,6 +16,7 @@ import {
   type EvidenceQuery,
   type Factors,
   type FindingType,
+  type InvestigationConfirmation,
   type MeasurementGap,
   type OwnerWait,
   PERFORMANCE_JOB,
@@ -34,6 +35,7 @@ import {
   type SourceName,
   type SourceRead,
   type SourceStatus,
+  SUBSTANTIVE_GAP_MS,
   type SupportedRange,
   WINDOW_LABELS,
   type WindowBounds,
@@ -93,18 +95,6 @@ function isCursor(record: PerformanceWindowRecord): boolean {
   return isTerminal(record) || record.state === 'discarded'
 }
 
-/** Whether a recorded window belongs to the active recurrence grid. */
-function recordBelongsToSchedule(record: PerformanceWindowRecord, recurrence: Recurrence): boolean {
-  if (record.schedule !== undefined) {
-    return (
-      record.schedule.first === recurrence.first &&
-      record.schedule.intervalMs === recurrence.intervalMs
-    )
-  }
-  const offset = record.instant - recurrence.first
-  return offset >= 0 && offset % recurrence.intervalMs === 0
-}
-
 /**
  * Resolve `T` in the one deterministic order: resume an unfinished window,
  * then the next recurrence after the last completed or discarded one, then the
@@ -127,11 +117,9 @@ export function resolveWindowInstant(input: {
     return { status: 'not-due', instant: input.recurrence.first, remedy: NOT_DUE_REMEDY }
   }
   const latest = input.recurrence.first + days * step
-  // Completed windows before a new DTSTART stay in the journal as history of
-  // the previous schedule and do not count as a missed period of the new grid.
-  const cursors = records.filter(
-    (record) => isCursor(record) && recordBelongsToSchedule(record, input.recurrence),
-  )
+  // The newest boundary across active and previous schedule grids decides
+  // whether a recurrence was missed; older grids remain valid history.
+  const cursors = records.filter(isCursor)
   const last = cursors.at(-1)
   if (last === undefined) return { status: 'first', instant: latest }
   if (latest <= last.instant) {
@@ -139,8 +127,9 @@ export function resolveWindowInstant(input: {
     const replayed = terminal ?? last
     return { status: 'replay', instant: replayed.instant, record: replayed }
   }
-  const missed = Math.round((latest - last.instant) / step)
-  if (missed > 1) return { status: 'ambiguous', instant: latest, remedy: AMBIGUOUS_REMEDY }
+  if (latest - last.instant > step) {
+    return { status: 'ambiguous', instant: latest, remedy: AMBIGUOUS_REMEDY }
+  }
   return { status: 'next', instant: latest }
 }
 
@@ -617,52 +606,15 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     percentiles === undefined || baseline === undefined
       ? undefined
       : percentiles.p50 - baseline.durationMs
-  if (
-    rawOnly &&
-    percentiles !== undefined &&
-    baseline === undefined &&
-    percentiles.p50 * Math.max(1, merged.occurrences) >= MIN_SUBSTANTIVE_GAP_MS
-  ) {
-    // shortcut: fixed 5-minute materiality floor until calibration supplies a policy value
-    const exposureMs = percentiles.p50 * Math.max(1, merged.occurrences)
-    const acceptance = [
-      `Record at least 3 independent comparable observations of ${first.mechanism}`,
-      `Report an attainable baseline and owner impact for ${first.mechanism}`,
-    ]
-    return {
-      id: first.id,
-      type: 'measurement-gap',
-      component: first.component,
-      lossClass: first.lossClass,
-      mechanism: `measure ${first.mechanism}`,
-      unit,
-      claim: merged.claim,
-      occurrences: merged.occurrences,
-      samples: merged.samples,
-      tasks: merged.tasks,
-      sources: merged.sources,
-      ...(percentiles === undefined ? {} : { percentiles }),
-      impact,
-      factors,
-      ...(coverage === undefined ? {} : { coverage }),
-      refs: [...merged.refs, 'assessment:measurement-gap'],
-      ...(merged.sharedMechanisms.length === 0
-        ? {}
-        : { sharedMechanisms: merged.sharedMechanisms }),
-      ...(first.interval === undefined ? {} : { interval: first.interval }),
-      ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
-      gap: {
-        id: `${first.id}:gap`,
-        exposureMs,
-        knownDurationsMs: exposureMs,
-        blockedDecision: `decide whether to optimize ${first.mechanism}`,
-        missingMeasurement: `attainable baseline and owner impact for ${first.mechanism}`,
-        checkedSources: [...merged.sources, 'performance_evidence'],
-        acceptance,
-      },
-    }
-  }
-  const type: FindingType = merged.gap === undefined ? 'optimization' : 'measurement-gap'
+  const measuredSum = positiveDurations.reduce((sum, duration) => sum + duration, 0)
+  const gap: MeasurementGap | undefined =
+    merged.gap === undefined
+      ? undefined
+      : {
+          ...merged.gap,
+          ...(measuredSum > 0 ? { exposureMs: measuredSum, knownDurationsMs: measuredSum } : {}),
+        }
+  const type: FindingType = gap === undefined ? 'optimization' : 'measurement-gap'
   return {
     id: first.id,
     type,
@@ -687,7 +639,7 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     ...(merged.sharedMechanisms.length === 0 ? {} : { sharedMechanisms: merged.sharedMechanisms }),
     ...(first.interval === undefined ? {} : { interval: first.interval }),
     ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
-    ...(merged.gap === undefined ? {} : { gap: merged.gap }),
+    ...(gap === undefined ? {} : { gap }),
   }
 }
 
@@ -704,6 +656,8 @@ export interface PerformanceEvidenceDeps {
   readonly records?: readonly PerformanceWindowRecord[]
   readonly loadRecords?: () => Promise<readonly PerformanceWindowRecord[]>
   readonly sources: readonly PerformanceSource[]
+  /** Confirmed investigation evidence for measured candidates (never a prebuilt candidate). */
+  readonly confirmations?: readonly InvestigationConfirmation[]
   readonly researchExclusions?: readonly string[]
   readonly loadResearchExclusions?: () => Promise<readonly string[]>
   readonly maxBytes?: number
@@ -747,7 +701,7 @@ function clipObservation(
 
 const DEFAULT_MAX_BYTES = 64 * 1024
 /** Minimum observed cost before a raw observation may become a measurement-gap candidate. */
-export const MIN_SUBSTANTIVE_GAP_MS = 5 * 60_000
+export const MIN_SUBSTANTIVE_GAP_MS = SUBSTANTIVE_GAP_MS
 
 function isWindowLabel(value: string): value is WindowLabel {
   return (WINDOW_LABELS as readonly string[]).includes(value)
@@ -986,10 +940,74 @@ export async function collectPerformanceEvidence(
       JSON.stringify(left.conditions ?? []) === JSON.stringify(right.conditions ?? [])
     )
   }
+  const confirmationsById = new Map(
+    (deps.confirmations ?? []).map(
+      (confirmation) => [confirmation.candidateId, confirmation] as const,
+    ),
+  )
+  for (const confirmation of deps.confirmations ?? []) {
+    if (grouped.has(confirmation.candidateId)) continue
+    missing.push({
+      area: `confirmation:${confirmation.candidateId}`,
+      reason: 'investigation confirmation did not match any measured source observation',
+    })
+    coverage.push({
+      area: `confirmation:${confirmation.candidateId}`,
+      covered: false,
+      note: 'investigation confirmation did not match any measured source observation',
+    })
+  }
   const candidates = [...grouped.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([id, group]) => {
-      const candidate = candidateOf(mergeObservations(group), windowDays)
+      const confirmation = confirmationsById.get(id)
+      const firstObservation = group[0]
+      const confirmationObservation =
+        confirmation === undefined || firstObservation === undefined
+          ? undefined
+          : {
+              id: firstObservation.id,
+              component: firstObservation.component,
+              lossClass: firstObservation.lossClass,
+              mechanism: firstObservation.mechanism,
+              source: firstObservation.source,
+              unit: firstObservation.unit,
+              durations: [],
+              occurrences: 0,
+              samples: 0,
+              ...(confirmation.claim === undefined ? {} : { claim: confirmation.claim }),
+              ...(confirmation.baseline === undefined ? {} : { baseline: confirmation.baseline }),
+              ...(confirmation.baselineSamples === undefined
+                ? {}
+                : { baselineSamples: confirmation.baselineSamples }),
+              ...(confirmation.ownerWaits === undefined
+                ? {}
+                : { ownerWaits: confirmation.ownerWaits }),
+              ...(confirmation.taskGraphs === undefined
+                ? {}
+                : { taskGraphs: confirmation.taskGraphs }),
+              ...(confirmation.factors === undefined ? {} : { factors: confirmation.factors }),
+              ...(confirmation.verification === undefined
+                ? {}
+                : { verification: confirmation.verification }),
+              ...(confirmation.coverage === undefined ? {} : { coverage: confirmation.coverage }),
+              ...(confirmation.tasks === undefined ? {} : { tasks: confirmation.tasks }),
+              ...(confirmation.interval === undefined ? {} : { interval: confirmation.interval }),
+              ...(confirmation.acceptance === undefined
+                ? {}
+                : { acceptance: confirmation.acceptance }),
+              ...(confirmation.resources === undefined
+                ? {}
+                : { resources: confirmation.resources }),
+              ...(confirmation.gap === undefined ? {} : { gap: confirmation.gap }),
+              refs: [`investigation:${id}`],
+            }
+      const candidate = candidateOf(
+        mergeObservations(
+          confirmationObservation === undefined ? group : [...group, confirmationObservation],
+        ),
+        windowDays,
+      )
       if (candidate.claim !== 'direct') return candidate
       const repeated = repeatGroups.get(id) ?? []
       const comparable = repeated.filter(
@@ -1171,6 +1189,32 @@ export function buildPerformanceEvidenceTool(seams: PerformanceEvidenceSeams): T
           description:
             'Additional session ids to exclude; exclusions can only narrow the population.',
         },
+        confirmations: {
+          type: 'array',
+          description:
+            'Evidence fragments confirmed by the read-only investigation for measured candidate ids: baseline, owner waits, task dependency graphs, evidence-referenced factors, verification, coverage, interval/acceptance, resources, or explicit D8 gap justification. The Host still computes impacts, gates, ranking, and titles.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              candidateId: { type: 'string' },
+              claim: { type: 'string', enum: ['direct', 'comparative', 'statistical'] },
+              baseline: { type: 'object', additionalProperties: true },
+              baselineSamples: { type: 'integer' },
+              ownerWaits: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              taskGraphs: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              factors: { type: 'object', additionalProperties: true },
+              verification: { type: 'string' },
+              coverage: { type: 'number' },
+              tasks: { type: 'array', items: { type: 'string' } },
+              interval: { type: 'string' },
+              acceptance: { type: 'array', items: { type: 'string' } },
+              resources: { type: 'array', items: { type: 'object', additionalProperties: true } },
+              gap: { type: 'object', additionalProperties: true },
+            },
+            required: ['candidateId'],
+          },
+        },
       },
       required: [],
     },
@@ -1213,6 +1257,9 @@ export function buildPerformanceEvidenceTool(seams: PerformanceEvidenceSeams): T
                     seams.researchExclusions?.(exec) ?? Promise.resolve([]),
                 }),
             sources: seams.sources,
+            ...(Array.isArray(record.confirmations)
+              ? { confirmations: record.confirmations as InvestigationConfirmation[] }
+              : {}),
             ...(seams.maxBytes === undefined ? {} : { maxBytes: seams.maxBytes }),
             ...(seams.isDirectory === undefined ? {} : { isDirectory: seams.isDirectory }),
           },

@@ -256,7 +256,8 @@ function sameIntent(left, right) {
         left.bodyDigest === right.bodyDigest &&
         left.metadataDigest === right.metadataDigest &&
         left.body === right.body &&
-        JSON.stringify(left.labels) === JSON.stringify(right.labels));
+        JSON.stringify([...new Set(left.labels)].sort()) ===
+            JSON.stringify([...new Set(right.labels)].sort()));
 }
 function okRecords(records) {
     return [...records].sort((left, right) => left.instant - right.instant);
@@ -560,7 +561,8 @@ async function recoverWindows(context, auth, records) {
         return failure('ambiguous-journal', 'The performance window journal is inconsistent with its daily UTC recurrence; inspect .dsh/backlog/performance/ before recovering');
     }
     const step = auth.recurrence.intervalMs;
-    const days = Math.floor((context.now - auth.recurrence.first) / step);
+    const recoveryStart = context.runStart ?? context.now;
+    const days = Math.floor((recoveryStart - auth.recurrence.first) / step);
     if (days < 0) {
         return failure('window-not-due', 'Check the performance job recurrence rule: no recurrence has started at or before this run');
     }

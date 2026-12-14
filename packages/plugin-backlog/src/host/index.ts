@@ -24,7 +24,11 @@ import {
   type ProjectEvidenceApi,
 } from './performance-contract.js'
 import { buildPerformanceEvidenceTool } from './performance-evidence.js'
-import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js'
+import {
+  performanceFrozenLabels,
+  performanceOperationGuard,
+  performancePublishGuard,
+} from './performance-publication.js'
 import {
   createPerformanceSources,
   readProjectReviewEvidence,
@@ -450,6 +454,7 @@ export function apply(ctx: Context): void {
         }
         return performanceOperationGuard(input)
       },
+      draftLabels: async (input) => performanceFrozenLabels(input),
       onRejected: async (rejected) => {
         if (rejected.jobId !== PERFORMANCE_JOB) return
         const logicalRunId = rejected.logicalRunId ?? rejected.runId

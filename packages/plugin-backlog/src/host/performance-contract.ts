@@ -365,6 +365,27 @@ export interface EvidenceMissingEntry {
   readonly reason: string
 }
 
+/** Observed-cost materiality floor shared by automatic and provided measurement gaps. */
+export const SUBSTANTIVE_GAP_MS = 5 * 60_000
+
+/** Structured evidence supplied by the read-only investigation for one measured candidate. */
+export interface InvestigationConfirmation {
+  readonly candidateId: string
+  readonly claim?: ClaimKind
+  readonly baseline?: Baseline
+  readonly baselineSamples?: number
+  readonly ownerWaits?: readonly OwnerWait[]
+  readonly taskGraphs?: readonly EngineeringTask[]
+  readonly factors?: Factors
+  readonly verification?: string
+  readonly coverage?: number
+  readonly tasks?: readonly string[]
+  readonly interval?: string
+  readonly acceptance?: readonly string[]
+  readonly resources?: readonly ResourceImpact[]
+  readonly gap?: MeasurementGap
+}
+
 export interface PerformanceEvidenceBundle {
   readonly ok: true
   readonly window: { readonly from: number; readonly to: number; readonly label: WindowLabel }

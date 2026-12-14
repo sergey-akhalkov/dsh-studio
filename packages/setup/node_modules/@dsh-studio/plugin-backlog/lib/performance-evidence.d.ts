@@ -1,6 +1,6 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type BacklogConfig } from './config.js';
-import { type EngineeringTask, type OwnerWait, type Percentiles, type PerformanceEvidenceRequest, type PerformanceEvidenceResult, type PerformanceObservation, type PerformanceSource, type PerformanceWindowRecord, type Recurrence, type ResourceImpact, type ReviewRecord, type SupportedRange, type WindowBounds, type WindowDerivation, type WindowLabel } from './performance-contract.js';
+import { type EngineeringTask, type InvestigationConfirmation, type OwnerWait, type Percentiles, type PerformanceEvidenceRequest, type PerformanceEvidenceResult, type PerformanceObservation, type PerformanceSource, type PerformanceWindowRecord, type Recurrence, type ResourceImpact, type ReviewRecord, type SupportedRange, type WindowBounds, type WindowDerivation, type WindowLabel } from './performance-contract.js';
 export * from './performance-contract.js';
 /** One selectable half-open window around the occurrence instant. */
 export declare function windowBounds(instant: number, label: WindowLabel): WindowBounds;
@@ -65,6 +65,8 @@ export interface PerformanceEvidenceDeps {
     readonly records?: readonly PerformanceWindowRecord[];
     readonly loadRecords?: () => Promise<readonly PerformanceWindowRecord[]>;
     readonly sources: readonly PerformanceSource[];
+    /** Confirmed investigation evidence for measured candidates (never a prebuilt candidate). */
+    readonly confirmations?: readonly InvestigationConfirmation[];
     readonly researchExclusions?: readonly string[];
     readonly loadResearchExclusions?: () => Promise<readonly string[]>;
     readonly maxBytes?: number;

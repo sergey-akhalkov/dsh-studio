@@ -10,7 +10,7 @@ import { buildImplementationTool } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
 import { buildPerformanceEvidenceTool } from './performance-evidence.js';
-import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js';
+import { performanceFrozenLabels, performanceOperationGuard, performancePublishGuard, } from './performance-publication.js';
 import { createPerformanceSources, readProjectReviewEvidence, readVitestMeasurements, readWorkflowPhaseEvidence, } from './performance-sources.js';
 import { buildPerformanceWindowTool, readPerformanceWindowRecords, recordPerformanceRejection, } from './performance-window.js';
 import { buildProposalTool } from './proposal.js';
@@ -364,6 +364,7 @@ export function apply(ctx) {
                 }
                 return performanceOperationGuard(input);
             },
+            draftLabels: async (input) => performanceFrozenLabels(input),
             onRejected: async (rejected) => {
                 if (rejected.jobId !== PERFORMANCE_JOB)
                     return;

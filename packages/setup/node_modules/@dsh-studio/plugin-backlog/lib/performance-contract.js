@@ -30,6 +30,8 @@ export const BASELINE_PRECEDENCE = [
     'historical',
     'budget',
 ];
+/** Observed-cost materiality floor shared by automatic and provided measurement gaps. */
+export const SUBSTANTIVE_GAP_MS = 5 * 60_000;
 /** The Cordis service name observability provides and backlog reads optionally. */
 export const PROJECT_EVIDENCE_SERVICE = 'observabilityEvidence';
 /** The `performance_window` Host tool actions. */
