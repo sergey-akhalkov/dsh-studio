@@ -2,7 +2,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, scopedCurrentWorktreeDigest, } from './evidence.js';
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit } from './git.js';
 import { SESSION_ID } from './involvement.js';
@@ -296,6 +296,19 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
                 : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
             current = digest !== undefined && raw.digest === digest;
         }
+    }
+    // A record that names its reviewed revision must be backed by the branch's
+    // committed inputs, as the archive gate verifies, not only by a matching worktree.
+    if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+        const reviewed = await reviewedRevisionError({
+            workspace,
+            change,
+            reviewedHead: raw.reviewedHead,
+            record: raw,
+            runGit,
+        });
+        if (reviewed !== undefined)
+            current = false;
     }
     const target = isRecord(raw.target) ? raw.target : {};
     const model = nonEmpty(target.model);
