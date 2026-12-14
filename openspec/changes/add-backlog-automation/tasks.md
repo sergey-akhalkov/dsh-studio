@@ -326,7 +326,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `review.test.ts`, `review-snapshot.test.ts`, and `tasks.test.ts` cover previously approved checked
       tasks, excluded unchecked tasks, changed task text, and individual tasks outside a resolvable section
       without changing queue, retry, settlement, or portable approval behavior.
-- [ ] 14.2 Implement assignment-aware read-only status in `review-status.ts` and `index.ts` for whole-spec,
+- [x] 14.2 Implement assignment-aware read-only status in `review-status.ts` and `index.ts` for whole-spec,
       section, individual-task, and integration reviews. Match the actual dispatch worktree, starting
       revision, section identity, assigned ids, recorded review run, reviewed inputs, and complete current
       checked set. Report missing or stale evidence and the current pending, `FINDINGS`, or `ERROR` result;
