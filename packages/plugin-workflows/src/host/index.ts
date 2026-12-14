@@ -9109,11 +9109,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
      * admission time. A resumed run keeps its own earlier reservation facts;
      * a caller joining a live run never reaches this write.
      */
-    const stampReviewReservation = async (run: WorkflowRun): Promise<WorkflowRun> => {
+    const stampReviewReservation = async (
+      run: WorkflowRun,
+      alreadyLocked = false,
+    ): Promise<WorkflowRun> => {
       const stepId = reservationStepId
       if (stepId === undefined) return run
       const admittedAt = journal.time()
-      return withRunLock(run.id, async () => {
+      // A resume path already holds the run's lifecycle lock; taking it again
+      // would wait on itself. The fresh path takes it here.
+      const stamp = async (): Promise<WorkflowRun> => {
         const current = await readAuthenticatedRun(input.workspace, run.id, input.auth)
         if (current === undefined) return run
         const phases = current.steps.find((step) => step.id === stepId)?.phases
@@ -9124,7 +9129,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         })
         const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
         return published ? stamped : current
-      })
+      }
+      return alreadyLocked ? stamp() : withRunLock(run.id, stamp)
     }
     /**
      * A stop that lands after the fresh run's rename must not leave a running
@@ -9602,7 +9608,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             )
             decision = {
               kind: 'started',
-              run: await stampReviewReservation(nextRun),
+              run: await stampReviewReservation(nextRun, true),
               generation: runGeneration(current.id),
               resumed: true,
             }
@@ -9662,7 +9668,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         )
         decision = {
           kind: 'started',
-          run: await stampReviewReservation(rebound),
+          run: await stampReviewReservation(rebound, true),
           generation: runGeneration(current.id),
           resumed: true,
         }
