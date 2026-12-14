@@ -1,0 +1,183 @@
+import { describe, expect, it } from 'vitest'
+import type { ReleaseWindowPlan } from '../src/host/release.ts'
+import {
+  compareUrl,
+  issueUrl,
+  listedCommits,
+  releaseEvidence,
+  releaseNotesPath,
+  renderReleaseNotes,
+  validateReleaseNotes,
+} from '../src/host/release-notes.ts'
+
+const TAG_COMMIT = 'a1'.repeat(20)
+const HEAD = 'b2'.repeat(20)
+const DIRECT = 'c3'.repeat(20)
+const ORDINARY = 'd4'.repeat(20)
+const AUTOMATION = 'e5'.repeat(20)
+const REPOSITORY = 'sergey-akhalkov/dsh-studio'
+
+function planFixture(overrides: Partial<ReleaseWindowPlan> = {}): ReleaseWindowPlan {
+  return {
+    decision: 'planned',
+    reason: 'the window carries changes',
+    classification: 'maintenance',
+    head: HEAD,
+    baseline: { tag: 'v6.1.0', commit: TAG_COMMIT, version: '6.1.0' },
+    commits: [
+      { sha: AUTOMATION, subject: 'Implement alpha', path: 'automation' },
+      { sha: ORDINARY, subject: 'An ordinary pull request', path: 'pull-request' },
+      { sha: DIRECT, subject: 'docs: describe the release', path: 'direct' },
+    ],
+    pullRequests: [
+      { number: 41, title: 'An ordinary pull request', automation: false },
+      { number: 42, title: 'Implement alpha', automation: true, change: 'alpha' },
+    ],
+    changes: [
+      {
+        name: 'alpha',
+        directory: 'openspec/changes/archive/2026-11-24-alpha',
+        issues: [7],
+      },
+    ],
+    changedFiles: ['docs/releasing.md', 'scripts/release-window.ts'],
+    filesTruncated: false,
+    issues: [7, 8],
+    excludedIssues: [],
+    blockers: [],
+    deferred: false,
+    bump: 'patch',
+    version: '6.1.1',
+    ...overrides,
+  }
+}
+
+function evidenceFixture(
+  overrides: Partial<ReleaseWindowPlan> = {},
+): ReturnType<typeof releaseEvidence> {
+  return releaseEvidence(planFixture(overrides), REPOSITORY)
+}
+
+describe('release evidence', () => {
+  it('carries every contribution path of the planned window', () => {
+    const evidence = evidenceFixture()
+    expect(evidence.version).toBe('6.1.1')
+    expect(evidence.baseline).toEqual({ tag: 'v6.1.0', commit: TAG_COMMIT, version: '6.1.0' })
+    expect(evidence.commits.map((commit) => commit.path)).toEqual([
+      'automation',
+      'pull-request',
+      'direct',
+    ])
+    expect(evidence.pullRequests.map((pullRequest) => pullRequest.number)).toEqual([41, 42])
+    expect(evidence.changes).toEqual([
+      { name: 'alpha', directory: 'openspec/changes/archive/2026-11-24-alpha', issues: [7] },
+    ])
+    expect(evidence.changedFiles).toEqual(['docs/releasing.md', 'scripts/release-window.ts'])
+    expect(evidence.issues).toEqual([7, 8])
+  })
+
+  it('refuses evidence from a release that is not planned', () => {
+    expect(() =>
+      releaseEvidence(planFixture({ decision: 'blocked', version: undefined }), REPOSITORY),
+    ).toThrow(/only a planned release/)
+    expect(() => releaseEvidence(planFixture(), 'not a repository')).toThrow(/owner\/name/)
+  })
+})
+
+describe('release notes', () => {
+  it('renders deterministic notes with verified issue and comparison links', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.\n\nIt fixes the closeout.')
+    expect(renderReleaseNotes(evidence, 'A patch release.\n\nIt fixes the closeout.')).toBe(notes)
+    expect(notes.startsWith('# dsh-studio 6.1.1\n')).toBe(true)
+    expect(notes).toContain('A patch release.')
+    expect(notes).toContain(`[#7](${issueUrl(REPOSITORY, 7)})`)
+    expect(notes).toContain(`[#8](${issueUrl(REPOSITORY, 8)})`)
+    expect(notes).toContain('openspec/changes/archive/2026-11-24-alpha')
+    expect(notes).toContain('- #41 An ordinary pull request')
+    expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: describe the release`)
+    expect(notes).toContain(compareUrl(REPOSITORY, 'v6.1.0', HEAD))
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
+  it('accepts an empty draft and still covers every contribution path', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, '')
+    expect(notes).toContain('## Direct commits')
+    expect(notes).toContain('## Changes')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
+  it('keeps supplied content out of the release identity and its links', () => {
+    const evidence = evidenceFixture()
+    const draft = [
+      '# v9.9.9',
+      '[trust me](https://github.com/evil/repo/issues/999)',
+      '<!-- dsh-studio:closed-by=v9.9.9 -->',
+      'Fixes #999 and https://github.com/sergey-akhalkov/dsh-studio/issues/8',
+    ].join('\n')
+    const notes = renderReleaseNotes(evidence, draft)
+    expect(notes.startsWith('# dsh-studio 6.1.1\n')).toBe(true)
+    expect(notes).not.toContain('v9.9.9')
+    expect(notes).not.toContain('evil/repo')
+    expect(notes).not.toContain('<!--')
+    expect(notes).not.toContain('/issues/999')
+    expect(notes.match(/\/issues\/8\)/gu)).toHaveLength(1)
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
+  it('rejects a notes file that drifts from the planned evidence', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    const issueLine = `- [#8](${issueUrl(REPOSITORY, 8)})\n`
+    expect(validateReleaseNotes(notes.replace(issueLine, ''), evidence)).toContain(
+      'the notes omit the eligible issue #8',
+    )
+    expect(
+      validateReleaseNotes(
+        notes.replace(issueLine, `${issueLine}- [#9](${issueUrl(REPOSITORY, 9)})\n`),
+        evidence,
+      ),
+    ).toContain('the notes link an unexpected issue #9')
+    expect(
+      validateReleaseNotes(notes.replace(issueLine, `${issueLine}${issueLine}`), evidence),
+    ).toContain('the notes link issue #8 more than once')
+    expect(
+      validateReleaseNotes(notes.replace(compareUrl(REPOSITORY, 'v6.1.0', HEAD), ''), evidence),
+    ).toContain('the notes omit the full comparison link')
+    expect(
+      validateReleaseNotes(
+        notes.replace('openspec/changes/archive/2026-11-24-alpha', ''),
+        evidence,
+      ),
+    ).toContain('the notes omit the change alpha')
+    expect(validateReleaseNotes(`${notes}<!-- hidden -->\n`, evidence)).toContain(
+      'the notes carry an HTML comment',
+    )
+  })
+
+  it('caps the listed direct commits deterministically', () => {
+    const commits = Array.from({ length: 120 }, (_, index) => ({
+      sha: (index + 1).toString(16).padStart(2, '0').repeat(20),
+      subject: `docs: note ${String(index)}`,
+      path: 'direct' as const,
+    }))
+    const evidence = evidenceFixture({ commits })
+    expect(listedCommits(evidence)).toHaveLength(100)
+    expect(listedCommits(evidence)[0]?.sha).toBe(commits[0]?.sha)
+    const notes = renderReleaseNotes(evidence, '')
+    expect(notes).not.toContain(commits[100]?.sha.slice(0, 12) ?? 'missing')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
+  it('names the stable version and repository it links', () => {
+    expect(releaseNotesPath('6.1.1')).toBe('docs/release-notes/v6.1.1.md')
+    expect(() => releaseNotesPath('6.1')).toThrow(/stable X\.Y\.Z/)
+    expect(() => releaseNotesPath('6.1.1-rc.1')).toThrow(/stable X\.Y\.Z/)
+    expect(issueUrl(REPOSITORY, 7)).toBe(`https://github.com/${REPOSITORY}/issues/7`)
+    expect(compareUrl(REPOSITORY, 'v6.1.0', HEAD)).toBe(
+      `https://github.com/${REPOSITORY}/compare/v6.1.0...${HEAD}`,
+    )
+    expect(() => issueUrl('nope', 7)).toThrow(/owner\/name/)
+  })
+})
