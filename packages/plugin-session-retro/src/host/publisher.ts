@@ -728,8 +728,35 @@ function acquireLock(root: string, now: number): string {
   }
 }
 
+/**
+ * Wait for the durable cross-process publisher lock. A second Host or process
+ * serializes its staging and publication behind the first instead of replacing
+ * the shared recovery plan.
+ */
+export async function acquirePublisherLock(
+  root: string,
+  now: number,
+  waitMs = 30_000,
+): Promise<string> {
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    try {
+      return acquireLock(root, now)
+    } catch (error) {
+      if (
+        !(error instanceof RetroError) ||
+        !/another publisher holds the lock/u.test(error.message) ||
+        Date.now() >= deadline
+      ) {
+        throw error
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+  }
+}
+
 /** Remove the publisher lock this run owns; a replaced lock belongs to another run. */
-function releaseLock(lock: string): void {
+export function releaseLock(lock: string): void {
   try {
     const value: unknown = JSON.parse(readFileSync(lock, 'utf8'))
     const owner = isRecord(value) ? value.pid : undefined
@@ -1603,6 +1630,8 @@ export interface PublishOptions {
   readonly now: number
   /** Overrides the stored-positions reader; tests inject a read failure. */
   readonly readPositionsFile?: PositionsReader
+  /** The caller already owns the durable publisher lock. */
+  readonly lockHeld?: boolean
 }
 
 interface PublishState {
@@ -1915,7 +1944,7 @@ function readStashedPlan(text: string | undefined): Plan | undefined {
  * cap, priority, quiet windows, and read-back, then commit private progress.
  */
 export function publishPlan(options: PublishOptions): PublishResult {
-  const lock = acquireLock(options.root, options.now)
+  const lock = options.lockHeld === true ? undefined : acquireLock(options.root, options.now)
   try {
     // Freeze the pending window locally first: every repeated external check
     // below runs after this window's plan is on disk, so a failing check leaves
@@ -2262,7 +2291,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
       quiet,
     }
   } finally {
-    releaseLock(lock)
+    if (lock !== undefined) releaseLock(lock)
   }
 }
 
@@ -2281,6 +2310,8 @@ export interface MainOptions {
   env?: NodeJS.ProcessEnv
   out?: (line: string) => void
   err?: (line: string) => void
+  /** The caller already owns the durable publisher lock. */
+  lockHeld?: boolean
 }
 
 interface ParsedArguments {
@@ -2375,7 +2406,13 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
       err(`session-retro: the plan file does not exist: ${planFile}`)
       return 1
     }
-    const result = publishPlan({ root, planFile, command, now })
+    const result = publishPlan({
+      root,
+      planFile,
+      command,
+      now,
+      ...(options.lockHeld === true ? { lockHeld: true } : {}),
+    })
     out(JSON.stringify(result, null, 2))
     return 0
   } catch (error) {

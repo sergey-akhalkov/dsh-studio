@@ -9,11 +9,13 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appInstallationToken, installationTokenEnv, type SecretReader } from './app-token.js'
 import { collectEvidence, type SessionQuery, serializeDigest } from './evidence.js'
 import {
+  acquirePublisherLock,
   type Command,
   defaultPlanFile,
   main,
   processCommand,
   recoveryStashFile,
+  releaseLock,
 } from './publisher.js'
 
 /**
@@ -353,6 +355,7 @@ async function runPublisher(
   root: string,
   mode: 'preflight' | 'inventory' | 'publish',
   argv: readonly string[],
+  options: { readonly lockHeld?: boolean } = {},
 ): Promise<unknown> {
   const token = await installationToken(deps, root)
   const output: string[] = []
@@ -367,6 +370,7 @@ async function runPublisher(
     command: deps.command ?? processCommand(root),
     env: installationTokenEnv(token),
     ...(deps.now === undefined ? {} : { now: deps.now() }),
+    ...(options.lockHeld === true ? { lockHeld: true } : {}),
   })
   if (code !== 0) {
     throw new Error(
@@ -386,20 +390,6 @@ function replaceFile(file: string, text: string): void {
   const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
   writeFileSync(temporary, text, 'utf8')
   renameSync(temporary, file)
-}
-
-/** Publish calls this process runs one after another; the recovery plan is shared. */
-let publishQueue: Promise<void> = Promise.resolve()
-
-// shortcut: the queue serializes publish calls in this process; two Host
-// processes on one checkout still stage the shared recovery plan concurrently.
-function serializePublish<T>(run: () => Promise<T>): Promise<T> {
-  const result = publishQueue.then(() => run())
-  publishQueue = result.then(
-    () => undefined,
-    () => undefined,
-  )
-  return result
 }
 
 /**
@@ -461,20 +451,21 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         mkdirSync(dirname(file), { recursive: true })
         const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
         writeFileSync(incoming, text, 'utf8')
+        let lock: string | undefined
         try {
-          return await serializePublish(async () => {
-            // The publisher mints the installation token before it reads or
-            // saves the plan, so a failed mint would lose the submission with
-            // its incoming file. Persist it at the recovery location first and
-            // keep the plan it replaces for the publisher's rejection rollback.
-            const stash = recoveryStashFile(file)
-            if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
-            else rmSync(stash, { force: true })
-            replaceFile(file, text)
-            argv.push('--plan', incoming)
-            return runPublisher(deps, root, action, argv)
-          })
+          lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now())
+          // The publisher mints the installation token before it reads or
+          // saves the plan, so a failed mint would lose the submission with
+          // its incoming file. Persist it at the recovery location first and
+          // keep the plan it replaces for the publisher's rejection rollback.
+          const stash = recoveryStashFile(file)
+          if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
+          else rmSync(stash, { force: true })
+          replaceFile(file, text)
+          argv.push('--plan', incoming)
+          return await runPublisher(deps, root, action, argv, { lockHeld: true })
         } finally {
+          if (lock !== undefined) releaseLock(lock)
           rmSync(incoming, { force: true })
         }
       }

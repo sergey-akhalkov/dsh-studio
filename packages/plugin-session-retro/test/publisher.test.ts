@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -3304,6 +3304,36 @@ describe('session_retro_publish tool', () => {
     const after = loadProgress(progressFile(root))
     expect(after.recentWindows).toHaveLength(1)
     expect(after.pending?.id).not.toBe(window.id)
+  })
+
+  it('stages a submission under the cross-process publisher lock', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const saved = `${JSON.stringify(planFor(window, []))}\n`
+    await writeFile(defaultPlanFile(root), saved, 'utf8')
+    // Another process holds the durable publisher lock.
+    writeFileSync(lockFile(root), `${JSON.stringify({ pid: process.pid + 1, at: NOW })}\n`, 'utf8')
+    const submitted = JSON.stringify(planFor(window, [safeCandidate('waits-lock-0001', 2)]))
+    const publish = tool.execute({ action: 'publish', root, plan: submitted }, {} as never)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    // The waiting call changed neither the saved recovery plan nor the lock.
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(saved)
+    expect(existsSync(lockFile(root))).toBe(true)
+    await rm(lockFile(root), { force: true })
+    const result = (await publish) as { created: number[] }
+    expect(result.created).toHaveLength(1)
+    expect(existsSync(lockFile(root))).toBe(false)
+    expect(fake.issues.map((issue) => issue.body)).toEqual([
+      expect.stringContaining('<!-- dsh-studio:retro-key=waits-lock-0001 -->'),
+    ])
   })
 
   it('refuses a relative root and a publish without a plan', async () => {
