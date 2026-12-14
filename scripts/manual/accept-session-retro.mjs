@@ -1034,10 +1034,10 @@ function retroEnvironment(fakeName) {
   return env
 }
 
-const publisherEntry = join(repoRoot, 'packages', 'plugin-session-retro', 'lib', 'publisher.js')
+const toolRunner = join(fakeTools, 'run-tool.mjs')
 
 function runRetro(fakeName, workspace, args, timeout = 180_000) {
-  return run(process.execPath, [publisherEntry, ...args], {
+  return run(process.execPath, [toolRunner, ...args], {
     cwd: workspace,
     env: retroEnvironment(fakeName),
     timeout,

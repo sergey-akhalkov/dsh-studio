@@ -249,7 +249,9 @@ progress in the main checkout's `.dsh/session-retro`; the backlog state stays in
 checkout. The checked publisher ships in the `plugin-session-retro` bundle as the
 `session_retro_publish` Host tool (preflight, inventory, publish), so no checkout needs a copied
 `scripts/session-retro.ts`, and the target repository is the one the checkout reports through
-`gh repo view`.
+`gh repo view`. The manual acceptance harness drives the bundled tool through
+`scripts/manual/fixtures/session-retro-fake/run-tool.mjs` (built `plugin-session-retro` Host entry),
+not a repository-local script.
 
 The old weekly retrospective task is the owner's; the automation never edits it. Before the first
 daily run the owner disables it. The first scheduled run then resumes the existing progress: a

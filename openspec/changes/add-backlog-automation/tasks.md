@@ -191,7 +191,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       persistence, retries, serialized deliveries per issue, parallel independent issues, registry sync,
       reopening, and suspension of missing, archived, conflicting, or inconsistent sessions without creating
       replacements or per-issue polling schedules.
-- [ ] 11.3 Implement the optional Host-generated `sessionId` marker in `publisher.ts` and its binding check
+- [x] 11.3 Implement the optional Host-generated `sessionId` marker in `publisher.ts` and its binding check
       in `schedule.ts`. Preserve the latest issue text and unrelated markers, verify the published body, and
       reconcile uncertain writes against locally owned task, repository, issue, session, and checkout
       evidence; verify `publisher.test.ts` and `schedule.test.ts` reject copied, malformed, conflicting, and
@@ -223,7 +223,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 12. GitHub identity, polling, owner discussion, and approval — `packages/plugin-backlog/src/host/github.ts`, `packages/plugin-backlog/src/host/approval.ts`, `packages/plugin-backlog/src/host/monitor.ts`
 
-- [ ] 12.1 Implement one authenticated installed-app identity and pull-request ownership comparison in
+- [x] 12.1 Implement one authenticated installed-app identity and pull-request ownership comparison in
       `github.ts` and `approval.ts`. Prefer stable account identifiers, recognize `<slug>[bot]` and
       `app/<slug>`, require independent bot evidence for a bare slug, and validate repository, source
       repository, branch pair, and change association. Renew installation credentials at operation
@@ -419,7 +419,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `board.test.ts` covers exploration-only issues, explicit apply waits, direct entry, every issue in a
       shared change, missing sessions, recovery, incompatible protection, pending H2 checks without an H2
       approval prompt, and refresh without starting a session or writing to GitHub.
-- [ ] 16.4 Implement migration and rollback reconciliation in `config.ts`, `schedule.ts`, `state.ts`,
+- [x] 16.4 Implement migration and rollback reconciliation in `config.ts`, `schedule.ts`, `state.ts`,
       `monitor.ts`, and `implementation.ts`. Preserve supported registry values, job ids, owned schedules,
       checkout, discovery caps, completed tasks, valid review evidence, and receipts. Reconcile existing
       app-owned pull requests, active and archived-unreleased changes, issue associations, claims, and
@@ -427,7 +427,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       live H1 approval and exact archive-only successor; verify `config.test.ts`, `state.test.ts`,
       `schedule.test.ts`, and `monitor.test.ts` cover proven recovery, ambiguous ownership, invalid legacy
       archives, and disabling owned registry and issue tasks without losing recoverable state.
-- [ ] 16.5 Update `assets/backlog/SKILL.md`, `assets/backlog-proposal/SKILL.md`,
+- [x] 16.5 Update `assets/backlog/SKILL.md`, `assets/backlog-proposal/SKILL.md`,
       `assets/backlog-implementation/SKILL.md`, `assets/backlog-monitor/SKILL.md`, the discovery and
       retrospective guidance under `assets/`, and their catalog descriptions in `src/host/index.ts`
       within `packages/plugin-backlog`. Cover the nine labels, owner decisions, persistent delivery,

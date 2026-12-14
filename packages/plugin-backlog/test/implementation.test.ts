@@ -3041,7 +3041,7 @@ describe('release planning', () => {
     expect(plan.action).toBe('stop')
   })
 
-  it('updates an existing release pull request in place and stops it when a newly discovered removal blocks release', async () => {
+  it('updates an existing release pull request in place for a patch-to-minor promotion and stops it when a newly discovered removal blocks release', async () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
     await writeIdentity(root, {
