@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
       EN: () => EN,
       PANEL_COMMAND_ID: () => PANEL_COMMAND_ID,
       ROOT_ADDRESS: () => ROOT_ADDRESS,
+      activate: () => activate,
       apply: () => apply,
       createTabBody: () => createTabBody,
       inject: () => inject,
@@ -1407,7 +1408,7 @@ window.__ModuleLoader__.load({
     }
     var PANEL_COMMAND_ID = "dependencies.panel";
     var PANEL_SERVICES = ["sidebarRightTabs", "slots", "locale", "sidebarRight", "shortcuts"];
-    function apply(ctx, options = {}) {
+    function activate(ctx, options = {}) {
       const store = createDependenciesStore(options.request ?? defaultRequest(ctx));
       void store.load();
       const registerPanel = (scope) => {
@@ -1475,6 +1476,9 @@ window.__ModuleLoader__.load({
         return;
       }
       if (typeof ctx.inject === "function") ctx.inject(PANEL_SERVICES, registerPanel);
+    }
+    function apply(ctx) {
+      activate(ctx);
     }
     return module.exports;
   },

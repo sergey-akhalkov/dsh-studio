@@ -966,7 +966,7 @@ window.__ModuleLoader__.load({
     }
 
     // packages/plugin-notifications/src/client/index.tsx
-    var inject = ["slots", "locale", "sessions", "layout"];
+    var inject = ["slots", "locale", "sessions", "layout", "uiSession.sessionStatus"];
     var REGISTRATION_ID = "dsh-studio-notifications";
     function apply(ctx) {
       const slots = ctx.get("slots");

@@ -47,7 +47,7 @@ function modules(): (id: string) => unknown {
   }
 }
 
-function fakeContext(options: { withSessions?: boolean } = {}): {
+function fakeContext(inject: readonly string[]): {
   ctx: unknown
   slots: SlotCall[]
   injected: string[]
@@ -96,7 +96,7 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
           },
         }
       }
-      if (options.withSessions !== false && name === 'sessions') {
+      if (name === 'sessions') {
         return {
           list: {
             getSnapshot: () => ({ ids: Object.keys(rows), byId: rows }),
@@ -109,12 +109,17 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
       }
       if (name === 'uiSession') {
         return {
-          sessionStatus: {
-            getSnapshot: () => new Map(),
-            subscribe: () => {
-              events.push('subscribe:status')
-              return () => {}
-            },
+          get sessionStatus() {
+            if (!inject.includes('uiSession.sessionStatus')) {
+              throw new Error('cannot get property "uiSession.sessionStatus" without inject')
+            }
+            return {
+              getSnapshot: () => new Map(),
+              subscribe: () => {
+                events.push('subscribe:status')
+                return () => {}
+              },
+            }
           },
         }
       }
@@ -154,13 +159,30 @@ describe('client bundle registration', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
     expect(registration.id).toBe('@dsh-studio/plugin-notifications')
-    expect(module.inject).toEqual(['slots', 'locale', 'sessions', 'layout'])
+    expect(module.inject).toEqual([
+      'slots',
+      'locale',
+      'sessions',
+      'layout',
+      'uiSession.sessionStatus',
+    ])
+  })
+
+  it('orders the session status client package before the plugin', () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      dsh?: { client?: { inject?: string[] } }
+    }
+    expect(manifest.dsh?.client?.inject).toEqual([
+      '@deepseek-ai/dsh-client-ui-layout',
+      '@deepseek-ai/dsh-client-ui-session-status',
+      '@deepseek-ai/dsh-client-ui-settings-general',
+    ])
   })
 
   it('starts the runtime and registers only the settings row under the row id', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
-    const fake = fakeContext()
+    const fake = fakeContext(module.inject ?? [])
     module.apply?.(fake.ctx)
     expect(fake.locale.namespace).toBe('dsh-studio-notifications')
     expect(fake.locale.dictionary?.['os.untitled']).toBe('Session')
@@ -184,7 +206,7 @@ describe('client bundle registration', () => {
   it('subscribes to the session sources before Settings opens', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
-    const fake = fakeContext()
+    const fake = fakeContext(module.inject ?? [])
     module.apply?.(fake.ctx)
     const status = fake.events.indexOf('subscribe:status')
     const sessions = fake.events.indexOf('subscribe:sessions')
@@ -194,6 +216,15 @@ describe('client bundle registration', () => {
     expect(opened).toBeGreaterThanOrEqual(0)
     expect(status).toBeLessThan(opened)
     expect(sessions).toBeLessThan(opened)
+    fake.dispose()
+  })
+
+  it('passes the strict Cordis service gate when reading uiSession.sessionStatus', () => {
+    const registration = loadClient()
+    const module = registration.factory(modules())
+    const fake = fakeContext(module.inject ?? [])
+    module.apply?.(fake.ctx)
+    expect(fake.events).toContain('subscribe:status')
     fake.dispose()
   })
 

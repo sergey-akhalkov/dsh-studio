@@ -10,14 +10,14 @@ import { createRuntime } from './runtime.ts'
 import { NotificationsSettingsRow } from './settings.tsx'
 
 /**
- * Client services the bundle needs; a host without them stays inert. `sessions`
- * and `layout` are required because together they decide whether the owner is
- * already looking at the affected conversation. `uiSession` stays optional: it
- * carries the live status, while the `sessions.list` catalog is the documented
- * fallback for a finished turn, so requiring it would silence a host that
- * reports completions through the catalog alone.
+ * Client services the bundle declares; Cordis withholds activation until they
+ * are present. `sessions` and `layout` decide whether the owner is already
+ * looking at the affected conversation, and `uiSession.sessionStatus` is the
+ * live status source the runtime reads directly. That service exists across the
+ * supported DSH range; the `sessions.list` catalog fallback in the runtime stays
+ * only as a defensive branch for a partial host.
  */
-export const inject = ['slots', 'locale', 'sessions', 'layout']
+export const inject = ['slots', 'locale', 'sessions', 'layout', 'uiSession.sessionStatus']
 
 /** The registration id of the settings row; it matches the generated row id. */
 export const REGISTRATION_ID = 'dsh-studio-notifications'
