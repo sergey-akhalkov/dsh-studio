@@ -605,6 +605,79 @@ describe('backlog preflight', () => {
     expect(calls).toEqual([])
   })
 
+  it('rejects conflicts with owner request labels and reports a case-variant required label as a rename', async () => {
+    for (const key of ['explore', 'propose', 'apply'] as const) {
+      const config = parseBacklogConfig(
+        JSON.stringify({
+          app: { appId: '12345', installationId: '67890' },
+          labels: { [key]: 'Performance-Optimization' },
+          jobs: [{ id: 'performance-tuning', enabled: true }],
+        }),
+        'checkout',
+      )
+      const { runner: gh, calls } = fakeRunner({})
+      const result = await runPreflight({
+        ...input().value,
+        config,
+        gh,
+        api: fakeApi().api,
+        tools: {
+          get: (name) =>
+            ['performance_evidence', 'performance_window', 'backlog_publish'].includes(name)
+              ? {}
+              : undefined,
+        },
+        skills: {
+          list: () =>
+            Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+        },
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) expect(result.remedy).toContain(`labels.${key}`)
+      expect(calls).toEqual([])
+    }
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+      value.root,
+    )
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          ...(JSON.parse(GH_COMMANDS['gh label list --limit 100 --json name'].stdout) as Array<{
+            name: string
+          }>),
+          { name: 'Performance-Optimization' },
+        ]),
+      },
+    })
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools: {
+        get: (name) =>
+          ['performance_evidence', 'performance_window', 'backlog_publish'].includes(name)
+            ? {}
+            : undefined,
+      },
+      skills: {
+        list: () =>
+          Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.remedy).toContain('Rename')
+      expect(result.remedy).toContain('lower-case')
+    }
+  })
+
   it('stops on a missing OpenSpec root', async () => {
     const { value } = input()
     const { runner: gh } = fakeRunner(GH_COMMANDS)

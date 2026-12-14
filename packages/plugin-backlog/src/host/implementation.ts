@@ -2518,9 +2518,14 @@ async function checkoutImplementationBranch(input: ArchiveIo): Promise<string> {
  * review, or a replaced receipt refuses the stage.
  */
 async function confirmArchiveHead(
-  input: ArchiveIo & { readonly h1: string },
+  input: ArchiveIo & { readonly h1: string; readonly recoveringHead?: string },
 ): Promise<
-  | { readonly ok: true; readonly head: string; readonly issued?: boolean }
+  | {
+      readonly ok: true
+      readonly head: string
+      readonly issued?: boolean
+      readonly liveHead?: string
+    }
   | { readonly ok: false; readonly reason: string }
 > {
   const approval = await readApproval(input.root, input.pullRequest)
@@ -2539,7 +2544,10 @@ async function confirmArchiveHead(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   const head = local.stdout.trim()
-  if (local.exitCode !== 0 || head !== input.h1) {
+  if (
+    local.exitCode !== 0 ||
+    (head !== input.h1 && (input.recoveringHead === undefined || head !== input.recoveringHead))
+  ) {
     return {
       ok: false,
       reason: `the implementation branch is at ${head}, not the owner-approved head ${input.h1}; archive nothing`,
@@ -2567,7 +2575,7 @@ async function confirmArchiveHead(
       reason: `pull request #${String(input.pullRequest)} is not the ${implementationBranch(input.change)} pull request; archive nothing`,
     }
   }
-  if (live.headRefOid !== input.h1) {
+  if (live.headRefOid !== input.h1 && live.headRefOid !== input.recoveringHead) {
     return {
       ok: false,
       reason: `the implementation pull request head is ${live.headRefOid}, not the owner-approved head ${input.h1}; archive nothing`,
@@ -2676,9 +2684,9 @@ async function confirmArchiveHead(
         runId: input.runId,
       },
     })
-    return { ok: true, head: input.h1, issued: true }
+    return { ok: true, head: input.h1, issued: true, liveHead: live.headRefOid }
   }
-  return { ok: true, head: input.h1 }
+  return { ok: true, head: input.h1, liveHead: live.headRefOid }
 }
 
 /**
@@ -2853,96 +2861,149 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   }
   const integration = await requireIntegrationPass(input)
   if (!integration.ok) return integration
+  // Recover an uncertain archive publication: a previous attempt already
+  // created the exact H2 commit and possibly pushed it, but lost the push
+  // confirmation or the local record. Never create a second archive commit.
+  const initialHeadRead = await input.git.run('git', ['rev-parse', 'HEAD'], {
+    cwd: input.root,
+  })
+  const initialHead = initialHeadRead.stdout.trim()
+  let recoveringHead: string | undefined
+  if (initialHeadRead.exitCode === 0 && COMMIT.test(initialHead) && initialHead !== input.h1) {
+    const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', initialHead], {
+      cwd: input.root,
+    })
+    const parentIds = parents.stdout
+      .trim()
+      .split(/\s+/u)
+      .filter((entry) => entry !== '')
+    const activePresent = await access(join(input.root, 'openspec', 'changes', input.change)).then(
+      () => true,
+      () => false,
+    )
+    const archivedNow = (
+      await changeNames(join(input.root, 'openspec', 'changes', 'archive'))
+    ).filter((name) => archivedChangeName(name) === input.change)
+    if (
+      parents.exitCode === 0 &&
+      parentIds.length === 2 &&
+      parentIds[0] === initialHead &&
+      parentIds[1] === input.h1 &&
+      !activePresent &&
+      archivedNow.length === 1
+    ) {
+      const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
+        cwd: input.root,
+      })
+      if (recoveryStatus.stdout.trim() !== '') {
+        return {
+          ok: false,
+          reason:
+            'the existing archive commit has unrelated local edits; nothing was pushed and no second archive commit was created',
+        }
+      }
+      recoveringHead = initialHead
+    }
+  }
   // The H1 binding is read again immediately before the commit: the archive
   // command ran in between, and a branch that moved, a dismissed review, or a
   // receipt replaced since the preparation must publish nothing.
-  const confirmed = await confirmArchiveHead({ ...input, h1: input.h1 })
+  const confirmed = await confirmArchiveHead({
+    ...input,
+    h1: input.h1,
+    ...(recoveringHead === undefined ? {} : { recoveringHead }),
+  })
   if (!confirmed.ok) return confirmed
-  const present = await changeNames(join(input.root, 'openspec', 'changes'))
-  if (present.includes(input.change)) {
-    return {
-      ok: false,
-      reason: `openspec/changes/${input.change}/ still exists; the archive command did not move it, so nothing was committed`,
+  let h2: string
+  if (recoveringHead !== undefined) {
+    h2 = recoveringHead
+  } else {
+    const present = await changeNames(join(input.root, 'openspec', 'changes'))
+    if (present.includes(input.change)) {
+      return {
+        ok: false,
+        reason: `openspec/changes/${input.change}/ still exists; the archive command did not move it, so nothing was committed`,
+      }
     }
-  }
-  const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
-    (name) => archivedChangeName(name) === input.change,
-  )
-  if (archived.length !== 1) {
-    return {
-      ok: false,
-      reason: `the archive directory does not name exactly one "${input.change}" archive; nothing was committed`,
-    }
-  }
-  const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
-  const changed = status.stdout
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-  // `openspec archive` moves the change and syncs its delta into the main
-  // specs; any other path is not this archive's work and stops the commit.
-  const allowedPath = (line: string): boolean => {
-    const path = line
-      .replace(/^(?:[ADMRCU?!]{1,2})\s+/u, '')
-      .trim()
-      .replace(/^"|"$/gu, '')
-    if (path.startsWith(`openspec/changes/${input.change}/`)) return true
-    if (
-      /^openspec\/changes\/archive\/[^/]+-/.test(path) &&
-      archivedChangeName(path.split('/')[3] ?? '') === input.change
+    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
+      (name) => archivedChangeName(name) === input.change,
     )
-      return true
-    if (path.startsWith('openspec/specs/')) return true
-    return false
-  }
-  if (changed.some((line) => !allowedPath(line))) {
-    return {
-      ok: false,
-      reason:
-        'the archive left unrelated edits outside the expected change movement and main-spec synchronization; nothing was committed',
+    if (archived.length !== 1) {
+      return {
+        ok: false,
+        reason: `the archive directory does not name exactly one "${input.change}" archive; nothing was committed`,
+      }
     }
-  }
-  // The index and the commit are written only while this run still owns the
-  // checkout on the owner-approved H1 the archive is made on.
-  const beforeCommit = await lockRefusal(input, 'archive commit', {
-    branch,
-    revision: input.h1,
-  })
-  if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
-  const staged = await input.git.run('git', ['add', '-A', 'openspec/changes', 'openspec/specs'], {
-    cwd: input.root,
-  })
-  if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
-  const committed = await input.git.run(
-    'git',
-    ['commit', '-m', `chore(openspec): archive ${input.change}`],
-    { cwd: input.root },
-  )
-  if (committed.exitCode !== 0) return { ok: false, reason: firstLine(committed.stderr) }
-  const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
-  const h2 = head.stdout.trim()
-  if (!COMMIT.test(h2) || h2 === input.h1) {
-    return {
-      ok: false,
-      reason: 'the archive commit did not produce a new head; nothing was pushed',
+    const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
+    const changed = status.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+    // `openspec archive` moves the change and syncs its delta into the main
+    // specs; any other path is not this archive's work and stops the commit.
+    const allowedPath = (line: string): boolean => {
+      const path = line
+        .replace(/^(?:[ADMRCU?!]{1,2})\s+/u, '')
+        .trim()
+        .replace(/^"|"$/gu, '')
+      if (path.startsWith(`openspec/changes/${input.change}/`)) return true
+      if (
+        /^openspec\/changes\/archive\/[^/]+-/.test(path) &&
+        archivedChangeName(path.split('/')[3] ?? '') === input.change
+      )
+        return true
+      if (path.startsWith('openspec/specs/')) return true
+      return false
     }
-  }
-  const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', 'HEAD'], {
-    cwd: input.root,
-  })
-  const parentIds = parents.stdout
-    .trim()
-    .split(/\s+/u)
-    .filter((entry) => entry !== '')
-  if (
-    parents.exitCode !== 0 ||
-    parentIds.length !== 2 ||
-    parentIds[0] !== h2 ||
-    parentIds[1] !== input.h1
-  ) {
-    return {
-      ok: false,
-      reason: `the prepared archive commit does not have h1 ${input.h1} as its sole parent; nothing was pushed`,
+    if (changed.some((line) => !allowedPath(line))) {
+      return {
+        ok: false,
+        reason:
+          'the archive left unrelated edits outside the expected change movement and main-spec synchronization; nothing was committed',
+      }
+    }
+    // The index and the commit are written only while this run still owns the
+    // checkout on the owner-approved H1 the archive is made on.
+    const beforeCommit = await lockRefusal(input, 'archive commit', {
+      branch,
+      revision: input.h1,
+    })
+    if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
+    const staged = await input.git.run('git', ['add', '-A', 'openspec/changes', 'openspec/specs'], {
+      cwd: input.root,
+    })
+    if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
+    const committed = await input.git.run(
+      'git',
+      ['commit', '-m', `chore(openspec): archive ${input.change}`],
+      { cwd: input.root },
+    )
+    if (committed.exitCode !== 0) return { ok: false, reason: firstLine(committed.stderr) }
+    const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+    h2 = head.stdout.trim()
+    if (!COMMIT.test(h2) || h2 === input.h1) {
+      return {
+        ok: false,
+        reason: 'the archive commit did not produce a new head; nothing was pushed',
+      }
+    }
+    const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', 'HEAD'], {
+      cwd: input.root,
+    })
+    const parentIds = parents.stdout
+      .trim()
+      .split(/\s+/u)
+      .filter((entry) => entry !== '')
+    if (
+      parents.exitCode !== 0 ||
+      parentIds.length !== 2 ||
+      parentIds[0] !== h2 ||
+      parentIds[1] !== input.h1
+    ) {
+      return {
+        ok: false,
+        reason: `the prepared archive commit does not have h1 ${input.h1} as its sole parent; nothing was pushed`,
+      }
     }
   }
   // The push publishes H2 under one journal tuple: the intent is recorded
@@ -2958,19 +3019,21 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   if (beforePush !== undefined) return { ok: false, reason: beforePush }
   const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
   if (pushedClaim.state === 'attempted') {
-    const pushed = await input.git.run(
-      'git',
-      ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
-      {
-        cwd: input.root,
-        env: pushEnvironment(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      },
-    )
-    if (pushed.exitCode !== 0) {
-      return {
-        ok: false,
-        reason: `the archive commit could not be pushed: ${firstLine(pushed.stderr)}`,
+    if (confirmed.liveHead !== h2) {
+      const pushed = await input.git.run(
+        'git',
+        ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
+        {
+          cwd: input.root,
+          env: pushEnvironment(input.token),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        },
+      )
+      if (pushed.exitCode !== 0) {
+        return {
+          ok: false,
+          reason: `the archive commit could not be pushed: ${firstLine(pushed.stderr)}`,
+        }
       }
     }
     await confirmPublication(input.root, {
@@ -3000,9 +3063,12 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
  * merge, restores the change under `openspec/changes/<name>/`, and pushes a new
  * head. The affected reviews re-run and a new approval is required.
  */
-export async function unarchiveChange(
-  input: ArchiveIo,
-): Promise<{ readonly ok: boolean; readonly reason?: string; readonly head?: string }> {
+export async function unarchiveChange(input: ArchiveIo): Promise<{
+  readonly ok: boolean
+  readonly reason?: string
+  readonly head?: string
+  readonly resumed?: boolean
+}> {
   await requireLock(input)
   const monitor: MonitorRecord | undefined = await readMonitorRecord(input.root, input.pullRequest)
   const archive = monitor?.archive
@@ -3034,6 +3100,64 @@ export async function unarchiveChange(
   const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
     (name) => archivedChangeName(name) === input.change,
   )
+  // A previous run may have committed the restoration and lost the push
+  // confirmation or the monitor clear. Resume that exact recorded commit under
+  // its publication tuple instead of creating another restoration commit.
+  const activePresent = await access(join(input.root, 'openspec', 'changes', input.change)).then(
+    () => true,
+    () => false,
+  )
+  if (activePresent && archived.length === 0) {
+    const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
+      cwd: input.root,
+    })
+    if (recoveryStatus.stdout.trim() !== '') {
+      return {
+        ok: false,
+        reason:
+          'the interrupted restoration has uncommitted edits; commit or resolve them before resuming',
+      }
+    }
+    const publication = {
+      slot: `unarchive/${String(input.pullRequest)}`,
+      destination: `branch/unarchive/${input.change}`,
+      revision: baseHead,
+      branch,
+      change: input.change,
+    } as const
+    const beforePush = await lockRefusal(input, 'unarchive push', { branch, revision: baseHead })
+    if (beforePush !== undefined) return { ok: false, reason: beforePush }
+    const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
+    if (pushedClaim.state === 'attempted') {
+      const pushed = await input.git.run(
+        'git',
+        ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
+        {
+          cwd: input.root,
+          env: pushEnvironment(input.token),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        },
+      )
+      if (pushed.exitCode !== 0) {
+        return {
+          ok: false,
+          reason: `the restored head could not be pushed: ${firstLine(pushed.stderr)}`,
+        }
+      }
+      await confirmPublication(input.root, {
+        runId: input.runId,
+        attempt: pushedClaim.attempt,
+        ...publication,
+      })
+    }
+    await writeMonitorRecord(input.root, input.pullRequest, {
+      ...monitor,
+      archive: undefined,
+      failures: 0,
+      remarksProcessedAt: new Date(input.now ?? Date.now()).toISOString(),
+    })
+    return { ok: true, head: baseHead, resumed: true }
+  }
   if (archived.length !== 1 || archived[0] === undefined) {
     return {
       ok: false,
@@ -3552,6 +3676,46 @@ export async function openReleasePullRequest(
     })
   const refused = await releaseRefusal()
   if (refused !== undefined) return { ok: false, reason: refused }
+  // Recompute and write the shared version through the repository's own
+  // release preparation (which regenerates the setup bundle), then commit the
+  // prepared files on this release branch before publishing or updating the PR.
+  const prepared = await input.git.run(
+    process.execPath,
+    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version],
+    {
+      cwd: input.root,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+  )
+  if (prepared.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the release preparation failed: ${firstLine(prepared.stderr)}`,
+    }
+  }
+  const preparedStatus = await input.git.run('git', ['status', '--porcelain'], {
+    cwd: input.root,
+  })
+  if (preparedStatus.stdout.trim() !== '') {
+    const staged = await input.git.run('git', ['add', '-A'], { cwd: input.root })
+    if (staged.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the prepared release files could not be staged: ${firstLine(staged.stderr)}`,
+      }
+    }
+    const committed = await input.git.run('git', ['commit', '-m', `Release v${input.version}`], {
+      cwd: input.root,
+    })
+    if (committed.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the prepared release files could not be committed: ${firstLine(committed.stderr)}`,
+      }
+    }
+    const afterPrepare = await releaseRefusal()
+    if (afterPrepare !== undefined) return { ok: false, reason: afterPrepare }
+  }
   // The release head the operation publishes is read once here and verified
   // again before each external write, never re-read at the write itself.
   const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
@@ -4125,22 +4289,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
             'backlog implementation: open-release needs the runId that holds the checkout lock',
           )
         }
-        const packageFile = await readFile(join(root, 'package.json'), 'utf8').catch(() =>
-          fail('the release branch carries no readable root package.json'),
-        )
-        let local = ''
-        try {
-          const parsed = JSON.parse(packageFile) as unknown
-          local = isRecord(parsed) && typeof parsed.version === 'string' ? parsed.version : ''
-        } catch {
-          fail('the root package.json is not valid JSON')
-        }
-        if (local !== version) {
-          fail(
-            `the root package.json names ${local === '' ? 'no version' : local}, not the planned release version ${version}; run the release preparation first`,
-          )
-        }
-        return openReleasePullRequest({
+        const opened = await openReleasePullRequest({
           root,
           config,
           version,
@@ -4153,6 +4302,22 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })
+        if (!opened.ok) return opened
+        const packageFile = await readFile(join(root, 'package.json'), 'utf8').catch(() => '')
+        let local = ''
+        try {
+          const parsed = JSON.parse(packageFile) as unknown
+          local = isRecord(parsed) && typeof parsed.version === 'string' ? parsed.version : ''
+        } catch {
+          local = ''
+        }
+        if (local !== version) {
+          return {
+            ok: false,
+            reason: `the release preparation left package.json at ${local === '' ? 'no version' : local}, not ${version}`,
+          }
+        }
+        return opened
       }
       if (action === 'archive-prepare' || action === 'archive-commit' || action === 'unarchive') {
         const change = typeof args.change === 'string' ? args.change : ''

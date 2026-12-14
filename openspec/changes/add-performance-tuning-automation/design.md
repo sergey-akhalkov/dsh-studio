@@ -356,8 +356,28 @@ affected tasks, supported p50/p90/p95 values, measured excess, baseline and sour
 engineering and resource impacts, quality and cause-confidence evidence, possible shared mechanisms,
 and evidence references.
 
-Return one size-capped aggregate bundle per call. Report truncation and omitted counts. Never return
-a transcript, raw event dump, or invented zero for a missing sample.
+Return one size-capped aggregate bundle per call using the same compact serialization for the size
+check and the model-facing output. Report truncation and omitted counts. When diagnostics alone exceed
+the cap, shorten or reduce diagnostics; never let indentation or source diagnostics overflow the cap.
+Never return a transcript, raw event dump, or invented zero for a missing sample.
+
+Production adapters read available project records: session evidence, Workflow phases and review
+records (with the final phase completion), and local Vitest JSON timings. Sources without an available
+producer remain unavailable/unknown. Distinguish a successfully read empty journal from an unavailable
+directory error and from partial reading with skipped corrupt entries (reported as coverage
+limitations). Empty distributions and incomplete percentile samples are reported in `missing` instead
+of silently disappearing.
+
+### Raw-observation assessment
+
+The register converts raw production observations before ranking. Repeated comparable raw durations
+with at least three independent samples and a positive excess over the fastest attained comparable
+execution produce an estimated optimization with that fastest execution as the `comparable` attainable
+baseline, a point estimated impact over the excess, evidence-cited Q/A/S factors, and a verification
+criterion. Raw observations without that comparable baseline evidence produce a bounded measurement-gap
+candidate carrying the observed exposure, blocked decision, checked sources, and acceptance criteria.
+No missing baseline, factor, owner impact, or calibration threshold is fabricated; aggregate-only
+sources may produce measurement gaps while raw repeated timing records can produce optimizations.
 
 A missing or unreadable root, unsupported window, or failed required source returns `ok: false` with
 a reason and one remedy line. An unavailable optional source contributes a coverage limitation and
@@ -379,10 +399,18 @@ Bind the main root to the bootstrap registry and validate it before collection. 
 root. Never fall back to every workspace when a project cannot be resolved.
 
 Exclude the current investigation, its child sessions, and previously identified performance research
-sessions from measured work. Caller-provided exclusions can narrow the population further.
+sessions from measured work. Previously identified research sessions are the calling sessions recorded
+by earlier performance window claims in the private journal. Caller-provided exclusions can narrow the
+population further. The same expanded exclusion set (including descendants from the session query)
+applies to every source: sessions, workflow phases, review records, and test measurements, not only to
+the session aggregate.
 
 Reuse the project's session query and available workflow data without advancing session-retrospective
-positions or changing the owner's checkout.
+positions or changing the owner's checkout. Review publication `settledAt` is not completion: use the
+matching Workflow run step's `phases.requestedAt`, `phases.verdictAt`, and `phases.settledAt` for the
+duration, and leave the duration unknown when the final phase boundary is absent. Clip interval
+duration to window boundaries while attributing the occurrence to the single window containing the
+event's start/request boundary.
 
 A valid root identifies the project, not the caller. The evidence tool SHALL also require a caller bound
 to the scheduled job: the calling session's opening prompt carries the
@@ -417,22 +445,41 @@ Use the existing backlog lease and git-ignored journal. Store one window record 
 `.dsh/backlog/performance/`, keyed by the UTC scheduled instant in a filesystem-safe form such as
 `20261214T030000Z.json`.
 
-The window states are `claimed -> pending (frozen) -> published` and `claimed -> quiet`. Create the
-window ownership record with `claim` before publication work. `pending` is created only by the new atomic
+The window states are `claimed -> pending (frozen) -> published`, `claimed -> quiet`, and
+`pending -> rejected` for a terminal local refusal before any external write. Create the window
+ownership record with `claim` before publication work. `pending` is created only by the new atomic
 `freeze` action, never by `complete(pending)`. `freeze` accepts the complete publication intent: window
-bounds `from`/`to`/`label`, selection mode, finding type, stable candidate id, canonical title,
-fingerprint, stable occurrence, logical run identity, the publication intent (`create`, `comment`, or
-`reopen`), and the digest of the body and metadata. It is idempotent for the same digest and refuses a
-different intent. `quiet` is allowed only as `claimed -> quiet`. `complete(published)` is allowed only
-for the claim holder from `pending` after the publisher confirmed the write; `pending` stays after an
-indeterminate response and is replayed with the same frozen intent.
+bounds `from`/`to`/`label`, selection mode, finding type, stable candidate id, canonical title (trimmed;
+a trailing-space title is refused), fingerprint, stable occurrence bound to the window key, logical run
+identity, the publication intent (`create`, `comment`, or `reopen`), the digests, and the safe verified
+body and labels stored atomically with the freeze so a fresh session can replay the exact draft from
+the private record alone. It is idempotent for the same digest and refuses a different intent. `quiet`
+is allowed only as `claimed -> quiet`. `complete(published)` is allowed only for the claim holder from
+`pending` after the publisher confirmed the write; `pending` stays after an indeterminate response and
+is replayed with the same frozen intent.
 
-The publication path accepts only the frozen selection. A sanitizer or draft rejection keeps the
-associated selection and forbids substitution: no alternative finding is selected for that window. For
-`performance-tuning`, `backlog_publish` checks that a matching frozen intent exists before it obtains a
-token or makes any GitHub call. The shared publisher receives no ranking logic; the shared cap counts
-new issues per run while the performance window decision also covers comments and reopens. A confirmed
-or quiet window is terminal.
+The publication path accepts only the frozen selection. A sanitizer refusal before any external write
+is terminal: the record moves to `rejected`, retains the frozen selection and rejection reason, forbids
+substitution, and advances the recurrence cursor so the next window can proceed; the following day's
+claim selects the next recurrence instead of reopening the rejected window. A rejected record is not
+published, not commentable, and does not block `recover`. For `performance-tuning`, `backlog_publish`
+checks the draft labels and a matching frozen intent before it obtains a token or makes any GitHub
+call, and checks the concrete operation kind before each external write. The required label is the
+exact lower-case `performance-optimization`; it conflicts case-insensitively with `labels.approval`,
+`labels.explore`, `labels.propose`, or `labels.apply`, and a draft may not carry any owner label from
+those fields. The shared publisher receives no ranking logic; the shared cap counts new issues per run
+while the performance window decision also covers comments and reopens. Published, quiet, and rejected
+windows are terminal. A window record stores the recurrence grid that claimed or marked it; records
+from a previous schedule (including an INTERVAL change with the same DTSTART) stay valid history and
+are not required to lie on the new grid. Recovery marks missed instants on the active grid strictly
+after the newest legacy boundary. The freeze requires non-empty verified body and exact lower-case
+publishable labels with matching digests and no config owner-label conflict; a missing or
+unpublishable intent is refused without changing `claimed`.
+
+Performance recurrence accepts `FREQ=DAILY` with optional positive `INTERVAL`, calculated from the
+current DTSTART; unsupported RRULE parameters are refused during registry validation and before any
+schedule create or update. Recovery advances discarded marks only on the active recurrence grid while
+preserving completed windows of the previous schedule.
 
 Retry the same intent after interruption. Never select a replacement finding for a window with an
 existing publication intent. Keep the shared publisher, scheduler, and monitor independent of
@@ -449,8 +496,11 @@ the first public write, and completes it once as `quiet` or `published` plus the
 reference. Completion and freeze are atomic, only the claim holder may freeze or complete its attempt,
 `claimed -> quiet` is the only quiet transition, and `complete(published)` requires the frozen
 `pending` state and a confirmed publisher result. `recover` is the bound-caller-only action that records
-`discarded` cursor marks for missed recurrences; `read` never writes. `published` and `quiet` are
-terminal, while `pending` stays replayable with its frozen intent.
+`discarded` cursor marks for missed recurrences; `read` never writes. `published`, `quiet`, and
+`rejected` are terminal, while `pending` stays replayable with its frozen intent. `recover` advances
+the cursor over journals containing `published`, `quiet`, or `rejected` records; a claimed or pending
+window is refused separately and never modified. A pending window therefore cannot be both present
+and recoverable.
 
 `backlog_publish` requires a non-empty title and body and therefore cannot record a quiet window. Without
 this tool a replay would select a candidate for a window that already ended without publication, which
@@ -458,16 +508,20 @@ the one-finding contract forbids.
 
 ### D16. Publication record durability belongs to this change
 
-The shared publisher's current behavior is the baseline: it writes an unfinished-create note before the
-external write and already keeps that note on a non-zero `gh` exit (the prior claim that the note was
-dropped is stale). The minimal resolution does not add a transport flag to `CommandResult` or
-`command.ts`: the note stays on every indeterminate result and is cleared only by a complete proof of
-absence (`withoutAbsentMarker`, a complete labelled list that proves the issue absent) or by
-confirmation of the create. Premature "proven not sent" clearing is not required.
-
-This change owns tests and documentation for that path because its own one-finding contract depends on
-it, and closes the lost-answer and new-occurrence behavior with the existing publisher suite. The fix
-MUST NOT change the fingerprint, label, cap, or read-back contracts.
+The shared publisher's baseline writes an unfinished-create note before the external write and keeps
+that note on every indeterminate `gh` result; no transport flag is added to `CommandResult` or
+`command.ts`. A saved canonical issue number is authoritative for its fingerprint and is verified by
+number first (author, marker, and labels), so losing a label or paging beyond the list cannot hide or
+duplicate it. Without a saved number, the publisher searches open and closed issues first by the
+labelled record scope and then, to prove absence before a create, by a complete **unlabelled
+marker-only** issue search across the repository; the label is a scope hint, never the finding
+identity. Absence is proven only by a complete search (a bounded full page does not prove it), and only
+then clears the pending note under the publication lock (`withoutAbsentMarker`). Confirmation of the
+create or that complete proof clear the note; a surviving unfinished-create marker is confirmed rather
+than adopted from the list, so a retry counts once and adds no comment. This change owns the tests and
+documentation for that path because its one-finding contract depends on it, and closes the lost-answer
+and new-occurrence behavior with the existing publisher suite. The fix MUST NOT change the fingerprint,
+label, cap, or read-back contracts.
 
 ## Public issue contract
 

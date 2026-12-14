@@ -265,12 +265,33 @@ function validateJob(job: JobConfig): JobConfig {
   ) {
     fail(`"${key}.cap" must be an integer between 1 and 100`)
   }
+  const rrule = validateRrule(job.rrule, `${key}.rrule`)
+  if (job.id === 'performance-tuning') {
+    const lines = rrule.split('\n')
+    const rule = lines[1] ?? ''
+    const params = new Map<string, string>()
+    for (const part of rule.replace(/^RRULE:/u, '').split(';')) {
+      const index = part.indexOf('=')
+      if (index <= 0) fail(`"${key}.rrule" has an invalid RRULE parameter`)
+      params.set(part.slice(0, index).toUpperCase(), part.slice(index + 1).toUpperCase())
+    }
+    const interval = params.get('INTERVAL') ?? '1'
+    if (
+      params.get('FREQ') !== 'DAILY' ||
+      [...params.keys()].some((name) => name !== 'FREQ' && name !== 'INTERVAL') ||
+      !/^[1-9]\d{0,2}$/u.test(interval)
+    ) {
+      fail(
+        `"${key}.rrule" supports only FREQ=DAILY with an optional positive INTERVAL; set DTSTART and RRULE:FREQ=DAILY;INTERVAL=N before syncing the performance job`,
+      )
+    }
+  }
   return {
     id: job.id,
     kind: job.kind,
     skill: job.skill.trim(),
     enabled: job.enabled,
-    rrule: validateRrule(job.rrule, `${key}.rrule`),
+    rrule,
     cap: job.cap,
   }
 }

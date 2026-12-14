@@ -4,7 +4,7 @@ import { type EngineeringTask, type OwnerWait, type Percentiles, type Performanc
 export * from './performance-contract.js';
 /** One selectable half-open window around the occurrence instant. */
 export declare function windowBounds(instant: number, label: WindowLabel): WindowBounds;
-/** Parse the registry rrule into its first instant and fixed daily step. */
+/** Parse the registry rrule into its first instant and supported DAILY step. */
 export declare function recurrenceOf(rrule: string): Recurrence | undefined;
 /**
  * Resolve `T` in the one deterministic order: resume an unfinished window,
@@ -70,6 +70,8 @@ export interface PerformanceEvidenceDeps {
     readonly maxBytes?: number;
     readonly isDirectory?: (path: string) => boolean;
 }
+/** The one serialization used for both the response size check and the model-facing text. */
+export declare function renderPerformanceEvidence(value: unknown): string;
 /**
  * Collect one bounded evidence bundle for one derived window. Validation runs
  * before any source read; a failed required source returns one remedy and no
@@ -85,7 +87,7 @@ export interface PerformanceEvidenceSeams {
     readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     readonly readWindows: (checkoutPath: string) => Promise<readonly PerformanceWindowRecord[]>;
     readonly sources: readonly PerformanceSource[];
-    readonly researchExclusions?: () => Promise<readonly string[]>;
+    readonly researchExclusions?: (exec: ToolRunContext) => Promise<readonly string[]>;
     readonly now: () => number;
     /** Session start time for window derivation; defaults to now(). */
     readonly runStart?: (exec: ToolRunContext) => number;

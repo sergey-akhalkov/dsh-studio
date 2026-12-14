@@ -475,6 +475,24 @@ describe('production performance source adapters', () => {
           session: 'session-1',
         }),
       )
+      mkdirSync(join(project, '.dsh', 'workflows', 'runs'), { recursive: true })
+      writeFileSync(
+        join(project, '.dsh', 'workflows', 'runs', 'run-1.json'),
+        JSON.stringify({
+          definition: { id: 'task-review', name: 'Task review', version: 1 },
+          context: { name: 'change' },
+          steps: [
+            {
+              id: 'review',
+              phases: {
+                requestedAt: T - 10 * MINUTE,
+                verdictAt: T - 4 * MINUTE,
+                settledAt: T - MINUTE,
+              },
+            },
+          ],
+        }),
+      )
       const query = { root: project, from: T - DAY, to: T, exclude: [] }
       const phases = await readWorkflowPhaseRecords(query)
       expect(phases).toHaveLength(1)
@@ -489,9 +507,15 @@ describe('production performance source adapters', () => {
       expect(reviews[0]).toMatchObject({
         id: 'reviews:task-review:task',
         requestedAt: T - 10 * MINUTE,
-        completedAt: T - 4 * MINUTE,
+        publishedAt: T - 4 * MINUTE,
+        completedAt: T - MINUTE,
         runId: 'session-1',
       })
+      const withoutFinal = await readProjectReviewRecords({
+        ...query,
+        root: project + '-missing-run',
+      }).catch(() => [])
+      expect(withoutFinal).toEqual([])
     } finally {
       rmSync(project, { recursive: true, force: true })
     }

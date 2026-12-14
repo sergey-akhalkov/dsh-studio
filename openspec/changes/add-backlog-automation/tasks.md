@@ -364,7 +364,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       session-shell `openspec archive <name> --yes` invocation; verify `implementation.test.ts` and
       `monitor.test.ts` cover revocation before the command, direct and revised plan adoption, missing
       closeout evidence, digest mismatch, and a gate refusal leaving the active change unchanged.
-- [ ] 15.3 Implement verified archive publication and recovery in `implementation.ts`, `monitor.ts`, and
+- [x] 15.3 Implement verified archive publication and recovery in `implementation.ts`, `monitor.ts`, and
       `state.ts`. Under the checkout lock, verify the exact change movement and corresponding main-spec
       synchronization, create one separate H2 commit with H1 as its sole parent, and record the publication
       intent. Immediately before pushing, re-read the live pull request, actual H1 head, accepted owner
@@ -373,7 +373,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       during archive or local commit creation, reject unrelated edits, unexpected staged files or parents,
       changed heads, late feedback, and missing evidence, and recover an uncertain push without creating
       another archive commit.
-- [ ] 15.4 Implement interruption and restoration in `implementation.ts`, `monitor.ts`, and `state.ts`.
+- [x] 15.4 Implement interruption and restoration in `implementation.ts`, `monitor.ts`, and `state.ts`.
       Cancel the pending merge when H1 approval is revoked or late owner feedback arrives. For required
       revisions, restore the active change and reverse only the recorded H1-to-H2 specification differences
       through an ordinary commit in the original issue session. Address the feedback, confirm replies,
@@ -387,7 +387,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       evidence; verify `implementation.test.ts` reproduces #55 with an archived `REMOVED Requirements`
       section absent from the proposal and covers mixed changes, removal precedence, incomplete artifacts,
       and a quiet interval without new merges.
-- [ ] 15.6 Implement creation and actual in-place updating of the owner-merged release pull request in
+- [x] 15.6 Implement creation and actual in-place updating of the owner-merged release pull request in
       `implementation.ts` using the existing `scripts/release-prepare.ts`, generation, and validation
       paths. Recompute and recheck the complete merged set before publication, update the existing release
       branch, shared version, generated setup, and pull-request content, and confirm the published result.

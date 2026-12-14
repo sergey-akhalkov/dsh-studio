@@ -138,6 +138,18 @@ export interface PublishInput {
         readonly operation: PublishOperationKind;
         readonly issue?: number;
     }) => Promise<string | undefined> | string | undefined;
+    /** Record a terminal local refusal (for example a sanitizer rejection) before any write. */
+    readonly onRejected?: (input: {
+        readonly jobId: string;
+        readonly root: string;
+        readonly occurrence?: string;
+        readonly runId?: string;
+        /** Caller-supplied logical run identity, kept separate from the session-id cap key. */
+        readonly logicalRunId?: string;
+        readonly rule: string;
+    }) => Promise<void> | void;
+    /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
+    readonly logicalRunId?: string;
 }
 export interface PublishResult {
     readonly action: 'created' | 'commented' | 'reopened' | 'unchanged' | 'capped';
@@ -178,6 +190,15 @@ export interface PublishToolDeps {
         readonly operation: PublishOperationKind;
         readonly issue?: number;
     }, exec: ToolRunContext) => Promise<string | undefined> | string | undefined;
+    /** Optional hook recording a terminal local rejection before any external write. */
+    readonly onRejected?: (input: {
+        readonly jobId: string;
+        readonly root: string;
+        readonly occurrence?: string;
+        readonly runId?: string;
+        readonly logicalRunId?: string;
+        readonly rule: string;
+    }) => Promise<void> | void;
 }
 /** The publication tool; the only Host path that creates issues or comments. */
 export declare function buildPublishTool(deps: PublishToolDeps): ToolDefinition;

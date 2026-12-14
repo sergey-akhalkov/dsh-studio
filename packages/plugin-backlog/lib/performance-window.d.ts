@@ -21,10 +21,21 @@ interface WindowContext {
     readonly now: number;
     /** Session start time for window derivation; defaults to now. */
     readonly runStart?: number;
+    readonly callerSessionId?: string;
     readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>;
 }
 /** Execute one `performance_window` action against the private window journal. */
 export declare function executePerformanceWindow(request: PerformanceWindowRequest, context: WindowContext): Promise<WindowResult>;
+/**
+ * Terminally close a frozen pending window after an irreversible draft refusal
+ * before any external write. The selection and rejection reason stay private.
+ */
+export declare function recordPerformanceRejection(input: {
+    readonly checkoutPath: string;
+    readonly occurrence?: string;
+    readonly runId?: string;
+    readonly reason: string;
+}): Promise<WindowResult>;
 /** The Host seams the registered `performance_window` tool is wired to. */
 export interface PerformanceWindowSeams {
     readonly resolveRoot: (exec: ToolRunContext) => string;
@@ -34,6 +45,7 @@ export interface PerformanceWindowSeams {
     readonly now: () => number;
     /** Session start time for window derivation; defaults to now(). */
     readonly runStart?: (exec: ToolRunContext) => number;
+    readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>;
 }
 /**

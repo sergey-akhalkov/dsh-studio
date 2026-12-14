@@ -416,6 +416,7 @@ export declare function unarchiveChange(input: ArchiveIo): Promise<{
     readonly ok: boolean;
     readonly reason?: string;
     readonly head?: string;
+    readonly resumed?: boolean;
 }>;
 /** The durable issue closeout plan required before an archive is published. */
 export declare function closeoutPlanFile(root: string, change: string): string;

@@ -22,14 +22,16 @@ export interface Recurrence {
     readonly intervalMs: number;
 }
 /** The states of one durable window record. */
-export type WindowState = 'claimed' | 'pending' | 'published' | 'quiet';
-/** A discarded cursor mark advances the recurrence cursor and is not a window outcome. */
+export type WindowState = 'claimed' | 'pending' | 'published' | 'quiet' | 'rejected';
+/** A discarded cursor mark or rejected draft advances the recurrence cursor without publishing. */
 export type WindowRecordState = WindowState | 'discarded';
-export type WindowOutcome = 'published' | 'quiet';
+export type WindowOutcome = 'published' | 'quiet' | 'rejected';
 /** The owner pair that claimed one window attempt. */
 export interface WindowOwner {
     readonly runId: string;
     readonly attempt: string;
+    /** Calling research session, excluded from later evidence windows. */
+    readonly sessionId?: string;
 }
 /** One window record read from the automation checkout's private journal. */
 export interface PerformanceWindowRecord {
@@ -44,6 +46,10 @@ export interface PerformanceWindowRecord {
     readonly updatedAt?: string;
     /** Private sanitizer or draft rejection; the associated selection stays frozen. */
     readonly rejection?: string;
+    /** Research sessions of every claim attempt, retained across lease handoff and completion. */
+    readonly researchSessions?: readonly string[];
+    /** Recurrence grid that owned this window when it was claimed or marked. */
+    readonly schedule?: Recurrence;
 }
 /** How the run relates to its scheduled recurrence. */
 export type DerivationStatus = 'first' | 'resume' | 'next' | 'replay' | 'ambiguous' | 'not-due';
@@ -94,6 +100,8 @@ export interface PerformanceObservation {
     readonly lossClass: string;
     readonly mechanism: string;
     readonly source: SourceName;
+    /** Native unit of percentiles/durations; only `ms` participates in latency ranking. */
+    readonly unit?: 'ms' | 'tokens' | 'calls' | string;
     readonly durations: readonly number[];
     /** Full-distribution percentiles when the source provides aggregates only. */
     readonly percentiles?: Percentiles;
@@ -126,6 +134,8 @@ export interface PerformanceObservation {
 export type SourceRead = {
     readonly ok: true;
     readonly observations: readonly PerformanceObservation[];
+    readonly limitations?: readonly string[];
+    readonly diagnostics?: readonly EvidenceMissingEntry[];
 } | {
     readonly ok: false;
     readonly reason: string;
@@ -274,6 +284,8 @@ export interface RankedMeasurementGap {
     readonly id: string;
     readonly unmeasuredExposureMs: number;
     readonly basis: 'duration-weighted' | 'count-known-durations';
+    readonly missingMeasurement?: string;
+    readonly acceptance?: readonly string[];
 }
 /** A candidate with its register level and gate reasons. */
 export interface CandidateEvidence extends Candidate {
@@ -418,6 +430,9 @@ export interface FrozenPublicationIntent {
     readonly intent: PublicationIntentKind;
     readonly bodyDigest: string;
     readonly metadataDigest: string;
+    /** Safe verified draft stored atomically with freeze so a fresh session can replay it. */
+    readonly body: string;
+    readonly labels: readonly string[];
 }
 /** The `performance_window` Host tool actions. */
 export declare const WINDOW_ACTIONS: readonly ["claim", "freeze", "complete", "recover", "read"];

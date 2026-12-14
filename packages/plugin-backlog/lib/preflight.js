@@ -209,8 +209,11 @@ export async function runPreflight(input) {
     const performance = input.config.jobs.find((job) => job.id === 'performance-tuning');
     if (performance?.enabled === true) {
         const requiredLabel = 'performance-optimization';
-        if (!labelNames.some((name) => name.toLowerCase() === requiredLabel)) {
-            return failure(`Create the missing label "${requiredLabel}" with \`gh label create "${requiredLabel}"\``);
+        if (!labelNames.includes(requiredLabel)) {
+            const renamed = labelNames.some((name) => name.toLowerCase() === requiredLabel);
+            return failure(renamed
+                ? `Rename the label "${requiredLabel}" to the exact lower-case "${requiredLabel}" used by the publisher`
+                : `Create the missing label "${requiredLabel}" with \`gh label create "${requiredLabel}"\``);
         }
         const missing = ['performance_evidence', 'performance_window', 'backlog_publish'].filter((name) => input.tools?.get(name) === undefined);
         if (input.skills !== undefined) {

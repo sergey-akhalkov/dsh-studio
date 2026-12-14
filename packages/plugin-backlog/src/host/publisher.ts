@@ -974,6 +974,18 @@ export interface PublishInput {
       readonly issue?: number
     },
   ) => Promise<string | undefined> | string | undefined
+  /** Record a terminal local refusal (for example a sanitizer rejection) before any write. */
+  readonly onRejected?: (input: {
+    readonly jobId: string
+    readonly root: string
+    readonly occurrence?: string
+    readonly runId?: string
+    /** Caller-supplied logical run identity, kept separate from the session-id cap key. */
+    readonly logicalRunId?: string
+    readonly rule: string
+  }) => Promise<void> | void
+  /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
+  readonly logicalRunId?: string
 }
 
 export interface PublishResult {
@@ -1721,7 +1733,17 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
     )
   }
   const sanitized = sanitizePublicContent(`${title}\n${input.body}`)
-  if (!sanitized.ok) throw new PublicationRejectedError(sanitized.rule)
+  if (!sanitized.ok) {
+    await input.onRejected?.({
+      jobId: input.jobId,
+      root: input.root,
+      ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
+      ...(input.runId === undefined ? {} : { runId: input.runId }),
+      ...(input.logicalRunId === undefined ? {} : { logicalRunId: input.logicalRunId }),
+      rule: sanitized.rule,
+    })
+    throw new PublicationRejectedError(sanitized.rule)
+  }
   // The marker the publisher appends is its own evidence. A draft that already
   // carries one would read as another finding's publication, so it is refused
   // before any read or write names a target.
@@ -1882,6 +1904,15 @@ export interface PublishToolDeps {
     },
     exec: ToolRunContext,
   ) => Promise<string | undefined> | string | undefined
+  /** Optional hook recording a terminal local rejection before any external write. */
+  readonly onRejected?: (input: {
+    readonly jobId: string
+    readonly root: string
+    readonly occurrence?: string
+    readonly runId?: string
+    readonly logicalRunId?: string
+    readonly rule: string
+  }) => Promise<void> | void
 }
 
 const OUTPUT = {
@@ -1978,9 +2009,11 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         : undefined
       // The Host session is the run when there is one: a caller-supplied id
       // would otherwise open a fresh cap for every finding of the same run.
-      const runId =
-        sessionRunId(exec) ??
-        (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined)
+      const logicalRunId =
+        typeof record.runId === 'string' && record.runId.trim() !== ''
+          ? record.runId.trim()
+          : undefined
+      const runId = sessionRunId(exec) ?? logicalRunId
       const jobId = typeof record.job === 'string' ? record.job : ''
       const title = typeof record.title === 'string' ? record.title : ''
       const body = typeof record.body === 'string' ? record.body : ''
@@ -2012,6 +2045,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         ...(labels === undefined ? {} : { labels }),
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
+        ...(logicalRunId === undefined ? {} : { logicalRunId }),
         ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
         token,
         gh: deps.gh,
@@ -2022,6 +2056,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
               authorizeOperation: (operationInput) =>
                 deps.authorizeOperation?.(operationInput, exec),
             }),
+        ...(deps.onRejected === undefined ? {} : { onRejected: deps.onRejected }),
       })
     },
   }

@@ -37,9 +37,14 @@ the main checkout.
    reconcile and continue with the newly returned `attempt`; a pending window keeps its frozen
    selection. Claiming an unfinished window resumes it: a `claimed` window continues, while a
    `pending` window replays its exact frozen intent and same candidate draft with the same
-   occurrence, without calling `recover` or selecting again. A `published` or `quiet` window is
-   terminal: report the stored outcome and publish nothing. Use `recover` only for missed recurrence
-   periods when no claimed or pending window exists; it refuses while one exists.
+   occurrence, without calling `recover` or selecting again. A `published`, `quiet`, or `rejected`
+   window is terminal: report the stored outcome and publish nothing. Use `recover` only for missed
+   recurrence periods on the active grid when no claimed or pending window exists; published, quiet,
+   and rejected terminals advance normally while a pending window is refused separately. The
+   performance recurrence accepts `FREQ=DAILY` with optional positive `INTERVAL` calculated from its
+   current `DTSTART`; unsupported RRULE parameters are refused before task sync. After a schedule
+   change, completed windows before the new `DTSTART` remain valid history and recovery marks missed
+   instants on the new grid.
 2. Collect evidence with the bounded, read-only `performance_evidence` tool using window
    selectors `current` (`[T-24h, T)`), `previous` (`[T-48h, T-24h)`), `recent` (`[T-7d, T)`), or
    `historical` (`[T-30d, T)`). Pass the bound main project as `root`; the caller marker and enabled
@@ -66,9 +71,14 @@ the main checkout.
 6. Before any public write, freeze the complete selection with `performance_window` action `freeze`:
    window bounds and label, selection mode, finding type, stable candidate id, canonical title,
    fingerprint, stable occurrence, logical run identity, publication intent
-   (`create`/`comment`/`reopen`), and body/metadata digests. Freezing is idempotent for the same
-   digest and refuses a different one. Never select a replacement candidate after a freeze,
-   sanitizer rejection, or uncertain GitHub result. The stable occurrence is the UTC window key
+   (`create`/`comment`/`reopen`), body/metadata digests, and the verified safe `body` and draft
+   `labels` stored atomically with the freeze so a fresh session can replay the exact draft from
+   the private journal alone without reformatting. The canonical title must have no leading/trailing
+   whitespace, and the stored body/labels must match their digests. Freezing is idempotent for the
+   same digest and refuses a different one. Never select a replacement candidate after a freeze,
+   sanitizer rejection, or uncertain GitHub result. A sanitizer refusal before any external write is
+   terminal: the window becomes `rejected`, keeps the frozen selection and rejection reason, sends
+   nothing, and advances the cursor so the next scheduled window proceeds. The stable occurrence is the UTC window key
    `YYYYMMDDTHHMMSSZ` of the derived instant, and a frozen selection is valid only for that window.
    The fingerprint is `fingerprintOf("performance-tuning", title)`: the first 16 hex characters of
    SHA-256 over `performance-tuning\n` plus the whitespace-collapsed lowercase title. The body
@@ -76,7 +86,14 @@ the main checkout.
    marker (never trimmed). The metadata digest is SHA-256 hex of
    `JSON.stringify({job:"performance-tuning", title: title.trim(), labels: sortedUniqueDraftLabels, occurrence})`.
    Use the shared `publicationDigests` and `performanceFingerprint` helpers rather than
-   hand-normalizing.
+   hand-normalizing. The required draft label is exactly lower-case `performance-optimization`;
+   preflight reports a case variant as a rename. An enabled job refuses when `labels.approval`,
+   `labels.explore`, `labels.propose`, or `labels.apply` equals that label case-insensitively, and a
+   draft must not carry any owner label from those fields. All checks refuse before any token or
+   GitHub call. Resolve equivalent issues/PRs by confirmed type, component, mechanism, interval, and
+   acceptance criteria (missing structured fields must be confirmed from content; two shared words
+   are not enough); a same-fingerprint criteria conflict suppresses that candidate and moves to the
+   next eligible candidate.
 7. Publish through the Host `backlog_publish` tool with job `performance-tuning`, the canonical
    title, sanitized body, draft label `performance-optimization`, stable occurrence, and logical run
    identity. Its guard checks the matching frozen intent before any token or GitHub call. After the
@@ -179,6 +196,13 @@ The public body has these eight sections in this exact order:
    resources, ranks, evidence quality, and cause confidence.
 2. Selection rationale and a short anonymized candidate comparison (labels such as Candidate A/B,
    never private ids, paths, session references, or quotations).
+   Raw production observations are assessed before ranking: repeated comparable raw durations with
+   at least three independent samples and positive excess over the fastest attained comparable run
+   yield an estimated optimization using that run as the `comparable` attainable baseline; otherwise
+   raw observations yield a bounded measurement gap. Unavailable producers (for example no local
+   Vitest report, builds, CI, or interactions) stay unknown; empty/partial reads and empty session
+   distributions are reported as missing/coverage limitations, never full coverage. The evidence
+   response is compact and size-capped; ask for a narrower window if candidates are omitted.
 3. Measurement evidence: observed window, independent samples, occurrences, coverage, the
    selection mode, baseline provenance, and the applicable formula with substituted values. State
    the measured coverage share (for example 85% measured and 15% unmeasured), name every

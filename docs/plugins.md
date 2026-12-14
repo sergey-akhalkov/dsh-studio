@@ -355,9 +355,11 @@ The `performance-tuning` discovery job ships **disabled** by default with skill
 `backlog-performance-tuning`, rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY`, and cap `1`.
 Enabling it requires the `performance-optimization` label, the installed `openspec-explore` method,
 and the `performance_evidence`, `performance_window`, and `backlog_publish` tools; the existing
-registry label map is unchanged and the label is passed as a draft label. If the configured approval
-label equals `performance-optimization` case-insensitively, the enabled job stops with the
-configuration as the remedy instead of publishing without its required label. Install adds no task;
+registry label map is unchanged and the label is passed as a draft label. The required label is the
+exact lower-case `performance-optimization`; preflight reports a case variant as a rename. If
+`labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply` equals it case-insensitively,
+the enabled job stops with the configuration as the remedy before any token or label inventory call,
+and a draft carrying an owner label is refused. Install adds no task;
 bootstrap creates exactly one `Backlog: performance-tuning` task in the automation checkout and sync
 updates or removes only its owned task.
 
@@ -393,8 +395,11 @@ first write the Host freezes the full selection, occurrence bound to the window 
 fingerprint, and exact body/metadata digests; `backlog_publish` checks that frozen intent and the
 concrete operation kind before any token or GitHub call. Enabling the job also fails when
 `labels.approval` equals `performance-optimization` case-insensitively, before any label inventory
-or publication call. The draft passes the existing sanitizer; a rejected draft stays associated
-with its frozen selection and no alternative candidate is selected. One occurrence comment is added
+or publication call. Freezing atomically stores the verified safe body and labels with the digests so
+a fresh session can replay the exact draft; a trailing-space title is refused. The draft passes the
+existing sanitizer; a pre-write sanitizer refusal moves the window to terminal `rejected`, keeps the
+selection and reason privately, sends nothing, and lets the next scheduled window proceed. The next
+window also proceeds after a criteria conflict with an existing same-fingerprint issue. One occurrence comment is added
 only for a new unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none.
 A confirmed `published` window and a `quiet` window are terminal; an uncertain GitHub result stays
 `pending` and retries the same frozen intent. Claiming an unfinished window resumes it: `claimed`
@@ -1211,7 +1216,12 @@ right sidebar. A Start-page card, the sidebar's panel list, and client navigatio
 (`sidebar://openspec`): a workspace header with the workspace totals (`N changes · N specs · N
 archived`), `Explore` and `Propose` actions that fill `/openspec-explore ` and `/openspec-propose `
 without submitting, and three counted segments — `Changes`, `Specs` and `Archive`. The segment labels
-carry the totals from the first `/changes` read, so all three are complete before Specs is opened.
+carry the totals known to the first `/changes` read; a missing total renders `…` and is requested
+after the active rows paint, without switching segments. A confirmed empty family reads `0`, each
+missing total arrives independently, and a failed total keeps its successful sibling visible with
+Retry. `Specs` and `Archive` load their inventories lazily on first open; `Archive` loads full
+archived cards only when opened, while the empty `Changes` view paints immediately and previews the
+three most recent archived rows once that after-paint read settles.
 `Changes` lists the workspace's active changes, unfinished first. Each card sets a fixed readiness
 gutter beside the body: the percentile, centred in the free space above the two counts it
 is made of — `58%` over `4/12 implemented` and `10/12 reviewed by AI`, each with a status dot and
@@ -1296,12 +1306,22 @@ delta specs touched that capability. A history row opens its archived change tab
 read-only except for the `Archive` action: it never syncs, validates, ticks a task, edits a file, or
 archives a change that is not complete.
 
-The three read routes are `GET /api/plugins/dsh-studio-openspec/changes?session=<id>` (active
-`changes`, additive `archived`, and `counts`; an active row carries the optional `review` field when
-the workflows engine is installed),
-`GET /api/plugins/dsh-studio-openspec/change?session=<id>&name=<change>` (add `&archived=1` for the
-archive family), and `GET /api/plugins/dsh-studio-openspec/specs?session=<id>` (add `&id=<capability>`
-for one spec). The one write route is `POST /api/plugins/dsh-studio-openspec/archive` with
+The three read routes are `GET /api/plugins/dsh-studio-openspec/changes?session=<id>` (`active=1`
+with active `changes`, additive `archived`, `counts` and `pending`; an active row carries the optional
+`review` field when the workflows engine is installed; `row=<name>` rechecks one affected active row,
+`totals=1&segment=archive|specs` fills one missing total, `preview=1` and `archive=1` serve the
+empty-Changes preview and full Archive cards, and the unparameterized route keeps the legacy full
+shape), `GET /api/plugins/dsh-studio-openspec/change?session=<id>&name=<change>` (add `&archived=1`
+for the archive family; `fast=1` with optional `artifact=` paints the header and requested artifact
+and advertises `parts`, named `part=bodies|deltas|tasks|commit|progress` reads supply the deferred
+work, and the unparameterized route remains the full read), and
+`GET /api/plugins/dsh-studio-openspec/specs?session=<id>` (add `&id=<capability>` for one spec;
+`fast=1` paints its header while `rest=1` or the full route supplies requirements and history).
+Every read response adds the Host-issued `workspace` and `version`; `fresh=1` asks for source
+reconciliation, a displayed `version` lets a post-write reload join the current version's work, and
+save-triggered reloads also send an opaque `observe` token built from the sorted workspace-relative
+paths and live file versions that triggered the batch. The one write route is
+`POST /api/plugins/dsh-studio-openspec/archive` with
 `{ session, name }`: it resolves the workspace from the live session, requires a CLI-reported active
 change whose tasks are all done, asks the engine gate when present, and runs the bounded
 `openspec archive <name> --yes` CLI (no shell built from the name) before returning the CLI-reported
@@ -1318,38 +1338,101 @@ unavailable, rows and details render without commit facts and no error is shown.
 library is consumed as a host-provided external module, and a host without the right-sidebar services
 registers no panel and keeps the picker and the six skills.
 
-A repeated read of the same view is answered from a short-lived per-workspace snapshot: a successful
-response younger than five seconds, at most 32 entries per workspace, is served without running the
-CLI, a concurrent read joins the in-flight read, and only a successful response is stored. The client
-paints the rows it last read for a view before the new read lands, marked with the existing refreshing
-indicator; the new read always follows and replaces the paint, including with the Host's error state
-when it fails, and a view with no successful read yet shows the loading line as before. The mount read
-and a segment return reuse the snapshot; the first file observation, a later watched change, the
-native refresh, the hidden-to-visible read, the post-archive read, the review-settled read, and `Retry`
-pass `fresh=1`, so a file change is never hidden by the window, and a completed archive drops the
-workspace's stored responses.
+A named change detail validates the name against current CLI membership of the requested family
+before containment checks and file reads: the active family comes from `list --json`, the archived
+family from `list --all --json`, and a name reported only in the other family, an unreported name, a
+shared membership result expired by a write it missed, or a directory linking outside the `openspec/`
+root is refused with its existing error rather than read from a retained snapshot. A previously
+confirmed membership may authorize known text for that already-reported name only during a forced
+save refresh (containment checks still run); a new name always waits for CLI membership confirmation,
+and a removed or archived name re-reads membership and is refused.
 
-The `Changes` segment also follows its rows while it is open: for every active row it watches the
-proposal, design, tasks and delta spec files through the same host file observation, and a version
-bump schedules exactly one list re-read 300 ms after the last change, so task counts, artifact kinds
-and the last-modified fact move without reopening the tab. Archived rows contribute no watch and the
-`Archive` segment stays manual; a change created in the selected workspace while `Changes` is open is
-not discovered through file observation alone and needs the native refresh or a hidden-to-visible
-re-read to appear, and no polling timer or plugin-owned watcher exists. Leaving `Changes` disposes the
-batch and cancels a pending debounce; returning with the same address set schedules one reconciliation
-read.
+Reads are shared per canonical workspace inside the Host for its process lifetime: only successful
+values are retained, bounded per workspace and across workspaces, the workspace version advances on
+a write or forced check, and a completion that no longer describes the current version re-reads or
+joins the current version instead of publishing. A successful active membership read
+(`openspec list --json`) is reused from `Changes` by a change detail opened for the same workspace,
+and simultaneous list/detail readers of the same version join one in-flight read; a detail's own
+artifact, delta, task-file, commit and progress reads still run only when requested. Aliases of one
+directory canonicalize to the same shared workspace, while a lost session, a different workspace or
+a missing local `openspec/` root is never answered from another workspace's retained data. A
+successful save batch advances the version once through its observation token; the same save
+reported by another session joins that post-write read instead of advancing it again.
 
-An open change or capability view also follows its files through the host's shipped file observation:
-the client `file` resource provider over the Host's `workspaceFiles.changes` feed. A change watches
-`openspec/changes/<name>/proposal.md`, `design.md`, `tasks.md`, and every delta
-`specs/<capability>/spec.md`; a capability watches `openspec/specs/<id>/spec.md`. The first observed
-version is the baseline, and any later version, appearance, or disappearance schedules exactly one
-re-read 300 ms after the last change, so artifact bodies, task counts, and the header's last-updated
-fact move together. Subscriptions and the pending timer dispose with the tab body, and no timer runs
-while nothing changes. Archived views are immutable by convention and skip observation; native refresh
-re-reads them. A host without the provider reports no live resource, and the native refresh plus the
-hidden-to-visible re-read remain the fallback. A failing read shows the Host's cause with a `Retry`
-action rather than an empty workspace.
+Page memory is keyed by the Host-issued workspace identity and is painted only after the current
+connection confirms that identity. A picker read started while the panel was closed grants no paint
+permission, and a late response for an old binding or root is discarded. Tabs, drafts, selected
+segment, filters, sort, query and scroll stay session- and tab-local and are not shared between
+sessions; a successful archive is the one session-authorized write and invalidates affected
+Changes, Archive, Specs and history reads for all sessions in that workspace, so a pre-archive
+completion cannot repaint old rows.
+
+On mount the panel paints a confirmed last-successful page snapshot for that workspace and view
+with the refreshing indicator while verification runs; with no snapshot it shows the loading line.
+A first read failure with no available content shows the full error with Retry; a later failed read
+keeps the rows, filter, scroll position, shown artifact and file modification time on screen, marks
+the content as last known and shows its cause with Retry. Retry forces source verification instead
+of joining a snapshot from before the cause was fixed. A root change or loss of session access
+clears every loaded segment, pending reply and binding immediately, and Retry recovers when the root
+returns. A second confirmed tab of the same session paints the shared page snapshot while its own
+verification runs, and a reset page memory shows only the loading line until the Host response
+arrives; content from another workspace is never painted. Totals belong to one list version: a new
+version starts with empty counts, each segment publishes when it answers, a failed total is retried
+independently without discarding the rows, and a late older-version reply is ignored.
+
+Native observation uses the shipped file provider over the Host's `workspaceFiles.changes` feed.
+The `Changes` segment subscribes to the regular files of its active rows (proposal, design, tasks
+and delta spec files) and to the candidate directory paths for active-change and delta membership;
+archived rows and the archive tree are never observed. An open change detail observes its known
+`openspec/changes/<name>/proposal.md`, `design.md`, `tasks.md`, schema-defined task files, delta
+`specs/<capability>/spec.md` files and its delta directory; an accepted capability observes
+`openspec/specs/<id>/spec.md`. Version bumps, appearances and disappearances are batched per view
+with a 300 ms debounce and no timer runs while nothing changes; leaving a view disposes its
+subscriptions and pending debounce. A file save refreshes only its affected row through the Host,
+which confirms the name against CLI membership and re-reads that row's facts (falling back to the
+list when the row read fails); a saved known artifact in an open detail publishes its new text on
+the fast read before its separate progress part confirms counts. After a task save the detail and
+row share one active CLI progress read for status and counts. When subscriptions become ready
+without proven continuity (no remembered live version or a changed version), one debounced re-check
+reconciles the view. Native refresh and Retry always force source verification; a hidden-to-visible
+return checks the remembered live versions of every watched address and re-reads only after an
+unproven gap or version mismatch. Archived views are immutable by convention and skip observation;
+native refresh re-reads them. A host without the provider reports no live resource, and native
+refresh plus the hidden-to-visible return remain the fallback. A failing read shows the Host's cause
+with Retry rather than an empty workspace.
+
+Verified coverage on the supported Host `0.3.0-rc.1` (probe on 2026-12-14 with two visible sessions
+in separate browser profiles on a throwaway workspace): regular-file resources report `live` and
+deliver version events to both sessions, including atomic temporary-file replacement and
+watched-file disappearance; directory resources (`openspec/changes`, per-change `specs` directories
+and `openspec/specs`) report `failed` with no version in both sessions, so no directory event stream
+is available to the client. Directory discovery is therefore not claimed: creating a new active
+change, creating a nested delta without a watched file change, creating a new accepted capability
+and refreshing archive membership or count after an external move require native refresh or a
+hidden-to-visible return. The probe confirmed that native refresh in each session shows a new
+change, nested delta and accepted spec; a rename or external move removed its active row through
+watched-file disappearance, while the Archive count stayed stale until the source was rechecked.
+
+Detail loading is also incremental: one `list --specs --json` serves the capability inventory,
+count and name validation; a change detail loads structured deltas only when Specs is selected and
+discovers schema task files through `status --change` only when Tasks is needed. The selected
+artifact and header render as soon as their fast response arrives; unrelated bodies, deltas, task
+files, commit provenance and progress part are requested only when needed and merged as each
+completes. An accepted spec body renders before its history; a spec without `## Purpose` uses a
+cached `show --type spec` overview fallback keyed by that spec file's version, with bounded
+simultaneous fallback calls. A late part for another workspace or an older version never replaces
+the fresh selected artifact, and a later failed part keeps the painted content with its cause and
+Retry.
+
+Measured on Windows with the supported Host `0.3.0-rc.1`, Node `24.18.1`, OpenSpec CLI `1.16.0`
+and a disposable git workspace of 5 active changes, 154 archived changes, 35 specs and 2,694 archive
+files, from 30 independent samples per metric (nearest-rank p95): warm second-session open
+including identity confirmation was 200.1 ms against a 250 ms target; save to visible known-file
+text was 433.2 ms against 1 s; task save to CLI-confirmed progress was 3,346.3 ms against 3.5 s,
+with both the Changes root tab and a change detail open. Cold open from a fresh Host and fresh page
+context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 of 30 samples above
+3.5 s); the dominant cost is the required cold `openspec list --json` Windows process startup. The
+cold target remains an open acceptance exception, not a claimed pass.
 
 ## OpenSpec workflow contribution
 

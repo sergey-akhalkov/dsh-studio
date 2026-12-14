@@ -111,11 +111,7 @@ cursor, is not a window outcome, and publishes nothing.
 
 ### Requirement: Missed-window recovery
 
-The Host SHALL provide an explicit `recover` action on `performance_window` for a bound caller with the
-enabled performance job. It MUST refuse while a claimed or pending window exists or when the journal is
-ambiguous, and MUST atomically write `discarded` cursor marks for every missed recurrence instant strictly
-between the last completed or already discarded boundary and the latest occurred recurrence without
-touching `published`, `quiet`, or `pending` records.
+The Host SHALL provide `recover` on `performance_window` for a bound caller with the enabled performance job. It MUST refuse a claimed or pending window or an ambiguous journal, and MUST atomically write `discarded` marks for missed active-grid instants without modifying existing terminal records.
 
 #### Scenario: Missed periods are recovered before the next daily run
 
@@ -131,8 +127,19 @@ touching `published`, `quiet`, or `pending` records.
 
 #### Scenario: Recovery preserves existing outcomes and publishes nothing
 
-- **WHEN** `recover` marks missed instants while `published`, `quiet`, or `pending` records exist
-- **THEN** existing records remain unchanged and no GitHub write occurs for a `discarded` mark
+- **WHEN** `recover` marks missed instants while `published`, `quiet`, or `rejected` terminal records exist
+- **THEN** existing records remain unchanged, the cursor advances, and no GitHub write occurs for a `discarded` mark
+
+#### Scenario: Pending blocks recovery separately
+
+- **WHEN** `recover` runs while a `pending` window exists
+- **THEN** it returns a refusal and writes nothing because that frozen window must be replayed or terminally rejected
+
+#### Scenario: Recovery follows the active schedule grid
+
+- **WHEN** a schedule change sets a new DTSTART or `FREQ=DAILY;INTERVAL=N` and older completed windows plus
+  missed instants on the new grid exist
+- **THEN** old completed windows remain valid history and only missed instants on the new grid receive `discarded` marks
 
 #### Scenario: An unbound caller requests recovery
 
@@ -196,6 +203,25 @@ A successful response SHALL contain `window` with `from`, `to`, and `label`, `mo
 - **WHEN** the collected candidate evidence exceeds the response limit
 - **THEN** the tool reports the omitted counts and coverage limitation without returning an unbounded dump
 
+#### Scenario: Formatted output and diagnostics respect the cap
+
+- **WHEN** the serialized tool output or source diagnostics would exceed the configured limit
+- **THEN** the same compact serialization is used for the check and the response, diagnostics are shortened/reduced, and the returned JSON text never exceeds the limit where a minimal bundle fits it
+
+### Requirement: Source-to-candidate assessment
+
+Before ranking, the Host SHALL assess raw production observations. Repeated comparable raw durations with at least three independent samples and positive excess over the fastest attained comparable run SHALL yield an estimated optimization with that run as the `comparable` attainable baseline; otherwise raw observations SHALL yield a bounded measurement gap. No baseline, factor, owner impact, or calibration value may be invented.
+
+#### Scenario: Raw repeated timings select an optimization
+
+- **WHEN** three independent comparable raw runs show a repeatable positive excess over the fastest attained run
+- **THEN** the registered evidence tool returns a verified estimated optimization with its comparable baseline and evidence references
+
+#### Scenario: Raw timings lack an attainable baseline
+
+- **WHEN** aggregate percentiles or raw timings do not establish a comparable baseline and owner impact
+- **THEN** the registered tool returns a qualifying measurement gap with bounded acceptance criteria rather than a fabricated optimization
+
 #### Scenario: A required source fails
 
 - **WHEN** the requested window is unsupported or the required project evidence cannot be read
@@ -210,7 +236,12 @@ evidence quality, cause confidence, suspected shared mechanisms, and evidence re
 #### Scenario: A distribution has no observations
 
 - **WHEN** no usable sample exists for a candidate's latency distribution
-- **THEN** the response reports the missing sample and unknown percentiles without inventing a zero value
+- **THEN** the response reports the missing sample and unknown percentiles without inventing a zero value, including an explicit missing diagnostic for an empty session distribution
+
+#### Scenario: Source reads distinguish empty, partial, and unavailable
+
+- **WHEN** a journal is successfully read but empty, contains partly corrupt/unreadable records, or its directory cannot be read
+- **THEN** an empty read is a successful empty result, corrupt/skipped records add coverage limitations, and an unavailable directory makes that source unavailable rather than claiming full coverage; remedy text contains no absolute machine paths
 
 #### Scenario: An optional source is unavailable
 
@@ -533,8 +564,7 @@ Optimization titles SHALL begin with `[Performance][Optimize]` and measurement t
 
 ### Requirement: Existing work reconciliation
 
-The job SHALL reconcile candidates against open and closed issues, active changes, related pull requests,
-and private records by component, interval, mechanism, and acceptance criteria.
+The job SHALL reconcile candidates against issues, active changes, PRs, and private records by type, component, mechanism, interval, and acceptance criteria. Missing structured fields MUST be confirmed from content, not treated as wildcards. Equivalent mechanisms require confirmed significant words without conflicting concepts. Same-fingerprint criteria conflicts SHALL suppress that candidate without blocking the next window or candidate.
 
 #### Scenario: A problem is already being addressed
 
@@ -546,6 +576,21 @@ and private records by component, interval, mechanism, and acceptance criteria.
 - **WHEN** an existing issue by another author covers the same finding
 - **THEN** the job preserves the issue, suppresses duplicate creation, and records the association privately
 
+#### Scenario: An unrelated PR or word overlap does not suppress a finding
+
+- **WHEN** a PR names another component/mechanism or interval/criteria, or a canonical issue shares only two generic words with the candidate mechanism
+- **THEN** it does not cover the finding and is not chosen for a comment
+
+#### Scenario: Same fingerprint with conflicting criteria
+
+- **WHEN** the canonical issue with the same fingerprint records a different interval or acceptance criteria
+- **THEN** creation and comments are suppressed for that candidate, selection moves to the next eligible candidate or measurement remainder, and the following window is not blocked
+
+#### Scenario: A measurement remainder uses its proven identity
+
+- **WHEN** a private record partially covers a measurement gap and proves an uncovered remainder
+- **THEN** selection uses the remainder as the missing measurement, with the remainder's title, fingerprint, and acceptance criteria
+
 #### Scenario: A closed problem returns
 
 - **WHEN** fresh evidence establishes a new unconfirmed occurrence of a previously closed canonical
@@ -556,6 +601,21 @@ and private records by component, interval, mechanism, and acceptance criteria.
 
 - **WHEN** a measurement issue leads to evidence establishing a separate optimization
 - **THEN** the optimization receives its own stable title and fingerprint and links to the measurement issue
+
+#### Scenario: An unrelated PR or word overlap does not suppress a finding
+
+- **WHEN** a PR names another component/mechanism or interval/criteria, or a canonical issue shares only two generic words with the candidate mechanism
+- **THEN** it does not cover the finding and is not chosen for a comment
+
+#### Scenario: Same fingerprint with conflicting criteria
+
+- **WHEN** the canonical issue with the same fingerprint records a different interval or acceptance criteria
+- **THEN** creation and comments are suppressed for that candidate, selection moves to the next eligible candidate or measurement remainder, and the following window is not blocked
+
+#### Scenario: A measurement remainder uses its proven identity
+
+- **WHEN** a private record partially covers a measurement gap and proves an uncovered remainder
+- **THEN** selection uses the remainder as the missing measurement, with the remainder's title, fingerprint, and acceptance criteria
 
 ### Requirement: Ranking independence
 
@@ -574,11 +634,7 @@ publish an independently verified uncovered remainder.
 
 ### Requirement: Durable one-finding window decision
 
-The Host SHALL enforce the one-finding limit independently of the shared publisher's new-issue cap, using
-the job lease and an atomic window record in the git-ignored `.dsh/backlog/performance/` state. The
-window states SHALL be `claimed -> pending (frozen) -> published` and `claimed -> quiet`; `pending` is
-created only by `freeze`, and `complete(published)` is allowed only from `pending` after a confirmed
-publisher result.
+The Host SHALL enforce one public finding per observation window independently of the publisher's new-issue cap, using a job lease and an atomic record in git-ignored `.dsh/backlog/performance/`. States SHALL be `claimed -> pending -> published`, `claimed -> quiet`, and `pending -> rejected`; rejected is terminal for pre-write sanitizer refusal and advances the cursor.
 
 #### Scenario: A comment consumes the window
 
@@ -598,11 +654,7 @@ publisher result.
 
 ### Requirement: Frozen publication intent
 
-The Host SHALL atomically freeze the window bounds, mode, finding type, stable id,
-canonical title, fingerprint, occurrence, logical run id, publication intent, and body/metadata digests
-through `freeze` before the first public write, and MUST NOT substitute another candidate afterwards.
-Freezing is idempotent for the same digest and refuses a different one. For `performance-tuning`,
-`backlog_publish` MUST verify a matching frozen intent before any token or GitHub call.
+The Host SHALL atomically freeze window bounds, mode, type, candidate id, canonical trimmed title, fingerprint, occurrence, run id, intent, digests, and the verified safe body and draft labels through `freeze` before the first public write, and MUST NOT substitute another candidate. Freezing is idempotent for the same digest and refuses another; a trailing-space title or mismatched digest is refused. `backlog_publish` MUST verify matching intent, labels, and operation kind before token or write.
 
 #### Scenario: Freeze is idempotent and refuses a different intent
 
@@ -617,9 +669,14 @@ Freezing is idempotent for the same digest and refuses a different one. For `per
 
 #### Scenario: A draft is rejected
 
-- **WHEN** the publisher rejects a selected finding for private content
-- **THEN** the run retains the rejection privately, keeps the associated selection frozen, and attempts no
-  alternate issue or comment
+- **WHEN** the publisher rejects a selected finding for private content before any external write
+- **THEN** the window becomes terminal `rejected`, retains the rejection and selection privately, sends nothing,
+  attempts no alternate issue or comment, and the next scheduled window is free to claim its next instant
+
+#### Scenario: A fresh session replays the frozen draft
+
+- **WHEN** a new session claims a pending window after the original session stopped following freeze
+- **THEN** the stored frozen body, labels, title, occurrence, and digests reproduce the exact publisher input without reformatting
 
 #### Scenario: Publication bypasses the frozen intent
 
@@ -628,8 +685,10 @@ Freezing is idempotent for the same digest and refuses a different one. For `per
 
 ### Requirement: Terminal window states
 
-A confirmed `published` outcome and a `quiet` outcome SHALL be terminal for their window, a `pending`
-window SHALL remain replayable with its frozen intent, and a replay SHALL reuse the frozen selection.
+A confirmed `published` outcome, a quiet outcome, and a terminal sanitizer `rejected` outcome SHALL be
+terminal for their window, a `pending` window SHALL remain replayable with its frozen intent, and a
+replay SHALL reuse the frozen selection. `pending` and recovery are mutually exclusive: recovery refuses
+while pending exists, while journals with published/quiet/rejected records advance the cursor normally.
 
 #### Scenario: A delivery is replayed
 
@@ -677,13 +736,22 @@ job MUST NOT call a direct GitHub issue write command.
 
 ### Requirement: Required label collision
 
-An enabled performance job SHALL refuse publication when the configured approval label equals the
-required performance label case-insensitively, and SHALL name the configuration as the remedy.
+Preflight and publisher SHALL require the exact lower-case `performance-optimization` label; a case variant is refused and preflight reports the rename. An enabled performance job SHALL refuse when `labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply` equals it case-insensitively, naming the configuration, and SHALL refuse a draft carrying such an owner label before any token or write.
 
 #### Scenario: The approval label is configured as the performance label
 
-- **WHEN** `.dsh/backlog.json` sets the approval label to `performance-optimization`
+- **WHEN** `.dsh/backlog.json` sets `labels.approval` to `performance-optimization`
 - **THEN** the run stops before any write and the remedy names that configuration
+
+#### Scenario: An owner request label collides with the required label
+
+- **WHEN** `labels.explore`, `labels.propose`, or `labels.apply` equals `performance-optimization` case-insensitively, or a draft carries that owner label
+- **THEN** preflight or the publisher guard refuses before any GitHub or token call and names the configuration/draft conflict
+
+#### Scenario: Required label case differs
+
+- **WHEN** the label inventory contains only `Performance-Optimization` or a draft passes that variant
+- **THEN** preflight reports the rename and the publisher refuses before token, requiring exact lower-case `performance-optimization`
 
 ### Requirement: Public body contract
 
@@ -762,8 +830,7 @@ production workflows, interfere with live reviews, or introduce instrumentation.
 
 ### Requirement: Verification after optimization
 
-The job SHALL compare subsequent supported measurements with the recorded baseline and acceptance criteria
-of existing performance work under comparable conditions.
+The job SHALL compare subsequent supported measurements with the recorded baseline and acceptance criteria of existing performance work under comparable conditions. All numeric acceptance minima for samples, runs, observations, measurements, trials, or forms SHALL be honored across all criteria, using the largest stated requirement. Required resource guardrails remain enforced.
 
 #### Scenario: The target is reached
 

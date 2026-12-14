@@ -1149,8 +1149,17 @@ export async function publishDraft(input) {
         throw new Error('backlog publish: the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout to record it');
     }
     const sanitized = sanitizePublicContent(`${title}\n${input.body}`);
-    if (!sanitized.ok)
+    if (!sanitized.ok) {
+        await input.onRejected?.({
+            jobId: input.jobId,
+            root: input.root,
+            ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
+            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            ...(input.logicalRunId === undefined ? {} : { logicalRunId: input.logicalRunId }),
+            rule: sanitized.rule,
+        });
         throw new PublicationRejectedError(sanitized.rule);
+    }
     // The marker the publisher appends is its own evidence. A draft that already
     // carries one would read as another finding's publication, so it is refused
     // before any read or write names a target.
@@ -1335,8 +1344,10 @@ export function buildPublishTool(deps) {
                 : undefined;
             // The Host session is the run when there is one: a caller-supplied id
             // would otherwise open a fresh cap for every finding of the same run.
-            const runId = sessionRunId(exec) ??
-                (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined);
+            const logicalRunId = typeof record.runId === 'string' && record.runId.trim() !== ''
+                ? record.runId.trim()
+                : undefined;
+            const runId = sessionRunId(exec) ?? logicalRunId;
             const jobId = typeof record.job === 'string' ? record.job : '';
             const title = typeof record.title === 'string' ? record.title : '';
             const body = typeof record.body === 'string' ? record.body : '';
@@ -1366,6 +1377,7 @@ export function buildPublishTool(deps) {
                 ...(labels === undefined ? {} : { labels }),
                 ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
+                ...(logicalRunId === undefined ? {} : { logicalRunId }),
                 ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
                 token,
                 gh: deps.gh,
@@ -1375,6 +1387,7 @@ export function buildPublishTool(deps) {
                     : {
                         authorizeOperation: (operationInput) => deps.authorizeOperation?.(operationInput, exec),
                     }),
+                ...(deps.onRejected === undefined ? {} : { onRejected: deps.onRejected }),
             });
         },
     };
