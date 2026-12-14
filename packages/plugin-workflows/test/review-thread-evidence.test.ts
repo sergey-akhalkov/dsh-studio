@@ -16,10 +16,54 @@ import {
   recordReviewFailure,
   resolveReviewers,
 } from '../src/host/review.ts'
-import { ReviewScheduler } from '../src/host/review-scheduler.ts'
+import { ReviewScheduler as RealReviewScheduler } from '../src/host/review-scheduler.ts'
 import * as reviewSnapshot from '../src/host/review-snapshot.ts'
 import { mergeReviewThread, readReviewThreadSequence } from '../src/host/review-snapshot.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
+import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
+
+type SchedulerArgs = ConstructorParameters<typeof RealReviewScheduler>
+
+function scheduledWithSignals(...args: SchedulerArgs): RealReviewScheduler {
+  const [limits, host] = args
+  const wrap = (callback: unknown): unknown => {
+    if (typeof callback !== 'function') return callback
+    return (...callbackArgs: unknown[]) => {
+      try {
+        const result = (callback as (...values: unknown[]) => unknown)(...callbackArgs)
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          typeof (result as { then?: unknown }).then === 'function'
+        ) {
+          return Promise.resolve(result).then(
+            (value) => {
+              notifySettlement()
+              return value
+            },
+            (error: unknown) => {
+              notifySettlement()
+              throw error
+            },
+          )
+        }
+        notifySettlement()
+        return result
+      } catch (error) {
+        notifySettlement()
+        throw error
+      }
+    }
+  }
+  const wrapped: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(host)) wrapped[key] = wrap(value)
+  if (wrapped.persistReviewAttempts === undefined) {
+    wrapped.persistReviewAttempts = async () => {
+      notifySettlement()
+    }
+  }
+  return new RealReviewScheduler(limits, wrapped as unknown as SchedulerArgs[1])
+}
 
 /**
  * Thread evidence at settlement: a confirmed provider value reaches the local
@@ -135,14 +179,6 @@ function requestFor(
   }
 }
 
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('condition did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 const BASE_RECORD: ReviewRecord = {
   definition: 'spec-review',
   rule: 'spec-review',
@@ -184,7 +220,7 @@ describe('thread record evidence', () => {
     const { root, digest } = await reviewWorkspace()
     const def = definition()
     const events: string[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         maxAttempts: 1,
@@ -238,7 +274,7 @@ describe('thread record evidence', () => {
   it('publishes with no claimed reuse when the map is missing or corrupt and preserve fails', async () => {
     const { root, digest } = await reviewWorkspace()
     const def = definition()
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, run) => run,
@@ -290,7 +326,7 @@ describe('thread record evidence', () => {
       }),
       'utf8',
     )
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, run) => run,
@@ -352,7 +388,7 @@ describe('thread record evidence', () => {
     const { root, digest } = await reviewWorkspace()
     const def = definition()
     const run = runFor(def)
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -436,7 +472,7 @@ describe('thread record evidence', () => {
     const readSpy = vi
       .spyOn(reviewSnapshot, 'readReviewThreadSequence')
       .mockRejectedValue(new Error('EBUSY'))
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -514,7 +550,7 @@ describe('thread record evidence', () => {
     )
     await mergeReviewThread(root, unitKey, live, 0, 'seed-X')
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -613,7 +649,7 @@ describe('thread record evidence', () => {
       },
     }
     const persisted: WorkflowRun[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 20, maxDelayMs: 20 },
       {
         persistRun: async (_workspace, entry) => {
@@ -684,7 +720,7 @@ describe('thread record evidence', () => {
     )
     await mergeReviewThread(root, unitKey, live, 0, 'seed-X')
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -765,7 +801,7 @@ describe('thread record evidence', () => {
     )
     await mergeReviewThread(root, unitKey, live, 0, 'seed-X')
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -871,7 +907,7 @@ describe('thread record evidence', () => {
         return { childId: `child-${calls}`, completed: true, text: fencedPASS(digest) }
       },
     } as SubagentRunner & { awaitStart: () => Promise<void> }
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -913,7 +949,7 @@ describe('thread record evidence', () => {
     const publishSpy = vi
       .spyOn(review, 'publishReviewOutcome')
       .mockRejectedValueOnce(new Error('the record target failed'))
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -993,7 +1029,7 @@ describe('thread record evidence', () => {
     const retryWait = new Promise<void>((resolve) => {
       reachedRetryWait = resolve
     })
-    const first = new ReviewScheduler(
+    const first = scheduledWithSignals(
       { enabled: true, maxAttempts: 2, baseDelayMs: 60_000, maxDelayMs: 60_000 },
       {
         ...host,
@@ -1031,7 +1067,7 @@ describe('thread record evidence', () => {
     // A fresh scheduler restarts the queue at attempt one; its live fallback
     // creates Y, which must replace X rather than look like the prior replay.
     const tokens: string[] = []
-    const second = new ReviewScheduler(
+    const second = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         ...host,
@@ -1103,7 +1139,7 @@ describe('thread record evidence', () => {
     const def = definition()
     const run = runFor(def)
     const tokens: string[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -1154,7 +1190,7 @@ describe('thread record evidence', () => {
       }),
       'utf8',
     )
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, entry) => entry,
@@ -1214,7 +1250,7 @@ describe('thread record evidence', () => {
       }),
       'utf8',
     )
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       { enabled: true, maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
       {
         persistRun: async (_workspace, entry) => entry,

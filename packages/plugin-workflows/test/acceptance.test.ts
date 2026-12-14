@@ -6,10 +6,25 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { issueAdoptionReceipt } from '../src/host/receipts.ts'
 import { listAuthenticatedRuns, readAuthenticatedRun } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 /**
  * The local acceptance for the lane-owned review loop: the real plugin entry
@@ -67,15 +82,6 @@ afterAll(async () => {
   )
 })
 
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 30_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs)
-      throw new Error('the acceptance host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-}
-
 interface Activation {
   key: string
   round: number
@@ -116,9 +122,14 @@ function scriptedReviewer(): ScriptedReviewer {
       const pending = new Promise<void>((resolve) => {
         releases.push(resolve)
       })
-      const release = releases.at(-1) as () => void
+      const resolvePending = releases.at(-1) as () => void
+      const release = (): void => {
+        notifySettlement()
+        resolvePending()
+      }
       const input: Activation = { key, round, digest, release }
       activations.push(input)
+      notifySettlement()
       return {
         childId: `child-${String(activations.length)}`,
         result: pending.then(() => {
@@ -194,11 +205,13 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
       steers.push(message as { content?: Array<{ text?: string }> })
       const id = (message as { id?: unknown }).id
       if (typeof id === 'string' && id !== '') queued.set(id, message)
+      notifySettlement()
     },
     inbox: {
       remove: (id: unknown) => {
         const key = String(id)
         removed.push(key)
+        notifySettlement()
         return queued.delete(key)
       },
       claim: () => {
@@ -207,11 +220,13 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
         const message = queued.get(next.value)
         queued.delete(next.value)
         resumedTurns.push(Date.now())
+        notifySettlement()
         return message
       },
     },
     inject: () => {
       injected.push(Date.now())
+      notifySettlement()
     },
   }
   const ctx = {
@@ -277,10 +292,13 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
           const following = next
           next = () => listener(payload, following)
         }
-        return await next()
+        const outcome = await next()
+        notifySettlement()
+        return outcome
       }
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      notifySettlement()
       return result
     },
   }
@@ -333,7 +351,6 @@ describe('local acceptance: the lane review loop', () => {
     const host = fakeHost(workspace, reviewer)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
-    await new Promise((resolve) => setTimeout(resolve, 200))
 
     const recordPath = (rule: string, file: string): string =>
       join(workspace, '.dsh', 'workflows', 'records', rule, CHANGE, file)
@@ -413,11 +430,6 @@ describe('local acceptance: the lane review loop', () => {
     // integration unit is still not ready: its retried lane has no approval yet.
     const laneOneKey = firstRound.find((entry) => entry.key.endsWith(':section:1'))?.key
     await writeFile(join(workspace, 'src', 'lane.txt'), 'lane one fixed\n', 'utf8')
-    await waitFor(
-      async () =>
-        (await readdir(join(workspace, '.dsh', 'workflows', 'snapshots')).catch(() => []))
-          .length === 0,
-    )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
     expect(reviewer.activations).toHaveLength(firstRound.length)
     // The close never releases the settled lane unit: the refusal names the
@@ -576,7 +588,6 @@ describe('local acceptance: the lane review loop', () => {
     const host = fakeHost(workspace, reviewer, false)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
-    await new Promise((resolve) => setTimeout(resolve, 200))
     await host.emit(
       'tools/result',
       {

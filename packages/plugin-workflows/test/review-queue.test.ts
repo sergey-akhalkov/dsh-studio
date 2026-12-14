@@ -6,6 +6,7 @@ import {
   ReviewQueue,
   retryDelayMs,
 } from '../src/host/review-queue.ts'
+import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
 
 interface TestRun extends QueueRun {
   readonly label: string
@@ -59,24 +60,23 @@ function queueFor(
   return new ReviewQueue<TestRun>(live ?? limits(overrides), {
     start: async (entry) => {
       state.started.push(entry.label)
+      notifySettlement()
       await state.start?.(entry)
     },
-    persist: () => undefined,
+    persist: () => {
+      notifySettlement()
+      return undefined
+    },
     fail: async (entry) => {
       state.failed.push(entry.label)
+      notifySettlement()
     },
-    settled: (entry) => state.settled.push(entry.label),
+    settled: (entry) => {
+      state.settled.push(entry.label)
+      notifySettlement()
+    },
     now: () => new Date(),
   })
-}
-
-async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const started = Date.now()
-  while (Date.now() - started < timeoutMs) {
-    if (check()) return
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  throw new Error('condition did not settle in time')
 }
 
 describe('review queue admission', () => {
@@ -176,7 +176,10 @@ describe('review queue admission', () => {
     await waitFor(() => entry.file.state === 'retry-wait')
     // The edit lands while the run waits for its retry timer.
     live.maxAttempts = 1
-    await waitFor(() => state.failed.length === 1 && entry.file.state === 'failed')
+    await waitFor(
+      () =>
+        state.failed.length === 1 && entry.file.state === 'failed' && state.settled.length === 1,
+    )
     expect(calls).toBe(1)
     expect(state.started).toEqual(['a'])
     expect(state.settled).toEqual(['a'])

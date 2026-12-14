@@ -41,7 +41,22 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   }
 })
 
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 type Listener = (...args: unknown[]) => unknown
 
@@ -125,6 +140,7 @@ function createHost(workspace: string): FakeHost {
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
     let result: unknown
     for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+    notifySettlement()
     return result
   }
   const host: FakeHost = {
@@ -147,14 +163,6 @@ function createHost(workspace: string): FakeHost {
   }
   HOSTS.push(host)
   return host
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the recorder did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 const TEMP_DIRECTORIES: string[] = []

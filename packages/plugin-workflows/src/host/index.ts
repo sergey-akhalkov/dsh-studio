@@ -122,6 +122,7 @@ import {
 import {
   Journal,
   type JournalInput,
+  type JournalRecord,
   MAX_RECORD_BYTES,
   type TriggerEvaluationRecord,
   toolResultText,
@@ -1694,6 +1695,32 @@ export interface WorkflowsConfig {
   readonly timeouts?: Readonly<Record<string, unknown>>
 }
 
+/**
+ * Optional test-only observation hooks. Production passes none; a throwing
+ * observer is contained so it never alters a write, error, gate or retry.
+ */
+export interface WorkflowsObservers {
+  /** Called once after a run file is durably published, with its snapshot. */
+  readonly runPersisted?: (workspace: string, run: WorkflowRun) => void
+  /** Called once after a record is durably appended to the session journal. */
+  readonly journalAppended?: (
+    workspace: string,
+    record: JournalRecord,
+    evaluations: readonly TriggerEvaluationRecord[],
+  ) => void
+  /** Called after the host's internal review settlement handling. */
+  readonly reviewSettled?: (status: ReviewSettlementStatus) => void
+}
+
+function notifyObserver(notify: (() => void) | undefined): void {
+  if (notify === undefined) return
+  try {
+    notify()
+  } catch {
+    // Observation is read-only instrumentation: never change host behavior.
+  }
+}
+
 /** The schema node facts the raw-value guard reads. */
 interface RawSchemaNode {
   readonly type?: string
@@ -1826,7 +1853,11 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
   },
 }) as ReturnType<typeof z.object>
 
-export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
+export function apply(
+  ctx: Context,
+  config: WorkflowsConfig = {},
+  observers?: WorkflowsObservers,
+): void {
   if (config.allowIntent !== undefined && typeof config.allowIntent !== 'boolean') {
     throw new Error('workflows allowIntent must be a boolean')
   }
@@ -3671,6 +3702,19 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     turnMetrics.set(session, fresh)
     return fresh
   }
+  /** Notify the optional observer after one journal record was durably appended. */
+  const notifyJournalAppended = (
+    workspace: string,
+    record: JournalRecord,
+    evaluations: readonly TriggerEvaluationRecord[],
+  ): void => {
+    const observer = observers?.journalAppended
+    notifyObserver(
+      observer === undefined
+        ? undefined
+        : () => observer(workspace, structuredClone(record), structuredClone(evaluations)),
+    )
+  }
   /** Record one engine-only evaluation in the same journal the recorder writes. */
   const recordEngineEvaluation = async (
     workspace: string,
@@ -3698,7 +3742,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     if (!result.ok) {
       healthFor(workspace).setJournalWritable(false)
       healthFor(workspace).recordError(result.error)
-    }
+    } else notifyJournalAppended(workspace, bounded, rows)
   }
 
   const recordNow = async (
@@ -4599,7 +4643,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       health.markEvent(bounded.at)
       sessionEventAt.set(input.session, bounded.at)
       void journal.append(workspace, bounded).then((result) => {
-        if (result.ok) return
+        if (result.ok) {
+          notifyJournalAppended(workspace, bounded, evaluations)
+          return
+        }
         health.setJournalWritable(false)
         health.recordError(result.error)
         console.error(`workflows: the session journal could not be written (${result.error})`)
@@ -4726,7 +4773,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     const write = previous
       .then(async () => {
         const result = await journal.append(workspace, bounded)
-        if (result.ok) return
+        if (result.ok) {
+          notifyJournalAppended(workspace, bounded, [])
+          return
+        }
         healthFor(workspace).setJournalWritable(false)
         healthFor(workspace).recordError(result.error)
       })
@@ -6511,6 +6561,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       cancelled === undefined ? {} : { cancelled },
     )
     _lifecycleEpoch += 1
+    if (published) {
+      const observer = observers?.runPersisted
+      notifyObserver(
+        observer === undefined ? undefined : () => observer(workspace, structuredClone(run)),
+      )
+    }
     return published
   }
   /** Persist an advance unless the run's snapshot, session or state moved. */
@@ -6929,7 +6985,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       const fallback = resolveReviewer(reviewers, current.fallback)
       return fallback.ok ? fallback.reviewer : undefined
     },
-    onSettled: rememberSettledReview,
+    onSettled: (status) => {
+      rememberSettledReview(status)
+      const observer = observers?.reviewSettled
+      notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)))
+    },
     onRecordedReview: (targetWorkspace, result, stepId) => {
       retainTerminalReview(targetWorkspace, result, stepId)
       // An accepted PASS is the publication boundary for the deterministic

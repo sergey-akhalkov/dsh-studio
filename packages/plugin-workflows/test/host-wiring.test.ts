@@ -41,8 +41,36 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
-import { apply, definitionEventsOf, inject, startingReviewUnitIdOf } from '../src/host/index.ts'
+import {
+  apply as applyHost,
+  definitionEventsOf,
+  inject,
+  startingReviewUnitIdOf,
+  type WorkflowsObservers,
+} from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
+const FALLBACK_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(
+    ctx,
+    config,
+    observers ??
+      HOST_SIGNALS.get(ctx as unknown as object)?.observers ??
+      FALLBACK_SIGNALS.observers,
+  )
+}
 
 // The real profile installs the OpenSpec plugin beside the engine; these host
 // tests register its read-only contribution the same way the plugin does.
@@ -176,6 +204,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const info = await actual.stat(...args)
       if (target.includes('/workflows/runs/') && target.endsWith('.json')) {
         runStoreFaults.runStatCount += 1
+        notifySettlement()
       }
       return info
     }) as typeof actual.stat,
@@ -247,6 +276,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       ) {
         const wait = runStoreFaults.pauseNextWrite
         runStoreFaults.pauseNextWrite = undefined
+        notifySettlement()
         await wait
       }
       if (runStoreFaults.writeFile !== undefined && inRunStore) {
@@ -365,6 +395,7 @@ function fakeHost(
     readonly name: string
     readonly arguments: Record<string, unknown>
   }>
+  readonly signals: SettlementSignals
   emit(name: string, ...args: unknown[]): Promise<unknown>
   emitAgent(name: string, ...args: unknown[]): void
   addChild(id: string, cwd: string): void
@@ -377,6 +408,7 @@ function fakeHost(
   const children = new Map<string, Record<string, unknown>>()
   const provided = new Map<string, unknown>()
   const fsWatchers: Array<(error?: Error) => void> = []
+  const signals = new SettlementSignals()
   const steers: unknown[] = []
   const removed: string[] = []
   const toolExecutions: Array<{
@@ -430,14 +462,19 @@ function fakeHost(
         typeof execute === 'function'
           ? {
               ...entry,
-              execute: (args: unknown, exec: { agent?: unknown; signal?: AbortSignal }) =>
-                execute(
-                  args,
-                  exec.signal === undefined &&
-                    (exec as { testSignalless?: boolean }).testSignalless !== true
-                    ? { ...exec, signal: new AbortController().signal }
-                    : exec,
-                ),
+              execute: async (args: unknown, exec: { agent?: unknown; signal?: AbortSignal }) => {
+                try {
+                  return await execute(
+                    args,
+                    exec.signal === undefined &&
+                      (exec as { testSignalless?: boolean }).testSignalless !== true
+                      ? { ...exec, signal: new AbortController().signal }
+                      : exec,
+                  )
+                } finally {
+                  notifySettlement()
+                }
+              },
             }
           : entry,
       )
@@ -697,7 +734,23 @@ function fakeHost(
       if (name === 'commands') {
         return {
           register: (definition: Record<string, unknown>) => {
-            commands.push(definition)
+            const handler = definition.handler as
+              | ((invocation: unknown) => Promise<unknown>)
+              | undefined
+            commands.push(
+              typeof handler === 'function'
+                ? {
+                    ...definition,
+                    handler: async (invocation: unknown) => {
+                      try {
+                        return await handler(invocation)
+                      } finally {
+                        notifySettlement()
+                      }
+                    },
+                  }
+                : definition,
+            )
             return () => {}
           },
         }
@@ -729,8 +782,10 @@ function fakeHost(
     steers,
     removed,
     toolExecutions,
+    signals,
     fireFs(error?: Error) {
       for (const changed of fsWatchers) changed(error)
+      notifySettlement()
     },
     addChild(id: string, cwd: string): void {
       children.set(id, {
@@ -751,10 +806,13 @@ function fakeHost(
           const following = next
           next = () => listener(payload, following)
         }
-        return next()
+        const outcome = await next()
+        notifySettlement()
+        return outcome
       }
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      notifySettlement()
       return result
     },
     dispose(): void {
@@ -771,16 +829,9 @@ function fakeHost(
       fsWatchers.length = 0
     },
   }
+  HOST_SIGNALS.set(ctx, signals)
   HOSTS.push(host)
   return host
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 60_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 describe('engine host wiring', () => {
@@ -7120,7 +7171,7 @@ async function readyWorkflowsCommand(host: ReturnType<typeof fakeHost>): Promise
   await command.handler({ agent: host.agent, commandId: 'cmd-ready', rawInput: ' status' })
 }
 
-describe('run admission at capacity', { timeout: 180_000 }, () => {
+describe('run admission at capacity', { timeout: 300_000 }, () => {
   it('suppresses a new run when open runs reach maxRuns', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -7186,24 +7237,26 @@ describe('run admission at capacity', { timeout: 180_000 }, () => {
       { agent: host.agent, callId: 'capacity-call', name: 'read', arguments: {} },
       async () => ({ kind: 'continue' }),
     )
-    const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
-    await waitFor(async () => {
-      const rows = (await readFile(file, 'utf8').catch(() => ''))
-        .trim()
-        .split('\n')
-        .filter((line) => line !== '')
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-      return rows.some(
-        (entry) =>
-          Array.isArray(entry.triggers) &&
-          (entry.triggers as Array<Record<string, unknown>>).some(
+    await host.signals.waitForJournal((event) =>
+      event.evaluations.some(
+        (row) =>
+          row.id === 'definition:capacity-watch' &&
+          row.reason === 'run-suppressed' &&
+          String(row.detail).includes('run limit'),
+      ),
+    )
+    expect(
+      host.signals.journals
+        .values()
+        .some((event) =>
+          event.evaluations.some(
             (row) =>
               row.id === 'definition:capacity-watch' &&
               row.reason === 'run-suppressed' &&
               String(row.detail).includes('run limit'),
           ),
-      )
-    })
+        ),
+    ).toBe(true)
     const { readdir } = await import('node:fs/promises')
     const files = (await readdir(join(workspace, '.dsh', 'workflows', 'runs'))).filter((name) =>
       name.endsWith('.json'),
@@ -7899,7 +7952,7 @@ describe('main-step ownership across turns', () => {
   })
 })
 
-describe('owned review at runtime', () => {
+describe('owned review at runtime', { timeout: 300_000 }, () => {
   it('keeps a review ERROR due and refuses the close until a round passes', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -8362,7 +8415,7 @@ describe('owned review at runtime', () => {
     expect(reviewRefusals(gateTexts(host))).toHaveLength(bound)
   })
 
-  describe('the shared turn-close refusal budget', () => {
+  describe('the shared turn-close refusal budget', { timeout: 300_000 }, () => {
     const bound = (): number =>
       definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
     const texts = (host: ReturnType<typeof fakeHost>): string[] => gateTexts(host)
@@ -13445,7 +13498,7 @@ async function engineGateHost(
     ;(host.ctx as unknown as { provide: (n: string, v: unknown) => void }).provide(name, value)
   }
   apply(host.ctx as never, config)
-  await new Promise((resolve) => setTimeout(resolve, 100))
+  await readyWorkflowsCommand(host)
   // A current whole-spec PASS keeps the spec-review trigger out of these gate
   // fixtures: a reviewer-less host would settle it as a config ERROR and the
   // failed review step would refuse the close before the lane gate steers.
@@ -15493,10 +15546,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         }
         const instruction = spec.prompt.map((block) => block.text).join('\n')
         prompts.push(instruction)
+        notifySettlement()
         const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
         const pending = new Promise<void>((resolve) => {
           releases.push(resolve)
         })
+        notifySettlement()
         return {
           childId: `child-${releases.length}`,
           result: pending.then(() => ({

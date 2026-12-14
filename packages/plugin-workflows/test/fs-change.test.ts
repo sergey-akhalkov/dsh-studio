@@ -13,6 +13,7 @@ import {
   startFsChangeWatcher,
 } from '../src/host/fs-change.ts'
 import { readCatalog } from '../src/host/triggers.ts'
+import { SignalLog } from './settlement-signal.ts'
 
 interface FakeFs {
   readonly service: {
@@ -79,14 +80,6 @@ async function tempWorkspace(): Promise<string> {
   return directory
 }
 
-async function waitFor(check: () => boolean): Promise<void> {
-  const started = Date.now()
-  while (!check()) {
-    if (Date.now() - started > 3000) throw new Error('the watcher did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 afterEach(async () => {
   await Promise.all(
     TEMP_DIRECTORIES.splice(0).map(async (directory) => {
@@ -104,11 +97,15 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await mkdir(join(workspace, 'openspec', 'changes', 'multi'), { recursive: true })
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -116,14 +113,14 @@ describe('openspec change watcher', () => {
     await writeFile(join(workspace, 'openspec', 'changes', 'multi', 'tasks.md'), '- [ ] 1.1\n')
     await writeFile(join(workspace, 'openspec', 'changes', 'multi', 'proposal.md'), '# Proposal\n')
     fs.fire()
-    await waitFor(() => events.length >= 2)
+    await changes.wait(() => true, 2)
     const first = new Set(events.map((event) => event.batch))
     expect(first.size).toBe(1)
     const firstBatch = [...first][0] as number
     events.length = 0
     await writeFile(join(workspace, 'openspec', 'changes', 'multi', 'tasks.md'), '- [x] 1.1\n')
     fs.fire()
-    await waitFor(() => events.length > 0)
+    await changes.next(() => true)
     expect(events[0]?.batch).toBeGreaterThan(firstBatch)
     await watcher.dispose()
   })
@@ -132,10 +129,14 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -149,7 +150,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire()
-    await waitFor(() => events.some((event) => event.path.endsWith('add-two/tasks.md')))
+    await changes.wait((event) => event.path.endsWith('add-two/tasks.md'))
     expect(events.find((event) => event.path.endsWith('add-two/tasks.md'))?.change).toBe('created')
     expect(events.find((event) => event.path.endsWith('add-two/tasks.md'))?.hash).toMatch(
       /^[a-f0-9]{16}$/u,
@@ -162,7 +163,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire()
-    await waitFor(() => events.some((event) => event.change === 'modified'))
+    await changes.wait((event) => event.change === 'modified')
     expect(events.find((event) => event.change === 'modified')?.path).toBe(
       'openspec/changes/add-one/tasks.md',
     )
@@ -170,7 +171,7 @@ describe('openspec change watcher', () => {
     events.length = 0
     await rm(join(workspace, 'openspec', 'changes', 'add-two', 'tasks.md'))
     fs.fire()
-    await waitFor(() => events.some((event) => event.change === 'deleted'))
+    await changes.wait((event) => event.change === 'deleted')
     expect(events.find((event) => event.change === 'deleted')?.path).toBe(
       'openspec/changes/add-two/tasks.md',
     )
@@ -181,12 +182,16 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     const errors: Error[] = []
     const rescans: string[] = []
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: (error) => errors.push(error),
       onRescan: (reason) => rescans.push(reason),
       debounceMs: 5,
@@ -198,7 +203,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire(new Error('watcher dropped an event'))
-    await waitFor(() => events.some((event) => event.path.endsWith('add-three/proposal.md')))
+    await changes.wait((event) => event.path.endsWith('add-three/proposal.md'))
     expect(errors[0]?.message).toBe('watcher dropped an event')
     expect(rescans[0]).toContain('watcher dropped an event')
     await watcher.dispose()
@@ -208,11 +213,15 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await mkdir(join(workspace, 'openspec', 'changes', 'add-one', 'reviews'), { recursive: true })
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -223,7 +232,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire()
-    await waitFor(() => events.some((event) => event.path.endsWith('reviews/task-a.json')))
+    await changes.wait((event) => event.path.endsWith('reviews/task-a.json'))
     expect(events.find((event) => event.path.endsWith('reviews/task-a.json'))?.change).toBe(
       'created',
     )
@@ -234,11 +243,11 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire()
-    await waitFor(() => events.some((event) => event.change === 'modified'))
+    await changes.wait((event) => event.change === 'modified')
     events.length = 0
     await rm(join(workspace, 'openspec', 'changes', 'add-one', 'reviews', 'task-a.json'))
     fs.fire()
-    await waitFor(() => events.some((event) => event.change === 'deleted'))
+    await changes.wait((event) => event.change === 'deleted')
     await watcher.dispose()
   })
 
@@ -256,14 +265,18 @@ describe('openspec change watcher', () => {
       },
     })
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
-    await waitFor(() => events.some((event) => event.change === 'modified'))
+    await changes.wait((event) => event.change === 'modified')
     expect(events.find((event) => event.change === 'modified')?.path).toBe(
       'openspec/changes/add-one/tasks.md',
     )
@@ -274,10 +287,14 @@ describe('openspec change watcher', () => {
     await mkdir(join(workspace, 'openspec', 'changes', 'add-two'), { recursive: true })
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 100,
     })
@@ -291,7 +308,7 @@ describe('openspec change watcher', () => {
       fs.firePath(join('openspec', 'changes'))
     }, 20)
     try {
-      await waitFor(() => events.some((event) => event.path.includes('add-two/tasks.md')))
+      await changes.wait((event) => event.path.includes('add-two/tasks.md'))
     } finally {
       clearInterval(busy)
     }
@@ -320,10 +337,14 @@ describe('openspec change watcher', () => {
     if (!linked) return
     const errors: Error[] = []
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fakeFs().service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: (error) => errors.push(error),
       debounceMs: 5,
     })
@@ -343,10 +364,14 @@ describe('openspec change watcher', () => {
     try {
       const fs = fakeFs()
       const events: FsChangeEvent[] = []
+      const changes = new SignalLog<FsChangeEvent>()
       const watcher = await startFsChangeWatcher({
         workspace,
         fs: fs.service,
-        onChange: (event) => events.push(event),
+        onChange: (event) => {
+          events.push(event)
+          changes.push(event)
+        },
         onError: vi.fn(),
         debounceMs: 250,
       })
@@ -376,7 +401,7 @@ describe('openspec change watcher', () => {
       await vi.advanceTimersByTimeAsync(300)
       await watcher.start()
       vi.useRealTimers()
-      await waitFor(() => events.some((event) => event.path.includes('add-two/tasks.md')))
+      await changes.wait((event) => event.path.includes('add-two/tasks.md'))
       const addTwo = events.filter((event) => event.path.includes('add-two/tasks.md'))
       expect(addTwo).toHaveLength(1)
     } finally {
@@ -398,16 +423,20 @@ describe('openspec change watcher', () => {
       },
     })
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
     await mkdir(join(workspace, 'openspec', 'changes', 'add-late'), { recursive: true })
     fs.firePath('changes')
-    await waitFor(() => events.some((event) => event.path.includes('add-late/tasks.md')))
+    await changes.wait((event) => event.path.includes('add-late/tasks.md'))
   })
 
   it('scans a workspace opened through a junction', async () => {
@@ -421,10 +450,14 @@ describe('openspec change watcher', () => {
     }
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace: linked,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -434,7 +467,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.fire()
-    await waitFor(() => events.some((event) => event.change === 'modified'))
+    await changes.wait((event) => event.change === 'modified')
     expect(events.some((event) => event.path === 'openspec/changes/add-one/tasks.md')).toBe(true)
   })
 
@@ -442,10 +475,14 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 250,
     })
@@ -463,7 +500,7 @@ describe('openspec change watcher', () => {
       '- [x] 9.1\n',
       'utf8',
     )
-    await waitFor(() => events.some((event) => event.path.includes('add-late/tasks.md')))
+    await changes.wait((event) => event.path.includes('add-late/tasks.md'))
     expect(Date.now() - started).toBeGreaterThanOrEqual(200)
     await new Promise((resolve) => setTimeout(resolve, 300))
     const late = events.filter((event) => event.path.includes('add-late/tasks.md'))
@@ -475,10 +512,14 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 250,
     })
@@ -491,7 +532,7 @@ describe('openspec change watcher', () => {
     fs.firePath('add-one')
     const busy = setInterval(() => fs.firePath('add-one'), 50)
     try {
-      await waitFor(() => events.some((event) => event.path.endsWith('reviews/2.5.json')))
+      await changes.wait((event) => event.path.endsWith('reviews/2.5.json'))
     } finally {
       clearInterval(busy)
     }
@@ -501,10 +542,14 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 250,
     })
@@ -517,7 +562,7 @@ describe('openspec change watcher', () => {
       'utf8',
     )
     fs.firePath('add-one')
-    await waitFor(() => events.some((event) => event.path.endsWith('specs/auth/spec.md')))
+    await changes.wait((event) => event.path.endsWith('specs/auth/spec.md'))
   })
 
   it('does not scan archived changes', async () => {
@@ -532,10 +577,14 @@ describe('openspec change watcher', () => {
     )
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -563,10 +612,14 @@ describe('openspec change watcher', () => {
     await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     const watcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })
@@ -576,9 +629,7 @@ describe('openspec change watcher', () => {
       join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-move-me'),
     )
     fs.fire()
-    await waitFor(() =>
-      events.some((event) => event.path === 'openspec/changes/archive/2026-01-01-move-me'),
-    )
+    await changes.wait((event) => event.path === 'openspec/changes/archive/2026-01-01-move-me')
     const archiveEvents = events.filter((event) =>
       event.path.startsWith('openspec/changes/archive/'),
     )
@@ -612,10 +663,14 @@ describe('openspec change watcher', () => {
     const workspace = await tempWorkspace()
     const fs = fakeFs()
     const events: FsChangeEvent[] = []
+    const changes = new SignalLog<FsChangeEvent>()
     const watcher: FsChangeWatcher = await startFsChangeWatcher({
       workspace,
       fs: fs.service,
-      onChange: (event) => events.push(event),
+      onChange: (event) => {
+        events.push(event)
+        changes.push(event)
+      },
       onError: vi.fn(),
       debounceMs: 5,
     })

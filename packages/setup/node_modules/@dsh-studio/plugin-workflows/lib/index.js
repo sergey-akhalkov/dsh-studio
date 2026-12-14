@@ -1115,6 +1115,16 @@ export function resolveSectionReview(markdown, run, change, frozen) {
     }
     return sectionReviewOf(coverage.section, coverage.covered, run.recordId);
 }
+function notifyObserver(notify) {
+    if (notify === undefined)
+        return;
+    try {
+        notify();
+    }
+    catch {
+        // Observation is read-only instrumentation: never change host behavior.
+    }
+}
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1226,7 +1236,7 @@ export const Config = new Proxy(configSchema, {
         return Reflect.get(target, key, receiver);
     },
 });
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, observers) {
     if (config.allowIntent !== undefined && typeof config.allowIntent !== 'boolean') {
         throw new Error('workflows allowIntent must be a boolean');
     }
@@ -2824,6 +2834,13 @@ export function apply(ctx, config = {}) {
         turnMetrics.set(session, fresh);
         return fresh;
     };
+    /** Notify the optional observer after one journal record was durably appended. */
+    const notifyJournalAppended = (workspace, record, evaluations) => {
+        const observer = observers?.journalAppended;
+        notifyObserver(observer === undefined
+            ? undefined
+            : () => observer(workspace, structuredClone(record), structuredClone(evaluations)));
+    };
     /** Record one engine-only evaluation in the same journal the recorder writes. */
     const recordEngineEvaluation = async (workspace, session, turn, kind, subject, summary, rows) => {
         const { record: bounded } = journal.record({
@@ -2844,6 +2861,8 @@ export function apply(ctx, config = {}) {
             healthFor(workspace).setJournalWritable(false);
             healthFor(workspace).recordError(result.error);
         }
+        else
+            notifyJournalAppended(workspace, bounded, rows);
     };
     const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
@@ -3574,8 +3593,10 @@ export function apply(ctx, config = {}) {
             health.markEvent(bounded.at);
             sessionEventAt.set(input.session, bounded.at);
             void journal.append(workspace, bounded).then((result) => {
-                if (result.ok)
+                if (result.ok) {
+                    notifyJournalAppended(workspace, bounded, evaluations);
                     return;
+                }
                 health.setJournalWritable(false);
                 health.recordError(result.error);
                 console.error(`workflows: the session journal could not be written (${result.error})`);
@@ -3697,8 +3718,10 @@ export function apply(ctx, config = {}) {
         const write = previous
             .then(async () => {
             const result = await journal.append(workspace, bounded);
-            if (result.ok)
+            if (result.ok) {
+                notifyJournalAppended(workspace, bounded, []);
                 return;
+            }
             healthFor(workspace).setJournalWritable(false);
             healthFor(workspace).recordError(result.error);
         })
@@ -5287,6 +5310,10 @@ export function apply(ctx, config = {}) {
     const writeCommit = async (workspace, run, auth, cancelled) => {
         const published = await writeRun(workspace, run, auth, cancelled === undefined ? {} : { cancelled });
         _lifecycleEpoch += 1;
+        if (published) {
+            const observer = observers?.runPersisted;
+            notifyObserver(observer === undefined ? undefined : () => observer(workspace, structuredClone(run)));
+        }
         return published;
     };
     /** Persist an advance unless the run's snapshot, session or state moved. */
@@ -5638,7 +5665,11 @@ export function apply(ctx, config = {}) {
             const fallback = resolveReviewer(reviewers, current.fallback);
             return fallback.ok ? fallback.reviewer : undefined;
         },
-        onSettled: rememberSettledReview,
+        onSettled: (status) => {
+            rememberSettledReview(status);
+            const observer = observers?.reviewSettled;
+            notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)));
+        },
         onRecordedReview: (targetWorkspace, result, stepId) => {
             retainTerminalReview(targetWorkspace, result, stepId);
             // An accepted PASS is the publication boundary for the deterministic

@@ -7,9 +7,20 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { reviewInputTree } from '../src/host/review-snapshot.ts'
-import { createRun, readAuthenticatedRun, writeRun } from '../src/host/runs.ts'
+import { createRun, readAuthenticatedRun, runPath, writeRun } from '../src/host/runs.ts'
+import { SettlementSignals, waitForFileContent } from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 /**
  * Startup recovery regression: an integration-review run left running by a crash
@@ -180,14 +191,6 @@ function fakeHost(workspace: string): {
   return { ctx, agent }
 }
 
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 async function recoveredStatus(workspace: string, runId: string): Promise<string | undefined> {
   const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
   return (await readAuthenticatedRun(workspace, runId, auth))?.status
@@ -205,7 +208,11 @@ describe('integration review recovery', () => {
     apply(fakeHost(staleWorkspace).ctx as never, {
       reviewers: { codex: { provider: 'codex-subagent' } },
     })
-    await waitFor(async () => (await recoveredStatus(staleWorkspace, staleRunId)) === 'interrupted')
+    await waitForFileContent(
+      runPath(staleWorkspace, staleRunId),
+      (text) =>
+        text !== undefined && (JSON.parse(text) as { status?: string }).status === 'interrupted',
+    )
 
     // Workspace B: the record was published just before the crash and is current.
     const currentWorkspace = await gitWorkspace()
@@ -215,9 +222,13 @@ describe('integration review recovery', () => {
     apply(fakeHost(currentWorkspace).ctx as never, {
       reviewers: { codex: { provider: 'codex-subagent' } },
     })
-    await waitFor(
-      async () => (await recoveredStatus(currentWorkspace, currentRunId)) === 'completed',
+    await waitForFileContent(
+      runPath(currentWorkspace, currentRunId),
+      (text) =>
+        text !== undefined && (JSON.parse(text) as { status?: string }).status === 'completed',
     )
+    expect(await recoveredStatus(staleWorkspace, staleRunId)).toBe('interrupted')
+    expect(await recoveredStatus(currentWorkspace, currentRunId)).toBe('completed')
     const settled = await readAuthenticatedRun(
       currentWorkspace,
       currentRunId,
