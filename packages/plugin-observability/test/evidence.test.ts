@@ -20,6 +20,8 @@ import {
 } from '../src/host/evidence.ts'
 import { apply } from '../src/host/index.ts'
 import {
+  assistantMessage,
+  call,
   closer,
   DAY,
   emptySample,
@@ -226,7 +228,7 @@ describe('project scope', () => {
       reason: 'unrelated root',
     })
     expect(unresolved.eventsReads).toEqual([])
-    for (const root of ['', '   ', 'relative/repo']) {
+    for (const root of ['', '   ', 'relative/repo', 'D:']) {
       const query = new FixtureQuery([workingSession('current', INSTANT - HOUR)])
       await expect(collect(query, CURRENT, { root })).resolves.toMatchObject({
         ok: false,
@@ -329,6 +331,88 @@ describe('history and distributions', () => {
   it('reports no percentiles for an empty sample and all three for a measured one', () => {
     expect(evidenceDistribution([])).toEqual({ n: 0 })
     expect(evidenceDistribution([1, 2, 3, 4])).toEqual({ n: 4, p50: 2, p90: 4, p95: 4 })
+  })
+
+  it('keeps attributed child work after the parent episode ended', async () => {
+    const from = CURRENT.from
+    const parent = session('parent-early', [
+      human(from - 10 * MINUTE),
+      call('delegate-1', 'delegate', from - 9 * MINUTE),
+      ...step(1, from - 10 * MINUTE, 9 * MINUTE),
+      closer('completed', from - MINUTE),
+    ])
+    const child = session(
+      'child-late',
+      [
+        ...step(1, from - 8 * MINUTE, 6 * MINUTE),
+        ...step(2, from + 2 * MINUTE, 4 * MINUTE),
+        assistantMessage(from + 3 * MINUTE, 200, 2, 1),
+      ],
+      { parent: 'parent-early' },
+    )
+    const query = new FixtureQuery([parent, child])
+    const current = await evidenceOf(query, CURRENT)
+    expect(current.episodes).toHaveLength(1)
+    expect(current.episodes[0]).toMatchObject({ steps: 1, tokens: 200 })
+    expect(current.coverage.stepsWithUsage).toBe(1)
+    // The adjacent previous window holds the parent work while current holds the
+    // child work; steps and tokens across both equal the joined window.
+    const previous = await evidenceOf(query, evidenceWindow('previous', INSTANT))
+    const joined = await evidenceOf(query, evidenceWindow('recent', INSTANT))
+    const sumSteps =
+      previous.episodes.reduce((total, episode) => total + episode.steps, 0) +
+      current.episodes.reduce((total, episode) => total + episode.steps, 0)
+    expect(sumSteps).toBe(joined.episodes.reduce((total, episode) => total + episode.steps, 0))
+    const sumTokens =
+      previous.episodes.reduce((total, episode) => total + episode.tokens, 0) +
+      current.episodes.reduce((total, episode) => total + episode.tokens, 0)
+    expect(sumTokens).toBe(joined.episodes.reduce((total, episode) => total + episode.tokens, 0))
+  })
+
+  it('includes token percentiles only for episodes with recorded usage', async () => {
+    const query = new FixtureQuery([
+      session('without-usage', [
+        human(INSTANT - 3 * HOUR),
+        ...step(1, INSTANT - 3 * HOUR),
+        closer('completed', INSTANT - 3 * HOUR + 2 * MINUTE),
+      ]),
+      session('with-usage', [
+        human(INSTANT - 90 * MINUTE),
+        ...step(1, INSTANT - 90 * MINUTE, 4 * MINUTE),
+        assistantMessage(INSTANT - 89 * MINUTE, 150, 1, 1),
+        closer('completed', INSTANT - 86 * MINUTE),
+      ]),
+    ])
+    const evidence = await evidenceOf(query)
+    expect(evidence.coverage.messagesWithUsage).toBe(1)
+    expect(evidence.tokensPerEpisode).toEqual({ n: 1, p50: 150, p90: 150, p95: 150 })
+    const noUsage = await evidenceOf(
+      new FixtureQuery([
+        session('no-usage-only', [
+          human(INSTANT - HOUR),
+          ...step(1, INSTANT - HOUR),
+          closer('completed', INSTANT - HOUR + MINUTE),
+        ]),
+      ]),
+    )
+    expect(noUsage.coverage.messagesWithUsage).toBe(0)
+    expect(noUsage.tokensPerEpisode).toEqual({ n: 0 })
+  })
+
+  it('excludes an episode that only touches the window start with zero work', async () => {
+    const from = CURRENT.from
+    const query = new FixtureQuery([
+      session('boundary', [
+        human(from - 5 * MINUTE),
+        ...step(1, from - 5 * MINUTE, 5 * MINUTE),
+        human(from),
+        ...step(2, from, 5 * MINUTE),
+        closer('completed', from + 5 * MINUTE, 2),
+      ]),
+    ])
+    const evidence = await evidenceOf(query)
+    expect(evidence.episodes).toHaveLength(1)
+    expect(evidence.durationMinutes).toEqual({ n: 1, p50: 5, p90: 5, p95: 5 })
   })
 })
 
