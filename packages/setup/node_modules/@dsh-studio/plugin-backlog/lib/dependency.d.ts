@@ -1,6 +1,5 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
-import type { BacklogConfig } from './config.js';
 /** One row state as the shared check reports it. */
 export type DependencyRowState = 'current' | 'update' | 'decision' | 'unpinned' | 'installed' | 'not-installed' | 'needs-attention' | 'could-not-check';
 /** What this module reads of the shared check's per-row outcome. */
@@ -35,7 +34,6 @@ export interface InventoryDocument {
 /** The Host seams this tool needs; tests replace them. */
 export interface DependencySeams {
     readonly resolveRoot: (exec: ToolRunContext) => string;
-    readonly readConfig: (root: string) => BacklogConfig;
     readonly git: CommandRunner;
     readonly gh: CommandRunner;
     readonly run: CommandRunner;
