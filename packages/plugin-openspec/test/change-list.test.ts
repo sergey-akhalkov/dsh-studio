@@ -1155,6 +1155,152 @@ describe('change list route', () => {
     expect(archiveAccess()).toEqual([])
   })
 
+  it('starts active-row review summaries alongside row file enrichment', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Proposal\n\n## Why\n\nActive.\n' })
+    const review = {
+      spec: {
+        verdict: 'PASS',
+        current: true,
+        at: '2026-12-14T00:00:00.000Z',
+        findings: 0,
+        reviewer: 'codex',
+      },
+      tasks: { checked: 0, passed: 0, missing: [] },
+    }
+    const summaryCalls: string[][] = []
+    let holdSummaries = true
+    let releaseSummaries: (() => void) | undefined
+    const harness = routeHarness(new Map([['s1', cwd]]), {
+      summaries(_workspace, changes) {
+        summaryCalls.push([...changes])
+        if (!holdSummaries) return Promise.resolve({ 'add-auth': review })
+        return new Promise((resolve) => {
+          releaseSummaries = () => resolve({ 'add-auth': review })
+        })
+      },
+    })
+    let markProposalRead!: () => void
+    const proposalReadStarted = new Promise<void>((resolve) => {
+      markProposalRead = resolve
+    })
+    let releaseProposal: (() => void) | undefined
+    const actualReadFile = actualFs.readFile as (...args: unknown[]) => Promise<unknown>
+    readFileMock.mockImplementation((...args: unknown[]) => {
+      if (String(args[0]) === join(cwd, 'openspec', 'changes', 'add-auth', 'proposal.md')) {
+        markProposalRead()
+        return new Promise((resolve) => {
+          releaseProposal = () => resolve(actualReadFile(...args))
+        })
+      }
+      return actualReadFile(...args)
+    })
+    try {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+        ]),
+      )
+      await proposalReadStarted
+      // The summaries start as soon as the CLI rows settle, before the row's
+      // proposal read returns.
+      expect(summaryCalls).toEqual([['add-auth']])
+      releaseSummaries?.()
+      releaseProposal?.()
+      const response = await pending
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        changes: Array<{ review?: unknown }>
+        reviewAvailable?: boolean
+      }
+      expect(body.changes[0]?.review).toEqual(review)
+      expect(body.reviewAvailable).toBe(true)
+    } finally {
+      holdSummaries = false
+      releaseSummaries?.()
+      releaseProposal?.()
+      readFileMock.mockImplementation((...args: unknown[]) => actualReadFile(...args))
+    }
+  })
+
+  it('starts a saved row’s review summary alongside its file enrichment', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Proposal\n\n## Why\n\nActive.\n' })
+    const review = {
+      spec: {
+        verdict: 'PASS',
+        current: true,
+        at: '2026-12-14T00:00:00.000Z',
+        findings: 0,
+        reviewer: 'codex',
+      },
+      tasks: { checked: 0, passed: 0, missing: [] },
+    }
+    const summaryCalls: string[][] = []
+    let holdSummaries = true
+    let releaseSummaries: (() => void) | undefined
+    const harness = routeHarness(new Map([['s1', cwd]]), {
+      summaries(_workspace, changes) {
+        summaryCalls.push([...changes])
+        if (!holdSummaries) return Promise.resolve({ 'add-auth': review })
+        return new Promise((resolve) => {
+          releaseSummaries = () => resolve({ 'add-auth': review })
+        })
+      },
+    })
+    let markProposalRead!: () => void
+    const proposalReadStarted = new Promise<void>((resolve) => {
+      markProposalRead = resolve
+    })
+    let releaseProposal: (() => void) | undefined
+    const actualReadFile = actualFs.readFile as (...args: unknown[]) => Promise<unknown>
+    readFileMock.mockImplementation((...args: unknown[]) => {
+      if (String(args[0]) === join(cwd, 'openspec', 'changes', 'add-auth', 'proposal.md')) {
+        markProposalRead()
+        return new Promise((resolve) => {
+          releaseProposal = () => resolve(actualReadFile(...args))
+        })
+      }
+      return actualReadFile(...args)
+    })
+    try {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&row=add-auth`, { method: 'GET' }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+        ]),
+      )
+      await proposalReadStarted
+      expect(summaryCalls).toEqual([['add-auth']])
+      releaseSummaries?.()
+      releaseProposal?.()
+      const response = await pending
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        row: { review?: unknown }
+        reviewAvailable?: boolean
+      }
+      expect(body.row.review).toEqual(review)
+      expect(body.reviewAvailable).toBe(true)
+    } finally {
+      holdSummaries = false
+      releaseSummaries?.()
+      releaseProposal?.()
+      readFileMock.mockImplementation((...args: unknown[]) => actualReadFile(...args))
+    }
+  })
+
   it('keeps the archive producer index across one active-row update', async () => {
     const cwd = workspace(true)
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
