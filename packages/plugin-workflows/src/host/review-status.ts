@@ -15,6 +15,7 @@ import {
   readWorkspaceFile,
   resolveEvidenceText,
   reviewDigest,
+  reviewedRevisionError,
   scopedCurrentWorktreeDigest,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
@@ -610,6 +611,18 @@ async function readIntegrationState(
           : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree })
       current = digest !== undefined && raw.digest === digest
     }
+  }
+  // A record that names its reviewed revision must be backed by the branch's
+  // committed inputs, as the archive gate verifies, not only by a matching worktree.
+  if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+    const reviewed = await reviewedRevisionError({
+      workspace,
+      change,
+      reviewedHead: raw.reviewedHead,
+      record: raw,
+      runGit,
+    })
+    if (reviewed !== undefined) current = false
   }
   const target = isRecord(raw.target) ? raw.target : {}
   const model = nonEmpty(target.model)

@@ -661,6 +661,113 @@ describe('integration review summary', () => {
   })
 })
 
+describe('integration review summary committed inputs', () => {
+  const gitText = (workspace: string, ...args: string[]): string =>
+    execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+
+  const commitEngine = async (workspace: string, content: string): Promise<void> => {
+    await writeArtifact(workspace, 'src/engine.ts', content)
+    execFileSync('git', ['add', 'src/engine.ts'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'edit engine'], { cwd: workspace, stdio: 'ignore' })
+  }
+
+  it('keeps a current PASS when the reviewed revision is unchanged', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const reviewedHead = gitText(workspace, 'rev-parse', 'HEAD')
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+
+  it('marks outdated when a committed implementation edit is followed by a restored worktree', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const reviewedHead = gitText(workspace, 'rev-parse', 'HEAD')
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+    )
+    await commitEngine(workspace, 'export const engine = 2\n')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    expect(await scopedDigestOf(workspace, specDigest)).toBe(scopeDigest)
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('marks outdated when the reviewed revision is not contained in the branch', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const baseBranch = gitText(workspace, 'rev-parse', '--abbrev-ref', 'HEAD')
+    gitText(workspace, 'checkout', '-b', 'side-review')
+    await commitEngine(workspace, 'export const engine = 3\n')
+    const sideHead = gitText(workspace, 'rev-parse', 'HEAD')
+    gitText(workspace, 'checkout', baseBranch)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('marks outdated when reviewedHead is not a commit id', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('keeps the previous behavior when reviewedHead is absent', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest }),
+    )
+    const before = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(before?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    await commitEngine(workspace, 'export const engine = 4\n')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    const after = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(after?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+})
+
 /** One pending review run of a shipped review definition. */
 function reviewRun(input: {
   readonly definition: string
