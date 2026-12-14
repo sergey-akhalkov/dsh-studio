@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
-import { acquireLease, appendJournalEntry, ensureStateDirectory, readTaskBinding, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
+import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
 /**
  * The dependency update job: one Host-owned procedure per inventory row, the
  * upstream-replacement assessment gate, and the per-run report under
@@ -1189,12 +1189,24 @@ async function openAction(seams, root, signal) {
 async function withRun(seams, root, runId, options, action) {
     const ttlMinutes = options.ttlMinutes !== undefined && options.ttlMinutes > 0 ? options.ttlMinutes : 30;
     const ttlMs = ttlMinutes * 60_000;
+    // A dead run's expired lease frees the slot only after its expiry is
+    // reconciled; the batch itself is re-validated against the working tree by
+    // this run's own action, so only external unfinished work would block it.
+    const expired = await readLease(root, JOB, seams.now);
+    if (expired !== undefined && !expired.active) {
+        // shortcut: the dependency job holds no remote claim; lane B/D replace this
+        // empty-work confirmation when its batch facts gain an external check.
+        await reconcileExpiration(root, {
+            clock: seams.now,
+            confirm: async (_fact, unfinished) => unfinished.length === 0,
+        });
+    }
     const lease = await acquireLease({
         root,
         job: JOB,
         runId,
         ttlMs,
-        now: seams.now(),
+        now: seams.now,
     });
     if (!lease.acquired) {
         return failure('run', 'lease', `The dependency update lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`);
@@ -1214,7 +1226,7 @@ async function withRun(seams, root, runId, options, action) {
     }, async (branch) => ({ branch, outcome: await action(options.signal) }));
     if (!lock.acquired) {
         // The checkout was never touched, so this run owns no batch to hold.
-        await releaseLease(root, JOB, runId);
+        await releaseLease(root, JOB, runId, lease.lease.attempt, seams.now);
         if (lock.reason === 'branch') {
             return failure('run', 'branch', `The dependency checkout is on "${lock.branch}", not the expected "${lock.expected}"; check out the expected branch and retry`);
         }
@@ -1222,8 +1234,9 @@ async function withRun(seams, root, runId, options, action) {
     }
     // The lease covers the whole batch: check, prepare, and open are one run's
     // work, so only a finished batch (or a dead run's expiry) frees the slot.
-    if (lock.value.outcome.finished)
-        await releaseLease(root, JOB, runId);
+    if (lock.value.outcome.finished) {
+        await releaseLease(root, JOB, runId, lease.lease.attempt, seams.now);
+    }
     // The branch is read only after the lock is acquired; the result carries it
     // so the run can prove which branch the procedures edited.
     return { ...lock.value.outcome.result, branch: lock.value.branch };

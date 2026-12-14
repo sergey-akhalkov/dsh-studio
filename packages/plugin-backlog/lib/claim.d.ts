@@ -11,6 +11,20 @@ import { type ClaimRecord } from './state.js';
 export declare const CLAIM_REF_PREFIX = "refs/heads/automation/claim/";
 /** The full claim ref of one change. */
 export declare function claimRef(change: string): string;
+export interface RemoteRef {
+    readonly status: number;
+    readonly ref?: string;
+    readonly sha?: string;
+}
+export interface ClaimRefInput {
+    readonly repository: string;
+    readonly change: string;
+    readonly token: string;
+    readonly api: GithubApi;
+    readonly signal?: AbortSignal;
+}
+/** Read the existing claim ref; 404 means the ref is absent. */
+export declare function readClaimRef(input: ClaimRefInput): Promise<RemoteRef>;
 export interface ClaimCreateInput {
     readonly root: string;
     readonly repository: string;
@@ -50,10 +64,15 @@ export interface ClaimReleaseInput {
     readonly token: string;
     readonly api: GithubApi;
     readonly runId?: string;
+    /** The exact claim attempt being released; omitted, the record itself names it. */
+    readonly attempt?: string;
     readonly now?: number;
     readonly signal?: AbortSignal;
 }
-/** Release a claim by deleting its ref; a live claim is released only by its owner run. */
+/**
+ * Release a claim by deleting its ref; a live claim is released only by its
+ * owner run, and a late release of an earlier attempt never clears a newer one.
+ */
 export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
     readonly released: boolean;
     readonly reason?: 'absent' | 'not-owner';
@@ -62,6 +81,6 @@ export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
  * Whether the run still owns an active or unresolved claim in this checkout.
  * The implementation lease ends with its last claim, not with any single write.
  */
-export declare function holdsOpenClaim(root: string, runId: string, now?: number): Promise<boolean>;
+export declare function holdsOpenClaim(root: string, runId: string, now?: () => number): Promise<boolean>;
 /** The live, created claim of one change, if any. */
-export declare function activeClaim(root: string, change: string, now?: number): Promise<ClaimRecord | undefined>;
+export declare function activeClaim(root: string, change: string, now?: () => number): Promise<ClaimRecord | undefined>;

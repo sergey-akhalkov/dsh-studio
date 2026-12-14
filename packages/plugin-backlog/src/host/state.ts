@@ -2105,13 +2105,14 @@ export async function reconcileExpiration(
       }
     }
     const unfinished = await unfinishedWork(root, entries, journalRunId(entry))
-    if (unfinished.length > 0) {
-      const confirmed =
-        options.confirm === undefined ? false : await options.confirm(entry, unfinished)
-      if (!confirmed) {
-        unreconciled.push({ kind: entry.kind, fact: entry, unfinished })
-        continue
-      }
+    // Without a caller that can check the external state nothing is consumed.
+    if (options.confirm === undefined) {
+      unreconciled.push({ kind: entry.kind, fact: entry, unfinished })
+      continue
+    }
+    if (unfinished.length > 0 && !(await options.confirm(entry, unfinished))) {
+      unreconciled.push({ kind: entry.kind, fact: entry, unfinished })
+      continue
     }
     await appendJournalEntry(root, {
       kind: entry.kind,

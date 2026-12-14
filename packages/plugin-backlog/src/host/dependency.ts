@@ -7,7 +7,9 @@ import {
   acquireLease,
   appendJournalEntry,
   ensureStateDirectory,
+  readLease,
   readTaskBinding,
+  reconcileExpiration,
   releaseLease,
   withCheckoutLock,
   writeJsonFile,
@@ -1631,6 +1633,18 @@ async function withRun(
   const ttlMinutes =
     options.ttlMinutes !== undefined && options.ttlMinutes > 0 ? options.ttlMinutes : 30
   const ttlMs = ttlMinutes * 60_000
+  // A dead run's expired lease frees the slot only after its expiry is
+  // reconciled; the batch itself is re-validated against the working tree by
+  // this run's own action, so only external unfinished work would block it.
+  const expired = await readLease(root, JOB, seams.now)
+  if (expired !== undefined && !expired.active) {
+    // shortcut: the dependency job holds no remote claim; lane B/D replace this
+    // empty-work confirmation when its batch facts gain an external check.
+    await reconcileExpiration(root, {
+      clock: seams.now,
+      confirm: async (_fact, unfinished) => unfinished.length === 0,
+    })
+  }
   const lease = await acquireLease({
     root,
     job: JOB,
