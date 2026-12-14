@@ -9,6 +9,7 @@ import {
   authorizeMerge,
   mergeResolutionError,
   readMergeState,
+  reconcileConflictObligation,
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
@@ -597,6 +598,36 @@ Added body.
 })
 
 describe('managed merge authorization', () => {
+  it('clears a conflict obligation only for a current PASS binding the recorded resolution', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'notes/resolution.md', 'resolved\n')
+    const resolved = await commit(root, 'resolve conflict')
+    const conflict = { baseHead: head, branchHead: head }
+    await writeMergeState(root, 'auth', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: head,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    // An earlier PASS at the same content digest does not cover the conflict.
+    await integrationPass(root, resolved)
+    expect(
+      await reconcileConflictObligation({ workspace: root, change: 'auth' }),
+    ).toMatchObject({ cleared: false })
+    expect((await readMergeState(root, 'auth')).state?.state).toBe('review-required')
+    // A PASS binding the resolved revision and conflict identity clears it.
+    await integrationPass(root, resolved, {
+      resolutionRevision: { head: resolved, conflictAt: conflict },
+    })
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toEqual({
+      cleared: true,
+    })
+    expect((await readMergeState(root, 'auth')).state).toMatchObject({ state: 'ready' })
+    expect((await readMergeState(root, 'auth')).state?.conflictAt).toBeUndefined()
+  })
+
   it('authorizes the reviewed pair and refuses missing evidence', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work')

@@ -74,6 +74,17 @@ export interface ReviewStatusApi {
   ): Promise<Readonly<Record<string, unknown>>>
   /** The current integration-review PASS the archive needs; read-only. */
   integrationPass?(workspace: string, change: string): Promise<boolean>
+  /** The shared readiness and durable merge state from the workflows service. */
+  integrationStatus?(workspace: string, change: string): Promise<{
+    readonly readiness: {
+      readonly ready: boolean
+      readonly state: string
+      readonly detail: string
+      readonly remedy: string
+    }
+    readonly state: 'ready' | 'review-required'
+    readonly conflictAt?: { readonly baseHead: string; readonly branchHead: string }
+  }>
   /**
    * The current task-review verdict of the requested tasks.md sections in one
    * workspace. A unit that never settled has no entry.
@@ -83,6 +94,30 @@ export interface ReviewStatusApi {
     change: string,
     sections: readonly string[],
   ): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>
+}
+
+/** The workflows merge gate service consumed without importing its runtime. */
+export interface MergeGateApi {
+  authorize(input: {
+    readonly workspace: string
+    readonly change: string
+    readonly branch: string
+    readonly base: string
+  }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
+  baseUpdate(input: {
+    readonly workspace: string
+    readonly change: string
+    readonly branch: string
+    readonly base: string
+    readonly signal?: AbortSignal
+  }): Promise<
+    | { readonly ok: true; readonly head: string; readonly transition: 'no-op' | 'updated' }
+    | {
+        readonly ok: false
+        readonly reason: string
+        readonly conflict?: { readonly baseHead: string; readonly branchHead: string }
+      }
+  >
 }
 
 /** The read-only receipt check and the signing action the workflows Host provides. */
@@ -959,6 +994,72 @@ export function implementationBranch(change: string): string {
   return `${IMPLEMENTATION_PREFIX}${change}`
 }
 
+/** The workflows lane-handoff record stored in a change worktree. */
+export function laneHandoffFile(workspace: string, change: string): string {
+  return join(workspace, '.dsh', 'workflows', 'lane-handoff', `${change}.json`)
+}
+
+/**
+ * Resolve the dedicated change worktree that owns the implementation branch,
+ * keeping the automation root for claims, receipts, and monitor records.
+ */
+export async function resolveChangeWorkspace(input: {
+  readonly root: string
+  readonly change: string
+  readonly git: CommandRunner
+  readonly signal?: AbortSignal
+}): Promise<string> {
+  if (!CHANGE_NAME.test(input.change)) return input.root
+  const listing = await input.git
+    .run('git', ['worktree', 'list', '--porcelain'], {
+      cwd: input.root,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    .catch(() => undefined)
+  if (listing === undefined || listing.exitCode !== 0) return input.root
+  const wanted = `refs/heads/${implementationBranch(input.change)}`
+  for (const block of listing.stdout.split(/\r?\n\r?\n/u)) {
+    const lines = block.split(/\r?\n/u)
+    const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length).trim()
+    const ref = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length).trim()
+    if (path !== undefined && path !== '' && ref === wanted) return path
+  }
+  return input.root
+}
+
+/** Record the dispatched lanes and, when readable, their delivered lane heads. */
+export async function writeLaneHandoff(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly git: CommandRunner
+  readonly lanes: readonly { readonly tag: string; readonly worktree?: string }[]
+  readonly signal?: AbortSignal
+}): Promise<void> {
+  if (!CHANGE_NAME.test(input.change)) return
+  const lanes: Array<{ readonly lane: string; readonly head?: string }> = []
+  for (const entry of input.lanes) {
+    const lane = entry.tag === '' ? undefined : entry.tag
+    if (lane === undefined) continue
+    let head: string | undefined
+    if (entry.worktree !== undefined) {
+      const result = await input.git
+        .run('git', ['-C', entry.worktree, 'rev-parse', 'HEAD'], {
+          cwd: input.workspace,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        .catch(() => undefined)
+      const candidate = result?.exitCode === 0 ? result.stdout.trim() : ''
+      if (COMMIT.test(candidate)) head = candidate
+    }
+    lanes.push({ lane, ...(head === undefined ? {} : { head }) })
+  }
+  await writeJsonFile(laneHandoffFile(input.workspace, input.change), {
+    version: 1,
+    change: input.change,
+    lanes,
+  })
+}
+
 export interface LaneDispatch {
   readonly change: string
   readonly lane: number
@@ -1254,6 +1355,13 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     assignments,
     lanes: dispatches,
   } satisfies LaneAssignment)
+  await writeLaneHandoff({
+    workspace: input.root,
+    change: input.change,
+    git: input.git,
+    lanes: dispatches.map((dispatch) => ({ tag: dispatch.tag })),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   return dispatches
 }
 
@@ -2119,6 +2227,16 @@ export async function openImplementationPullRequest(
       `the task reviews of "${change}" are still pending (${advance.pending.map((review) => review.unit).join(', ')}); the implementation pull request opens only after every dispatched lane passes`,
     )
   }
+  await writeLaneHandoff({
+    workspace: input.root,
+    change,
+    git: input.git,
+    lanes: assignment.lanes.map((lane) => ({
+      tag: lane.tag,
+      worktree: lane.worktree,
+    })),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   // Consumed evidence binds this PASS to the journal's confirmed assignment:
   // an earlier PASS never completes a later one.
   const reviewAt = typeof coverage.at === 'string' && coverage.at !== '' ? coverage.at : undefined
@@ -2290,6 +2408,8 @@ export interface ArchiveIo {
    * plan (the monitor reads `integrationPass` before it plans the archive).
    */
   readonly reviews?: ReviewStatusApi
+  /** The shared managed merge/base-update service, when the host provides it. */
+  readonly mergeGate?: MergeGateApi
   readonly runId: string
   /** The app installation token for the ordinary push. */
   readonly token: string
@@ -3706,6 +3826,7 @@ export interface ImplementationToolDeps {
   readonly openspec: CommandRunner
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   readonly reviews: () => ReviewStatusApi | undefined
+  readonly mergeGate?: () => MergeGateApi | undefined
   readonly receipts: () => AutomationReceiptApi | undefined
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
@@ -4057,6 +4178,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           job: PUBLICATION_JOB,
           token: await token(),
           ...(action === 'unarchive' ? {} : { reviews: requireReviews(deps) }),
+          ...(deps.mergeGate?.() === undefined ? {} : { mergeGate: deps.mergeGate?.() }),
           ...(deps.now === undefined ? {} : { now: deps.now() }),
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),

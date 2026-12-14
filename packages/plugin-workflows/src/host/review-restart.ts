@@ -5,6 +5,7 @@ import { localRecordError } from './projection.js'
 import { pendingStep } from './resume.js'
 import { localReviewRecordPath, reviewPhase, reviewUnitKey } from './review.js'
 import { setRunStatus, settleStep, type WorkflowRun } from './runs.js'
+import type { MergeConflictIdentity } from './merge-authorization.js'
 
 /**
  * The restart cleanup: a fresh review round supersedes the interrupted runs of
@@ -232,6 +233,8 @@ export function resumeCandidateMatches(input: {
   readonly step: Step
   readonly reviewKey: string
   readonly publishedRunId?: string
+  readonly enforceConflict?: boolean
+  readonly conflictAt?: MergeConflictIdentity
 }): boolean {
   const run = input.run
   if (run.status !== 'interrupted') return false
@@ -242,6 +245,26 @@ export function resumeCandidateMatches(input: {
   const stored = run.steps.find((step) => step.id === input.step.id)
   if (stored === undefined || stored.evidence !== undefined) return false
   if (pendingStep(run) !== input.step.id) return false
+  if (input.enforceConflict === true) {
+    const raw = run.context.resolutionConflict
+    const conflict =
+      typeof raw === 'object' &&
+      raw !== null &&
+      !Array.isArray(raw) &&
+      typeof (raw as Record<string, unknown>).baseHead === 'string' &&
+      typeof (raw as Record<string, unknown>).branchHead === 'string'
+        ? {
+            baseHead: (raw as Record<string, unknown>).baseHead as string,
+            branchHead: (raw as Record<string, unknown>).branchHead as string,
+          }
+        : undefined
+    if (
+      conflict?.baseHead !== input.conflictAt?.baseHead ||
+      conflict?.branchHead !== input.conflictAt?.branchHead
+    ) {
+      return false
+    }
+  }
   return reviewKeyOfRun(run, input.step, input.definitionVersion) === input.reviewKey
 }
 
@@ -260,6 +283,8 @@ export function resumeCandidateFor(input: {
   readonly reviewKey: string
   readonly publishedRunId?: string
   readonly targetId?: string
+  readonly enforceConflict?: boolean
+  readonly conflictAt?: MergeConflictIdentity
 }): WorkflowRun | undefined {
   const newestFirst = [...input.runs].sort(
     (left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id),
@@ -275,6 +300,8 @@ export function resumeCandidateFor(input: {
         step: input.step,
         reviewKey: input.reviewKey,
         ...(input.publishedRunId === undefined ? {} : { publishedRunId: input.publishedRunId }),
+        ...(input.enforceConflict === true ? { enforceConflict: true } : {}),
+        ...(input.conflictAt === undefined ? {} : { conflictAt: input.conflictAt }),
       }),
   )
 }

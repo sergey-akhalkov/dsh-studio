@@ -29,6 +29,9 @@ import {
 } from './parity.js'
 import { localRecordError } from './projection.js'
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js'
+import type { IntegrationReadiness } from './integration-readiness.js'
+import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
+import { readMergeState } from './merge-authorization.js'
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,
@@ -116,6 +119,8 @@ export interface ReviewLiveEntry {
   readonly digest?: string
   /** The scoped digest of the change's owned surface, for whole-scope coverage. */
   readonly scopeDigest?: string
+  /** The conflict resolution identity this run covers on an integration round. */
+  readonly conflictAt?: MergeConflictIdentity
   /** The engine's failure class on an ERROR settlement. */
   readonly failureClass?: string
   /** The installed definition's display name, when the workspace has it. */
@@ -187,6 +192,8 @@ export interface ReviewDueEntry {
   readonly covered?: readonly string[]
   /** The reviewed-inputs digest the obligation is due at; the identity for whole scope. */
   readonly digest?: string
+  /** The outstanding conflict obligation an integration row requires coverage of. */
+  readonly conflictAt?: MergeConflictIdentity
   /**
    * ISO time this due observation was made. A retained settlement older than
    * this observation is history: the current worktree may have invalidated it.
@@ -225,8 +232,13 @@ export function dueReviewKey(
 }
 
 /** The obligation identity behind one due row: what the row is due *for*. */
-function obligationIdentity(entry: Pick<ReviewDueEntry, 'covered' | 'digest'>): string {
-  return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}`
+function obligationIdentity(
+  entry: Pick<ReviewDueEntry, 'covered' | 'digest' | 'conflictAt'>,
+): string {
+  const conflict = entry.conflictAt
+  return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}\u0000${
+    conflict === undefined ? '' : `${conflict.baseHead}:${conflict.branchHead}`
+  }`
 }
 
 /** Replace one unit's due row: the last evaluation wins, the obligation stamp stays. */
@@ -307,6 +319,16 @@ export function liveReviewCovers(entry: ReviewLiveEntry, row: ReviewDueEntry): b
   // store for a gated producer (change-intake writes spec-review): either matches.
   if (entry.definition !== row.definition && entry.store !== row.definition) return false
   if (entry.unit !== row.unit) return false
+  if (row.unit === 'integration' && row.conflictAt !== undefined) {
+    const conflict = entry.conflictAt
+    if (
+      conflict === undefined ||
+      conflict.baseHead !== row.conflictAt.baseHead ||
+      conflict.branchHead !== row.conflictAt.branchHead
+    ) {
+      return false
+    }
+  }
   // A whole-scope row is covered only by a review of the same reviewed inputs;
   // a missing digest is not identity. A scoped worktree review carries its
   // binding in `scopeDigest`, the identity its gate compares.
@@ -341,6 +363,16 @@ export function settledReviewCovers(entry: ReviewSettledEntry, row: ReviewDueEnt
   // store for a gated producer (change-intake writes spec-review): either matches.
   if (entry.definition !== row.definition && entry.store !== row.definition) return false
   if (entry.unit !== row.unit) return false
+  if (row.unit === 'integration' && row.conflictAt !== undefined) {
+    const conflict = entry.conflictAt
+    if (
+      conflict === undefined ||
+      conflict.baseHead !== row.conflictAt.baseHead ||
+      conflict.branchHead !== row.conflictAt.branchHead
+    ) {
+      return false
+    }
+  }
   // A transport failure that delivered no verdict is not a settlement.
   if (entry.verdict === 'ERROR' && entry.failureClass !== 'invalid-output') return false
   if (row.unit !== 'tasks') {
@@ -389,6 +421,8 @@ export interface ReviewSettlementFacts {
   readonly digest?: string
   /** The scoped worktree digest the attempt bound, when its record carries one. */
   readonly scopeDigest?: string
+  /** The conflict resolution identity an integration verdict covers. */
+  readonly conflictAt?: MergeConflictIdentity
   /** The engine's failure class on an ERROR settlement. */
   readonly failureClass?: string
   /** Epoch milliseconds when the settlement was observed. */
@@ -415,6 +449,15 @@ export interface ReviewLiveSource {
   digestFor?(runId: string): string | undefined
   /** The scoped worktree digest the current attempt bound, for whole-scope identity. */
   scopeDigestFor?(runId: string): string | undefined
+  /** The conflict identity an integration attempt was prepared under. */
+  conflictAtFor?(runId: string): MergeConflictIdentity | undefined
+}
+
+/** The shared integration decision exposed to feature plugins and status reads. */
+export interface IntegrationReviewStatus {
+  readonly readiness: IntegrationReadiness
+  readonly state: MergeStateStatus
+  readonly conflictAt?: MergeConflictIdentity
 }
 
 /** The host service a feature plugin reads as `workflowsReviewStatus`. */
@@ -430,6 +473,11 @@ export interface WorkflowsReviewStatusService {
    * The automation monitor reads this before the archive; it writes nothing.
    */
   integrationPass(workspace: string, change: string): Promise<boolean>
+  /**
+   * The read-only shared integration decision: current readiness and the durable
+   * merge state (`ready` or `review-required`) for the canonical change worktree.
+   */
+  integrationStatus(workspace: string, change: string): Promise<IntegrationReviewStatus>
   /**
    * The current `task-review` verdict of each requested tasks.md section, read
    * from one workspace's settled records. The automation's lane wait reads it in
@@ -610,6 +658,24 @@ async function readIntegrationState(
           : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree })
       current = digest !== undefined && raw.digest === digest
     }
+  }
+  const merge = await readMergeState(workspace, change).catch(() => undefined)
+  if (merge !== undefined && !merge.ok) current = false
+  if (merge?.ok === true && merge.state?.state === 'review-required') {
+    const conflict = merge.state.conflictAt
+    const resolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined
+    const identity = resolution !== undefined && isRecord(resolution.conflictAt)
+      ? resolution.conflictAt
+      : undefined
+    const matches =
+      conflict !== undefined &&
+      identity !== undefined &&
+      identity.baseHead === conflict.baseHead &&
+      identity.branchHead === conflict.branchHead &&
+      typeof resolution?.head === 'string' &&
+      raw.reviewedHead === resolution.head &&
+      raw.verdict === 'PASS'
+    if (!matches) current = false
   }
   const target = isRecord(raw.target) ? raw.target : {}
   const model = nonEmpty(target.model)
@@ -1098,6 +1164,10 @@ export function live(workspace: string, source: ReviewLiveSource): ReviewLiveEnt
         const scopeDigest = source.scopeDigestFor?.(run.id)
         return scopeDigest === undefined ? {} : { scopeDigest }
       })(),
+      ...(() => {
+        const conflictAt = source.conflictAtFor?.(run.id)
+        return conflictAt === undefined ? {} : { conflictAt }
+      })(),
       ...(preview === undefined ? {} : { prompt: sanitizeReviewText(preview) }),
       state: starting ? 'starting' : liveness.state,
       attempt: stored.attempts ?? liveness.attempt ?? 1,
@@ -1152,6 +1222,7 @@ export function settled(
     ...(facts.digest === undefined ? {} : { digest: facts.digest }),
     ...(facts.scopeDigest === undefined ? {} : { scopeDigest: facts.scopeDigest }),
     ...(facts.failureClass === undefined ? {} : { failureClass: facts.failureClass }),
+    ...(facts.conflictAt === undefined ? {} : { conflictAt: facts.conflictAt }),
     state: 'settled',
     attempt: Math.max(1, facts.attempt),
     since: new Date(run.createdAt).toISOString(),
@@ -1528,6 +1599,19 @@ export async function settledFromRecords(
       const scopeText = nonEmpty(raw.scopeDigest)
       const scopeDigest =
         scopeText !== undefined && /^[0-9a-f]{64}$/u.test(scopeText) ? scopeText : undefined
+      const rawResolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined
+      const rawConflict =
+        rawResolution !== undefined && isRecord(rawResolution.conflictAt)
+          ? rawResolution.conflictAt
+          : undefined
+      const conflictAt =
+        rawConflict !== undefined &&
+        typeof rawConflict.baseHead === 'string' &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.baseHead) &&
+        typeof rawConflict.branchHead === 'string' &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.branchHead)
+          ? { baseHead: rawConflict.baseHead, branchHead: rawConflict.branchHead }
+          : undefined
       // Only published failure classes cross the wire: a malformed record must
       // not smuggle an arbitrary string (a path, for example) into the feed.
       const publishedFailureClasses = new Set([
@@ -1576,6 +1660,7 @@ export async function settledFromRecords(
         ...(coveredIds.length === 0 ? {} : { covered: coveredIds }),
         ...(digest === undefined ? {} : { digest }),
         ...(scopeDigest === undefined ? {} : { scopeDigest }),
+        ...(conflictAt === undefined ? {} : { conflictAt }),
         ...(failureClass === undefined ? {} : { failureClass }),
         title: producer?.name ?? definition?.name ?? key,
         state: 'settled',

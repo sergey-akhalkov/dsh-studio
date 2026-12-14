@@ -14,7 +14,11 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
-import { type AutomationReceiptApi, buildImplementationTool } from './implementation.js'
+import {
+  type AutomationReceiptApi,
+  buildImplementationTool,
+  type MergeGateApi,
+} from './implementation.js'
 import type { IssueSessionApi } from './issue-delivery.js'
 import { buildMonitorTool } from './monitor.js'
 import { PROJECT_EVIDENCE_SERVICE, type ProjectEvidenceApi } from './performance-contract.js'
@@ -306,6 +310,13 @@ export function apply(ctx: Context): void {
       return undefined
     }
   }
+  const mergeGate = (): MergeGateApi | undefined => {
+    try {
+      return ctx.get('workflowsMergeGate') as MergeGateApi | undefined
+    } catch {
+      return undefined
+    }
+  }
   const evidenceService = (): ProjectEvidenceApi | undefined => {
     try {
       return ctx.get(PROJECT_EVIDENCE_SERVICE) as ProjectEvidenceApi | undefined
@@ -447,6 +458,7 @@ export function apply(ctx: Context): void {
       openspec: defaultCommandRunner,
       token,
       reviews,
+      mergeGate,
       receipts,
       readConfig,
       now: () => Date.now(),
@@ -458,6 +470,7 @@ export function apply(ctx: Context): void {
       token,
       api,
       reviews,
+      mergeGate,
       receipts,
       readConfig,
       now: () => Date.now(),
