@@ -157,9 +157,27 @@ function storePositions(root, window, processed) {
     const merged = { ...processed };
     // A re-collection of the same pending window must not lower a position its
     // earlier collection recorded: the next digest would repeat events already
-    // published. Merge by the maximum seq of each session.
+    // published. Merge by the maximum seq of each session. Only an absent file is
+    // a first collection: any other read or parse failure keeps the existing file
+    // untouched and stops the collection, or one transient error would erase
+    // positions a pending publication still needs.
+    let raw;
     try {
-        const existing = JSON.parse(readFileSync(file, 'utf8'));
+        raw = readFileSync(file, 'utf8');
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT') {
+            throw new Error(`session-retro: the saved evidence positions could not be read: ${relative} (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the file is unchanged`);
+        }
+    }
+    if (raw !== undefined) {
+        let existing;
+        try {
+            existing = JSON.parse(raw);
+        }
+        catch {
+            throw new Error(`session-retro: the saved evidence positions are unreadable: ${relative}; the collection is stopped and the file is unchanged`);
+        }
         if (isRecord(existing) && isRecord(existing.processed)) {
             for (const [session, seq] of Object.entries(existing.processed)) {
                 if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0)
@@ -168,9 +186,6 @@ function storePositions(root, window, processed) {
                 merged[session] = current === undefined ? seq : Math.max(current, seq);
             }
         }
-    }
-    catch {
-        // No readable positions file for this window: this is its first collection.
     }
     try {
         mkdirSync(dirname(file), { recursive: true });

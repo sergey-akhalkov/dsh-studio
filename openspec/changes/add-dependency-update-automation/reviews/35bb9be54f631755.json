@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-dependency-update-automation",
+  "scope": "task",
+  "taskId": "35bb9be54f631755",
+  "digest": "3a23ff102cf55d224db71f42c9d152404ba02a03c664de41c57e27c0fbf2c9c2",
+  "worktreeDigest": "c7c6ac3dfd9bcaf877cf9392db48ac0f7534f97267e20ac0d4665981d2bff81b",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-13T23:57:24.847Z"
+}
