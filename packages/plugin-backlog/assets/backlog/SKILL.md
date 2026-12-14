@@ -70,10 +70,17 @@ side for comparative claims, 20 per side for statistical claims, 80% coverage, a
 uncertainty, and `Q`/`A` of at least 2 for an optimization publication. Sources without evidence
 stay explicitly unknown and unavailable build, test, CI, or interaction evidence is never a zero.
 Claiming an unfinished window resumes it: `claimed` continues with its owner attempt, `pending`
-replays the same frozen intent and candidate draft, and `published`/`quiet` are terminal; `recover`
-applies only to missed periods when no claimed or pending window exists. To stop safely, disable the
-job and run `sync`: its task is removed while existing issues, publication records, and window
-history are preserved.
+replays the same frozen intent and stored body/labels from private state without reformatting, and
+`published`/`quiet` are terminal; a pre-write sanitizer refusal moves `pending` to terminal
+`rejected`, keeps the selection/reason, and advances the cursor so the next window proceeds. `recover`
+applies only to missed periods on the active grid when no claimed or pending window exists; completed
+windows before a changed `DTSTART` remain valid history. The performance job accepts `FREQ=DAILY` with
+optional positive `INTERVAL` from `DTSTART`; unsupported RRULE parameters are refused before schedule
+sync. The required label is the exact lower-case `performance-optimization`: preflight rejects case
+variants with a rename, refuses case-insensitive conflicts with `labels.approval`, `labels.explore`,
+`labels.propose`, or `labels.apply`, and the publisher refuses drafts carrying owner labels before any
+token call. To stop safely, disable the job and run `sync`: its task is removed while existing issues,
+publication records, and window history are preserved.
 
 ## The registry
 

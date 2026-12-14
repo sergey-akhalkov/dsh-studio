@@ -8,6 +8,7 @@ import type {
   ProjectEvidenceApi,
   ProjectEvidenceMeasurement,
 } from '../src/host/performance-contract.ts'
+import { performanceWindowKey } from '../src/host/performance-window.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import { taskBindingFile } from '../src/host/state.ts'
 import { DAY, HOUR, MINUTE, T } from './fixtures/performance/index.ts'
@@ -278,11 +279,11 @@ describe('performance host integration review regressions', () => {
       recursive: true,
     })
     writeFileSync(
-      join(project, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+      join(project, '.dsh', 'workflows', 'events', 'workflow-session.jsonl'),
       `${JSON.stringify({
         v: 1,
         at: T - 10 * MINUTE,
-        session: 'session-1',
+        session: 'workflow-session',
         kind: 'agent/step-phases',
         phases: [{ phase: 'tool:read', start: T - 5 * MINUTE, end: T - MINUTE }],
       })}\n`,
@@ -296,7 +297,7 @@ describe('performance host integration review regressions', () => {
         time: new Date(T - 10 * MINUTE).toISOString(),
         settledAt: new Date(T - 4 * MINUTE).toISOString(),
         verdict: 'PASS',
-        session: 'session-1',
+        session: 'review-session',
       }),
     )
     const root = workspace(project)
@@ -328,5 +329,93 @@ describe('performance host integration review regressions', () => {
       expect(ids.some((id) => id.startsWith('workflows:phase:'))).toBe(true)
       expect(ids.some((id) => id.startsWith('reviews:'))).toBe(true)
     }
+  })
+
+  it('reads recorded Vitest suite timings through the registered tool and leaves absent producers unknown', async () => {
+    const project = tempDir('performance-host-project-')
+    mkdirSync(join(project, '.vitest', 'json'), { recursive: true })
+    writeFileSync(
+      join(project, '.vitest', 'json', 'output.json'),
+      JSON.stringify({
+        startTime: T - 10 * MINUTE,
+        testResults: [
+          { name: 'packages/a.test.ts', startTime: T - 10 * MINUTE, endTime: T - 5 * MINUTE },
+          { name: 'packages/b.test.ts', startTime: T - 10 * MINUTE, endTime: T - 6 * MINUTE },
+        ],
+      }),
+    )
+    const root = workspace(project)
+    const evidence: ProjectEvidenceApi = {
+      collectProjectEvidence: () =>
+        Promise.resolve({ ok: true, evidence: evidenceMeasurement(project) }),
+    }
+    const { tools } = makeHarness(evidence)
+    const current = await tools
+      .get('performance_evidence')
+      ?.execute({ window: 'current' }, execFor(root, markerFor(root, project)))
+    expect(current).toMatchObject({
+      ok: true,
+      sources: expect.arrayContaining([
+        expect.objectContaining({ source: 'tests', status: 'read', observations: 2 }),
+        expect.objectContaining({ source: 'builds', status: 'unavailable' }),
+        expect.objectContaining({ source: 'ci', status: 'unavailable' }),
+        expect.objectContaining({ source: 'interactions', status: 'unavailable' }),
+      ]),
+    })
+    if (current !== null && typeof current === 'object' && 'candidates' in current) {
+      expect(
+        (current as { candidates: { id: string }[] }).candidates.some(
+          (entry) => entry.id === 'tests:vitest',
+        ),
+      ).toBe(true)
+    }
+  })
+
+  it('refuses backlog_publish for performance-tuning after quiet or published before any credential read', async () => {
+    const project = tempDir('performance-host-project-')
+    const args = {
+      job: 'performance-tuning',
+      title: '[Performance][Optimize] Workflows - review admission',
+      body: '## 1. Expected daily impact\n\nA finding.',
+      labels: ['performance-optimization'],
+      occurrence: performanceWindowKey(T),
+      runId: 'run-1',
+    }
+    const quietRoot = workspace(project)
+    const quietHarness = makeHarness()
+    const quietExec = execFor(quietRoot, markerFor(quietRoot, project), {
+      createdAt: T + 17 * MINUTE,
+    })
+    expect(
+      await quietHarness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-1', attempt: 'a1' }, quietExec),
+    ).toMatchObject({ ok: true })
+    expect(
+      await quietHarness.tools
+        .get('performance_window')
+        ?.execute(
+          { action: 'complete', runId: 'run-1', attempt: 'a1', outcome: 'quiet' },
+          quietExec,
+        ),
+    ).toMatchObject({ ok: true })
+    await expect(
+      quietHarness.tools.get('backlog_publish')?.execute(args, quietExec),
+    ).rejects.toThrow(/no frozen performance publication intent exists/u)
+    expect(quietHarness.credentials.calls).toBe(0)
+
+    const publishedRoot = workspace(project)
+    mkdirSync(join(publishedRoot, '.dsh', 'backlog', 'performance'), { recursive: true })
+    writeFileSync(
+      join(publishedRoot, '.dsh', 'backlog', 'performance', `${performanceWindowKey(T)}.json`),
+      JSON.stringify({ instant: T, state: 'published', outcome: 'published' }),
+    )
+    const publishedHarness = makeHarness()
+    await expect(
+      publishedHarness.tools
+        .get('backlog_publish')
+        ?.execute(args, execFor(publishedRoot, markerFor(publishedRoot, project))),
+    ).rejects.toThrow(/no frozen performance publication intent exists/u)
+    expect(publishedHarness.credentials.calls).toBe(0)
   })
 })

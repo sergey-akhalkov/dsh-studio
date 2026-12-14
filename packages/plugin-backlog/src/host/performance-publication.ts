@@ -139,11 +139,11 @@ export interface PerformancePublishGuardInput {
 /** The shared approval-label collision remedy for the enabled performance job. */
 export function performanceLabelConflict(config: BacklogConfig): string | undefined {
   const performance = config.jobs.find((job) => job.id === PERFORMANCE_JOB)
-  if (
-    performance?.enabled === true &&
-    config.labels.approval.trim().toLowerCase() === PERFORMANCE_LABEL
-  ) {
-    return `Set labels.approval in .dsh/backlog.json to a label other than "${PERFORMANCE_LABEL}"; the enabled performance-tuning job requires "${PERFORMANCE_LABEL}" as its draft label, and the publisher drops a draft label equal to the approval label`
+  if (performance?.enabled !== true) return undefined
+  for (const key of ['approval', 'explore', 'propose', 'apply'] as const) {
+    if (config.labels[key].trim().toLowerCase() === PERFORMANCE_LABEL) {
+      return `Set labels.${key} in .dsh/backlog.json to a label other than "${PERFORMANCE_LABEL}"; the enabled performance-tuning job requires "${PERFORMANCE_LABEL}" as its draft label, and the publisher drops a draft label equal to labels.${key}`
+    }
   }
   return undefined
 }
@@ -200,17 +200,33 @@ async function locateFrozenIntent(
  * Other jobs pass through untouched. The check reads only the private journal,
  * before any token or GitHub call, and returns one reason string on refusal.
  */
+function performanceDraftLabelRefusal(input: PerformancePublishGuardInput): string | undefined {
+  const conflict = performanceLabelConflict(input.config)
+  if (conflict !== undefined) return conflict
+  const labels = input.labels ?? []
+  if (!labels.includes(PERFORMANCE_LABEL)) {
+    const variant = labels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL)
+    return variant
+      ? `rename the draft label "${PERFORMANCE_LABEL}" to the exact lower-case "${PERFORMANCE_LABEL}" required by the publisher`
+      : `a performance publication requires the "${PERFORMANCE_LABEL}" draft label`
+  }
+  for (const key of ['approval', 'explore', 'propose', 'apply'] as const) {
+    const ownerLabel = input.config.labels[key].trim().toLowerCase()
+    const offending = labels.find((label) => label.trim().toLowerCase() === ownerLabel)
+    if (offending !== undefined) {
+      return `draft labels must not include the owner label "${offending}" from labels.${key}`
+    }
+  }
+  return undefined
+}
+
 export async function performancePublishGuard(
   input: PerformancePublishGuardInput,
 ): Promise<string | undefined> {
   if (input.jobId !== PERFORMANCE_JOB) return undefined
   const refuse = (reason: string): string => `backlog publish: ${reason}; nothing was sent`
-  const conflict = performanceLabelConflict(input.config)
-  if (conflict !== undefined) return refuse(conflict)
-  const labels = input.labels ?? []
-  if (labels.every((label) => label.trim().toLowerCase() !== PERFORMANCE_LABEL)) {
-    return refuse(`a performance publication requires the "${PERFORMANCE_LABEL}" draft label`)
-  }
+  const labelRefusal = performanceDraftLabelRefusal(input)
+  if (labelRefusal !== undefined) return refuse(labelRefusal)
   const located = await locateFrozenIntent(input)
   if (!located.ok) return refuse(located.reason)
   const { pending, matches } = located.located
@@ -242,8 +258,8 @@ export async function performanceOperationGuard(
 ): Promise<string | undefined> {
   if (input.jobId !== PERFORMANCE_JOB) return undefined
   const refuse = (reason: string): string => `backlog publish: ${reason}; nothing was sent`
-  const conflict = performanceLabelConflict(input.config)
-  if (conflict !== undefined) return refuse(conflict)
+  const labelRefusal = performanceDraftLabelRefusal(input)
+  if (labelRefusal !== undefined) return refuse(labelRefusal)
   const located = await locateFrozenIntent(input)
   if (!located.ok) return refuse(located.reason)
   const { pending, matches } = located.located
@@ -400,9 +416,9 @@ const MECHANISM_STOP_WORDS: ReadonlySet<string> = new Set([
   'optimize',
 ])
 
-/** Whether two mechanism phrases name the same significant words. */
-function mechanismAffinity(left: string, right: string): boolean {
-  if (left === right || left.includes(right) || right.includes(left)) return true
+/** Whether two mechanism phrases name the same significant words without a conflicting concept. */
+function mechanismsEquivalent(left: string, right: string): boolean {
+  if (left === right) return true
   const words = (value: string): readonly string[] =>
     normalizeIdentityPart(value)
       .split(/[^a-z0-9]+/u)
@@ -410,9 +426,9 @@ function mechanismAffinity(left: string, right: string): boolean {
   const leftWords = new Set(words(left))
   const rightWords = new Set(words(right))
   if (leftWords.size === 0 || rightWords.size === 0) return false
-  let shared = 0
-  for (const word of leftWords) if (rightWords.has(word)) shared += 1
-  return shared >= Math.min(2, leftWords.size, rightWords.size)
+  const [small, large] =
+    leftWords.size <= rightWords.size ? [leftWords, rightWords] : [rightWords, leftWords]
+  return [...small].every((word) => large.has(word))
 }
 
 function canonicalTitleOfCandidate(candidate: Candidate): string {
@@ -461,7 +477,7 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
     if (
       parsed.type !== candidate.type ||
       parsed.component !== component ||
-      !mechanismAffinity(parsed.mechanism, part)
+      !mechanismsEquivalent(parsed.mechanism, part)
     ) {
       return false
     }
@@ -469,8 +485,19 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
     return criteriaMatch(issue, candidate)
   }
   const text = `${issue.title}\n${issue.body ?? ''}`
-  if (!text.includes(canonicalTitleOfCandidate(candidate))) return false
+  if (!mentions(text, candidate.component) || !mentions(text, part)) return false
   if (issue.type !== undefined && issue.type !== candidate.type) return false
+  const normalizedText = text.toLowerCase()
+  if (
+    candidate.type === 'optimization' &&
+    (normalizedText.includes('[performance][measure]') ||
+      normalizedText.includes('measurement-gap'))
+  ) {
+    return false
+  }
+  if (candidate.type === 'measurement-gap' && normalizedText.includes('[performance][optimize]')) {
+    return false
+  }
   return criteriaMatch(issue, candidate)
 }
 
@@ -504,7 +531,7 @@ export function reconcilePerformanceCandidate(
             parsed.type === 'measurement-gap' &&
             parsed.component === component &&
             normalizedPart !== '' &&
-            mechanismAffinity(parsed.mechanism, normalizedPart)
+            mechanismsEquivalent(parsed.mechanism, normalizedPart)
           )
         })
       : undefined
@@ -515,6 +542,32 @@ export function reconcilePerformanceCandidate(
           relatedMeasurementIssue: relatedMeasurement.number,
           references: [`measurement:#${String(relatedMeasurement.number)}`],
         }
+  // A canonical issue with the same fingerprint but different interval or
+  // acceptance criteria cannot receive a second issue and cannot be commented
+  // on without conflating the criteria: suppress this window and let selection
+  // move to the next eligible candidate.
+  const candidateFingerprint = performanceFingerprint(canonicalTitleOfCandidate(candidate))
+  for (const issue of allIssues) {
+    if (parseCanonicalTitle(issue.title) === undefined) continue
+    if (performanceFingerprint(issue.title) !== candidateFingerprint) continue
+    if (criteriaMatch(issue, candidate)) continue
+    const appOwned =
+      issue.appAuthor === true ||
+      (existing.appLogin !== undefined && issue.author === existing.appLogin)
+    return {
+      candidateId: candidate.id,
+      identity,
+      status: appOwned ? 'covered' : 'foreign-equivalent',
+      action: 'none',
+      canonicalIssue: issue.number,
+      canonicalTitle: issue.title,
+      canonicalFingerprint: candidateFingerprint,
+      coverage: 'full',
+      reason: `existing canonical issue #${String(issue.number)} has different interval or acceptance criteria; its fingerprint cannot be published again in this window`,
+      references: [`issue:#${String(issue.number)}`],
+      ...relatedFields,
+    }
+  }
   const issues = allIssues.filter((issue) => issueMatches(candidate, issue))
   for (const issue of issues) {
     const linkReferences =
@@ -642,23 +695,50 @@ export function reconcilePerformanceCandidate(
   for (const pull of existing.pullRequests ?? []) {
     const text = `${pull.title}\n${pull.body ?? ''}`
     const parsed = parseCanonicalTitle(pull.title)
-    const matchesPull =
-      parsed !== undefined
-        ? parsed.type === candidate.type &&
-          parsed.component === component &&
-          parsed.mechanism === normalizedPart &&
-          criteriaMatch(pull, candidate) &&
-          (pull.type === undefined || pull.type === candidate.type)
-        : pull.type !== undefined || pull.component !== undefined || pull.mechanism !== undefined
-          ? (pull.type === undefined || pull.type === candidate.type) &&
-            (pull.component === undefined || normalizeIdentityPart(pull.component) === component) &&
-            (pull.mechanism === undefined ||
-              normalizeIdentityPart(pull.mechanism) === normalizedPart) &&
-            criteriaMatch(pull, candidate)
-          : mentions(text, part) &&
-            mentions(text, candidate.component) &&
-            (candidate.type === 'optimization' ? /optimi[sz]/iu.test(text) : /measur/iu.test(text))
-    if (!matchesPull) continue
+    const textType =
+      candidate.type === 'optimization'
+        ? /optimi[sz]/iu.test(text)
+          ? 'optimization'
+          : undefined
+        : /measur/iu.test(text)
+          ? 'measurement-gap'
+          : undefined
+    const type = parsed?.type ?? pull.type ?? textType
+    if (type !== candidate.type) continue
+    const pullComponent =
+      parsed?.component ??
+      (pull.component === undefined
+        ? mentions(text, candidate.component)
+          ? component
+          : undefined
+        : normalizeIdentityPart(pull.component))
+    if (pullComponent !== component) continue
+    const pullMechanism =
+      parsed?.mechanism ??
+      (pull.mechanism === undefined
+        ? mentions(text, part)
+          ? normalizedPart
+          : undefined
+        : normalizeIdentityPart(pull.mechanism))
+    if (pullMechanism === undefined || !mechanismsEquivalent(pullMechanism, normalizedPart)) {
+      continue
+    }
+    if (!criteriaMatch(pull, candidate)) continue
+    if (
+      pull.interval === undefined &&
+      candidate.interval !== undefined &&
+      !mentions(text, candidate.interval)
+    ) {
+      continue
+    }
+    const acceptance = candidate.acceptance ?? candidate.gap?.acceptance
+    if (
+      pull.acceptance === undefined &&
+      acceptance !== undefined &&
+      !acceptance.every((criterion) => mentions(text, criterion))
+    ) {
+      continue
+    }
     if (pull.association === 'uncertain') {
       return {
         candidateId: candidate.id,
@@ -783,6 +863,8 @@ export interface PublicationSelection {
   readonly references: readonly string[]
   readonly candidate?: Candidate
   readonly gap?: RankedMeasurementGap
+  readonly missingMeasurement?: string
+  readonly acceptance?: readonly string[]
 }
 
 function publicAction(result: ReconciliationResult): boolean {
@@ -889,7 +971,9 @@ export function selectPerformanceFinding(input: {
     if (entryById.get(candidate.id)?.level === 'verified') continue
     const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate)
     if (!publicAction(reconciled)) continue
-    const missing = candidate.gap.missingMeasurement
+    const missing = reconciled.uncoveredRemainder?.mechanism ?? candidate.gap.missingMeasurement
+    const acceptance = reconciled.uncoveredRemainder?.acceptance ?? candidate.gap.acceptance
+    const adjustedGap: RankedMeasurementGap = { ...gap, missingMeasurement: missing, acceptance }
     const title =
       reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
         ? reconciled.canonicalTitle
@@ -919,7 +1003,9 @@ export function selectPerformanceFinding(input: {
       reason: reconciled.reason,
       references: reconciled.references,
       candidate,
-      gap,
+      gap: adjustedGap,
+      missingMeasurement: missing,
+      acceptance,
     }
   }
   return {
@@ -1214,24 +1300,44 @@ const NUMBER_WORDS: Readonly<Record<string, number>> = {
 
 /** The minimum independent sample count stated by acceptance criteria, when any. */
 function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): number | undefined {
+  let required: number | undefined
+  const nouns = '(?:observations?|samples?|runs?|measurements?|trials?|forms?)'
+  const modifiers = '(?:[a-z0-9-]+\\s+){0,4}?'
+  const numeric = new RegExp(
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|≥|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s+(\\d+)\\s+${modifiers}${nouns}\\b`,
+    'giu',
+  )
+  const wordPattern = new RegExp(
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s+([a-z]+)\\s+${modifiers}${nouns}\\b`,
+    'giu',
+  )
+  const reverseNumeric = new RegExp(
+    `(\\d+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    'giu',
+  )
+  const reverseWord = new RegExp(
+    `([a-z]+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    'giu',
+  )
   for (const criterion of acceptance ?? []) {
     const text = criterion.trim().toLowerCase()
-    const numeric =
-      /(?:minimum|at least|min\.?|>=|≥)\s*(\d+)\s+(?:independent\s+)?(?:observations?|samples?|runs?)/iu.exec(
-        text,
-      )
-    if (numeric?.[1] !== undefined) {
-      const value = Number(numeric[1])
-      if (Number.isFinite(value) && value > 0) return value
+    for (const match of text.matchAll(numeric)) {
+      const value = Number(match[1])
+      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
     }
-    const words =
-      /(?:minimum|at least|min\.?)\s+([a-z]+)\s+(?:independent\s+)?(?:observations?|samples?|runs?)/iu.exec(
-        text,
-      )
-    const word = words?.[1]
-    if (word !== undefined && NUMBER_WORDS[word] !== undefined) return NUMBER_WORDS[word]
+    for (const match of text.matchAll(reverseNumeric)) {
+      const value = Number(match[1])
+      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
+    }
+    for (const pattern of [wordPattern, reverseWord]) {
+      for (const match of text.matchAll(pattern)) {
+        const word = match[1]
+        const value = word === undefined ? undefined : NUMBER_WORDS[word]
+        if (value !== undefined) required = Math.max(required ?? 0, value)
+      }
+    }
   }
-  return undefined
+  return required
 }
 
 export function verifyFollowUp(

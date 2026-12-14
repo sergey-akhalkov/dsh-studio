@@ -181,7 +181,7 @@ describe('backlog operating guide and plugin documentation', () => {
     expect(performance).toContain('pending` window replays its exact frozen intent')
     expect(performance).toContain('without calling `recover`')
     expect(performance).toContain(
-      'Use `recover` only for missed recurrence periods when no claimed or pending window exists',
+      'Use `recover` only for missed recurrence periods on the active grid when no claimed or pending window exists',
     )
     expect(performance).toContain('YYYYMMDDTHHMMSSZ')
     expect(performance).toContain('fingerprintOf("performance-tuning", title)')
@@ -203,7 +203,7 @@ describe('backlog operating guide and plugin documentation', () => {
       'existing issues, publication records, and window history are preserved',
     )
     expect(backlog).toContain(
-      '`recover` applies only to missed periods when no claimed or pending window exists',
+      '`recover` applies only to missed periods on the active grid when no claimed or pending window exists',
     )
   })
 

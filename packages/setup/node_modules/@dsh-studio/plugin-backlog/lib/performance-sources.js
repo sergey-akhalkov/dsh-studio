@@ -1,6 +1,14 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { reviewCompletionObservation } from './performance-evidence.js';
+function splitEvidence(result) {
+    if (result === undefined)
+        return undefined;
+    if (Array.isArray(result))
+        return { records: result, limitations: [] };
+    const evidence = result;
+    return { records: evidence.records, limitations: evidence.limitations ?? [] };
+}
 function unavailable(reason, remedy) {
     return { ok: false, reason, ...(remedy === undefined ? {} : { remedy }) };
 }
@@ -13,7 +21,13 @@ function observationOfPhase(record, query) {
         completedAt !== record.completedAt;
     const startedClipped = record.startedAt !== undefined && startedAt !== record.startedAt;
     const durations = completed ? [completedAt - startedAt] : [];
-    const coverage = record.coverage ?? (completed ? undefined : 0);
+    const coverage = record.coverage ?? (completed ? 1 : 0);
+    const occurrences = record.occurrences ??
+        (record.startedAt === undefined
+            ? 1
+            : record.startedAt >= query.from && record.startedAt < query.to
+                ? 1
+                : 0);
     return {
         id: record.id,
         component: record.component,
@@ -24,7 +38,7 @@ function observationOfPhase(record, query) {
         ...(record.percentiles === undefined ? {} : { percentiles: record.percentiles }),
         ...(record.runId === undefined ? {} : { runId: record.runId }),
         ...(record.limitations === undefined ? {} : { limitations: record.limitations }),
-        ...(record.occurrences === undefined ? {} : { occurrences: record.occurrences }),
+        occurrences,
         ...(record.samples === undefined ? {} : { samples: record.samples }),
         ...(record.baselineSamples === undefined ? {} : { baselineSamples: record.baselineSamples }),
         ...(record.claim === undefined ? {} : { claim: record.claim }),
@@ -66,15 +80,16 @@ function measurementSource(name, reader) {
         required: false,
         async read(query) {
             if (reader === undefined) {
-                return unavailable(`${name} evidence API is not configured`);
+                return unavailable(`${name} measurement producer is unavailable in this project`);
             }
-            const records = await reader(query);
-            if (records === undefined) {
+            const evidence = splitEvidence(await reader(query));
+            if (evidence === undefined) {
                 return unavailable(`${name} evidence is unavailable for this window`);
             }
             return {
                 ok: true,
-                observations: records.map((record) => observationOfMeasurement(record, name)),
+                observations: evidence.records.map((record) => observationOfMeasurement(record, name)),
+                ...(evidence.limitations.length === 0 ? {} : { limitations: evidence.limitations }),
             };
         },
     };
@@ -118,10 +133,18 @@ export function createPerformanceSources(apis) {
                     p95: distribution.p95 * scale,
                 };
             };
+            const diagnostics = [];
             const makeObservation = (id, mechanism, lossClass, distribution, scale, ref) => {
                 const percentiles = toPercentiles(distribution, scale);
-                if (distribution.n === 0 || percentiles === undefined)
+                if (distribution.n === 0 || percentiles === undefined) {
+                    diagnostics.push({
+                        area: id,
+                        reason: distribution.n === 0
+                            ? 'no observations in this window'
+                            : 'percentile sample is incomplete or unavailable',
+                    });
                     return undefined;
+                }
                 return {
                     id,
                     component: 'sessions',
@@ -143,7 +166,11 @@ export function createPerformanceSources(apis) {
                 makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode'),
                 makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode'),
             ].filter((observation) => observation !== undefined);
-            return { ok: true, observations };
+            return {
+                ok: true,
+                observations,
+                ...(diagnostics.length === 0 ? {} : { diagnostics }),
+            };
         },
     };
     const workflows = {
@@ -152,11 +179,16 @@ export function createPerformanceSources(apis) {
         async read(query) {
             const reader = apis.workflowPhases;
             if (reader === undefined)
-                return unavailable('workflow phase evidence API is not configured');
-            const records = await reader(query);
-            if (records === undefined)
+                return unavailable('workflow phase evidence is unavailable in this project');
+            const evidence = splitEvidence(await reader(query));
+            if (evidence === undefined) {
                 return unavailable('workflow phase evidence is unavailable');
-            return { ok: true, observations: records.map((record) => observationOfPhase(record, query)) };
+            }
+            return {
+                ok: true,
+                observations: evidence.records.map((record) => observationOfPhase(record, query)),
+                ...(evidence.limitations.length === 0 ? {} : { limitations: evidence.limitations }),
+            };
         },
     };
     const reviews = {
@@ -165,12 +197,13 @@ export function createPerformanceSources(apis) {
         async read(query) {
             const reader = apis.reviewRecords;
             if (reader === undefined)
-                return unavailable('review evidence API is not configured');
-            const records = await reader(query);
-            if (records === undefined)
+                return unavailable('review evidence is unavailable in this project');
+            const evidence = splitEvidence(await reader(query));
+            if (evidence === undefined)
                 return unavailable('review evidence is unavailable');
             const observations = [];
-            for (const record of records) {
+            for (const record of evidence.records) {
+                const originalRequestedAt = record.requestedAt;
                 const completedAt = record.completedAt === undefined ? undefined : Math.min(record.completedAt, query.to);
                 const requestedAt = Math.max(record.requestedAt, query.from);
                 if (completedAt !== undefined) {
@@ -182,13 +215,21 @@ export function createPerformanceSources(apis) {
                 }
                 if (record.requestedAt >= query.to)
                     continue;
-                observations.push(reviewCompletionObservation({
+                const base = reviewCompletionObservation({
                     ...record,
                     requestedAt,
                     ...(completedAt === undefined ? {} : { completedAt }),
-                }));
+                });
+                observations.push({
+                    ...base,
+                    occurrences: originalRequestedAt >= query.from && originalRequestedAt < query.to ? 1 : 0,
+                });
             }
-            return { ok: true, observations };
+            return {
+                ok: true,
+                observations,
+                ...(evidence.limitations.length === 0 ? {} : { limitations: evidence.limitations }),
+            };
         },
     };
     return [
@@ -222,22 +263,36 @@ function timeValue(value) {
  * (`.dsh/workflows/events/*.jsonl`). Only paired phase spans are used; no
  * transcript or event payload enters the observation.
  */
-export async function readWorkflowPhaseRecords(query) {
+function errorCode(error) {
+    return error?.code;
+}
+/**
+ * Read measured workflow phases from the project's read-only Workflows journal
+ * (`.dsh/workflows/events/*.jsonl`). Only paired phase spans are used; no
+ * transcript or event payload enters the observation. Excluded sessions are
+ * dropped, and read failures stay distinct from a genuinely empty journal.
+ */
+export async function readWorkflowPhaseEvidence(query) {
     const directory = join(query.root, '.dsh', 'workflows', 'events');
     let names;
     try {
         names = await readdir(directory);
     }
-    catch {
-        return [];
+    catch (error) {
+        if (errorCode(error) === 'ENOENT')
+            return { records: [], limitations: [] };
+        throw new Error('workflow journal directory is unreadable');
     }
+    const excluded = new Set(query.exclude);
     const records = [];
+    let skipped = 0;
     for (const name of names.filter((entry) => /\.jsonl(?:\.1)?$/u.test(entry)).sort()) {
         let text;
         try {
             text = await readFile(join(directory, name), 'utf8');
         }
         catch {
+            skipped += 1;
             continue;
         }
         for (const line of text.split(/\r?\n/u)) {
@@ -248,6 +303,7 @@ export async function readWorkflowPhaseRecords(query) {
                 parsed = JSON.parse(line);
             }
             catch {
+                skipped += 1;
                 continue;
             }
             if (!isRecord(parsed) || parsed.kind !== 'agent/step-phases')
@@ -255,6 +311,8 @@ export async function readWorkflowPhaseRecords(query) {
             if (!Array.isArray(parsed.phases))
                 continue;
             const session = typeof parsed.session === 'string' && parsed.session !== '' ? parsed.session : name;
+            if (excluded.has(session))
+                continue;
             for (const span of parsed.phases) {
                 if (!isRecord(span) || typeof span.phase !== 'string')
                     continue;
@@ -277,6 +335,7 @@ export async function readWorkflowPhaseRecords(query) {
                     startedAt: clippedStart,
                     completedAt: clippedEnd,
                     runId: session,
+                    occurrences: start >= query.from && start < query.to ? 1 : 0,
                     refs: [
                         'workflows:journal:step-phases',
                         ...(clippedStart !== start || clippedEnd !== end
@@ -287,41 +346,165 @@ export async function readWorkflowPhaseRecords(query) {
             }
         }
     }
-    return records;
+    return {
+        records,
+        ...(skipped === 0
+            ? {}
+            : {
+                limitations: [
+                    `${String(skipped)} workflow journal record(s) were unreadable and skipped`,
+                ],
+            }),
+    };
+}
+/** Compatibility wrapper returning only the readable workflow phase records. */
+export async function readWorkflowPhaseRecords(query) {
+    return (await readWorkflowPhaseEvidence(query)).records;
 }
 async function reviewFiles(directory) {
     let entries;
     try {
         entries = await readdir(directory, { withFileTypes: true });
     }
-    catch {
-        return [];
+    catch (error) {
+        if (errorCode(error) === 'ENOENT')
+            return { files: [], limitations: [] };
+        throw new Error('workflow records directory is unreadable');
     }
     const files = [];
+    const limitations = [];
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
         const full = join(directory, entry.name);
-        if (entry.isDirectory())
-            files.push(...(await reviewFiles(full)));
-        else if (entry.isFile() && entry.name.endsWith('.json'))
+        if (entry.isDirectory()) {
+            const nested = await reviewFiles(full);
+            files.push(...nested.files);
+            limitations.push(...nested.limitations);
+        }
+        else if (entry.isFile() && entry.name.endsWith('.json')) {
             files.push(full);
+        }
     }
-    return files;
+    return { files, limitations };
+}
+async function reviewRuns(query) {
+    const directory = join(query.root, '.dsh', 'workflows', 'runs');
+    let names;
+    try {
+        names = await readdir(directory);
+    }
+    catch (error) {
+        if (errorCode(error) === 'ENOENT')
+            return { runs: [], limitations: [] };
+        throw new Error('workflow runs directory is unreadable');
+    }
+    const runs = [];
+    let skipped = 0;
+    for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
+        let parsed;
+        try {
+            parsed = JSON.parse(await readFile(join(directory, name), 'utf8'));
+        }
+        catch {
+            skipped += 1;
+            continue;
+        }
+        if (!isRecord(parsed))
+            continue;
+        const definition = isRecord(parsed.definition)
+            ? parsed.definition.id
+            : typeof parsed.definition === 'string'
+                ? parsed.definition
+                : undefined;
+        if (typeof definition !== 'string')
+            continue;
+        const context = isRecord(parsed.context) ? parsed.context : {};
+        let requestedAt;
+        let verdictAt;
+        let settledAt;
+        if (Array.isArray(parsed.steps)) {
+            for (const step of parsed.steps) {
+                if (!isRecord(step) || !isRecord(step.phases))
+                    continue;
+                const requested = timeValue(step.phases.requestedAt);
+                const verdict = timeValue(step.phases.verdictAt);
+                const settled = timeValue(step.phases.settledAt);
+                if (requested !== undefined && (requestedAt === undefined || requested < requestedAt)) {
+                    requestedAt = requested;
+                }
+                if (verdict !== undefined && (verdictAt === undefined || verdict > verdictAt)) {
+                    verdictAt = verdict;
+                }
+                if (settled !== undefined && (settledAt === undefined || settled > settledAt)) {
+                    settledAt = settled;
+                }
+            }
+        }
+        if (settledAt === undefined)
+            continue;
+        runs.push({
+            definition,
+            ...(typeof context.name === 'string' ? { contextName: context.name } : {}),
+            ...(typeof context.taskId === 'string' ? { taskId: context.taskId } : {}),
+            ...(typeof parsed.reviewKey === 'string' ? { reviewKey: parsed.reviewKey } : {}),
+            ...(requestedAt === undefined ? {} : { requestedAt }),
+            ...(verdictAt === undefined ? {} : { verdictAt }),
+            settledAt,
+        });
+    }
+    return {
+        runs,
+        limitations: skipped === 0
+            ? []
+            : [`${String(skipped)} workflow run record(s) were unreadable and skipped`],
+    };
+}
+function reviewRunFor(runs, definition, change, taskId) {
+    let best;
+    for (const run of runs) {
+        if (run.definition !== definition)
+            continue;
+        if (run.settledAt === undefined)
+            continue;
+        const key = run.reviewKey ?? '';
+        if (change !== undefined) {
+            const matchesChange = run.contextName === change || key.includes(`:${change}:`);
+            if (!matchesChange)
+                continue;
+        }
+        if (taskId !== undefined) {
+            if (run.taskId !== taskId &&
+                !key.includes(`:task:${taskId}`) &&
+                !key.endsWith(`:${taskId}`)) {
+                continue;
+            }
+        }
+        else if (run.taskId !== undefined) {
+            continue;
+        }
+        if (best === undefined || (run.settledAt ?? 0) > (best.settledAt ?? 0))
+            best = run;
+    }
+    return best;
 }
 /**
- * Read review records from the project's read-only Workflows records
- * (`.dsh/workflows/records/**`). Completion uses the recorded settle time, not
- * a publication time; an unfinished record contributes no duration.
+ * Read review records from the project's read-only Workflows records and runs.
+ * The record's own `settledAt` is the publication time; final completion comes
+ * only from the matching run step's `phases.settledAt`.
  */
-export async function readProjectReviewRecords(query) {
+export async function readProjectReviewEvidence(query) {
     const directory = join(query.root, '.dsh', 'workflows', 'records');
-    const files = await reviewFiles(directory);
+    const { files, limitations: fileLimitations } = await reviewFiles(directory);
+    const { runs, limitations: runLimitations } = await reviewRuns(query);
+    const excluded = new Set(query.exclude);
     const records = [];
+    let skipped = 0;
     for (const file of files) {
         let parsed;
         try {
             parsed = JSON.parse(await readFile(file, 'utf8'));
         }
         catch {
+            skipped += 1;
             continue;
         }
         if (!isRecord(parsed))
@@ -329,8 +512,6 @@ export async function readProjectReviewRecords(query) {
         const requestedAt = timeValue(parsed.time ?? parsed.requestedAt ?? parsed.startedAt);
         if (requestedAt === undefined)
             continue;
-        const completedAt = timeValue(parsed.settledAt ?? parsed.completedAt ?? parsed.finishedAt);
-        const publishedAt = timeValue(parsed.publishedAt);
         const definition = typeof parsed.definition === 'string'
             ? parsed.definition
             : typeof parsed.rule === 'string'
@@ -341,22 +522,113 @@ export async function readProjectReviewRecords(query) {
             : typeof parsed.scope === 'string'
                 ? parsed.scope
                 : 'whole';
+        const change = typeof parsed.change === 'string' ? parsed.change : undefined;
+        const taskId = typeof parsed.taskId === 'string' ? parsed.taskId : undefined;
         const raw = relative(directory, file).replaceAll('\\', '/');
+        const session = typeof parsed.session === 'string' ? parsed.session : undefined;
         const runId = typeof parsed.runId === 'string' && parsed.runId !== ''
             ? parsed.runId
-            : typeof parsed.session === 'string' && parsed.session !== ''
-                ? parsed.session
+            : session !== undefined && session !== ''
+                ? session
                 : `record:${raw}`;
+        if (excluded.has(runId) ||
+            (session !== undefined && excluded.has(session)) ||
+            (typeof parsed.ownerSession === 'string' && excluded.has(parsed.ownerSession))) {
+            continue;
+        }
+        const run = reviewRunFor(runs, definition, change, taskId);
+        const publishedAt = timeValue(parsed.settledAt ?? parsed.publishedAt) ?? run?.verdictAt;
+        const completedAt = run?.settledAt;
         records.push({
             id: `reviews:${definition}:${phase}`,
             component: 'workflows',
             mechanism: `${definition}-completion`,
-            requestedAt,
+            requestedAt: run?.requestedAt ?? requestedAt,
             ...(completedAt === undefined ? {} : { completedAt }),
             ...(publishedAt === undefined ? {} : { publishedAt }),
             runId,
             refs: [`workflows:record:${raw}`],
         });
     }
-    return records;
+    const limitations = [
+        ...fileLimitations,
+        ...runLimitations,
+        ...(skipped === 0 ? [] : [`${String(skipped)} review record(s) were unreadable and skipped`]),
+    ];
+    return { records, ...(limitations.length === 0 ? {} : { limitations }) };
+}
+/** Compatibility wrapper returning only the readable review records. */
+export async function readProjectReviewRecords(query) {
+    return (await readProjectReviewEvidence(query)).records;
+}
+/**
+ * Read suite durations from the project's local Vitest JSON report
+ * (`.vitest/json/output.json`). Durations are clipped to the window, while the
+ * occurrence belongs only to the window containing the suite start.
+ */
+export async function readVitestMeasurements(query) {
+    const file = join(query.root, '.vitest', 'json', 'output.json');
+    let text;
+    try {
+        text = await readFile(file, 'utf8');
+    }
+    catch (error) {
+        if (errorCode(error) === 'ENOENT')
+            return undefined;
+        throw new Error('test measurement report could not be read');
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return { records: [], limitations: ['test measurement report is unreadable'] };
+    }
+    if (!isRecord(parsed) || !Array.isArray(parsed.testResults)) {
+        return { records: [], limitations: ['test measurement report has no test results list'] };
+    }
+    const runStart = timeValue(parsed.startTime);
+    const records = [];
+    let skipped = 0;
+    for (const entry of parsed.testResults) {
+        if (!isRecord(entry)) {
+            skipped += 1;
+            continue;
+        }
+        const start = timeValue(entry.startTime) ?? runStart;
+        const end = timeValue(entry.endTime);
+        if (start === undefined || end === undefined || end < start) {
+            skipped += 1;
+            continue;
+        }
+        const clippedStart = Math.max(start, query.from);
+        const clippedEnd = Math.min(end, query.to);
+        if (clippedEnd <= clippedStart)
+            continue;
+        const name = typeof entry.name === 'string' ? entry.name : 'suite';
+        let rel = relative(query.root, name).replaceAll('\\', '/');
+        if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
+            rel = 'suite';
+        records.push({
+            id: 'tests:vitest',
+            component: 'tests',
+            lossClass: 'test-runtime',
+            mechanism: 'vitest-suite',
+            durations: [clippedEnd - clippedStart],
+            occurrences: start >= query.from && start < query.to ? 1 : 0,
+            runId: `vitest:${String(runStart ?? start)}`,
+            refs: [
+                `tests:vitest:${rel}`,
+                ...(clippedStart !== start || clippedEnd !== end ? ['tests:clipped-to-window'] : []),
+            ],
+        });
+    }
+    return {
+        records,
+        ...(skipped === 0
+            ? {}
+            : {
+                limitations: [`${String(skipped)} test suite record(s) lacked timing and were skipped`],
+            }),
+    };
 }

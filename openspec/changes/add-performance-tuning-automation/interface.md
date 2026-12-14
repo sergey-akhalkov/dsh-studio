@@ -47,24 +47,42 @@ label, so no `LabelMap` key is added.
   distributions (`p50`, `p90`, `p95` or `unknown`), measured excess, baseline and its source, the three
   impacts or `unknown`, evidence quality, cause confidence, suspicion of shared root cause, and the
   evidence reference for every value.
+- Production sources: session evidence from the bound main project, paired workflow phase spans,
+  Workflow review records with the matching run step's `requestedAt`/`verdictAt`/`settledAt` phases
+  (publication time alone leaves completion unknown), and recorded local Vitest JSON timings; absent
+  producers stay `unavailable` and empty distributions/incomplete percentile samples are named in
+  `missing`. Research exclusions (previous window-claim sessions, current caller, and descendants)
+  apply to every source. Raw repeated durations are assessed into an evidence-backed estimated
+  optimization (fastest attained comparable execution as baseline) or a bounded measurement gap.
 - Failure shapes: a missing or unreadable root, an unsupported window, or a source that cannot be read
-  returns `ok: false` with the reason and the remedy line; the tool never invents a value and never
-  returns zero for an absent sample.
-- Bounds: one bundle per call; the bundle is size-capped and carries counts rather than event dumps.
+  returns `ok: false` with the reason and a path-free remedy line; partial reads return `ok: true`
+  with coverage limitations; the tool never invents a value and never returns zero for an absent
+  sample.
+- Bounds: one bundle per call; the compact JSON used for the size check is exactly the serialized
+  response text, and diagnostics are shortened/reduced when the cap cannot fit them. The bundle
+  carries counts rather than event dumps.
 
 ## Host tool: performance window
 
 - Name: `performance_window` (bound to the enabled performance job). Actions: `claim`, `freeze`,
   `complete`, `recover`, `read`.
-- States: `claimed -> pending (frozen) -> published` and `claimed -> quiet`. `freeze` atomically records
-  the window bounds (`from`/`to`/`label`), mode, finding type, stable id, canonical title, fingerprint,
-  occurrence, logical run identity, publication intent (`create`/`comment`/`reopen`), and body/metadata
-  digests; it is idempotent for the same digest and refuses a different one. `complete(published)` is
-  owner-only from `pending` after a confirmed publisher result; `quiet` is only `claimed -> quiet`.
-- `recover` refuses while a claimed/pending window exists or on ambiguity, and atomically writes
-  `discarded` cursor marks for all missed recurrence instants strictly between the last completed or
-  discarded boundary and the latest occurred recurrence without touching `published`, `quiet`, or
-  `pending`. `discarded` moves only the recurrence cursor and publishes nothing. `read` never writes.
+- States: `claimed -> pending (frozen) -> published`, `claimed -> quiet`, and `pending -> rejected`.
+  `freeze` atomically records the window bounds (`from`/`to`/`label`), mode, finding type, stable id,
+  canonical trimmed title, fingerprint, occurrence bound to the window key, logical run identity,
+  publication intent (`create`/`comment`/`reopen`), body/metadata digests, and the verified safe body
+  and draft labels so a fresh session can replay using only private state; it is idempotent for the
+  same digest and refuses a different one or a trailing-space title. `complete(published)` is owner-only
+  from `pending` after a confirmed publisher result; `quiet` is only `claimed -> quiet`. A sanitizer
+  refusal before any external write moves `pending -> rejected`, keeps the frozen selection and
+  rejection reason, and advances the recurrence cursor without publishing.
+- `recover` refuses while a claimed or pending window exists or on ambiguity, and atomically writes
+  `discarded` cursor marks for missed instants strictly between the last active-grid completed or
+  discarded boundary and the latest occurred recurrence without touching `published`, `quiet`,
+  `rejected`, or `discarded` records. Published/quiet/rejected journals advance normally; pending is
+  a separate refusal. Records before a changed schedule's DTSTART remain valid history on the old
+  grid. The performance RRULE accepts FREQ=DAILY with optional positive INTERVAL from DTSTART;
+  unsupported parameters are refused before task creation/update. `discarded` moves only the cursor
+  and publishes nothing. `read` never writes.
 
 ## Host tool: publication record
 
@@ -74,9 +92,14 @@ label, so no `LabelMap` key is added.
 - A repeated run reuses the frozen record and publishes nothing a second time for the same window. One
   occurrence comment is added only for a new unconfirmed occurrence; a confirmed or reconciled occurrence
   adds no comment.
-- Failure shapes: a sanitizer rejection publishes nothing and keeps the associated frozen selection; a
-  GitHub failure leaves the record `pending` and the next run retries the same candidate instead of
-  choosing another.
+- Failure shapes: a sanitizer rejection publishes nothing, keeps the associated frozen selection, and
+  records the terminal `rejected` window state/reason; a GitHub failure leaves the record `pending`
+  and the next run retries the same candidate instead of choosing another. The required draft label
+  must be the exact lower-case `performance-optimization`; its case-insensitive conflict with
+  `labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply`, and any draft carrying one
+  of those owner labels, is refused before any token or GitHub call. A frozen publication stores the
+  exact body and labels with the digests so a fresh session replays the stored draft rather than
+  re-formatting it.
 
 ## Private state and report
 

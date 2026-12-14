@@ -69,11 +69,6 @@ export interface PerformancePublishGuardInput {
 }
 /** The shared approval-label collision remedy for the enabled performance job. */
 export declare function performanceLabelConflict(config: BacklogConfig): string | undefined;
-/**
- * Refuse a performance publication that does not match a pending frozen intent.
- * Other jobs pass through untouched. The check reads only the private journal,
- * before any token or GitHub call, and returns one reason string on refusal.
- */
 export declare function performancePublishGuard(input: PerformancePublishGuardInput): Promise<string | undefined>;
 /** Refuse an actual publisher operation that contradicts the frozen intent kind. */
 export declare function performanceOperationGuard(input: PerformancePublishGuardInput & {
@@ -185,6 +180,8 @@ export interface PublicationSelection {
     readonly references: readonly string[];
     readonly candidate?: Candidate;
     readonly gap?: RankedMeasurementGap;
+    readonly missingMeasurement?: string;
+    readonly acceptance?: readonly string[];
 }
 /**
  * Select the highest-ranked eligible verified optimization, otherwise the

@@ -2146,6 +2146,24 @@ describe('issue publisher', () => {
     expect(record?.findings[fingerprint]).toMatchObject({ occurrences: ['window-1'] })
   })
 
+  it('notifies the terminal rejection hook before throwing a sanitizer refusal and sends nothing', async () => {
+    const { root, github, config } = await setup()
+    const rejected: Array<Record<string, unknown>> = []
+    await expect(
+      publishDraft({
+        ...input(root, github, config, {
+          title: 'Leaked path',
+          body: `Open ${['C:', 'Users', 'private', 'project', 'file.ts'].join('\\')} to inspect it.`,
+        }),
+        onRejected: (value) => {
+          rejected.push(value)
+        },
+      }),
+    ).rejects.toThrow(/machine path/u)
+    expect(rejected).toMatchObject([{ jobId: 'exploratory', root, rule: 'machine path' }])
+    expect(github.issues).toHaveLength(0)
+  })
+
   it('persists the cleared pending note under the lock even when the retry is capped', async () => {
     const { root, github, config } = await setup()
     const first = input(root, github, config, { occurrence: 'window-a', cap: 1 })

@@ -541,9 +541,7 @@ export interface StageReportInput {
  * intent and read-back verification. A retry locates the existing report by
  * its marker instead of posting a duplicate.
  */
-export async function publishStageReport(
-  input: StageReportInput,
-): Promise<{
+export async function publishStageReport(input: StageReportInput): Promise<{
   readonly action: 'commented' | 'unchanged'
   readonly marker: string
   readonly commentId?: number
@@ -976,6 +974,14 @@ export interface PublishInput {
       readonly issue?: number
     },
   ) => Promise<string | undefined> | string | undefined
+  /** Record a terminal local refusal (for example a sanitizer rejection) before any write. */
+  readonly onRejected?: (input: {
+    readonly jobId: string
+    readonly root: string
+    readonly occurrence?: string
+    readonly runId?: string
+    readonly rule: string
+  }) => Promise<void> | void
 }
 
 export interface PublishResult {
@@ -1723,7 +1729,16 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
     )
   }
   const sanitized = sanitizePublicContent(`${title}\n${input.body}`)
-  if (!sanitized.ok) throw new PublicationRejectedError(sanitized.rule)
+  if (!sanitized.ok) {
+    await input.onRejected?.({
+      jobId: input.jobId,
+      root: input.root,
+      ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
+      ...(input.runId === undefined ? {} : { runId: input.runId }),
+      rule: sanitized.rule,
+    })
+    throw new PublicationRejectedError(sanitized.rule)
+  }
   // The marker the publisher appends is its own evidence. A draft that already
   // carries one would read as another finding's publication, so it is refused
   // before any read or write names a target.
@@ -1884,6 +1899,14 @@ export interface PublishToolDeps {
     },
     exec: ToolRunContext,
   ) => Promise<string | undefined> | string | undefined
+  /** Optional hook recording a terminal local rejection before any external write. */
+  readonly onRejected?: (input: {
+    readonly jobId: string
+    readonly root: string
+    readonly occurrence?: string
+    readonly runId?: string
+    readonly rule: string
+  }) => Promise<void> | void
 }
 
 const OUTPUT = {
@@ -2023,6 +2046,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
           : {
               authorizeOperation: (operationInput) =>
                 deps.authorizeOperation?.(operationInput, exec),
+              ...(deps.onRejected === undefined ? {} : { onRejected: deps.onRejected }),
             }),
       })
     },
