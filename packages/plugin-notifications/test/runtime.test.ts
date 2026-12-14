@@ -98,6 +98,7 @@ function harness(options: HarnessOptions = {}) {
   FakeNotification.permission = options.permission ?? 'granted'
   FakeNotification.instances.length = 0
   const focused = { value: options.focused ?? false }
+  const visibility = { value: options.hidden === true ? 'hidden' : 'visible' }
   const panel = { value: options.panel ?? null }
   const unlocked = { value: options.audioUnlocked ?? false }
   const opened: string[] = []
@@ -176,7 +177,9 @@ function harness(options: HarnessOptions = {}) {
   const doc: DocumentLike = {
     title: options.title ?? 'Session — DeepSeek Product',
     hasFocus: () => focused.value,
-    visibilityState: options.hidden === true ? 'hidden' : 'visible',
+    get visibilityState() {
+      return visibility.value
+    },
     addEventListener: (type, listener) => listen(documentListeners, type, listener),
     removeEventListener: (type, listener) => unlisten(documentListeners, type, listener),
   }
@@ -244,6 +247,10 @@ function harness(options: HarnessOptions = {}) {
     setPanel(value: string | null): void {
       panel.value = value
       emit('panel')
+    },
+    setVisibility(state: 'hidden' | 'visible'): void {
+      visibility.value = state
+      fire(documentListeners, 'visibilitychange')
     },
     fireDocument(type: string): void {
       fire(documentListeners, type)
@@ -427,6 +434,40 @@ describe('runtime viewing rule', () => {
       panel: null,
       audioUnlocked: false,
     })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('posts a new question when only the visible document becomes hidden', () => {
+    const h = harness({
+      withStatus: true,
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      focused: true,
+      panel: null,
+      audioUnlocked: false,
+    })
+    h.setVisibility('hidden')
+    h.setStatus('s1', {
+      running: true,
+      pendingInteraction: { key: 'b', kind: 'question' },
+    })
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(FakeNotification.instances[0]?.options.body).toBe('A question needs your answer')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('posts a finished turn when only the visible document becomes hidden', () => {
+    const h = harness({
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      focused: true,
+      panel: null,
+      audioUnlocked: false,
+    })
+    h.setVisibility('hidden')
     h.setRow('s1', { running: false })
     h.advance(7000)
     expect(FakeNotification.instances).toHaveLength(1)
