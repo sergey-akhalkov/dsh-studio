@@ -44,6 +44,8 @@ A write advances the version of each affected data set. Readers can join work st
 
 A longer TTL alone would still duplicate reads across sessions and could hide writes. An unconditional `fresh=1` bypass after every event has the opposite problem: it repeats work even when a suitable post-event read is running.
 
+A forced check with no displayed version — manual Refresh, Retry, a picker check, or a return after lost observation — advances the workspace version unconditionally and drops retained derived reads. A request carrying an older displayed version instead joins the current version's post-write read. Save-triggered reloads add an opaque observation token built from the sorted workspace-relative file paths and live provider versions that triggered the client batch. The Host keeps the last applied token per workspace: an unseen token advances the version even while an earlier read runs, while the same token reported by another session joins that current post-write read. This distinguishes a second save from a duplicate notification of the first save without trusting client paths or file contents.
+
 ### 2. Split the active list, counts and archive cards
 
 On a cold Changes open, run `openspec list --json` once. Use its active names, status and task counts, and read file facts only for those rows. Active cards have no commit fact. Render them without a Git history read, archive walk or Specs request on their critical path. Keep the picker's active-only `changes` array and existing status semantics.
@@ -57,6 +59,8 @@ Running both inventory commands in parallel still makes the first paint wait for
 Use the current CLI inventory for the requested family, then check that the resolved item and artifact paths stay inside the canonical root. A direct active link with no current membership reads `list --json`. A direct archived link reads `list --all --json` and checks its archived family. An active item of the same name cannot authorize an archived path, or vice versa.
 
 Render the header and requested artifact as soon as their inputs are ready. Load `show --type change` when structured active deltas are needed and `status --change` when task-file discovery is needed, including schema-defined task paths. Reuse each result until its inputs change. Independent reads may overlap. Git provenance, an unselected artifact and an unrelated CLI result must not delay available text.
+
+Known-file text uses the last Host-confirmed membership only for a name that membership already reported and only on a forced save refresh; containment checks still run and a new directory name always waits for CLI membership confirmation. The fast header and known-file parts return the header, selected body and task-file text before the separate `progress` part confirms Active CLI counts through the shared active list read. A removed or archived name is revalidated through membership and refused instead of being served from a retained snapshot.
 
 One `list --specs --json` result serves the Specs count, inventory and capability-name validation. Render an accepted spec body before history. Build and reuse the archive producer index when provenance or history is requested. For a spec without `## Purpose`, retain the `show --type spec` overview fallback. Cache successful fallback results by spec version and bound simultaneous fallback calls so opening the inventory cannot start one CLI process per spec at once.
 
@@ -74,11 +78,15 @@ First verify plugin access to the native directory stream and delivery to two se
 
 On return, check the visible data version. Continuous observation and matching versions require no CLI run. After an observation gap, recheck the relevant source, including CLI membership. Reconcile once after subscriptions become ready unless the provider proves continuity from the initial read. Without a usable directory signal, discover structural changes on return or native Refresh. Refresh and Retry always force source verification of the selected view. Release subscriptions when their view is left or unmounted.
 
+Manual Refresh and Retry stay separate from the hidden-to-visible return. The refresh command always forces source verification, while a visible return checks the remembered live versions of every watched address and rechecks only after an observation gap. A schema-defined task file reported by Host `taskFilePaths`/`taskFiles` is added to the open detail's known-file subscriptions. Live-review polling is shared per session between the visible list and any visible change detail, so one timer runs, a settled review triggers one debounced affected-row read, and hiding or unmounting stops the timer.
+
 ### 6. Keep paint, failures and mutations consistent
 
 A confirmed session can paint the last successful workspace snapshot with the existing refreshing indicator. After a page reload, the first Host response can supply that snapshot. With no available snapshot, show the selected segment's loading state. On a recoverable background failure, keep the rows, filter, scroll position and file modification time, mark the content as last known, and show the cause and Retry. A first failure gets the full error state. Losing session access or changing root clears the prior content immediately, including any pending response for the old binding.
 
 Keep `/archive` a POST action. Recheck active membership, completion and the existing authorization at execution time. After success, invalidate affected Changes, Archive, Specs and producer history for all sessions in that workspace and reject pre-archive completions. Preserve the existing behavior when the archived address cannot be confirmed.
+
+A lost local root returns a distinct `code: 'root'` marker; the client clears the session binding and every mounted view immediately, while the full error and Retry stay available so creating the root recovers without reopening. A refusal from an older binding generation is discarded before any binding-loss or rebind side effect. An archive invalidation clears an open change's retained parts and rechecks Active membership, so a removed change shows its refusal rather than a stale card and Archive action. Artifact availability follows confirmed `presence`, the Specs label falls back to the confirmed capability count while bodies are deferred, and selecting a present but unloaded artifact starts its own fast artifact read even when peer parts are held or fail.
 
 ## Risks / Trade-offs
 
@@ -86,3 +94,11 @@ Keep `/archive` a POST action. Recheck active membership, completion and the exi
 - **A supported Host may expose less directory coverage than expected** → record which operations reach both sessions and retain return/manual verification wherever delivery cannot be established.
 - **CLI startup consumes much of the cold and progress budgets** → count actual executor calls and measure user-visible p95 on the baseline-sized workspace. Fast fixture tests establish ordering and call counts only.
 - **Independent counts can finish late or fail separately** → reserve `…` for unknown totals, keep successful segments interactive, and offer retry for the failed read using existing panel controls.
+
+## Risk posture
+
+- **Deployment model** — One Host process owns all shared read state. Sessions exchange data only through that process's in-memory `WorkspaceReads` store and page memory, never through browser storage, disk, or another process. A Host restart drops the cache; no persistent state is added.
+- **Threat model** — The panel assumes the Host's same-user, session-isolated model. The Host resolves a session id to a live session and workspace; workspace identity is Host-issued (canonical workspace hash) and page memory is keyed by it only after the current connection confirms it. A client-supplied path, item name, or remembered address cannot authorize a read or establish a workspace binding, and an observation token carries only workspace-relative paths and provider version strings, not file contents or secrets.
+- **Data loss** — All new state is in memory (versioned read caches, last confirmed membership for already-known names, last observation tokens, page-memory snapshots). The only mutation remains the existing authorized archive POST; no destructive or new persistent writes are introduced, and root or session loss clears displayed content and bindings.
+- **Security exposure** — Cross-session content is shared only after each session confirms the same Host-issued workspace identity. Family membership and root containment are checked before named paths are read, and a previously confirmed membership can authorize only that same reported name while a fresh progress read runs; a new name always waits for CLI confirmation. Archive authorization and completion gates are unchanged.
+- **P1 fix budget** — Eight P1 follow-ups from issue #54 plus spec-review gaps S1-S4 are fixed with narrow regression tests and red evidence on the previous code. No new dependency, persistent cache, plugin-owned watcher, idle polling timer, or protocol-breaking route change is added. Directory probe and p95 measurements remain the separate docs/tail work.
