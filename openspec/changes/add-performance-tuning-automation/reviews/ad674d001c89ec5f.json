@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-performance-tuning-automation",
+  "scope": "task",
+  "taskId": "ad674d001c89ec5f",
+  "digest": "0a90583cc86aff3b3962b2de5a15d15338b1a0b3424118999ceebd16f4d5da26",
+  "worktreeDigest": "2cb654ae117acec495a106f66cf66d09c22cf065c46355c258ed37129c01d4c1",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-14T15:35:34.534Z"
+}
