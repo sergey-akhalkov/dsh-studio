@@ -3537,4 +3537,61 @@ describe('review-cycle reservation timestamps', () => {
       unregister()
     }
   }, 120_000)
+
+  it('records preparation, confirmed activation, verdict, and settlement on the run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      const reviewStep = async (): Promise<
+        { phases?: Record<string, number | undefined>; reviewMode?: string } | undefined
+      > =>
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )
+      await waitFor(async () => (await reviewStep())?.phases?.activationAt !== undefined, 20_000)
+      const live = await reviewStep()
+      // The mode is visible before the verdict; every boundary precedes the next.
+      expect(live?.reviewMode).toMatch(/snapshot|live/u)
+      expect(live?.phases?.requestedAt).toBeTypeOf('number')
+      expect(live?.phases?.admittedAt).toBeTypeOf('number')
+      expect(live?.phases?.snapshotPreparedAt).toBeTypeOf('number')
+      expect(live?.phases?.activationAt).toBeTypeOf('number')
+      expect(live?.phases?.verdictAt).toBeUndefined()
+      expect(live!.phases!.admittedAt!).toBeGreaterThanOrEqual(live!.phases!.requestedAt!)
+      expect(live!.phases!.snapshotPreparedAt!).toBeGreaterThanOrEqual(live!.phases!.admittedAt!)
+      expect(live!.phases!.activationAt!).toBeGreaterThanOrEqual(live!.phases!.snapshotPreparedAt!)
+      host.releases[0]?.()
+      await waitFor(async () => (await reviewStep())?.phases?.verdictAt !== undefined, 20_000)
+      const settled = await reviewStep()
+      expect(settled?.phases?.verdictAt).toBeTypeOf('number')
+      expect(settled?.phases?.settledAt).toBeTypeOf('number')
+      expect(settled?.phases?.activationAt).toBe(live?.phases?.activationAt)
+      expect(settled?.phases?.snapshotPreparedAt).toBe(live?.phases?.snapshotPreparedAt)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 120_000)
 })

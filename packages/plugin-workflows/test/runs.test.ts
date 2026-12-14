@@ -46,6 +46,7 @@ import {
   listingRevision,
   listRuns,
   liveSlotCount,
+  mergeReviewPhases,
   openRunCount,
   pruneRuns,
   readAuthenticatedRun,
@@ -333,6 +334,57 @@ describe('run store', () => {
     raw.steps[0]!.phases.verdictAt = 1
     await writeFile(file, `${JSON.stringify(raw)}\n`, 'utf8')
     expect(await readAuthenticatedRun(workspace, phased.id, auth())).toBeUndefined()
+  })
+
+  it('merges phase facts from a replacement attempt without losing established events', () => {
+    const workspace = 'C:/workflows-phase-merge'
+    const run = createRun({
+      definition: 'task-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', taskId: 'aaaaaaaaaaaaaaaa' },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    const stored = stampReviewPhase(run, 'review', {
+      requestedAt: 900,
+      admittedAt: 1_000,
+      snapshotPreparedAt: 3_000,
+      activationAt: 4_000,
+      verdictAt: 9_000,
+    })
+    // A replacement attempt prepared later: its own preparation and activation
+    // replace the superseded attempt's, while the verdict keeps its event time.
+    expect(
+      mergeReviewPhases(stored.steps[0]?.phases, {
+        requestedAt: 9_999,
+        snapshotPreparedAt: 10_000,
+        activationAt: 11_000,
+        settledAt: 12_000,
+      }),
+    ).toEqual({
+      requestedAt: 900,
+      admittedAt: 1_000,
+      snapshotPreparedAt: 10_000,
+      activationAt: 11_000,
+      verdictAt: 9_000,
+      settledAt: 12_000,
+    })
+    // A stale snapshot's activation never attaches to the newer preparation.
+    expect(
+      mergeReviewPhases(
+        { requestedAt: 900, admittedAt: 1_000, snapshotPreparedAt: 10_000 },
+        { snapshotPreparedAt: 3_000, activationAt: 4_000 },
+      ),
+    ).toEqual({ requestedAt: 900, admittedAt: 1_000, snapshotPreparedAt: 10_000 })
+    // An older stored activation is dropped when the incoming preparation is newer.
+    expect(
+      mergeReviewPhases(
+        { snapshotPreparedAt: 3_000, activationAt: 4_000 },
+        { snapshotPreparedAt: 10_000 },
+      ),
+    ).toEqual({ snapshotPreparedAt: 10_000 })
   })
 
   it('prunes expired terminal runs first and keeps open runs and receipts', async () => {

@@ -267,11 +267,15 @@ import {
   listAuthenticatedRunsReporting,
   liveSlotCount,
   MAX_CONTEXT_BYTES,
+  mergeReviewPhases,
   pruneRuns,
   type ReviewMode,
+  type ReviewPhases,
   type RunStep,
   readAuthenticatedRun,
   readRunStoreProof,
+  resetReviewActivation,
+  resetReviewAttemptPhases,
   reviewContextWithinBound,
   runFailure,
   runStoreRevision,
@@ -6054,7 +6058,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         current = runner
         return runner.run({ ...request, delivery: resolveDisplay(provider) }, signal)
       },
-      awaitStart: () => current?.awaitStart?.() ?? Promise.resolve(),
+      // No current runner (or one without confirmation) supplies no activation
+      // time; the scheduler never substitutes the resolved startup wait for it.
+      awaitStart: () => current?.awaitStart?.() ?? Promise.resolve(undefined),
       waitForTeardown: async () => {
         let failure: unknown
         for (const runner of [...runners]) {
@@ -6527,13 +6533,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // failure class must not be restored by this stale lifecycle write.
         const failureClass =
           !settled && attempts !== 0 && step.failureClass === undefined ? retryClass : undefined
+        // A lifecycle snapshot may predate a boundary another writer already
+        // stamped; the stored event times win and only a newer attempt's own
+        // preparation/activation replaces them.
+        const phases = mergeReviewPhases(stored?.phases, step.phases)
         const selectionChanged =
-          reviewMode !== step.reviewMode || fallbackReason !== step.fallbackReason
+          reviewMode !== step.reviewMode ||
+          fallbackReason !== step.fallbackReason ||
+          JSON.stringify(phases) !== JSON.stringify(step.phases)
         if (attempts === step.attempts && failureClass === undefined && !selectionChanged) {
           return step
         }
         changed = true
-        const { fallbackReason: _staleReason, reviewMode: _staleMode, ...rest } = step
+        const {
+          fallbackReason: _staleReason,
+          reviewMode: _staleMode,
+          phases: _stalePhases,
+          ...rest
+        } = step
         return {
           ...rest,
           // An absent count is omitted, never written: a signed payload cannot
@@ -6542,6 +6559,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           ...(failureClass === undefined ? {} : { failureClass }),
           ...(reviewMode === undefined ? {} : { reviewMode }),
           ...(fallbackReason === undefined ? {} : { fallbackReason }),
+          ...(phases === undefined ? {} : { phases }),
         }
       })
       return changed ? { ...run, steps } : run
@@ -6615,6 +6633,58 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       await persistRun(workspace, stamped, auth, runGeneration(runId), undefined, stored.updatedAt)
     } catch {
       // The selection is a diagnostic; a failed write never fails the review.
+    }
+  }
+  /**
+   * Record observed review-cycle boundaries on the stored review step. A
+   * repeated observation keeps its established event time; a replacement
+   * preparation first drops the previous attempt's own facts.
+   */
+  const persistReviewPhases = async (
+    workspace: string,
+    runId: string,
+    stepId: string,
+    phases: ReviewPhases,
+    replaceAttempt = false,
+  ): Promise<void> => {
+    const auth = storedAuth
+    if (auth === undefined) return
+    try {
+      await withRunLock(runId, async () => {
+        const stored = await readAuthenticatedRun(workspace, runId, auth)
+        if (stored === undefined) return
+        const stamped = stampReviewPhase(
+          replaceAttempt ? resetReviewAttemptPhases(stored, stepId) : stored,
+          stepId,
+          phases,
+        )
+        const before = stored.steps.find((step) => step.id === stepId)?.phases
+        const after = stamped.steps.find((step) => step.id === stepId)?.phases
+        if (JSON.stringify(before) === JSON.stringify(after)) return
+        await writeCommit(workspace, stamped, auth).catch(() => false)
+      })
+    } catch {
+      // A boundary is a diagnostic; a failed write never fails the review.
+    }
+  }
+  /** Clear a superseded attempt's activation before its replacement starts. */
+  const forgetReviewActivation = async (
+    workspace: string,
+    runId: string,
+    stepId: string,
+  ): Promise<void> => {
+    const auth = storedAuth
+    if (auth === undefined) return
+    try {
+      await withRunLock(runId, async () => {
+        const stored = await readAuthenticatedRun(workspace, runId, auth)
+        if (stored === undefined) return
+        const next = resetReviewActivation(stored, stepId)
+        if (next === stored) return
+        await writeCommit(workspace, next, auth).catch(() => false)
+      })
+    } catch {
+      // An absent timestamp is the safe outcome of a failed clear.
     }
   }
   /**
@@ -6858,6 +6928,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // Attempt facts are diagnostics; a failed write never fails a review.
       }
     },
+    persistReviewPhases: (targetWorkspace, runId, stepId, phases) =>
+      persistReviewPhases(targetWorkspace, runId, stepId, phases),
+    resetReviewActivation: (targetWorkspace, runId, stepId) =>
+      forgetReviewActivation(targetWorkspace, runId, stepId),
   })
   ctx.effect(() => () => {
     reviewScheduler.dispose()
@@ -8331,6 +8405,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             selectedMode,
             selectedMode === 'live' ? fallbackCategory : undefined,
           )
+          // The preparation boundary: the frozen snapshot or guarded live
+          // input set is ready before the reviewer is admitted.
+          await persistReviewPhases(workspace, reviewRun.id, step.id, {
+            snapshotPreparedAt: journal.time(),
+          })
           // A queued entry re-checks the live source set when a slot frees; one
           // re-preparation replaces the identity atomically before the start.
           const reprepare = async (alreadyReprepared: boolean): Promise<ReviewReprepareOutcome> => {
@@ -8378,6 +8457,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               step.id,
               replacedMode,
               replacedMode === 'live' ? fallbackCategory : undefined,
+            )
+            // The replacement attempt prepared new inputs: its own preparation
+            // and activation facts replace the superseded attempt's.
+            await persistReviewPhases(
+              workspace,
+              reviewRun.id,
+              step.id,
+              { snapshotPreparedAt: journal.time() },
+              true,
             )
             return {
               kind: 'replaced',

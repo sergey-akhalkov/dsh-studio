@@ -94,6 +94,32 @@ export function stampReviewPhase(
 }
 
 /**
+ * Merge a run write's phase facts with the durable ones. A cycle-level or
+ * settlement event keeps its established time; the attempt-scoped preparation
+ * and activation belong to the later preparation, so an older snapshot's
+ * activation never attaches to a replacement attempt.
+ */
+export function mergeReviewPhases(
+  stored: ReviewPhases | undefined,
+  incoming: ReviewPhases | undefined,
+): ReviewPhases | undefined {
+  if (stored === undefined) return incoming
+  if (incoming === undefined) return stored
+  const merged: { -readonly [key in ReviewPhaseKey]?: number } = { ...incoming, ...stored }
+  const storedPreparation = stored.snapshotPreparedAt
+  const incomingPreparation = incoming.snapshotPreparedAt
+  if (storedPreparation !== undefined && (incomingPreparation ?? -1) <= storedPreparation) {
+    merged.snapshotPreparedAt = storedPreparation
+    if (stored.activationAt === undefined) delete merged.activationAt
+  } else if (incomingPreparation !== undefined) {
+    merged.snapshotPreparedAt = incomingPreparation
+    if (incoming.activationAt === undefined) delete merged.activationAt
+    else merged.activationAt = incoming.activationAt
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged
+}
+
+/**
  * Drop a replaced attempt's own facts. The cycle-level request and admission
  * stay, and a later confirmed activation stamps the replacement attempt.
  */
@@ -103,6 +129,19 @@ export function resetReviewAttemptPhases(run: WorkflowRun, stepId: string): Work
     steps: run.steps.map((step) => {
       if (step.id !== stepId || step.phases === undefined) return step
       const { snapshotPreparedAt: _prepared, activationAt: _activation, ...rest } = step.phases
+      const { phases: _old, ...bare } = step
+      return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest }
+    }),
+  }
+}
+
+/** Drop a superseded attempt's confirmed activation, keeping its preparation. */
+export function resetReviewActivation(run: WorkflowRun, stepId: string): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) => {
+      if (step.id !== stepId || step.phases?.activationAt === undefined) return step
+      const { activationAt: _activation, ...rest } = step.phases
       const { phases: _old, ...bare } = step
       return Object.keys(rest).length === 0 ? bare : { ...bare, phases: rest }
     }),

@@ -2721,6 +2721,71 @@ describe('integration review worktree binding', () => {
     return { prompt, started, outcome: await handle.result }
   }
 
+  it('confirms activation only from the runner that supplied it', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root)
+    const definition = integrationDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('test step missing')
+    const base = {
+      run: integrationRun(root),
+      definition,
+      step,
+      reviewer: reviewer(),
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared: focusedPrepared(),
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 2_000,
+      renderPrompt: renderReviewPrompt,
+    }
+    const runner = {
+      run: async () => ({ childId: 'child-1', completed: true, text: 'not a verdict' }),
+    }
+    // A runner that confirms its own activation supplies its own time.
+    const confirmed = await beginReviewAttempt({
+      ...base,
+      runner: { ...runner, awaitStart: async () => 4_242 },
+    })
+    expect(await confirmed.started).toBe(4_242)
+    await confirmed.result.catch(() => undefined)
+    // A runner without activation reporting, and one whose start was rejected,
+    // never fabricate an activation time.
+    const technical = await beginReviewAttempt({ ...base, runner })
+    expect(await technical.started).toBeUndefined()
+    await technical.result.catch(() => undefined)
+    const rejected = await beginReviewAttempt({
+      ...base,
+      runner: {
+        ...runner,
+        awaitStart: async () => {
+          throw new Error('the provider refused the start')
+        },
+      },
+    })
+    await expect(rejected.started).rejects.toThrow(/refused the start/u)
+    await rejected.result.catch(() => undefined)
+    // Preparation failure and pre-dispatch cancellation resolve without one.
+    const unprepared = await beginReviewAttempt({
+      ...base,
+      runner: { ...runner, awaitStart: async () => 4_242 },
+      renderPrompt: () => {
+        throw new Error('the prompt could not be rendered')
+      },
+    })
+    expect(await unprepared.started).toBeUndefined()
+    await unprepared.result.catch(() => undefined)
+    const cancelled = await beginReviewAttempt({
+      ...base,
+      runner: { ...runner, awaitStart: async () => 4_242 },
+      cancelled: () => true,
+    })
+    expect(await cancelled.started).toBeUndefined()
+    await cancelled.result.catch(() => undefined)
+  })
+
   it('focuses after a small edit on either a PASS or a FINDINGS baseline', async () => {
     for (const verdict of ['PASS', 'FINDINGS'] as const) {
       const root = await workspace()

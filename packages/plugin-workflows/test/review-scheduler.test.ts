@@ -36,7 +36,7 @@ import {
   settled,
   settledFromRecords,
 } from '../src/host/review-status.ts'
-import { createRun, type WorkflowRun } from '../src/host/runs.ts'
+import { createRun, type ReviewPhases, type WorkflowRun } from '../src/host/runs.ts'
 import { sectionRecordId } from '../src/host/tasks.ts'
 
 /** A test-only OS-lock fault on one approval path; `undefined` passes through. */
@@ -217,6 +217,136 @@ describe('review scheduler', () => {
     // settlement bookkeeping, so a panel reader cannot miss it.
     expect(recorded).toHaveLength(1)
     expect(recorded[0]?.record?.verdict).toBe('PASS')
+    scheduler.dispose()
+  })
+
+  it('records the confirmed activation and leaves a pending settlement unknown', async () => {
+    const { root, digest } = await reviewWorkspace()
+    await mkdir(join(root, '.dsh'), { recursive: true })
+    const def = definition()
+    const persisted: WorkflowRun[] = []
+    const phases: Array<{ readonly stepId: string; readonly phases: ReviewPhases }> = []
+    let resets = 0
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 4,
+        maxAttempts: 1,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      {
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        persistReviewPhases: async (_workspace, _runId, stepId, value) => {
+          phases.push({ stepId, phases: value })
+        },
+        resetReviewActivation: async () => {
+          resets += 1
+        },
+      },
+    )
+    const request = (run: WorkflowRun, awaitStart?: () => Promise<number | undefined>) => ({
+      run,
+      definition: def,
+      step: def.steps[0] as Definition['steps'][number],
+      reviewer: reviewers(),
+      runner: {
+        run: async () => ({ childId: 'child-1', completed: true, text: fencedPASS(digest) }),
+        ...(awaitStart === undefined ? {} : { awaitStart }),
+      },
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared: { specDigest: digest },
+      timeoutMs: 5_000,
+      session: 'session-1',
+    })
+    // A confirmed activation supplies its own time and settles the terminal
+    // review at the publication boundary.
+    const run = runFor(def)
+    await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: request(run, async () => 4_242),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => persisted.length === 1)
+    expect(resets).toBe(1)
+    expect(phases).toContainEqual({ stepId: 'review', phases: { activationAt: 4_242 } })
+    expect(persisted[0]?.steps[0]?.phases?.verdictAt).toBeTypeOf('number')
+    expect(persisted[0]?.steps[0]?.phases?.settledAt).toBeTypeOf('number')
+    scheduler.dispose()
+  })
+
+  it('leaves the final settlement unknown while a completion step is pending', async () => {
+    const { root, digest } = await reviewWorkspace()
+    await mkdir(join(root, '.dsh'), { recursive: true })
+    const def = definition()
+    const persisted: WorkflowRun[] = []
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 2,
+        maxAttempts: 1,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      {
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+      },
+    )
+    // A runner that cannot confirm its own activation records the verdict but
+    // never fabricates an activation time.
+    const runner: SubagentRunner = {
+      run: async () => ({ childId: 'child-1', completed: true, text: fencedPASS(digest) }),
+    }
+    const run = createRun({
+      definition: def.id,
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace: '/workspace',
+      context: { name: 'auth' },
+      steps: ['review', 'complete-review'],
+      now: 5_000,
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: {
+        run,
+        definition: def,
+        step: def.steps[0] as Definition['steps'][number],
+        reviewer: reviewers(),
+        runner,
+        context: { workspace: root, values: { name: 'auth' } },
+        change: 'auth',
+        prepared: { specDigest: digest },
+        timeoutMs: 5_000,
+        session: 'session-1',
+      },
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => persisted.length === 1)
+    const reviewStep = persisted[0]?.steps.find((step) => step.id === 'review')
+    expect(reviewStep?.phases?.activationAt).toBeUndefined()
+    expect(reviewStep?.phases?.verdictAt).toBeTypeOf('number')
+    expect(reviewStep?.phases?.settledAt).toBeUndefined()
+    expect(persisted[0]?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
     scheduler.dispose()
   })
 
