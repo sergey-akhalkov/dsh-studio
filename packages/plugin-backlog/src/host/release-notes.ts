@@ -132,6 +132,20 @@ function summaryLines(draft: string): string[] {
 }
 
 /**
+ * One line of repository or GitHub text: a title or subject can carry a
+ * newline, an HTML comment, or a link, but it can never add structure.
+ */
+function oneLine(text: string): string {
+  return text
+    .replace(/<!--[\s\S]*?-->/gu, '')
+    .replace(/<!--|-->/gu, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, MAX_SUMMARY_LINE_LENGTH)
+}
+
+/**
  * Render the tracked notes file from verified evidence and the skill's summary.
  * The function is deterministic: the same evidence and draft render the same bytes.
  */
@@ -149,10 +163,10 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   if (evidence.changes.length > 0 || evidence.pullRequests.length > 0) {
     lines.push('## Changes', '')
     for (const change of evidence.changes) {
-      lines.push(`- \`${change.name}\` (\`${change.directory}\`)`)
+      lines.push(`- \`${oneLine(change.name)}\` (\`${change.directory}\`)`)
     }
     for (const pullRequest of evidence.pullRequests) {
-      lines.push(`- #${String(pullRequest.number)} ${pullRequest.title}`)
+      lines.push(`- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`)
     }
     lines.push('')
   }
@@ -160,7 +174,7 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   if (direct.length > 0) {
     lines.push('## Direct commits', '')
     for (const commit of direct) {
-      lines.push(`- \`${commit.sha.slice(0, 12)}\` ${commit.subject}`)
+      lines.push(`- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`)
     }
     lines.push('')
   }

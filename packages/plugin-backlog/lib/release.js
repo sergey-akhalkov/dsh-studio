@@ -71,9 +71,7 @@ function headingSection(text, heading) {
 }
 /** Whether a section carries any content at all; a blank or comment-only template does not. */
 function hasContent(text) {
-    return text
-        .split(/\r?\n/u)
-        .some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'));
+    return text.split(/\r?\n/u).some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'));
 }
 /**
  * Classify one completed change from its proposal and delta specs. An empty
@@ -278,6 +276,8 @@ export async function planReleaseWindow(input) {
         }
     }
     else {
+        // shortcut: 100 published releases; a repository with more history needs
+        // pagination before the applicable baseline can fall outside this page.
         const releases = await input.gh.run('gh', ['release', 'list', '--limit', '100', '--json', 'tagName,isDraft,isPrerelease,publishedAt'], tokenOptions);
         if (releases.exitCode !== 0) {
             fail(`the published releases could not be read: ${firstLine(releases.stderr)}`);
@@ -434,6 +434,8 @@ export async function planReleaseWindow(input) {
     }
     let mergedPullRequests = [];
     if (input.gh !== undefined) {
+        // shortcut: 100 merged pull requests; a window with more merges classifies
+        // its older commits as direct commits, so paginate before a window can exceed that.
         const merged = await input.gh.run('gh', [
             'pr',
             'list',
@@ -498,6 +500,8 @@ export async function planReleaseWindow(input) {
     // Eligibility: a completed issue the tracker closed as wontfix or invalid is
     // not released content. The caller reads the labels; the Host owns the rule.
     if (input.gh !== undefined && state.issues.length > 0) {
+        // shortcut: 200 issues; a completed set beyond one page leaves the extra
+        // labels unread, so paginate when a release can complete more issues.
         const listedIssues = await input.gh.run('gh', ['issue', 'list', '--state', 'all', '--limit', '200', '--json', 'number,labels'], tokenOptions);
         if (listedIssues.exitCode !== 0) {
             fail(`the issue labels could not be read: ${firstLine(listedIssues.stderr)}`);

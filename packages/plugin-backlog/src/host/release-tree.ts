@@ -164,6 +164,9 @@ export async function prepareReleaseTree(
     return failed(input, '', `"${version}" is not a stable X.Y.Z version`)
   }
   const notesPath = releaseNotesPath(version)
+  if (input.notes.trim() === '') {
+    return failed(input, notesPath, 'the release notes are empty')
+  }
   if (!SHA.test(input.head)) {
     return failed(input, notesPath, `"${input.head}" is not a commit`)
   }
@@ -207,8 +210,20 @@ export async function prepareReleaseTree(
     return failed(input, notesPath, `release:prepare failed: ${firstLine(prepared.stderr)}`)
   }
   const notesFile = join(input.root, notesPath)
-  await mkdir(dirname(notesFile), { recursive: true })
-  await writeFile(notesFile, input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`, 'utf8')
+  try {
+    await mkdir(dirname(notesFile), { recursive: true })
+    await writeFile(
+      notesFile,
+      input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`,
+      'utf8',
+    )
+  } catch (error) {
+    return failed(
+      input,
+      notesPath,
+      `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
 
   const mismatched = (await packageVersions(input.root)).filter(
     (entry) => entry.version !== version,

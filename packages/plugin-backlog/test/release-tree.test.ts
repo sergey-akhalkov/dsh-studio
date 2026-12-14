@@ -283,6 +283,22 @@ describe('prepared release tree', () => {
     expect(tree.reason).toContain('stable X.Y.Z')
     expect(fixture.git.calls).toEqual([])
   })
+
+  it('refuses empty release notes', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: '  \n',
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('release notes are empty')
+    expect(fixture.git.calls).toEqual([])
+  })
 })
 
 describe('approved release outputs', () => {

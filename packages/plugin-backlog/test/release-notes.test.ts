@@ -126,6 +126,25 @@ describe('release notes', () => {
     expect(validateReleaseNotes(notes, evidence)).toEqual([])
   })
 
+  it('keeps a pull-request title and a commit subject to one summary line', () => {
+    const evidence = evidenceFixture({
+      pullRequests: [
+        {
+          number: 43,
+          title:
+            'Fix\n\n## Changes\n- [#9](https://github.com/sergey-akhalkov/dsh-studio/issues/9) <!-- hidden -->',
+          automation: false,
+        },
+      ],
+      commits: [{ sha: DIRECT, subject: 'docs: note\n<!-- hidden -->', path: 'direct' }],
+    })
+    const notes = renderReleaseNotes(evidence, '')
+    expect(notes).not.toContain('<!--')
+    expect(notes).toContain('- #43 Fix ## Changes - #9')
+    expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: note`)
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
   it('rejects a notes file that drifts from the planned evidence', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'A patch release.')

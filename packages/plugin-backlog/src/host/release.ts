@@ -144,9 +144,7 @@ function headingSection(text: string, heading: string): string {
 
 /** Whether a section carries any content at all; a blank or comment-only template does not. */
 function hasContent(text: string): boolean {
-  return text
-    .split(/\r?\n/u)
-    .some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'))
+  return text.split(/\r?\n/u).some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'))
 }
 
 export interface ChangeClassification {
@@ -164,8 +162,7 @@ export function classifyChangeText(text: string): ChangeClassification {
   const newCapabilities = headingSection(text, '### New Capabilities')
   const removed = headingSection(text, '### Removed Capabilities')
   const added = headingSection(text, '## ADDED Requirements')
-  const addsCapability =
-    /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added)
+  const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added)
   const removal =
     removed.trim() !== ''
       ? 'a removed capability'
@@ -424,6 +421,8 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       if (version !== undefined) applicableTags.push({ tag: `v${version}`, version })
     }
   } else {
+    // shortcut: 100 published releases; a repository with more history needs
+    // pagination before the applicable baseline can fall outside this page.
     const releases = await input.gh.run(
       'gh',
       ['release', 'list', '--limit', '100', '--json', 'tagName,isDraft,isPrerelease,publishedAt'],
@@ -604,6 +603,8 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
 
   let mergedPullRequests: PullRequestEntry[] = []
   if (input.gh !== undefined) {
+    // shortcut: 100 merged pull requests; a window with more merges classifies
+    // its older commits as direct commits, so paginate before a window can exceed that.
     const merged = await input.gh.run(
       'gh',
       [
@@ -677,6 +678,8 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   // Eligibility: a completed issue the tracker closed as wontfix or invalid is
   // not released content. The caller reads the labels; the Host owns the rule.
   if (input.gh !== undefined && state.issues.length > 0) {
+    // shortcut: 200 issues; a completed set beyond one page leaves the extra
+    // labels unread, so paginate when a release can complete more issues.
     const listedIssues = await input.gh.run(
       'gh',
       ['issue', 'list', '--state', 'all', '--limit', '200', '--json', 'number,labels'],

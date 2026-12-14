@@ -14,7 +14,7 @@ const DIRECT = 'c3'.repeat(20)
 const ORDINARY = 'd4'.repeat(20)
 const AUTOMATION = 'e5'.repeat(20)
 const LOCAL = 'f6'.repeat(20)
-const ROOT = 'D:/fixture/automation'
+const ROOT = '/fixture/automation'
 const SCRIPT = join(ROOT, 'scripts', 'release-window.ts')
 
 function ok(stdout = ''): CommandResult {
