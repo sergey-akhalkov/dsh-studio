@@ -243,11 +243,22 @@ export interface MonitorRecord {
     readonly processedRemarks?: Readonly<Record<string, string>>;
     /** The check attempt identity of the last counted failed attempt. */
     readonly failureKey?: string;
+    /** When a tracked pull request was confirmed merged by reconciliation. */
+    readonly mergedAt?: string;
+    /** When a tracked pull request was confirmed closed without merging. */
+    readonly closedAt?: string;
+    /** Issue transitions completed for a tracked merged pull request. */
+    readonly completedIssueTransitions?: readonly number[];
     /** The archive commit state of an implementation pull request. */
     readonly archive?: ArchiveRecord;
 }
 export declare function readMonitorRecord(root: string, pullRequest: number): Promise<MonitorRecord | undefined>;
 export declare function writeMonitorRecord(root: string, pullRequest: number, record: MonitorRecord): Promise<void>;
+/** All tracked per-pull-request monitor records, ordered by pull request number. */
+export declare function listMonitorRecords(root: string): Promise<readonly {
+    readonly pullRequest: number;
+    readonly record: MonitorRecord;
+}[]>;
 export interface IdentityRecord {
     readonly appLogin: string;
     readonly appAccountId?: number | string;

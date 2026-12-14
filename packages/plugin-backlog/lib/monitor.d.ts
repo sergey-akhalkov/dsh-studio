@@ -53,6 +53,8 @@ export interface MonitorEntry {
         /** The owner of the head repository: a fork is not the target repository. */
         readonly headRepositoryOwner: string;
         readonly mergeable?: string | null;
+        /** The live pull-request body, used to find the covered issue backlinks. */
+        readonly body?: string;
     };
     readonly reviews: readonly MonitorReview[];
     readonly comments: readonly MonitorComment[];

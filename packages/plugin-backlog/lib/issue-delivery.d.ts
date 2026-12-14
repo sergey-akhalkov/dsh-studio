@@ -1,3 +1,4 @@
+import type { BacklogConfig } from './config.js';
 import type { ScheduleApi } from './schedule.js';
 import { type IssueBinding, type IssueDeliveryRecord } from './state.js';
 /**
@@ -31,9 +32,8 @@ export interface IssueTaskResult {
     readonly created: boolean;
 }
 /**
- * Reserve the issue before creating its dedicated `new_once` task. A retry
- * reconciles the recorded task, or an interrupted task carrying the issue
- * marker, instead of creating another conversation.
+ * Serialize one issue's reservation, task creation, and binding reconciliation
+ * across concurrent selectors so one issue never creates two conversations.
  */
 export declare function ensureIssueTask(input: IssueTaskInput): Promise<IssueTaskResult>;
 /** Verify a public routing hint against the authoritative local binding. */
@@ -138,3 +138,54 @@ export declare function assignSharedChange(input: {
     readonly issues: readonly number[];
     readonly coordinatorIssue: number;
 }): Promise<readonly IssueBinding[]>;
+export interface ExploreCompletionInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly issue: number;
+    readonly event: string;
+    readonly ownerLogin: string;
+    readonly body: string;
+    readonly token: string;
+    readonly gh: import('./command.js').CommandRunner;
+    readonly identity?: import('./state.js').IdentityRecord;
+    readonly signal?: AbortSignal;
+    readonly now?: () => number;
+}
+/**
+ * Publish the sanitized exploration report, confirm its marker, and only then
+ * replace the `openspec-explore` request with `openspec-explore-done`. The
+ * report is reconciled idempotently, so a retry after either step never posts a
+ * duplicate or charges the discovery publication budget.
+ */
+export declare function completeExploreRequest(input: ExploreCompletionInput): Promise<{
+    readonly report: {
+        readonly action: 'commented' | 'unchanged';
+        readonly marker: string;
+    };
+    readonly labels: {
+        readonly action: 'changed' | 'unchanged';
+        readonly labels: readonly string[];
+    };
+}>;
+export interface SharedDecisionInput {
+    readonly root: string;
+    readonly repository: string;
+    readonly change: string;
+    readonly stage: string;
+    readonly event: string;
+    readonly session: IssueSessionApi;
+    readonly promptForIssue: (binding: IssueBinding) => string;
+    readonly now?: () => number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Deliver one shared decision to every issue bound to the shared change.
+ * Each issue keeps its own session and history; the coordinator recorded on
+ * every binding survives a restart, and a replay of the same event is
+ * idempotent per issue.
+ */
+export declare function deliverSharedDecision(input: SharedDecisionInput): Promise<readonly {
+    readonly issue: number;
+    readonly coordinator: string | undefined;
+    readonly result: IssueDeliveryResult;
+}[]>;

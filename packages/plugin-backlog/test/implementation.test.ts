@@ -727,6 +727,91 @@ describe('eligible-change selection', () => {
     expect(denied).toMatchObject({ ok: false })
     expect(denied.reason).toMatch(/no authenticated owner openspec-apply label event/u)
   })
+
+  it('direct entry reads the complete issue discussion and prepares the dated plan branch and metadata', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await bindCheckout(root)
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const gitCalls: string[][] = []
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      gitCalls.push([...args])
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (args[0] === 'ls-tree') return ok('')
+      if (args[0] === 'switch') return ok()
+      return ok()
+    })
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'api' && args.join(' ').includes('/timeline')) {
+        return ok(
+          JSON.stringify([
+            [
+              {
+                id: 501,
+                event: 'labeled',
+                label: { name: 'openspec-apply' },
+                actor: { login: 'owner' },
+                created_at: '2026-12-12T00:00:00Z',
+              },
+            ],
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'api' && args.join(' ').includes('/comments')) {
+        return ok(
+          JSON.stringify([
+            [{ id: 1, user: { login: 'owner' }, body: 'first discussion page' }],
+            [
+              {
+                id: 2,
+                user: { login: 'app/dsh-agent' },
+                body: 'second page exploration report',
+              },
+            ],
+          ]),
+        )
+      }
+      return ok('[]')
+    })
+    const result = (await startDirectImplementation({
+      root,
+      config: configAt(root),
+      git,
+      gh,
+      token: 'token',
+      runId: 'run-1',
+      change: 'direct-plan',
+      issues: [7],
+      now: () => NOW,
+      clock: CLOCK,
+    })) as {
+      ok: boolean
+      branch?: string
+      discussions?: Record<string, Array<{ body: string }>>
+    }
+    expect(result.ok).toBe(true)
+    expect(result.branch).toBe('automation/impl/direct-plan')
+    expect(result.discussions?.['7']?.map((comment) => comment.body)).toEqual([
+      'first discussion page',
+      'second page exploration report',
+    ])
+    expect(
+      gitCalls.some((args) => args[0] === 'switch' && args.includes('automation/impl/direct-plan')),
+    ).toBe(true)
+    expect(
+      await readFile(join(root, 'openspec', 'changes', 'direct-plan', '.openspec.yaml'), 'utf8'),
+    ).toBe('schema: spec-driven\ncreated: 2026-12-12\n')
+    expect(
+      await readFile(join(root, 'openspec', 'changes', 'direct-plan', 'proposal.md'), 'utf8'),
+    ).toContain('Fixes #7')
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -879,6 +964,85 @@ describe('lane dispatch and review waits', () => {
       { change: 'auth', definition: 'task-review', section: 'Runtime' },
       { change: 'auth', definition: 'task-review', section: 'Tests' },
     ])
+  })
+
+  it('resumes a partial multi-lane dispatch without duplicating worktrees or assignments', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await claimChange(root, 'auth', SHA)
+    await writePlan(root, 'auth', {
+      files: {
+        'proposal.md': 'Fixes #1\n',
+        'design.md': '# Design\n',
+        'tasks.md': '## Runtime\n- [ ] 1.1 Task\n\n## Tests\n- [ ] 2.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
+    let phase = 1
+    const worktreeAdds: string[] = []
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === '-C') return ok(`${SHA}\n`)
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'worktree' && args[1] === 'add') {
+        const laneBranchName = args[3] ?? ''
+        if (args[2] === '-b') {
+          if (laneBranchName.endsWith('lane-2') && phase === 1) return failed('interrupted')
+          worktreeAdds.push(laneBranchName)
+          return ok()
+        }
+        worktreeAdds.push(args[3] ?? '')
+        return ok()
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2] === '--quiet') {
+        const ref = args[3] ?? ''
+        if (ref.includes('lane-1')) return phase === 1 ? failed() : ok(`${SHA}\n`)
+        if (ref.includes('lane-2')) return failed()
+        if (ref === 'automation/impl/auth') return phase === 1 ? failed() : ok(`${SHA}\n`)
+        return failed()
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--verify') return ok(`${SHA}\n`)
+      if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (args[0] === 'merge-base') return ok()
+      return ok()
+    })
+    await selectForDispatch(root, 'auth', SHA)
+    const dispatch = () =>
+      dispatchLanes({
+        root,
+        change: 'auth',
+        git,
+        sha: SHA,
+        lanes: ['Runtime', 'Tests'],
+        runId: 'run-1',
+        receipts: receiptApi(),
+        now: NOW,
+        clock: CLOCK,
+      })
+    await expect(dispatch()).rejects.toThrow(/could not be created: interrupted/u)
+    expect(worktreeAdds).toEqual(['automation/impl/auth-lane-1'])
+    // The first lane's worktree exists with its branch at the recorded head.
+    const lane1 = join(dirname(root), `${basename(root)}-lane-auth-1`)
+    await mkdir(lane1, { recursive: true })
+    cleanups.push(async () => {
+      await rm(lane1, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    phase = 2
+    const lanes = await dispatch()
+    expect(lanes.map((lane) => lane.tag)).toEqual(['auth#1', 'auth#2'])
+    expect(lanes.map((lane) => lane.worker)).toEqual(['lane-auth-1', 'lane-auth-2'])
+    // Lane 1 was reconciled in place; lane 2 was created once on the retry.
+    expect(worktreeAdds).toEqual(['automation/impl/auth-lane-1', 'automation/impl/auth-lane-2'])
+    const assignment = JSON.parse(
+      await readFile(join(root, '.dsh', 'backlog', 'implementation', 'auth.json'), 'utf8'),
+    ) as { lanes: Array<{ tag: string }>; assignments: Array<{ lane: number }> }
+    expect(assignment.lanes.map((lane) => lane.tag)).toEqual(['auth#1', 'auth#2'])
+    expect(assignment.assignments.map((entry) => entry.lane)).toEqual([1, 2])
+    const journal = await readJournal(root)
+    const assignments = (journal?.entries ?? []).filter((entry) => entry.kind === 'assignment')
+    expect(assignments.filter((entry) => entry.data?.['section'] === 1)).toHaveLength(1)
+    expect(assignments.filter((entry) => entry.data?.['section'] === 2)).toHaveLength(1)
   })
 
   it('refuses a dispatch whose target moved or whose claim names another commit', async () => {
@@ -1297,7 +1461,7 @@ async function implementationWorkspace(): Promise<string> {
 }
 
 function pullRequestStub(
-  overrides: { readonly body?: string; readonly remote?: string } = {},
+  overrides: { readonly body?: string; readonly remote?: string; readonly author?: string } = {},
 ): Stub {
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
@@ -1322,6 +1486,7 @@ function pullRequestStub(
           body: overrides.body ?? 'Refs #7',
           state: 'OPEN',
           labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
+          ...(overrides.author === undefined ? {} : { author: { login: overrides.author } }),
         }),
       )
     }
@@ -1386,11 +1551,63 @@ describe('implementation pull request', () => {
     const create = gh.calls.find((call) => call.args[1] === 'create' && call.args[0] === 'pr')
     expect(create?.args.join('\n')).toContain('Refs #7')
     expect(create?.args.join(' ')).not.toContain('Fixes')
+    expect(create?.args).toContain('openspec-change-applying')
     expect(create?.env?.GH_TOKEN).toBe('token')
     const push = gh.calls.find((call) => call.args[0] === 'push')
     // The SSH origin is normalised to the HTTPS URL the app token may push to.
     expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.env?.GIT_CONFIG_VALUE_0).toContain('AUTHORIZATION: basic')
+  })
+
+  it('publishes one pull request for grouped issues with exact Refs and the change-applying label', async () => {
+    const root = await implementationWorkspace()
+    const changeDirectory = join(root, 'openspec', 'changes', 'auth')
+    await writeFile(join(changeDirectory, 'proposal.md'), 'Fixes #7\nFixes #8\n', 'utf8')
+    const gh = pullRequestStub({ body: 'Refs #7\nRefs #8' })
+    const opened = await openImplementationPullRequest({
+      root,
+      config: configAt(root),
+      change: 'auth',
+      git: gh,
+      gh,
+      token: 'token',
+      title: 'Implement auth',
+      body: 'Shared implementation.',
+      reviews: taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(opened.issues).toEqual([7, 8])
+    const create = gh.calls.find((call) => call.args[0] === 'pr' && call.args[1] === 'create')
+    expect(create?.args.join('\n')).toContain('Refs #7\nRefs #8')
+    expect(create?.args).toContain('openspec-change-applying')
+  })
+
+  it('refuses a pull request read-back authored by a foreign account', async () => {
+    const root = await implementationWorkspace()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const gh = pullRequestStub({ author: 'stranger' })
+    await expect(
+      openImplementationPullRequest({
+        root,
+        config: configAt(root),
+        change: 'auth',
+        git: gh,
+        gh,
+        token: 'token',
+        title: 'Implement auth',
+        body: 'The implementation.',
+        reviews: taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+        runId: 'run-1',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).rejects.toThrow(/not authored by the app dsh-agent\[bot\]/u)
   })
 
   it('Refs #72 does not satisfy the Refs #7 implementation read-back', async () => {
@@ -2376,6 +2593,35 @@ describe('archive path', () => {
     expect(git.calls.some((call) => call.args[0] === 'push' || call.args[0] === 'commit')).toBe(
       false,
     )
+  })
+
+  it('obtains and records H1 adoption through the workflows Host for a direct or revised plan', async () => {
+    const { root, git, gh } = await archivedWorkspace()
+    const receipts = receiptApi({
+      verify: () => Promise.resolve({ ok: false as const, reason: 'no valid host-signed receipt' }),
+      issue: () => Promise.resolve({ ok: true as const, digest: 'f'.repeat(64), kind: 'adoption' }),
+    })
+    const prepared = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(prepared).toMatchObject({ ok: true, h1: H1 })
+    const facts = ((await readJournal(root))?.entries ?? []).filter(
+      (entry) => entry.kind === 'archive' && entry.key === `adoption/auth/${H1}`,
+    )
+    expect(facts).toHaveLength(1)
+    expect(facts[0]?.phase).toBe('confirmed')
+    expect(facts[0]?.data?.['digest']).toBe('f'.repeat(64))
+    expect(facts[0]?.data?.['source']).toBe('issued-at-h1')
   })
 
   it('rejects an archive commit with unrelated staged edits or an unexpected second parent', async () => {

@@ -3,7 +3,7 @@ import { appTokenEnv, isAppLogin } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, unarchiveChange, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
-import { readApproval, readCheckoutLock, readIdentity, readIssueBinding, readMonitorRecord, readPresentation, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
+import { appendJournalEntry, listIssueBindings, listMonitorRecords, readApproval, readCheckoutLock, readIdentity, readIssueBinding, readMonitorRecord, readPresentation, updateIssueBinding, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
 /** The automation branch a pull request belongs to. */
 export function pullRequestKind(headRefName) {
     if (headRefName.startsWith('automation/change/')) {
@@ -22,6 +22,18 @@ const STALE_MS = 24 * 60 * 60 * 1000;
 function parseTime(value) {
     const parsed = Date.parse(value);
     return Number.isNaN(parsed) ? 0 : parsed;
+}
+/** The covered issue numbers from exact standalone `Refs #<n>` lines. */
+function coveredIssuesOf(body) {
+    if (body === undefined)
+        return [];
+    const issues = [];
+    for (const line of body.split(/\r?\n/u)) {
+        const match = /^Refs #(\d+)$/u.exec(line.trim());
+        if (match?.[1] !== undefined)
+            issues.push(Number(match[1]));
+    }
+    return [...new Set(issues)];
 }
 /** The latest APPROVED owner review on the presented head after the presentation. */
 export const acceptedMonitorApproval = ownerApprovalOnHead;
@@ -747,7 +759,7 @@ async function listOpenPullRequests(deps, root, token, signal) {
         '--limit',
         '100',
         '--json',
-        'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,mergeable',
+        'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,mergeable,body',
     ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
     if (listed.exitCode !== 0) {
         fail(`the open pull-request list could not be read: ${firstLine(listed.stderr)}`);
@@ -779,6 +791,7 @@ async function listOpenPullRequests(deps, root, token, signal) {
             author,
             headRepositoryOwner,
             mergeable: typeof entry.mergeable === 'string' ? entry.mergeable : null,
+            ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
         });
     }
     return pullRequests;
@@ -805,10 +818,15 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
     if (split !== undefined) {
         const receipts = deps.receipts();
         if (receipts !== undefined) {
+            // The archive-only H2 inherits its H1 adoption evidence; the archived
+            // tree no longer carries the active plan to sign.
+            const receiptCommit = monitor?.archive !== undefined && pullRequest.headRefOid === monitor.archive.h2
+                ? monitor.archive.h1
+                : pullRequest.headRefOid;
             const verified = await receipts.verify({
                 workspace: root,
                 change: split.change,
-                commit: pullRequest.headRefOid,
+                commit: receiptCommit,
                 ...(signal === undefined ? {} : { signal }),
             });
             receipt = verified.ok
@@ -828,6 +846,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
             author: pullRequest.author,
             headRepositoryOwner: pullRequest.headRepositoryOwner,
             mergeable: pullRequest.mergeable,
+            ...(pullRequest.body === undefined ? {} : { body: pullRequest.body }),
         },
         reviews,
         comments,
@@ -1026,6 +1045,7 @@ export function buildMonitorTool(deps) {
                                 ...state,
                                 failures: 0,
                                 failureKey: undefined,
+                                escalatedAt: undefined,
                             });
                         }
                         continue;
@@ -1054,6 +1074,182 @@ export function buildMonitorTool(deps) {
                     repository,
                     now: now(),
                 });
+                // Reconcile tracked pull requests that left the open list: confirm a
+                // merged transition (resuming partial label updates) or record closure
+                // without merging, then remember the reconciled state.
+                const trackedReconciled = [];
+                const openNumbers = new Set(refreshed.entries.map((entry) => entry.pullRequest.number));
+                for (const tracked of await listMonitorRecords(root)) {
+                    if (openNumbers.has(tracked.pullRequest))
+                        continue;
+                    if (tracked.record.mergedAt !== undefined || tracked.record.closedAt !== undefined) {
+                        continue;
+                    }
+                    const viewed = await deps.gh.run('gh', [
+                        'pr',
+                        'view',
+                        String(tracked.pullRequest),
+                        '--json',
+                        'state,mergedAt,headRefName,body',
+                    ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
+                    if (viewed.exitCode !== 0) {
+                        await appendJournalEntry(root, {
+                            kind: 'incident',
+                            key: `tracked/${String(tracked.pullRequest)}`,
+                            phase: 'attempted',
+                            data: { pullRequest: tracked.pullRequest, error: firstLine(viewed.stderr) },
+                        });
+                        trackedReconciled.push({
+                            pullRequest: tracked.pullRequest,
+                            state: 'unreadable',
+                            error: firstLine(viewed.stderr),
+                        });
+                        continue;
+                    }
+                    const live = parseJson(viewed.stdout, 'gh pr view');
+                    if (!isRecord(live) || typeof live.state !== 'string')
+                        continue;
+                    if (live.state === 'MERGED') {
+                        const mergedAt = typeof live.mergedAt === 'string' ? live.mergedAt : new Date(now()).toISOString();
+                        const head = typeof live.headRefName === 'string' ? live.headRefName : '';
+                        const issues = coveredIssuesOf(typeof live.body === 'string' ? live.body : undefined);
+                        await appendJournalEntry(root, {
+                            kind: 'merge',
+                            key: `tracked-pr/${String(tracked.pullRequest)}`,
+                            phase: 'confirmed',
+                            issue: issues[0],
+                            data: {
+                                pullRequest: tracked.pullRequest,
+                                state: 'MERGED',
+                                mergedAt,
+                                head,
+                                issues,
+                            },
+                        });
+                        const transitions = [];
+                        const kind = head.startsWith('automation/change/')
+                            ? 'proposal'
+                            : head.startsWith('automation/impl/')
+                                ? 'implementation'
+                                : undefined;
+                        if (kind !== undefined) {
+                            for (const issue of issues) {
+                                try {
+                                    await refreshToken();
+                                    const transition = kind === 'proposal'
+                                        ? await transitionIssueLabels({
+                                            root,
+                                            issue,
+                                            add: [config.labels.applyReady],
+                                            remove: [],
+                                            token,
+                                            gh: deps.gh,
+                                            ...(signal === undefined ? {} : { signal }),
+                                        })
+                                        : await transitionIssueLabels({
+                                            root,
+                                            issue,
+                                            add: [config.labels.applyDone],
+                                            remove: [
+                                                config.labels.apply,
+                                                config.labels.applyReady,
+                                                config.labels.changeApplying,
+                                            ],
+                                            token,
+                                            gh: deps.gh,
+                                            ...(signal === undefined ? {} : { signal }),
+                                        });
+                                    transitions.push({ issue, action: transition.action });
+                                }
+                                catch (error) {
+                                    transitions.push({
+                                        issue,
+                                        error: error instanceof Error ? error.message : String(error),
+                                    });
+                                }
+                            }
+                        }
+                        await writeMonitorRecord(root, tracked.pullRequest, {
+                            ...tracked.record,
+                            mergedAt,
+                        });
+                        trackedReconciled.push({
+                            pullRequest: tracked.pullRequest,
+                            state: 'MERGED',
+                            transitions,
+                        });
+                    }
+                    else if (live.state === 'CLOSED') {
+                        await appendJournalEntry(root, {
+                            kind: 'merge',
+                            key: `tracked-pr/${String(tracked.pullRequest)}`,
+                            phase: 'refused',
+                            data: { pullRequest: tracked.pullRequest, state: 'CLOSED' },
+                        });
+                        await writeMonitorRecord(root, tracked.pullRequest, {
+                            ...tracked.record,
+                            closedAt: new Date(now()).toISOString(),
+                        });
+                        trackedReconciled.push({ pullRequest: tracked.pullRequest, state: 'CLOSED' });
+                    }
+                }
+                // Deliver every outstanding owner remark to the original issue session(s)
+                // whose exact backlinks the pull-request body names.
+                const remarkDeliveries = [];
+                const session = deps.sessions?.();
+                if (session !== undefined &&
+                    decisions.some((decision) => (decision.remarks ?? []).length > 0)) {
+                    const bindings = await listIssueBindings(root);
+                    for (const entry of refreshed.entries) {
+                        const decision = decisions.find((candidate) => candidate.number === entry.pullRequest.number);
+                        const remarks = decision?.remarks ?? [];
+                        if (remarks.length === 0)
+                            continue;
+                        const covered = coveredIssuesOf(entry.pullRequest.body);
+                        for (const issue of covered) {
+                            const binding = bindings.find((candidate) => candidate.issue === issue && candidate.repository === repository);
+                            if (binding === undefined ||
+                                binding.status === 'suspended' ||
+                                binding.sessionId === undefined) {
+                                continue;
+                            }
+                            for (const remark of remarks) {
+                                try {
+                                    const result = await deliverIssueWork({
+                                        root,
+                                        repository,
+                                        issue,
+                                        stage: 'remark',
+                                        event: `${remark.id}@${remark.revision}`,
+                                        prompt: [
+                                            `Owner remark on pull request #${String(entry.pullRequest.number)} (${remark.reason}) for issue #${String(issue)}:`,
+                                            remark.body ?? '(review state change)',
+                                            `Address it in context and include this confirmation marker in the reply: ${replyMarker(remark)}`,
+                                        ].join(' '),
+                                        session,
+                                        ...(signal === undefined ? {} : { signal }),
+                                        now,
+                                    });
+                                    remarkDeliveries.push({
+                                        pullRequest: entry.pullRequest.number,
+                                        issue,
+                                        remarkId: remark.id,
+                                        status: result.status,
+                                        repeated: result.repeated,
+                                    });
+                                }
+                                catch (error) {
+                                    remarkDeliveries.push({
+                                        pullRequest: entry.pullRequest.number,
+                                        issue,
+                                        remarkId: remark.id,
+                                        error: error instanceof Error ? error.message : String(error),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 const issueEvents = await readAllPages({
                     api: deps.api,
                     token,
@@ -1143,7 +1339,15 @@ export function buildMonitorTool(deps) {
                         });
                     }
                 }
-                return { repository, decisions, issueRequests, deliveries, legacyConversions };
+                return {
+                    repository,
+                    decisions,
+                    issueRequests,
+                    deliveries,
+                    legacyConversions,
+                    trackedReconciled,
+                    remarkDeliveries,
+                };
             }
             const number = pullRequestNumber(args);
             // Every public write re-reads the authoritative state first: the head, the
@@ -1300,6 +1504,30 @@ export function buildMonitorTool(deps) {
                             ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
                         },
                     });
+                    const coveredIssues = coveredIssuesOf(pullRequest.body);
+                    for (const issue of coveredIssues) {
+                        const binding = await readIssueBinding(root, issue);
+                        if (binding === undefined)
+                            continue;
+                        const newReplies = confirmed.flatMap((remark) => {
+                            const marker = replyMarker(remark);
+                            const reply = live.entry.comments.find((comment) => isAppLogin(comment.login, live.identity.appLogin) &&
+                                (comment.body ?? '').includes(marker));
+                            if (reply === undefined)
+                                return [];
+                            const threadId = String(reply.threadId ?? reply.inReplyTo ?? reply.id);
+                            return binding.replies.some((existing) => existing.threadId === threadId && existing.appReplyId === String(reply.id))
+                                ? []
+                                : [{ threadId, appReplyId: String(reply.id) }];
+                        });
+                        if (newReplies.length > 0) {
+                            await updateIssueBinding(root, issue, (current) => ({
+                                ...current,
+                                replies: [...current.replies, ...newReplies],
+                                updatedAt: new Date(now()).toISOString(),
+                            }));
+                        }
+                    }
                 }
                 return {
                     ok: pending.length === 0,
@@ -1317,6 +1545,23 @@ export function buildMonitorTool(deps) {
                 // here and never reaches `gh pr merge`.
                 if (live.decision.action !== 'merge')
                     return refusal('merged');
+                const archiveRecord = records?.archive;
+                if (archiveRecord !== undefined && pullRequest.headRefOid === archiveRecord.h2) {
+                    const parents = await deps.git.run('git', ['rev-list', '--parents', '-n', '1', archiveRecord.h2], { cwd: root, ...(signal === undefined ? {} : { signal }) });
+                    const ids = parents.stdout
+                        .trim()
+                        .split(/\s+/u)
+                        .filter((value) => value !== '');
+                    if (parents.exitCode !== 0 ||
+                        ids.length !== 2 ||
+                        ids[0] !== archiveRecord.h2 ||
+                        ids[1] !== archiveRecord.h1) {
+                        return {
+                            ok: false,
+                            reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}); merge refused`,
+                        };
+                    }
+                }
                 await refreshToken();
                 const merged = await deps.gh.run('gh', ['pr', 'merge', String(number), '--merge', '--match-head-commit', pullRequest.headRefOid], {
                     cwd: root,
@@ -1324,6 +1569,13 @@ export function buildMonitorTool(deps) {
                     ...(signal === undefined ? {} : { signal }),
                 });
                 if (merged.exitCode !== 0) {
+                    const detail = `${merged.stdout} ${merged.stderr}`.trim();
+                    if (/required approving review|review is required|dismissed|protected branch|required status check|merging is blocked|branch protection|not mergeable/iu.test(detail)) {
+                        return {
+                            ok: false,
+                            reason: `incompatible repository protection for pull request #${String(number)} (${firstLine(detail)}); the approved H1 cannot authorize the archive-only H2 and the automation did not bypass it`,
+                        };
+                    }
                     fail(`pull request #${String(number)} could not be merged: ${firstLine(merged.stderr)}`);
                 }
                 const viewed = await deps.gh.run('gh', ['pr', 'view', String(number), '--json', 'state,body'], {
@@ -1381,7 +1633,11 @@ export function buildMonitorTool(deps) {
                                 root,
                                 issue,
                                 add: [config.labels.applyDone],
-                                remove: [config.labels.apply, config.labels.applyReady],
+                                remove: [
+                                    config.labels.apply,
+                                    config.labels.applyReady,
+                                    config.labels.changeApplying,
+                                ],
                                 token,
                                 gh: deps.gh,
                                 ...(signal === undefined ? {} : { signal }),

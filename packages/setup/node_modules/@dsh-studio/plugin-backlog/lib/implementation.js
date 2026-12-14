@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { access, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
-import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js';
+import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -535,6 +535,7 @@ export async function startDirectImplementation(input) {
         };
     }
     const events = {};
+    const discussions = {};
     for (const issue of [...new Set(input.issues)]) {
         const listed = await input.gh.run('gh', ['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${String(issue)}/timeline`], { ...options, env: appTokenEnv(input.token) });
         if (listed.exitCode !== 0) {
@@ -574,6 +575,46 @@ export async function startDirectImplementation(input) {
             };
         }
         events[String(issue)] = activeEvent;
+        try {
+            discussions[String(issue)] = await readIssueDiscussion({
+                root: input.root,
+                gh: input.gh,
+                token: input.token,
+                issue,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
+        }
+        catch (error) {
+            return {
+                ok: false,
+                reason: `the complete discussion of issue #${String(issue)} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+    }
+    const branch = implementationBranch(input.change);
+    const existingBranch = await input.git.run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], options);
+    const switched = existingBranch.exitCode === 0
+        ? await input.git.run('git', ['switch', branch], options)
+        : await input.git.run('git', ['switch', '-c', branch, sha], options);
+    if (switched.exitCode !== 0) {
+        return {
+            ok: false,
+            reason: `the direct implementation branch ${branch} could not be prepared: ${firstLine(switched.stderr)}`,
+        };
+    }
+    const changeDirectory = join(input.root, 'openspec', 'changes', input.change);
+    await mkdir(changeDirectory, { recursive: true });
+    const metadataFile = join(changeDirectory, '.openspec.yaml');
+    const metadataExists = await access(metadataFile).then(() => true, () => false);
+    if (!metadataExists) {
+        const created = new Date((input.now ?? Date.now)()).toISOString().slice(0, 10);
+        await writeFile(metadataFile, `schema: spec-driven\ncreated: ${created}\n`, 'utf8');
+    }
+    const proposalFile = join(changeDirectory, 'proposal.md');
+    const proposalExists = await access(proposalFile).then(() => true, () => false);
+    if (!proposalExists) {
+        const fixes = [...new Set(input.issues)].map((issue) => `Fixes #${String(issue)}`).join('\n');
+        await writeFile(proposalFile, `## Why\n\n${fixes}\n`, 'utf8');
     }
     await appendJournalEntry(input.root, {
         kind: 'reservation',
@@ -587,6 +628,15 @@ export async function startDirectImplementation(input) {
             change: input.change,
             issues: [...new Set(input.issues)],
             events,
+            discussions: Object.fromEntries(Object.entries(discussions).map(([issue, comments]) => [
+                issue,
+                comments.map((comment) => ({
+                    id: String(comment.id),
+                    author: comment.author,
+                    body: comment.body,
+                })),
+            ])),
+            branch,
             authorizedBy: owner,
             targetBranch: TARGET_BRANCH,
             authorizedAt: new Date((input.now ?? Date.now)()).toISOString(),
@@ -598,6 +648,8 @@ export async function startDirectImplementation(input) {
         change: input.change,
         issues: [...new Set(input.issues)],
         events,
+        branch,
+        discussions,
     };
 }
 /** The successive groups of at most `cap` lanes one wide change dispatches. */
@@ -1330,7 +1382,13 @@ export async function openImplementationPullRequest(input) {
     }
     /** Read one pull request back and verify the tuple this publication promises. */
     const readBack = async (number, url) => {
-        const viewed = await input.gh.run('gh', ['pr', 'view', String(number), '--json', 'number,headRefName,baseRefName,body,state,url'], {
+        const viewed = await input.gh.run('gh', [
+            'pr',
+            'view',
+            String(number),
+            '--json',
+            'number,headRefName,baseRefName,body,state,url,labels,author',
+        ], {
             cwd: input.root,
             env: appTokenEnv(input.token),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -1350,6 +1408,18 @@ export async function openImplementationPullRequest(input) {
         const readBody = typeof read.body === 'string' ? read.body : '';
         if (CLOSING_KEYWORD.test(readBody)) {
             fail('the created implementation pull request read back with a GitHub issue-closing keyword');
+        }
+        if (Array.isArray(read.labels) &&
+            !read.labels.some((label) => typeof label === 'object' &&
+                label !== null &&
+                label.name === input.config.labels.changeApplying)) {
+            fail(`the implementation pull request is missing the "${input.config.labels.changeApplying}" label`);
+        }
+        if (isRecord(read.author) && typeof read.author.login === 'string') {
+            const identity = await readIdentity(input.root);
+            if (identity !== undefined && !isAppLogin(read.author.login, identity.appLogin)) {
+                fail(`the implementation pull request was not authored by the app ${identity.appLogin}; refusing the foreign resource`);
+            }
         }
         for (const issue of issues) {
             const exactRef = readBody
@@ -1540,6 +1610,8 @@ export async function openImplementationPullRequest(input) {
         pullRequestBody,
         '--label',
         input.config.labels.automation,
+        '--label',
+        input.config.labels.changeApplying,
     ], {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -1745,7 +1817,42 @@ async function confirmArchiveHead(input) {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (!receipt.ok) {
-        return { ok: false, reason: `the archive-time receipt check refused: ${receipt.reason}` };
+        // Directly introduced and revised implementation plans obtain their first
+        // adoption receipt at H1 through the workflows Host; only the live owner
+        // review on the presented H1 and its checks are supplied, never a digest.
+        const issued = await input.receipts.issue({
+            workspace: input.root,
+            change: input.change,
+            presentation: {
+                headSha: input.h1,
+                presentedAt: presentation.presentedAt,
+            },
+            reviews,
+            checks: input.checks ?? [],
+            ownerLogin: identity.ownerLogin,
+            appLogin: identity.appLogin,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (!issued.ok) {
+            return {
+                ok: false,
+                reason: `the archive-time receipt check refused: ${receipt.reason}; adoption issuance refused: ${issued.reason}`,
+            };
+        }
+        await appendJournalEntry(input.root, {
+            kind: 'archive',
+            key: `adoption/${input.change}/${input.h1}`,
+            phase: 'confirmed',
+            change: input.change,
+            data: {
+                head: input.h1,
+                digest: issued.digest,
+                kind: issued.kind,
+                source: 'issued-at-h1',
+                runId: input.runId,
+            },
+        });
+        return { ok: true, head: input.h1, issued: true };
     }
     return { ok: true, head: input.h1 };
 }

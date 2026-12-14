@@ -1,6 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
+import { type IssueDiscussionComment } from './proposal.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -215,6 +216,8 @@ export declare function startDirectImplementation(input: DirectImplementationInp
     readonly change?: string;
     readonly issues?: readonly number[];
     readonly events?: Readonly<Record<string, string>>;
+    readonly branch?: string;
+    readonly discussions?: Readonly<Record<string, readonly IssueDiscussionComment[]>>;
 }>;
 /** The successive groups of at most `cap` lanes one wide change dispatches. */
 export declare function laneGroups(lanes: readonly string[], cap?: number): string[][];
@@ -367,6 +370,12 @@ export interface ArchiveIo {
     readonly now?: number;
     /** The live clock every pre-write lock check reads; never the pinned `now`. */
     readonly clock?: Clock;
+    /** Required checks on H1 for an adoption issuance when verification is missing. */
+    readonly checks?: readonly {
+        readonly name: string;
+        readonly status: string;
+        readonly conclusion: string | null;
+    }[];
     readonly signal?: AbortSignal;
 }
 /**

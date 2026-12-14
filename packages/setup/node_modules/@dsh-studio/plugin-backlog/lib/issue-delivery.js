@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readIssueSessionMarker } from './publisher.js';
+import { publishStageReport, readIssueSessionMarker, transitionIssueLabels } from './publisher.js';
 import { listAllTasks, registryIdOf } from './schedule.js';
-import { acquireIssueDispatch, appendJournalEntry, bindIssueTask, readIssueBinding, reconcileExpiration, recordIssueSession, releaseIssueDispatch, reserveIssueBinding, suspendIssueBinding, updateIssueBinding, } from './state.js';
+import { acquireIssueDispatch, appendJournalEntry, bindIssueTask, issueBindingFile, listIssueBindings, readIssueBinding, reconcileExpiration, recordIssueSession, releaseIssueDispatch, reserveIssueBinding, suspendIssueBinding, updateIssueBinding, withStateLock, } from './state.js';
 /**
  * Persistent issue sessions: one dedicated `new_once` task per participating
  * issue, one local binding authoritative over the public routing marker, and
@@ -40,7 +40,7 @@ function isActive(task) {
  * reconciles the recorded task, or an interrupted task carrying the issue
  * marker, instead of creating another conversation.
  */
-export async function ensureIssueTask(input) {
+async function ensureIssueTaskLocked(input) {
     const reservation = await reserveIssueBinding({
         root: input.root,
         repository: input.repository,
@@ -110,6 +110,13 @@ export async function ensureIssueTask(input) {
         binding = await recordIssueSession(input.root, input.issue, created.sessionId, input.now);
     }
     return { binding, taskId: created.id, created: true };
+}
+/**
+ * Serialize one issue's reservation, task creation, and binding reconciliation
+ * across concurrent selectors so one issue never creates two conversations.
+ */
+export async function ensureIssueTask(input) {
+    return withStateLock(`${issueBindingFile(input.root, input.issue)}.task`, () => ensureIssueTaskLocked(input), { staleMs: 30_000 });
 }
 /** Verify a public routing hint against the authoritative local binding. */
 export function verifyIssueSessionMarker(input) {
@@ -453,4 +460,81 @@ export async function assignSharedChange(input) {
         })));
     }
     return updated;
+}
+/**
+ * Publish the sanitized exploration report, confirm its marker, and only then
+ * replace the `openspec-explore` request with `openspec-explore-done`. The
+ * report is reconciled idempotently, so a retry after either step never posts a
+ * duplicate or charges the discovery publication budget.
+ */
+export async function completeExploreRequest(input) {
+    const body = input.body.includes(`@${input.ownerLogin}`)
+        ? input.body
+        : `@${input.ownerLogin} ${input.body}`;
+    const report = await publishStageReport({
+        root: input.root,
+        issue: input.issue,
+        stage: 'explore',
+        event: input.event,
+        ownerLogin: input.ownerLogin,
+        body,
+        token: input.token,
+        gh: input.gh,
+        ...(input.identity === undefined ? {} : { identity: input.identity }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    await recordIssueStage({
+        root: input.root,
+        issue: input.issue,
+        stage: 'explore',
+        event: input.event,
+        status: 'completed',
+        report: report.marker,
+        ...(input.now === undefined ? {} : { now: input.now }),
+    }).catch(() => undefined);
+    const labels = await transitionIssueLabels({
+        root: input.root,
+        issue: input.issue,
+        add: [input.config.labels.exploreDone],
+        remove: [input.config.labels.explore],
+        token: input.token,
+        gh: input.gh,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    return {
+        report: { action: report.action, marker: report.marker },
+        labels: { action: labels.action, labels: labels.labels },
+    };
+}
+/**
+ * Deliver one shared decision to every issue bound to the shared change.
+ * Each issue keeps its own session and history; the coordinator recorded on
+ * every binding survives a restart, and a replay of the same event is
+ * idempotent per issue.
+ */
+export async function deliverSharedDecision(input) {
+    const bindings = (await listIssueBindings(input.root))
+        .filter((binding) => binding.change === input.change &&
+        binding.repository === input.repository &&
+        binding.status !== 'suspended')
+        .sort((left, right) => left.issue - right.issue);
+    if (bindings.length === 0) {
+        throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`);
+    }
+    const results = [];
+    for (const binding of bindings) {
+        const result = await deliverIssueWork({
+            root: input.root,
+            repository: input.repository,
+            issue: binding.issue,
+            stage: input.stage,
+            event: input.event,
+            prompt: input.promptForIssue(binding),
+            session: input.session,
+            ...(input.now === undefined ? {} : { now: input.now }),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        results.push({ issue: binding.issue, coordinator: binding.coordinator, result });
+    }
+    return results;
 }

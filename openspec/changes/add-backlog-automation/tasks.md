@@ -173,7 +173,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 11. Issue requests, persistent sessions, and proposals — `packages/plugin-backlog/src/host/config.ts`, `packages/plugin-backlog/src/host/preflight.ts`, `packages/plugin-backlog/src/host/schedule.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/src/host/proposal.ts`
 
-- [ ] 11.1 Implement the nine configurable labels in `config.ts` and `preflight.ts`, and the request and
+- [x] 11.1 Implement the nine configurable labels in `config.ts` and `preflight.ts`, and the request and
       transition rules in `proposal.ts` and `publisher.ts`. Recognize `openspec-explore`,
       `openspec-propose`, and `openspec-apply` only from authenticated owner label events. Maintain
       `openspec-explore-done`, `openspec-propose-done`, `openspec-apply-ready`, `openspec-apply-done`,
@@ -183,7 +183,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `proposal.test.ts`, and `publisher.test.ts` cover foreign events, status-only labels, simultaneous
       requests, replay versus reapplication, preserved unrelated labels, missing prerequisites, and recovery
       after each interrupted replacement.
-- [ ] 11.2 Implement the unique repository, issue, task, and session binding in `schedule.ts`. Reserve the
+- [x] 11.2 Implement the unique repository, issue, task, and session binding in `schedule.ts`. Reserve the
       issue before creating its dedicated `new_once` task in the automation checkout, record the first
       delivery's session before accepting further work, and queue subsequent deliveries by stable stage and
       event or revision identity. Keep registry tasks on `new` under separate ownership; verify
@@ -197,7 +197,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       evidence; verify `publisher.test.ts` and `schedule.test.ts` reject copied, malformed, conflicting, and
       unverifiable markers without redirecting delivery, retain the original binding, and reject identifiers,
       transcripts, private paths, and credentials from every other public publication.
-- [ ] 11.4 Implement issue exploration in `schedule.ts` and `publisher.ts`. Deliver `openspec-explore` with
+- [x] 11.4 Implement issue exploration in `schedule.ts` and `publisher.ts`. Deliver `openspec-explore` with
       the issue URL to its persistent session, read the issue, discussion, and repository context, and publish
       a sanitized app-authored comment mentioning the owner with findings, evidence, possible approaches, and
       outstanding questions. Record the intent and verify the issue, author, and report marker before
@@ -210,7 +210,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `proposal.test.ts` and `schedule.test.ts` cover restart with the same coordinator, one branch and pull
       request per applicable stage, issue-specific context and links, one responsible session per remark,
       and deferred or incompatible issues remaining outside unauthorized implementation.
-- [ ] 11.6 Implement explicit and nightly proposal selection and publication in `proposal.ts`. Remove the
+- [x] 11.6 Implement explicit and nightly proposal selection and publication in `proposal.ts`. Remove the
       proposal selection and publication cap while retaining nightly `approved for work`, the existing
       triage and ownership exclusions, and durable explicit-stage precedence. Deliver `openspec-propose`
       with each issue URL, read all comments including exploration reports, and prepare the complete dated
@@ -230,14 +230,14 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       boundaries without an owner-credential fallback; verify `github-app.test.ts` and `monitor.test.ts`
       reproduce the #55 author-filter regression and reject unrelated apps, similarly named users, forks,
       mismatched identifiers, unexpected branches, and labels without ownership evidence.
-- [ ] 12.2 Implement complete polling and reconciliation in `monitor.ts` through the Host GitHub operations
+- [x] 12.2 Implement complete polling and reconciliation in `monitor.ts` through the Host GitHub operations
       in `github.ts`. Use the single registry monitor with its configurable 30-minute default and reconcile
       issue events, discussion, changes, linked pull requests, pending writes, reviews, threads, checks,
       conflicts, and tracked merges or closures before acting. Enumerate every relevant page and stop the
       affected decision on incomplete evidence; verify `monitor.test.ts` covers later pages, interrupted
       reads, previously tracked closed or merged pull requests, restart, and reconciliation shared with
       nightly selection without additional polling services.
-- [ ] 12.3 Replace the newest-remark timestamp in `monitor.ts` with per-event GitHub identity and revision
+- [x] 12.3 Replace the newest-remark timestamp in `monitor.ts` with per-event GitHub identity and revision
       tracking for owner conversation comments, inline comments and replies, submitted review bodies, and
       review states. Route each outstanding remark once to the responsible original issue session, confirm
       the app's reply in the corresponding thread or identifiable pull-request discussion before recording
@@ -253,7 +253,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `monitor.test.ts` covers dismissed, missing, superseded, stale, and pre-presentation reviews, failed
       merge, interrupted readiness updates, no fallback to older approval, and explicit apply waits alongside
       eligible nightly-only proposals.
-- [ ] 12.5 Implement the implementation monitor's single-approval decision in `monitor.ts` and `approval.ts`.
+- [x] 12.5 Implement the implementation monitor's single-approval decision in `monitor.ts` and `approval.ts`.
       Preserve the H1 presentation and accepted review throughout the archive cycle, reconcile a recorded
       H2 before ordinary new-head presentation, and wait for green required checks on the verified
       archive-only successor. Immediately before merging, verify the open app-owned pull request, live H1
@@ -262,7 +262,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       verify `monitor.test.ts` covers revoked approval, unexpected successors, pending or failed checks,
       incompatible protection, uncertain merge results, partial label updates, and no H2 approval request
       or premature issue closure.
-- [ ] 12.6 Implement conflict handling and incident escalation in `monitor.ts` and `github.ts`. Merge the
+- [x] 12.6 Implement conflict handling and incident escalation in `monitor.ts` and `github.ts`. Merge the
       base with a normal merge commit and push, repeat affected validation and reviews, and require fresh
       presentation after changed work. Identify distinct CI attempts by the applicable head, workflow run
       identity, and run attempt, counting consecutive completed failures independently of polling frequency

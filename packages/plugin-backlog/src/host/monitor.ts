@@ -1149,10 +1149,16 @@ async function readEntry(
   if (split !== undefined) {
     const receipts = deps.receipts()
     if (receipts !== undefined) {
+      // The archive-only H2 inherits its H1 adoption evidence; the archived
+      // tree no longer carries the active plan to sign.
+      const receiptCommit =
+        monitor?.archive !== undefined && pullRequest.headRefOid === monitor.archive.h2
+          ? monitor.archive.h1
+          : pullRequest.headRefOid
       const verified = await receipts.verify({
         workspace: root,
         change: split.change,
-        commit: pullRequest.headRefOid,
+        commit: receiptCommit,
         ...(signal === undefined ? {} : { signal }),
       })
       receipt = verified.ok
