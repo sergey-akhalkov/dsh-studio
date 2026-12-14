@@ -980,8 +980,12 @@ export interface PublishInput {
     readonly root: string
     readonly occurrence?: string
     readonly runId?: string
+    /** Caller-supplied logical run identity, kept separate from the session-id cap key. */
+    readonly logicalRunId?: string
     readonly rule: string
   }) => Promise<void> | void
+  /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
+  readonly logicalRunId?: string
 }
 
 export interface PublishResult {
@@ -1735,6 +1739,7 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
       root: input.root,
       ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
       ...(input.runId === undefined ? {} : { runId: input.runId }),
+      ...(input.logicalRunId === undefined ? {} : { logicalRunId: input.logicalRunId }),
       rule: sanitized.rule,
     })
     throw new PublicationRejectedError(sanitized.rule)
@@ -1905,6 +1910,7 @@ export interface PublishToolDeps {
     readonly root: string
     readonly occurrence?: string
     readonly runId?: string
+    readonly logicalRunId?: string
     readonly rule: string
   }) => Promise<void> | void
 }
@@ -2003,9 +2009,11 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         : undefined
       // The Host session is the run when there is one: a caller-supplied id
       // would otherwise open a fresh cap for every finding of the same run.
-      const runId =
-        sessionRunId(exec) ??
-        (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined)
+      const logicalRunId =
+        typeof record.runId === 'string' && record.runId.trim() !== ''
+          ? record.runId.trim()
+          : undefined
+      const runId = sessionRunId(exec) ?? logicalRunId
       const jobId = typeof record.job === 'string' ? record.job : ''
       const title = typeof record.title === 'string' ? record.title : ''
       const body = typeof record.body === 'string' ? record.body : ''
@@ -2037,6 +2045,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         ...(labels === undefined ? {} : { labels }),
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
+        ...(logicalRunId === undefined ? {} : { logicalRunId }),
         ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
         token,
         gh: deps.gh,
@@ -2046,8 +2055,8 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
           : {
               authorizeOperation: (operationInput) =>
                 deps.authorizeOperation?.(operationInput, exec),
-              ...(deps.onRejected === undefined ? {} : { onRejected: deps.onRejected }),
             }),
+        ...(deps.onRejected === undefined ? {} : { onRejected: deps.onRejected }),
       })
     },
   }

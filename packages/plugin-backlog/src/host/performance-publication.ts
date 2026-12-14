@@ -200,24 +200,40 @@ async function locateFrozenIntent(
  * Other jobs pass through untouched. The check reads only the private journal,
  * before any token or GitHub call, and returns one reason string on refusal.
  */
-function performanceDraftLabelRefusal(input: PerformancePublishGuardInput): string | undefined {
-  const conflict = performanceLabelConflict(input.config)
+/** Whether draft labels can be published by the enabled performance job under this config. */
+export function performanceDraftLabelsConflict(
+  config: BacklogConfig,
+  rawLabels: readonly string[],
+): string | undefined {
+  const conflict = performanceLabelConflict(config)
   if (conflict !== undefined) return conflict
-  const labels = input.labels ?? []
-  if (!labels.includes(PERFORMANCE_LABEL)) {
-    const variant = labels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL)
+  if (rawLabels.some((label) => label.trim() === '' || label !== label.trim())) {
+    return 'draft labels must be non-empty trimmed strings'
+  }
+  if (!rawLabels.includes(PERFORMANCE_LABEL)) {
+    const variant = rawLabels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL)
     return variant
       ? `rename the draft label "${PERFORMANCE_LABEL}" to the exact lower-case "${PERFORMANCE_LABEL}" required by the publisher`
       : `a performance publication requires the "${PERFORMANCE_LABEL}" draft label`
   }
+  if (
+    rawLabels.filter((label) => label.toLowerCase() === PERFORMANCE_LABEL).length !== 1 ||
+    rawLabels.filter((label) => label === PERFORMANCE_LABEL).length !== 1
+  ) {
+    return `the "${PERFORMANCE_LABEL}" draft label must appear once in its exact lower-case form`
+  }
   for (const key of ['approval', 'explore', 'propose', 'apply'] as const) {
-    const ownerLabel = input.config.labels[key].trim().toLowerCase()
-    const offending = labels.find((label) => label.trim().toLowerCase() === ownerLabel)
+    const ownerLabel = config.labels[key].trim().toLowerCase()
+    const offending = rawLabels.find((label) => label.trim().toLowerCase() === ownerLabel)
     if (offending !== undefined) {
       return `draft labels must not include the owner label "${offending}" from labels.${key}`
     }
   }
   return undefined
+}
+
+function performanceDraftLabelRefusal(input: PerformancePublishGuardInput): string | undefined {
+  return performanceDraftLabelsConflict(input.config, input.labels ?? [])
 }
 
 export async function performancePublishGuard(

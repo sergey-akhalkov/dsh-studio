@@ -452,12 +452,18 @@ export function apply(ctx: Context): void {
       },
       onRejected: async (rejected) => {
         if (rejected.jobId !== PERFORMANCE_JOB) return
-        await recordPerformanceRejection({
+        const logicalRunId = rejected.logicalRunId ?? rejected.runId
+        const recorded = await recordPerformanceRejection({
           checkoutPath: rejected.root,
           ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
-          ...(rejected.runId === undefined ? {} : { runId: rejected.runId }),
+          ...(logicalRunId === undefined ? {} : { runId: logicalRunId }),
           reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
         })
+        if (!recorded.ok) {
+          throw new Error(
+            `backlog publish: the sanitizer rejected the draft (${rejected.rule}) and the performance window rejection could not be recorded (${recorded.remedy}); nothing was sent`,
+          )
+        }
       },
     }),
     buildPerformanceEvidenceTool({
@@ -473,9 +479,10 @@ export function apply(ctx: Context): void {
         const records = await readPerformanceWindowRecords(root)
         return [
           ...new Set(
-            records.flatMap((record) =>
-              record.owner?.sessionId === undefined ? [] : [record.owner.sessionId],
-            ),
+            records.flatMap((record) => [
+              ...(record.researchSessions ?? []),
+              ...(record.owner?.sessionId === undefined ? [] : [record.owner.sessionId]),
+            ]),
           ),
         ]
       },

@@ -46,6 +46,10 @@ export interface PerformanceWindowRecord {
     readonly updatedAt?: string;
     /** Private sanitizer or draft rejection; the associated selection stays frozen. */
     readonly rejection?: string;
+    /** Research sessions of every claim attempt, retained across lease handoff and completion. */
+    readonly researchSessions?: readonly string[];
+    /** Recurrence grid that owned this window when it was claimed or marked. */
+    readonly schedule?: Recurrence;
 }
 /** How the run relates to its scheduled recurrence. */
 export type DerivationStatus = 'first' | 'resume' | 'next' | 'replay' | 'ambiguous' | 'not-due';
@@ -96,6 +100,8 @@ export interface PerformanceObservation {
     readonly lossClass: string;
     readonly mechanism: string;
     readonly source: SourceName;
+    /** Native unit of percentiles/durations; only `ms` participates in latency ranking. */
+    readonly unit?: 'ms' | 'tokens' | 'calls' | string;
     readonly durations: readonly number[];
     /** Full-distribution percentiles when the source provides aggregates only. */
     readonly percentiles?: Percentiles;
@@ -425,8 +431,8 @@ export interface FrozenPublicationIntent {
     readonly bodyDigest: string;
     readonly metadataDigest: string;
     /** Safe verified draft stored atomically with freeze so a fresh session can replay it. */
-    readonly body?: string;
-    readonly labels?: readonly string[];
+    readonly body: string;
+    readonly labels: readonly string[];
 }
 /** The `performance_window` Host tool actions. */
 export declare const WINDOW_ACTIONS: readonly ["claim", "freeze", "complete", "recover", "read"];

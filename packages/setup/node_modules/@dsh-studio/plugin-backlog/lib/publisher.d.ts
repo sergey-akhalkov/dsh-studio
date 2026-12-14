@@ -144,8 +144,12 @@ export interface PublishInput {
         readonly root: string;
         readonly occurrence?: string;
         readonly runId?: string;
+        /** Caller-supplied logical run identity, kept separate from the session-id cap key. */
+        readonly logicalRunId?: string;
         readonly rule: string;
     }) => Promise<void> | void;
+    /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
+    readonly logicalRunId?: string;
 }
 export interface PublishResult {
     readonly action: 'created' | 'commented' | 'reopened' | 'unchanged' | 'capped';
@@ -192,6 +196,7 @@ export interface PublishToolDeps {
         readonly root: string;
         readonly occurrence?: string;
         readonly runId?: string;
+        readonly logicalRunId?: string;
         readonly rule: string;
     }) => Promise<void> | void;
 }
