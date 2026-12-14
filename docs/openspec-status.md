@@ -1637,3 +1637,18 @@ session text, and was filed as issue 58 rather than patched, because the publish
 are leased to another session. Two task-review rounds returned P0 in every automation section they
 covered — 2, 3, 4, 5 and 8 — which is the state-reconstruction-by-inference class already recorded in
 issue 55, not a set of unrelated bugs.
+The parallel pass closed with the release condition met. On `f054f6b78` the full gate is green:
+`pnpm validate` exits zero with typecheck, lint, build, 333 test files and 7 151 passing tests,
+962 matching generated files and a clean `validate:repo` over 2 264 files; `validate:composition`
+composes the setup on DSH 0.2.2-rc.2 and `validate:installer` enables it there. Both validators exit
+zero, so the only part of the release left is the version bump, tag and push, which the release owner
+holds while `v7.0.0-rc1` stays published.
+
+What the night produced: issues 58, 59 and 60 closed with red-evidence fixes; section 2 of the issue
+publisher at `PASS`; the shared journal from task 16.1 implemented and then hardened after its own
+review (ownership keyed by the job and run pair, the lock re-read after a slow Git call, expired state
+reconciled before new ownership, a review id bound to its assignment and revision); the implementation
+job adopted that journal so a lost lock, an old PASS without coverage, an unavailable review service
+and a refused receipt all stop publication; the retro publisher saves its validated plan before every
+repeated external check. Remaining and recorded: issue 62 (seven P0 in the dependency Host tool),
+two `implementation.ts` paths that still read the lock by run id alone, and the two P1 in issue 61.
