@@ -951,7 +951,7 @@ describe('bottleneck owner rule', () => {
     expect(harness.steers).toHaveLength(0)
   })
 
-  it('accepts a confirmed decision from a keyless old receipt at the close', async () => {
+  it('refuses a keyless answered receipt at the close and accepts a fresh keyed checkpoint', async () => {
     const harness = await create({ availableTools: ['subagent'] })
     harness.turnStart()
     const callId = harness.toolCall('ask_user_question', {
@@ -961,10 +961,11 @@ describe('bottleneck owner rule', () => {
       callId,
       JSON.stringify({ answers: [{ id: 'guard-missing', selected: ['a'] }] }),
     )
-    await harness.checkpoint({
+    const args = {
       ...plan({ owner: 'lead', action: 'user_decision' }),
       decisions: [{ id: 'guard-missing', askCallId: callId, kind: 'answered', option: 'a' }],
-    })
+    }
+    await harness.checkpoint(args)
     // An older plugin wrote the receipt without the full-identity key list; its
     // digest covers only the confirmed record fields. Rebuild that old shape and
     // let the last successful result return the matching digest.
@@ -993,7 +994,71 @@ describe('bottleneck owner rule', () => {
       `Decision digest ${digest}; call ${checkpointCallId}. Format 2.`,
     )
     await harness.turnStopping()
-    expect(harness.steers).toHaveLength(0)
+    expect(harness.steers).toHaveLength(1)
+    expect(noticeText(harness.steers[0] as never)).toContain('amended work_checkpoint')
+    // A fresh checkpoint carrying the full observed answer pair clears the close.
+    await harness.checkpoint(args)
+    await harness.turnStopping()
+    expect(harness.steers).toHaveLength(1)
+  })
+
+  it('refuses keyed answered receipts without the exact observed answer pair', async () => {
+    for (const variant of ['missing', 'wrong'] as const) {
+      const harness = await create({ availableTools: ['subagent'] })
+      harness.turnStart()
+      const callId = harness.toolCall('ask_user_question', {
+        questions: [{ id: 'guard-missing', question: 'which route?', options: [{ label: 'a' }] }],
+      })
+      harness.toolResult(
+        callId,
+        JSON.stringify({ answers: [{ id: 'guard-missing', selected: ['a'] }] }),
+      )
+      await harness.checkpoint({
+        ...plan({ owner: 'lead', action: 'user_decision' }),
+        decisions: [{ id: 'guard-missing', askCallId: callId, kind: 'answered', option: 'a' }],
+      })
+      const record = await harness.readRecord()
+      const keys = record.decisionKeys as Array<Record<string, unknown>>
+      const key = keys[0] as Record<string, unknown>
+      const decisionKeys = [
+        variant === 'missing'
+          ? { id: key.id, askCallId: key.askCallId }
+          : {
+              id: key.id,
+              askCallId: key.askCallId,
+              answerSeq: 999_999,
+              answerDigest: '0'.repeat(32),
+            },
+      ]
+      const digest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: record.checkpoint,
+            revision: record.revision,
+            decisions: record.decisions,
+            decisionKeys,
+          }),
+        )
+        .digest('hex')
+      const checkpointCallId = String(record.callId)
+      const receipt = {
+        version: 2,
+        checkpoint: record.checkpoint,
+        callId: checkpointCallId,
+        revision: record.revision,
+        decisions: record.decisions,
+        decisionKeys,
+        digest,
+      }
+      await writeFile(harness.recordPath(), `${JSON.stringify(receipt, null, 2)}\n`, 'utf8')
+      harness.toolResult(
+        checkpointCallId,
+        `Decision digest ${digest}; call ${checkpointCallId}. Format 2.`,
+      )
+      await harness.turnStopping()
+      expect(harness.steers, variant).toHaveLength(1)
+      expect(noticeText(harness.steers[0] as never)).toContain('amended work_checkpoint')
+    }
   })
 
   it('does not accept a worker start for a worker-owned user_decision', async () => {

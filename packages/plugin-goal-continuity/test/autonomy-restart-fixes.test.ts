@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -1228,5 +1228,90 @@ describe('durable restart holds', () => {
       expect(Object.keys(entry).sort()).toEqual(['at', 'text'])
       expect(String(entry.text).length).toBeLessThanOrEqual(300)
     }
+  })
+})
+
+describe('restart-table closeout characterization', () => {
+  it('does not let a goal-less Stop block a later manual goal', async () => {
+    const harness = createHarness()
+    turnStart(harness, 1)
+    directMessageText(harness, 'one-off task')
+    turnEnd(harness, USER_ABORT, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(exists(harness, 'stop-marker.json')).toBe(false)
+    expect(exists(harness, 'withholding.json')).toBe(false)
+    expect(readState(harness, 'known-clear.json')).toMatchObject({ version: 1 })
+
+    const created = harness.goals.create(harness.agent, { objective: 'Manual goal' })
+    expect(created.objective).toBe('Manual goal')
+    expect(readState(harness, 'known-clear.json')).toMatchObject({ version: 1 })
+    harness.goals.disarm(harness.agent)
+    turnStart(harness, 2)
+    directMessageText(harness, 'continue the manual goal')
+    goalMessage(harness, created, 1)
+    checkpointCall(harness, CONTINUE_PLAN, { turn: 2 })
+    turnEnd(harness, { kind: 'completed' }, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(1)
+    expect(exists(harness, 'withholding.json')).toBe(false)
+  })
+
+  it('keeps an adoption checkpoint in the canonical workspace across a cwd change and restart', async () => {
+    const canonical = mkdtempSync(join(tmpdir(), 'dsh-goal-canonical-'))
+    const elsewhere = mkdtempSync(join(tmpdir(), 'dsh-goal-elsewhere-'))
+    const restartedIn = mkdtempSync(join(tmpdir(), 'dsh-goal-restarted-'))
+    try {
+      const first = createHarness({
+        workspace: canonical,
+        header: { cwd: canonical },
+        workingDirectory: { get: () => elsewhere },
+      })
+      await first.flush()
+      turnStart(first, 1)
+      directMessageText(first, 'Ship the migration.')
+      checkpointCall(first, CONTINUE_PLAN, { turn: 1 })
+      turnEnd(first, { kind: 'completed' }, 1)
+      first.emitStatus('idle')
+      await first.flush()
+      expect(countCalls(first, 'create')).toBe(1)
+      const goal = first.goals.goal
+      if (goal === undefined) throw new Error('test goal missing')
+      const canonicalState = goalContinuityStateDirectory(canonical, first.session.id)
+      expect(existsSync(join(canonicalState, 'known-clear.json'))).toBe(true)
+
+      const second = createHarness({
+        workspace: restartedIn,
+        sessionId: first.session.id,
+        header: { cwd: canonical },
+        workingDirectory: { get: () => restartedIn },
+        restart: true,
+        events: [...first.session.snapshotEvents()],
+        config: { resumeAfterRestart: 'unattended', watchdogSeconds: 0, watchdogGraceSeconds: 0 },
+        initialGoal: { ...goal, activation: 'disarmed' },
+      })
+      await settle(second)
+      expect(countCalls(second, 'resume')).toBe(1)
+      expect(existsSync(join(canonicalState, 'known-clear.json'))).toBe(true)
+      expect(
+        existsSync(
+          join(goalContinuityStateDirectory(restartedIn, first.session.id), 'known-clear.json'),
+        ),
+      ).toBe(false)
+    } finally {
+      rmSync(canonical, { recursive: true, force: true })
+      rmSync(elsewhere, { recursive: true, force: true })
+      rmSync(restartedIn, { recursive: true, force: true })
+    }
+  })
+
+  it('does not release a user_decision hold on a direct message naming the decision with a release verb', async () => {
+    const harness = withDecisionHold('pick-colour')
+    directMessageText(harness, 'Please release the pick-colour decision now.')
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(readState(harness, 'withholding.json').reason).toBe('user_decision')
+    expect(countCalls(harness, 'resume')).toBe(0)
   })
 })

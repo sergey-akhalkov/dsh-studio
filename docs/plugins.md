@@ -487,9 +487,10 @@ question; `action` is a required description and never widens the authorization;
 exactly the dispatched `questions[0].question`; and `option` is exactly the recommended option
 label. The option `description` is bound too when the entry sets it, so a changed description no
 longer matches the old grant. Matching compares case/whitespace-normalized text; a malformed entry,
-a missing field, a different question or option, or more than one entry matching the same question,
-option, and description authorizes nothing; an entry for a different option is a separate
-authorization. The host re-reads the same entry immediately before confirming an assumption, so
+a missing field, a different question or option, or more than one entry matching the same question
+and option (with any bound description equal) authorizes nothing; an entry for a different option is
+a separate authorization. The host re-reads the same entry immediately before confirming an
+assumption and the close re-checks every saved `assumed` decision live, so
 a withdrawn or changed entry keeps the `pending-decision` withholding. Prose grants in `AGENTS.md`
 are reviewer context and never authorize a `granted` assumption; migrate each one to a `grants.json`
 entry (the `workspace` resource path is unaffected).
@@ -521,7 +522,12 @@ The same row makes one bounded, read-only review call and delivers the work-chec
   requires the same trust for a model-supplied `assumed` entry, and records the goal epoch with a
   decision written under an active goal. An `answered` entry may record an outstanding first
   amendment in a later turn of the same epoch, while automatic answer merges stay in the turn that
-  received the reply and an already recorded reply is not replayed. The workflows close refuses a
+  received the reply and an already recorded reply is not replayed. An `answered` receipt covers
+  its question only with the full ask/question key and the observed `answerSeq`/`answerDigest`
+  pair; a keyless or partial receipt needs a fresh checkpoint, while the pre-v2 keyless path remains
+  only for `assumed` decisions. A changed answer during deferred rollback cleanup leaves the
+  previous confirmed record and journal valid; the new answer stays uncovered until a new
+  checkpoint. The workflows close refuses a
   checkpoint whose answer was revoked; a revoked or epoch-stale answer releases its amendment hold
   with a visible reason, while an ordinary `user_decision` plan still waits for a current decision. A
   `user_decision` remedy needs one of them, never a dispatched or pending question alone; a

@@ -330,4 +330,68 @@ describe('late decision amendment', () => {
     // A skip can never become a decision: its hold is not silently released.
     expect(withholding(harness)).toBeDefined()
   })
+
+  it('records and releases a custom-only answer as an answered decision', async () => {
+    const harness = createHarness()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const custom = 'Take over only after the test run.'
+    const callId = askCall(harness, QUESTION, {
+      answers: [{ id: 'take-over-main', selected: [], custom }],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const amended = await harness.executeCheckpoint(
+      decisionPlan([{ id: 'take-over-main', askCallId: callId, kind: 'answered', answer: custom }]),
+      { turn: 2 },
+    )
+    expect(amended.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toBeUndefined()
+    expect(countCalls(harness, 'resume')).toBe(1)
+  })
+
+  it('keeps a whitespace-only custom selection skipped and out of the checkpoint', async () => {
+    const harness = createHarness()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, QUESTION, {
+      answers: [{ id: 'take-over-main', selected: [], custom: '   ' }],
+    })
+    await expect(
+      harness.executeCheckpoint(decisionPlan([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/skipped/u)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toBeDefined()
+  })
+
+  it('does not re-demand a revoked answer after a done checkpoint without a bottleneck', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const amended = await harness.executeCheckpoint(decisionPlan([decision(callId)]), { turn: 2 })
+    expect(amended.text).toContain('decisions: 1')
+    directMessageText(harness, 'Withdraw that answer and wait.')
+    const done = await harness.executeCheckpoint(
+      { outcome: 'done', verified: ['finished'], next: 'report' },
+      { turn: 2 },
+    )
+    expect(done.text).toContain('done')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'done' })
+    expect(JSON.stringify(withholding(harness))).not.toContain('amended checkpoint')
+  })
 })

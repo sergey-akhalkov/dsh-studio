@@ -621,6 +621,10 @@ describe('assumption resource eligibility', () => {
     )
     // A bound option description revalidates only against the same text.
     await settle([grantFor({ description: 'keeps the fast path' })], ASK, DEFAULT_LABEL, true)
+    // A changed description under the same grant identity refuses, and two
+    // entries matching the same question, option, and description are ambiguous.
+    await settle([grantFor({ description: 'slower but broader' })], ASK, DEFAULT_LABEL, false)
+    await settle([grantFor(), grantFor()], ASK, DEFAULT_LABEL, false)
   })
 
   it('confirms an unchanged grant when an unrelated entry is added during the wait', async () => {
@@ -756,6 +760,47 @@ describe('assumption resource eligibility', () => {
       const gate = await harness.question(ASK)
       // The owner withdraws the grant after the review and before `pending`.
       writeFileSync(grantFile(harness.workspace), '[]\n', 'utf8')
+      harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+      await expect(
+        harness.checkpoint({
+          ...CONTINUE_PLAN,
+          decisions: [
+            {
+              id: 'stand-mode-context',
+              askCallId: gate.callId,
+              kind: 'assumed',
+              option: DEFAULT_LABEL,
+              reversible: true,
+            },
+          ],
+        }),
+      ).rejects.toThrow(
+        /no matching trusted host assumption|no longer authenticated|did not authenticate|persisted question review is missing|ambiguous ask/u,
+      )
+      expect(assumptionExists(harness.workspace, harness.session.id, gate.callId)).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('keeps the withholding when the grant description changes during the wait', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create(
+      { respond: () => operational('granted') },
+      { assumptionPolicy: 'reversible' },
+    )
+    try {
+      writeGrant(harness.workspace)
+      roundTurn(harness)
+      const gate = await harness.question(ASK)
+      const changed = {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: DEFAULT_LABEL,
+        resource: 'stand',
+        description: 'slower but broader',
+        action: 'restore the stand mode after the test',
+      }
+      writeFileSync(grantFile(harness.workspace), `${JSON.stringify([changed])}\n`, 'utf8')
       harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
       await expect(
         harness.checkpoint({

@@ -257,6 +257,14 @@ describe('local autonomy state', () => {
 
     // The exact long id still releases the withholding through a recorded decision.
     turnStart(harness, 2)
+    const longAsk = askCall(
+      harness,
+      {
+        questions: [{ id: longId, question: 'Which route?', options: [{ label: 'the answer' }] }],
+      },
+      { answers: [{ id: longId, selected: ['the answer'] }] },
+      { turn: 2 },
+    )
     checkpointCall(
       harness,
       {
@@ -264,7 +272,7 @@ describe('local autonomy state', () => {
         decisions: [
           {
             id: longId,
-            askCallId: 'ask-long',
+            askCallId: longAsk,
             kind: 'answered',
             option: 'the answer',
           },
@@ -317,12 +325,20 @@ describe('local autonomy state', () => {
     })
     turnStart(harness, 1)
     goalMessage(harness, goal, 1)
+    const longAsk = askCall(
+      harness,
+      {
+        questions: [{ id: longId, question: 'Legacy route?', options: [{ label: 'x' }] }],
+      },
+      { answers: [{ id: longId, selected: ['x'] }] },
+      { turn: 1 },
+    )
     checkpointCall(
       harness,
       {
         ...CONTINUE_CHECKPOINT,
         bottleneck: { ...CONTINUE_CHECKPOINT.bottleneck, id: longId, action: 'user_decision' },
-        decisions: [{ id: longId, askCallId: 'ask-legacy', kind: 'answered', option: 'x' }],
+        decisions: [{ id: longId, askCallId: longAsk, kind: 'answered', option: 'x' }],
       },
       { turn: 1 },
     )
@@ -476,7 +492,7 @@ describe('local autonomy state', () => {
     const beta = askCall(
       harness,
       { questions: [{ id: 'beta', question: 'Beta?' }] },
-      { pending: true },
+      { answers: [{ id: 'beta', selected: ['a'] }] },
       { turn: 2 },
     )
     turnEnd(harness, COMPLETED, 2)
@@ -495,9 +511,15 @@ describe('local autonomy state', () => {
     expect(readRecord(harness, 'withholding.json')).toMatchObject({ subject: 'alpha' })
 
     turnStart(harness, 4)
+    const alpha = askCall(
+      harness,
+      { questions: [{ id: 'alpha', question: 'Alpha?', options: [{ label: 'a' }] }] },
+      { answers: [{ id: 'alpha', selected: ['a'] }] },
+      { turn: 4 },
+    )
     checkpointCall(
       harness,
-      planFor('alpha', [{ id: 'alpha', askCallId: 'ask-alpha', kind: 'answered', option: 'a' }]),
+      planFor('alpha', [{ id: 'alpha', askCallId: alpha, kind: 'answered', option: 'a' }]),
       { turn: 4 },
     )
     turnEnd(harness, COMPLETED, 4)
@@ -610,7 +632,17 @@ describe('local autonomy state', () => {
     }
     turnStart(harness, 1)
     goalMessage(harness, goal, 1)
-    const callId = askCall(harness, ask, { pending: true }, { turn: 1 })
+    const callId = askCall(
+      harness,
+      ask,
+      {
+        answers: [
+          { id: 'first', selected: ['a'] },
+          { id: 'second', selected: ['c'] },
+        ],
+      },
+      { turn: 1 },
+    )
     checkpointCall(
       harness,
       {
@@ -623,7 +655,7 @@ describe('local autonomy state', () => {
     await harness.flush()
     expect(countCalls(harness, 'resume')).toBe(0)
     expect(readRecord(harness, 'withholding.json')).toMatchObject({
-      reason: 'pending-decision',
+      reason: 'user_decision',
     })
 
     turnStart(harness, 2)
@@ -676,7 +708,12 @@ describe('local autonomy state', () => {
     }
     turnStart(harness, 1)
     goalMessage(harness, goal, 1)
-    const first = askCall(harness, ask, { pending: true }, { turn: 1 })
+    const first = askCall(
+      harness,
+      ask,
+      { answers: [{ id: 'first', selected: ['a'] }] },
+      { turn: 1 },
+    )
     const second = askCall(harness, secondAsk, { pending: true }, { turn: 1 })
     checkpointCall(
       harness,
@@ -694,6 +731,7 @@ describe('local autonomy state', () => {
     })
 
     turnStart(harness, 2)
+    lateAnswer(harness, second, JSON.stringify({ answers: [{ id: 'second', selected: ['c'] }] }))
     checkpointCall(
       harness,
       {
