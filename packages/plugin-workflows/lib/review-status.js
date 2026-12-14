@@ -84,6 +84,8 @@ export function forgetDueReviews(previous, change, unit) {
  * never hides a section that grew.
  */
 export function liveReviewCovers(entry, row) {
+    if (entry.expired === true)
+        return false;
     if (entry.change !== row.change)
         return false;
     // A due row names the definition its start command runs, which is the record
@@ -154,6 +156,10 @@ export function uncoveredDueReviews(due, live, settled) {
 }
 /** Most missing checked tasks one summary names; the card's tooltip stays bounded. */
 const MAX_MISSING = 20;
+/** Report-only age after which an executor-less projection is reported expired. */
+export const REVIEW_LIVE_EXPIRY_MS = 5 * 60 * 1000;
+/** Bounded reason an overdue projection is reported expired. */
+const REVIEW_LIVE_EXPIRED_REASON = 'no active executor or admission; the projected review exceeded the liveness bound';
 /** Longest raw checked line a task summary repeats. */
 const MAX_UNPARSED = 40;
 /** Longest unit label kept; the card's one review line stays one line. */
@@ -627,7 +633,8 @@ export function live(workspace, source) {
     const running = [];
     const waiting = [];
     for (const { run, liveness, starting } of source.candidatesFor(workspace)) {
-        if (liveness.state === 'orphaned')
+        const orphaned = liveness.state === 'orphaned';
+        if (orphaned && source.includeExpired !== true)
             continue;
         const change = typeof run.context.name === 'string' ? run.context.name : '';
         if (!CHANGE_NAME.test(change))
@@ -641,6 +648,15 @@ export function live(workspace, source) {
         }) ?? reviewSteps[0];
         const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id);
         if (definition === undefined || step === undefined || stored === undefined)
+            continue;
+        const attemptStartedAt = typeof stored.requestedAt === 'number' && Number.isFinite(stored.requestedAt)
+            ? stored.requestedAt
+            : run.createdAt;
+        const ageMs = source.now !== undefined && Number.isFinite(source.now)
+            ? Math.max(0, source.now - attemptStartedAt)
+            : undefined;
+        const expired = orphaned && ageMs !== undefined && ageMs >= REVIEW_LIVE_EXPIRY_MS;
+        if (orphaned && !expired)
             continue;
         const label = labelOf(workspace, change, run.context);
         const unitKey = unitKeyOf(run.context);
@@ -666,10 +682,12 @@ export function live(workspace, source) {
                 return scopeDigest === undefined ? {} : { scopeDigest };
             })(),
             ...(preview === undefined ? {} : { prompt: sanitizeReviewText(preview) }),
-            state: starting ? 'starting' : liveness.state,
+            state: starting ? 'starting' : orphaned ? 'live' : liveness.state,
             attempt: stored.attempts ?? liveness.attempt ?? 1,
             since: new Date(run.createdAt).toISOString(),
             ...stepDiagnostics(stored, definition),
+            ...(ageMs === undefined ? {} : { ageMs }),
+            ...(expired ? { expired: true, expiryReason: REVIEW_LIVE_EXPIRED_REASON } : {}),
         };
         // A unit can be both running and waited on; the first entry a client picks
         // for that unit must be the running one, never its waiter.

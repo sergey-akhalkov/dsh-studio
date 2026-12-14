@@ -606,6 +606,26 @@ function collapseDotSegments(text: string): string {
 const RELATIVE_ARCHIVE =
   /(?:^|[\s;:=([])(?:\.{1,2}[\\/])*(?:changes[\\/])?archive(?:[\\/]|[<>)}\s;&|]|$)/u
 
+/**
+ * A move whose readable source and destination are both already under
+ * `openspec/changes/archive/` cannot archive an active change.
+ */
+function archiveInternalRename(candidate: string): boolean {
+  try {
+    if (/[;&|<>\r\n]/u.test(candidate)) return false
+    const archivePaths = candidate.match(/openspec[\\/]+changes[\\/]+archive(?:[\\/]|$)/gu)
+    if (archivePaths === null || archivePaths.length < 2) return false
+    if (/openspec[\\/]+changes[\\/]+(?!archive(?:[\\/]|$))[^\\/\s;&|<>()]+/u.test(candidate)) {
+      return false
+    }
+    if (/(?:^|[\s;&|<>()])openspec[\\/]+changes(?=$|[\s;&|<>()])/u.test(candidate)) return false
+    if (RELATIVE_ARCHIVE.test(candidate)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** A crude archive mention for a compound command the ordinary parser cannot read. */
 function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
   // A backtick or backslash line continuation joins two physical lines.
@@ -629,9 +649,10 @@ function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
     collapseDotSegments(spaced),
     collapseDotSegments(spacedPath),
   ].flatMap((value) => [value, value.replace(/[\\/]+/gu, '/')])
-  const moveVerb = /\b(?:git\s+mv|mv|move-item)\b/u
+  const moveVerb = /(?<![\w/\\-])(?:git\s+mv|mv|move-item)(?![\w/\\-])/u
   if (moveVerb.test(merged) || moveVerb.test(spaced)) {
     for (const candidate of candidates) {
+      if (archiveInternalRename(candidate)) continue
       if (/openspec[\\/]+changes[\\/]+archive(?:[\\/]|[<>)}\s;&|,]|$)/u.test(candidate)) {
         return 'move'
       }
@@ -639,7 +660,7 @@ function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
       if (/[\\/]archive[\\/]/u.test(candidate)) return 'move'
     }
   }
-  const invocation = /\bopenspec\b[\s\S]*\barchive\b/u
+  const invocation = /(?<![\w/\\])openspec(?![\w/\\])[\s\S]*?(?<![\w/\\])archive(?![\w/\\])/u
   if (invocation.test(merged) || invocation.test(spaced)) return 'invocation'
   return undefined
 }
@@ -7662,6 +7683,7 @@ export function apply(
       workspace: string,
       runId: string,
     ) => Promise<WorkflowRun | undefined> = authenticatedRunLookup,
+    options: { readonly includeExpired?: boolean } = {},
   ): Promise<{
     readonly live: readonly ReviewLiveEntry[]
     readonly settled: readonly ReviewSettledEntry[]
@@ -7685,6 +7707,8 @@ export function apply(
       previewFor: (runId) => reviewScheduler.previewFor(runId),
       digestFor: (runId) => reviewScheduler.digestFor(runId),
       scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
+      now: journal.time(),
+      ...(options.includeExpired === true ? { includeExpired: true } : {}),
     })
     const live = await enrichLiveReviewDiagnostics(
       workspace,
@@ -7731,6 +7755,7 @@ export function apply(
       workspace: string,
       runId: string,
     ) => Promise<WorkflowRun | undefined> = authenticatedRunLookup,
+    options: { readonly includeExpired?: boolean } = {},
   ): Promise<ReviewFeed> {
     await loadDefinitions(workspace)
     // The persisted rows are the exact pre-restart obligations; only a workspace
@@ -7822,7 +7847,7 @@ export function apply(
         if (!failed) reconciledRestored.add(key)
       }
     }
-    const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun)
+    const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun, options)
     // Only the due rows no run or verdict already covers: an explicit start
     // turns its unit into a live row instead of keeping both. The read stays
     // pure; the obligation ends when its settlement is recorded.
@@ -14249,7 +14274,9 @@ export function apply(
     },
     readAuthenticatedRun: authenticatedRunLookup,
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>
-      liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup),
+      liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
+        includeExpired: true,
+      }),
     cancelReviewFor: async (workspace, session, runId) => {
       const feed = await liveReviewsIn(workspace, [session])
       if (!feed.live.some((entry) => entry.runId === runId && entry.session === session))

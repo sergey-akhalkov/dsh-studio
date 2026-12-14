@@ -612,6 +612,87 @@ The engine SHALL refuse `openspec archive <change>` while a required review or s
 - **WHEN** a compound shell command names no archive invocation or archive move
 - **THEN** the archive gate does not refuse it and the call proceeds
 
+### Requirement: Archive path references are not archive actions
+
+The pre-execute archive gate's fall-back mention scan SHALL read a command as shell words, not as
+path substrings. A token that has a path separator immediately before or after `openspec` or
+`archive` — for example `openspec/changes/archive/<name>`, `openspec/changes/archive-<name>`, or
+`openspec\changes\archive\<name>` — is a path reference, not an `openspec` invocation and not an
+archive move. The scan SHALL NOT refuse an ordinary command whose only archive mention is such a
+path, including `git add`, `git restore`, `git status`, `git diff`, `git log`, `git rm`, and
+`Rename-Item`. A move verb SHALL count only as a shell word, not when it appears inside a path
+token. A move of an active `openspec/changes/<name>` into `openspec/changes/archive/` SHALL remain
+a move mention and SHALL be refused when the strict parser cannot read it. A single command whose
+readable source and destination are both already under `openspec/changes/archive/` SHALL NOT be a
+move mention, because it cannot archive an active change. A move out of the archive, a quoted,
+flagged, wrapped, or evaluated `openspec archive` invocation, an option before the archive
+subcommand, and a compound command that still shows an archive invocation or an active-to-archive
+move SHALL remain refused with the existing "could not be parsed safely" reason. The refusal texts
+and the evidence gate SHALL NOT change.
+
+#### Scenario: An archived path in a VCS command is data
+
+- **WHEN** the model runs `git add -- openspec/changes/archive/<name>`,
+  `git restore --staged -- openspec/changes/<archive-named-change>`,
+  `git status -- openspec/changes/archive/<name>`, or
+  `git log --oneline -- openspec/changes/archive/<name>`
+- **THEN** the archive gate does not refuse the call and the command runs
+
+#### Scenario: A rename wholly inside the archive runs
+
+- **WHEN** the model runs `Rename-Item -Path openspec/changes/archive/<name> -NewName <date>-<name>`,
+  `git mv openspec/changes/archive/<name> openspec/changes/archive/<date>-<name>`, or the equivalent
+  single `mv`/`Move-Item` form with full workspace-relative paths
+- **THEN** the archive gate does not refuse the call, no archive evidence is required, and the
+  rename runs
+
+#### Scenario: A move verb inside a path is not a move
+
+- **WHEN** a non-archive command names an archived path whose file or directory name contains `mv`
+  or `move-item`, such as `git add -- openspec/changes/archive/mv-note.md`
+- **THEN** the scan does not read a move verb and the command runs
+
+#### Scenario: An active change moved into the archive stays gated
+
+- **WHEN** the model runs `git mv openspec/changes/<name> openspec/changes/archive/<date>-<name>`
+  and the required evidence is missing
+- **THEN** the archive is refused with the existing missing-evidence reason, and
+  `git status; git mv openspec/changes/<name> "openspec/changes/archive"` is refused with the
+  existing move "could not be parsed safely" reason
+
+#### Scenario: A wrapped or evaluated invocation stays refused
+
+- **WHEN** the model runs `bash -c "openspec archive <name>"`,
+  `Write-Output "openspec archive <name>"`, `openspec "archive" <name>`, or
+  `openspec --store team archive <name>`
+- **THEN** the call is refused with the existing invocation "could not be parsed safely" reason and
+  the command does not run
+
+#### Scenario: A move out of the archive stays refused
+
+- **WHEN** the model runs `git mv openspec/changes/archive/<name> openspec/changes/<name>` or
+  `mv -t openspec/changes openspec/changes/archive/<name>`
+- **THEN** the call is refused with the existing move "could not be parsed safely" reason and the
+  command does not run
+
+#### Scenario: The message-value data exemption is unchanged
+
+- **WHEN** a `git commit -m`/`--message` or `gh pr create --body` value names an archived path and
+  the word `archive`, as in `git commit -m "openspec/changes/archive/<name>: the gate reads"`
+- **THEN** the value is masked as before and the commit or pull-request command runs
+
+#### Scenario: The readable non-archive OpenSpec exemption is unchanged
+
+- **WHEN** the model runs one readable `openspec validate <name> --strict`,
+  `openspec status --change <name>`, or `openspec instructions archive --change <name>`
+- **THEN** the command is not an archive invocation and runs, exactly as before this change
+
+#### Scenario: A compound command with no archive action proceeds
+
+- **WHEN** a compound shell command contains no word-pair archive invocation and no move of an
+  active change into the archive
+- **THEN** the archive gate does not refuse it and the command proceeds
+
 ### Requirement: Completion receipt
 
 An authenticated completed `change-intake` run and a successful adoption SHALL write a host-authenticated durable receipt at `.dsh/workflows/receipts/<name>.json` binding the change name and the verified spec digest. The receipt SHALL be written atomically, carry an HMAC signature, and MUST NOT be removed by run-history pruning while the change remains active. A receipt MUST NOT be issued from an unsigned or modified run. It MUST NOT be treated as a whole-spec review record.
@@ -4054,6 +4135,25 @@ covering review is `waiting on <runId>`; one with no covering live review is `or
 
 - **WHEN** the live covering review belongs to another session
 - **THEN** it counts as live coverage for the unit and the close treats the unit as waiting, not due
+
+### Requirement: Report-only review liveness expiry
+
+The read-only review-liveness surface SHALL report the projected `ageMs` and SHALL report an
+executor-less (orphaned) projection older than the 5-minute liveness bound as `expired: true` with
+a bounded `expiryReason`. An active scheduler attempt or in-flight admission MUST NOT expire
+regardless of age, and a pending thread-held or checkout-held waiter MUST NOT expire. Expiry SHALL
+be report-only: it MUST NOT change gate authority, obligation settlement, admission, scheduler
+queues, durable runs, or run status, and a read MUST NOT cancel or fence a run.
+
+#### Scenario: Report-only expiry does not change gates or runs
+
+- **WHEN** an orphaned projection is older than the liveness bound
+- **THEN** the live read reports it expired with its bounded age and reason, the stored run stays unchanged, and an expired entry covers no due obligation
+
+#### Scenario: Active attempt or waiter never expires
+
+- **WHEN** an active admitted review attempt or a pending thread-held waiter is older than the liveness bound
+- **THEN** the live read reports its age and does not mark it expired
 
 ### Requirement: Live review coverage for starts
 

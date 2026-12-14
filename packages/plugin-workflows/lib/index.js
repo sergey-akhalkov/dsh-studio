@@ -259,6 +259,30 @@ function collapseDotSegments(text) {
 }
 /** A relative `archive` path token, with `.`/`..`/`changes` prefixes. */
 const RELATIVE_ARCHIVE = /(?:^|[\s;:=([])(?:\.{1,2}[\\/])*(?:changes[\\/])?archive(?:[\\/]|[<>)}\s;&|]|$)/u;
+/**
+ * A move whose readable source and destination are both already under
+ * `openspec/changes/archive/` cannot archive an active change.
+ */
+function archiveInternalRename(candidate) {
+    try {
+        if (/[;&|<>\r\n]/u.test(candidate))
+            return false;
+        const archivePaths = candidate.match(/openspec[\\/]+changes[\\/]+archive(?:[\\/]|$)/gu);
+        if (archivePaths === null || archivePaths.length < 2)
+            return false;
+        if (/openspec[\\/]+changes[\\/]+(?!archive(?:[\\/]|$))[^\\/\s;&|<>()]+/u.test(candidate)) {
+            return false;
+        }
+        if (/(?:^|[\s;&|<>()])openspec[\\/]+changes(?=$|[\s;&|<>()])/u.test(candidate))
+            return false;
+        if (RELATIVE_ARCHIVE.test(candidate))
+            return false;
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 /** A crude archive mention for a compound command the ordinary parser cannot read. */
 function rawArchiveAction(command) {
     // A backtick or backslash line continuation joins two physical lines.
@@ -282,9 +306,11 @@ function rawArchiveAction(command) {
         collapseDotSegments(spaced),
         collapseDotSegments(spacedPath),
     ].flatMap((value) => [value, value.replace(/[\\/]+/gu, '/')]);
-    const moveVerb = /\b(?:git\s+mv|mv|move-item)\b/u;
+    const moveVerb = /(?<![\w/\\-])(?:git\s+mv|mv|move-item)(?![\w/\\-])/u;
     if (moveVerb.test(merged) || moveVerb.test(spaced)) {
         for (const candidate of candidates) {
+            if (archiveInternalRename(candidate))
+                continue;
             if (/openspec[\\/]+changes[\\/]+archive(?:[\\/]|[<>)}\s;&|,]|$)/u.test(candidate)) {
                 return 'move';
             }
@@ -294,7 +320,7 @@ function rawArchiveAction(command) {
                 return 'move';
         }
     }
-    const invocation = /\bopenspec\b[\s\S]*\barchive\b/u;
+    const invocation = /(?<![\w/\\])openspec(?![\w/\\])[\s\S]*?(?<![\w/\\])archive(?![\w/\\])/u;
     if (invocation.test(merged) || invocation.test(spaced))
         return 'invocation';
     return undefined;
@@ -6230,7 +6256,7 @@ export function apply(ctx, config = {}, observers) {
      * The live and settled review facts one workspace's feed and integration
      * readiness share: the same liveness projection and durable records.
      */
-    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup) => {
+    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup, options = {}) => {
         await loadDefinitions(workspace);
         const runs = new Map();
         for (const run of promptRunsByWorkspace.get(workspace) ?? [])
@@ -6253,6 +6279,8 @@ export function apply(ctx, config = {}, observers) {
             previewFor: (runId) => reviewScheduler.previewFor(runId),
             digestFor: (runId) => reviewScheduler.digestFor(runId),
             scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
+            now: journal.time(),
+            ...(options.includeExpired === true ? { includeExpired: true } : {}),
         });
         const live = await enrichLiveReviewDiagnostics(workspace, liveBase, definitions, authenticatedRun);
         const durable = await durableReviewsFor(workspace, definitions);
@@ -6275,7 +6303,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return evaluateIntegrationReadiness({ workspace, change, live, settled: [...newest.values()] });
     };
-    async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup) {
+    async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup, options = {}) {
         await loadDefinitions(workspace);
         // The persisted rows are the exact pre-restart obligations; only a workspace
         // without them falls back to reconstructing from persisted involvement.
@@ -6345,7 +6373,7 @@ export function apply(ctx, config = {}, observers) {
                     reconciledRestored.add(key);
             }
         }
-        const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun);
+        const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun, options);
         // Only the due rows no run or verdict already covers: an explicit start
         // turns its unit into a live row instead of keeping both. The read stays
         // pure; the obligation ends when its settlement is recorded.
@@ -11778,7 +11806,9 @@ export function apply(ctx, config = {}, observers) {
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
         readAuthenticatedRun: authenticatedRunLookup,
-        reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup),
+        reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
+            includeExpired: true,
+        }),
         cancelReviewFor: async (workspace, session, runId) => {
             const feed = await liveReviewsIn(workspace, [session]);
             if (!feed.live.some((entry) => entry.runId === runId && entry.session === session))

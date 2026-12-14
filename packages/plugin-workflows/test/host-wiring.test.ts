@@ -13312,6 +13312,100 @@ const CONDITION_WIRING_DEFINITIONS: readonly unknown[] = [
   },
 ]
 
+describe('archive gate path data', () => {
+  const name = ['archive', 'guard', 'vcs', 'paths'].join('-')
+  const gateHost = async (): Promise<ReturnType<typeof fakeHost>> => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return host
+  }
+  const gate = async (
+    host: ReturnType<typeof fakeHost>,
+    command: string,
+    agentTool = 'pwsh',
+  ): Promise<{ kind?: string; reason?: string; nextCalled: boolean }> => {
+    let nextCalled = false
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'path-data', name: agentTool, arguments: { command } },
+      async () => {
+        nextCalled = true
+        return { kind: 'continue' }
+      },
+    )) as { kind?: string; reason?: string } | undefined
+    return { kind: decision?.kind, reason: decision?.reason, nextCalled }
+  }
+
+  it('allows ordinary VCS commands that name an archived path', async () => {
+    const host = await gateHost()
+    for (const agentTool of ['pwsh', 'bash']) {
+      for (const command of [
+        `git add -- openspec/changes/archive/${name}`,
+        `git restore --staged -- openspec/changes/${name}`,
+        `git status -- openspec/changes/archive/${name}`,
+        `git log --oneline -- openspec/changes/archive/${name}`,
+        `git rm --cached openspec/changes/archive/${name}/proposal.md`,
+        'git add -- openspec/changes/archive/mv-note.md',
+      ]) {
+        const result = await gate(host, command, agentTool)
+        expect(result.kind, `${agentTool}: ${command}`).toBe('continue')
+        expect(result.nextCalled, `${agentTool}: ${command}`).toBe(true)
+      }
+    }
+  })
+
+  it('allows a rename wholly inside the archive without archive evidence', async () => {
+    const host = await gateHost()
+    for (const command of [
+      `Rename-Item -Path openspec/changes/archive/${name} -NewName 2026-12-01-${name}`,
+      `git mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `Move-Item -Path openspec/changes/archive/${name} -Destination openspec/changes/archive/2026-12-01-${name}`,
+    ]) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('continue')
+      expect(result.nextCalled, command).toBe(true)
+    }
+  })
+
+  it('keeps archive invocations and moves gated with the existing reasons', async () => {
+    const host = await gateHost()
+    for (const [command, reason] of [
+      [`git status; openspec archive ${name}`, /the archive command could not be parsed safely/u],
+      [`bash -c "openspec archive ${name}"`, /the archive command could not be parsed safely/u],
+      [
+        `Write-Output "openspec archive ${name}"`,
+        /the archive command could not be parsed safely/u,
+      ],
+      [`openspec "archive" ${name}`, /the archive command could not be parsed safely/u],
+      [
+        `git status; git mv openspec/changes/${name} "openspec/changes/archive"`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `git mv openspec/changes/archive/${name} openspec/changes/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `mv -t openspec/changes openspec/changes/archive/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        'git status -- openspec/changes/archive; git mv docs/a.md docs/b.md',
+        /the archive move could not be parsed safely/u,
+      ],
+    ] as const) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('deny')
+      expect(result.reason, command).toMatch(reason)
+      expect(result.nextCalled, command).toBe(false)
+    }
+  })
+})
+
 describe('turn-close condition wiring', () => {
   async function conditionRows(
     workspace: string,
