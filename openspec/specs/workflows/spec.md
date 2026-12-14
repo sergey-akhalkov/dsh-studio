@@ -1473,10 +1473,17 @@ When `retro` is `own`, the workflow SHALL request `work_checkpoint` at a substan
 verify the lane plan, the bottleneck remedy, and the age rule, and SHALL refuse the close until the
 evidence is present. For a `user_decision` bottleneck the workflow SHALL accept an `answered`
 decision or an `assumed` decision that the checkpoint tool authenticated at write time against the
-session's ask and declared default, with `reversible: true` and `defaultOnPending` enabled; a pending
-ask without an outcome MUST NOT satisfy the remedy. The age rule SHALL escape only on an answer or an
-authenticated assumption, never on a pending question. The `work_checkpoint` tool and record MUST
-remain available, and the legacy checkpoint automation MUST be off.
+session's ask and declared default, with `reversible: true` and `defaultOnPending` enabled. At close
+every saved `assumed` decision MUST be re-checked live through the goal supervisor against the
+current switch, goal epoch, direct-message trust, readable authentic review, and current grant
+eligibility (including a unique matching entry with an unchanged bound description); the write-time
+digest is not sufficient, and a withdrawn, changed, ambiguous, or unreadable grant, epoch, trust, or
+review refuses the close until an amended checkpoint carries a fresh decision. A historical
+`answered` settlement SHALL require the saved receipt's full ask/question key and the observed
+`answerSeq` and `answerDigest` matching the reply event; a keyless or partial saved record is not
+proof. A pending ask without an outcome MUST NOT satisfy the remedy. The age rule SHALL escape only
+on an answer or an authenticated assumption, never on a pending question. The `work_checkpoint` tool
+and record MUST remain available, and the legacy checkpoint automation MUST be off.
 
 #### Scenario: Checkpoint is requested
 
@@ -1491,6 +1498,7 @@ remain available, and the legacy checkpoint automation MUST be off.
 #### Scenario: Assumed decision is verified
 
 - **WHEN** a checkpoint carries an `assumed` decision the tool authenticated with its ask call and declared default
+- **AND** the goal supervisor still confirms its live eligibility at close
 - **THEN** the workflow passes the remedy and does not request a second question
 
 #### Scenario: Answered decision is verified
@@ -1547,7 +1555,13 @@ remain available, and the legacy checkpoint automation MUST be off.
 #### Scenario: Merged assumption is verified at the next close
 
 - **WHEN** the next applicable checkpoint carries the host-merged `assumed` decision
-- **THEN** the workflow accepts the persisted write-time digest and passes the remedy
+- **AND** the goal supervisor's live re-check still confirms the switch, epoch, trust, readable review, and grant
+- **THEN** the workflow accepts the decision and passes the remedy
+
+#### Scenario: Withdrawn grant refuses the close
+
+- **WHEN** an assumed decision's structured grant is withdrawn or changed after the checkpoint write, so the supervisor's live re-check rejects it
+- **THEN** the workflow refuses the close, names the assumption that no longer holds, and requires an amended checkpoint with a fresh decision
 
 #### Scenario: Independent work does not satisfy the remedy
 
