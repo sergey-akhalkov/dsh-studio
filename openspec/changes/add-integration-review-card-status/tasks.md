@@ -11,7 +11,7 @@
 - [x] 2.1 Decode the optional integration unit in `panel.ts`, dropping a malformed unit but keeping the row; verify `panel.test.ts` decodes a valid unit and keeps the row for a malformed field.
 - [x] 2.2 Render the settled integration unit after the whole-spec unit with the five labels, the dot grammar, the tooltips, and the repair buttons, and keep the live unit replacing only its own unit; verify the labels, the ordering, the passed unit not being a button, and a live integration entry suppressing the settled one.
 - [x] 2.3 Add the integration repair drafts naming `definitionId: "integration-review"` for start, refresh, fix, and retry; verify each draft text and that a click fills the composer draft without submitting.
-- [ ] 2.4 Update the OpenSpec panel section of `docs/plugins.md` with the settled integration labels, the obligation condition, and the live/settled naming; verify the page states no behavior the code does not have.
+- [x] 2.4 Update the OpenSpec panel section of `docs/plugins.md` with the settled integration labels, the obligation condition, and the live/settled naming; verify the page states no behavior the code does not have.
 
 ## 3. Generated output and integration check — `packages/plugin-openspec/lib/**`, `packages/plugin-workflows/lib/**`, `packages/setup/**`
 
@@ -21,8 +21,8 @@
 
 ## 4. Follow-up — align `current` with committed inputs
 
-- [ ] 4.1 Align the integration summary `current` with the archive gate for a record carrying `reviewedHead`: after the digest matches, apply the same committed-input check by reusing `reviewedRevisionError` from `packages/plugin-workflows/src/host/evidence.ts`; verify `packages/plugin-workflows/test/review-status.test.ts` covers a committed implementation edit followed by a restored worktree, a not-contained or invalid `reviewedHead`, an unchanged reviewed revision, and a record without `reviewedHead`.
-- [ ] 4.2 After the source changes, run `pnpm build` and `pnpm gen`, commit the regenerated `packages/plugin-workflows/lib/**` and vendored `packages/setup/**` copies, and verify `pnpm gen:check` and `git diff --exit-code` show no drift.
+- [x] 4.1 Align the integration summary `current` with the archive gate for a record carrying `reviewedHead`: after the digest matches, apply the same committed-input check by reusing `reviewedRevisionError` from `packages/plugin-workflows/src/host/evidence.ts`; verify `packages/plugin-workflows/test/review-status.test.ts` covers a committed implementation edit followed by a restored worktree, a not-contained or invalid `reviewedHead`, an unchanged reviewed revision, and a record without `reviewedHead`.
+- [x] 4.2 After the source changes, run `pnpm build` and `pnpm gen`, commit the regenerated `packages/plugin-workflows/lib/**` and vendored `packages/setup/**` copies, and verify `pnpm gen:check` and `git diff --exit-code` show no drift.
 
 ## Workflow follow-up
 
