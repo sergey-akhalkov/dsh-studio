@@ -21,6 +21,14 @@ export class WorkspaceReads {
             return undefined;
         return { version: retained.version, value: retained.value };
     }
+    /**
+     * The last successful value of one named read, even after a version advance.
+     * Used only to authorize an already-confirmed item's known files; it is never
+     * served as current data.
+     */
+    lastConfirmed(workspace, name) {
+        return this.state(workspace).lastSuccess.get(name);
+    }
     /** How many workspace states stay retained; diagnostics and tests only. */
     get size() {
         return this.states.size;
@@ -51,6 +59,7 @@ export class WorkspaceReads {
                 state.running.get(name)?.token === token) {
                 state.running.delete(name);
                 state.retained.set(name, { version, value });
+                state.lastSuccess.set(name, value);
                 trimRetained(state);
             }
             // A write advanced the version while this read ran, so the value
@@ -87,6 +96,19 @@ export class WorkspaceReads {
         return state.version;
     }
     /** Touch one workspace state, creating it and evicting the least recently used. */
+    /**
+     * Record one observation token. Returns true for a token not applied before,
+     * so a new save advances the version once while a duplicate notification of
+     * the same save from another session can join the current post-write read.
+     */
+    applyObservation(workspace, token) {
+        const state = this.state(workspace);
+        if (state.lastObservation === token)
+            return false;
+        state.lastObservation = token;
+        return true;
+    }
+    /** Touch one workspace state, creating it and evicting the least recently used. */
     state(workspace) {
         const existing = this.states.get(workspace);
         if (existing !== undefined) {
@@ -94,7 +116,12 @@ export class WorkspaceReads {
             this.states.set(workspace, existing);
             return existing;
         }
-        const created = { version: 0, retained: new Map(), running: new Map() };
+        const created = {
+            version: 0,
+            retained: new Map(),
+            running: new Map(),
+            lastSuccess: new Map(),
+        };
         this.states.set(workspace, created);
         while (this.states.size > WORKSPACE_READ_MAX) {
             const oldest = this.states.keys().next().value;

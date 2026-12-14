@@ -32,6 +32,12 @@ export declare class WorkspaceReads {
     retainedVersion(workspace: string, name: string): number | undefined;
     /** One retained current value, for a route that only needs a known total. */
     retained<T>(workspace: string, name: string): VersionedRead<T> | undefined;
+    /**
+     * The last successful value of one named read, even after a version advance.
+     * Used only to authorize an already-confirmed item's known files; it is never
+     * served as current data.
+     */
+    lastConfirmed<T>(workspace: string, name: string): T | undefined;
     /** How many workspace states stay retained; diagnostics and tests only. */
     get size(): number;
     /**
@@ -51,6 +57,13 @@ export declare class WorkspaceReads {
      * into the new version, so an unrelated save never repeats its read.
      */
     invalidate(workspace: string, keep?: readonly string[]): number;
+    /** Touch one workspace state, creating it and evicting the least recently used. */
+    /**
+     * Record one observation token. Returns true for a token not applied before,
+     * so a new save advances the version once while a duplicate notification of
+     * the same save from another session can join the current post-write read.
+     */
+    applyObservation(workspace: string, token: string): boolean;
     /** Touch one workspace state, creating it and evicting the least recently used. */
     private state;
 }

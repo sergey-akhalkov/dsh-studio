@@ -3,8 +3,8 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, } from './change-detail.js';
-import { archiveWorkspaceChange, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
+import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
+import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { registerWorkflowsContribution } from './workflows.js';
 import { WorkspaceReads } from './workspace-reads.js';
 /**
@@ -223,7 +223,7 @@ function isChangeArtifact(value) {
     return CHANGE_ARTIFACTS.includes(value);
 }
 /** The named reads a change detail can perform after its first paint. */
-const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit'];
+const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit', 'progress'];
 /** Most successful CLI overview fallbacks one host context retains. */
 const OVERVIEW_RETAIN_MAX = 64;
 /** Whether a request's part selector names one named read. */
@@ -364,7 +364,7 @@ function readWorkspaceOf(services, request) {
     catch {
         // The root is missing or unreadable; the shared stores must not answer.
     }
-    return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE }) };
+    return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) };
 }
 /** The current-version CLI membership rows of one workspace, shared by list and detail. */
 function workspaceMembership(reads, workspace, fresh = false) {
@@ -403,9 +403,21 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
     const params = new URL(request.url).searchParams;
     const fresh = params.get('fresh') === '1';
     const observed = params.get('version');
+    const observe = params.get('observe');
+    if (fresh && observe !== null) {
+        if (reads.applyObservation(workspace, observe)) {
+            // A newly observed save advances the version even while an earlier read
+            // is still running, so that obsolete completion cannot publish.
+            reads.invalidate(workspace, keep);
+            return reads.read(workspace, name, () => run(true), { fresh: true });
+        }
+        // Another session's notification of the same save joins the current
+        // post-write read instead of advancing the version a second time.
+        return reads.read(workspace, name, () => run(false), { fresh: false });
+    }
     const current = reads.versionOf(workspace);
     const reconcile = fresh && (observed === null || observed === String(current));
-    if (reconcile && observed !== null)
+    if (reconcile)
         reads.invalidate(workspace, keep);
     return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile });
 }
@@ -648,24 +660,52 @@ function registerRoutes(ctx) {
                 if (artifact === 'invalid') {
                     return jsonResponse(400, { error: 'The requested artifact is not a known kind.' });
                 }
+                // A previously confirmed membership may authorize files of a known name
+                // while a fresh progress read is still running; a new name never is.
+                const confirmedRows = () => {
+                    if (archived) {
+                        const rows = reads.lastConfirmed(workspace, 'rows');
+                        return rows === undefined ? undefined : { changes: [], archived: [...rows.archived] };
+                    }
+                    const active = reads.lastConfirmed(workspace, 'activeRows') ??
+                        reads.lastConfirmed(workspace, 'rows')?.changes;
+                    return active === undefined ? undefined : { changes: [...active], archived: [] };
+                };
+                const rowsFor = async (fresh, allowKnown) => {
+                    if (allowKnown) {
+                        const known = confirmedRows();
+                        const family = known === undefined ? undefined : archived ? known.archived : known.changes;
+                        if (known !== undefined && family?.some((row) => row.name === name) === true) {
+                            return { value: known, known: true };
+                        }
+                    }
+                    const membership = archived
+                        ? await workspaceMembership(reads, workspace, fresh)
+                        : await workspaceActiveMembership(reads, workspace, fresh);
+                    return { value: membership.value, known: false };
+                };
                 try {
                     if (params.get('fast') === '1') {
                         const result = await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, async (fresh) => {
-                            const rows = archived
-                                ? await workspaceMembership(reads, workspace, fresh)
-                                : await workspaceActiveMembership(reads, workspace, fresh);
+                            // Only a forced source refresh may reuse the last confirmed
+                            // membership for known text; a plain join still waits for the
+                            // family membership read so a removed name is refused.
+                            const membership = await rowsFor(fresh, fresh);
+                            const rows = membership.value;
+                            const progressPending = membership.known;
+                            const pending = requestedArtifact === null
+                                ? archived
+                                    ? ['tasks', 'commit']
+                                    : ['deltas', 'tasks', 'commit']
+                                : ['bodies', 'deltas', 'tasks', 'commit'];
                             return {
                                 change: await readWorkspaceChangeHeader(workspace, name, archived, {
-                                    rows: rows.value,
+                                    rows,
                                     ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
                                 }),
                                 // An artifact request marks a Host that reads parts on demand:
                                 // the rest are deferred and advertised by name.
-                                pending: requestedArtifact === null
-                                    ? archived
-                                        ? ['tasks', 'commit']
-                                        : ['deltas', 'tasks', 'commit']
-                                    : ['bodies', 'deltas', 'tasks', 'commit'],
+                                pending: progressPending ? [...pending, 'progress'] : pending,
                                 ...(requestedArtifact === null ? {} : { parts: true }),
                             };
                         });
@@ -696,9 +736,27 @@ function registerRoutes(ctx) {
                             return jsonResponse(400, { error: 'The requested part is not known.' });
                         }
                         const result = await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, async (fresh) => {
-                            const rows = archived
-                                ? await workspaceMembership(reads, workspace, fresh)
-                                : await workspaceActiveMembership(reads, workspace, fresh);
+                            if (part === 'progress') {
+                                const rows = archived
+                                    ? await workspaceMembership(reads, workspace, fresh)
+                                    : await workspaceActiveMembership(reads, workspace, fresh);
+                                const familyRows = archived ? rows.value.archived : rows.value.changes;
+                                const row = familyRows.find((entry) => entry.name === name);
+                                if (row === undefined) {
+                                    throw new UnreportedItemError(archived
+                                        ? unreportedArchivedChangeMessage(name)
+                                        : unreportedChangeMessage(name));
+                                }
+                                return {
+                                    progress: {
+                                        status: row.status,
+                                        completedTasks: row.completedTasks,
+                                        totalTasks: row.totalTasks,
+                                        phase: changePhase({ ...row, archived }),
+                                    },
+                                };
+                            }
+                            const rows = await rowsFor(fresh, true);
                             const options = { rows: rows.value };
                             switch (part) {
                                 case 'bodies':
