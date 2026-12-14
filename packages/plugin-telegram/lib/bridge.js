@@ -1765,11 +1765,9 @@ export class Bridge {
                 outcomes.set(entryKey(staged.stream, staged.updateId), admission === 'delivered' ? 'delivered' : 'skipped');
             }
             this.options.state.rebind(configured, instanceId, entry, outcomes);
-            console.error('REBOUND');
             this.outboxGroup(configured);
             this.mode = 'active';
             await this.verifyAudience();
-            console.error('REBOUND VERIFIED');
             return;
         }
         await this.verifyAudience();

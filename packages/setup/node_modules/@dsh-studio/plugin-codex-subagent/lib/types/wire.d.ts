@@ -43,7 +43,6 @@ export declare class CodexAppServerWire {
   private readonly fatal
   private threadId
   private turnId
-  private pendingTurnId
   private turnCompleted
   private readonly earlyTurnNotifications
   private lastFinalAnswer
@@ -56,7 +55,15 @@ export declare class CodexAppServerWire {
   private failure
   private diagnosticOrder
   private observationOrder
-  private pendingDiagnostic
+  private pendingDiagnostics: Array<{
+    readonly order: number
+    readonly turnId: string
+    readonly request: string
+    readonly decision: string
+    readonly reason: string
+  }>
+  private progressWaiters: Array<() => void>
+  private progressVersion: number
   private inputEnded
   private terminalObserved
   private closed
@@ -147,17 +154,22 @@ export declare class CodexAppServerWire {
   collectUsage(): TokenUsage | undefined
   /** Detach JSON-RPC listeners and reject outstanding requests. Idempotent. */
   close(): void
+  /** Signal that transcript-bearing progress may have changed. */
+  private notifyProgress
+  /** Resolves on the next progress signal; the adapter drains and compares its cursor. */
+  private waitForProgress
   private guarded
   private fail
   private readonly onInputError
   private readonly onOutputError
   private readonly onInputEnd
-  private observePendingTurnId
   private commitTurnId
   /**
-   * Validate the request's thread and turn association.
-   * @returns `true` when the matching turn is still provisional, so the caller
-   * defers its diagnostic until `commitTurnId()`.
+   * Validate the request's thread and turn association. Before `turn/start`
+   * answers, only the thread is checked and the request's turn id is held with
+   * its diagnostic; `commitTurnId()` keeps only the diagnostic matching the
+   * response.
+   * @returns the pre-response turn id to defer the diagnostic for, or `false`.
    */
   private validateRunIds
   private recordRequestDiagnostic
