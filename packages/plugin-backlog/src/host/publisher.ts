@@ -55,12 +55,16 @@ const PRIVATE_KEY_MARKER = new RegExp(
 
 const SECRET_TOKEN =
   /\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu
+const AUTHORIZATION_HEADER = /\bauthorization\s*:\s*basic\s+[A-Za-z0-9._~+/=-]{8,}/iu
+// A secret name may be compound: `DB_PASSWORD`, `client_secret`, `dbPassword`,
+// `service-api-key`, and the same names with one of the single-token suffixes.
 const CREDENTIAL_ASSIGNMENT =
-  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu
+  /\b[A-Za-z0-9._-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu
 
 // A drive letter needs a non-URL boundary: `https:/` never matches on `s`.
 const DRIVE_PATH = /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u
-const UNC_PATH = /\\\\[\p{L}\p{N}._-]+\\[\p{L}\p{N}$._-]+/u
+// Both separators name one share; a scheme's `//` (after `:`) stays a URL.
+const UNC_PATH = /(?:^|[^A-Za-z0-9:])[/\\]{2}[\p{L}\p{N}._-]+[/\\][\p{L}\p{N}$._-]+/u
 const TILDE_PATH = /(?:^|[\s`([{"'=>])~[\\/]/u
 // A POSIX absolute path must not start inside a URL host or path segment; the
 // trailing slash is optional so `/home/tester` at the end of a line is caught.
@@ -70,15 +74,16 @@ const SYSTEM_PATH = /(?:^|[^A-Za-z0-9+.-])\/(?:root|tmp|var|opt|etc|srv|usr|mnt)
 
 const SESSION_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu
 // An explicit key: `sessionId=demo...`, `session_id: ...`, `session token ...`,
-// and the quoted JSON form (`"sessionId": "demo..."`).
+// the quoted JSON form (`"sessionId": "demo..."`), and every Markdown emphasis
+// and list-marker shape around the key or the value.
 const SESSION_KEYED =
-  /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["'`]?\s*[:=]?\s*["'`]?[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
+  /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["'`*_]{0,2}\s*[:=]?\s*["'`*_]{0,2}\s*[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
 // A separator-tagged id: `ses-4f1c2f5e`, `session:abcdef12`, `Session: 4f1c2f5e3a22`.
 // The separator is `-`, `_`, `:`, or `=` with optional spaces around it, or a
 // bare `.` with no space after it, so a sentence boundary (`session. Restarting`)
 // is never read as an id; a quoted JSON key (`"session": "4f1c2f5e3a22"`) is covered.
 const SESSION_SEPARATED =
-  /\b(?:session|ses)["']?(?:\s*[-_:=]\s*|\.)["']?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu
+  /\b(?:session|ses)["'`*_]{0,2}(?:\s*[-_:=]\s*|\.)["'`*_]{0,2}[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu
 // A bare or dot-separated space before a hex id: `session 4f1c2f5e3a22` and
 // `ses. 4f1c2f5e3a22` (the pre-split shape). A word is never taken for an id,
 // so a sentence boundary such as `session. Restarting` stays accepted.
@@ -92,7 +97,7 @@ const SESSION_JSON = /"\s*role\s*"\s*:\s*"(?:user|assistant|system|tool)"/iu
 const QUOTED_SESSION_SPEECH =
   /^\s*>\s*(?:user|assistant|system|tool)\s+(?:said|wrote|asked|replied|typed|answered)\b/imu
 const PLAIN_SESSION_LINE =
-  /^\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?/imu
+  /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?/imu
 
 /**
  * The public-content rules in refusal order. Every rule carries a corpus: the
@@ -105,6 +110,7 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
     patterns: [
       PRIVATE_KEY_MARKER,
       SECRET_TOKEN,
+      AUTHORIZATION_HEADER,
       /\bAKIA[0-9A-Z]{16}\b/u,
       /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
       CREDENTIAL_ASSIGNMENT,
@@ -149,6 +155,14 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       ['Authorization: ', 'Bearer  ', 'abcdef123456'].join(''),
       ['Authorization: ', 'Bearer\t', 'abcdef123456'].join(''),
       ['Authorization: ', 'Bearer\n', 'abcdef123456'].join(''),
+      // Compound secret names in every shape, and the Basic header form.
+      ['DB_', 'PASSWORD=', 'demo-test-value'].join(''),
+      ['SERVICE_', 'API_KEY=', 'demo-test-value'].join(''),
+      ['GITHUB_', 'TOKEN: ', 'demo-test-value'].join(''),
+      ['client_', 'secret = ', 'demo-test-value'].join(''),
+      ['db', 'Password', ' = ', 'demo-test-value'].join(''),
+      ['service-', 'api-key: ', 'demo-test-value'].join(''),
+      ['Authorization: ', 'Basic ', 'dXNlcjpwYXNz'].join(''),
     ],
     accepted: [
       'The token budget is 500 requests per hour.',
@@ -176,6 +190,10 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       ['Read ', '\\\\', 'server', '\\', 'share'].join(''),
       ['Read ', '\\\\', 'server', '\\', 'share', '$'].join(''),
       ['Read ', '\\\\', 'server', '\\', 'Данные', '\\', 'test'].join(''),
+      // A UNC path with forward or mixed separators names the same share.
+      ['Read ', '//', 'fileserver/share/project/trace.txt'].join(''),
+      ['cwd=', '\\\\', 'fileserver/share/project'].join(''),
+      ['Read ', '//', 'fileserver\\share\\project'].join(''),
       // Tilde paths with both separators and every boundary shape.
       ['Read ', '~', '/', 'private'].join(''),
       ['~', '/', 'private'].join(''),
@@ -251,6 +269,10 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       ['ses. ', '4f1c2f5e3a22'].join(''),
       // A backticked value is still a value.
       ['sessionId: `', 'demo01234567', '`'].join(''),
+      // Emphasis around the key or the value is still an identifier.
+      ['Session ID: ', '**', 'demo01234567', '**'].join(''),
+      ['- **Session ID:** ', 'demo01234567'].join(''),
+      ['Session: ', '**', '4f1c2f5e3a22', '**'].join(''),
     ],
     accepted: [
       'The session ended with no errors.',
@@ -292,6 +314,11 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       '> **User:** personal session message',
       '> **User**: personal session message',
       '> __User__: personal session message',
+      // A list marker before the role line is still a role line.
+      '- **User:** personal session message',
+      '* **Tool:** personal session message',
+      '1. system: personal session message',
+      '  - user: personal session message',
       '{"role":"user","content":"personal session message"}',
     ],
     accepted: [
@@ -867,10 +894,12 @@ function nextFindingRecord(
 /**
  * The record after journaling one occurrence comment before its first external
  * write. Every earlier note stays journaled: this read returns the ones it
- * confirmed by the app-authored marker, the open state, and their expected
- * labels, and the history write records them. A note this read cannot confirm,
- * including one whose label the update lost, survives to its own retry. The
- * current event replaces an earlier note of the same occurrence.
+ * confirmed by the app-authored marker, the open state, and the labels the
+ * issue now carries, and the history write records them. A later event may
+ * require other labels, so its own list never describes an earlier note. A note
+ * this read cannot confirm, including one whose label the update lost, survives
+ * to its own retry. The current event replaces an earlier note of the same
+ * occurrence.
  */
 function withEventIntent(
   record: PublicationRecord,
@@ -878,7 +907,8 @@ function withEventIntent(
   fingerprint: string,
   occurrence: string,
   state: unknown,
-  labels: readonly string[],
+  currentLabels: readonly string[],
+  requiredLabels: readonly string[],
   comments: readonly GithubComment[],
   identity: IdentityRecord,
   now: string,
@@ -899,11 +929,11 @@ function withEventIntent(
     )
     // A marker alone is not a publication: an update whose label edit did not
     // apply still carries its comment, and must stay recoverable.
-    const applied = entry.labels?.every((label) => labels.includes(label)) === true
+    const applied = entry.labels?.every((label) => currentLabels.includes(label)) === true
     if (visible && state === 'OPEN' && applied) sent.push(entry.occurrence)
     if (entry.occurrence !== occurrence) kept.push(entry)
   }
-  kept.push({ fingerprint, occurrence, startedAt: now, labels })
+  kept.push({ fingerprint, occurrence, startedAt: now, labels: requiredLabels })
   return {
     record: publicationRecord(record.findings, record.runs, record.pending, kept),
     sent,
@@ -1094,6 +1124,7 @@ async function updateDraft(
     fingerprint,
     occurrence,
     current.state,
+    current.labels,
     labels,
     current.comments,
     context.identity,
