@@ -440,6 +440,33 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
         retry: () => run(false),
     });
 }
+/**
+ * Execute one save-triggered known-file preview without retaining its result in
+ * the shared route cache. Its value may be produced from last-confirmed
+ * membership before the replacement CLI read settles; caching it would let a
+ * later ordinary request bypass the negative membership confirmation.
+ */
+async function previewRead(reads, workspace, request, keep, run) {
+    const observe = new URL(request.url).searchParams.get('observe');
+    const attempt = async () => {
+        if (observe !== null && reads.applyObservation(workspace, observe)) {
+            reads.invalidate(workspace, keep);
+        }
+        const version = reads.versionOf(workspace);
+        try {
+            const value = await run();
+            if (reads.versionOf(workspace) !== version)
+                return attempt();
+            return { version, value };
+        }
+        catch (error) {
+            if (reads.versionOf(workspace) !== version)
+                return attempt();
+            throw error;
+        }
+    };
+    return attempt();
+}
 /** The additive response fields every read route carries. */
 function readResponse(workspace, version) {
     return { workspace: workspaceIdentity(workspace), version };
@@ -713,8 +740,15 @@ function registerRoutes(ctx) {
                     return { value: membership.value, known: false };
                 };
                 try {
+                    const requireCurrentMembership = async () => {
+                        const membership = await rowsFor(false, false);
+                        const familyRows = archived ? membership.value.archived : membership.value.changes;
+                        if (!familyRows.some((row) => row.name === name)) {
+                            throw new UnreportedItemError(archived ? unreportedArchivedChangeMessage(name) : unreportedChangeMessage(name));
+                        }
+                    };
                     if (params.get('fast') === '1') {
-                        const result = await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, async (fresh) => {
+                        const runFast = async (fresh) => {
                             const membership = await rowsFor(fresh, saveUpdate);
                             const rows = membership.value;
                             const progressPending = membership.known;
@@ -733,7 +767,12 @@ function registerRoutes(ctx) {
                                 pending: progressPending ? [...pending, 'progress'] : pending,
                                 ...(requestedArtifact === null ? {} : { parts: true }),
                             };
-                        });
+                        };
+                        if (!saveUpdate)
+                            await requireCurrentMembership();
+                        const result = saveUpdate
+                            ? await previewRead(reads, workspace, request, [], () => runFast(false))
+                            : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -761,7 +800,7 @@ function registerRoutes(ctx) {
                         if (!isChangePart(part)) {
                             return jsonResponse(400, { error: 'The requested part is not known.' });
                         }
-                        const result = await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, async (fresh) => {
+                        const runPart = async (fresh) => {
                             if (part === 'progress') {
                                 const rows = archived
                                     ? await workspaceMembership(reads, workspace, fresh)
@@ -802,7 +841,12 @@ function registerRoutes(ctx) {
                                         commit: await readWorkspaceChangeCommit(workspace, name, archived, options),
                                     };
                             }
-                        });
+                        };
+                        if (!saveUpdate)
+                            await requireCurrentMembership();
+                        const result = saveUpdate
+                            ? await previewRead(reads, workspace, request, [], () => runPart(false))
+                            : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
