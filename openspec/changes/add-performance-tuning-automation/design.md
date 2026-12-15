@@ -653,3 +653,40 @@ rollback procedure.
 
 Sync the backlog delta after the parent capability exists in the main specs. Reconcile any intervening
 registry additions before applying the complete modified requirements.
+
+## Round-four/five hardening (D3, D8, D10, D11, D12, D14, D16)
+
+- **D3/D8 investigation confirmations**: `performance_evidence` accepts `confirmations` keyed by a measured
+  candidate id. A confirmation supplies evidence fragments only — baseline, ownerWaits, task dependency
+  graphs, evidence-referenced factors, verification, coverage, interval/acceptance, resources, or explicit
+  D8 gap justification. The Host merges them with production observations, recomputes impact/gates, and
+  rejects unmatched ids; it never accepts a prebuilt candidate, title, or verified status. A five-minute
+  raw duration alone is never a gap. Gap exposure uses the sum of measured durations when available,
+  never percentile × occurrences; ready gaps share the trimmed-field and 300000ms materiality floor.
+- **D11/D12 evidence boundaries**: repeated reviews are matched by `record.runId` to the same run id even
+  when that run has no final phase (duration stays unknown); no fallback to an earlier run. Vitest reports
+  carry verifiable `sessionId`/`dshSessionId` origin; excluded origins/descendants are skipped, and a
+  report without origin is skipped when exclusions exist or carries an explicit coverage limitation.
+  Failure to list sessions for descendant exclusions fails workflows/reviews closed with zero
+  observations and a diagnostic.
+- **D14 schedule and window ownership**: claim and recover share the active-grid boundary after max(new
+  DTSTART, newest boundary of active/previous schedules); empty recovery still leaves the first new
+  recurrence claimable and far DTSTART shifts discard only active missed periods. Recovery uses the
+  attempt's runStart. Freeze validates canonical title structure (non-empty letter-bearing component and
+  mechanism, no date-only part), rejects non-publishable labels, and compares label sets canonically while
+  preserving stored order for publication. Every external write during updateDraft (reopen, label edit,
+  comment) and create rechecks the current owner, lease, caller session, and frozen logical run id before
+  writing.
+- **D16 reconciliation/publication identity**: full coverage is checked across issues, PRs, active changes,
+  and private records before any partial remainder; a remainder is re-reconciled against existing work
+  (including foreign-authored issues). Mechanisms require equal distinguishing significant tokens (generic
+  `latency` ignored); intervals and numeric acceptance criteria compare at token boundaries so `7d` does
+  not match `17d` and `samples>=5` not `samples>=50`; empty acceptance lists are missing fields, not
+  wildcards. Canonical PRs with conflicting criteria suppress like issues; app ownership uses both
+  `isAppLogin` forms. Unlabelled issue searches require complete title/body data; every pending entry being
+  cleared keeps ambiguous app-authored title-without-marker evidence and its run slot; retry stops instead
+  of duplicating. Lost-reply comments with incomplete authors preserve pendingEvents and send no duplicate.
+- **D10/D14 verification and time**: word minima accept only numeral vocabulary (one..ten) and take the
+  maximum across all numeric/word occurrences in sentence forms (`Collect five samples or more`,
+  `minimum 3 observations and 5 runs or more`). Publisher tests inject a clock seam (`now`) rather than
+  depending on Date.now/calendar date; production defaults to the real clock.

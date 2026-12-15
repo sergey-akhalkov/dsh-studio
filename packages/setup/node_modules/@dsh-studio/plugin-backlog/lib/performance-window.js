@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { PERFORMANCE_JOB, PERFORMANCE_LABEL, WINDOW_LABELS, } from './performance-contract.js';
 import { recurrenceOf, resolveWindowInstant, windowBounds, } from './performance-evidence.js';
-import { performanceDraftLabelsConflict, publicationBodyDigest, publicationMetadataDigest, } from './performance-publication.js';
+import { collapseWhitespace, performanceDraftLabelsConflict, publicationBodyDigest, publicationMetadataDigest, } from './performance-publication.js';
 import { fingerprintOf, reservedPublisherMarkerConflict } from './publisher.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js';
@@ -202,6 +202,21 @@ function isValidIntent(value) {
         return false;
     if (title !== title.trim())
         return false;
+    const rest = title.slice(expectedPrefix.length);
+    const separator = rest.indexOf(' - ');
+    if (separator <= 0)
+        return false;
+    const titleComponent = rest.slice(0, separator);
+    const titleMechanism = rest.slice(separator + 3);
+    if (titleComponent === '' ||
+        titleMechanism === '' ||
+        titleComponent !== collapseWhitespace(titleComponent) ||
+        titleMechanism !== collapseWhitespace(titleMechanism) ||
+        rest.indexOf(' - ', separator + 3) !== -1 ||
+        !/[a-z]/iu.test(titleComponent) ||
+        !/[a-z]/iu.test(titleMechanism)) {
+        return false;
+    }
     if (occurrence !== performanceWindowKey(window.instant))
         return false;
     if (typeof fingerprint !== 'string' || !/^[0-9a-f]{16}$/u.test(fingerprint))

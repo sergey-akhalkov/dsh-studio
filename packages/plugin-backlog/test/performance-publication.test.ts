@@ -655,7 +655,7 @@ describe('frozen intent guard and publisher integration', () => {
       config,
       callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(BOUND_ROOT))}.`,
       boundRoot: BOUND_ROOT,
-      now: Date.now(),
+      now: T + 17 * MINUTE,
       runStart: T + 17 * MINUTE,
     }
     const claim = await executePerformanceWindow(
@@ -693,6 +693,7 @@ describe('frozen intent guard and publisher integration', () => {
         return Promise.reject(new Error('token must not be minted'))
       },
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -917,6 +918,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -950,6 +952,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1097,6 +1100,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1157,6 +1161,7 @@ describe('frozen intent guard and publisher integration', () => {
         return Promise.resolve('ghs_app')
       },
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1245,6 +1250,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })

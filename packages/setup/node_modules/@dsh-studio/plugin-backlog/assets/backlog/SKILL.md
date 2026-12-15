@@ -176,3 +176,9 @@ label.
 
 The public write scope is the app-authored issues, comments, labels, and the automation pull
 requests; everything else stays private in the run report.
+
+## Performance automation hardening
+- Performance evidence confirmations pass only evidence fragments for measured candidate ids; the Host derives candidates, verified gates, and gaps. Research exclusions fail closed; Vitest origin and repeat review runId are verified.
+- Freeze validates canonical title/labels; publication rechecks window ownership and lease before each external write and preserves stored label order, ambiguous pending creates, and lost comments with incomplete authors.
+- Reconciliation checks full coverage across issues, PRs, active changes, and private records before partial remainders; remainders are rechecked, mechanism tokens must be distinguishing, numeric criteria use token boundaries, and canonical PR criteria conflicts suppress creation.
+

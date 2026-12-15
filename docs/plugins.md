@@ -1923,3 +1923,9 @@ A failed Host replacement stays inactive until the next successful rebuild; the 
 does not print the failure itself, so watch the page, fix the error, and let the next rebuild recover it.
 A Client swap drops the plugin's React state. Interrupting the command stops its host and watcher trees;
 remove the profile with `Remove-Item ~/.dsh/profiles/dev` (or wherever `DSH_HOME` pointed).
+
+### Performance evidence round-four/five hardening
+
+- performance_evidence accepts optional structured confirmations keyed by measured candidate ids to supply investigation evidence fragments; the Host recomputes verified optimizations in confirmed/estimated modes and explicit D8 measurement gaps without accepting prebuilt candidates. Raw durations alone never trigger a gap, and exposure is the measured duration sum.
+- Performance research excludes Vitest runs with matching session origin (unknown-origin reports are skipped while exclusions exist) and fails closed when session hierarchy lookup fails. Repeat reviews match runId.
+- Performance freeze validates canonical title and label structure, stores label order, and publisher guards recheck window owner/lease before every external write. Ambiguous accepted creates and lost comments with incomplete author data remain pending instead of duplicating. Reconciliation checks full coverage across all work sources before partial remainders, requires distinguishing mechanism tokens and numeric token boundaries, and suppresses conflicting canonical PR criteria.

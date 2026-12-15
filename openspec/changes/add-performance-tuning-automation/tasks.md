@@ -49,7 +49,11 @@ committed contracts. The serial integration tail owns shared Host registration a
       missing factor evidence.
 - [x] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
       throughput ordering, supported cost and ROI calculations, deterministic ties, and measurement-gap
-      exposure ranking. Verify that a missing direct measurement cannot promote a better-instrumented
+      exposure ranking. Verify investigation confirmations (baseline/owner waits/task graphs/factors/
+      verification) through the registered performance_evidence tool for confirmed and estimated verified
+      optimizations, measured duration sum (1000+120000+121000=242000ms below floor; percentile data not
+      treated as sum), explicit D8 gap confirmation, 300000ms raw phase without D8 stays quiet, ready-gap
+      exposure/blank-field materiality. Verify that a missing direct measurement cannot promote a better-instrumented
       cheap candidate, that unmeasured exposure is never presented as recoverable time, that an unknown
       optional factor sorts after a measured value, and that every input permutation of the `[8, 12]`,
       `[11, 15]`, `[14, 18]` ranges and of a growth-known versus growth-unknown pair selects the same
@@ -94,7 +98,9 @@ committed contracts. The serial integration tail owns shared Host registration a
       responses, verify one public finding per window, sanitizer rejection, a failed read-back, recovery
       after a successful external write, and refusal to switch candidates after an uncertain result.
 - [x] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
-      criteria. Verify measured improvement, a missed target, pending verification after an inactive
+      criteria. Verify sentence word minima (`Collect five samples or more`, `Confirm five independent
+      observations or more`, `minimum 3 observations and 5 runs or more`) restrict numeral vocabulary and
+      take the maximum; verify measured improvement, a missed target, pending verification after an inactive
       window, supported regression without automatic issue closure or owner approval, and all numeric
       minimum forms (`minimum 3 observations`, `samples >= 5`, `>=5 samples`, `≥5 runs`, `5+ runs`,
       `5 or more independent observations`, word numbers/`or more`, reversed phrasing) taking the maximum.
