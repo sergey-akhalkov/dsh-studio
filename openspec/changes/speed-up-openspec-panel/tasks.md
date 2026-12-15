@@ -74,3 +74,10 @@ The three groups are serial. Each extends the same Host read path and its client
 - [x] 7.3 Force review-settlement row summaries with `fresh=1` and no displayed version, and let a picker-confirmed newer version reconcile an already open list once through the binding notice. Covered by the two-session FINDINGS→PASS regression and picker version/counter regression in `panel.test.ts`.
 - [x] 7.4 Reset confirmed Archive count and its request/preview marks when a row is removed by a second response at the same list version, and keep pending markers of other deferred bodies after independent Specs loading so Design still loads on demand. Covered by the same-version removal counter regression and Specs→Design regression in `panel.test.ts`.
 - [x] 7.5 Re-run targeted and full plugin-openspec tests, package typecheck, Biome, build/gen/gen:check/validate and update `docs/plugins.md` plus `acceptance.md`; `2.8` cold p95 and `3.7`/full gate remain lead/owner residual.
+
+## 8. Final typecheck and regression hardening
+
+- [x] 8.1 Preserve tuple types through the three observation `map` sites with `as const`, narrow the independent Specs base detail, and fix test literal typings so `tsc -p tsconfig.check.json --noEmit` (TypeScript 5.9.3 settings) passes alongside the package typecheck.
+- [x] 8.2 Strengthen the save scenario to assert `fresh=1` and the exact header `observe` token on every requested detail part (`tasks`, `bodies`, `progress`, `commit`), and keep manual Refresh parts token-free. Covered by the strengthened schema-task save regression; a temporary token-drop mutation fails that test.
+- [x] 8.3 Strengthen the Archive removal regression to use one Host version (`1`) for the initial list, Archive counter and both row responses, asserting exactly two Archive requests and one preview request after removing the last row. Covered in `panel.test.ts`; a temporary reset-mark deletion mutation fails the test.
+- [x] 8.4 Run final plugin tests, both typechecks, Biome, build/gen/gen:check/validate; `2.8` cold p95, `3.7` and the full gate remain lead/owner residual.

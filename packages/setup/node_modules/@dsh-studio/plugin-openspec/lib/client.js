@@ -2578,8 +2578,10 @@ window.__ModuleLoader__.load({
                 return;
               }
               if (next.specs.length === 0 && next.deltas === void 0) return;
+              const currentDetail = base.current;
+              if (currentDetail === void 0) return;
               base.current = {
-                ...base.current,
+                ...currentDetail,
                 ...next.specs.length === 0 ? {} : { specs: next.specs },
                 ...next.deltas === void 0 ? {} : { deltas: next.deltas },
                 ...next.modified === null ? {} : { modified: next.modified }
@@ -2785,11 +2787,9 @@ window.__ModuleLoader__.load({
         const pending = batch.current;
         batch.current = { names: /* @__PURE__ */ new Set(), membership: false, versions: /* @__PURE__ */ new Map() };
         const fresh = observationFreshness(
-          [...pending.versions.entries()].map(([address, [version, previous]]) => [
-            address,
-            version,
-            previous
-          ])
+          [...pending.versions.entries()].map(
+            ([address, [version, previous]]) => [address, version, previous]
+          )
         );
         if (pending.membership) {
           latest.current.reconcile(fresh);
@@ -2830,11 +2830,9 @@ window.__ModuleLoader__.load({
     function DirectoryObservation(props) {
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()].map(([address2, [version, previous]]) => [
-          address2,
-          version,
-          previous
-        ]);
+        const entries = [...dirty.current.entries()].map(
+          ([address2, [version, previous]]) => [address2, version, previous]
+        );
         dirty.current.clear();
         props.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
@@ -3365,11 +3363,9 @@ window.__ModuleLoader__.load({
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
-          address,
-          version,
-          previous
-        ]);
+        const entries = [...dirty.current.entries()].map(
+          ([address, [version, previous]]) => [address, version, previous]
+        );
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
@@ -3519,11 +3515,9 @@ window.__ModuleLoader__.load({
       const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
       const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()].map(([address2, [version, previous]]) => [
-          address2,
-          version,
-          previous
-        ]);
+        const entries = [...dirty.current.entries()].map(
+          ([address2, [version, previous]]) => [address2, version, previous]
+        );
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });

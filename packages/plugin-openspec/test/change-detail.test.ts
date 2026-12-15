@@ -4216,7 +4216,15 @@ describe('spec-review regressions', () => {
     complete(
       children[1] as FakeChild,
       0,
-      listOutput(cwd, [{ ...rowsOf('second', 0).changes[0], name: 'second' }]),
+      listOutput(cwd, [
+        {
+          name: 'second',
+          completedTasks: 0,
+          totalTasks: 1,
+          status: 'in-progress',
+          archived: false,
+        },
+      ]),
     )
     complete(children[0] as FakeChild, 1, '', 'the oldest CLI read failed')
     await expect(newest).resolves.toEqual({ version: 2, value: newestRows })

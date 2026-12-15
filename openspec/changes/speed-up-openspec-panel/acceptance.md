@@ -431,3 +431,37 @@ vendored files; generated changes limited to the OpenSpec plugin and its vendore
 copy); `pnpm gen:check` — exit 0 (`1032 generated files match`); `pnpm validate:repo`
 — exit 0 (2447 files scanned, no problems); `pnpm exec biome check docs/plugins.md`
 — exit 0. No full gate/workflows review; `2.8` and `3.7` remain lead/owner residual.
+
+## Final typecheck and regression hardening (2026-12-15)
+
+Fixed the three P1s from the final review on top of merged `55fac2234`:
+
+- **Check TypeScript errors:** kept tuple types through all four observation
+  `map` sites with `as const`; narrowed `base.current` to a non-optional local
+  before the independent Specs merge; corrected test literal typings
+  (`CliRow`/verdict literals). `tsconfig.check.json` initially exited `2` with
+  TS2345 at client lines ~1870/2577/2802 plus TS2322 at the Specs merge and the
+  two test typings; now both `pnpm exec tsc -p tsconfig.check.json --noEmit
+  --incremental false` and the package typecheck exit `0`.
+- **Save token coverage:** the schema-task save regression now asserts `fresh=1`
+  and the exact header `observe` token for every requested part (`bodies`,
+  `commit`, `progress`, `tasks`), while the manual Refresh regression asserts
+  parts carry neither `fresh=1` nor `observe`. Mutation red evidence: temporarily
+  dropping the part freshness object made the strengthened save test fail
+  (`expected [] to deeply equal [ Array(4) ]`, exit `1`); restored code passes.
+- **Archive removal coverage:** the removal regression now uses version `1` for
+  the initial list, Archive counter and both row responses; after the first row
+  save it verifies one Archive request and zero preview requests, and after the
+  same-version `row: null` response it asserts exactly **two** Archive requests,
+  **one** preview request, and `Changes 0 / Specs 0 / Archive 3`. Mutation red
+  evidence: deleting the reset request-mark lines made the test fail with
+  `expected 1 to be 2` (Archive requests), exit `1`; restored code passes.
+
+Post-fix checks: `pnpm exec vitest run packages/plugin-openspec/test` — 9 files,
+**459 tests passed**, exit 0; package `tsc` — exit 0; `tsconfig.check.json` `tsc`
+— exit 0; Biome on touched source/tests — exit 0 (6 warnings). Build/gen/
+gen:check/validate: `pnpm build` exit 0 (29 packages, 10 client bundles); `pnpm gen`
+exit 0 (1034 files, 1002 vendored files; generated changes limited to the OpenSpec
+plugin and its vendored copy); `pnpm gen:check` exit 0 (`1034 generated files
+match`); `pnpm validate:repo` exit 0 (2459 files scanned, no problems). No full
+gate/workflows review; `2.8` and `3.7` remain lead/owner residual.
