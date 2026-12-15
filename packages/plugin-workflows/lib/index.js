@@ -1418,6 +1418,7 @@ export function apply(ctx, config = {}, observers) {
         runtime: () => optionalService('subagents'),
         agent: (sessionId) => ctx.get('agents')?.get(sessionId),
     };
+    let leadContinuationAllowed;
     const executionService = createContinuousExecutionManager({
         config: continuousExecutionConfig,
         resolver: executionScopeResolver,
@@ -1425,6 +1426,9 @@ export function apply(ctx, config = {}, observers) {
         runtime: executionRuntimeAdapter,
         metrics: executionMetrics,
         assessmentRoute: executionAssessmentRoute,
+        continuationAllowed: (workspace, rootSessionId) => leadContinuationAllowed === undefined
+            ? true
+            : leadContinuationAllowed(workspace, rootSessionId),
     });
     try {
         ctx.provide('workflowsExecution', executionService);
@@ -4196,6 +4200,16 @@ export function apply(ctx, config = {}, observers) {
      * when it finally runs, so a user stop during the wait starts nothing.
      */
     const stoppedTurnKeys = new Set();
+    /** Sessions whose restored executions were checked for a recovery milestone. */
+    const executionRecoveryChecked = new Set();
+    /** Latest goal/change event identity per session, so each change is a distinct milestone. */
+    const executionGoalMilestoneSeen = new Map();
+    /** A direct user stop also stops every managed execution owned by the session. */
+    const stopManagedExecution = (workspace, sessionId) => {
+        if (!executionService.enabled)
+            return;
+        void executionService.stopSession(workspace, sessionId, 'owner_stop').catch(() => undefined);
+    };
     /**
      * Turn signals already watched for the stop mark. The pre-step payload carries
      * the turn's cancellation signal from its first step, so a stop before the
@@ -4204,6 +4218,10 @@ export function apply(ctx, config = {}, observers) {
     const watchedTurnSignals = new WeakSet();
     /** A turn's cancellation state, looked up by the turn that owns the start. */
     const turnCancelled = (sessionId, turn) => turn !== undefined && stoppedTurnKeys.has(`${sessionId}\u0000${turn}`);
+    leadContinuationAllowed = (_workspace, rootSessionId) => {
+        const turn = turns.get(rootSessionId) ?? recoveredTurns.get(rootSessionId);
+        return turn === undefined ? true : !turnCancelled(rootSessionId, turn);
+    };
     /**
      * Callers parked in a pre-step wait, by stop key. A stop releases them at once
      * so a queued turn leaves while its predecessor keeps the queue, instead of
@@ -4492,12 +4510,18 @@ export function apply(ctx, config = {}, observers) {
             // it after a stop never commits a resume or dispatches a reviewer.
             const stopKey = `${String(session.id)}\u0000${String(payload.turn)}`;
             const preStepSignal = payload.signal;
+            const preStepSessionId = String(session.id);
+            const stopSignalHandler = () => {
+                markStopped(stopKey);
+                if (workspace !== undefined)
+                    stopManagedExecution(workspace, preStepSessionId);
+            };
             if (preStepSignal !== undefined && !watchedTurnSignals.has(preStepSignal)) {
                 watchedTurnSignals.add(preStepSignal);
                 if (preStepSignal.aborted)
-                    markStopped(stopKey);
+                    stopSignalHandler();
                 else
-                    preStepSignal.addEventListener('abort', () => markStopped(stopKey), {
+                    preStepSignal.addEventListener('abort', stopSignalHandler, {
                         once: true,
                     });
             }
@@ -4517,6 +4541,12 @@ export function apply(ctx, config = {}, observers) {
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
                 if (origin === 'root' && executionService.enabled) {
                     try {
+                        executionService.registerWorkspace(activeWorkspace);
+                        const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
+                        if (!executionRecoveryChecked.has(recoveryKey)) {
+                            executionRecoveryChecked.add(recoveryKey);
+                            await executionService.recordRecovery(activeWorkspace, sessionId);
+                        }
                         let goalEpochValue;
                         try {
                             const continuity = optionalService('goalContinuityStatus');
@@ -4534,6 +4564,7 @@ export function apply(ctx, config = {}, observers) {
                         const events = session.snapshotEvents();
                         if (Array.isArray(events)) {
                             let eventTurn = 0;
+                            let latestGoalChange;
                             for (const [index, event] of events.entries()) {
                                 if (!isRecord(event))
                                     continue;
@@ -4543,19 +4574,27 @@ export function apply(ctx, config = {}, observers) {
                                         eventTurn = data.turn;
                                     continue;
                                 }
+                                if (event.type === 'goal/change') {
+                                    const id = `${typeof event.seq === 'number' ? String(event.seq) : String(index)}:${typeof data?.operation === 'string' ? data.operation : 'change'}`;
+                                    latestGoalChange = id;
+                                    continue;
+                                }
                                 if (event.type !== 'user/message' || data === undefined)
                                     continue;
                                 const source = isRecord(data.source) ? data.source : undefined;
-                                if (source?.kind !== 'user')
+                                const direct = source?.kind === 'user';
+                                const clarification = source?.kind === 'user-question-reply';
+                                if (!direct && !clarification)
                                     continue;
                                 const turn = typeof data.turn === 'number' ? data.turn : eventTurn;
                                 if (turn !== payload.turn)
                                     continue;
-                                const eventId = `user:${typeof event.seq === 'number' ? String(event.seq) : String(index)}`;
+                                const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
+                                const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`;
                                 const text = typeof data.text === 'string' ? data.text : contentText(data.content);
                                 await executionService.recordOwnerEvent({
                                     eventId,
-                                    sourceKind: 'direct_owner_event',
+                                    sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
                                     rootSessionId: sessionId,
                                     originTurn: payload.turn,
                                     workspaceId: activeWorkspace,
@@ -4563,6 +4602,11 @@ export function apply(ctx, config = {}, observers) {
                                     ...(text === undefined ? {} : { text }),
                                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
                                 });
+                            }
+                            if (latestGoalChange !== undefined &&
+                                executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
+                                executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
+                                await executionService.recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`);
                             }
                         }
                     }
@@ -4582,8 +4626,14 @@ export function apply(ctx, config = {}, observers) {
                             fingerprint = await trace.measure('fingerprint', () => implementationFingerprint(activeWorkspace, defaultGit, payload.signal));
                         }
                         catch (error) {
-                            if (payload.signal?.aborted === true)
+                            if (payload.signal?.aborted === true) {
+                                if (executionService.enabled) {
+                                    await executionService
+                                        .stopSession(activeWorkspace, sessionId, 'owner_stop')
+                                        .catch(() => undefined);
+                                }
                                 return delegate();
+                            }
                             throw error;
                         }
                         implementationBaseline.set(sessionId, {
@@ -4607,8 +4657,14 @@ export function apply(ctx, config = {}, observers) {
                     bytes: Buffer.byteLength(summary, 'utf8'),
                     truncated: false,
                 }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true));
-                if (payload.signal?.aborted === true)
+                if (payload.signal?.aborted === true) {
+                    if (executionService.enabled) {
+                        await executionService
+                            .stopSession(activeWorkspace, sessionId, 'owner_stop')
+                            .catch(() => undefined);
+                    }
                     return delegate();
+                }
                 const text = lastUserText(payload.messages);
                 if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
                     intentTurns.set(sessionId, payload.turn);
@@ -4878,10 +4934,21 @@ export function apply(ctx, config = {}, observers) {
             // so the surface reports it as unfinished rather than measured.
             await flushStepPhases(workspace, String(session.id));
             const summary = `turn ${String(payload.turn)} stop attempt`;
-            if (payload.signal?.aborted === true)
+            const stopWorkspace = workspace;
+            const stopSessionId = String(session.id);
+            if (payload.signal !== undefined) {
+                payload.signal.addEventListener('abort', () => stopManagedExecution(stopWorkspace, stopSessionId), { once: true });
+            }
+            if (payload.signal?.aborted === true) {
+                if (executionService.enabled) {
+                    await executionService
+                        .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
+                        .catch(() => undefined);
+                }
                 return;
+            }
             if (payload.agent.session.header.origin !== 'subagent') {
-                void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close');
+                void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close', undefined, `turn:${String(payload.turn)}`);
             }
             void record(workspace, {
                 at: journal.time(),
@@ -5177,6 +5244,15 @@ export function apply(ctx, config = {}, observers) {
                 ...(turnSteps.get(sessionId) === undefined ? {} : { step: turnSteps.get(sessionId) }),
             };
             observed.push(observation);
+            if (observation.ok &&
+                (exec.name === 'write' || exec.name === 'edit') &&
+                typeof args.file_path === 'string') {
+                const changedPath = args.file_path.replaceAll('\\', '/').replace(/^\.\//u, '');
+                if (/^openspec\//u.test(changedPath) ||
+                    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|package-lock\.json|tsconfig[^/]*\.json)$/u.test(changedPath)) {
+                    void executionService.recordWorkspaceMilestone(workspace, 'dependency_change', undefined, `change:${String(exec.callId)}`);
+                }
+            }
             // The rolling buffer is not the only tick evidence: later results can
             // evict a checked task's tick, so retain its ids for this turn.
             const ticks = taskTicksOf(workspace, observation);
@@ -5437,8 +5513,9 @@ export function apply(ctx, config = {}, observers) {
                                 stopReason: describe(info.stopReason),
                             })
                                 .then(async () => {
-                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'worker_end');
-                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'resource_release');
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'worker_end', undefined, `worker:${String(info.runId ?? info.id)}:end`);
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'resource_release', undefined, `worker:${String(info.runId ?? info.id)}:release`);
+                                await executionService.deliverLeadReturns(endWorkspace);
                             })
                                 .catch(() => undefined);
                         }
@@ -6597,11 +6674,29 @@ export function apply(ctx, config = {}, observers) {
         },
         onSettled: (status) => {
             rememberSettledReview(status);
+            if (executionService.enabled &&
+                (status.verdict === 'PASS' || status.verdict === 'FINDINGS' || status.verdict === 'ERROR')) {
+                const attemptKey = `${status.run.id}:${status.stepId ?? 'settled'}`;
+                void executionService.recordWorkspaceMilestone(status.workspace, 'review_result', undefined, attemptKey);
+                if (status.run.definition.id === 'integration-review') {
+                    void executionService.recordWorkspaceMilestone(status.workspace, 'integration_transition', undefined, `integration:${attemptKey}`);
+                }
+            }
             const observer = observers?.reviewSettled;
             notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)));
         },
         onRecordedReview: (targetWorkspace, result, stepId) => {
             retainTerminalReview(targetWorkspace, result, stepId);
+            if (executionService.enabled &&
+                (result.record?.verdict === 'PASS' ||
+                    result.record?.verdict === 'FINDINGS' ||
+                    result.record?.verdict === 'ERROR')) {
+                const attemptKey = `${result.run.id}:${stepId ?? 'recorded'}`;
+                void executionService.recordWorkspaceMilestone(targetWorkspace, 'review_result', undefined, attemptKey);
+                if (result.run.definition.id === 'integration-review') {
+                    void executionService.recordWorkspaceMilestone(targetWorkspace, 'integration_transition', undefined, `integration:${attemptKey}`);
+                }
+            }
             // An accepted PASS is the publication boundary for the deterministic
             // coverage check: the pending completion step may settle without a
             // later model turn, including when another session supplied it.
@@ -9393,7 +9488,7 @@ export function apply(ctx, config = {}, observers) {
             const command = shellCommandOf(exec);
             const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
             if (exec.name === 'work_checkpoint') {
-                void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint');
+                void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint', undefined, `checkpoint:${String(exec.callId)}`);
             }
             const definitions = await definitionsFor(workspace);
             // A signal-less call after a reload cannot see its turn's stop unless
@@ -10022,6 +10117,13 @@ export function apply(ctx, config = {}, observers) {
             });
             if (writeDecision?.kind === 'deny')
                 return { kind: 'deny', reason: writeDecision.reason };
+            const executionWriteDecision = await executionService.executionWriteDecision(workspace, sessionId, {
+                name: exec.name,
+                ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
+            });
+            if (executionWriteDecision?.kind === 'deny') {
+                return { kind: 'deny', reason: executionWriteDecision.reason };
+            }
             return await next();
         }
         catch (error) {
@@ -10086,6 +10188,7 @@ export function apply(ctx, config = {}, observers) {
                 const text = result.transition === 'no-op'
                     ? `managed base update: no-op at ${result.head}`
                     : `managed base update: merged at ${result.head}`;
+                void executionService.recordWorkspaceMilestone(workspace, 'integration_transition', undefined, `base-update:${managed.change}:${result.head}`);
                 return {
                     isError: false,
                     value: { text },
@@ -10124,6 +10227,7 @@ export function apply(ctx, config = {}, observers) {
             }
             const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit);
             const text = `managed merge: ${managed.branch} (${pinnedBranch}) into ${managed.base} at ${mergedHead ?? 'unknown'}`;
+            void executionService.recordWorkspaceMilestone(workspace, 'integration_transition', undefined, `merge:${managed.change}:${String(mergedHead ?? '')}`);
             return {
                 isError: false,
                 value: { text },
@@ -10453,8 +10557,15 @@ export function apply(ctx, config = {}, observers) {
             // keeps the pre-existing behavior.
             const stopSignal = payload.signal;
             const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`;
+            const stopSessionId = String(payload.agent.session.id);
+            const stopWorkspace = workspaceFor(services, payload.agent.session);
+            const stopManagedForTurn = () => {
+                if (stopWorkspace !== undefined)
+                    stopManagedExecution(stopWorkspace, stopSessionId);
+            };
             const markTurnStopped = () => {
                 markStopped(stopKey);
+                stopManagedForTurn();
             };
             if (stopSignal?.aborted === true)
                 markTurnStopped();
@@ -10463,8 +10574,14 @@ export function apply(ctx, config = {}, observers) {
             // A function, not a narrowed property read: an abort can land during any
             // await of this listener.
             const stopped = () => stopSignal?.aborted === true;
-            if (stopped())
+            if (stopped()) {
+                if (stopWorkspace !== undefined && executionService.enabled) {
+                    await executionService
+                        .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
+                        .catch(() => undefined);
+                }
                 return;
+            }
             const gateMessages = new Set();
             const revokeGateMessages = () => {
                 for (const id of gateMessages) {

@@ -7,6 +7,24 @@ import type { RuntimeAssignmentObservation } from './dispatch.js';
 import type { AssessmentMetricInput } from './metrics.js';
 import { type AssessmentRouteObservation, type ExecutionObservations, type ExecutionProjection } from './projection.js';
 import { type ExecutionBeginInput, type ExecutionBeginResult, type ExecutionCaller, type ExecutionService, type ExecutionStatusInput, type ExecutionStatusResult, type ExecutionStopInput, type ExecutionStopResult, type OwnerEventInput, type OwnerIntakeResult, type ScopeResolver } from './scope.js';
+export interface LeadReturnObligation {
+    readonly obligationId: string;
+    readonly executionId: string;
+    readonly rootSessionId: string;
+    readonly workspace: string;
+    readonly laneId?: string;
+    readonly assignmentId?: string;
+    readonly kind: 'worker_completion' | 'recovery';
+    readonly state: 'pending' | 'delivering' | 'delivered' | 'blocked';
+    readonly attempts: number;
+    readonly maxAttempts: number;
+    readonly generation: number;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+    readonly deliveredAt?: number;
+    readonly messageId?: string;
+    readonly reason?: string;
+}
 export interface ManagedCheckpointHostBinding {
     readonly coverage?: unknown;
     readonly deferral?: unknown;
@@ -107,6 +125,7 @@ export interface ContinuousExecutionManagerOptions {
     readonly observations?: (workspace: string, state: ExecutionRegistryState) => Promise<ExecutionObservations | undefined> | ExecutionObservations | undefined;
     readonly metrics?: MetricsObservationSource;
     readonly assessmentRoute?: AssessmentRouteObservation;
+    readonly continuationAllowed?: (workspace: string, rootSessionId: string) => Promise<boolean> | boolean;
 }
 export declare class ContinuousExecutionManager implements ExecutionService {
     readonly config: ContinuousExecutionConfig;
@@ -128,14 +147,49 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private mutateLocked;
     private stateFailure;
     private runScope;
+    private runtimeAvailability;
+    /**
+     * Advance the durable assessment schedule from the persisted planning
+     * primitives. Coverage is never cleared without a validated semantic result.
+     */
+    private cycleAssessments;
+    private runAssessmentCycle;
     private assessMilestones;
     recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult>;
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;
-    recordMilestone(executionId: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number): Promise<ExecutionResponse<ExecutionSummary>>;
+    /**
+     * Pre-write enforcement for an active managed execution: direct writes must
+     * land inside the accepted write scope, and opaque or delegated mutation
+     * channels are refused because their destination cannot be verified.
+     */
+    executionWriteDecision(workspace: string, sessionId: string, exec: {
+        readonly name: string;
+        readonly arguments?: unknown;
+    }): Promise<{
+        readonly kind: 'deny';
+        readonly reason: string;
+    } | undefined>;
+    private applyStopEffects;
+    /** Stop every active managed execution owned by a root session. */
+    stopSession(workspace: string, sessionId: string, reason?: string): Promise<void>;
+    private ensureLeadObligations;
+    /** Deliver at most one confirmed lead return per persisted obligation. */
+    deliverLeadReturns(workspace: string): Promise<void>;
+    private claimLeadObligation;
+    private updateLeadObligation;
+    recordMilestone(executionId: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number, attemptKey?: string): Promise<ExecutionResponse<ExecutionSummary>>;
     /** Record one Host milestone for every active execution owned by a session. */
-    recordSessionMilestone(workspace: string, sessionId: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number): Promise<void>;
+    recordSessionMilestone(workspace: string, sessionId: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number, attemptKey?: string): Promise<void>;
+    /** Record one Host milestone for every active execution in a workspace. */
+    recordWorkspaceMilestone(workspace: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number, attemptKey?: string, sessionId?: string): Promise<void>;
+    /** Register a workspace for recovery only from a Host lifecycle event. */
+    registerWorkspace(workspace: string): void;
+    /** Drive one reconciliation pass for a workspace (event or timer path). */
+    reconcileNow(workspace: string): Promise<void>;
+    /** Record a recovery milestone for restored active executions of a session. */
+    recordRecovery(workspace: string, sessionId: string): Promise<void>;
     dispose(): Promise<void>;
     get isDisposed(): boolean;
     snapshotState(workspace: string): Promise<ExecutionRegistryState>;

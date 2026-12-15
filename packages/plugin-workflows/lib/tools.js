@@ -401,7 +401,22 @@ async function sessionRun(host, runId, options = {}) {
 }
 /** Execute one tool action. */
 export async function executeWorkflowsTool(value, host) {
-    const request = parseWorkflowsToolArgs(value);
+    let request;
+    try {
+        request = parseWorkflowsToolArgs(value);
+    }
+    catch (error) {
+        const rawAction = typeof value === 'object' && value !== null && !Array.isArray(value)
+            ? value.action
+            : undefined;
+        if (typeof rawAction === 'string' &&
+            (rawAction === 'execution_begin' ||
+                rawAction === 'execution_status' ||
+                rawAction === 'execution_stop')) {
+            return serializeExecutionResponse(executionFailure('OWNER_DECISION_REQUIRED', error instanceof Error ? error.message : String(error), { details: { field: 'arguments' } }));
+        }
+        throw error;
+    }
     const at = host.now?.() ?? Date.now();
     switch (request.action) {
         case 'list': {

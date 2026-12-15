@@ -146,6 +146,8 @@ export interface SplitExecutionReservationInput {
     readonly expectedFingerprint?: string;
     /** Required when the broad reservation is active: runtime release was verified first. */
     readonly relinquishmentVerified?: boolean;
+    /** Required deliverables from the confirmed handoff plan, when the parent lane carries no descriptor. */
+    readonly requiredDeliverables?: readonly string[];
     readonly children: readonly SplitReservationChild[];
 }
 /** Atomically replace one broad reservation with disjoint child reservations. */
@@ -179,6 +181,8 @@ export type ExecutionRegistryMutator = (document: ExecutionRegistryDocument, con
  */
 export declare function transactExecutionRegistry(workspace: string, options: ExecutionRegistryOptions, mutate: ExecutionRegistryMutator): Promise<ExecutionRegistryDocument>;
 export interface RecoverExecutionRegistryInput {
+    /** Registry generation of the verified snapshot being replaced; required with a snapshot. */
+    readonly expectedGeneration?: number;
     readonly state?: ExecutionRegistryState;
     readonly reservations?: readonly ExecutionReservation[];
 }

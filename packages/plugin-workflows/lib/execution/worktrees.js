@@ -73,10 +73,16 @@ async function resolveContext(workspace) {
     }
     return {
         repositoryRoot,
+        callerRoot: workspaceRoot,
         commonDir,
         parent: dirname(repositoryRoot),
         repositoryId: foldPath(commonDir),
     };
+}
+function sameOrNestedPath(candidate, root) {
+    const left = foldPath(candidate);
+    const right = foldPath(root);
+    return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 function validateRequest(request) {
     if (typeof request.workspace !== 'string' ||
@@ -118,7 +124,7 @@ export async function planExecutionWorktree(request) {
         };
     }
     const revision = request.baseRevision.trim();
-    const resolved = await runGit(context.repositoryRoot, [
+    const resolved = await runGit(context.callerRoot, [
         'rev-parse',
         '--verify',
         '--end-of-options',
@@ -149,12 +155,13 @@ export async function planExecutionWorktree(request) {
             reason: 'the generated destination is not a direct sibling of the repository',
         };
     }
-    if (foldPath(lexical) === foldPath(context.repositoryRoot) ||
-        foldPath(lexical) === foldPath(context.commonDir)) {
+    if (sameOrNestedPath(lexical, context.repositoryRoot) ||
+        sameOrNestedPath(lexical, context.commonDir) ||
+        sameOrNestedPath(lexical, context.callerRoot)) {
         return {
             ok: false,
             code: 'PATH_CONFLICT',
-            reason: 'the generated destination collides with the repository itself',
+            reason: 'the generated destination collides with the repository or the caller worktree',
         };
     }
     let target = lexical;
@@ -177,6 +184,19 @@ export async function planExecutionWorktree(request) {
                 ok: false,
                 code: 'PATH_CONFLICT',
                 reason: 'the destination resolves through an alias outside its canonical sibling path',
+                root: foldPath(target),
+                branch,
+                baseRevision,
+                preserved: true,
+            };
+        }
+        if (sameOrNestedPath(target, context.repositoryRoot) ||
+            sameOrNestedPath(target, context.commonDir) ||
+            sameOrNestedPath(target, context.callerRoot)) {
+            return {
+                ok: false,
+                code: 'PATH_CONFLICT',
+                reason: 'the destination resolves to the repository or caller worktree itself',
                 root: foldPath(target),
                 branch,
                 baseRevision,
@@ -289,11 +309,12 @@ async function verifyExisting(spec) {
             preserved: true,
         };
     }
-    if (spec.root === foldPath(spec.context.repositoryRoot)) {
+    if (spec.root === foldPath(spec.context.repositoryRoot) ||
+        sameOrNestedPath(spec.root, spec.context.callerRoot)) {
         return {
             ok: false,
             code: 'PATH_CONFLICT',
-            reason: 'the destination is the repository main worktree; a write lane needs its own sibling',
+            reason: 'the destination is the repository main or caller worktree; a write lane needs its own sibling',
             root: spec.root,
             branch: spec.branch,
             baseRevision: spec.baseRevision,
@@ -562,7 +583,7 @@ export async function prepareExecutionWorktree(request) {
             callId: request.callId,
             laneKey: request.laneKey,
             session: request.session,
-        }, { store: request.workspace });
+        }, { storeRoot: spec.context.commonDir });
         if (!reserved.ok) {
             return {
                 ok: false,

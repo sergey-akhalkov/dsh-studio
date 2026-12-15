@@ -1,6 +1,8 @@
 export interface RepositoryWorktreeContext {
     /** Canonical main worktree root, used as the repository identity. */
     readonly repositoryRoot: string;
+    /** Canonical root of the worktree the starting session is running in. */
+    readonly callerRoot: string;
     readonly commonDir: string;
     /** Canonical parent directory holding the repository and its siblings. */
     readonly parent: string;

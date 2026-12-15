@@ -206,6 +206,8 @@ export declare function recognizeFileWrite(exec: {
     readonly name: string;
     readonly arguments?: unknown;
 }): FileWriteIntent | undefined;
+/** Normalize a model path into a workspace-relative slash path, or refuse it. */
+export declare function workspaceRelativePath(workspace: string, path: string): string | undefined;
 export interface AuthorizationWriteInput {
     readonly workspace: string;
     readonly exec: {

@@ -519,14 +519,11 @@ describe('authenticated repository reservation registry', () => {
     const lock = join(fixture.commonDir, 'dsh-studio', 'execution', 'state.lock')
     await mkdir(lock, { recursive: true })
     await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'dead', pid: 2147483646 }))
-    const loadCopy = async (id: 'a' | 'b') =>
-      (id === 'a'
-        ? // @ts-expect-error -- the Vite query loads an independent registry module instance
-          await import('../../src/host/execution/registry.ts?copy=a')
-        : // @ts-expect-error -- the Vite query loads an independent registry module instance
-          await import(
-            '../../src/host/execution/registry.ts?copy=b'
-          )) as typeof import('../../src/host/execution/registry.ts')
+    const loadCopy = async (id: 'a' | 'b') => {
+      // The Vite query loads an independent registry module instance.
+      const path = `../../src/host/execution/registry.ts?copy=${id}`
+      return (await import(/* @vite-ignore */ path)) as typeof import('../../src/host/execution/registry.ts')
+    }
     const [firstRegistry, secondRegistry] = await Promise.all([loadCopy('a'), loadCopy('b')])
     expect(firstRegistry).not.toBe(secondRegistry)
     const options = { auth, clock: () => 3100 }

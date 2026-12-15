@@ -1,4 +1,28 @@
 import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
+/** Persisted intake facts kept alongside the execution registry state. */
+export interface ProcessedOwnerEvent {
+    readonly scopeRevision: number;
+    readonly authorizationId: string;
+}
+export interface PendingIntakeObligation {
+    readonly message: string;
+    readonly rootSessionId: string;
+    readonly workspaceId: string;
+    readonly repositoryId: string;
+    readonly observedAt: number;
+    readonly eventId?: string;
+    readonly goalEpoch?: string;
+    readonly details?: Readonly<Record<string, unknown>>;
+}
+export type ScopeRegistryState = ExecutionRegistryState & {
+    readonly processedOwnerEvents?: Readonly<Record<string, ProcessedOwnerEvent>>;
+    readonly pendingIntakes?: Readonly<Record<string, PendingIntakeObligation>>;
+    readonly eventSequence?: number;
+};
+export type ChildDelegationPolicy = 'allowed' | 'forbidden';
+export type ScopeAuthorizationRecord = AuthorizationRecord & {
+    readonly childDelegation?: ChildDelegationPolicy;
+};
 /**
  * Resolve continuousExecution settings. The base contract treats an explicit
  * null field as omitted through `??`; Host validation must refuse it instead.
@@ -161,7 +185,7 @@ export interface ExecutionService {
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;
-    recordMilestone?(executionId: string, kind: AssessmentTriggerKind, observedAt?: number): Promise<ExecutionResponse<ExecutionSummary>>;
+    recordMilestone?(executionId: string, kind: AssessmentTriggerKind, observedAt?: number, attemptKey?: string): Promise<ExecutionResponse<ExecutionSummary>>;
     dispose?(): void | Promise<void>;
 }
 export interface ExecutionServiceOptions {
@@ -187,10 +211,7 @@ export declare class InMemoryExecutionService implements ExecutionService {
     private readonly hooks;
     private registry;
     private readonly latestByRoot;
-    private readonly processedEvents;
-    private readonly pendingGaps;
     private readonly admittedBegins;
-    private triggerSequence;
     private disposed;
     constructor(options: ExecutionServiceOptions);
     private now;
@@ -198,14 +219,16 @@ export declare class InMemoryExecutionService implements ExecutionService {
     private authForRoot;
     private revalidatePlan;
     private makeAuthorization;
+    private recordUnresolvedIntake;
+    private withoutPending;
     recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult>;
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;
-    recordMilestone(executionId: string, kind: AssessmentTriggerKind, observedAt?: number): Promise<ExecutionResponse<ExecutionSummary>>;
+    recordMilestone(executionId: string, kind: AssessmentTriggerKind, observedAt?: number, attemptKey?: string): Promise<ExecutionResponse<ExecutionSummary>>;
     dispose(): void;
     /** Current authenticated execution state, for Host projection and adapters. */
-    snapshotState(): ExecutionRegistryState;
+    snapshotState(): ScopeRegistryState;
     /** Restore a verified persisted state before any operation is admitted. */
     restoreState(state: ExecutionRegistryState): void;
 }

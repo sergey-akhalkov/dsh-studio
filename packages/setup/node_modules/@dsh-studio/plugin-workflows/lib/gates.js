@@ -601,7 +601,7 @@ export function recognizeFileWrite(exec) {
     return { tool: exec.name, paths, conflict: paths.some((path) => path !== paths[0]) };
 }
 /** Normalize a model path into a workspace-relative slash path, or refuse it. */
-function workspaceRelativePath(workspace, path) {
+export function workspaceRelativePath(workspace, path) {
     const normalized = path.replaceAll('\\', '/');
     // A drive-relative target (D:foo) resolves against that drive's current
     // directory and a UNC or extended-length prefix names another namespace;

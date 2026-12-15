@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-continuous-parallel-execution",
+  "scope": "task",
+  "taskId": "c80e58cffc27570f",
+  "digest": "71397228465a6873270875d33478cf24544cfd5c62c6c90726dc2129c22fbfdb",
+  "worktreeDigest": "0c6663778a943723599430763881a7e79a35a57c2e48ab4bf1217902d008bbb6",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-15T16:10:55.364Z"
+}
