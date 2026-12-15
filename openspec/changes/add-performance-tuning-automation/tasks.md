@@ -38,7 +38,10 @@ committed contracts. The serial integration tail owns shared Host registration a
 - [x] 2.3 Implement independent task identification, supported dependency reconstruction, attainable
       baseline selection, and counterfactual critical-path calculations. Test a 12-minute review reduced
       to six minutes alongside ten-minute tests, a non-critical build, a dependent start, and an
-      unsupported dependency assumption.
+      unsupported dependency assumption. Verify through registered confirmations that an unsupported
+      dependency graph or a mandatory parallel longer operation gates engineering proof as
+      `critical-path-unproven` (measured/quiet), and that confirmed baseline repeats count current + two
+      recent observations as samples=3/verified while confirmed owner waits are clipped to the window.
 - [x] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
       impacts separately. Test ten overlapping tasks with ten minutes of owner savings and 100 task-minutes
       of engineering savings, partial overlaps, owner-decision waits, increased resource use, and that
@@ -53,7 +56,18 @@ committed contracts. The serial integration tail owns shared Host registration a
       verification) through the registered performance_evidence tool for confirmed and estimated verified
       optimizations, measured duration sum (1000+120000+121000=242000ms below floor; percentile data not
       treated as sum), explicit D8 gap confirmation, 300000ms raw phase without D8 stays quiet, ready-gap
-      exposure/blank-field materiality. Verify that a missing direct measurement cannot promote a better-instrumented
+      exposure/blank-field materiality. Verify confirmation interval/acceptance merge with explicit conflict
+      gating and conflict with an existing 17d/samples>=50 canonical issue; confirmation exposure numbers
+      are discarded when measured sum is absent or 1ms; alphanumeric modifiers (E2E, p95) keep minimum 5;
+      shared/mixed operators (`minimum 3 observations and 5 runs`, `at least 3 observations and no fewer
+      than five runs`) take the maximum and stay pending at 4/improved at 5. Remainder reconciliation
+      updates gap missingMeasurement/acceptance and checks foreign measurement issues and PRs too;
+      non-blank criteria and D8 suitability apply to the selected remainder measurement, and canonical
+      conflicts on the remainder fingerprint suppress before partial remainders. Verify CLI incomplete
+      authors (`app/`, missing, bare app login without viewerDidAuthor), viewerDidAuthor app confirmation,
+      foreign authors remaining foreign, terminal recovery preserving report and both research sessions,
+      and shared/no-fewer-than/not-less-than/minimum: digit-word minimum grammar at 4/5 observations.
+      Verify that a missing direct measurement cannot promote a better-instrumented
       cheap candidate, that unmeasured exposure is never presented as recoverable time, that an unknown
       optional factor sorts after a measured value, and that every input permutation of the `[8, 12]`,
       `[11, 15]`, `[14, 18]` ranges and of a growth-known versus growth-unknown pair selects the same
@@ -151,7 +165,10 @@ committed contracts. The serial integration tail owns shared Host registration a
       updates or removes only the owned task. One shared RRULE parser rejects non-UTC DTSTART, duplicate
       INTERVAL, and unsupported parameters before registry copy/sync while preserving the old registry;
       window records retain schedule membership across DAILY/INTERVAL/DAILY cycles and lease handoff keeps
-      every research session excluded. Two sessions sharing a runId cannot share a live attempt; freeze
+      every research session excluded. Verify Vitest reports receive expanded descendants exclusions and
+      fail closed on unknown origin; publisher authorization evaluates the clock function freshly during
+      GitHub reads and between reopen/label/comment writes; freeze rejects dates/versions/percentages in
+      either title part while documented hyphen-separated examples pass. Two sessions sharing a runId cannot share a live attempt; freeze
       rejects comma/owner/reserved-marker drafts while keeping claimed; rejection matching uses frozen
       occurrence/logical runId even when the session id differs or runId was omitted.
 - [x] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing

@@ -140,6 +140,18 @@ export function evaluateCandidate(candidate) {
         gate.push('verification');
     if ((range?.upperMs ?? 0) <= 0)
         gate.push('no-positive-impact');
+    if (candidate.type === 'optimization') {
+        const engineering = candidate.impact?.engineeringMs;
+        const unknownEngineering = (candidate.impact?.unknown ?? []).some((reason) => reason.startsWith('task:') ||
+            reason === 'dependency-graph-unsupported' ||
+            reason === 'engineering-impact-unsupported');
+        if (unknownEngineering || (engineering !== undefined && engineering <= 0)) {
+            gate.push('critical-path-unproven');
+        }
+    }
+    if ((candidate.impact?.unknown ?? []).some((reason) => reason === 'interval-conflict' || reason === 'acceptance-conflict')) {
+        gate.push('criteria-conflict');
+    }
     return { ...withCost, level: gate.length === 0 ? 'verified' : 'measured', gate };
 }
 /** The register: every candidate gated, with shared causes counted once. */

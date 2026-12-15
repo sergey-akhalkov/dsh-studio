@@ -271,7 +271,26 @@ function mergeObservations(group) {
     let conflictConfirmed = false;
     let conflictEstimated = false;
     let claim = 'direct';
+    let interval;
+    let acceptance;
+    let intervalConflict = false;
+    let acceptanceConflict = false;
     for (const observation of group) {
+        if (observation.interval !== undefined) {
+            const normalized = observation.interval.trim().toLowerCase();
+            if (interval === undefined)
+                interval = observation.interval;
+            else if (interval.trim().toLowerCase() !== normalized)
+                intervalConflict = true;
+        }
+        if (observation.acceptance !== undefined) {
+            const normalized = JSON.stringify(observation.acceptance.map((value) => value.trim()).sort());
+            if (acceptance === undefined)
+                acceptance = observation.acceptance;
+            else if (JSON.stringify(acceptance.map((value) => value.trim()).sort()) !== normalized) {
+                acceptanceConflict = true;
+            }
+        }
         sources.push(observation.source);
         durations.push(...observation.durations);
         if (percentiles === undefined && observation.percentiles !== undefined) {
@@ -362,6 +381,10 @@ function mergeObservations(group) {
         claim,
         conflictConfirmed,
         conflictEstimated,
+        ...(interval === undefined ? {} : { interval }),
+        ...(acceptance === undefined ? {} : { acceptance }),
+        intervalConflict,
+        acceptanceConflict,
     };
 }
 function engineeringOf(taskGraphs, candidateId) {
@@ -417,8 +440,8 @@ function candidateOf(merged, windowDays) {
             ...(merged.sharedMechanisms.length === 0
                 ? {}
                 : { sharedMechanisms: merged.sharedMechanisms }),
-            ...(first.interval === undefined ? {} : { interval: first.interval }),
-            ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
+            ...(merged.interval === undefined ? {} : { interval: merged.interval }),
+            ...(merged.acceptance === undefined ? {} : { acceptance: merged.acceptance }),
         };
     }
     const engineering = engineeringOf(merged.taskGraphs, first.id);
@@ -463,6 +486,8 @@ function candidateOf(merged, windowDays) {
         ...engineering.unknown,
         ...(merged.conflictConfirmed ? ['owner-impact-conflict:confirmed'] : []),
         ...(merged.conflictEstimated ? ['owner-impact-conflict:estimated'] : []),
+        ...(merged.intervalConflict ? ['interval-conflict'] : []),
+        ...(merged.acceptanceConflict ? ['acceptance-conflict'] : []),
     ];
     const impact = {
         ...(confirmed === undefined ? {} : { confirmed }),
@@ -513,8 +538,8 @@ function candidateOf(merged, windowDays) {
         refs: merged.refs,
         ...(verification === undefined ? {} : { verification }),
         ...(merged.sharedMechanisms.length === 0 ? {} : { sharedMechanisms: merged.sharedMechanisms }),
-        ...(first.interval === undefined ? {} : { interval: first.interval }),
-        ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
+        ...(merged.interval === undefined ? {} : { interval: merged.interval }),
+        ...(merged.acceptance === undefined ? {} : { acceptance: merged.acceptance }),
         ...(gap === undefined ? {} : { gap }),
     };
 }
@@ -812,15 +837,28 @@ export async function collectPerformanceEvidence(request, deps) {
                 ...(confirmation.resources === undefined
                     ? {}
                     : { resources: confirmation.resources }),
-                ...(confirmation.gap === undefined ? {} : { gap: confirmation.gap }),
+                ...(confirmation.gap === undefined
+                    ? {}
+                    : { gap: { ...confirmation.gap, exposureMs: 0, knownDurationsMs: 0 } }),
                 refs: [`investigation:${id}`],
             };
-        const candidate = candidateOf(mergeObservations(confirmationObservation === undefined ? group : [...group, confirmationObservation]), windowDays);
+        const clippedConfirmation = confirmationObservation === undefined
+            ? undefined
+            : clipObservation(confirmationObservation, bounds);
+        const candidate = candidateOf(mergeObservations(clippedConfirmation === undefined ? group : [...group, clippedConfirmation]), windowDays);
         if (candidate.claim !== 'direct')
             return candidate;
         const repeated = repeatGroups.get(id) ?? [];
-        const comparable = repeated.filter((observation) => (observation.claim ?? 'direct') === 'direct' &&
-            comparableBaseline(observation.baseline, candidate.baseline));
+        const confirmedBaseline = confirmation?.baseline ?? clippedConfirmation?.baseline;
+        const comparable = repeated.filter((observation) => {
+            if ((observation.claim ?? 'direct') !== 'direct')
+                return false;
+            if (comparableBaseline(observation.baseline, candidate.baseline))
+                return true;
+            return (confirmedBaseline !== undefined &&
+                observation.baseline === undefined &&
+                comparableBaseline(candidate.baseline, confirmedBaseline));
+        });
         if (comparable.length === 0)
             return candidate;
         return { ...candidate, samples: mergeObservations(comparable).samples };

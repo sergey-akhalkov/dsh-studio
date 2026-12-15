@@ -13,7 +13,11 @@ import {
   type ResourceImpact,
   type SupportedRange,
 } from './performance-contract.js'
-import { type RankedMeasurementGap, rankMeasurementGaps } from './performance-ranking.js'
+import {
+  measurementGapQualifies,
+  type RankedMeasurementGap,
+  rankMeasurementGaps,
+} from './performance-ranking.js'
 import { readPerformanceWindowRecords } from './performance-window.js'
 import { fingerprintOf, publishableLabelConflict } from './publisher.js'
 
@@ -471,7 +475,9 @@ function mentionsCriterion(text: string, criterion: string): boolean {
   const normalizedCriterion = normalizeIdentityPart(criterion)
   if (normalizedCriterion === '') return false
   const escaped = normalizedCriterion.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'u').test(normalizedText)
+  return new RegExp(`(?<![a-z0-9])(?<!\\.\\d)${escaped}(?![a-z0-9]|\\.\\d)`, 'u').test(
+    normalizedText,
+  )
 }
 
 function issueAppOwned(
@@ -704,6 +710,24 @@ export function reconcilePerformanceCandidate(
       ...relatedFields,
     }
   }
+  // Conflicting canonical PR criteria suppress before a matching issue could
+  // return an eligible comment or reopen.
+  for (const pull of existing.pullRequests ?? []) {
+    const parsed = parseCanonicalTitle(pull.title)
+    if (parsed === undefined) continue
+    if (performanceFingerprint(pull.title) !== candidateFingerprint) continue
+    if (criteriaConfirmed(pull, candidate, `${pull.title}\n${pull.body ?? ''}`)) continue
+    return {
+      candidateId: candidate.id,
+      identity,
+      status: 'covered',
+      action: 'none',
+      coverage: 'full',
+      reason: `existing canonical pull request #${String(pull.number)} has different interval or acceptance criteria; its fingerprint cannot be published again in this window`,
+      references: [`pr:#${String(pull.number)}`],
+      ...relatedFields,
+    }
+  }
   const issues = allIssues.filter((issue) => issueMatches(candidate, issue))
   for (const issue of issues) {
     const linkReferences =
@@ -891,17 +915,75 @@ export function reconcilePerformanceCandidate(
         (left.coverage === right.coverage ? 0 : left.coverage === 'full' ? -1 : 1) ||
         left.name.localeCompare(right.name),
     )
+  const remainderSuitable = (
+    remainder: {
+      readonly verified?: boolean
+      readonly mechanism: string
+      readonly acceptance: readonly string[]
+    },
+    source: Candidate,
+  ): boolean => {
+    if (
+      remainder.verified !== true ||
+      remainder.mechanism.trim() === '' ||
+      remainder.acceptance.length === 0 ||
+      remainder.acceptance.some((criterion) => criterion.trim() === '')
+    ) {
+      return false
+    }
+    if (source.type !== 'measurement-gap') return true
+    if (source.gap === undefined) return false
+    return measurementGapQualifies({
+      ...source.gap,
+      missingMeasurement: remainder.mechanism,
+      acceptance: [...remainder.acceptance],
+    })
+  }
   const remainderCovered = (
     mechanism: string,
     acceptance: readonly string[],
   ): ReconciliationResult | undefined => {
-    const remainderCandidate = { ...candidate, mechanism, acceptance }
+    const remainderCandidate = {
+      ...candidate,
+      mechanism,
+      acceptance,
+      ...(candidate.gap === undefined
+        ? {}
+        : {
+            gap: {
+              ...candidate.gap,
+              missingMeasurement: mechanism,
+              acceptance: [...acceptance],
+            },
+          }),
+    }
     const remainderIdentity = canonicalFindingIdentity({
       type: candidate.type,
       component: candidate.component,
       ...(candidate.type === 'optimization' ? { mechanism } : { missingMeasurement: mechanism }),
     })
+    const remainderFingerprint = performanceFingerprint(
+      canonicalTitleOfCandidate(remainderCandidate),
+    )
     for (const issue of allIssues) {
+      if (parseCanonicalTitle(issue.title) !== undefined) {
+        if (performanceFingerprint(issue.title) === remainderFingerprint) {
+          if (
+            !criteriaConfirmed(issue, remainderCandidate, `${issue.title}\n${issue.body ?? ''}`)
+          ) {
+            return {
+              candidateId: candidate.id,
+              identity: remainderIdentity,
+              status: issueAppOwned(issue, existing) ? 'covered' : 'foreign-equivalent',
+              action: 'none',
+              coverage: 'full',
+              reason: `existing canonical issue #${String(issue.number)} has conflicting criteria for the remainder fingerprint`,
+              references: [`issue:#${String(issue.number)}`],
+              ...relatedFields,
+            }
+          }
+        }
+      }
       if (!issueMatches(remainderCandidate, issue)) continue
       const foreign = !issueAppOwned(issue, existing) && issue.association !== 'uncertain'
       return {
@@ -917,6 +999,69 @@ export function reconcilePerformanceCandidate(
         coverage: issue.association === 'uncertain' ? 'none' : 'full',
         reason: `uncovered remainder is already covered by existing issue #${String(issue.number)}`,
         references: [`issue:#${String(issue.number)}`],
+        ...relatedFields,
+      }
+    }
+    for (const pull of existing.pullRequests ?? []) {
+      const text = `${pull.title}\n${pull.body ?? ''}`
+      const parsed = parseCanonicalTitle(pull.title)
+      if (
+        parsed !== undefined &&
+        performanceFingerprint(pull.title) === remainderFingerprint &&
+        !criteriaConfirmed(pull, remainderCandidate, text)
+      ) {
+        return {
+          candidateId: candidate.id,
+          identity: remainderIdentity,
+          status: 'covered',
+          action: 'none',
+          coverage: 'full',
+          reason: `existing canonical pull request #${String(pull.number)} has conflicting criteria for the remainder fingerprint`,
+          references: [`pr:#${String(pull.number)}`],
+          ...relatedFields,
+        }
+      }
+      const type =
+        parsed?.type ??
+        pull.type ??
+        (remainderCandidate.type === 'optimization'
+          ? /optimi[sz]/iu.test(text)
+            ? 'optimization'
+            : undefined
+          : /measur/iu.test(text)
+            ? 'measurement-gap'
+            : undefined)
+      if (type !== remainderCandidate.type) continue
+      const pullComponent =
+        parsed?.component ??
+        (pull.component === undefined
+          ? mentions(text, remainderCandidate.component)
+            ? component
+            : undefined
+          : normalizeIdentityPart(pull.component))
+      if (pullComponent !== component) continue
+      const pullMechanism =
+        parsed?.mechanism ??
+        (pull.mechanism === undefined
+          ? mentions(text, mechanism)
+            ? normalizeIdentityPart(mechanism)
+            : undefined
+          : normalizeIdentityPart(pull.mechanism))
+      if (
+        pullMechanism === undefined ||
+        !mechanismsEquivalent(pullMechanism, normalizeIdentityPart(mechanism))
+      ) {
+        continue
+      }
+      if (!criteriaConfirmed(pull, remainderCandidate, text)) continue
+      return {
+        candidateId: candidate.id,
+        identity: remainderIdentity,
+        status: pull.association === 'uncertain' ? 'uncertain' : 'covered',
+        action: 'none',
+        coverage: pull.association === 'uncertain' ? 'none' : 'full',
+        reason: `uncovered remainder is already covered by pull request #${String(pull.number)}`,
+        references: [`pr:#${String(pull.number)}`],
         ...relatedFields,
       }
     }
@@ -999,12 +1144,7 @@ export function reconcilePerformanceCandidate(
       }
     }
     const remainder = change.remainder
-    if (
-      remainder !== undefined &&
-      remainder.verified === true &&
-      remainder.mechanism.trim() !== '' &&
-      remainder.acceptance.length > 0
-    ) {
+    if (remainder !== undefined && remainderSuitable(remainder, candidate)) {
       const alreadyCovered = remainderCovered(remainder.mechanism, remainder.acceptance)
       if (alreadyCovered !== undefined) return alreadyCovered
       const remainderIdentity = canonicalFindingIdentity({
@@ -1127,12 +1267,7 @@ export function reconcilePerformanceCandidate(
           ...relatedFields,
         }
       }
-      if (
-        record.remainder !== undefined &&
-        record.remainder.verified === true &&
-        record.remainder.mechanism.trim() !== '' &&
-        record.remainder.acceptance.length > 0
-      ) {
+      if (record.remainder !== undefined && remainderSuitable(record.remainder, candidate)) {
         const alreadyCovered = remainderCovered(
           record.remainder.mechanism,
           record.remainder.acceptance,
@@ -1646,15 +1781,27 @@ function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): nu
   let required: number | undefined
   const nouns = '(?:observations?|samples?|runs?|measurements?|trials?|forms?)'
   const numberWords = '(one|two|three|four|five|six|seven|eight|nine|ten)'
-  const modifiers = `(?:(?!(?:${numberWords.slice(1, -1)})\\b)[a-z-]+\\s+){0,4}?`
-  const numeric = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s*(\\d+)\\s+${modifiers}${nouns}\\b`,
-    'giu',
-  )
+  const modifiers = `(?:(?!(?:${numberWords.slice(1, -1)})\\b)(?=[a-z0-9-]*[a-z])[a-z0-9][a-z0-9-]*\\s+){0,4}?`
+  const operators =
+    '(?:minimum(?:\\s+of)?\\s*:?|at\\s+least|min\\.?|>=|no\\s+fewer\\s+than|not\\s+less\\s+than)'
+  const wordOperators =
+    '(?:minimum(?:\\s+of)?\\s*:?|at\\s+least|min\\.?|no\\s+fewer\\s+than|not\\s+less\\s+than)'
+  const numeric = new RegExp(`${operators}\\s*(\\d+)\\s+${modifiers}${nouns}\\b`, 'giu')
   const wordPattern = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*${numberWords}\\s+${modifiers}${nouns}\\b`,
+    `${wordOperators}\\s*${numberWords}\\s+${modifiers}${nouns}\\b`,
     'giu',
   )
+  const countToken = `(\\d+|${numberWords})`
+  const sharedMinimum = new RegExp(
+    `${operators}\\s*${countToken}\\s+${modifiers}${nouns}\\b((?:\\s*(?:,|and)\\s*(?:${operators}\\s*)?${countToken}\\s+${modifiers}${nouns}\\b)*)`,
+    'giu',
+  )
+  const countInText = new RegExp(`(?:^|\\s)${countToken}\\s+${modifiers}${nouns}\\b`, 'giu')
+  const parseCount = (token: string | undefined): number | undefined => {
+    if (token === undefined) return undefined
+    const numeric = /^\d+$/u.test(token) ? Number(token) : NUMBER_WORDS[token]
+    return numeric !== undefined && numeric > 0 ? numeric : undefined
+  }
   const reverseNumeric = new RegExp(
     `(\\d+)\\s*\\+?\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
     'giu',
@@ -1665,7 +1812,7 @@ function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): nu
     'giu',
   )
   const trailingOperatorNumeric = new RegExp(
-    `${nouns}\\s*(?:>=|minimum(?:\\s+of)?\\b|at\\s+least\\b|min\\.?)\\s*(\\d+)\\b`,
+    `${nouns}\\s*:?\\s*(?:>=|minimum(?:\\s+of)?\\b|at\\s+least\\b|min\\.?)\\s*(\\d+)\\b`,
     'giu',
   )
   const reverseWord = new RegExp(
@@ -1677,11 +1824,17 @@ function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): nu
     'giu',
   )
   const trailingOperatorWord = new RegExp(
-    `${nouns}\\s+(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s+${numberWords}\\b`,
+    `${nouns}\\s*:?\\s*${wordOperators}\\s*${numberWords}\\b`,
     'giu',
   )
   for (const criterion of acceptance ?? []) {
     const text = criterion.trim().toLowerCase().replaceAll('≥', '>=').replaceAll('≤', '<=')
+    for (const match of text.matchAll(sharedMinimum)) {
+      for (const count of (match[0] ?? '').matchAll(countInText)) {
+        const value = parseCount(count[1])
+        if (value !== undefined) required = Math.max(required ?? 0, value)
+      }
+    }
     for (const pattern of [
       numeric,
       reverseNumeric,

@@ -412,7 +412,7 @@ export function apply(ctx: Context): void {
     projectEvidence,
     workflowPhases: async (query) => readWorkflowPhaseEvidence(await expandExclusions(query)),
     reviewRecords: async (query) => readProjectReviewEvidence(await expandExclusions(query)),
-    testMeasurements: readVitestMeasurements,
+    testMeasurements: async (query) => readVitestMeasurements(await expandExclusions(query)),
   })
   const boundMainRoot = (exec: ToolRunContext): string | undefined => mainRootOf(workspaceOf(exec))
   const sessions = (): IssueSessionApi | undefined => {

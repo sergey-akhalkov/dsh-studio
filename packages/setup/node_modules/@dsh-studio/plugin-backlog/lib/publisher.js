@@ -449,7 +449,7 @@ export async function publishStageReport(input) {
     const comments = commentsOf(parsed, input.issue);
     const existing = comments.find((comment) => typeof comment.body === 'string' &&
         comment.body.includes(marker) &&
-        isAppAuthor(comment, identity));
+        commentAuthorState(comment, identity) === 'app');
     if (existing !== undefined) {
         await appendJournalEntry(input.root, {
             kind: 'publication',
@@ -479,7 +479,7 @@ export async function publishStageReport(input) {
         : [];
     const confirmed = verifiedComments.some((comment) => typeof comment.body === 'string' &&
         comment.body.includes(marker) &&
-        isAppAuthor(comment, identity));
+        commentAuthorState(comment, identity) === 'app');
     if (!confirmed) {
         throw new Error(`backlog publish: the ${input.stage} report on issue #${String(input.issue)} could not be verified; it stays pending`);
     }
@@ -630,12 +630,39 @@ function commentsOf(issue, number) {
     return issue.comments;
 }
 /** Distinguish a confirmed foreign author from missing/incomplete author data. */
-function issueAuthorState(issue, identity) {
-    const author = issue.author;
-    if (author === undefined || typeof author.login !== 'string' || author.login.trim() === '') {
-        return 'unknown';
+function completeAuthorLogin(author) {
+    if (author === undefined || typeof author.login !== 'string')
+        return undefined;
+    const login = author.login.trim();
+    if (login === '' || !/[a-z0-9]/iu.test(login) || login.endsWith('/'))
+        return undefined;
+    if (login.startsWith('app/')) {
+        const name = login.slice(4);
+        if (name === '' || name.includes('/') || !/^[a-z0-9._-]+$/iu.test(name))
+            return undefined;
     }
+    return login;
+}
+function issueAuthorState(issue, identity) {
+    if (completeAuthorLogin(issue.author) === undefined)
+        return 'unknown';
     return isAppAuthor(issue, identity) ? 'app' : 'foreign';
+}
+/** Comment authorship: viewerDidAuthor confirms a bare app login from gh 2.97. */
+function commentAuthorState(comment, identity) {
+    const login = completeAuthorLogin(comment.author);
+    if (login === undefined)
+        return 'unknown';
+    if (comment.viewerDidAuthor === true)
+        return 'app';
+    if (isAppAuthor(comment, identity))
+        return 'app';
+    const slug = identity.appLogin.endsWith('[bot]')
+        ? identity.appLogin.slice(0, -5)
+        : identity.appLogin;
+    if (login === slug)
+        return 'unknown';
+    return 'foreign';
 }
 function matchingIssues(issues, job, fingerprint, identity) {
     // A copied marker is not a publication: only the app's own issue counts.
@@ -756,7 +783,7 @@ async function readBackIssue(input, number, identity, options) {
         // quote of the marker is public text, not the comment the app sent.
         const seen = commentsOf(issue, number).some((comment) => typeof comment.body === 'string' &&
             comment.body.includes(markerText) &&
-            isAppAuthor(comment, identity));
+            commentAuthorState(comment, identity) === 'app');
         if (!seen) {
             throw new Error(`backlog publish: the comment at issue #${String(number)} could not be read back`);
         }
@@ -894,7 +921,7 @@ async function authorizeWrite(context, operation, issue) {
         ...(context.input.callerSessionId === undefined
             ? {}
             : { callerSessionId: context.input.callerSessionId }),
-        now: context.input.guardNow ?? Date.now(),
+        now: (context.input.guardNow ?? Date.now)(),
         operation,
         ...(issue === undefined ? {} : { issue }),
     });
@@ -944,7 +971,7 @@ function withoutAbsentMarker(record, job, issues, identity) {
         const expectedTitle = (entry.title ?? '').trim().replace(/\s+/gu, ' ').toLowerCase();
         if (expectedTitle === '')
             return false;
-        return issues.some((issue) => issueAuthorState(issue, identity) === 'app' &&
+        return issues.some((issue) => issueAuthorState(issue, identity) !== 'foreign' &&
             typeof issue.title === 'string' &&
             issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
             typeof issue.body === 'string' &&
@@ -992,7 +1019,7 @@ function withEventIntent(record, job, fingerprint, occurrence, state, currentLab
         const marker = commentMarker(job, fingerprint, entry.occurrence);
         const visible = comments.some((comment) => typeof comment.body === 'string' &&
             comment.body.includes(marker) &&
-            isAppAuthor(comment, identity));
+            commentAuthorState(comment, identity) === 'app');
         // A marker alone is not a publication: an update whose label edit did not
         // apply still carries its comment, and must stay recoverable.
         const applied = entry.labels?.every((label) => currentLabels.includes(label)) === true;
@@ -1132,9 +1159,13 @@ async function updateDraft(context, canonical, record) {
     await writePublication(input.root, jobId, intent.record);
     const hasPendingEvent = record.pendingEvents?.some((entry) => entry.fingerprint === fingerprint && entry.occurrence === occurrence);
     const uncertainComment = hasPendingEvent === true &&
-        current.comments.some((comment) => typeof comment.body === 'string' &&
-            comment.body.includes(markerText) &&
-            issueAuthorState(comment, context.identity) === 'unknown');
+        current.comments.some((comment) => {
+            if (typeof comment.body !== 'string') {
+                return commentAuthorState(comment, context.identity) !== 'foreign';
+            }
+            return (comment.body.includes(markerText) &&
+                commentAuthorState(comment, context.identity) === 'unknown');
+        });
     if (uncertainComment) {
         throw new Error(`backlog publish: issue #${String(number)} carries this occurrence's comment marker but its author could not be verified; the pending event is preserved and nothing was sent`);
     }
@@ -1156,7 +1187,7 @@ async function updateDraft(context, canonical, record) {
     }
     const seen = current.comments.some((comment) => typeof comment.body === 'string' &&
         comment.body.includes(markerText) &&
-        isAppAuthor(comment, context.identity));
+        commentAuthorState(comment, context.identity) === 'app');
     if (seen) {
         // The comment landed earlier; confirm the issue is open and still carries
         // the marker and labels before recording the occurrence. An indeterminate
@@ -1298,7 +1329,7 @@ export async function publishDraft(input) {
                         .trim()
                         .replace(/\s+/gu, ' ')
                         .toLowerCase();
-                    const suspicious = all.issues.find((issue) => issueAuthorState(issue, identity) === 'app' &&
+                    const suspicious = all.issues.find((issue) => issueAuthorState(issue, identity) !== 'foreign' &&
                         typeof issue.title === 'string' &&
                         issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
                         !carriesOwnMarker(issue.body, job.id, fingerprint));
@@ -1452,7 +1483,7 @@ export function buildPublishTool(deps) {
                 ...(runId === undefined ? {} : { runId }),
                 ...(logicalRunId === undefined ? {} : { logicalRunId }),
                 ...(runId === undefined ? {} : { callerSessionId: runId }),
-                now: deps.now?.() ?? Date.now(),
+                now: (deps.now ?? Date.now)(),
             };
             if (deps.guard !== undefined) {
                 const refusal = await deps.guard(guardInput, exec);
@@ -1470,7 +1501,7 @@ export function buildPublishTool(deps) {
                 body,
                 ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
                 ...(runId === undefined ? {} : { callerSessionId: runId }),
-                guardNow: guardInput.now,
+                guardNow: deps.now ?? (() => Date.now()),
                 ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
                 ...(logicalRunId === undefined ? {} : { logicalRunId }),

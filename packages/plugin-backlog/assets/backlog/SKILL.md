@@ -182,3 +182,16 @@ requests; everything else stays private in the run report.
 - Freeze validates canonical title/labels; publication rechecks window ownership and lease before each external write and preserves stored label order, ambiguous pending creates, and lost comments with incomplete authors.
 - Reconciliation checks full coverage across issues, PRs, active changes, and private records before partial remainders; remainders are rechecked, mechanism tokens must be distinguishing, numeric criteria use token boundaries, and canonical PR criteria conflicts suppress creation.
 
+
+## Performance round-six hardening
+- Publication checks lease ownership with a fresh clock value at each external write; canonical titles use ASCII  -  and freeze rejects mutable date/version/percent suffixes.
+- Performance confirmations require critical-path proof, merge/clip criteria/waits explicitly, ignore unconfirmed gap exposure numbers, count recent repeats against confirmed baselines, and registered Vitest evidence receives full descendant exclusions.
+
+
+### Performance publisher/title follow-through
+- Ambiguous pending creates with app/unknown markerless title matches remain pending; lost-reply comments with missing body or incomplete authors remain pending without duplicates. Remainder reconciliation covers all sources and updates gap criteria; freeze rejects mutable dates/ranks/durations/versions/percentages.
+
+
+### Final performance notes
+- Comment authorization recognizes bare CLI app login only with viewerDidAuthor/app identity; unknown bare logins preserve pending comments. Incomplete app/ issue authors stay unknown. Terminal recovery preserves report and researchSessions. Remainders re-check all four existing-work sources, criteria, and D8 materiality. Minimum operators cover word/digit counts and colon forms.
+

@@ -1943,3 +1943,18 @@ remove the profile with `Remove-Item ~/.dsh/profiles/dev` (or wherever `DSH_HOME
 - performance_evidence accepts optional structured confirmations keyed by measured candidate ids to supply investigation evidence fragments; the Host recomputes verified optimizations in confirmed/estimated modes and explicit D8 measurement gaps without accepting prebuilt candidates. Raw durations alone never trigger a gap, and exposure is the measured duration sum.
 - Performance research excludes Vitest runs with matching session origin (unknown-origin reports are skipped while exclusions exist) and fails closed when session hierarchy lookup fails. Repeat reviews match runId.
 - Performance freeze validates canonical title and label structure, stores label order, and publisher guards recheck window owner/lease before every external write. Ambiguous accepted creates and lost comments with incomplete author data remain pending instead of duplicating. Reconciliation checks full coverage across all work sources before partial remainders, requires distinguishing mechanism tokens and numeric token boundaries, and suppresses conflicting canonical PR criteria.
+
+### Performance round-six hardening
+
+- Publisher authorization now reads the clock at every external write (not once at tool entry), so an expired lease refuses create/reopen/label/comment even if it expires during GitHub reads.
+- Performance evidence confirmations require proven critical-path impact, preserve interval/acceptance with explicit conflicts, clip owner waits to the window, count recent direct repeats against confirmed baselines, and ignore unconfirmed gap exposure numbers. Registered Vitest evidence applies expanded session exclusions and unknown-origin reports fail closed when exclusions exist. Canonical titles use ASCII - consistently and freeze rejects date/version/percent suffixes; numeric boundaries include decimals; remainder reconciliation updates gap criteria; minimum phrases accept E2E/p95 modifiers.
+
+
+### Performance section3 follow-through
+
+- Marker-lost pending creates survive for app or unknown authors (only confirmed foreign authors are ignored), and incomplete body/author comments keep pendingEvents without duplicates. Remainder reconciliation updates gap missingMeasurement/acceptance and checks PRs and foreign measurement issues. Freeze rejects dates, ranks, durations, versions, and percentages in either title part. Minimum parsing handles shared/mixed operators across digits and words (minimum 3 observations and 5 runs, t least 3 observations and no fewer than five runs).
+
+
+### Performance final section3 hardening
+
+- Incomplete app/ and bare app-login authors stay unknown until confirmed; comments with viewerDidAuthor confirm the original CLI app login, unknown pending comments are preserved, and confirmed foreign comments remain foreign. Expired pending recovery and terminal completion preserve report references and merge researchSessions. Measurement-gap remainders require non-blank acceptance/mechanism and re-check D8 materiality against all existing-work sources. Minimum parsing supports no fewer than/not less than, minimum:, and mixed digit/word coordinated counts.

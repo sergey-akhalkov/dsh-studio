@@ -381,6 +381,44 @@ describe('performance host integration review regressions', () => {
         ),
       ).toBe(true)
     }
+    writeFileSync(
+      join(project, '.vitest', 'json', 'output.json'),
+      JSON.stringify({
+        sessionId: 'research-child',
+        startTime: T - 10 * MINUTE,
+        testResults: [
+          { name: 'packages/a.test.ts', startTime: T - 10 * MINUTE, endTime: T - 5 * MINUTE },
+        ],
+      }),
+    )
+    const restricted = makeHarness(evidence, undefined, {
+      sessionQuery: {
+        listSessions: () =>
+          Promise.resolve([
+            { header: { id: 'research-parent' } },
+            { header: { id: 'research-child', parentSession: 'research-parent' } },
+          ]),
+      },
+    })
+    const excluded = await restricted.tools
+      .get('performance_evidence')
+      ?.execute(
+        { window: 'current', exclude: ['research-parent'] },
+        execFor(root, markerFor(root, project)),
+      )
+    expect(excluded).toMatchObject({
+      ok: true,
+      sources: expect.arrayContaining([
+        expect.objectContaining({ source: 'tests', status: 'read', observations: 0 }),
+      ]),
+    })
+    if (excluded !== null && typeof excluded === 'object' && 'candidates' in excluded) {
+      expect(
+        (excluded as { candidates: { id: string }[] }).candidates.some(
+          (entry) => entry.id === 'tests:vitest',
+        ),
+      ).toBe(false)
+    }
   })
 
   it('produces registered verified optimizations and a D8 measurement gap from investigation confirmations', async () => {
@@ -479,6 +517,70 @@ describe('performance host integration review regressions', () => {
       type: 'measurement-gap',
       gap: { exposureMs: (10 + 11 + 12) * MINUTE },
     })
+    const withCriteria = await tools.get('performance_evidence')?.execute(
+      {
+        window: 'current',
+        confirmations: [
+          {
+            ...confirmation('confirmed'),
+            interval: '7d',
+            acceptance: ['samples>=5'],
+          },
+        ],
+      },
+      exec,
+    )
+    const criteriaCandidate = (
+      withCriteria as { candidates: Array<Record<string, unknown>> }
+    ).candidates.find((entry) => entry.id === 'workflows:phase:tool:read')
+    expect(criteriaCandidate).toMatchObject({
+      interval: '7d',
+      acceptance: ['samples>=5'],
+    })
+    for (const taskGraphs of [
+      [
+        {
+          id: 'task-1',
+          operations: [
+            {
+              id: 'review',
+              durationMs: 12 * MINUTE,
+              dependsOn: ['missing-step'],
+              candidateId: 'workflows:phase:tool:read',
+              baselineMs: 6 * MINUTE,
+            },
+          ],
+        },
+      ],
+      [
+        {
+          id: 'task-1',
+          operations: [
+            {
+              id: 'review',
+              durationMs: 12 * MINUTE,
+              dependsOn: [],
+              candidateId: 'workflows:phase:tool:read',
+              baselineMs: 6 * MINUTE,
+            },
+            { id: 'mandatory-parallel', durationMs: 14 * MINUTE, dependsOn: [] },
+          ],
+        },
+      ],
+    ]) {
+      const negative = await tools.get('performance_evidence')?.execute(
+        {
+          window: 'current',
+          confirmations: [{ ...confirmation('confirmed'), taskGraphs }],
+        },
+        exec,
+      )
+      const candidate = (
+        negative as { candidates: Array<Record<string, unknown>> }
+      ).candidates.find((entry) => entry.id === 'workflows:phase:tool:read')
+      expect(candidate).toMatchObject({ level: 'measured' })
+      expect(candidate?.gate).toContain('critical-path-unproven')
+    }
   })
 
   it('fails workflow and review evidence closed when session hierarchy exclusion cannot be computed', async () => {

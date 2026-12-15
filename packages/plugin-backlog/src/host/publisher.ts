@@ -595,7 +595,7 @@ export async function publishStageReport(input: StageReportInput): Promise<{
     (comment) =>
       typeof comment.body === 'string' &&
       comment.body.includes(marker) &&
-      isAppAuthor(comment as { readonly author?: GithubAuthor }, identity),
+      commentAuthorState(comment, identity) === 'app',
   )
   if (existing !== undefined) {
     await appendJournalEntry(input.root, {
@@ -641,7 +641,7 @@ export async function publishStageReport(input: StageReportInput): Promise<{
     (comment) =>
       typeof comment.body === 'string' &&
       comment.body.includes(marker) &&
-      isAppAuthor(comment as { readonly author?: GithubAuthor }, identity),
+      commentAuthorState(comment, identity) === 'app',
   )
   if (!confirmed) {
     throw new Error(
@@ -826,6 +826,7 @@ interface GithubAuthor {
 interface GithubComment {
   readonly body?: unknown
   readonly author?: GithubAuthor
+  readonly viewerDidAuthor?: unknown
 }
 
 interface GithubIssue {
@@ -876,15 +877,36 @@ function commentsOf(issue: GithubIssue, number: number): readonly GithubComment[
 type IssueAuthorState = 'app' | 'foreign' | 'unknown'
 
 /** Distinguish a confirmed foreign author from missing/incomplete author data. */
+function completeAuthorLogin(author: GithubAuthor | undefined): string | undefined {
+  if (author === undefined || typeof author.login !== 'string') return undefined
+  const login = author.login.trim()
+  if (login === '' || !/[a-z0-9]/iu.test(login) || login.endsWith('/')) return undefined
+  if (login.startsWith('app/')) {
+    const name = login.slice(4)
+    if (name === '' || name.includes('/') || !/^[a-z0-9._-]+$/iu.test(name)) return undefined
+  }
+  return login
+}
+
 function issueAuthorState(
   issue: { readonly author?: GithubAuthor },
   identity: IdentityRecord,
 ): IssueAuthorState {
-  const author = issue.author
-  if (author === undefined || typeof author.login !== 'string' || author.login.trim() === '') {
-    return 'unknown'
-  }
+  if (completeAuthorLogin(issue.author) === undefined) return 'unknown'
   return isAppAuthor(issue, identity) ? 'app' : 'foreign'
+}
+
+/** Comment authorship: viewerDidAuthor confirms a bare app login from gh 2.97. */
+function commentAuthorState(comment: GithubComment, identity: IdentityRecord): IssueAuthorState {
+  const login = completeAuthorLogin(comment.author)
+  if (login === undefined) return 'unknown'
+  if (comment.viewerDidAuthor === true) return 'app'
+  if (isAppAuthor(comment, identity)) return 'app'
+  const slug = identity.appLogin.endsWith('[bot]')
+    ? identity.appLogin.slice(0, -5)
+    : identity.appLogin
+  if (login === slug) return 'unknown'
+  return 'foreign'
 }
 
 function matchingIssues(
@@ -1023,8 +1045,8 @@ export interface PublishInput {
   readonly logicalRunId?: string
   /** Host session executing this call (same as runId when called through the tool). */
   readonly callerSessionId?: string
-  /** Clock value used by ownership guards for this publication attempt. */
-  readonly guardNow?: number
+  /** Clock function evaluated freshly for every ownership authorization. */
+  readonly guardNow?: () => number
 }
 
 export interface PublishResult {
@@ -1102,7 +1124,7 @@ async function readBackIssue(
       (comment) =>
         typeof comment.body === 'string' &&
         comment.body.includes(markerText) &&
-        isAppAuthor(comment, identity),
+        commentAuthorState(comment, identity) === 'app',
     )
     if (!seen) {
       throw new Error(
@@ -1336,7 +1358,7 @@ async function authorizeWrite(
     ...(context.input.callerSessionId === undefined
       ? {}
       : { callerSessionId: context.input.callerSessionId }),
-    now: context.input.guardNow ?? Date.now(),
+    now: (context.input.guardNow ?? Date.now)(),
     operation,
     ...(issue === undefined ? {} : { issue }),
   })
@@ -1401,7 +1423,7 @@ function withoutAbsentMarker(
     if (expectedTitle === '') return false
     return issues.some(
       (issue) =>
-        issueAuthorState(issue, identity) === 'app' &&
+        issueAuthorState(issue, identity) !== 'foreign' &&
         typeof issue.title === 'string' &&
         issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
         typeof issue.body === 'string' &&
@@ -1486,7 +1508,7 @@ function withEventIntent(
       (comment) =>
         typeof comment.body === 'string' &&
         comment.body.includes(marker) &&
-        isAppAuthor(comment, identity),
+        commentAuthorState(comment, identity) === 'app',
     )
     // A marker alone is not a publication: an update whose label edit did not
     // apply still carries its comment, and must stay recoverable.
@@ -1708,12 +1730,15 @@ async function updateDraft(
   )
   const uncertainComment =
     hasPendingEvent === true &&
-    current.comments.some(
-      (comment) =>
-        typeof comment.body === 'string' &&
+    current.comments.some((comment) => {
+      if (typeof comment.body !== 'string') {
+        return commentAuthorState(comment, context.identity) !== 'foreign'
+      }
+      return (
         comment.body.includes(markerText) &&
-        issueAuthorState(comment, context.identity) === 'unknown',
-    )
+        commentAuthorState(comment, context.identity) === 'unknown'
+      )
+    })
   if (uncertainComment) {
     throw new Error(
       `backlog publish: issue #${String(number)} carries this occurrence's comment marker but its author could not be verified; the pending event is preserved and nothing was sent`,
@@ -1745,7 +1770,7 @@ async function updateDraft(
     (comment) =>
       typeof comment.body === 'string' &&
       comment.body.includes(markerText) &&
-      isAppAuthor(comment, context.identity),
+      commentAuthorState(comment, context.identity) === 'app',
   )
   if (seen) {
     // The comment landed earlier; confirm the issue is open and still carries
@@ -1933,7 +1958,7 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
             .toLowerCase()
           const suspicious = all.issues.find(
             (issue) =>
-              issueAuthorState(issue, identity) === 'app' &&
+              issueAuthorState(issue, identity) !== 'foreign' &&
               typeof issue.title === 'string' &&
               issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
               !carriesOwnMarker(issue.body, job.id, fingerprint),
@@ -2167,7 +2192,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),
         ...(runId === undefined ? {} : { callerSessionId: runId }),
-        now: deps.now?.() ?? Date.now(),
+        now: (deps.now ?? Date.now)(),
       }
       if (deps.guard !== undefined) {
         const refusal = await deps.guard(guardInput, exec)
@@ -2184,7 +2209,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         body,
         ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
         ...(runId === undefined ? {} : { callerSessionId: runId }),
-        guardNow: guardInput.now,
+        guardNow: deps.now ?? (() => Date.now()),
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),
