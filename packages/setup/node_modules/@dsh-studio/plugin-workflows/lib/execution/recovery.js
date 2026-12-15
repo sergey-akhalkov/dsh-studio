@@ -1,0 +1,1700 @@
+import { isExecutionStopped } from './stop.js';
+/**
+ * Conservative crash reconciliation. Callers provide verified Host, runtime,
+ * Git/worktree, review, integration and parent observations; this module never
+ * assumes that an absent observation or elapsed time released a writer. It
+ * returns the reconciled registry plus explicit successor, lead and bounded
+ * integration actions for the scheduler to admit under its normal reservations.
+ */
+export const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3;
+export const DEFAULT_MAX_LEAD_ATTEMPTS = 3;
+export const DEFAULT_MAX_INTEGRATION_ATTEMPTS = 3;
+export const RECOVERY_OVERDUE_MS = 60_000;
+function compareStrings(left, right) {
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+function positiveOption(value, fallback) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+function resolveOptions(options) {
+    return {
+        maxRecoveryAttempts: positiveOption(options?.maxRecoveryAttempts, DEFAULT_MAX_RECOVERY_ATTEMPTS),
+        maxLeadAttempts: positiveOption(options?.maxLeadAttempts, DEFAULT_MAX_LEAD_ATTEMPTS),
+        maxIntegrationAttempts: positiveOption(options?.maxIntegrationAttempts, DEFAULT_MAX_INTEGRATION_ATTEMPTS),
+        overdueMs: typeof options?.overdueMs === 'number' &&
+            Number.isSafeInteger(options.overdueMs) &&
+            options.overdueMs > 0
+            ? options.overdueMs
+            : RECOVERY_OVERDUE_MS,
+    };
+}
+function rootKey(value) {
+    const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+/**
+ * Reconcile assessment coverage against the captured triggers. A trigger stays
+ * uncovered across retries and restarts until an assessment for the current
+ * scope revision (and current input digest when supplied) names it. Deadlines
+ * are never postponed; terminal or unauthorized executions disarm the timer.
+ */
+export function reconcileAssessmentObligations(input) {
+    const triggers = [...input.triggers];
+    let recoveryTriggerAdded = false;
+    let recoveryTriggerRejected;
+    if (input.active && input.recoveryTrigger !== undefined) {
+        const trigger = input.recoveryTrigger;
+        if (trigger.executionId !== input.executionId) {
+            recoveryTriggerRejected = 'execution_mismatch';
+        }
+        else if (trigger.scopeRevision !== input.scopeRevision) {
+            recoveryTriggerRejected = 'scope_revision_stale';
+        }
+        else if (!triggers.some((entry) => entry.triggerId === trigger.triggerId)) {
+            triggers.push(trigger);
+            recoveryTriggerAdded = true;
+        }
+    }
+    const covered = new Set();
+    for (const assessment of input.assessments) {
+        if (assessment.scopeRevision !== input.scopeRevision)
+            continue;
+        if (input.currentInputDigest !== undefined &&
+            assessment.inputDigest !== input.currentInputDigest) {
+            continue;
+        }
+        for (const triggerId of assessment.triggerIds)
+            covered.add(triggerId);
+    }
+    const pending = triggers
+        .filter((trigger) => trigger.scopeRevision === input.scopeRevision &&
+        trigger.executionId === input.executionId &&
+        !covered.has(trigger.triggerId))
+        .sort((left, right) => left.observedAt - right.observedAt || compareStrings(left.triggerId, right.triggerId));
+    const oldest = pending[0];
+    const overdueMs = input.overdueMs ?? RECOVERY_OVERDUE_MS;
+    const overdue = input.active && oldest !== undefined && input.now - oldest.observedAt >= overdueMs;
+    return {
+        pending,
+        summary: {
+            pendingTriggerIds: pending.map((trigger) => trigger.triggerId),
+            ...(oldest === undefined ? {} : { oldestObservedAt: oldest.observedAt }),
+            overdue,
+            ...(oldest !== undefined && overdue ? { overdueSince: oldest.observedAt + overdueMs } : {}),
+            nextAssessmentAt: input.active ? input.nextAssessmentAt : null,
+            preservedTriggerIds: [...new Set(triggers.map((trigger) => trigger.triggerId))].sort(compareStrings),
+            recoveryTriggerAdded,
+        },
+        ...(recoveryTriggerRejected === undefined ? {} : { recoveryTriggerRejected }),
+    };
+}
+function verifyAuthorization(observation, execution, record) {
+    const invalid = (reason) => ({
+        valid: false,
+        reason,
+        parallel: false,
+        completion: 'implement',
+    });
+    if (record === undefined)
+        return invalid('the authorization record is missing');
+    if (observation.valid !== true) {
+        return invalid(observation.reason ?? 'the authorization is not verified');
+    }
+    if (record.authorizationId !== execution.authorizationId ||
+        record.rootSessionId !== execution.rootSessionId ||
+        record.repositoryId !== execution.repositoryId ||
+        record.workspaceId !== execution.workspaceId ||
+        record.scopeRevision !== execution.scopeRevision) {
+        return invalid('the execution does not match its verified authorization record');
+    }
+    if ((observation.authorizationId !== undefined &&
+        observation.authorizationId !== record.authorizationId) ||
+        (observation.rootSessionId !== undefined &&
+            observation.rootSessionId !== record.rootSessionId) ||
+        (observation.repositoryId !== undefined && observation.repositoryId !== record.repositoryId) ||
+        (observation.workspaceId !== undefined && observation.workspaceId !== record.workspaceId) ||
+        (observation.scopeRevision !== undefined &&
+            observation.scopeRevision !== record.scopeRevision) ||
+        (observation.generation !== undefined && observation.generation !== record.generation) ||
+        (observation.completion !== undefined && observation.completion !== record.completion) ||
+        (observation.parallel !== undefined && observation.parallel !== record.parallel)) {
+        return invalid('the authorization observation does not match the verified record');
+    }
+    return {
+        valid: true,
+        generation: record.generation,
+        scopeRevision: record.scopeRevision,
+        parallel: record.parallel,
+        completion: record.completion,
+    };
+}
+const ACTIVE_ATTEMPT_STATES = new Set([
+    'intent',
+    'submitted',
+    'accepted',
+    'confirmed',
+]);
+function isActiveAttempt(attempt) {
+    return ACTIVE_ATTEMPT_STATES.has(attempt.attemptState);
+}
+function attemptTime(attempt) {
+    return attempt.startedAt ?? attempt.confirmedAt ?? attempt.endedAt ?? -1;
+}
+function compareAttempts(left, right) {
+    const leftActive = isActiveAttempt(left);
+    const rightActive = isActiveAttempt(right);
+    if (leftActive !== rightActive)
+        return leftActive ? 1 : -1;
+    const time = attemptTime(left) - attemptTime(right);
+    if (time !== 0)
+        return time;
+    return compareStrings(left.assignmentId, right.assignmentId);
+}
+function sameAttempt(left, right) {
+    return (left.assignmentId === right.assignmentId &&
+        left.executionId === right.executionId &&
+        left.laneId === right.laneId &&
+        left.kind === right.kind &&
+        left.attemptState === right.attemptState &&
+        left.parentSessionId === right.parentSessionId &&
+        left.childId === right.childId &&
+        left.runId === right.runId &&
+        left.root === right.root &&
+        left.fingerprint === right.fingerprint &&
+        left.tag === right.tag &&
+        left.generation === right.generation &&
+        left.startedAt === right.startedAt &&
+        left.confirmedAt === right.confirmedAt &&
+        left.endedAt === right.endedAt &&
+        left.failure === right.failure);
+}
+function observationMatchesAttempt(attempt, observation, expectedRoot) {
+    if (observation.parentSessionId !== attempt.parentSessionId)
+        return false;
+    if (observation.assignmentId !== undefined && observation.assignmentId !== attempt.assignmentId) {
+        return false;
+    }
+    if (observation.childId !== undefined &&
+        attempt.childId !== undefined &&
+        observation.childId !== attempt.childId) {
+        return false;
+    }
+    if (observation.runId !== undefined &&
+        attempt.runId !== undefined &&
+        observation.runId !== attempt.runId) {
+        return false;
+    }
+    if (observation.tag !== undefined && observation.tag !== attempt.tag)
+        return false;
+    if (observation.fingerprint !== undefined && observation.fingerprint !== attempt.fingerprint) {
+        return false;
+    }
+    if (observation.root !== undefined) {
+        if (attempt.root !== undefined && rootKey(observation.root) !== rootKey(attempt.root))
+            return false;
+        if (expectedRoot !== undefined && rootKey(observation.root) !== rootKey(expectedRoot)) {
+            return false;
+        }
+    }
+    const exactAssignment = observation.assignmentId !== undefined && observation.assignmentId === attempt.assignmentId;
+    const boundChild = observation.childId !== undefined &&
+        attempt.childId !== undefined &&
+        observation.childId === attempt.childId;
+    const tagged = observation.assignmentId === undefined &&
+        observation.tag === attempt.tag &&
+        observation.fingerprint === attempt.fingerprint &&
+        observation.parentSessionId === attempt.parentSessionId &&
+        observation.root !== undefined;
+    return exactAssignment || boundChild || tagged;
+}
+function matchObservation(attempt, observations, expectedRoot) {
+    const matches = observations.filter((observation) => observationMatchesAttempt(attempt, observation, expectedRoot));
+    if (matches.length === 0)
+        return { conflict: false };
+    const priority = {
+        running: 4,
+        unknown: 3,
+        failed: 2,
+        exited: 1,
+    };
+    const ordered = [...matches].sort((left, right) => {
+        const status = priority[right.status] - priority[left.status];
+        if (status !== 0)
+            return status;
+        return compareStrings(`${left.childId ?? ''}:${left.runId ?? ''}`, `${right.childId ?? ''}:${right.runId ?? ''}`);
+    });
+    const activeish = matches.filter((observation) => observation.status === 'running' || observation.status === 'unknown');
+    const distinctActive = new Set(activeish.map((observation) => `${observation.childId ?? ''}:${observation.runId ?? ''}:${observation.assignmentId ?? ''}`));
+    const conflict = activeish.length > 1 && distinctActive.size > 1;
+    return { observation: ordered[0], conflict };
+}
+function runningConfirmationError(attempt, observation, expectedRoot) {
+    const childId = observation.childId ?? attempt.childId;
+    if (childId === undefined || childId === '')
+        return 'runtime observation has no child identity';
+    const runId = observation.runId ?? attempt.runId;
+    if (runId === undefined || runId === '')
+        return 'runtime observation has no run identity';
+    if (observation.accepted === false)
+        return 'the runtime has not accepted the assignment';
+    if (observation.root === undefined || observation.root === '') {
+        return 'runtime observation has no working directory';
+    }
+    const expected = expectedRoot ?? attempt.root;
+    if (expected !== undefined && rootKey(observation.root) !== rootKey(expected)) {
+        return 'runtime working directory does not match the reserved worktree';
+    }
+    if (observation.parentSessionId !== attempt.parentSessionId) {
+        return 'runtime parent does not match the assignment parent';
+    }
+    return undefined;
+}
+function withConfirmedIdentity(attempt, observation, now) {
+    const childId = observation.childId ?? attempt.childId;
+    const runId = observation.runId ?? attempt.runId;
+    const startedAt = attempt.startedAt ?? observation.startedAt ?? observation.acceptedAt;
+    const confirmedAt = attempt.confirmedAt ?? observation.acceptedAt ?? now;
+    return {
+        ...attempt,
+        attemptState: 'confirmed',
+        ...(childId === undefined ? {} : { childId }),
+        ...(runId === undefined ? {} : { runId }),
+        ...(attempt.root !== undefined
+            ? { root: attempt.root }
+            : observation.root === undefined
+                ? {}
+                : { root: observation.root }),
+        ...(startedAt === undefined ? {} : { startedAt }),
+        confirmedAt,
+    };
+}
+function withReleasedIdentity(attempt, observation, now, state) {
+    const childId = attempt.childId ?? observation.childId;
+    const runId = attempt.runId ?? observation.runId;
+    const root = attempt.root ?? observation.root;
+    const startedAt = attempt.startedAt ?? observation.startedAt ?? observation.acceptedAt;
+    const confirmedAt = attempt.confirmedAt ?? observation.acceptedAt;
+    const failure = observation.failure ?? attempt.failure ?? (state === 'failed' ? 'worker failed' : undefined);
+    return {
+        ...attempt,
+        attemptState: state,
+        ...(childId === undefined ? {} : { childId }),
+        ...(runId === undefined ? {} : { runId }),
+        ...(root === undefined ? {} : { root }),
+        ...(startedAt === undefined ? {} : { startedAt }),
+        ...(confirmedAt === undefined ? {} : { confirmedAt }),
+        endedAt: observation.endedAt ?? now,
+        ...(failure === undefined ? {} : { failure }),
+    };
+}
+function reconcileAttempt(attempt, lane, observations, now) {
+    const expectedRoot = attempt.root ?? lane?.worktree;
+    const match = matchObservation(attempt, observations, expectedRoot);
+    const report = (next, status, released, reason) => ({
+        attempt: next,
+        report: {
+            assignmentId: attempt.assignmentId,
+            laneId: attempt.laneId,
+            previousState: attempt.attemptState,
+            state: next.attemptState,
+            status,
+            released,
+            ...(next.childId === undefined ? {} : { childId: next.childId }),
+            ...(next.runId === undefined ? {} : { runId: next.runId }),
+            ...(match.observation === undefined ? {} : { observation: match.observation }),
+            ...(reason === undefined ? {} : { reason }),
+        },
+    });
+    if (!isActiveAttempt(attempt)) {
+        if (match.observation === undefined)
+            return report(attempt, 'ended', true);
+        if (match.conflict) {
+            return report(attempt, 'conflict', false, 'conflicting runtime observations for the child');
+        }
+        if (match.observation.status === 'running') {
+            return report(attempt, 'conflict', false, 'the runtime reports the child active after its exit');
+        }
+        if (match.observation.status === 'unknown') {
+            return report(attempt, 'uncertain', false, 'the runtime cannot establish the child liveness');
+        }
+        return report(attempt, 'ended', true);
+    }
+    if (match.conflict) {
+        return report(attempt, 'conflict', false, 'conflicting runtime observations for the child');
+    }
+    const observation = match.observation;
+    if (observation === undefined) {
+        return report(attempt, 'uncertain', false, 'no matching runtime observation');
+    }
+    if (observation.status === 'unknown') {
+        return report(attempt, 'uncertain', false, 'the runtime cannot establish the child liveness');
+    }
+    if (observation.status === 'running') {
+        const problem = runningConfirmationError(attempt, observation, expectedRoot);
+        if (problem !== undefined)
+            return report(attempt, 'uncertain', false, problem);
+        const confirmed = withConfirmedIdentity(attempt, observation, now);
+        return report(confirmed, 'live', false);
+    }
+    if (observation.status === 'exited') {
+        const childId = attempt.childId ?? observation.childId;
+        if (childId === undefined) {
+            return report(attempt, 'uncertain', false, 'exit observation has no child identity');
+        }
+        const exited = withReleasedIdentity(attempt, observation, now, 'exited');
+        return report(exited, 'exited', true);
+    }
+    const childId = attempt.childId ?? observation.childId;
+    if (childId === undefined) {
+        const exactFailure = observation.assignmentId === attempt.assignmentId ||
+            (observation.tag === attempt.tag &&
+                observation.fingerprint === attempt.fingerprint &&
+                observation.parentSessionId === attempt.parentSessionId);
+        if (!exactFailure) {
+            return report(attempt, 'uncertain', false, 'failure observation has no child identity');
+        }
+        const failed = withReleasedIdentity(attempt, observation, now, 'failed');
+        return report(failed, 'failed', true, observation.failure ?? 'activation failed before start');
+    }
+    const failed = withReleasedIdentity(attempt, observation, now, 'failed');
+    return report(failed, 'failed', true, observation.failure);
+}
+function verifyWorktree(lane, attempt, executionId, index) {
+    const declaredRoot = lane.worktree;
+    const attemptRoot = attempt.root;
+    if (declaredRoot !== undefined &&
+        attemptRoot !== undefined &&
+        rootKey(declaredRoot) !== rootKey(attemptRoot)) {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'the assignment root differs from the lane worktree',
+        };
+    }
+    const root = declaredRoot ?? attemptRoot;
+    if (root === undefined || root === '') {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'the lane has no verified worktree root',
+        };
+    }
+    const observation = index.get(rootKey(root));
+    if (observation === undefined) {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'no worktree observation establishes the checkout',
+        };
+    }
+    if (observation.status !== 'verified') {
+        return {
+            ok: false,
+            code: observation.status === 'foreign' ? 'worktree_owned_by_other' : 'worktree_unverified',
+            message: observation.error ??
+                `the worktree is ${observation.status} and cannot be handed to a successor`,
+        };
+    }
+    if (lane.mode === 'write' &&
+        observation.ownerExecutionId !== undefined &&
+        observation.ownerExecutionId !== executionId) {
+        return {
+            ok: false,
+            code: 'worktree_owned_by_other',
+            message: 'the worktree is owned by another execution',
+        };
+    }
+    if (lane.mode === 'write' &&
+        observation.ownerLaneId !== undefined &&
+        observation.ownerLaneId !== lane.id) {
+        return {
+            ok: false,
+            code: 'worktree_owned_by_other',
+            message: 'the worktree is owned by another lane',
+        };
+    }
+    if (lane.branch !== undefined && observation.branch !== lane.branch) {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'the worktree branch does not match the lane branch',
+        };
+    }
+    if (observation.head === undefined || observation.head.trim() === '') {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'the worktree revision is unavailable',
+        };
+    }
+    if (lane.baseRevision !== undefined && observation.baseRevision !== lane.baseRevision) {
+        return {
+            ok: false,
+            code: 'worktree_unverified',
+            message: 'the worktree base revision does not match the lane base',
+        };
+    }
+    const dirtyPaths = [...new Set(observation.dirtyPaths ?? [])].sort(compareStrings);
+    return {
+        ok: true,
+        root: observation.root === '' ? root : observation.root,
+        ...(observation.branch === undefined ? {} : { branch: observation.branch }),
+        head: observation.head,
+        ...(observation.baseRevision === undefined ? {} : { baseRevision: observation.baseRevision }),
+        dirtyPaths,
+        observation,
+    };
+}
+function reviewAppliesToLane(review, lane) {
+    if (review.laneId !== undefined)
+        return review.laneId === lane.id;
+    return review.taskIds.some((taskId) => lane.taskCoverage.includes(taskId));
+}
+function reviewIsCurrent(review, head) {
+    if (review.reviewedRevision !== undefined &&
+        head !== undefined &&
+        review.reviewedRevision !== head) {
+        return false;
+    }
+    if (review.currentRevision !== undefined &&
+        head !== undefined &&
+        review.currentRevision !== head) {
+        return false;
+    }
+    if (review.reviewedRevision !== undefined &&
+        review.currentRevision !== undefined &&
+        review.reviewedRevision !== review.currentRevision) {
+        return false;
+    }
+    return true;
+}
+function classifyReviews(lane, reviews, head) {
+    const applicable = reviews.filter((review) => reviewAppliesToLane(review, lane));
+    const currentPass = [];
+    const findings = [];
+    const outstanding = [];
+    for (const review of applicable) {
+        const current = reviewIsCurrent(review, head);
+        const settled = review.settled !== false;
+        if (review.verified && settled && current && review.verdict === 'PASS') {
+            currentPass.push(review);
+            continue;
+        }
+        if (review.verified && settled && current && review.verdict === 'FINDINGS') {
+            findings.push(review);
+        }
+        let status;
+        if (review.settled === false || review.verdict === 'pending')
+            status = 'pending';
+        else if (!review.verified || review.verdict === 'unreadable')
+            status = 'unreadable';
+        else if (!current)
+            status = 'stale';
+        else
+            status = review.verdict;
+        outstanding.push({
+            unitId: review.unitId,
+            status,
+            ...(review.runId === undefined ? {} : { runId: review.runId }),
+            taskIds: [...review.taskIds],
+            ...(review.digest === undefined ? {} : { digest: review.digest }),
+        });
+    }
+    const passCovered = new Set();
+    for (const review of currentPass) {
+        for (const taskId of review.taskIds)
+            passCovered.add(taskId);
+    }
+    const represented = new Set(outstanding.flatMap((review) => review.taskIds));
+    const missingTasks = lane.taskCoverage.filter((taskId) => !passCovered.has(taskId) && !represented.has(taskId));
+    if (missingTasks.length > 0 || (lane.taskCoverage.length === 0 && applicable.length === 0)) {
+        outstanding.push({ status: 'missing', taskIds: missingTasks });
+    }
+    return { applicable, currentPass, findings, passCovered, outstanding };
+}
+function uniqueIntegrations(integrations, executionId) {
+    const byId = new Map();
+    for (const integration of integrations ?? []) {
+        if (integration.executionId !== undefined && integration.executionId !== executionId)
+            continue;
+        const previous = byId.get(integration.integrationId);
+        if (previous === undefined) {
+            byId.set(integration.integrationId, integration);
+            continue;
+        }
+        const previousScore = (previous.status === 'completed' && previous.verified ? 4 : 0) +
+            (previous.verified ? 2 : 0) +
+            (previous.status === 'completed' ? 1 : 0);
+        const nextScore = (integration.status === 'completed' && integration.verified ? 4 : 0) +
+            (integration.verified ? 2 : 0) +
+            (integration.status === 'completed' ? 1 : 0);
+        if (nextScore > previousScore)
+            byId.set(integration.integrationId, integration);
+    }
+    return [...byId.values()].sort((left, right) => compareStrings(left.integrationId, right.integrationId));
+}
+function preservedWorktreesFor(registry, executionId, execution) {
+    const roots = new Set();
+    for (const lane of Object.values(registry.lanes)) {
+        if (lane.executionId === executionId && lane.worktree !== undefined && lane.worktree !== '') {
+            roots.add(lane.worktree);
+        }
+    }
+    for (const assignment of Object.values(registry.assignments)) {
+        if (assignment.executionId === executionId &&
+            assignment.root !== undefined &&
+            assignment.root !== '') {
+            roots.add(assignment.root);
+        }
+    }
+    for (const lane of execution?.lanes ?? []) {
+        if (lane.executionId === executionId && lane.worktree !== undefined && lane.worktree !== '') {
+            roots.add(lane.worktree);
+        }
+    }
+    return [...roots].sort(compareStrings);
+}
+function preservedEvidenceFor(registry, executionId, input) {
+    const refs = new Set();
+    for (const lane of Object.values(registry.lanes)) {
+        if (lane.executionId === executionId)
+            refs.add(`lane:${lane.id}:${lane.state}`);
+    }
+    for (const assignment of Object.values(registry.assignments)) {
+        if (assignment.executionId === executionId) {
+            refs.add(`assignment:${assignment.assignmentId}:${assignment.attemptState}`);
+        }
+    }
+    for (const trigger of registry.triggers[executionId] ?? []) {
+        refs.add(`trigger:${trigger.triggerId}`);
+    }
+    for (const assessment of registry.assessments[executionId] ?? []) {
+        refs.add(`assessment:${assessment.assessmentId}`);
+    }
+    for (const review of input.reviews ?? []) {
+        if (review.verified)
+            refs.add(`review:${review.unitId}:${review.verdict}`);
+    }
+    for (const integration of uniqueIntegrations(input.integrations, executionId)) {
+        refs.add(`integration:${integration.integrationId}:${integration.status}`);
+    }
+    return [...refs].sort(compareStrings);
+}
+function terminalAssessment(input, execution, active, options) {
+    return reconcileAssessmentObligations({
+        executionId: input.executionId,
+        scopeRevision: execution.scopeRevision,
+        triggers: input.registry.triggers[input.executionId] ?? [],
+        assessments: input.registry.assessments[input.executionId] ?? [],
+        active,
+        now: input.now,
+        nextAssessmentAt: execution.nextAssessmentAt,
+        ...(input.assessment?.currentInputDigest === undefined
+            ? {}
+            : { currentInputDigest: input.assessment.currentInputDigest }),
+        overdueMs: input.assessment?.overdueMs ?? options.overdueMs,
+    });
+}
+/**
+ * Reconcile one execution after a crash or restart and return the next durable
+ * registry plus recovery actions. The input state is never mutated.
+ */
+export function recoverExecution(input) {
+    const { registry, executionId, now } = input;
+    const options = resolveOptions(input.options);
+    const execution = registry.executions[executionId];
+    const authRecord = execution === undefined ? undefined : registry.authorizations[execution.authorizationId];
+    const blockers = [];
+    const blockerKeys = new Set();
+    const addBlocker = (blocker) => {
+        const key = [
+            blocker.code,
+            blocker.scope,
+            blocker.laneId ?? '',
+            blocker.assignmentId ?? '',
+            blocker.obligationId ?? '',
+            blocker.integrationId ?? '',
+            blocker.message,
+        ].join('|');
+        if (blockerKeys.has(key))
+            return;
+        blockerKeys.add(key);
+        blockers.push(blocker);
+    };
+    if (execution === undefined) {
+        return {
+            registry,
+            report: {
+                executionId,
+                executionState: 'failed',
+                authorizationValid: false,
+                authorizationReason: 'the execution is missing from the registry',
+                assignments: [],
+                lanes: [],
+                handoffs: [],
+                actions: [],
+                blockers: [
+                    {
+                        code: 'execution_not_found',
+                        scope: 'execution',
+                        message: `execution "${executionId}" is missing from the registry`,
+                    },
+                ],
+                preservedWorktrees: preservedWorktreesFor(registry, executionId, undefined),
+                preservedEvidence: preservedEvidenceFor(registry, executionId, input),
+                assessment: {
+                    pendingTriggerIds: [],
+                    overdue: false,
+                    nextAssessmentAt: null,
+                    preservedTriggerIds: [],
+                    recoveryTriggerAdded: false,
+                },
+                obligations: [],
+                integrations: [],
+                invalidatedWaits: [],
+            },
+        };
+    }
+    const authorization = verifyAuthorization(input.authorization, execution, authRecord);
+    const stopped = isExecutionStopped(registry, executionId);
+    const terminal = execution.state === 'completed' || execution.state === 'failed';
+    const preserved = {
+        preservedWorktrees: preservedWorktreesFor(registry, executionId, execution),
+        preservedEvidence: preservedEvidenceFor(registry, executionId, input),
+    };
+    const earlyObligations = (input.leadObligations ?? [])
+        .filter((obligation) => obligation.executionId === undefined || obligation.executionId === executionId)
+        .map((obligation) => ({
+        obligationId: obligation.obligationId,
+        state: obligation.state,
+        driven: false,
+        reason: stopped
+            ? 'execution_stopped'
+            : terminal
+                ? 'execution_terminal'
+                : 'authorization_invalid',
+    }));
+    const earlyIntegrations = uniqueIntegrations(input.integrations, executionId).map((integration) => ({
+        integrationId: integration.integrationId,
+        status: integration.status,
+        verified: integration.verified,
+        credited: false,
+        actionSelected: false,
+        reason: stopped
+            ? 'execution_stopped'
+            : terminal
+                ? 'execution_terminal'
+                : 'authorization_invalid',
+    }));
+    if (stopped) {
+        const assessment = terminalAssessment(input, execution, false, options);
+        return {
+            registry,
+            report: {
+                executionId,
+                executionState: 'stopped',
+                authorizationValid: authorization.valid,
+                ...(authorization.reason === undefined
+                    ? {}
+                    : { authorizationReason: authorization.reason }),
+                assignments: [],
+                lanes: [],
+                handoffs: [],
+                actions: [],
+                blockers: [],
+                ...preserved,
+                assessment: assessment.summary,
+                obligations: earlyObligations,
+                integrations: earlyIntegrations,
+                invalidatedWaits: [],
+            },
+        };
+    }
+    if (terminal) {
+        let nextRegistry = registry;
+        if (execution.nextAssessmentAt !== null && execution.nextAssessmentAt !== undefined) {
+            nextRegistry = {
+                ...registry,
+                generation: registry.generation + 1,
+                executions: {
+                    ...registry.executions,
+                    [executionId]: { ...execution, nextAssessmentAt: null },
+                },
+            };
+        }
+        const assessment = terminalAssessment(input, execution, false, options);
+        return {
+            registry: nextRegistry,
+            report: {
+                executionId,
+                executionState: execution.state,
+                authorizationValid: authorization.valid,
+                ...(authorization.reason === undefined
+                    ? {}
+                    : { authorizationReason: authorization.reason }),
+                assignments: [],
+                lanes: [],
+                handoffs: [],
+                actions: [],
+                blockers: [],
+                ...preserved,
+                assessment: assessment.summary,
+                obligations: earlyObligations,
+                integrations: earlyIntegrations,
+                invalidatedWaits: [],
+            },
+        };
+    }
+    if (!authorization.valid) {
+        addBlocker({
+            code: 'authorization_invalid',
+            scope: 'execution',
+            message: authorization.reason ?? 'the execution authorization is not verified',
+            releaseCondition: 'verified current authorization for this execution',
+            requiresOwner: true,
+        });
+        let nextRegistry = registry;
+        if (execution.state !== 'blocked' || execution.nextAssessmentAt !== null) {
+            nextRegistry = {
+                ...registry,
+                generation: registry.generation + 1,
+                executions: {
+                    ...registry.executions,
+                    [executionId]: { ...execution, state: 'blocked', nextAssessmentAt: null },
+                },
+            };
+        }
+        const assessment = terminalAssessment(input, execution, false, options);
+        return {
+            registry: nextRegistry,
+            report: {
+                executionId,
+                executionState: 'blocked',
+                authorizationValid: false,
+                ...(authorization.reason === undefined
+                    ? {}
+                    : { authorizationReason: authorization.reason }),
+                assignments: [],
+                lanes: [],
+                handoffs: [],
+                actions: [],
+                blockers,
+                ...preserved,
+                assessment: assessment.summary,
+                obligations: earlyObligations,
+                integrations: earlyIntegrations,
+                invalidatedWaits: [],
+            },
+        };
+    }
+    const generation = authorization.generation ?? 0;
+    const observations = input.runtime;
+    const worktreeIndex = new Map();
+    for (const [key, observation] of Object.entries(input.worktrees)) {
+        worktreeIndex.set(rootKey(key), observation);
+        if (observation.root !== '')
+            worktreeIndex.set(rootKey(observation.root), observation);
+    }
+    const executionAssignments = Object.values(registry.assignments)
+        .filter((assignment) => assignment.executionId === executionId)
+        .sort((left, right) => compareStrings(left.assignmentId, right.assignmentId));
+    const assignmentReports = [];
+    const updatedAttempts = new Map();
+    const nextAssignments = { ...registry.assignments };
+    let assignmentsMutated = false;
+    for (const attempt of executionAssignments) {
+        const lane = registry.lanes[attempt.laneId];
+        const laneForAttempt = lane?.executionId === executionId ? lane : undefined;
+        const reconciled = reconcileAttempt(attempt, laneForAttempt, observations, now);
+        updatedAttempts.set(attempt.assignmentId, reconciled.attempt);
+        assignmentReports.push(reconciled.report);
+        if (!sameAttempt(attempt, reconciled.attempt)) {
+            assignmentsMutated = true;
+            nextAssignments[attempt.assignmentId] = reconciled.attempt;
+        }
+    }
+    const executionLanes = Object.values(registry.lanes)
+        .filter((lane) => lane.executionId === executionId)
+        .sort((left, right) => compareStrings(left.id, right.id));
+    const updatedLanes = new Map();
+    for (const lane of executionLanes)
+        updatedLanes.set(lane.id, lane);
+    const laneReports = [];
+    const handoffs = [];
+    const actions = [];
+    const nextLanes = { ...registry.lanes };
+    let lanesMutated = false;
+    let nextTriggers = registry.triggers;
+    let triggersMutated = false;
+    const reportByAssignment = new Map(assignmentReports.map((report) => [report.assignmentId, report]));
+    const laneAttempts = new Map();
+    for (const attempt of executionAssignments) {
+        const list = laneAttempts.get(attempt.laneId) ?? [];
+        list.push(updatedAttempts.get(attempt.assignmentId) ?? attempt);
+        laneAttempts.set(attempt.laneId, list);
+    }
+    const activeLanes = new Set();
+    const activeRootOwners = new Map();
+    for (const lane of executionLanes) {
+        const attempts = laneAttempts.get(lane.id) ?? [];
+        const active = attempts.filter((attempt) => {
+            const status = reportByAssignment.get(attempt.assignmentId)?.status;
+            return status === 'live' || status === 'uncertain' || status === 'conflict';
+        });
+        if (active.length === 0)
+            continue;
+        activeLanes.add(lane.id);
+        for (const attempt of active) {
+            const root = attempt.root ?? lane.worktree;
+            if (root === undefined || root === '')
+                continue;
+            const owners = activeRootOwners.get(rootKey(root)) ?? new Set();
+            owners.add(lane.id);
+            activeRootOwners.set(rootKey(root), owners);
+        }
+    }
+    const duplicateLanes = new Set();
+    for (const lane of executionLanes) {
+        if (!activeLanes.has(lane.id))
+            continue;
+        const active = (laneAttempts.get(lane.id) ?? []).filter((attempt) => {
+            const status = reportByAssignment.get(attempt.assignmentId)?.status;
+            return status === 'live' || status === 'uncertain' || status === 'conflict';
+        });
+        if (active.length > 1) {
+            duplicateLanes.add(lane.id);
+            addBlocker({
+                code: 'duplicate_writer',
+                scope: 'lane',
+                laneId: lane.id,
+                message: 'multiple active assignment attempts exist for one lane',
+                releaseCondition: 'verified release or reconciliation of the conflicting attempts',
+                requiresOwner: true,
+            });
+        }
+        const roots = new Set();
+        for (const attempt of active) {
+            const root = attempt.root ?? lane.worktree;
+            if (root !== undefined && root !== '')
+                roots.add(rootKey(root));
+        }
+        for (const root of roots) {
+            const owners = activeRootOwners.get(root);
+            if (owners !== undefined && owners.size > 1) {
+                duplicateLanes.add(lane.id);
+                addBlocker({
+                    code: 'duplicate_writer',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    message: 'another active lane claims the same writing worktree',
+                    releaseCondition: 'verified exclusive ownership transfer of the worktree',
+                    requiresOwner: true,
+                });
+            }
+        }
+    }
+    for (const report of assignmentReports) {
+        if (report.status === 'uncertain') {
+            addBlocker({
+                code: 'assignment_uncertain',
+                scope: 'assignment',
+                laneId: report.laneId,
+                assignmentId: report.assignmentId,
+                message: report.reason ?? 'the runtime cannot establish whether the assignment is live',
+                releaseCondition: 'verified runtime release or confirmation of the assignment',
+            });
+        }
+        if (report.status === 'conflict') {
+            addBlocker({
+                code: 'duplicate_writer',
+                scope: 'assignment',
+                laneId: report.laneId,
+                assignmentId: report.assignmentId,
+                message: report.reason ?? 'conflicting live observations exist for this assignment',
+                releaseCondition: 'verified release and reconciliation of the conflicting children',
+                requiresOwner: true,
+            });
+        }
+    }
+    const claimedRecoveryRoots = new Set();
+    const reviews = input.reviews ?? [];
+    const integrations = uniqueIntegrations(input.integrations, executionId);
+    for (const lane of executionLanes) {
+        const attempts = laneAttempts.get(lane.id) ?? [];
+        const active = attempts.filter((attempt) => {
+            const status = reportByAssignment.get(attempt.assignmentId)?.status;
+            return status === 'live' || status === 'uncertain' || status === 'conflict';
+        });
+        if (active.length > 0) {
+            let state = 'running';
+            if (duplicateLanes.has(lane.id) ||
+                active.some((attempt) => {
+                    const report = reportByAssignment.get(attempt.assignmentId);
+                    return report?.status !== 'live';
+                })) {
+                state = 'recovering';
+            }
+            const latestActive = active.sort(compareAttempts).at(-1);
+            const root = latestActive?.root ?? lane.worktree;
+            const worktree = root === undefined ? undefined : worktreeIndex.get(rootKey(root));
+            if (worktree !== undefined && worktree.status !== 'verified') {
+                addBlocker({
+                    code: worktree.status === 'foreign' ? 'worktree_owned_by_other' : 'worktree_unverified',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    ...(latestActive === undefined ? {} : { assignmentId: latestActive.assignmentId }),
+                    message: worktree.error ?? `the worktree is ${worktree.status} for an active assignment`,
+                    releaseCondition: 'a verified worktree owned by this assignment',
+                });
+                state = 'recovering';
+            }
+            if (lane.mode === 'write' &&
+                worktree !== undefined &&
+                ((worktree.ownerExecutionId !== undefined && worktree.ownerExecutionId !== executionId) ||
+                    (worktree.ownerLaneId !== undefined && worktree.ownerLaneId !== lane.id))) {
+                addBlocker({
+                    code: 'worktree_owned_by_other',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    message: 'the observed worktree ownership belongs to another owner',
+                    releaseCondition: 'verified exclusive worktree ownership',
+                    requiresOwner: true,
+                });
+                state = 'recovering';
+            }
+            const updatedLane = state === lane.state ? lane : { ...lane, state };
+            if (updatedLane !== lane) {
+                updatedLanes.set(lane.id, updatedLane);
+                lanesMutated = true;
+                nextLanes[lane.id] = updatedLane;
+            }
+            laneReports.push({
+                laneId: lane.id,
+                previousState: lane.state,
+                state,
+                ...(latestActive === undefined ? {} : { assignmentId: latestActive.assignmentId }),
+                ...(root === undefined ? {} : { worktree: root }),
+                dirtyPaths: [...new Set(worktree?.dirtyPaths ?? [])].sort(compareStrings),
+                completedTasks: [],
+                remainingTasks: [...lane.taskCoverage],
+                outstandingReviews: [],
+                nextAction: state === 'running' ? 'none' : 'await_lead',
+            });
+            continue;
+        }
+        const latest = [...attempts].sort(compareAttempts).at(-1);
+        if (latest === undefined) {
+            laneReports.push({
+                laneId: lane.id,
+                previousState: lane.state,
+                state: lane.state,
+                dirtyPaths: [],
+                completedTasks: [],
+                remainingTasks: [...lane.taskCoverage],
+                outstandingReviews: [],
+                nextAction: 'none',
+            });
+            continue;
+        }
+        let preBlocked = false;
+        const root = lane.worktree ?? latest.root;
+        const rootToken = root === undefined ? undefined : rootKey(root);
+        if (latest.fingerprint !== lane.fingerprint) {
+            preBlocked = true;
+            addBlocker({
+                code: 'fingerprint_stale',
+                scope: 'lane',
+                laneId: lane.id,
+                assignmentId: latest.assignmentId,
+                message: 'the assignment fingerprint no longer matches the lane',
+                releaseCondition: 'reconciliation of the changed lane plan and ownership',
+                requiresOwner: true,
+            });
+        }
+        if (latest.generation !== generation) {
+            preBlocked = true;
+            addBlocker({
+                code: 'generation_stale',
+                scope: 'lane',
+                laneId: lane.id,
+                assignmentId: latest.assignmentId,
+                message: 'the assignment belongs to a superseded authorization generation',
+                releaseCondition: 'reconciliation under the current verified authorization generation',
+                requiresOwner: true,
+            });
+        }
+        if (rootToken !== undefined) {
+            const activeOwners = activeRootOwners.get(rootToken);
+            if (activeOwners !== undefined && [...activeOwners].some((owner) => owner !== lane.id)) {
+                preBlocked = true;
+                addBlocker({
+                    code: 'duplicate_writer',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    message: 'a live or uncertain writer still owns the worktree',
+                    releaseCondition: 'verified release of the live worktree owner',
+                    requiresOwner: true,
+                });
+            }
+            if (claimedRecoveryRoots.has(rootToken)) {
+                preBlocked = true;
+                addBlocker({
+                    code: 'duplicate_writer',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    message: 'another lane already selected a recovery action for this worktree',
+                    releaseCondition: 'verified exclusive ownership transfer of the worktree',
+                    requiresOwner: true,
+                });
+            }
+        }
+        const observationForDirty = root === undefined ? undefined : worktreeIndex.get(rootKey(root));
+        const worktree = verifyWorktree(lane, latest, executionId, worktreeIndex);
+        if (!worktree.ok) {
+            addBlocker({
+                code: worktree.code,
+                scope: 'lane',
+                laneId: lane.id,
+                assignmentId: latest.assignmentId,
+                message: worktree.message,
+                releaseCondition: 'a verified worktree owned by this lane with a readable revision',
+                requiresOwner: worktree.code === 'worktree_owned_by_other',
+            });
+            const state = 'blocked';
+            if (state !== lane.state) {
+                const updatedLane = { ...lane, state };
+                updatedLanes.set(lane.id, updatedLane);
+                lanesMutated = true;
+                nextLanes[lane.id] = updatedLane;
+            }
+            laneReports.push({
+                laneId: lane.id,
+                previousState: lane.state,
+                state,
+                assignmentId: latest.assignmentId,
+                ...(root === undefined ? {} : { worktree: root }),
+                dirtyPaths: [...new Set(observationForDirty?.dirtyPaths ?? [])].sort(compareStrings),
+                completedTasks: [],
+                remainingTasks: [...lane.taskCoverage],
+                outstandingReviews: [],
+                nextAction: 'blocked',
+            });
+            continue;
+        }
+        const reviewSummary = classifyReviews(lane, reviews, worktree.head);
+        const reportObs = input.reports?.[latest.assignmentId];
+        const reportVerified = reportObs !== undefined &&
+            reportObs.verified === true &&
+            (reportObs.head === undefined || reportObs.head === worktree.head);
+        const completedSet = new Set();
+        if (reportVerified) {
+            for (const taskId of reportObs.completedTaskIds ?? []) {
+                if (lane.taskCoverage.includes(taskId))
+                    completedSet.add(taskId);
+            }
+        }
+        for (const taskId of reviewSummary.passCovered) {
+            if (lane.taskCoverage.includes(taskId))
+                completedSet.add(taskId);
+        }
+        if (reportVerified) {
+            for (const taskId of reportObs.remainingTaskIds ?? []) {
+                if (lane.taskCoverage.includes(taskId))
+                    completedSet.delete(taskId);
+            }
+        }
+        const completedTasks = lane.taskCoverage.filter((taskId) => completedSet.has(taskId));
+        const remainingTasks = lane.taskCoverage.filter((taskId) => !completedSet.has(taskId));
+        const passCoversAll = lane.taskCoverage.length > 0
+            ? lane.taskCoverage.every((taskId) => reviewSummary.passCovered.has(taskId))
+            : reviewSummary.currentPass.length > 0;
+        const laneIntegrations = integrations.filter((integration) => integration.laneIds === undefined || integration.laneIds.includes(lane.id));
+        const completedIntegration = laneIntegrations.find((integration) => integration.status === 'completed' && integration.verified);
+        const contextExhausted = reportObs?.contextExhausted === true ||
+            reportByAssignment.get(latest.assignmentId)?.observation?.contextExhausted === true;
+        const childId = latest.childId ?? reportByAssignment.get(latest.assignmentId)?.observation?.childId;
+        const runId = latest.runId ?? reportByAssignment.get(latest.assignmentId)?.observation?.runId;
+        const dirtyPaths = worktree.dirtyPaths;
+        const changedPaths = [...new Set(reportVerified ? (reportObs.changedPaths ?? []) : [])].sort(compareStrings);
+        const evidence = [
+            `assignment:${latest.assignmentId}:${latest.attemptState}`,
+            `worktree:${worktree.root}`,
+            `revision:${worktree.head}`,
+            ...(worktree.branch === undefined ? [] : [`branch:${worktree.branch}`]),
+            ...(dirtyPaths.length === 0 ? [] : [`dirty:${dirtyPaths.length}`]),
+            ...(reportVerified ? [`report:${latest.assignmentId}`] : []),
+            ...reviewSummary.applicable.map((review) => `review:${review.unitId}:${review.verdict}`),
+        ];
+        const staleOrOwnershipBlocked = preBlocked;
+        let nextAction;
+        let laneState;
+        let wantsWorker = false;
+        if (reviewSummary.findings.length > 0) {
+            nextAction = staleOrOwnershipBlocked ? 'blocked' : 'correction';
+            laneState = staleOrOwnershipBlocked ? 'blocked' : 'needs_correction';
+        }
+        else if (remainingTasks.length > 0) {
+            wantsWorker = true;
+            nextAction = 'blocked';
+            laneState = 'blocked';
+        }
+        else if (passCoversAll) {
+            if (completedIntegration !== undefined) {
+                nextAction = staleOrOwnershipBlocked ? 'blocked' : 'none';
+                laneState = staleOrOwnershipBlocked ? 'blocked' : 'completed';
+            }
+            else if (laneIntegrations.length > 0) {
+                nextAction = staleOrOwnershipBlocked ? 'blocked' : 'integration';
+                laneState = staleOrOwnershipBlocked ? 'blocked' : 'awaiting_integration';
+            }
+            else if (authorization.completion === 'implement') {
+                nextAction = staleOrOwnershipBlocked ? 'blocked' : 'none';
+                laneState = staleOrOwnershipBlocked ? 'blocked' : 'completed';
+            }
+            else {
+                nextAction = staleOrOwnershipBlocked ? 'blocked' : 'integration';
+                laneState = staleOrOwnershipBlocked ? 'blocked' : 'awaiting_integration';
+            }
+        }
+        else {
+            nextAction = staleOrOwnershipBlocked ? 'blocked' : 'review';
+            laneState = staleOrOwnershipBlocked ? 'blocked' : 'awaiting_review';
+        }
+        if (wantsWorker && !staleOrOwnershipBlocked) {
+            const endedCount = attempts.filter((attempt) => attempt.attemptState === 'exited' || attempt.attemptState === 'failed').length;
+            const priorRecoveries = Math.max(0, endedCount - 1);
+            if (priorRecoveries >= options.maxRecoveryAttempts) {
+                addBlocker({
+                    code: 'recovery_budget_exhausted',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    assignmentId: latest.assignmentId,
+                    message: 'the bounded recovery attempts for this lane are exhausted',
+                    releaseCondition: 'owner decision or renewed recovery budget for this lane',
+                    requiresOwner: true,
+                });
+                laneState = 'blocked';
+                nextAction = 'blocked';
+            }
+            else if (!authorization.parallel) {
+                addBlocker({
+                    code: 'delegation_restricted',
+                    scope: 'lane',
+                    laneId: lane.id,
+                    message: 'authorization forbids delegating implementation workers in recovery',
+                    releaseCondition: 'authorization permitting a successor implementation worker',
+                    requiresOwner: true,
+                });
+                laneState = 'blocked';
+                nextAction = 'blocked';
+            }
+            else {
+                const canColdResume = reportByAssignment.get(latest.assignmentId)?.observation?.coldResumeSupported === true &&
+                    childId !== undefined;
+                const actionKind = canColdResume ? 'resume_worker' : 'replace_worker';
+                nextAction = actionKind;
+                laneState = 'recovering';
+                const baseHandoff = {
+                    executionId,
+                    laneId: lane.id,
+                    unitId: lane.unitId,
+                    fromAssignmentId: latest.assignmentId,
+                    ...(childId === undefined ? {} : { childId }),
+                    ...(runId === undefined ? {} : { runId }),
+                    worktree: worktree.root,
+                    ...(worktree.branch === undefined ? {} : { branch: worktree.branch }),
+                    ...(worktree.baseRevision === undefined ? {} : { baseRevision: worktree.baseRevision }),
+                    revision: worktree.head,
+                    dirtyPaths: [...dirtyPaths],
+                    changedPaths,
+                    completedTasks,
+                    remainingTasks,
+                    evidence,
+                    outstandingReviews: reviewSummary.outstanding,
+                    nextAction,
+                    reportMissing: !reportVerified,
+                    contextExhausted,
+                };
+                handoffs.push(baseHandoff);
+                if (canColdResume) {
+                    actions.push({
+                        kind: 'resume_worker',
+                        executionId,
+                        laneId: lane.id,
+                        fromAssignmentId: latest.assignmentId,
+                        mode: 'cold_resume',
+                        generation,
+                        handoff: baseHandoff,
+                    });
+                }
+                else {
+                    actions.push({
+                        kind: 'replace_worker',
+                        executionId,
+                        laneId: lane.id,
+                        fromAssignmentId: latest.assignmentId,
+                        mode: 'activation',
+                        generation,
+                        handoff: baseHandoff,
+                    });
+                }
+                if (rootToken !== undefined)
+                    claimedRecoveryRoots.add(rootToken);
+            }
+        }
+        if (!wantsWorker || laneState === 'blocked') {
+            const baseHandoff = {
+                executionId,
+                laneId: lane.id,
+                unitId: lane.unitId,
+                fromAssignmentId: latest.assignmentId,
+                ...(childId === undefined ? {} : { childId }),
+                ...(runId === undefined ? {} : { runId }),
+                worktree: worktree.root,
+                ...(worktree.branch === undefined ? {} : { branch: worktree.branch }),
+                ...(worktree.baseRevision === undefined ? {} : { baseRevision: worktree.baseRevision }),
+                revision: worktree.head,
+                dirtyPaths: [...dirtyPaths],
+                changedPaths,
+                completedTasks,
+                remainingTasks,
+                evidence,
+                outstandingReviews: reviewSummary.outstanding,
+                nextAction,
+                reportMissing: !reportVerified,
+                contextExhausted,
+            };
+            handoffs.push(baseHandoff);
+        }
+        if (laneState !== lane.state) {
+            const updatedLane = { ...lane, state: laneState };
+            updatedLanes.set(lane.id, updatedLane);
+            lanesMutated = true;
+            nextLanes[lane.id] = updatedLane;
+        }
+        laneReports.push({
+            laneId: lane.id,
+            previousState: lane.state,
+            state: laneState,
+            assignmentId: latest.assignmentId,
+            worktree: worktree.root,
+            head: worktree.head,
+            dirtyPaths: [...dirtyPaths],
+            completedTasks,
+            remainingTasks,
+            outstandingReviews: reviewSummary.outstanding,
+            nextAction,
+        });
+    }
+    const integrationReports = [];
+    const integrationActionIds = new Set();
+    for (const integration of integrations) {
+        let actionSelected = false;
+        let credited = false;
+        let reason;
+        if (integration.status === 'completed') {
+            if (integration.verified) {
+                credited = true;
+            }
+            else {
+                reason = 'the completed integration evidence is not verified';
+                addBlocker({
+                    code: 'integration_unverified',
+                    scope: 'integration',
+                    integrationId: integration.integrationId,
+                    message: reason,
+                    releaseCondition: 'verified integration evidence for the current inputs',
+                });
+            }
+        }
+        else if (integration.status === 'failed') {
+            if (!integration.verified) {
+                reason = 'the failed integration evidence is not verified';
+                addBlocker({
+                    code: 'integration_unverified',
+                    scope: 'integration',
+                    integrationId: integration.integrationId,
+                    message: reason,
+                    releaseCondition: 'verified integration evidence for the current inputs',
+                });
+            }
+            else {
+                const attempts = integration.attempts ?? 0;
+                const maxAttempts = integration.maxAttempts ?? options.maxIntegrationAttempts;
+                if (attempts >= maxAttempts) {
+                    reason = 'the bounded integration retry budget is exhausted';
+                    addBlocker({
+                        code: 'integration_retry_budget_exhausted',
+                        scope: 'integration',
+                        integrationId: integration.integrationId,
+                        message: reason,
+                        releaseCondition: 'owner decision or renewed integration retry budget',
+                        requiresOwner: true,
+                    });
+                }
+                else if (!integrationActionIds.has(integration.integrationId)) {
+                    integrationActionIds.add(integration.integrationId);
+                    actionSelected = true;
+                    actions.push({
+                        kind: 'integration',
+                        executionId,
+                        integrationId: integration.integrationId,
+                        mode: 'retry',
+                        target: integration.target,
+                        inputDigests: [...integration.inputDigests],
+                        generation,
+                    });
+                }
+            }
+        }
+        else if (integration.status === 'unknown') {
+            reason = 'the integration state is unverified';
+            addBlocker({
+                code: 'integration_unverified',
+                scope: 'integration',
+                integrationId: integration.integrationId,
+                message: reason,
+                releaseCondition: 'verified integration settlement for the current inputs',
+            });
+        }
+        integrationReports.push({
+            integrationId: integration.integrationId,
+            status: integration.status,
+            verified: integration.verified,
+            credited,
+            actionSelected,
+            ...(reason === undefined ? {} : { reason }),
+        });
+    }
+    const relevantObligations = (input.leadObligations ?? []).filter((obligation) => obligation.executionId === undefined || obligation.executionId === executionId);
+    const obligations = [];
+    const parentObs = input.parent;
+    const parentIdentityVerified = parentObs?.identityVerified === true &&
+        parentObs.rootSessionId === execution.rootSessionId &&
+        execution.rootSessionId === authRecord?.rootSessionId;
+    const parentMode = (() => {
+        if (parentObs === undefined)
+            return 'unavailable';
+        if (!parentIdentityVerified)
+            return 'identity';
+        if (parentObs.continuationAllowed === false)
+            return 'withheld';
+        if (parentObs.state === 'offline') {
+            if (parentObs.restoration === 'available')
+                return 'restore';
+            if (parentObs.restoration === 'restored') {
+                return parentObs.activeTurn === true ? 'busy' : 'deliver';
+            }
+            if (parentObs.restoration === 'failed')
+                return 'restoration_failed';
+            return 'unavailable';
+        }
+        if (parentObs.state === 'resident' || parentObs.state === 'idle') {
+            return parentObs.activeTurn === true ? 'busy' : 'deliver';
+        }
+        return 'unavailable';
+    })();
+    const parentReason = (() => {
+        if (parentObs === undefined)
+            return 'the owning parent observation is missing';
+        if (parentMode === 'identity')
+            return 'the parent identity does not match the verified execution root';
+        if (parentMode === 'withheld')
+            return parentObs.continuationReason ?? 'continuation is withheld';
+        if (parentMode === 'busy')
+            return 'the lead already has an active turn';
+        if (parentMode === 'restoration_failed')
+            return 'the verified parent restoration failed';
+        if (parentMode === 'unavailable') {
+            if (parentObs.state === 'offline')
+                return 'the parent is offline without a verified restoration route';
+            return 'the parent context is unavailable or unverified';
+        }
+        return undefined;
+    })();
+    const hasDriveableObligation = relevantObligations.some((obligation) => {
+        if (obligation.state !== 'pending' && obligation.state !== 'failed')
+            return false;
+        const attempts = obligation.attempts ?? 0;
+        const maxAttempts = obligation.maxAttempts ?? options.maxLeadAttempts;
+        return attempts < maxAttempts;
+    });
+    if (hasDriveableObligation) {
+        if (parentMode === 'identity') {
+            addBlocker({
+                code: 'parent_identity_unverified',
+                scope: 'obligation',
+                message: parentReason ?? 'the parent identity is not verified',
+                releaseCondition: 'verified authorized root parent context',
+                requiresOwner: true,
+            });
+        }
+        else if (parentMode === 'withheld') {
+            addBlocker({
+                code: 'continuation_withheld',
+                scope: 'obligation',
+                message: parentReason ?? 'continuation is withheld',
+                releaseCondition: parentObs?.continuationReason ?? 'a permitted lead continuation opportunity',
+            });
+        }
+        else if (parentMode === 'restoration_failed') {
+            addBlocker({
+                code: 'parent_restoration_failed',
+                scope: 'obligation',
+                message: parentReason ?? 'parent restoration failed',
+                releaseCondition: 'a verified restoration route for the authorized root parent',
+            });
+        }
+        else if (parentMode === 'unavailable') {
+            addBlocker({
+                code: 'parent_unavailable',
+                scope: 'obligation',
+                message: parentReason ?? 'the parent is unavailable',
+                releaseCondition: 'a verified resident, restored, or restorable authorized parent',
+            });
+        }
+    }
+    let leadActionEmitted = false;
+    let deliveryInFlight = false;
+    for (const obligation of relevantObligations) {
+        if (obligation.state === 'completed' ||
+            obligation.state === 'accepted' ||
+            obligation.state === 'blocked') {
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: obligation.state,
+                driven: false,
+                ...(obligation.reason === undefined ? {} : { reason: obligation.reason }),
+            });
+            continue;
+        }
+        if (obligation.state === 'delivering') {
+            deliveryInFlight = true;
+            addBlocker({
+                code: 'lead_delivery_uncertain',
+                scope: 'obligation',
+                obligationId: obligation.obligationId,
+                message: 'the prior lead delivery is still in flight or its outcome is unverified',
+                releaseCondition: 'observed lead acceptance or settlement of the prior delivery',
+            });
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: 'delivering',
+                driven: false,
+                reason: 'delivery outcome is unverified; refusing a duplicate lead turn',
+            });
+            continue;
+        }
+        const attempts = obligation.attempts ?? 0;
+        const maxAttempts = obligation.maxAttempts ?? options.maxLeadAttempts;
+        if (attempts >= maxAttempts) {
+            addBlocker({
+                code: 'lead_retry_budget_exhausted',
+                scope: 'obligation',
+                obligationId: obligation.obligationId,
+                message: 'the bounded lead delivery attempts are exhausted',
+                releaseCondition: 'owner decision or renewed lead delivery budget',
+                requiresOwner: true,
+            });
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: 'blocked',
+                driven: false,
+                reason: 'lead retry budget exhausted',
+            });
+            continue;
+        }
+        if (deliveryInFlight) {
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: obligation.state,
+                driven: false,
+                reason: 'another lead delivery is awaiting settlement',
+            });
+            continue;
+        }
+        if (leadActionEmitted) {
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: obligation.state,
+                driven: false,
+                reason: 'another lead action is already selected in this pass',
+            });
+            continue;
+        }
+        if (parentMode !== 'deliver' && parentMode !== 'restore') {
+            obligations.push({
+                obligationId: obligation.obligationId,
+                state: obligation.state,
+                driven: false,
+                ...(parentReason === undefined ? {} : { reason: parentReason }),
+            });
+            continue;
+        }
+        const actionMode = parentMode === 'restore' ? 'restore' : 'deliver';
+        actions.push({
+            kind: 'lead',
+            executionId,
+            obligationId: obligation.obligationId,
+            mode: actionMode,
+            rootSessionId: execution.rootSessionId,
+            generation,
+        });
+        leadActionEmitted = true;
+        obligations.push({
+            obligationId: obligation.obligationId,
+            state: obligation.state,
+            driven: true,
+            action: actionMode,
+        });
+    }
+    const parentRecovery = parentObs === undefined && relevantObligations.length === 0
+        ? undefined
+        : {
+            rootSessionId: execution.rootSessionId,
+            ...(parentObs === undefined ? {} : { observedRootSessionId: parentObs.rootSessionId }),
+            identityVerified: parentIdentityVerified,
+            ...(parentObs === undefined ? {} : { state: parentObs.state }),
+            deliverable: parentMode === 'deliver',
+            ...(parentReason === undefined ? {} : { reason: parentReason }),
+        };
+    const assessmentInput = {
+        executionId,
+        scopeRevision: execution.scopeRevision,
+        triggers: registry.triggers[executionId] ?? [],
+        assessments: registry.assessments[executionId] ?? [],
+        active: true,
+        now,
+        nextAssessmentAt: execution.nextAssessmentAt,
+        ...(input.assessment?.currentInputDigest === undefined
+            ? {}
+            : { currentInputDigest: input.assessment.currentInputDigest }),
+        ...(input.assessment?.recoveryTrigger === undefined
+            ? {}
+            : { recoveryTrigger: input.assessment.recoveryTrigger }),
+        overdueMs: input.assessment?.overdueMs ?? options.overdueMs,
+    };
+    const reconciliation = reconcileAssessmentObligations(assessmentInput);
+    if (reconciliation.recoveryTriggerRejected !== undefined) {
+        addBlocker({
+            code: 'assessment_trigger_rejected',
+            scope: 'execution',
+            message: `the recovery assessment trigger was rejected: ${reconciliation.recoveryTriggerRejected}`,
+            releaseCondition: 'a recovery trigger for the current execution scope revision',
+        });
+    }
+    if (reconciliation.summary.recoveryTriggerAdded &&
+        input.assessment?.recoveryTrigger !== undefined) {
+        nextTriggers = {
+            ...registry.triggers,
+            [executionId]: [...(registry.triggers[executionId] ?? []), input.assessment.recoveryTrigger],
+        };
+        triggersMutated = true;
+    }
+    const invalidatedWaits = [];
+    const nextWaits = { ...registry.waits };
+    let waitsMutated = false;
+    for (const [key, wait] of Object.entries(registry.waits)) {
+        if (wait.executionId !== executionId)
+            continue;
+        const lane = registry.lanes[wait.laneId];
+        const valid = lane !== undefined &&
+            lane.executionId === executionId &&
+            lane.state === 'capacity_wait' &&
+            lane.fingerprint === wait.fingerprint &&
+            lane.mode === wait.mode &&
+            wait.scopeRevision === execution.scopeRevision &&
+            wait.ownerSessionId === execution.rootSessionId &&
+            wait.workspaceId === execution.workspaceId;
+        if (!valid) {
+            waitsMutated = true;
+            delete nextWaits[key];
+            invalidatedWaits.push(key);
+        }
+    }
+    invalidatedWaits.sort(compareStrings);
+    let summaryLanes = execution.lanes;
+    if (lanesMutated) {
+        let changed = false;
+        const synced = execution.lanes.map((lane) => {
+            const updated = updatedLanes.get(lane.id);
+            if (updated === undefined || updated === lane)
+                return lane;
+            changed = true;
+            return updated;
+        });
+        if (changed)
+            summaryLanes = synced;
+    }
+    const anyRecovering = laneReports.some((report) => report.state === 'recovering');
+    const workerAction = actions.some((action) => action.kind === 'resume_worker' || action.kind === 'replace_worker');
+    let nextExecutionState = execution.state;
+    if (anyRecovering || workerAction) {
+        nextExecutionState = 'recovering';
+    }
+    else if (laneReports.some((report) => [
+        'running',
+        'awaiting_review',
+        'needs_correction',
+        'awaiting_integration',
+        'completed',
+    ].includes(report.state)) ||
+        actions.length > 0) {
+        nextExecutionState = 'running';
+    }
+    else if (execution.state === 'recovering') {
+        nextExecutionState = 'running';
+    }
+    else if (execution.state === 'planning') {
+        nextExecutionState = 'planning';
+    }
+    const nextAssessmentAt = execution.nextAssessmentAt;
+    let nextSummary = execution;
+    if (nextExecutionState !== execution.state ||
+        nextAssessmentAt !== execution.nextAssessmentAt ||
+        summaryLanes !== execution.lanes) {
+        nextSummary = {
+            ...execution,
+            state: nextExecutionState,
+            ...(nextAssessmentAt === execution.nextAssessmentAt ? {} : { nextAssessmentAt }),
+            ...(summaryLanes === execution.lanes ? {} : { lanes: summaryLanes }),
+        };
+    }
+    let nextExecutions = registry.executions;
+    let summaryChanged = false;
+    if (nextSummary !== execution) {
+        nextExecutions = { ...registry.executions, [executionId]: nextSummary };
+        summaryChanged = true;
+    }
+    let nextRegistry = registry;
+    if (assignmentsMutated || lanesMutated || triggersMutated || waitsMutated || summaryChanged) {
+        nextRegistry = {
+            ...registry,
+            generation: registry.generation + 1,
+            executions: summaryChanged ? nextExecutions : registry.executions,
+            ...(assignmentsMutated ? { assignments: nextAssignments } : {}),
+            ...(lanesMutated ? { lanes: nextLanes } : {}),
+            ...(triggersMutated ? { triggers: nextTriggers } : {}),
+            ...(waitsMutated ? { waits: nextWaits } : {}),
+        };
+    }
+    return {
+        registry: nextRegistry,
+        report: {
+            executionId,
+            executionState: nextExecutionState,
+            authorizationValid: true,
+            assignments: [...assignmentReports].sort((left, right) => compareStrings(left.assignmentId, right.assignmentId)),
+            lanes: [...laneReports].sort((left, right) => compareStrings(left.laneId, right.laneId)),
+            handoffs,
+            actions,
+            blockers,
+            ...preserved,
+            assessment: reconciliation.summary,
+            obligations,
+            integrations: integrationReports,
+            invalidatedWaits,
+            ...(parentRecovery === undefined ? {} : { parent: parentRecovery }),
+        },
+    };
+}

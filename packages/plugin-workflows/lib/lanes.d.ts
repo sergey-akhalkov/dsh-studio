@@ -22,6 +22,8 @@ export interface LaneStartTag {
  * Occurrences are not collapsed: two identical tags are still two tags.
  */
 export declare function startTagsOf(argumentsValue: Readonly<Record<string, unknown>>): LaneStartTag[];
+/** The one exact tag a managed start carries in its captured start metadata. */
+export declare function exactStartTag(text: string): LaneStartTag | undefined;
 /**
  * The one tag of a successful worker start. Two occurrences of the same tag are
  * two tags, so only a single occurrence is accepted; the prompt assigns nothing.
@@ -62,6 +64,12 @@ export interface LaneAssignment {
     readonly scope?: readonly string[];
     /** The canonical worktree root, for a write lane. */
     readonly root?: string;
+    /** The managed assignment attempt that established this live assignment. */
+    readonly assignmentId?: string;
+    readonly executionId?: string;
+    /** The confirmed runtime identities of the managed attempt. */
+    readonly childId?: string;
+    readonly runId?: string;
 }
 /** The tag text one plan lane's worker start must carry. */
 export declare function planLaneTag(change: string, lane: {

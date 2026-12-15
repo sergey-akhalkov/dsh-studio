@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
+import { type ContinuousExecutionConfig } from './execution/contracts.js';
 import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
 import { type SectionReview } from './review.js';
 import { type ReviewSettlementStatus } from './review-scheduler.js';
@@ -100,6 +101,8 @@ export interface WorkflowsConfig {
     readonly reviewDisplay?: unknown;
     /** The review executor's timeout settings. */
     readonly timeouts?: Readonly<Record<string, unknown>>;
+    /** Continuous execution settings; omitted fields take the documented defaults. */
+    readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>;
 }
 /**
  * Optional test-only observation hooks. Production passes none; a throwing

@@ -1,6 +1,8 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import { resolveOwnership } from './definitions.js';
 import { requestMainStep } from './executors.js';
+import { PLAN_LANE_ID } from './lanes.js';
+import { verifyCapacityWait } from './parity.js';
 import { addViolation, incrementTurnBlocks, resetStepSteers, setRunStatus, settleStep, } from './runs.js';
 import { renderMainSteer } from './steer.js';
 import { heldSerialTail, taskLanes, unfinishedPreambleTasks } from './tasks.js';
@@ -877,7 +879,147 @@ export function evaluateLaneParity(input) {
         };
     }
     const heldTail = heldSerialTail(lanes, unfinishedPreambleTasks(input.plan));
+    const managed = input.managed;
+    const managedSnapshot = managed?.snapshot;
+    const managedState = managed?.state ?? managedSnapshot?.state;
+    const managedActive = managedSnapshot !== undefined &&
+        (managedState === undefined || managedState === 'current') &&
+        (managed?.currentScopeRevision === undefined ||
+            managed.currentScopeRevision === managedSnapshot.scopeRevision) &&
+        (managed?.currentGeneration === undefined ||
+            managed.currentGeneration === managedSnapshot.generation) &&
+        (managed?.currentRegistryGeneration === undefined ||
+            managed.currentRegistryGeneration === managedSnapshot.snapshotGeneration);
+    const managedAssigned = new Set();
+    const managedDeferred = new Set();
+    const managedBlocked = new Set();
+    const missingChildren = new Map();
+    if (managedActive && managedSnapshot !== undefined) {
+        const childrenByN = new Map();
+        const addChild = (child) => {
+            const plan = PLAN_LANE_ID.exec(child.parentPlanKey);
+            if (plan === null)
+                return;
+            const n = Number(plan[2]);
+            const list = childrenByN.get(n) ?? [];
+            if (!list.some((entry) => entry.childId === child.childId))
+                list.push(child);
+            childrenByN.set(n, list);
+        };
+        for (const child of managed?.children ?? [])
+            addChild(child);
+        for (const lane of managed?.lanes ?? [])
+            if (lane.child !== undefined)
+                addChild(lane.child);
+        const laneById = new Map((managed?.lanes ?? []).map((lane) => [lane.id, lane]));
+        const blockedIds = new Set(managed?.blockedLaneIds ?? []);
+        for (const lane of managed?.lanes ?? []) {
+            const unmet = lane.state === 'blocked' ||
+                blockedIds.has(lane.id) ||
+                lane.dependencies.some((dependency) => {
+                    const target = laneById.get(dependency);
+                    return (target !== undefined && target.state !== 'completed' && target.state !== 'cancelled');
+                });
+            if (unmet)
+                blockedIds.add(lane.id);
+            if (lane.child !== undefined && unmet)
+                blockedIds.add(lane.child.childId);
+        }
+        const liveLanes = managedSnapshot.live.filter((lane) => lane.runtimeConfirmed !== false &&
+            (lane.attemptState === undefined || lane.attemptState === 'confirmed'));
+        const queuedByLane = new Map(managedSnapshot.queued.map((lane) => [lane.laneId, lane]));
+        const matchedLive = (laneId, planKey, fingerprint, exact = false) => {
+            const direct = liveLanes.find((lane) => lane.laneId === laneId || lane.childId === laneId);
+            const byPlan = direct ??
+                (exact || planKey === undefined
+                    ? undefined
+                    : liveLanes.find((lane) => lane.planKey === planKey || lane.laneId === planKey));
+            if (byPlan === undefined)
+                return false;
+            if (fingerprint !== undefined && byPlan.fingerprint !== fingerprint)
+                return false;
+            const current = managed?.currentFingerprints?.[laneId] ??
+                (byPlan.planKey === undefined ? undefined : managed?.currentFingerprints?.[byPlan.planKey]);
+            if (current !== undefined && byPlan.fingerprint !== current)
+                return false;
+            return true;
+        };
+        const matchedWait = (laneId, planKey, fingerprint, exact = false) => {
+            const queued = queuedByLane.get(laneId) ??
+                (exact || planKey === undefined
+                    ? undefined
+                    : managedSnapshot.queued.find((lane) => lane.planKey === planKey || lane.laneId === planKey));
+            if (queued === undefined)
+                return false;
+            if (fingerprint !== undefined && queued.fingerprint !== fingerprint)
+                return false;
+            const current = managed?.currentFingerprints?.[laneId] ??
+                (queued.planKey === undefined ? undefined : managed?.currentFingerprints?.[queued.planKey]);
+            if (current !== undefined && queued.fingerprint !== current)
+                return false;
+            return verifyCapacityWait(queued.wait, managedSnapshot).ok;
+        };
+        const suppressedState = (state) => state === 'blocked' ||
+            state === 'completed' ||
+            state === 'awaiting_review' ||
+            state === 'awaiting_integration' ||
+            state === 'cancelled';
+        for (const lane of lanes) {
+            const children = childrenByN.get(lane.n) ?? [];
+            if (children.length > 0) {
+                const missing = [];
+                for (const child of children) {
+                    const childLane = laneById.get(child.childId) ??
+                        (managed?.lanes ?? []).find((entry) => entry.child?.childId === child.childId);
+                    const currentFingerprint = managed?.currentFingerprints?.[child.childId] ??
+                        childLane?.fingerprint ??
+                        child.fingerprint;
+                    const live = matchedLive(child.childId, child.parentPlanKey, currentFingerprint, true);
+                    const deferred = matchedWait(child.childId, child.parentPlanKey, currentFingerprint, true);
+                    const blocked = blockedIds.has(child.childId) ||
+                        (childLane !== undefined &&
+                            (suppressedState(childLane.state) || blockedIds.has(childLane.id)));
+                    if (!live && !deferred && !blocked)
+                        missing.push(child.childId);
+                }
+                if (missing.length > 0)
+                    missingChildren.set(lane.n, missing);
+                else
+                    managedAssigned.add(lane.n);
+                continue;
+            }
+            const liveMatches = liveLanes.filter((entry) => {
+                if (entry.planKey !== undefined && PLAN_LANE_ID.exec(entry.planKey)?.[2] === String(lane.n))
+                    return true;
+                return PLAN_LANE_ID.exec(entry.laneId)?.[2] === String(lane.n);
+            });
+            if (liveMatches.some((entry) => {
+                const current = managed?.currentFingerprints?.[entry.laneId];
+                return current === undefined || entry.fingerprint === current;
+            })) {
+                managedAssigned.add(lane.n);
+                continue;
+            }
+            const waitMatches = managedSnapshot.queued.some((entry) => {
+                const matchesKey = (entry.laneId !== '' && PLAN_LANE_ID.exec(entry.laneId)?.[2] === String(lane.n)) ||
+                    (entry.planKey !== undefined && PLAN_LANE_ID.exec(entry.planKey)?.[2] === String(lane.n));
+                if (!matchesKey || !verifyCapacityWait(entry.wait, managedSnapshot).ok)
+                    return false;
+                const current = managed?.currentFingerprints?.[entry.laneId] ??
+                    (entry.planKey === undefined ? undefined : managed?.currentFingerprints?.[entry.planKey]);
+                return current === undefined || entry.fingerprint === current;
+            });
+            if (waitMatches)
+                managedDeferred.add(lane.n);
+            const blockedMatches = [...blockedIds].some((id) => PLAN_LANE_ID.exec(id)?.[2] === String(lane.n) || id === lane.title);
+            if (blockedMatches)
+                managedBlocked.add(lane.n);
+        }
+    }
     const blocked = new Set(input.blocked ?? []);
+    for (const lane of lanes)
+        if (managedBlocked.has(lane.n))
+            blocked.add(lane.title);
     const serial = new Set(input.serial ?? []);
     // Resource-note exemptions apply only after the overlap check: a shared
     // resource never resolves two writers on the same path.
@@ -922,17 +1064,132 @@ export function evaluateLaneParity(input) {
     const current = observed.length > 0
         ? new Set(observed)
         : new Set(tickedLane === undefined ? [] : [tickedLane.title]);
-    const unassigned = actionable.filter((lane) => !serial.has(lane.title) &&
+    const unassigned = actionable.filter((lane) => (missingChildren.has(lane.n) || !managedAssigned.has(lane.n)) &&
+        !serial.has(lane.title) &&
         lane.unchecked.length > 0 &&
         lane.owned.length > 0 &&
-        !current.has(lane.title) &&
-        !input.assigned.includes(lane.title));
+        (missingChildren.has(lane.n) ||
+            (!current.has(lane.title) && !input.assigned.includes(lane.title))) &&
+        !managedDeferred.has(lane.n));
     if (unassigned.length > 0) {
         return {
             decision: 'refuse',
-            reason: `unassigned lanes: ${unassigned.map((lane) => lane.title).join(', ')}`,
+            reason: `unassigned lanes: ${unassigned
+                .map((lane) => {
+                const missing = missingChildren.get(lane.n);
+                return missing === undefined
+                    ? lane.title
+                    : `${lane.title} (missing children: ${missing.join(', ')})`;
+            })
+                .join(', ')}`,
             lanes: unassigned.map(describe),
         };
     }
     return { decision: 'allow', reason: 'no unassigned non-serial lane is actionable' };
+}
+const COMPLETED_OBLIGATION_STATES = new Set(['completed', 'verified', 'done', 'resolved']);
+function obligationApplies(obligation, boundary) {
+    if (obligation.required === false)
+        return false;
+    if (obligation.kind === 'archive') {
+        return obligation.required === true || boundary === 'archive';
+    }
+    if (obligation.kind === 'integration') {
+        return obligation.required === true || boundary === 'integrate';
+    }
+    if (obligation.kind === 'synchronization') {
+        return obligation.required === true || boundary === 'archive';
+    }
+    return true;
+}
+/** Evaluate the complete linked outcome before a done checkpoint, completion or goal fix. */
+export function evaluateManagedCompletion(input) {
+    if (input.linked === false)
+        return { ok: true, gaps: [] };
+    const gaps = [];
+    if (input.linked !== true) {
+        gaps.push('managed execution linkage cannot be verified');
+    }
+    for (const source of input.unreadable ?? []) {
+        gaps.push(`required source "${source}" is unreadable or unverifiable`);
+    }
+    if (input.authorization === undefined) {
+        gaps.push('current owner authorization cannot be verified');
+    }
+    else {
+        if (input.authorization.current !== true)
+            gaps.push('current owner authorization is not current');
+        if (input.authorization.ownerAuthorized === false) {
+            gaps.push('the requesting owner is not authorized for this execution');
+        }
+        if (input.authorization.generation !== undefined &&
+            input.authorization.expectedGeneration !== undefined &&
+            input.authorization.generation !== input.authorization.expectedGeneration) {
+            gaps.push('the authorization generation changed');
+        }
+    }
+    if (input.goal?.linked === true) {
+        if (input.goal.matches === false)
+            gaps.push('the goal identity does not match the linked execution');
+        if (input.goal.epochCurrent === false)
+            gaps.push('the linked goal epoch changed');
+    }
+    if (input.execution !== undefined) {
+        if (input.execution.state === 'stopped' ||
+            input.execution.state === 'stopping' ||
+            input.execution.state === 'failed') {
+            gaps.push(`the execution is ${input.execution.state}`);
+        }
+        if (input.execution.canceled === true)
+            gaps.push('the execution was stopped or cancelled');
+        if (input.execution.scopeRevision !== undefined &&
+            input.execution.scopeRevisionCurrent !== undefined &&
+            input.execution.scopeRevision !== input.execution.scopeRevisionCurrent) {
+            gaps.push('the execution scope revision changed');
+        }
+    }
+    let applicable = 0;
+    for (const obligation of input.obligations) {
+        if (!obligationApplies(obligation, input.completion))
+            continue;
+        applicable += 1;
+        const completed = COMPLETED_OBLIGATION_STATES.has(obligation.state);
+        if (!completed ||
+            obligation.verified === false ||
+            obligation.current === false ||
+            (obligation.kind === 'outcome' &&
+                obligation.verified === undefined &&
+                obligation.state === 'completed')) {
+            const state = obligation.current === false ? `${obligation.state} (stale)` : obligation.state;
+            gaps.push(`${obligation.kind} "${obligation.id}" is ${state}`);
+            continue;
+        }
+        if ((obligation.kind === 'task' ||
+            obligation.kind === 'outcome' ||
+            obligation.kind === 'review' ||
+            obligation.kind === 'verification' ||
+            obligation.kind === 'integration') &&
+            (obligation.evidence === undefined || obligation.evidence.trim() === '') &&
+            (obligation.kind === 'review' ||
+                obligation.kind === 'verification' ||
+                obligation.kind === 'integration')) {
+            gaps.push(`${obligation.kind} "${obligation.id}" has no verification evidence`);
+        }
+    }
+    if (applicable === 0 && input.emptyRemainderVerified !== true) {
+        gaps.push('no verified outcome coverage was supplied');
+    }
+    if (gaps.length === 0)
+        return { ok: true, gaps: [] };
+    return {
+        ok: false,
+        gaps,
+        text: `managed completion refused: ${gaps.join('; ')}`,
+    };
+}
+export function managedCompletionRefusal(input) {
+    const decision = evaluateManagedCompletion(input);
+    return decision.ok
+        ? undefined
+        : (decision.text ?? `managed completion refused: ${decision.gaps.join('; ')}`);
 }

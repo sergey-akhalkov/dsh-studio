@@ -2,6 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { loadShippedDefinitions } from './definitions.js';
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js';
+import { unavailableExecutionProjection } from './execution/projection.js';
 import { isInside } from './fs-change.js';
 import { sanitizePhaseSpans } from './phases.js';
 import { sessionRuns } from './projection.js';
@@ -569,11 +570,22 @@ export function createWorkflowRoutes(services) {
             const matched = await sessionHasMatched(services, resolved.workspace, resolved.session);
             const lastEventAt = services.lastEventAtFor?.(resolved.session);
             const { lastEventAt: _workspaceLastEvent, ...snapshot } = health.snapshot();
+            let execution;
+            if (services.executionStatusFor !== undefined) {
+                try {
+                    execution = await services.executionStatusFor(resolved.workspace);
+                }
+                catch {
+                    // An unreadable execution source is an explicit unknown, never a raw error leak.
+                    execution = unavailableExecutionProjection(Date.now());
+                }
+            }
             return json(200, {
                 session: resolved.session,
                 state: health.stateFor(matched, true),
                 ...snapshot,
                 ...(lastEventAt === undefined ? {} : { lastEventAt }),
+                ...(execution === undefined ? {} : { execution }),
             });
         }),
         route(REVIEW_CANCEL_ROUTE, async (request) => {

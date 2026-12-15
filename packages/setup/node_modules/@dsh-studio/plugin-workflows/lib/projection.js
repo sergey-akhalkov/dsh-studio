@@ -5,6 +5,7 @@ import { isInside } from './fs-change.js';
 import { redactPayload, redactText } from './redact.js';
 import { snapshotFallbackCategoryOf } from './review-snapshot.js';
 import { definitionRefOf, reviewDurationsView, } from './runs.js';
+export * from './execution/projection.js';
 const RUN_LIFECYCLES = new Set([
     'completed',
     'failed',

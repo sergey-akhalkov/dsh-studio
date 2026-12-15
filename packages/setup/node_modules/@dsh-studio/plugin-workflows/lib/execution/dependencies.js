@@ -1,0 +1,315 @@
+/**
+ * Dependency and write-conflict facts for continuous execution planning.
+ * Prerequisites release at the earliest verified revision: a committed
+ * contract can release interface consumers before producer behavior is done.
+ */
+/** Whether `checkoutRevision` is `requiredRevision` or one of its descendants. */
+export function revisionContains(commitParents, checkoutRevision, requiredRevision) {
+    if (checkoutRevision === requiredRevision)
+        return true;
+    if (checkoutRevision === '' || requiredRevision === '')
+        return false;
+    const seen = new Set();
+    const pending = [checkoutRevision];
+    while (pending.length > 0) {
+        const commit = pending.pop();
+        if (commit === undefined || seen.has(commit))
+            continue;
+        seen.add(commit);
+        for (const parent of commitParents?.[commit] ?? []) {
+            if (parent === requiredRevision)
+                return true;
+            if (!seen.has(parent))
+                pending.push(parent);
+        }
+    }
+    return false;
+}
+function releaseConditionFor(prerequisite) {
+    const revision = prerequisite.requiredRevision === undefined ? '' : `@${prerequisite.requiredRevision}`;
+    return `${prerequisite.kind}:${prerequisite.targetId}${revision}`;
+}
+function matchingFact(facts, prerequisite) {
+    return facts.find((fact) => fact.kind === prerequisite.kind && fact.targetId === prerequisite.targetId);
+}
+function checkoutContains(world, laneId, revision, prerequisite) {
+    const checkout = world.checkouts?.[laneId];
+    if (checkout === undefined) {
+        return {
+            code: 'CHECKOUT_UNVERIFIED',
+            prerequisite,
+            message: `${prerequisite.kind} for ${prerequisite.targetId} requires a verified checkout revision for ${laneId}`,
+            releaseCondition: `verify checkout revision of ${laneId} contains ${revision}`,
+        };
+    }
+    if (!revisionContains(world.commitParents, checkout, revision)) {
+        return {
+            code: 'REVISION_UNAVAILABLE',
+            prerequisite,
+            message: `${prerequisite.kind} ${prerequisite.targetId}@${revision} is not available in ${laneId} checkout ${checkout}`,
+            releaseCondition: `checkout ${laneId} contains ${revision}`,
+        };
+    }
+    return null;
+}
+/** Check one prerequisite against Host facts and the actual worker checkout. */
+export function evaluatePrerequisite(prerequisite, world, laneId) {
+    const fact = matchingFact(world.facts, prerequisite);
+    if (fact === undefined) {
+        return {
+            code: 'PREREQUISITE_UNSATISFIED',
+            prerequisite,
+            message: `waiting for ${prerequisite.kind}:${prerequisite.targetId}`,
+            releaseCondition: releaseConditionFor(prerequisite),
+        };
+    }
+    if (prerequisite.kind === 'owner_decision_received') {
+        if (fact.authenticated !== true) {
+            return {
+                code: 'OWNER_DECISION_UNAUTHENTICATED',
+                prerequisite,
+                message: `owner decision ${prerequisite.targetId} lacks authenticated provenance`,
+                releaseCondition: `authenticated owner_decision_received:${prerequisite.targetId}`,
+            };
+        }
+        return null;
+    }
+    if (prerequisite.kind === 'resource_released')
+        return null;
+    if (prerequisite.kind === 'integrated') {
+        if (prerequisite.requiredRevision !== undefined &&
+            fact.revision !== prerequisite.requiredRevision) {
+            return {
+                code: 'PREREQUISITE_REVISION_MISMATCH',
+                prerequisite,
+                message: `integrated ${prerequisite.targetId} at ${fact.revision ?? 'unknown revision'} does not match required ${prerequisite.requiredRevision}`,
+                releaseCondition: releaseConditionFor(prerequisite),
+            };
+        }
+        return null;
+    }
+    if (fact.revision === undefined) {
+        return {
+            code: 'PREREQUISITE_UNSATISFIED',
+            prerequisite,
+            message: `${prerequisite.kind}:${prerequisite.targetId} has no verified revision`,
+            releaseCondition: releaseConditionFor(prerequisite),
+        };
+    }
+    if (prerequisite.requiredRevision !== undefined &&
+        fact.revision !== prerequisite.requiredRevision) {
+        return {
+            code: 'PREREQUISITE_REVISION_MISMATCH',
+            prerequisite,
+            message: `${prerequisite.kind}:${prerequisite.targetId} is at ${fact.revision}, required ${prerequisite.requiredRevision}`,
+            releaseCondition: releaseConditionFor(prerequisite),
+        };
+    }
+    if (prerequisite.kind === 'review_passed') {
+        if (prerequisite.requiredRevision !== undefined)
+            return null;
+        return checkoutContains(world, laneId, fact.revision, prerequisite);
+    }
+    return checkoutContains(world, laneId, fact.revision, prerequisite);
+}
+/**
+ * Strongly connected lane groups, including self-loops. Only lanes that wait
+ * on one another are returned; unrelated lanes stay schedulable.
+ */
+export function findDependencyCycles(edges) {
+    const nodes = Object.keys(edges).sort();
+    let index = 0;
+    const indices = new Map();
+    const low = new Map();
+    const stack = [];
+    const onStack = new Set();
+    const cycles = [];
+    const visit = (node) => {
+        indices.set(node, index);
+        low.set(node, index);
+        index += 1;
+        stack.push(node);
+        onStack.add(node);
+        for (const next of edges[node] ?? []) {
+            if (!Object.hasOwn(edges, next))
+                continue;
+            if (!indices.has(next)) {
+                visit(next);
+                low.set(node, Math.min(low.get(node) ?? 0, low.get(next) ?? 0));
+            }
+            else if (onStack.has(next)) {
+                low.set(node, Math.min(low.get(node) ?? 0, indices.get(next) ?? 0));
+            }
+        }
+        if (low.get(node) !== indices.get(node))
+            return;
+        const component = [];
+        while (stack.length > 0) {
+            const member = stack.pop();
+            if (member === undefined)
+                break;
+            onStack.delete(member);
+            component.push(member);
+            if (member === node)
+                break;
+        }
+        component.sort();
+        if (component.length > 1) {
+            cycles.push(component);
+        }
+        else {
+            const only = component[0];
+            if (only !== undefined && (edges[only] ?? []).includes(only))
+                cycles.push(component);
+        }
+    };
+    for (const node of nodes) {
+        if (!indices.has(node))
+            visit(node);
+    }
+    cycles.sort((left, right) => left.join('\0').localeCompare(right.join('\0')));
+    return cycles;
+}
+/** Evaluate a set of lanes, flagging cycles while releasing unrelated ready lanes. */
+export function evaluateReadiness(lanes, world) {
+    const known = new Set(lanes.map((lane) => lane.laneId));
+    const edges = {};
+    for (const lane of lanes) {
+        edges[lane.laneId] = [];
+        for (const prerequisite of lane.prerequisites ?? []) {
+            if (known.has(prerequisite.targetId)) {
+                edges[lane.laneId]?.push(prerequisite.targetId);
+            }
+        }
+    }
+    const cycles = findDependencyCycles(edges);
+    const cycleByLane = new Map();
+    for (const cycle of cycles) {
+        for (const laneId of cycle)
+            cycleByLane.set(laneId, cycle);
+    }
+    const results = lanes.map((lane) => {
+        const cycle = cycleByLane.get(lane.laneId);
+        if (cycle !== undefined) {
+            return {
+                laneId: lane.laneId,
+                ready: false,
+                satisfied: [],
+                blockers: [
+                    {
+                        code: 'DEPENDENCY_CYCLE',
+                        message: `dependency cycle among ${cycle.join(', ')}`,
+                        releaseCondition: `remove or satisfy one prerequisite in cycle ${cycle.join(' -> ')}`,
+                    },
+                ],
+            };
+        }
+        const satisfied = [];
+        const blockers = [];
+        for (const prerequisite of lane.prerequisites ?? []) {
+            const blocker = evaluatePrerequisite(prerequisite, world, lane.laneId);
+            if (blocker === null)
+                satisfied.push(prerequisite);
+            else
+                blockers.push(blocker);
+        }
+        return { laneId: lane.laneId, ready: blockers.length === 0, satisfied, blockers };
+    });
+    return {
+        lanes: results,
+        cycles,
+        readyLaneIds: results.filter((result) => result.ready).map((result) => result.laneId),
+    };
+}
+/** Normalize a repository-relative path for containment and conflict checks. */
+export function normalizeRepoPath(path) {
+    return path.replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+}
+/** Canonical repo-relative forwardslash path, optionally naming a directory. */
+export function isCanonicalRepoPath(path) {
+    if (typeof path !== 'string' || path.length === 0 || path.length > 512)
+        return false;
+    if (path.includes('\\') || path.startsWith('/') || /^[A-Za-z]:/u.test(path))
+        return false;
+    if (path.includes('//'))
+        return false;
+    const body = path.endsWith('/') ? path.slice(0, -1) : path;
+    if (body.length === 0)
+        return false;
+    return body.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+/** Whether a child path is equal to or below a permitted parent path. */
+export function isPathWithin(child, parent) {
+    const normalizedChild = normalizeRepoPath(child);
+    const normalizedParent = normalizeRepoPath(parent);
+    if (normalizedChild === '' || normalizedParent === '')
+        return false;
+    return normalizedChild === normalizedParent || normalizedChild.startsWith(`${normalizedParent}/`);
+}
+export function pathsOverlap(left, right) {
+    return isPathWithin(left, right) || isPathWithin(right, left);
+}
+/** Transitive prerequisite closure of each lane (cycle-safe). */
+export function dependencyClosure(dependenciesByLane) {
+    const closure = new Map();
+    const visit = (laneId, path) => {
+        const cached = closure.get(laneId);
+        if (cached !== undefined)
+            return cached;
+        const result = new Set();
+        for (const target of dependenciesByLane[laneId] ?? []) {
+            result.add(target);
+            if (path.has(target))
+                continue;
+            path.add(target);
+            for (const nested of visit(target, path))
+                result.add(nested);
+            path.delete(target);
+        }
+        closure.set(laneId, result);
+        return result;
+    };
+    for (const laneId of Object.keys(dependenciesByLane))
+        visit(laneId, new Set());
+    return closure;
+}
+/** Write claims that overlap either need an ordering edge or a split by ownership. */
+export function analyzeWriteConflicts(claims, dependenciesByLane = {}) {
+    const writers = claims.filter((claim) => claim.mode === 'write');
+    const closure = dependencyClosure(dependenciesByLane);
+    const ordered = [];
+    const conflicts = [];
+    for (let leftIndex = 0; leftIndex < writers.length; leftIndex += 1) {
+        const left = writers[leftIndex];
+        if (left === undefined)
+            continue;
+        for (let rightIndex = leftIndex + 1; rightIndex < writers.length; rightIndex += 1) {
+            const right = writers[rightIndex];
+            if (right === undefined)
+                continue;
+            const overlapping = left.paths.filter((path) => right.paths.some((other) => pathsOverlap(path, other)));
+            if (overlapping.length === 0)
+                continue;
+            const leftDependsOnRight = closure.get(left.laneId)?.has(right.laneId) === true;
+            const rightDependsOnLeft = closure.get(right.laneId)?.has(left.laneId) === true;
+            if (leftDependsOnRight === rightDependsOnLeft) {
+                for (const path of [...new Set(overlapping)].sort()) {
+                    conflicts.push({ path, lanes: [left.laneId, right.laneId].sort() });
+                }
+            }
+            else {
+                for (const path of [...new Set(overlapping)].sort()) {
+                    ordered.push({
+                        before: leftDependsOnRight ? right.laneId : left.laneId,
+                        after: leftDependsOnRight ? left.laneId : right.laneId,
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    return { ordered, conflicts };
+}
+export function findWriteConflicts(claims) {
+    return analyzeWriteConflicts(claims).conflicts;
+}

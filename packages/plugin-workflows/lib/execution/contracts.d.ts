@@ -1,0 +1,265 @@
+/**
+ * Shared contracts for the continuous execution scheduler. The Host and all
+ * execution modules import only this file for cross-module shapes; the
+ * composite TypeScript project includes it through `src/host`.
+ */
+export declare const CONTINUOUS_EXECUTION_DEFAULTS: {
+    readonly enabled: false;
+    readonly maxWriteLanes: 8;
+    readonly assessmentIntervalSeconds: 900;
+};
+export declare const ASSESSMENT_INTERVAL_LIMITS: {
+    readonly min: 1;
+    readonly max: 900;
+};
+export interface ContinuousExecutionConfig {
+    readonly enabled: boolean;
+    readonly maxWriteLanes: number;
+    readonly assessmentIntervalSeconds: number;
+}
+export type CompletionBoundary = 'implement' | 'archive' | 'integrate';
+export type ExecutionState = 'planning' | 'running' | 'blocked' | 'recovering' | 'stopping' | 'stopped' | 'completed' | 'failed';
+export type LaneState = 'planned' | 'ready' | 'capacity_wait' | 'reserved' | 'preparing' | 'starting' | 'running' | 'blocked' | 'awaiting_review' | 'needs_correction' | 'awaiting_integration' | 'recovering' | 'completed' | 'failed' | 'cancelled';
+export type LaneMode = 'read' | 'write';
+export type ScopeInput = {
+    readonly kind: 'changes';
+    readonly changes: readonly string[];
+} | {
+    readonly kind: 'active_changes';
+} | {
+    readonly kind: 'task';
+    readonly description: string;
+    readonly paths: readonly string[];
+};
+export type AuthorizedOutcome = {
+    readonly id: string;
+    readonly description: string;
+};
+export type AuthorizationSourceKind = 'direct_owner_event' | 'structured_owner_action' | 'authenticated_clarification';
+export interface AuthorizationRecord {
+    readonly authorizationId: string;
+    readonly sourceKind: AuthorizationSourceKind;
+    readonly sourceEventId: string;
+    readonly rootSessionId: string;
+    readonly originTurn: number;
+    readonly repositoryId: string;
+    readonly workspaceId: string;
+    readonly goalEpoch?: string;
+    readonly scopeRevision: number;
+    readonly scopeKind: ScopeInput['kind'];
+    readonly outcomeDigest: string;
+    readonly outcomes: readonly AuthorizedOutcome[];
+    readonly units: readonly string[];
+    readonly allowedPaths: Readonly<Record<string, readonly string[]>>;
+    readonly planDigest?: string;
+    readonly completion: CompletionBoundary;
+    readonly parallel: boolean;
+    readonly generation: number;
+}
+export interface ExecutableUnit {
+    readonly id: string;
+    readonly change?: string;
+    readonly tasks: readonly string[];
+    readonly paths: readonly string[];
+}
+export interface ExecutionChild {
+    readonly childId: string;
+    readonly parentPlanKey: string;
+    readonly parentHeadingFingerprint: string;
+    readonly partitionRevision: number;
+    readonly taskIds: readonly string[];
+    readonly deliverableSubsets: readonly string[];
+    readonly paths: readonly string[];
+    readonly mode: LaneMode;
+    readonly fingerprint: string;
+}
+export interface ExecutionLane {
+    readonly id: string;
+    readonly executionId: string;
+    readonly unitId: string;
+    readonly kind: 'plan' | 'adhoc' | 'child' | 'lead';
+    readonly state: LaneState;
+    readonly owner?: string;
+    readonly taskCoverage: readonly string[];
+    readonly paths: readonly string[];
+    readonly mode: LaneMode;
+    readonly dependencies: readonly string[];
+    readonly fingerprint: string;
+    readonly worktree?: string;
+    readonly branch?: string;
+    readonly baseRevision?: string;
+    readonly child?: ExecutionChild;
+    readonly capacityWait?: CapacityWait;
+}
+export interface AssignmentAttempt {
+    readonly assignmentId: string;
+    readonly executionId: string;
+    readonly laneId: string;
+    readonly kind: 'activation' | 'continuation' | 'cold_resume';
+    readonly attemptState: 'intent' | 'submitted' | 'accepted' | 'confirmed' | 'failed' | 'exited';
+    readonly parentSessionId: string;
+    readonly childId?: string;
+    readonly runId?: string;
+    readonly root?: string;
+    readonly fingerprint: string;
+    readonly tag: string;
+    readonly generation: number;
+    readonly startedAt?: number;
+    readonly confirmedAt?: number;
+    readonly endedAt?: number;
+    readonly failure?: string;
+}
+export interface CapacityWait {
+    readonly laneId: string;
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly ownerSessionId: string;
+    readonly workspaceId: string;
+    readonly fingerprint: string;
+    readonly mode: LaneMode;
+    readonly requiredResource: 'writing' | 'runtime_child' | 'resource';
+    readonly effectiveLimit: number;
+    readonly occupyingReservationIds: readonly string[];
+    readonly firstWaitingAt: number;
+    readonly releaseCondition: string;
+}
+export type AssessmentTriggerKind = 'intake' | 'turn_close' | 'checkpoint' | 'worker_end' | 'review_result' | 'resource_release' | 'dependency_change' | 'integration_transition' | 'goal_change' | 'scope_revision' | 'recovery' | 'progress_expiry';
+export interface AssessmentTrigger {
+    readonly triggerId: string;
+    readonly executionId: string;
+    readonly kind: AssessmentTriggerKind;
+    readonly observedAt: number;
+    readonly scopeRevision: number;
+}
+export interface AssessmentResult {
+    readonly assessmentId: string;
+    readonly triggerIds: readonly string[];
+    readonly scopeRevision: number;
+    readonly inputDigest: string;
+    readonly coveredObligations: readonly string[];
+    readonly proposedPartitions: readonly ExecutionChild[];
+    readonly retainedConstraints: readonly {
+        readonly obligationId: string;
+        readonly reason: string;
+        readonly releaseCondition: string;
+    }[];
+    readonly alternatives: readonly string[];
+    readonly bottlenecks: readonly BottleneckRecord[];
+    readonly actions: readonly string[];
+    readonly releaseConditions: readonly string[];
+    readonly uncovered: readonly string[];
+    readonly nextReviewAt: number | null;
+    readonly suspension?: 'owner_decision' | 'external_wait';
+}
+export interface BottleneckRecord {
+    readonly id: string;
+    readonly cause: string;
+    readonly executionId: string;
+    readonly affectedLanes: readonly string[];
+    readonly firstObservedAt: number;
+    readonly lastProgressAt?: number;
+    readonly owner: string;
+    readonly attemptedRemedies: readonly string[];
+    readonly expectedReleaseCondition: string;
+    readonly observedOutcome?: string;
+    readonly nextReviewAt: number;
+}
+export interface CoverageReference {
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly snapshotGeneration: number;
+    readonly inventoryDigest: string;
+    readonly queuedCount: number;
+    readonly queuedDigest: string;
+    readonly liveOverflowCount: number;
+    readonly liveOverflowDigest: string;
+    readonly remainingCount: number;
+    readonly remainingDigest: string;
+}
+export interface GateSnapshot {
+    readonly executionId: string;
+    readonly authorizationId: string;
+    readonly rootSessionId: string;
+    readonly workspaceId: string;
+    readonly repositoryId: string;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly registryGeneration: number;
+    readonly writingLimit: number;
+    readonly runtimeLimit: number;
+    readonly liveAssignments: readonly AssignmentAttempt[];
+    readonly pendingAttempts: readonly AssignmentAttempt[];
+    readonly capacityWaits: readonly CapacityWait[];
+    readonly coverage: CoverageReference;
+    readonly assessmentDue: readonly AssessmentTrigger[];
+}
+export type ExecutionFailureCode = 'SCOPE_NOT_AUTHORIZED' | 'SCOPE_INCOMPLETE' | 'SCOPE_REVISION_STALE' | 'OWNER_DECISION_REQUIRED' | 'EXECUTION_NOT_FOUND' | 'EXECUTION_STOPPED' | 'ASSIGNMENT_CONFLICT' | 'CAPABILITY_UNAVAILABLE' | 'INTERNAL_ERROR';
+export interface ExecutionError {
+    readonly code: ExecutionFailureCode;
+    readonly message: string;
+    readonly executionId: string | null;
+    readonly laneId: string | null;
+    readonly retryable: boolean;
+    readonly requiresOwner: boolean;
+    readonly details?: Readonly<Record<string, unknown>>;
+}
+export type ExecutionResponse<T> = ({
+    readonly ok: true;
+} & T) | {
+    readonly ok: false;
+    readonly error: ExecutionError;
+};
+export interface ExecutionSummary {
+    readonly executionId: string;
+    readonly authorizationId: string;
+    readonly rootSessionId: string;
+    readonly workspaceId: string;
+    readonly repositoryId: string;
+    readonly scopeRevision: number;
+    readonly state: ExecutionState;
+    readonly completion: CompletionBoundary;
+    readonly parallel: boolean;
+    readonly writingLimit: number;
+    readonly maxWriteLanes: number;
+    readonly assessmentIntervalSeconds: number;
+    readonly outcomes: readonly AuthorizedOutcome[];
+    readonly units: readonly ExecutableUnit[];
+    readonly lanes: readonly ExecutionLane[];
+    readonly assessmentsDue: readonly AssessmentTrigger[];
+    readonly lastAssessmentAt?: number;
+    readonly nextAssessmentAt?: number | null;
+    readonly bottleneckIds: readonly string[];
+    readonly generation: number;
+    readonly cancellationGeneration: number;
+}
+export interface ExecutionRegistryState {
+    readonly version: 1;
+    readonly generation: number;
+    readonly executions: Readonly<Record<string, ExecutionSummary>>;
+    readonly authorizations: Readonly<Record<string, AuthorizationRecord>>;
+    readonly lanes: Readonly<Record<string, ExecutionLane>>;
+    readonly assignments: Readonly<Record<string, AssignmentAttempt>>;
+    readonly triggers: Readonly<Record<string, readonly AssessmentTrigger[]>>;
+    readonly assessments: Readonly<Record<string, readonly AssessmentResult[]>>;
+    readonly bottlenecks: Readonly<Record<string, readonly BottleneckRecord[]>>;
+    readonly waits: Readonly<Record<string, CapacityWait>>;
+    readonly stopped: Readonly<Record<string, {
+        readonly generation: number;
+        readonly at: number;
+    }>>;
+}
+export declare const EMPTY_EXECUTION_REGISTRY: ExecutionRegistryState;
+export interface ContinuousExecutionConfigIssue {
+    readonly field: string;
+    readonly message: string;
+}
+/** Validate and resolve the continuousExecution config block; fail loud on bad values. */
+export declare function resolveContinuousExecutionConfig(value: unknown): {
+    readonly ok: true;
+    readonly config: ContinuousExecutionConfig;
+} | {
+    readonly ok: false;
+    readonly issue: ContinuousExecutionConfigIssue;
+};
+/** Stable execution identity from the authorized record and root session. */
+export declare function executionIdFor(authorization: Pick<AuthorizationRecord, 'authorizationId'>): string;

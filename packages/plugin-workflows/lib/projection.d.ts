@@ -1,5 +1,6 @@
 import { type SnapshotFallbackCategory } from './review-snapshot.js';
 import { type ReviewDurationsView, type ReviewMode, type WorkflowRun } from './runs.js';
+export * from './execution/projection.js';
 /**
  * Read-only run projection over the process records the setup already writes:
  * work checkpoints, native review records, and portable

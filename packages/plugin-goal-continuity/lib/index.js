@@ -11,6 +11,13 @@ import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChi
 export const name = '@dsh-studio/plugin-goal-continuity';
 /** Services the supervisor and the checkpoint tool need. */
 export const inject = ['agents', 'goals', 'tools'];
+/**
+ * Optional Workflows service used for managed checkpoint coverage, capacity
+ * deferrals, remedy lineage, standalone start bindings and the independent
+ * completion guard. The service is absent unless Workflows provides it; absence
+ * preserves legacy checkpoint behavior.
+ */
+export const MANAGED_EXECUTION_SERVICE = 'workflowsExecution';
 /** Id of the setup-declared reviewer preset; the composition fragment repeats it. */
 const REVIEWER_PRESET_ID = 'goal-reviewer';
 /** Documented block-review defaults; the composition fragment repeats them. */
@@ -636,6 +643,12 @@ function optionalService(ctx, name) {
     catch {
         return undefined;
     }
+}
+function managedCheckpointHost(ctx) {
+    const service = optionalService(ctx, MANAGED_EXECUTION_SERVICE);
+    if (service === undefined || service === null || typeof service !== 'object')
+        return undefined;
+    return service;
 }
 /** Read the current goal without letting a goal-domain failure reach the gate. */
 function readCurrentGoal(ctx, agent) {
@@ -3257,7 +3270,18 @@ function authenticateCheckpointRecord(agent, record, callId, turn) {
         ? record.decisionKeys.filter((entry) => isRecord(entry) && typeof entry.id === 'string' && typeof entry.askCallId === 'string')
         : undefined;
     const recordedJournalDigest = typeof record.journalDigest === 'string' ? record.journalDigest : undefined;
-    if (checkpointDigestOf(record.checkpoint, record.revision, record.decisions, age, epoch, recordedNext, recordedKeys, recordedJournalDigest) !== digest) {
+    const recordedManaged = record.managedCoverage === undefined &&
+        record.managedDeferral === undefined &&
+        record.managedRemedyLineage === undefined
+        ? undefined
+        : {
+            ...(record.managedCoverage === undefined ? {} : { coverage: record.managedCoverage }),
+            ...(record.managedDeferral === undefined ? {} : { deferral: record.managedDeferral }),
+            ...(record.managedRemedyLineage === undefined
+                ? {}
+                : { remedyLineage: record.managedRemedyLineage }),
+        };
+    if (checkpointDigestOf(record.checkpoint, record.revision, record.decisions, age, epoch, recordedNext, recordedKeys, recordedJournalDigest, recordedManaged) !== digest) {
         return undefined;
     }
     // The full-identity hashes are optional for a legacy record; a present but
@@ -7271,7 +7295,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     return merged;
 }
 /** The write-time digest the verifier binds to the persisted record. */
-function checkpointDigestOf(checkpointId, revision, decisions, age, epoch, next, decisionKeys, journalDigest) {
+function checkpointDigestOf(checkpointId, revision, decisions, age, epoch, next, decisionKeys, journalDigest, managed) {
     return createHash('sha256')
         .update(JSON.stringify({
         checkpointId,
@@ -7289,6 +7313,11 @@ function checkpointDigestOf(checkpointId, revision, decisions, age, epoch, next,
         ...(next === undefined ? {} : { next }),
         ...(decisionKeys === undefined ? {} : { decisionKeys }),
         ...(journalDigest === undefined ? {} : { journalDigest }),
+        ...(managed?.coverage === undefined ? {} : { managedCoverage: managed.coverage }),
+        ...(managed?.deferral === undefined ? {} : { managedDeferral: managed.deferral }),
+        ...(managed?.remedyLineage === undefined
+            ? {}
+            : { managedRemedyLineage: managed.remedyLineage }),
     }))
         .digest('hex');
 }
@@ -7420,6 +7449,39 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 throw new Error('work_checkpoint requires a calling agent');
             const workspace = stateWorkspaceFor(ctx, agent);
             const input = parseCheckpointInput(args);
+            const initialTurn = openTurnNumber(agent);
+            const callId = String(exec.callId);
+            const sequence = toolCallSequence(agent, callId);
+            // Refuse a managed done decision before any local state or record changes:
+            // the independent outcome guard must never publish false completion.
+            if (input.outcome === 'done' && initialTurn !== undefined) {
+                const host = managedCheckpointHost(ctx);
+                if (host?.completionRefusal !== undefined) {
+                    const guardId = checkpointIdFor(agent.session.id, initialTurn);
+                    let refusal;
+                    try {
+                        refusal = await host.completionRefusal({
+                            workspace,
+                            sessionId: String(agent.session.id),
+                            turn: initialTurn,
+                            checkpointId: guardId,
+                            callId,
+                            ...(sequence === undefined ? {} : { sequence }),
+                            outcome: 'done',
+                            arguments: isRecord(args) ? args : {},
+                            legacyAutomation: config.checkpoint.automation,
+                        });
+                    }
+                    catch (error) {
+                        throw new Error(`work_checkpoint ${guardId} refused: the managed completion guard could not be verified (${errorMessage(error).slice(0, 200)}); no checkpoint was written, retry the checkpoint`);
+                    }
+                    if (refusal !== undefined && typeof refusal !== 'string') {
+                        throw new Error(`work_checkpoint ${guardId} refused: the managed completion guard returned an unverifiable result; no checkpoint was written, retry the checkpoint`);
+                    }
+                    if (typeof refusal === 'string' && refusal.trim() !== '')
+                        throw new Error(refusal);
+                }
+            }
             const goal = readCurrentGoal(ctx, agent);
             // A pending ask whose trust was not written by the result hook (a restored
             // or replayed turn) is confirmed here, before the merge and the digest.
@@ -7667,6 +7729,43 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // The record for this turn holds the previous checkpoint while it exists,
             // so a periodic checkpoint inside one turn counts toward the age too.
             const previous = checkpointRecords(workspace, agent.session.id, turn, 1)[0];
+            let managedBinding;
+            const managedHost = managedCheckpointHost(ctx);
+            if (managedHost?.prepareCheckpoint !== undefined) {
+                try {
+                    const prepared = await managedHost.prepareCheckpoint({
+                        workspace,
+                        sessionId: String(agent.session.id),
+                        turn,
+                        checkpointId: id,
+                        callId,
+                        ...(sequence === undefined ? {} : { sequence }),
+                        outcome: input.outcome,
+                        arguments: isRecord(args) ? args : {},
+                        ...(previous === undefined ? {} : { previousRecord: previous }),
+                        legacyAutomation: config.checkpoint.automation,
+                        now: Date.now(),
+                    });
+                    if (isRecord(prepared))
+                        managedBinding = prepared;
+                }
+                catch (error) {
+                    if (input.outcome === 'done') {
+                        throw new Error(`work_checkpoint ${id} refused: the managed checkpoint evidence could not be verified (${errorMessage(error).slice(0, 200)}); no checkpoint was written, retry the checkpoint`);
+                    }
+                }
+            }
+            const managedFields = {
+                ...(managedBinding?.coverage === undefined
+                    ? {}
+                    : { managedCoverage: managedBinding.coverage }),
+                ...(managedBinding?.deferral === undefined || config.checkpoint.automation
+                    ? {}
+                    : { managedDeferral: managedBinding.deferral }),
+                ...(managedBinding?.remedyLineage === undefined
+                    ? {}
+                    : { managedRemedyLineage: managedBinding.remedyLineage }),
+            };
             const bottleneckAge = bottleneckAgeOf(previous, input.bottleneck, storedPlan, workspace, blockedLanes);
             const revision = (typeof previous?.revision === 'number' ? previous.revision : 0) + 1;
             state.checkpointRevision = revision;
@@ -7708,10 +7807,9 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // The stored route and identity keys are part of the receipt digest, so a
             // route-only or key-only edit cannot keep the original digest valid.
             const storedNext = storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS);
-            const callId = String(exec.callId);
             const accepted = goal !== undefined && authenticated.some((item) => item.kind === 'answered');
             const preparedJournal = accepted
-                ? acceptedAmendmentEntries(workspace, agent.session.id, goal.id, agent, authenticated, acceptedAnswers, turn, toolCallSequence(agent, callId))
+                ? acceptedAmendmentEntries(workspace, agent.session.id, goal.id, agent, authenticated, acceptedAnswers, turn, sequence)
                 : undefined;
             if (accepted && preparedJournal === undefined) {
                 throw new Error(`work_checkpoint ${id} could not persist its accepted amendment at ${display}; no decision was recorded, retry the checkpoint`);
@@ -7722,7 +7820,21 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 : {
                     bottleneckAge: bottleneckAge.age,
                     bottleneckChanged: bottleneckAge.changed,
-                }, epoch, storedNext, decisionKeys, journalDigest);
+                }, epoch, storedNext, decisionKeys, journalDigest, managedFields.managedCoverage === undefined &&
+                managedFields.managedDeferral === undefined &&
+                managedFields.managedRemedyLineage === undefined
+                ? undefined
+                : {
+                    ...(managedFields.managedCoverage === undefined
+                        ? {}
+                        : { coverage: managedFields.managedCoverage }),
+                    ...(managedFields.managedDeferral === undefined
+                        ? {}
+                        : { deferral: managedFields.managedDeferral }),
+                    ...(managedFields.managedRemedyLineage === undefined
+                        ? {}
+                        : { remedyLineage: managedFields.managedRemedyLineage }),
+                });
             const previousStates = previous === undefined ? undefined : recordLaneStates(previous);
             const previousAges = previous === undefined ? undefined : recordLaneAges(previous);
             // A lane's unchanged count persists in the record, so a periodic checkpoint
@@ -7798,6 +7910,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 // settles the exact decision it authenticates.
                 decisionKeys,
                 ...(journalDigest === undefined ? {} : { journalDigest }),
+                ...managedFields,
                 ...(input.bottleneck === undefined
                     ? {}
                     : {
@@ -7983,7 +8096,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
     return true;
 }
 /** The lane target one tagged worker start names, resolved before dispatch. */
-function laneStartOf(ctx, agent, args) {
+async function laneStartOf(ctx, agent, args) {
     const tags = startTagsOf(args);
     if (tags.length !== 1)
         return undefined;
@@ -7992,6 +8105,62 @@ function laneStartOf(ctx, agent, args) {
     const recordRoot = stateWorkspaceFor(ctx, agent);
     // The installed subagent tool forwards only cwd; workdir is a shell field.
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+    // Managed standalone, overflow and pre-checkpoint assignments resolve through
+    // the authenticated Host binding source before the ordinary record lookup.
+    const managedHost = managedCheckpointHost(ctx);
+    if (managedHost?.resolveLaneStart !== undefined) {
+        try {
+            const turn = openTurnNumber(agent);
+            const resolved = await managedHost.resolveLaneStart({
+                workspace,
+                sessionId: String(agent.session.id),
+                ...(turn === undefined ? {} : { turn }),
+                checkpointId: tag.kind === 'checkpoint'
+                    ? (tag.checkpointId ?? '')
+                    : turn === undefined
+                        ? ''
+                        : checkpointIdFor(agent.session.id, turn),
+                laneId: tag.kind === 'checkpoint'
+                    ? (tag.laneId ?? '')
+                    : `${tag.change ?? ''}#${String(tag.n ?? '')}`,
+                kind: tag.kind,
+                ...(tag.kind === 'plan' ? { change: tag.change, n: tag.n } : {}),
+                arguments: args,
+                ...(cwd === undefined ? {} : { cwd }),
+            });
+            if (resolved !== undefined &&
+                typeof resolved.laneKey === 'string' &&
+                resolved.laneKey !== '' &&
+                typeof resolved.fingerprint === 'string' &&
+                resolved.fingerprint !== '' &&
+                (resolved.mode === 'read' || resolved.mode === 'write')) {
+                return {
+                    callId: '',
+                    tag,
+                    laneKey: resolved.laneKey,
+                    fingerprint: resolved.fingerprint,
+                    mode: resolved.mode,
+                    ...(Array.isArray(resolved.scope)
+                        ? {
+                            scope: resolved.scope.filter((entry) => typeof entry === 'string'),
+                        }
+                        : {}),
+                    ...(typeof resolved.root === 'string' ? { root: resolved.root } : {}),
+                    ...(typeof resolved.store === 'string' ? { store: resolved.store } : {}),
+                    ...(cwd !== undefined
+                        ? { cwd }
+                        : typeof resolved.cwd === 'string'
+                            ? { cwd: resolved.cwd }
+                            : typeof resolved.root === 'string'
+                                ? { cwd: resolved.root }
+                                : {}),
+                };
+            }
+        }
+        catch {
+            // A failed managed lookup falls back to the ordinary checkpoint record.
+        }
+    }
     if (tag.kind === 'plan') {
         const change = tag.change ?? '';
         const heading = planHeadings(workspace, change)?.find((entry) => entry.n === tag.n);
@@ -8569,7 +8738,7 @@ function installLaneRootGuard(ctx, stateFor) {
                     reason: 'lane root guard: a worker start may carry exactly one lane tag; keep exactly one tag so a write lane gets its own sibling checkout. Nothing was started.',
                 };
             }
-            const target = laneStartOf(ctx, agent, exec.arguments);
+            const target = await laneStartOf(ctx, agent, exec.arguments);
             if (target === undefined)
                 return next();
             const callId = String(exec.callId);

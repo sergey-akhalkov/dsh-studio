@@ -52,6 +52,11 @@ export function startTagsOf(argumentsValue) {
     }
     return tags;
 }
+/** The one exact tag a managed start carries in its captured start metadata. */
+export function exactStartTag(text) {
+    const tags = startTagsOf({ description: text });
+    return tags.length === 1 ? tags[0] : undefined;
+}
 /**
  * The one tag of a successful worker start. Two occurrences of the same tag are
  * two tags, so only a single occurrence is accepted; the prompt assigns nothing.

@@ -1,4 +1,5 @@
 import { type Definition, type LegacySignalState } from './definitions.js';
+import type { AssignmentAttempt, CapacityWait, CoverageReference, ExecutionLane, LaneMode } from './execution/contracts.js';
 import { type LaneAssignment } from './lanes.js';
 import type { ConcentratedClassSummary } from './review.js';
 import { type NumberedTaskLine } from './tasks.js';
@@ -239,6 +240,9 @@ export interface CheckpointCloseRecord {
         readonly blockingLanes?: unknown;
         readonly targets?: unknown;
     };
+    readonly managedCoverage?: unknown;
+    readonly managedDeferral?: unknown;
+    readonly managedRemedyLineage?: unknown;
 }
 /** The current material goal epoch the close compares against. */
 export interface CheckpointGoalEpoch {
@@ -269,12 +273,317 @@ interface LanePlan {
     readonly mode: string;
 }
 /**
+ * Managed execution checkpoint projection (D12). The Host builds the bounded
+ * coverage reference from the private execution snapshot; the model supplies
+ * only the inline lane array. Both gates validate the same authenticated
+ * snapshot, expand execution children independently and accept a capacity
+ * deferral only while its evidence is current.
+ */
+export declare const MAX_INLINE_CHECKPOINT_LANES = 8;
+export declare const CAPACITY_DEFERRAL_EVIDENCE_MS = 60000;
+export interface ManagedLiveLane {
+    readonly laneId: string;
+    readonly assignmentId: string;
+    readonly fingerprint: string;
+    readonly confirmedAt: number;
+    readonly startedAt?: number;
+    readonly startSequence?: number;
+    readonly tag?: string;
+    readonly planKey?: string;
+    readonly childId?: string;
+    readonly owner?: string;
+    readonly mode?: LaneMode;
+    readonly kind?: ExecutionLane['kind'];
+    readonly lead?: boolean;
+    readonly checkpointReferenced?: boolean;
+    readonly startKind?: AssignmentAttempt['kind'];
+    readonly attemptState?: AssignmentAttempt['attemptState'];
+    readonly runtimeConfirmed?: boolean;
+}
+export interface ManagedQueuedLane {
+    readonly laneId: string;
+    readonly fingerprint: string;
+    readonly wait: CapacityWait;
+    readonly prerequisitesSatisfied?: boolean;
+    readonly owner?: string;
+    readonly mode?: LaneMode;
+    readonly planKey?: string;
+}
+export interface ManagedCheckpointObligation {
+    readonly id: string;
+    readonly kind: string;
+    readonly state: string;
+    readonly fingerprint?: string;
+    readonly evidence?: string;
+    readonly required?: boolean;
+    readonly verified?: boolean;
+}
+export interface ManagedConfirmedStart {
+    readonly assignmentId: string;
+    readonly laneId: string;
+    readonly fingerprint: string;
+    readonly kind: AssignmentAttempt['kind'];
+    readonly attemptState?: AssignmentAttempt['attemptState'];
+    readonly confirmed: boolean;
+    readonly startSequence?: number;
+    readonly startedAt?: number;
+    readonly checkpointId?: string;
+    readonly bottleneckId?: string;
+    readonly tag?: string;
+}
+export interface ManagedCheckpointSnapshot {
+    readonly executionId: string;
+    readonly authorizationId?: string;
+    readonly rootSessionId?: string;
+    readonly workspaceId?: string;
+    readonly repositoryId?: string;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly cancellationGeneration?: number;
+    /** Verified material snapshot generation; assessment bookkeeping does not advance it. */
+    readonly snapshotGeneration: number;
+    readonly writingLimit: number;
+    readonly runtimeLimit: number;
+    readonly live: readonly ManagedLiveLane[];
+    readonly queued: readonly ManagedQueuedLane[];
+    readonly remaining: readonly ManagedCheckpointObligation[];
+    readonly inventory: readonly ManagedCheckpointObligation[];
+    readonly checkpointReferencedLaneIds?: readonly string[];
+    readonly occupiedReservationIds?: readonly string[];
+    readonly confirmedStarts?: readonly ManagedConfirmedStart[];
+    readonly assessmentCurrent?: boolean;
+    readonly assessmentDeadline?: number;
+    readonly noUsefulAlternative?: boolean;
+    readonly unrelatedObligationsHold?: boolean;
+    readonly ownerDecisionPending?: boolean;
+    readonly actionableStaleBottleneck?: boolean;
+    readonly retroOwned?: boolean;
+    readonly legacyAutomation?: boolean;
+    readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent';
+    readonly now?: number;
+}
+export interface ManagedCheckpointGateContext {
+    readonly snapshot?: ManagedCheckpointSnapshot;
+    readonly now?: number;
+    readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent';
+    readonly currentScopeRevision?: number;
+    readonly currentGeneration?: number;
+    readonly currentRegistryGeneration?: number;
+    readonly currentFingerprints?: Readonly<Record<string, string>>;
+}
+export interface ManagedCapacityDeferral {
+    readonly version: 1;
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly checkpointId: string;
+    readonly callId: string;
+    readonly bottleneckId: string;
+    readonly action: 'worker_start';
+    readonly laneId: string;
+    readonly targetFingerprint: string;
+    readonly releaseCondition: string;
+    readonly issuedAt: number;
+    readonly assessmentDeadline: number;
+    readonly capacityEvidenceExpiresAt: number;
+    readonly evidenceGeneration: number;
+    readonly occupyingReservationIds: readonly string[];
+    readonly effectiveLimit: number;
+    readonly requiredResource: CapacityWait['requiredResource'];
+}
+export interface ManagedRemedyLineage {
+    readonly version: 1;
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly checkpointId: string;
+    readonly bottleneckId: string;
+    readonly action: 'worker_start';
+    readonly laneId: string;
+    readonly targetFingerprint: string;
+    readonly originalCallId: string;
+    readonly originalSequence: number;
+    readonly originalDigest: string;
+    readonly confirmedAttemptId: string;
+    readonly confirmedStartSequence: number;
+}
+export interface CheckpointCoverageProjection {
+    readonly coverage: CoverageReference;
+    readonly inlineLiveLaneIds: readonly string[];
+    readonly overflowLiveLaneIds: readonly string[];
+    readonly queuedLaneIds: readonly string[];
+}
+/** Deterministic inline priority: lead and checkpoint-referenced lanes, then lane identity. */
+export declare function selectInlineLiveLaneIds(snapshot: ManagedCheckpointSnapshot, limit?: number): {
+    readonly inline: readonly string[];
+    readonly overflow: readonly string[];
+};
+/** Build the authenticated coverage reference and deterministic inline split. */
+export declare function buildCheckpointCoverage(snapshot: ManagedCheckpointSnapshot): CheckpointCoverageProjection;
+export interface ManagedCoverageValidationInput {
+    readonly snapshot: ManagedCheckpointSnapshot;
+    readonly coverage: CoverageReference | undefined;
+    readonly inlineLaneIds: readonly string[];
+    readonly inlineLanes?: readonly {
+        readonly id: string;
+        readonly owner?: string;
+        readonly fingerprint?: string;
+    }[];
+    readonly currentFingerprints?: Readonly<Record<string, string>>;
+    readonly savedFingerprints?: Readonly<Record<string, string>>;
+    readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent';
+}
+/**
+ * Validate a checkpoint's Host coverage reference and inline membership
+ * against the current managed snapshot. Returns an issue string or undefined.
+ */
+export declare function validateManagedCheckpointCoverage(input: ManagedCoverageValidationInput): string | undefined;
+export declare function verifyCapacityWait(wait: CapacityWait, snapshot: ManagedCheckpointSnapshot): {
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+    readonly released: boolean;
+};
+export declare function verifiedCapacityWaits(snapshot: ManagedCheckpointSnapshot): readonly CapacityWait[];
+export interface CapacityDeferralCheck {
+    readonly ok: boolean;
+    readonly active: boolean;
+    readonly expired: boolean;
+    readonly reason?: string;
+    /** Expiry alone never triggers a model call; the driver only observes it. */
+    readonly wake: false;
+    readonly releaseTriggered: boolean;
+}
+export interface CapacityDeferralValidationInput {
+    readonly snapshot: ManagedCheckpointSnapshot;
+    readonly deferral: unknown;
+    readonly record?: {
+        readonly checkpoint?: unknown;
+        readonly callId?: unknown;
+    };
+    readonly bottleneck?: {
+        readonly id?: unknown;
+        readonly action?: unknown;
+    };
+    readonly now?: number;
+}
+/** Verify a managed capacity deferral against current evidence; expiry is inert. */
+export declare function verifyCapacityDeferral(input: CapacityDeferralValidationInput): CapacityDeferralCheck;
+export interface IssueCapacityDeferralInput {
+    readonly snapshot: ManagedCheckpointSnapshot;
+    readonly checkpointId: string;
+    readonly callId: string;
+    readonly bottleneckId: string;
+    readonly laneId: string;
+    readonly now?: number;
+    readonly capacityEvidenceExpiresAt?: number;
+    readonly releaseCondition?: string;
+}
+export type IssueCapacityDeferralResult = {
+    readonly ok: true;
+    readonly deferral: ManagedCapacityDeferral;
+    readonly wake: false;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+    readonly wake: false;
+};
+/** Create a Host-owned waiting disposition only when every D12 condition holds. */
+export declare function issueCapacityDeferral(input: IssueCapacityDeferralInput): IssueCapacityDeferralResult;
+export interface ManagedRemedyLineageInput {
+    readonly record: CheckpointCloseRecord;
+    readonly checkpointId: string;
+    readonly observations: readonly CheckpointObservation[];
+    readonly snapshot?: ManagedCheckpointSnapshot;
+    readonly bottleneck?: {
+        readonly id?: unknown;
+        readonly action?: unknown;
+        readonly owner?: unknown;
+        readonly blockingLanes?: unknown;
+        readonly targets?: unknown;
+    };
+    readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent';
+}
+export interface ManagedRemedyLineageCheck {
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly lineage?: ManagedRemedyLineage;
+}
+/**
+ * Verify a membership-only refresh's remedy proof: the original declaration
+ * was unchanged for the same action, an actual confirmed start carrying both
+ * IDs happened after it, and the refreshed checkpoint call is newer still.
+ */
+export declare function validateManagedRemedyLineage(input: ManagedRemedyLineageInput): ManagedRemedyLineageCheck;
+/** Resolve one Host-authenticated standalone assignment binding for either resolver. */
+export interface ManagedStandaloneAssignmentBinding {
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly rootSessionId: string;
+    readonly originTurn: number;
+    readonly checkpointId: string;
+    readonly laneId: string;
+    readonly owner: string;
+    readonly scope: readonly string[];
+    readonly mode: LaneMode;
+    readonly fingerprint: string;
+    readonly assignmentId: string;
+    readonly root?: string;
+    readonly generation: number;
+    readonly tag?: string;
+    readonly planKey?: string;
+    readonly childId?: string;
+    readonly confirmed?: boolean;
+    readonly exited?: boolean;
+}
+export interface ManagedStandaloneContext {
+    readonly executionId: string;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly rootSessionId: string;
+    readonly turn: number;
+    readonly checkpointId: string;
+    readonly currentFingerprint: string;
+    readonly currentMode?: LaneMode;
+    readonly currentOwner?: string;
+    readonly currentScope?: readonly string[];
+    readonly expectedPlanKey?: string;
+    readonly expectedLaneId?: string;
+    readonly exitedAssignments?: readonly string[];
+}
+export declare function resolveManagedStandaloneLane(input: {
+    readonly binding: ManagedStandaloneAssignmentBinding;
+    readonly tag: {
+        readonly kind: 'plan' | 'checkpoint';
+        readonly change?: string;
+        readonly n?: number;
+        readonly checkpointId?: string;
+        readonly laneId?: string;
+    };
+    readonly context: ManagedStandaloneContext;
+}): {
+    readonly ok: true;
+    readonly laneKey: string;
+    readonly fingerprint: string;
+    readonly mode: LaneMode;
+    readonly scope: readonly string[];
+    readonly owner: string;
+    readonly root?: string;
+    readonly assignmentId: string;
+    readonly childId?: string;
+    readonly planKey?: string;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+};
+/**
  * The planning rules the shipped checkpoint close enforces: at most one
  * runnable lead lane, no overlapping path scopes (a shared resource never
  * excuses overlapping writes), a stale checkpoint when a plan heading moved,
  * and one live assignment per runnable non-lead, non-resource-serial lane.
  */
-export declare function checkpointLaneIssue(record: CheckpointCloseRecord, workspace: string, assignments: readonly LaneAssignment[], stored?: CheckpointCloseRecord, maxMessageChars?: number): string | undefined;
+export declare function checkpointLaneIssue(record: CheckpointCloseRecord, workspace: string, assignments: readonly LaneAssignment[], stored?: CheckpointCloseRecord, maxMessageChars?: number, managed?: ManagedCheckpointGateContext): string | undefined;
 /**
  * Whether the plan holds independent work a worker must take: any runnable
  * lane whose owner is not the lead and that is not part of a shared-resource
@@ -370,6 +679,8 @@ export declare function checkpointCloseIssue(input: {
         readonly priorAskCallId: string;
         readonly askCallId: string;
     }[];
+    /** Host-authenticated managed execution snapshot and close generation. */
+    readonly managed?: ManagedCheckpointGateContext;
 }): string | undefined;
 /** The completion branch: applies only when the task list is fully checked. */
 export declare function taskReviewCompletion(workspace: string, change: string, options?: ReviewUnitTextOptions): {
@@ -406,6 +717,7 @@ export declare function checkpointGateIssue(workspace: string, checkpointPath: s
         readonly priorAskCallId: string;
         readonly askCallId: string;
     }[];
+    readonly managed?: ManagedCheckpointGateContext;
 }): {
     readonly text: string;
 } | undefined;

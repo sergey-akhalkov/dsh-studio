@@ -1,0 +1,2181 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { writeAtomic } from '../approval-store.js';
+import { CHANGE_NAME } from '../command-parse.js';
+import { reviewIdentityOf } from '../definitions.js';
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from '../evidence.js';
+import { defaultGit, ignoredForDigest, isAncestor, repositoryRootStrict, resolveCommit, } from '../git.js';
+import { recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js';
+import { laneRootStoreRoot, linkedWorktreeRoot, releaseLaneRoot, reserveLaneRoot, } from '../lane-roots.js';
+import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js';
+import { reviewDigest, sectionReviewDigest, } from '../review.js';
+import { classifyFailure } from '../review-queue.js';
+import { readUnitReviewRecord } from '../review-restart.js';
+import { reviewInputTree } from '../review-snapshot.js';
+import { liveReviewCovers, reviewStartCommand, settledReviewCovers, } from '../review-status.js';
+import { findTaskOf, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionRecordId, sectionSelector, taskLanes, taskSections, } from '../tasks.js';
+/**
+ * Managed review admission, findings routing, code-only corrections and the
+ * sibling handoff/lead-tick boundary. The Workflows engine remains the authority
+ * for review records, approvals, live coverage and retries; these helpers only
+ * validate inputs and submit scoped explicit starts through a host-provided
+ * adapter bound to a verified review checkout.
+ */
+const TASK_ID = /^[a-f0-9]{16}$/u;
+const TREE_OR_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const CHILD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/u;
+const HANDOFF_LANE = /^[A-Za-z0-9][A-Za-z0-9#._:-]*$/u;
+const CORRECTION_STATE_PATH = '.dsh/workflows/execution-review-corrections.json';
+const HANDOFF_FILE = 'review-handoffs.json';
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function hashParts(parts) {
+    const hash = createHash('sha256');
+    for (const part of parts) {
+        hash.update(part);
+        hash.update('\0');
+    }
+    return hash.digest('hex');
+}
+function foldPath(value) {
+    const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+const queues = new Map();
+function serialized(key, action) {
+    const previous = queues.get(key) ?? Promise.resolve();
+    const next = previous.then(action, action);
+    queues.set(key, next.catch(() => undefined));
+    return next;
+}
+async function readPlan(workspace, change) {
+    if (!CHANGE_NAME.test(change))
+        return undefined;
+    const read = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`, MAX_REVIEW_RECORD_BYTES);
+    return read?.text;
+}
+function sectionReviewOf(section, recordId) {
+    return {
+        key: section.key,
+        title: section.title,
+        headingOrdinal: section.headingOrdinal,
+        recordId,
+        covered: section.covered.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+        unchecked: section.unchecked.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+    };
+}
+/** The plan text/heading identity, ignoring checkbox progress. */
+export function planShapeDigest(markdown) {
+    const shape = markdown.replace(/\r\n/gu, '\n').replace(/^(\s*[-*+]\s*)\[[xX]\]/gmu, '$1[ ]');
+    return hashParts(['plan-shape-v1', shape]);
+}
+/** The numbered-task text and checkbox identity. */
+export function taskTickDigest(markdown) {
+    return hashParts([
+        'task-ticks-v1',
+        ...numberedTasks(markdown).map((task) => `${task.id}\u0000${task.number}\u0000${task.text}\u0000${task.checked ? 'x' : ' '}`),
+    ]);
+}
+export function taskBaselineOf(markdown) {
+    return {
+        shapeDigest: planShapeDigest(markdown),
+        tickDigest: taskTickDigest(markdown),
+        checkedIds: numberedTasks(markdown)
+            .filter((task) => task.checked)
+            .map((task) => task.id),
+    };
+}
+/** Apply the existing definition start-permission rules without asking a question. */
+export function reviewStartPermission(definition, confirmation) {
+    if (!definition.settings.allowModelStart) {
+        return {
+            ok: false,
+            code: 'OWNER_DECISION_REQUIRED',
+            reason: `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
+        };
+    }
+    if (definition.settings.risk === 'high') {
+        if (confirmation === undefined ||
+            confirmation.definitionId !== definition.id ||
+            confirmation.confirmedBy !== 'direct_user' ||
+            confirmation.direct !== true) {
+            return {
+                ok: false,
+                code: 'OWNER_DECISION_REQUIRED',
+                reason: `the high-risk start of "${definition.id}" needs a direct user yes; nothing started`,
+            };
+        }
+    }
+    return { ok: true };
+}
+function resolveManagedTarget(workspace, target, markdown) {
+    if (!CHANGE_NAME.test(target.change)) {
+        return { ok: false, reason: `"${target.change.slice(0, 60)}" is not a valid change name` };
+    }
+    const step = target.definition.steps.find((entry) => entry.executor === 'review');
+    const spec = step?.review;
+    if (step === undefined || spec === undefined) {
+        return { ok: false, reason: `definition "${target.definition.id}" has no review step` };
+    }
+    const reviewWorkspace = target.reviewWorkspace ?? workspace;
+    const unit = spec.scope !== 'task' ? (spec.phase === 'integration' ? 'integration' : 'spec') : 'tasks';
+    let unitKey;
+    let covered = [];
+    let selector;
+    if (spec.scope !== 'task') {
+        if (target.section !== undefined || target.taskId !== undefined) {
+            return {
+                ok: false,
+                reason: `definition "${target.definition.id}" reviews the whole scope; omit task and section`,
+            };
+        }
+        unitKey = target.unitKey ?? `whole:${spec.phase ?? 'spec'}`;
+    }
+    else {
+        if (target.section !== undefined && target.taskId !== undefined) {
+            return { ok: false, reason: 'a review start accepts a task or a section, not both' };
+        }
+        if (markdown === undefined) {
+            return {
+                ok: false,
+                reason: `change "${target.change}" has no readable tasks.md in the review checkout`,
+            };
+        }
+        if (target.section !== undefined) {
+            let section;
+            try {
+                section = resolveTaskSection(markdown, target.section, target.change);
+            }
+            catch (error) {
+                return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+            }
+            unitKey = target.unitKey ?? `section:${sectionRecordId(section.key)}`;
+            covered = target.covered ?? section.covered.map((task) => task.id);
+            selector = { section: sectionSelector(section.key) };
+        }
+        else if (target.taskId !== undefined) {
+            const tasks = numberedTasks(markdown);
+            const needle = target.taskId.trim();
+            const task = tasks.find((entry) => entry.id === needle ||
+                `${entry.number} ${entry.text}` === needle ||
+                entry.text === needle);
+            if (task === undefined) {
+                return {
+                    ok: false,
+                    reason: `task "${needle.slice(0, 80)}" was not found in change "${target.change}"`,
+                };
+            }
+            if (!task.checked) {
+                return {
+                    ok: false,
+                    reason: `task "${task.number} ${task.text}" is not checked in change "${target.change}"; only checked tasks can be reviewed`,
+                };
+            }
+            unitKey = target.unitKey ?? `task:${task.id}`;
+            covered = target.covered ?? [task.id];
+            selector = { task: task.id };
+        }
+        else {
+            return {
+                ok: false,
+                reason: `a task review start for "${target.definition.id}" needs a section or task selector`,
+            };
+        }
+    }
+    const commandSelector = selector?.section !== undefined
+        ? `section: ${JSON.stringify(selector.section)}`
+        : selector?.task !== undefined
+            ? `task: ${JSON.stringify(selector.task)}`
+            : undefined;
+    const command = reviewStartCommand(target.change, target.definition.id, commandSelector);
+    const row = {
+        session: '',
+        change: target.change,
+        definition: target.definition.id,
+        unit,
+        unitKey,
+        command,
+        ...(target.label === undefined ? {} : { label: target.label }),
+        ...(covered.length === 0 ? {} : { covered }),
+        ...(target.digest === undefined ? {} : { digest: target.digest }),
+        ...(target.conflictAt === undefined ? {} : { conflictAt: target.conflictAt }),
+    };
+    return {
+        ok: true,
+        value: {
+            target,
+            step,
+            reviewWorkspace,
+            unit,
+            unitKey,
+            ...(selector === undefined ? {} : { selector }),
+            covered,
+            row,
+            command,
+        },
+    };
+}
+function manualStartCovers(observation, resolved) {
+    if (observation.change !== resolved.target.change ||
+        observation.definitionId !== resolved.target.definition.id ||
+        observation.unitKey !== resolved.unitKey) {
+        return false;
+    }
+    if (resolved.unit !== 'tasks') {
+        const wanted = resolved.target.digest;
+        const digests = [observation.digest, observation.scopeDigest].filter((value) => value !== undefined);
+        return wanted === undefined || digests.length === 0 || digests.includes(wanted);
+    }
+    return true;
+}
+/**
+ * Submit scoped explicit named starts for the given managed units. Every
+ * eligible request is handed to the host starter before any result is awaited;
+ * passive review autostart is irrelevant because each request is explicit. The
+ * helper never retries a provider start itself: transient classification and
+ * the bounded retry budget remain owned by the existing review queue.
+ */
+export async function submitManagedReviewStarts(input) {
+    const live = input.live ?? [];
+    const settled = input.settled ?? [];
+    const manualStarts = input.manualStarts ?? [];
+    const confirmations = input.confirmations ?? [];
+    const submissions = [];
+    for (const target of input.targets) {
+        let markdown;
+        const spec = target.definition.steps.find((entry) => entry.executor === 'review')?.review;
+        if (spec?.scope === 'task') {
+            markdown = await readPlan(target.reviewWorkspace ?? input.workspace, target.change);
+        }
+        const resolved = resolveManagedTarget(input.workspace, target, markdown);
+        if (!resolved.ok) {
+            submissions.push({
+                kind: 'done',
+                result: {
+                    target,
+                    status: 'refused',
+                    ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                    reason: resolved.reason,
+                },
+            });
+            continue;
+        }
+        const value = resolved.value;
+        const liveEntry = live.find((entry) => liveReviewCovers(entry, value.row));
+        if (liveEntry !== undefined) {
+            submissions.push({
+                kind: 'done',
+                result: {
+                    target,
+                    status: 'live',
+                    unitKey: value.unitKey,
+                    runId: liveEntry.runId,
+                    ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                    reason: `live review run "${liveEntry.runId}" already covers this unit`,
+                },
+            });
+            continue;
+        }
+        const manual = manualStarts.find((entry) => manualStartCovers(entry, value));
+        if (manual !== undefined) {
+            submissions.push({
+                kind: 'done',
+                result: {
+                    target,
+                    status: manual.status === 'settled' ? 'settled' : 'duplicate',
+                    unitKey: value.unitKey,
+                    runId: manual.runId,
+                    ...(manual.verdict === undefined ? {} : { verdict: manual.verdict }),
+                    ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                    reason: manual.status === 'settled'
+                        ? `manual review run "${manual.runId}" already settled this unit`
+                        : `manual review run "${manual.runId}" already covers this unit`,
+                },
+            });
+            continue;
+        }
+        const settledEntry = settled.find((entry) => settledReviewCovers(entry, value.row));
+        if (settledEntry !== undefined) {
+            submissions.push({
+                kind: 'done',
+                result: {
+                    target,
+                    status: 'settled',
+                    unitKey: value.unitKey,
+                    runId: settledEntry.runId,
+                    verdict: settledEntry.verdict,
+                    ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                    reason: `the unit already settled ${settledEntry.verdict} at this obligation; a new round needs separate eligibility`,
+                },
+            });
+            continue;
+        }
+        const permission = reviewStartPermission(target.definition, confirmations.find((entry) => entry.definitionId === target.definition.id));
+        if (!permission.ok) {
+            submissions.push({
+                kind: 'done',
+                result: {
+                    target,
+                    status: 'blocked',
+                    unitKey: value.unitKey,
+                    code: permission.code,
+                    reason: permission.reason,
+                    ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                },
+            });
+            continue;
+        }
+        const request = {
+            explicit: true,
+            action: 'start',
+            definitionId: target.definition.id,
+            change: target.change,
+            ...(value.selector?.section === undefined ? {} : { section: value.selector.section }),
+            ...(value.selector?.task === undefined ? {} : { task: value.selector.task }),
+            unitKey: value.unitKey,
+            command: value.command,
+            reviewWorkspace: value.reviewWorkspace,
+            ...(value.covered.length === 0 ? {} : { covered: value.covered }),
+            ...(target.digest === undefined ? {} : { digest: target.digest }),
+            ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
+            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+        };
+        let promise;
+        try {
+            promise = Promise.resolve(input.start(request));
+        }
+        catch (error) {
+            promise = Promise.reject(error);
+        }
+        submissions.push({ kind: 'pending', target, request, promise });
+    }
+    const results = [];
+    for (const entry of submissions) {
+        if (entry.kind === 'done') {
+            results.push(entry.result);
+            continue;
+        }
+        const base = {
+            target: entry.target,
+            unitKey: entry.request.unitKey,
+            request: entry.request,
+            ...(entry.target.handoffIds === undefined ? {} : { handoffIds: entry.target.handoffIds }),
+        };
+        try {
+            const outcome = await entry.promise;
+            if (outcome.kind === 'started') {
+                results.push({
+                    ...base,
+                    status: 'started',
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                });
+            }
+            else if (outcome.kind === 'duplicate') {
+                results.push({
+                    ...base,
+                    status: 'duplicate',
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                    reason: 'the existing explicit review round supplies coverage',
+                });
+            }
+            else if (outcome.kind === 'blocked') {
+                results.push({
+                    ...base,
+                    status: 'blocked',
+                    code: outcome.code,
+                    reason: outcome.reason,
+                });
+            }
+            else {
+                results.push({ ...base, status: 'refused', reason: outcome.reason });
+            }
+        }
+        catch (error) {
+            const failure = classifyFailure(error, 'start');
+            results.push({
+                ...base,
+                status: 'failed',
+                reason: error instanceof Error ? error.message : String(error),
+                failureClass: failure.failureClass,
+                retryable: failure.transient,
+                ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+            });
+        }
+    }
+    return results;
+}
+function correctionStatePath(workspace) {
+    return join(workspace, ...CORRECTION_STATE_PATH.split('/'));
+}
+async function readCorrectionState(workspace) {
+    let text;
+    try {
+        text = await readFile(correctionStatePath(workspace), 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT') {
+            return { ok: true, state: { version: 1, routes: {}, rounds: {} } };
+        }
+        return { ok: false, reason: 'the managed review correction state is unreadable' };
+    }
+    let raw;
+    try {
+        raw = JSON.parse(text);
+    }
+    catch {
+        return { ok: false, reason: 'the managed review correction state is not valid JSON' };
+    }
+    if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.routes) || !isRecord(raw.rounds)) {
+        return { ok: false, reason: 'the managed review correction state is malformed' };
+    }
+    return { ok: true, state: raw };
+}
+async function writeCorrectionState(workspace, state) {
+    await writeAtomic(correctionStatePath(workspace), `${JSON.stringify(state, null, 2)}\n`);
+}
+export function reviewFindingsDigest(record, runId) {
+    const findings = record.findings.map((finding) => ({
+        severity: finding.severity,
+        class: finding.class,
+        title: finding.title,
+        evidence: finding.evidence,
+        fix: finding.fix,
+    }));
+    return hashParts([
+        'review-findings-v1',
+        runId,
+        record.change,
+        record.rule,
+        record.scope,
+        record.taskId ?? '',
+        record.section ?? '',
+        record.digest,
+        JSON.stringify(findings),
+    ]);
+}
+function unitIdentityOfRecord(record) {
+    if (record.scope !== 'task' || record.taskId === undefined || !TASK_ID.test(record.taskId)) {
+        return undefined;
+    }
+    if (record.section !== undefined) {
+        return {
+            unitKey: `section:${record.taskId}`,
+            sectionKey: record.section,
+            taskId: record.taskId,
+            section: true,
+        };
+    }
+    return { unitKey: `task:${record.taskId}`, taskId: record.taskId, section: false };
+}
+function sameIdSet(left, right) {
+    const leftSet = new Set(left);
+    const rightSet = new Set(right);
+    return leftSet.size === rightSet.size && [...leftSet].every((id) => rightSet.has(id));
+}
+function ownedPathMatches(path, owned) {
+    const escapeRegex = (text) => text.replace(/[.+^${}()|[\]\\]/gu, '\\$&');
+    return owned.some((raw) => {
+        const pattern = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+        if (pattern === '')
+            return false;
+        const regexText = pattern
+            .split('/')
+            .map((segment) => segment === '**'
+            ? '.*'
+            : segment
+                .split('*')
+                .map((part) => escapeRegex(part))
+                .join('[^/]*'))
+            .join('/');
+        return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path);
+    });
+}
+function isCodePath(path) {
+    if (ignoredForDigest(path))
+        return false;
+    if (path === 'docs' || path.startsWith('docs/'))
+        return false;
+    if (path === 'openspec' || path.startsWith('openspec/'))
+        return false;
+    if (path === 'market' || path.startsWith('market/'))
+        return false;
+    return !/\.(?:md|mdx)$/iu.test(path);
+}
+async function treeChanges(cwd, from, to, runGit, signal) {
+    if (!TREE_OR_COMMIT.test(from) || !TREE_OR_COMMIT.test(to))
+        return undefined;
+    try {
+        const raw = await runGit(['diff', '--name-status', '-z', '--no-renames', from, to], cwd, signal);
+        const tokens = raw.toString('utf8').split('\0');
+        const changes = [];
+        for (let index = 0; index < tokens.length; index += 1) {
+            const status = tokens[index] ?? '';
+            if (status === '')
+                continue;
+            const path = tokens[index + 1] ?? '';
+            if (path === '')
+                return undefined;
+            changes.push({ status: status[0] ?? '', path });
+            index += 1;
+        }
+        return changes;
+    }
+    catch {
+        return undefined;
+    }
+}
+async function dirtyWorktreePaths(cwd, runGit, signal) {
+    let raw;
+    try {
+        raw = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
+    }
+    catch {
+        return undefined;
+    }
+    const tokens = raw.toString('utf8').split('\0');
+    const paths = [];
+    for (let index = 0; index < tokens.length; index += 1) {
+        const token = tokens[index] ?? '';
+        if (token.length < 4)
+            continue;
+        const code = token.slice(0, 2);
+        const path = token.slice(3);
+        if (code.startsWith('R') || code.startsWith('C'))
+            index += 1;
+        if (path === '' || ignoredForDigest(path))
+            continue;
+        paths.push(path);
+    }
+    return paths.sort();
+}
+/**
+ * Route one settled FINDINGS verdict back to its accountable owner. Replaying
+ * the same settled run/unit/findings returns the same route and creates no new
+ * obligation or approval.
+ */
+export async function routeManagedFindings(input) {
+    const { workspace, change, definition, record } = input;
+    if (!CHANGE_NAME.test(change))
+        return { ok: false, reason: 'the change name is invalid' };
+    if (record.change !== change)
+        return { ok: false, reason: 'the record belongs to another change' };
+    if (record.verdict !== 'FINDINGS') {
+        return { ok: false, reason: 'only a settled FINDINGS verdict is routed for correction' };
+    }
+    const step = definition.steps.find((entry) => entry.executor === 'review');
+    if (step === undefined || step.review?.scope !== 'task') {
+        return { ok: false, reason: `definition "${definition.id}" is not a task review` };
+    }
+    if (record.rule !== reviewIdentityOf(definition, step)) {
+        return { ok: false, reason: 'the record rule does not match the review definition' };
+    }
+    const unit = unitIdentityOfRecord(record);
+    if (unit === undefined) {
+        return { ok: false, reason: 'the FINDINGS record does not identify a task or section unit' };
+    }
+    const runId = record.runId;
+    if (runId === undefined || runId.trim() === '') {
+        return { ok: false, reason: 'the FINDINGS record has no settled run identity' };
+    }
+    if (input.accountableOwner.trim() === '') {
+        return { ok: false, reason: 'a findings route needs its accountable owner' };
+    }
+    const markdown = await readPlan(workspace, change);
+    if (markdown === undefined) {
+        return {
+            ok: false,
+            reason: `change "${change}" has no readable tasks.md in the owning checkout`,
+        };
+    }
+    if (unit.section) {
+        let section;
+        try {
+            section = resolveTaskSection(markdown, `id:${unit.taskId}`, change);
+        }
+        catch (error) {
+            return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+        if (section.key !== record.section) {
+            return {
+                ok: false,
+                reason: 'the settled FINDINGS section no longer resolves in the owning checkout',
+            };
+        }
+        if (record.taskIds === undefined ||
+            !sameIdSet(section.covered.map((task) => task.id), record.taskIds)) {
+            return { ok: false, reason: 'the checked task set changed since the FINDINGS record' };
+        }
+    }
+    else {
+        const task = findTaskOf(markdown, unit.taskId);
+        if (task === undefined) {
+            return {
+                ok: false,
+                reason: 'the settled FINDINGS task no longer exists in the owning checkout',
+            };
+        }
+        if (!numberedTasks(markdown).some((entry) => entry.id === unit.taskId && entry.checked)) {
+            return {
+                ok: false,
+                reason: 'the settled FINDINGS task is no longer checked in the owning checkout',
+            };
+        }
+    }
+    const baseline = taskBaselineOf(markdown);
+    const findingsDigest = reviewFindingsDigest(record, runId);
+    const routeKey = `${runId}:${unit.unitKey}:${findingsDigest}`;
+    const now = input.now ?? Date.now();
+    return serialized(`corrections:${foldPath(workspace)}`, async () => {
+        const read = await readCorrectionState(workspace);
+        if (!read.ok)
+            return { ok: false, reason: read.reason };
+        const existing = read.state.routes[routeKey];
+        if (existing !== undefined)
+            return { ok: true, route: existing };
+        const route = {
+            routeKey,
+            change,
+            definitionId: definition.id,
+            unitKey: unit.unitKey,
+            ...(unit.sectionKey === undefined ? {} : { sectionKey: unit.sectionKey }),
+            taskId: unit.taskId,
+            settledRunId: runId,
+            findingsDigest,
+            findings: record.findings.map((finding) => ({
+                severity: finding.severity,
+                ...(finding.class === undefined ? {} : { class: finding.class }),
+                title: finding.title,
+            })),
+            accountableOwner: input.accountableOwner,
+            status: 'correction_assigned',
+            baseline,
+            routedAt: now,
+        };
+        const next = {
+            ...read.state,
+            routes: { ...read.state.routes, [routeKey]: route },
+        };
+        await writeCorrectionState(workspace, next);
+        return { ok: true, route };
+    });
+}
+function refusal(code, reason) {
+    return { ok: false, code, reason };
+}
+/**
+ * Validate one code-only correction against a settled FINDINGS run. The fix
+ * must be committed in the owning checkout, change only affected code inside
+ * the unit's owned paths, pass targeted lead-observed checks, leave task text
+ * and ticks unchanged, and be tied to the settled run and findings digest.
+ */
+export async function verifyCodeOnlyCorrection(input) {
+    const { workspace, change, definition, record, handoff } = input;
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal;
+    if (!CHANGE_NAME.test(change) || record.change !== change) {
+        return refusal('change_mismatch', 'the correction belongs to another change');
+    }
+    if (record.verdict !== 'FINDINGS') {
+        return refusal('not_findings', 'a code-only correction requires a settled FINDINGS verdict');
+    }
+    if (record.runId === undefined || record.runId.trim() === '') {
+        return refusal('missing_run', 'the settled FINDINGS record has no run identity');
+    }
+    if (handoff.change !== change) {
+        return refusal('change_mismatch', 'the handoff belongs to another change');
+    }
+    if (handoff.settledRunId !== record.runId) {
+        return refusal('run_mismatch', 'the handoff is not tied to the settled FINDINGS run');
+    }
+    const step = definition.steps.find((entry) => entry.executor === 'review');
+    if (step === undefined || step.review?.scope !== 'task') {
+        return refusal('unsupported_unit', `definition "${definition.id}" is not a task review`);
+    }
+    if (record.rule !== reviewIdentityOf(definition, step)) {
+        return refusal('rule_mismatch', 'the record rule does not match the review definition');
+    }
+    const unit = unitIdentityOfRecord(record);
+    if (unit === undefined) {
+        return refusal('unsupported_unit', 'the FINDINGS record does not identify a task or section unit');
+    }
+    if (handoff.unitKey !== unit.unitKey) {
+        return refusal('unit_mismatch', 'the handoff is not tied to the settled review unit');
+    }
+    const expectedFindings = reviewFindingsDigest(record, record.runId);
+    if (handoff.findingsDigest !== expectedFindings) {
+        return refusal('findings_mismatch', 'the handoff is not tied to the settled findings');
+    }
+    if (!handoff.verifiedByLead) {
+        return refusal('lead_verification_missing', 'the lead has not verified this correction handoff');
+    }
+    if (handoff.leadSessionId.trim() === '' || handoff.leadSessionId !== input.leadSessionId) {
+        return refusal('not_lead', 'only the authorized lead verifies and submits a correction');
+    }
+    if (!handoff.workerExited || !handoff.writingOwnershipResolved) {
+        return refusal('ownership_unresolved', 'the writing worker has not relinquished exclusive ownership');
+    }
+    const liveOwners = input.liveOwners ?? [];
+    if (liveOwners.some((owner) => {
+        const folded = foldPath(owner);
+        return (folded === foldPath(handoff.worktree) ||
+            folded === foldPath(workspace) ||
+            owner === handoff.branch ||
+            owner === unit.unitKey);
+    })) {
+        return refusal('live_owner', 'a live writer still owns the correction checkout');
+    }
+    if (!Array.isArray(handoff.checks) || handoff.checks.length === 0) {
+        return refusal('checks_missing', 'the correction has no passing targeted check');
+    }
+    if (handoff.checks.some((check) => check.passed !== true || check.command.trim() === '')) {
+        return refusal('checks_failed', 'a targeted correction check did not pass');
+    }
+    const markdown = await readPlan(workspace, change);
+    if (markdown === undefined) {
+        return refusal('plan_missing', `change "${change}" has no readable tasks.md in the correction checkout`);
+    }
+    const baseline = taskBaselineOf(markdown);
+    if (record.taskIds !== undefined && !sameIdSet(baseline.checkedIds, record.taskIds)) {
+        return refusal('tasks_changed', 'the checked task set changed since the settled FINDINGS record');
+    }
+    let resolvedSection;
+    if (unit.section) {
+        try {
+            resolvedSection = resolveTaskSection(markdown, `id:${unit.taskId}`, change);
+        }
+        catch (error) {
+            return refusal('plan_conflict', error instanceof Error ? error.message : String(error));
+        }
+        if (resolvedSection.key !== record.section) {
+            return refusal('plan_conflict', 'the section changed since the settled FINDINGS record');
+        }
+        if (!sameIdSet(resolvedSection.covered.map((task) => task.id), record.taskIds ?? [])) {
+            return refusal('tasks_changed', 'the checked task set changed since the settled FINDINGS record');
+        }
+        if (record.reviewedTasks !== undefined) {
+            for (const prior of record.reviewedTasks) {
+                const current = resolvedSection.covered.find((task) => task.id === prior.id);
+                if (current === undefined ||
+                    current.number !== prior.number ||
+                    current.text !== prior.text) {
+                    return refusal('tasks_changed', 'task text or numbering changed since the settled review');
+                }
+            }
+        }
+    }
+    else {
+        const task = findTaskOf(markdown, unit.taskId);
+        if (task === undefined)
+            return refusal('plan_conflict', 'the reviewed task no longer exists');
+        if (!baseline.checkedIds.includes(unit.taskId)) {
+            return refusal('tasks_changed', 'the reviewed task is no longer checked');
+        }
+    }
+    const readState = await readCorrectionState(workspace);
+    if (!readState.ok)
+        return refusal('state_unreadable', readState.reason);
+    const route = Object.values(readState.state.routes).find((entry) => entry.change === change &&
+        entry.unitKey === unit.unitKey &&
+        entry.settledRunId === record.runId &&
+        entry.findingsDigest === expectedFindings);
+    if (route !== undefined) {
+        if (route.baseline.shapeDigest !== baseline.shapeDigest ||
+            route.baseline.tickDigest !== baseline.tickDigest) {
+            return refusal('tasks_changed', 'task text or ticks changed since the findings were routed');
+        }
+    }
+    let realWorkspace;
+    try {
+        realWorkspace = await realpath(workspace);
+    }
+    catch {
+        return refusal('worktree_invalid', 'the correction checkout cannot be resolved');
+    }
+    if (foldPath(handoff.worktree) !== foldPath(realWorkspace)) {
+        return refusal('worktree_mismatch', 'the handoff names another checkout than the correction workspace');
+    }
+    const root = await repositoryRootStrict(workspace, runGit, signal);
+    if (root === undefined || foldPath(root) !== foldPath(realWorkspace)) {
+        return refusal('worktree_invalid', 'the correction checkout is not a verified repository root');
+    }
+    const head = await resolveCommit(workspace, 'HEAD', runGit, signal);
+    const corrected = await resolveCommit(workspace, handoff.correctedRevision, runGit, signal);
+    if (head === undefined || corrected === undefined || head !== corrected) {
+        return refusal('revision_mismatch', 'the correction checkout is not at the handed-off revision');
+    }
+    const branchHead = await resolveCommit(workspace, handoff.branch, runGit, signal);
+    if (branchHead === undefined || branchHead !== corrected) {
+        return refusal('branch_mismatch', 'the correction branch does not resolve to the handed-off revision');
+    }
+    const base = await resolveCommit(workspace, handoff.baseRevision, runGit, signal);
+    if (base === undefined) {
+        return refusal('base_mismatch', 'the reviewed base revision cannot be resolved');
+    }
+    const fromBase = await isAncestor(workspace, base, corrected, runGit, signal);
+    if (fromBase !== true) {
+        return refusal('base_mismatch', 'the correction revision does not descend from its reviewed base');
+    }
+    const dirty = await dirtyWorktreePaths(workspace, runGit, signal);
+    if (dirty === undefined)
+        return refusal('worktree_unverifiable', 'the correction checkout state cannot be read');
+    if (dirty.length > 0) {
+        return refusal('dirty_worktree', `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`);
+    }
+    const reviewedTree = record.reviewedTree;
+    if (reviewedTree === undefined || !TREE_OR_COMMIT.test(reviewedTree)) {
+        return refusal('missing_reviewed_snapshot', 'the settled FINDINGS record carries no reviewed content tree');
+    }
+    try {
+        const kind = (await runGit(['cat-file', '-t', reviewedTree], workspace, signal))
+            .toString('utf8')
+            .trim();
+        if (kind !== 'tree')
+            return refusal('missing_reviewed_snapshot', 'the reviewed content tree is unavailable');
+        const baseKind = (await runGit(['cat-file', '-t', base], workspace, signal))
+            .toString('utf8')
+            .trim();
+        if (baseKind !== 'commit')
+            return refusal('base_mismatch', 'the reviewed base is not a commit');
+    }
+    catch {
+        return refusal('missing_reviewed_snapshot', 'the reviewed content tree cannot be read');
+    }
+    const changeDir = join(workspace, 'openspec', 'changes', change);
+    const specDigest = await currentSpecDigest(workspace, change);
+    if (specDigest === undefined) {
+        return refusal('plan_missing', 'the change artifacts cannot be read');
+    }
+    let baselineDigest;
+    if (resolvedSection !== undefined) {
+        baselineDigest = sectionReviewDigest(sectionReviewOf(resolvedSection, unit.taskId), specDigest, reviewedTree);
+    }
+    else {
+        baselineDigest = reviewDigest({
+            scope: 'task',
+            specDigest,
+            tree: reviewedTree,
+            artifactDigest: specDigest,
+        });
+    }
+    if (baselineDigest !== record.digest) {
+        return refusal('plan_conflict', 'the plan or change artifacts changed since the settled FINDINGS snapshot');
+    }
+    const correctedTree = await reviewInputTree(workspace, { dir: changeDir }, runGit, signal ?? AbortSignal.timeout(60_000)).catch(() => undefined);
+    if (correctedTree === undefined) {
+        return refusal('worktree_unverifiable', 'the corrected content tree cannot be computed');
+    }
+    if (correctedTree === reviewedTree) {
+        return refusal('no_content_change', 'the correction does not change the reviewed content');
+    }
+    const actualChanges = await treeChanges(workspace, reviewedTree, correctedTree, runGit, signal);
+    if (actualChanges === undefined) {
+        return refusal('diff_unavailable', 'the correction diff against the reviewed snapshot cannot be read');
+    }
+    const actualPaths = actualChanges.map((entry) => entry.path).sort();
+    if (actualPaths.length === 0) {
+        return refusal('no_content_change', 'the correction contains no content change');
+    }
+    const owned = reviewOwnedPaths(markdown, {
+        ...(unit.sectionKey === undefined ? {} : { sectionKey: unit.sectionKey }),
+        ...(unit.section ? {} : { taskId: unit.taskId }),
+    });
+    if (owned.length === 0) {
+        return refusal('unscoped_unit', 'the review unit declares no owned code paths');
+    }
+    for (const path of actualPaths) {
+        if (!ownedPathMatches(path, owned)) {
+            return refusal('unrelated_edit', `the correction changes a path outside the unit: ${path}`);
+        }
+        if (!isCodePath(path)) {
+            return refusal('unrelated_edit', `the correction changes non-code content: ${path}`);
+        }
+    }
+    const reportedPaths = handoff.changedPaths.map((path) => path.replaceAll('\\', '/')).sort();
+    if (!sameIdSet(actualPaths, reportedPaths) || actualPaths.length !== reportedPaths.length) {
+        return refusal('changed_paths_mismatch', 'the handed-off changed paths do not match the committed fix');
+    }
+    let correctedDigest;
+    if (resolvedSection !== undefined) {
+        correctedDigest = sectionReviewDigest(sectionReviewOf(resolvedSection, unit.taskId), specDigest, correctedTree);
+    }
+    else {
+        correctedDigest = reviewDigest({
+            scope: 'task',
+            specDigest,
+            tree: correctedTree,
+            artifactDigest: specDigest,
+        });
+    }
+    if (correctedDigest === record.digest || correctedDigest === record.scopeDigest) {
+        return refusal('no_content_change', 'the corrected content digest is unchanged');
+    }
+    return {
+        ok: true,
+        unitKey: unit.unitKey,
+        ...(unit.sectionKey === undefined ? {} : { sectionKey: unit.sectionKey }),
+        taskId: unit.taskId,
+        recordId: unit.taskId,
+        correctedDigest,
+        correctedTree,
+        reviewedTree,
+        reviewedRevision: handoff.baseRevision,
+        specDigest,
+        changedPaths: actualPaths,
+        baseline,
+        step,
+        ...(resolvedSection === undefined ? {} : { resolvedSection }),
+    };
+}
+/**
+ * Submit exactly one explicit named correction round for a settled FINDINGS
+ * run/unit/corrected content digest. Intent is persisted before the start call;
+ * replayed or restarted calls reconcile live, interrupted, manual and published
+ * rounds before ever starting again.
+ */
+export async function submitCodeOnlyCorrection(input) {
+    const verdict = await verifyCodeOnlyCorrection(input);
+    if (!verdict.ok) {
+        return { status: 'ineligible', code: verdict.code, reason: verdict.reason };
+    }
+    const workspace = input.stateWorkspace ?? input.workspace;
+    const key = `${input.record.runId ?? ''}:${verdict.unitKey}:${verdict.correctedDigest}`;
+    const now = input.now ?? Date.now();
+    return serialized(`corrections:${foldPath(workspace)}`, async () => {
+        const read = await readCorrectionState(workspace);
+        if (!read.ok) {
+            return { status: 'ineligible', code: 'state_unreadable', reason: read.reason };
+        }
+        const state = read.state;
+        const existing = state.rounds[key];
+        if (existing !== undefined && existing.status === 'published') {
+            return {
+                status: 'published',
+                key,
+                correctedDigest: verdict.correctedDigest,
+                ...(existing.runId === undefined ? {} : { runId: existing.runId }),
+                ...(existing.verdict === undefined ? {} : { verdict: existing.verdict }),
+            };
+        }
+        // Reconcile a verdict already published at the corrected content identity
+        // before trusting a started/intent record: the engine may have settled
+        // between calls or across a restart.
+        const published = await readUnitReviewRecord(input.workspace, input.definition, verdict.step, input.change, verdict.recordId);
+        if (published !== undefined &&
+            published.change === input.change &&
+            published.taskId === verdict.recordId &&
+            published.digest === verdict.correctedDigest &&
+            (published.verdict === 'PASS' ||
+                published.verdict === 'FINDINGS' ||
+                published.verdict === 'ERROR')) {
+            const round = {
+                key,
+                change: input.change,
+                definitionId: input.definition.id,
+                unitKey: verdict.unitKey,
+                settledRunId: input.record.runId ?? '',
+                correctedDigest: verdict.correctedDigest,
+                status: 'published',
+                ...(typeof published.runId === 'string' ? { runId: published.runId } : {}),
+                verdict: published.verdict,
+                updatedAt: now,
+            };
+            await writeCorrectionState(workspace, {
+                ...state,
+                rounds: { ...state.rounds, [key]: round },
+            });
+            return {
+                status: 'published',
+                key,
+                correctedDigest: verdict.correctedDigest,
+                ...(round.runId === undefined ? {} : { runId: round.runId }),
+                verdict: published.verdict,
+            };
+        }
+        if (existing !== undefined &&
+            (existing.status === 'started' ||
+                existing.status === 'duplicate' ||
+                existing.status === 'live')) {
+            return {
+                status: existing.status === 'duplicate' ? 'duplicate' : 'already_started',
+                key,
+                correctedDigest: verdict.correctedDigest,
+                ...(existing.runId === undefined ? {} : { runId: existing.runId }),
+            };
+        }
+        const row = {
+            session: '',
+            change: input.change,
+            definition: input.definition.id,
+            unit: 'tasks',
+            unitKey: verdict.unitKey,
+            command: '',
+            covered: input.record.taskIds ?? [verdict.taskId],
+            digest: verdict.correctedDigest,
+        };
+        const live = input.live ?? [];
+        const liveEntry = live.find((entry) => liveReviewCovers(entry, row));
+        const manual = (input.manualStarts ?? []).find((entry) => entry.change === input.change &&
+            entry.definitionId === input.definition.id &&
+            entry.unitKey === verdict.unitKey &&
+            entry.status !== 'settled');
+        const manualSettled = (input.manualStarts ?? []).find((entry) => entry.change === input.change &&
+            entry.definitionId === input.definition.id &&
+            entry.unitKey === verdict.unitKey &&
+            entry.status === 'settled' &&
+            (entry.digest === undefined || entry.digest === verdict.correctedDigest));
+        const adopt = async (status, runId, verdictValue, returnStatus = 'duplicate_manual') => {
+            const round = {
+                key,
+                change: input.change,
+                definitionId: input.definition.id,
+                unitKey: verdict.unitKey,
+                settledRunId: input.record.runId ?? '',
+                correctedDigest: verdict.correctedDigest,
+                status,
+                ...(runId === undefined ? {} : { runId }),
+                ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
+                updatedAt: now,
+            };
+            await writeCorrectionState(workspace, {
+                ...state,
+                rounds: { ...state.rounds, [key]: round },
+            });
+            return {
+                status: returnStatus,
+                key,
+                correctedDigest: verdict.correctedDigest,
+                ...(runId === undefined ? {} : { runId }),
+                ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
+            };
+        };
+        if (liveEntry !== undefined) {
+            return adopt('live', liveEntry.runId, undefined, 'already_live');
+        }
+        if (manualSettled !== undefined) {
+            return adopt('published', manualSettled.runId, manualSettled.verdict, 'published');
+        }
+        if (manual !== undefined) {
+            return adopt('duplicate', manual.runId, manual.verdict, manual.status === 'interrupted' ? 'already_interrupted' : 'duplicate_manual');
+        }
+        const permission = reviewStartPermission(input.definition, (input.confirmations ?? []).find((entry) => entry.definitionId === input.definition.id));
+        if (!permission.ok) {
+            return { status: 'blocked', code: permission.code, reason: permission.reason };
+        }
+        const selector = JSON.stringify(sectionSelector(verdict.sectionKey ?? ''));
+        const request = {
+            explicit: true,
+            action: 'start',
+            definitionId: input.definition.id,
+            change: input.change,
+            ...(verdict.sectionKey === undefined ? {} : { section: sectionSelector(verdict.sectionKey) }),
+            unitKey: verdict.unitKey,
+            command: reviewStartCommand(input.change, input.definition.id, verdict.sectionKey === undefined
+                ? `task: ${JSON.stringify(verdict.taskId)}`
+                : `section: ${selector}`),
+            reviewWorkspace: input.workspace,
+            covered: input.record.taskIds ?? [verdict.taskId],
+            digest: verdict.correctedDigest,
+        };
+        // A persisted intent (from a crash or transient failure) may retry only
+        // after the coverage and verdict reconciliation above found no round.
+        const intent = {
+            key,
+            change: input.change,
+            definitionId: input.definition.id,
+            unitKey: verdict.unitKey,
+            settledRunId: input.record.runId ?? '',
+            correctedDigest: verdict.correctedDigest,
+            status: 'intent',
+            updatedAt: now,
+        };
+        await writeCorrectionState(workspace, {
+            ...state,
+            rounds: { ...state.rounds, [key]: intent },
+        });
+        try {
+            const outcome = await input.start(request);
+            if (outcome.kind === 'started') {
+                const round = {
+                    ...intent,
+                    status: 'started',
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                    updatedAt: Date.now(),
+                };
+                const latest = await readCorrectionState(workspace);
+                if (latest.ok) {
+                    await writeCorrectionState(workspace, {
+                        ...latest.state,
+                        rounds: { ...latest.state.rounds, [key]: round },
+                    });
+                }
+                return {
+                    status: 'started',
+                    key,
+                    correctedDigest: verdict.correctedDigest,
+                    request,
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                };
+            }
+            if (outcome.kind === 'duplicate') {
+                const round = {
+                    ...intent,
+                    status: 'duplicate',
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                    updatedAt: Date.now(),
+                };
+                const latest = await readCorrectionState(workspace);
+                if (latest.ok) {
+                    await writeCorrectionState(workspace, {
+                        ...latest.state,
+                        rounds: { ...latest.state.rounds, [key]: round },
+                    });
+                }
+                return {
+                    status: 'duplicate',
+                    key,
+                    correctedDigest: verdict.correctedDigest,
+                    ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                };
+            }
+            if (outcome.kind === 'blocked') {
+                const round = {
+                    ...intent,
+                    status: 'blocked',
+                    reason: outcome.reason,
+                    updatedAt: Date.now(),
+                };
+                const latest = await readCorrectionState(workspace);
+                if (latest.ok) {
+                    await writeCorrectionState(workspace, {
+                        ...latest.state,
+                        rounds: { ...latest.state.rounds, [key]: round },
+                    });
+                }
+                return { status: 'blocked', code: outcome.code, reason: outcome.reason };
+            }
+            const round = {
+                ...intent,
+                status: 'failed',
+                reason: outcome.reason,
+                updatedAt: Date.now(),
+            };
+            const latest = await readCorrectionState(workspace);
+            if (latest.ok) {
+                await writeCorrectionState(workspace, {
+                    ...latest.state,
+                    rounds: { ...latest.state.rounds, [key]: round },
+                });
+            }
+            return {
+                status: 'failed',
+                key,
+                correctedDigest: verdict.correctedDigest,
+                reason: outcome.reason,
+                retryable: false,
+            };
+        }
+        catch (error) {
+            const failure = classifyFailure(error, 'start');
+            const round = {
+                ...intent,
+                status: 'failed',
+                reason: error instanceof Error ? error.message : String(error),
+                updatedAt: Date.now(),
+            };
+            const latest = await readCorrectionState(workspace);
+            if (latest.ok) {
+                await writeCorrectionState(workspace, {
+                    ...latest.state,
+                    rounds: { ...latest.state.rounds, [key]: round },
+                });
+            }
+            return {
+                status: 'failed',
+                key,
+                correctedDigest: verdict.correctedDigest,
+                reason: error instanceof Error ? error.message : String(error),
+                retryable: failure.transient,
+                failureClass: failure.failureClass,
+            };
+        }
+    });
+}
+/* ------------------------------------------------------------------ */
+/* stable per-child handoff keys                                       */
+/* ------------------------------------------------------------------ */
+/** Stable lane-handoff key for one execution child of a plan lane. */
+export function childHandoffKey(parentPlanKey, child) {
+    if (!PLAN_LANE_ID.test(parentPlanKey))
+        return undefined;
+    const childId = typeof child === 'string' ? child : child.childId;
+    if (!CHILD_ID.test(childId))
+        return undefined;
+    const key = `${parentPlanKey}:${childId}`;
+    return key.length <= 200 && HANDOFF_LANE.test(key) ? key : undefined;
+}
+/** Persist one execution child's dispatch under its stable child-specific key. */
+export async function recordChildLaneDispatch(workspace, change, parentPlanKey, child) {
+    const key = childHandoffKey(parentPlanKey, child);
+    if (key === undefined) {
+        return { ok: false, reason: 'the child handoff key is not valid for the lane handoff store' };
+    }
+    await recordLaneDispatch(workspace, change, key);
+    return { ok: true, key };
+}
+/** Persist one execution child's delivered head under its stable key. */
+export async function recordChildLaneDelivery(workspace, change, parentPlanKey, child, head) {
+    const key = childHandoffKey(parentPlanKey, child);
+    if (key === undefined) {
+        return { ok: false, reason: 'the child handoff key is not valid for the lane handoff store' };
+    }
+    if (!TREE_OR_COMMIT.test(head)) {
+        return { ok: false, key, reason: 'the delivered head is not a commit id' };
+    }
+    await recordLaneDelivery(workspace, change, key, head);
+    return { ok: true, key };
+}
+async function handoffStorePath(workspace) {
+    const storeRoot = await laneRootStoreRoot(workspace);
+    return join(storeRoot, 'dsh-studio', 'execution', HANDOFF_FILE);
+}
+async function readHandoffStore(workspace) {
+    let path;
+    try {
+        path = await handoffStorePath(workspace);
+    }
+    catch {
+        return { ok: false, reason: 'the shared handoff store root cannot be resolved' };
+    }
+    let text;
+    try {
+        text = await readFile(path, 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT') {
+            return { ok: true, store: { version: 1, handoffs: {} } };
+        }
+        return { ok: false, reason: 'the sibling handoff store is unreadable' };
+    }
+    let raw;
+    try {
+        raw = JSON.parse(text);
+    }
+    catch {
+        return { ok: false, reason: 'the sibling handoff store is not valid JSON' };
+    }
+    if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.handoffs)) {
+        return { ok: false, reason: 'the sibling handoff store is malformed' };
+    }
+    return { ok: true, store: raw };
+}
+async function writeHandoffStore(workspace, store) {
+    const path = await handoffStorePath(workspace);
+    await writeAtomic(path, `${JSON.stringify(store, null, 2)}\n`);
+}
+export async function readSiblingHandoff(workspace, handoffId) {
+    const read = await readHandoffStore(workspace);
+    return read.ok ? read.store.handoffs[handoffId] : undefined;
+}
+export async function listSiblingHandoffs(workspace, change) {
+    const read = await readSiblingHandoffs(workspace, change);
+    return read.ok ? read.handoffs : [];
+}
+export async function readSiblingHandoffs(workspace, change) {
+    const read = await readHandoffStore(workspace);
+    if (!read.ok)
+        return read;
+    return {
+        ok: true,
+        handoffs: Object.values(read.store.handoffs).filter((entry) => entry.change === change),
+    };
+}
+function liveOwnerConflict(owners, record) {
+    for (const owner of owners) {
+        if (owner.root !== undefined && foldPath(owner.root) === foldPath(record.worktree)) {
+            return `the handoff checkout is still owned by a live writer (${owner.owner ?? owner.laneId ?? 'unknown'})`;
+        }
+        if (owner.laneKey !== undefined && owner.laneKey === record.laneKey) {
+            return `the handoff lane "${record.laneKey}" still has a live writer`;
+        }
+        if (owner.laneId !== undefined && owner.laneId === record.laneId) {
+            return `the handoff lane "${record.laneId}" still has a live writer`;
+        }
+        if (owner.childId !== undefined &&
+            record.childId !== undefined &&
+            owner.childId === record.childId) {
+            return `the handoff child "${record.childId}" still has a live writer`;
+        }
+    }
+    return undefined;
+}
+function liveOwnerConflictForReport(owners, report, worktree, laneKey) {
+    return liveOwnerConflict(owners, {
+        worktree,
+        laneId: report.laneId,
+        laneKey,
+        ...(report.childId === undefined ? {} : { childId: report.childId }),
+        owner: report.owner,
+    });
+}
+function sectionForPlanKey(markdown, planKey) {
+    const match = PLAN_LANE_ID.exec(planKey);
+    if (match === null)
+        return undefined;
+    const n = Number(match[2]);
+    const lanes = taskLanes(markdown);
+    const lane = lanes[n - 1];
+    const sections = taskSections(markdown);
+    const section = sections.find((entry) => entry.headingOrdinal === n);
+    if (lane === undefined || section === undefined)
+        return undefined;
+    return { lane, section };
+}
+/**
+ * Verify a worker's handoff report against Git and the current plan, then
+ * acquire an exclusive lead-owned reservation on the sibling root. Any active
+ * writer reservation, dirty checkout, mismatched revision or conflicting plan
+ * refuses the handoff.
+ */
+export async function beginSiblingHandoff(input) {
+    const { workspace, report } = input;
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal;
+    if (!CHANGE_NAME.test(report.change)) {
+        return { ok: false, code: 'change_invalid', reason: 'the handoff change name is invalid' };
+    }
+    const plan = PLAN_LANE_ID.exec(report.planKey);
+    if (plan === null || plan[1] !== report.change) {
+        return {
+            ok: false,
+            code: 'plan_invalid',
+            reason: 'the handoff plan key does not name its change lane',
+        };
+    }
+    if (report.laneId.trim() === '' || report.owner.trim() === '') {
+        return {
+            ok: false,
+            code: 'report_invalid',
+            reason: 'the handoff needs a lane and owner identity',
+        };
+    }
+    if (report.owner === input.leadSessionId) {
+        return {
+            ok: false,
+            code: 'not_worker_handoff',
+            reason: 'the accountable lead cannot hand off its own write',
+        };
+    }
+    if (input.leadSessionId.trim() === '') {
+        return {
+            ok: false,
+            code: 'lead_missing',
+            reason: 'the handoff needs its authorized lead session',
+        };
+    }
+    if (report.relinquished !== true) {
+        return {
+            ok: false,
+            code: 'worker_not_relinquished',
+            reason: 'the writing worker has not relinquished its write access',
+        };
+    }
+    const laneKey = report.childId === undefined ? report.planKey : childHandoffKey(report.planKey, report.childId);
+    if (laneKey === undefined) {
+        return { ok: false, code: 'child_invalid', reason: 'the execution child identity is not valid' };
+    }
+    let worktree;
+    try {
+        worktree = await realpath(report.worktree);
+    }
+    catch {
+        return { ok: false, code: 'worktree_missing', reason: 'the handoff worktree does not exist' };
+    }
+    const sibling = await linkedWorktreeRoot(workspace, worktree);
+    if ('reason' in sibling) {
+        return { ok: false, code: 'worktree_not_sibling', reason: sibling.reason };
+    }
+    const conflict = liveOwnerConflictForReport(input.liveOwners ?? [], report, worktree, laneKey);
+    if (conflict !== undefined)
+        return { ok: false, code: 'live_owner', reason: conflict };
+    const implementation = await resolveCommit(worktree, report.implementationRevision, runGit, signal);
+    const head = await resolveCommit(worktree, 'HEAD', runGit, signal);
+    if (implementation === undefined || head === undefined || head !== implementation) {
+        return {
+            ok: false,
+            code: 'revision_mismatch',
+            reason: 'the handoff checkout is not at the reported implementation revision',
+        };
+    }
+    const branchHead = await resolveCommit(worktree, report.branch, runGit, signal);
+    if (branchHead === undefined || branchHead !== implementation) {
+        return {
+            ok: false,
+            code: 'branch_mismatch',
+            reason: 'the handoff branch does not resolve to the implementation revision',
+        };
+    }
+    const base = await resolveCommit(worktree, report.baseRevision, runGit, signal);
+    if (base === undefined) {
+        return {
+            ok: false,
+            code: 'base_mismatch',
+            reason: 'the handoff base revision cannot be resolved',
+        };
+    }
+    const descendant = await isAncestor(worktree, base, implementation, runGit, signal);
+    if (descendant !== true) {
+        return {
+            ok: false,
+            code: 'base_mismatch',
+            reason: 'the implementation revision does not descend from the base revision',
+        };
+    }
+    const changes = await treeChanges(worktree, base, implementation, runGit, signal);
+    if (changes === undefined) {
+        return {
+            ok: false,
+            code: 'diff_unavailable',
+            reason: 'the handoff revision diff cannot be read',
+        };
+    }
+    const actualPaths = changes
+        .map((entry) => entry.path)
+        .filter((path) => !ignoredForDigest(path))
+        .sort();
+    const reportedPaths = report.changedPaths.map((path) => path.replaceAll('\\', '/')).sort();
+    if (!sameIdSet(actualPaths, reportedPaths) || actualPaths.length !== reportedPaths.length) {
+        return {
+            ok: false,
+            code: 'changed_paths_mismatch',
+            reason: 'the reported changed paths do not match the committed handoff diff',
+        };
+    }
+    if (actualPaths.length === 0) {
+        return {
+            ok: false,
+            code: 'no_implementation_change',
+            reason: 'the handoff carries no committed implementation change',
+        };
+    }
+    if (actualPaths.some((path) => path.startsWith(`openspec/changes/${report.change}/tasks.md`))) {
+        return {
+            ok: false,
+            code: 'worker_ticked_tasks',
+            reason: 'the worker handoff modified tasks.md; only the lead ticks tasks',
+        };
+    }
+    const dirty = await dirtyWorktreePaths(worktree, runGit, signal);
+    if (dirty === undefined) {
+        return {
+            ok: false,
+            code: 'worktree_unverifiable',
+            reason: 'the handoff checkout state cannot be read',
+        };
+    }
+    if (dirty.length > 0) {
+        return {
+            ok: false,
+            code: 'dirty_worktree',
+            reason: `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`,
+        };
+    }
+    const markdown = await readPlan(worktree, report.change);
+    if (markdown === undefined) {
+        return {
+            ok: false,
+            code: 'plan_missing',
+            reason: `change "${report.change}" has no readable tasks.md in the handoff checkout`,
+        };
+    }
+    const shapeDigest = planShapeDigest(markdown);
+    const tickDigest = taskTickDigest(markdown);
+    const sectionInfo = sectionForPlanKey(markdown, report.planKey);
+    if (sectionInfo === undefined) {
+        return {
+            ok: false,
+            code: 'plan_lane_missing',
+            reason: `plan lane "${report.planKey}" does not resolve in the handoff checkout`,
+        };
+    }
+    if (report.planFingerprint !== undefined &&
+        report.planFingerprint !== laneFingerprint(report.change, sectionInfo.lane)) {
+        return {
+            ok: false,
+            code: 'plan_conflict',
+            reason: 'the handoff heading fingerprint does not match the current plan',
+        };
+    }
+    if (report.sectionKey !== undefined && report.sectionKey !== sectionInfo.section.key) {
+        return {
+            ok: false,
+            code: 'plan_conflict',
+            reason: 'the handoff section identity does not match the plan lane',
+        };
+    }
+    if (!Array.isArray(report.completedTaskIds) || report.completedTaskIds.length === 0) {
+        return { ok: false, code: 'no_completed_tasks', reason: 'the handoff names no completed tasks' };
+    }
+    if (new Set(report.completedTaskIds).size !== report.completedTaskIds.length) {
+        return {
+            ok: false,
+            code: 'task_duplicate',
+            reason: 'the handoff repeats a completed task identity',
+        };
+    }
+    const tasks = numberedTasks(markdown);
+    for (const taskId of report.completedTaskIds) {
+        const task = tasks.find((entry) => entry.id === taskId);
+        if (task === undefined) {
+            return {
+                ok: false,
+                code: 'task_missing',
+                reason: `task "${taskId}" is not present in the handoff plan`,
+            };
+        }
+        if (!sectionInfo.section.tasks.some((entry) => entry.id === taskId)) {
+            return {
+                ok: false,
+                code: 'task_not_in_lane',
+                reason: `task "${taskId}" does not belong to plan lane "${report.planKey}"`,
+            };
+        }
+        if (task.checked) {
+            return {
+                ok: false,
+                code: 'task_already_checked',
+                reason: `task "${task.number} ${task.text}" is already checked in the worker checkout`,
+            };
+        }
+    }
+    const handoffId = `handoff-${randomUUID()}`;
+    const now = input.now ?? Date.now();
+    const callId = `lead-handoff:${handoffId}`;
+    const reserved = await reserveLaneRoot(workspace, {
+        root: sibling.root,
+        callId,
+        laneKey,
+        session: input.leadSessionId,
+    }).catch(() => ({ ok: false, reason: 'the lane root store is unavailable' }));
+    if (!reserved.ok) {
+        return { ok: false, code: 'exclusive_root_conflict', reason: reserved.reason };
+    }
+    try {
+        const result = await serialized(`handoffs:${foldPath(worktree)}`, async () => {
+            const read = await readHandoffStore(workspace);
+            if (!read.ok)
+                return { ok: false, code: 'store_unreadable', reason: read.reason };
+            const active = Object.values(read.store.handoffs).filter((entry) => entry.status === 'active');
+            for (const existing of active) {
+                if (foldPath(existing.worktree) === foldPath(worktree)) {
+                    return {
+                        ok: false,
+                        code: 'handoff_conflict',
+                        reason: `the sibling already has an active handoff "${existing.handoffId}"`,
+                    };
+                }
+                if (existing.change === report.change && existing.planShapeDigest !== shapeDigest) {
+                    return {
+                        ok: false,
+                        code: 'plan_conflict',
+                        reason: 'the sibling plan conflicts with another active handoff for this change',
+                    };
+                }
+                if (existing.change === report.change && existing.laneKey === laneKey) {
+                    return {
+                        ok: false,
+                        code: 'handoff_conflict',
+                        reason: `the lane "${laneKey}" already has an active handoff`,
+                    };
+                }
+            }
+            const record = {
+                handoffId,
+                change: report.change,
+                planKey: report.planKey,
+                laneId: report.laneId,
+                ...(report.childId === undefined ? {} : { childId: report.childId }),
+                laneKey,
+                sectionKey: report.sectionKey ?? sectionInfo.section.key,
+                owner: report.owner,
+                leadSessionId: input.leadSessionId,
+                worktree,
+                canonicalRoot: sibling.root,
+                branch: report.branch,
+                baseRevision: base,
+                implementationRevision: implementation,
+                completedTaskIds: [...report.completedTaskIds],
+                planShapeDigest: shapeDigest,
+                tickDigest,
+                changedPaths: actualPaths,
+                checks: report.checks,
+                status: 'active',
+                createdAt: now,
+                updatedAt: now,
+            };
+            await writeHandoffStore(workspace, {
+                version: 1,
+                handoffs: { ...read.store.handoffs, [handoffId]: record },
+            });
+            return { ok: true, handoff: record };
+        });
+        if (!result.ok) {
+            await releaseLaneRoot(workspace, callId, input.leadSessionId).catch(() => undefined);
+        }
+        return result;
+    }
+    catch (error) {
+        await releaseLaneRoot(workspace, callId, input.leadSessionId).catch(() => undefined);
+        return {
+            ok: false,
+            code: 'store_unreadable',
+            reason: error instanceof Error ? error.message : String(error),
+        };
+    }
+}
+/**
+ * Apply the lead's checkbox ticks in the exclusively handed-off sibling. Writes
+ * for one change serialize across worktrees; only the recorded lead session
+ * may tick, and only the handoff's completed tasks.
+ */
+export async function applyLeadTick(input) {
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal;
+    const readRecord = await readSiblingHandoff(input.workspace, input.handoffId);
+    if (readRecord === undefined) {
+        return {
+            ok: false,
+            code: 'handoff_missing',
+            reason: `handoff "${input.handoffId}" is not recorded`,
+        };
+    }
+    let storeRoot;
+    try {
+        storeRoot = await laneRootStoreRoot(input.workspace);
+    }
+    catch {
+        storeRoot = resolve(input.workspace);
+    }
+    const queueKey = `lead-tick:${foldPath(storeRoot)}:${readRecord.change}`;
+    return serialized(queueKey, async () => {
+        const read = await readHandoffStore(input.workspace);
+        if (!read.ok)
+            return { ok: false, code: 'store_unreadable', reason: read.reason };
+        const record = read.store.handoffs[input.handoffId];
+        if (record === undefined) {
+            return {
+                ok: false,
+                code: 'handoff_missing',
+                reason: `handoff "${input.handoffId}" is not recorded`,
+            };
+        }
+        if (record.leadSessionId !== input.leadSessionId) {
+            return {
+                ok: false,
+                code: 'not_lead',
+                reason: 'only the lead session that accepted this handoff may tick its tasks',
+            };
+        }
+        if (record.status !== 'active') {
+            return {
+                ok: false,
+                code: 'handoff_released',
+                reason: 'the sibling handoff has been released',
+            };
+        }
+        const conflict = liveOwnerConflict(input.liveOwners ?? [], record);
+        if (conflict !== undefined)
+            return { ok: false, code: 'live_owner', reason: conflict };
+        const worktree = record.worktree;
+        const head = await resolveCommit(worktree, 'HEAD', runGit, signal);
+        if (head === undefined) {
+            return {
+                ok: false,
+                code: 'worktree_invalid',
+                reason: 'the handed-off worktree revision cannot be read',
+            };
+        }
+        const requested = input.taskIds ?? record.completedTaskIds;
+        if (requested.length === 0 || new Set(requested).size !== requested.length) {
+            return {
+                ok: false,
+                code: 'task_invalid',
+                reason: 'the tick request must name distinct completed tasks',
+            };
+        }
+        for (const taskId of requested) {
+            if (!record.completedTaskIds.includes(taskId)) {
+                return {
+                    ok: false,
+                    code: 'task_not_authorized',
+                    reason: `task "${taskId}" was not completed by this handoff`,
+                };
+            }
+        }
+        if (record.tickRevision !== undefined && head === record.tickRevision) {
+            const already = record.checkedTaskIds ?? [];
+            if (requested.every((id) => already.includes(id))) {
+                return { ok: true, revision: head, taskIds: [...requested], handoff: record };
+            }
+        }
+        if (head !== record.implementationRevision) {
+            return {
+                ok: false,
+                code: 'revision_changed',
+                reason: 'the sibling revision moved before the lead tick',
+            };
+        }
+        const dirty = await dirtyWorktreePaths(worktree, runGit, signal);
+        if (dirty === undefined) {
+            return {
+                ok: false,
+                code: 'worktree_unverifiable',
+                reason: 'the sibling worktree state cannot be read',
+            };
+        }
+        if (dirty.length > 0) {
+            return {
+                ok: false,
+                code: 'dirty_worktree',
+                reason: `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`,
+            };
+        }
+        const planPath = `openspec/changes/${record.change}/tasks.md`;
+        const original = await readFile(join(worktree, ...planPath.split('/')), 'utf8').catch(() => undefined);
+        if (original === undefined) {
+            return {
+                ok: false,
+                code: 'plan_missing',
+                reason: `change "${record.change}" has no readable tasks.md in the sibling`,
+            };
+        }
+        if (planShapeDigest(original) !== record.planShapeDigest) {
+            return {
+                ok: false,
+                code: 'plan_conflict',
+                reason: 'the sibling plan changed since the handoff',
+            };
+        }
+        const lines = original.split(/\r?\n/u);
+        const tasks = numberedTasks(original);
+        for (const taskId of requested) {
+            const task = tasks.find((entry) => entry.id === taskId);
+            if (task === undefined) {
+                return {
+                    ok: false,
+                    code: 'task_missing',
+                    reason: `task "${taskId}" is not present in the sibling plan`,
+                };
+            }
+            if (task.checked) {
+                return {
+                    ok: false,
+                    code: 'already_checked',
+                    reason: `task "${task.number} ${task.text}" is already checked in the sibling`,
+                };
+            }
+            let found = -1;
+            for (let index = 0; index < lines.length; index += 1) {
+                const line = lines[index] ?? '';
+                const match = /^(\s*-\s*)\[ \]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line);
+                if (match === null)
+                    continue;
+                if (match[3] !== task.text)
+                    continue;
+                found = index;
+                break;
+            }
+            if (found === -1) {
+                return {
+                    ok: false,
+                    code: 'task_missing',
+                    reason: `task "${taskId}" could not be located for ticking`,
+                };
+            }
+            const line = lines[found];
+            lines[found] = line.replace(/^(\s*-\s*)\[ \]/u, '$1[x]');
+        }
+        const updated = lines.join(original.includes('\r\n') ? '\r\n' : '\n');
+        if (planShapeDigest(updated) !== record.planShapeDigest) {
+            return {
+                ok: false,
+                code: 'plan_conflict',
+                reason: 'the tick edit changed more than task checkboxes',
+            };
+        }
+        const target = join(worktree, ...planPath.split('/'));
+        const temporary = `${target}.${String(process.pid)}-${String(Date.now())}.tmp`;
+        try {
+            await mkdir(dirname(target), { recursive: true });
+            await writeFile(temporary, updated, 'utf8');
+            await rename(temporary, target);
+        }
+        catch (error) {
+            await unlink(temporary).catch(() => undefined);
+            return {
+                ok: false,
+                code: 'write_failed',
+                reason: error instanceof Error ? error.message : String(error),
+            };
+        }
+        try {
+            await runGit(['add', '--', planPath], worktree, signal);
+            await runGit([
+                '-c',
+                'user.name=dsh-workflows',
+                '-c',
+                'user.email=workflows@localhost',
+                'commit',
+                '-m',
+                `workflows: lead tick for ${record.change}`,
+                '--',
+                planPath,
+            ], worktree, signal);
+        }
+        catch (error) {
+            await writeFile(target, original, 'utf8').catch(() => undefined);
+            await runGit(['reset', '-q', '--', planPath], worktree, signal).catch(() => undefined);
+            return {
+                ok: false,
+                code: 'tick_commit_failed',
+                reason: error instanceof Error ? error.message : String(error),
+            };
+        }
+        const revision = await resolveCommit(worktree, 'HEAD', runGit, signal);
+        if (revision === undefined) {
+            return {
+                ok: false,
+                code: 'tick_commit_failed',
+                reason: 'the lead tick revision cannot be resolved',
+            };
+        }
+        const checked = [...new Set([...(record.checkedTaskIds ?? []), ...requested])];
+        const nextRecord = {
+            ...record,
+            tickRevision: revision,
+            checkedTaskIds: checked,
+            updatedAt: input.now ?? Date.now(),
+        };
+        const latest = await readHandoffStore(input.workspace);
+        if (!latest.ok) {
+            return { ok: false, code: 'store_unreadable', reason: latest.reason };
+        }
+        await writeHandoffStore(input.workspace, {
+            ...latest.store,
+            handoffs: { ...latest.store.handoffs, [record.handoffId]: nextRecord },
+        });
+        return { ok: true, revision, taskIds: [...requested], handoff: nextRecord };
+    });
+}
+export async function releaseSiblingHandoff(input) {
+    const read = await readHandoffStore(input.workspace);
+    if (!read.ok)
+        return { ok: false, code: 'store_unreadable', reason: read.reason };
+    const record = read.store.handoffs[input.handoffId];
+    if (record === undefined)
+        return { ok: false, code: 'handoff_missing', reason: 'the handoff is not recorded' };
+    if (record.leadSessionId !== input.leadSessionId) {
+        return {
+            ok: false,
+            code: 'not_lead',
+            reason: 'only the accepting lead may release this handoff',
+        };
+    }
+    if (record.status === 'released')
+        return { ok: true, handoff: record };
+    await releaseLaneRoot(input.workspace, `lead-handoff:${record.handoffId}`, input.leadSessionId).catch(() => undefined);
+    const next = {
+        ...record,
+        status: 'released',
+        releasedAt: input.now ?? Date.now(),
+        updatedAt: input.now ?? Date.now(),
+    };
+    await writeHandoffStore(input.workspace, {
+        ...read.store,
+        handoffs: { ...read.store.handoffs, [record.handoffId]: next },
+    });
+    return { ok: true, handoff: next };
+}
+/**
+ * Validate the handed-off sibling(s) as the review input: local lead ticks,
+ * unchanged plan text, present implementation revisions, exclusive ownership
+ * and — for multiple children of one section — one reconciled review checkout
+ * and one current section unit.
+ */
+export async function resolveHandoffReviewUnit(input) {
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal;
+    if (input.handoffIds.length === 0 || new Set(input.handoffIds).size !== input.handoffIds.length) {
+        return {
+            ok: false,
+            code: 'handoff_invalid',
+            reason: 'the review submission needs distinct handoff identities',
+        };
+    }
+    const read = await readHandoffStore(input.workspace);
+    if (!read.ok)
+        return { ok: false, code: 'store_unreadable', reason: read.reason };
+    const records = [];
+    for (const handoffId of input.handoffIds) {
+        const record = read.store.handoffs[handoffId];
+        if (record === undefined) {
+            return {
+                ok: false,
+                code: 'handoff_missing',
+                reason: `handoff "${handoffId}" is not recorded`,
+            };
+        }
+        if (record.change !== input.change) {
+            return {
+                ok: false,
+                code: 'change_mismatch',
+                reason: `handoff "${handoffId}" belongs to another change`,
+            };
+        }
+        if (record.leadSessionId !== input.leadSessionId) {
+            return {
+                ok: false,
+                code: 'not_lead',
+                reason: `handoff "${handoffId}" belongs to another lead session`,
+            };
+        }
+        if (record.status !== 'active') {
+            return {
+                ok: false,
+                code: 'handoff_released',
+                reason: `handoff "${handoffId}" has been released`,
+            };
+        }
+        for (const owner of input.liveOwners ?? []) {
+            const conflict = (owner.root !== undefined && foldPath(owner.root) === foldPath(record.worktree)) ||
+                (owner.laneKey !== undefined && owner.laneKey === record.laneKey) ||
+                (owner.laneId !== undefined && owner.laneId === record.laneId) ||
+                (owner.childId !== undefined &&
+                    record.childId !== undefined &&
+                    owner.childId === record.childId);
+            if (conflict) {
+                return {
+                    ok: false,
+                    code: 'live_owner',
+                    reason: `handoff "${handoffId}" still has a live writer`,
+                };
+            }
+        }
+        records.push(record);
+    }
+    const sectionKeys = new Set(records.map((entry) => entry.sectionKey));
+    if (sectionKeys.size !== 1) {
+        return {
+            ok: false,
+            code: 'mixed_sections',
+            reason: 'one review submission cannot mix different plan sections',
+        };
+    }
+    const sectionKey = [...sectionKeys][0];
+    const activeForSection = Object.values(read.store.handoffs).filter((entry) => entry.change === input.change && entry.status === 'active' && entry.sectionKey === sectionKey);
+    for (const sibling of activeForSection) {
+        if (!input.handoffIds.includes(sibling.handoffId)) {
+            return {
+                ok: false,
+                code: 'reconciliation_required',
+                reason: `active child handoff "${sibling.handoffId}" for section "${sectionKey}" must be reconciled in the same verified checkout`,
+            };
+        }
+    }
+    const step = input.definition.steps.find((entry) => entry.executor === 'review');
+    if (step === undefined || step.review === undefined) {
+        return {
+            ok: false,
+            code: 'definition_invalid',
+            reason: `definition "${input.definition.id}" has no review step`,
+        };
+    }
+    if (step.review.scope !== 'task') {
+        return {
+            ok: false,
+            code: 'definition_invalid',
+            reason: 'a sibling handoff review resolves the task-review section unit, not a whole-scope review',
+        };
+    }
+    const reviewWorkspaceInput = input.reviewWorkspace ?? records[0]?.worktree;
+    if (reviewWorkspaceInput === undefined) {
+        return { ok: false, code: 'worktree_invalid', reason: 'the review checkout cannot be resolved' };
+    }
+    let reviewWorkspace;
+    try {
+        reviewWorkspace = await realpath(reviewWorkspaceInput);
+    }
+    catch {
+        return { ok: false, code: 'worktree_invalid', reason: 'the review checkout does not exist' };
+    }
+    if (records.length === 1 && foldPath(reviewWorkspace) !== foldPath(records[0]?.worktree ?? '')) {
+        return {
+            ok: false,
+            code: 'worktree_mismatch',
+            reason: 'a single-handoff review must run in its handed-off sibling',
+        };
+    }
+    const root = await repositoryRootStrict(reviewWorkspace, runGit, signal);
+    if (root === undefined || foldPath(root) !== foldPath(reviewWorkspace)) {
+        return {
+            ok: false,
+            code: 'worktree_invalid',
+            reason: 'the review workspace is not a verified repository root',
+        };
+    }
+    // A reconciled checkout must belong to the same repository as the lead.
+    try {
+        const leadRoot = await laneRootStoreRoot(input.workspace);
+        const reviewRoot = await laneRootStoreRoot(reviewWorkspace);
+        if (foldPath(leadRoot) !== foldPath(reviewRoot)) {
+            return {
+                ok: false,
+                code: 'worktree_mismatch',
+                reason: 'the review workspace belongs to another repository',
+            };
+        }
+    }
+    catch {
+        return {
+            ok: false,
+            code: 'worktree_invalid',
+            reason: 'the repository relationship cannot be verified',
+        };
+    }
+    const markdown = await readPlan(reviewWorkspace, input.change);
+    if (markdown === undefined) {
+        return {
+            ok: false,
+            code: 'plan_missing',
+            reason: `change "${input.change}" has no readable tasks.md in the review checkout`,
+        };
+    }
+    const shapeDigest = planShapeDigest(markdown);
+    for (const record of records) {
+        if (record.planShapeDigest !== shapeDigest) {
+            return {
+                ok: false,
+                code: 'plan_conflict',
+                reason: `the review checkout plan conflicts with handoff "${record.handoffId}"`,
+            };
+        }
+    }
+    for (const record of Object.values(read.store.handoffs)) {
+        if (record.change === input.change &&
+            record.status === 'active' &&
+            record.planShapeDigest !== shapeDigest) {
+            return {
+                ok: false,
+                code: 'plan_conflict',
+                reason: `an active sibling handoff "${record.handoffId}" has a conflicting plan`,
+            };
+        }
+    }
+    const reviewHead = await resolveCommit(reviewWorkspace, 'HEAD', runGit, signal);
+    if (reviewHead === undefined) {
+        return {
+            ok: false,
+            code: 'worktree_invalid',
+            reason: 'the review checkout revision cannot be read',
+        };
+    }
+    const dirty = await dirtyWorktreePaths(reviewWorkspace, runGit, signal);
+    if (dirty === undefined) {
+        return {
+            ok: false,
+            code: 'worktree_unverifiable',
+            reason: 'the review checkout state cannot be read',
+        };
+    }
+    if (dirty.length > 0) {
+        return {
+            ok: false,
+            code: 'dirty_worktree',
+            reason: `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`,
+        };
+    }
+    for (const record of records) {
+        const implementation = await resolveCommit(reviewWorkspace, record.implementationRevision, runGit, signal);
+        if (implementation === undefined) {
+            return {
+                ok: false,
+                code: 'revision_missing',
+                reason: `implementation revision of handoff "${record.handoffId}" cannot be resolved`,
+            };
+        }
+        const included = await isAncestor(reviewWorkspace, implementation, reviewHead, runGit, signal);
+        if (included !== true) {
+            return {
+                ok: false,
+                code: 'reconciliation_required',
+                reason: `handoff "${record.handoffId}" implementation is not included in the review checkout`,
+            };
+        }
+    }
+    const matchingSections = taskSections(markdown).filter((entry) => entry.key === sectionKey);
+    if (matchingSections.length !== 1) {
+        return {
+            ok: false,
+            code: 'plan_conflict',
+            reason: matchingSections.length === 0
+                ? `section "${sectionKey}" is no longer present in the review checkout`
+                : `section "${sectionKey}" is no longer unique in the review checkout`,
+        };
+    }
+    const section = matchingSections[0];
+    const checkedIds = new Set(section.covered.map((task) => task.id));
+    const expectedTicks = records.flatMap((record) => record.completedTaskIds);
+    for (const taskId of expectedTicks) {
+        if (!checkedIds.has(taskId)) {
+            return {
+                ok: false,
+                code: 'missing_local_tick',
+                reason: `task "${taskId}" is not checked in the review checkout; only the lead ticks the reviewed sibling`,
+            };
+        }
+    }
+    for (const scope of [...checkedIds]) {
+        if (expectedTicks.includes(scope))
+            continue;
+        const approvalPath = `openspec/changes/${input.change}/reviews/${scope}.json`;
+        const approval = await readWorkspaceFile(reviewWorkspace, approvalPath, MAX_REVIEW_RECORD_BYTES);
+        if (approval === undefined) {
+            return {
+                ok: false,
+                code: 'missing_implementation_inputs',
+                reason: `checked task "${scope}" in section "${sectionKey}" has neither a delivered child handoff nor a portable approval in this checkout`,
+            };
+        }
+    }
+    const recordId = sectionRecordId(section.key);
+    const unitKey = `section:${recordId}`;
+    const selector = sectionSelector(section.key);
+    const covered = section.covered.map((task) => task.id);
+    const tickRevisions = records
+        .map((record) => record.tickRevision)
+        .filter((value) => value !== undefined);
+    return {
+        ok: true,
+        unit: {
+            change: input.change,
+            definitionId: input.definition.id,
+            unitKey,
+            sectionKey: section.key,
+            selector,
+            covered,
+            command: reviewStartCommand(input.change, input.definition.id, `section: ${JSON.stringify(selector)}`),
+            reviewWorkspace,
+            handoffIds: [...input.handoffIds],
+            tickRevisions,
+        },
+    };
+}
