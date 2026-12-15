@@ -2028,7 +2028,7 @@ export class ControlledExecutionHost {
     readonly preservedWorktrees: readonly string[]
   } {
     if (this.stopped === undefined) {
-      const generation = (this.stopped?.generation ?? 0) + 1
+      const generation = 1
       this.stopped = { at: this.clock.now(), generation }
       for (const controller of [...this.pendingControllers]) controller.abort()
       this.pendingControllers.clear()

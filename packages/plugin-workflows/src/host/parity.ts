@@ -2832,7 +2832,7 @@ export function checkpointLaneIssue(
         fingerprint: identity.fingerprint,
         handle: live.assignmentId,
         callId: live.assignmentId,
-        mode: live.mode ?? lane.mode,
+        mode: live.mode === 'read' || lane.mode === 'read' ? 'read' : 'write',
       })
     }
     effectiveAssignments = [...assignments, ...synthetic]

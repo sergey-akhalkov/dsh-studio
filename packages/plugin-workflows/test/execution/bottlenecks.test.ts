@@ -78,12 +78,14 @@ function liveLane(
 function queuedLane(
   laneId: string,
   fingerprint: string,
-  overrides: Partial<CapacityWait> = {},
+  overrides: Partial<CapacityWait> & { readonly planKey?: string } = {},
 ): ManagedQueuedLane {
+  const { planKey, ...waitOverrides } = overrides
   return {
     laneId,
     fingerprint,
     mode: 'write',
+    ...(planKey === undefined ? {} : { planKey }),
     wait: {
       laneId,
       executionId: EXECUTION_ID,
@@ -106,7 +108,7 @@ function queuedLane(
       ],
       firstWaitingAt: 500,
       releaseCondition: 'compatible worker slot released',
-      ...overrides,
+      ...waitOverrides,
     },
   }
 }
@@ -273,7 +275,7 @@ describe('bottleneck assessment', () => {
       findings: [progressFinding],
     })
     expect(first.bottlenecks).toHaveLength(1)
-    const productive = first.bottlenecks[0]
+    const productive = first.bottlenecks[0]!
     expect(productive?.id).toBe(id)
     expect(productive?.status).toBe('productive')
     expect(productive?.progressConfirmed).toBe(true)
@@ -297,7 +299,7 @@ describe('bottleneck assessment', () => {
         },
       ],
     })
-    const stalled = second.bottlenecks[0]
+    const stalled = second.bottlenecks[0]!
     expect(stalled?.status).toBe('stalled')
     expect(stalled?.stalled).toBe(true)
     expect(stalled?.progressConfirmed).toBe(false)

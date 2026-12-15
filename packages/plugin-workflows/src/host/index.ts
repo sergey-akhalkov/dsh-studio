@@ -99,11 +99,8 @@ import {
   CONTINUOUS_EXECUTION_DEFAULTS,
   type ContinuousExecutionConfig,
 } from './execution/contracts.js'
-import {
-  createInMemoryExecutionService,
-  resolveContinuousExecutionSettings,
-  type ScopeResolver,
-} from './execution/scope.js'
+import { createContinuousExecutionManager } from './execution/manager.js'
+import { resolveContinuousExecutionSettings, type ScopeResolver } from './execution/scope.js'
 import {
   adaptUserQuestions,
   type DshUserQuestions,
@@ -2058,9 +2055,10 @@ export function apply(
       }
     },
   }
-  const executionService = createInMemoryExecutionService({
+  const executionService = createContinuousExecutionManager({
     config: continuousExecutionConfig,
     resolver: executionScopeResolver,
+    auth: () => HostAuth.load().catch(() => undefined),
   })
   try {
     ctx.provide('workflowsExecution', executionService)
@@ -15755,6 +15753,7 @@ export function apply(
       return auth === undefined ? [] : listReceipts(workspace, auth)
     },
     readAuthenticatedRun: authenticatedRunLookup,
+    executionStatusFor: (workspace) => executionService.projection(workspace),
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>
       liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
         includeExpired: true,

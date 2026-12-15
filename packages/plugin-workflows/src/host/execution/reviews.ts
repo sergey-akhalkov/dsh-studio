@@ -1515,7 +1515,10 @@ export async function submitCodeOnlyCorrection(
       status: 'duplicate' | 'live' | 'published',
       runId: string | undefined,
       verdictValue?: 'PASS' | 'FINDINGS' | 'ERROR',
-      returnStatus: SubmitCodeOnlyCorrectionResult['status'] = 'duplicate_manual',
+      returnStatus: Exclude<
+        SubmitCodeOnlyCorrectionResult['status'],
+        'started' | 'blocked' | 'ineligible' | 'failed'
+      > = 'duplicate_manual',
     ): Promise<SubmitCodeOnlyCorrectionResult> => {
       const round: CorrectionRoundRecord = {
         key,

@@ -1608,6 +1608,21 @@ export class InMemoryExecutionService implements ExecutionService {
   dispose(): void {
     this.disposed = true
   }
+
+  /** Current authenticated execution state, for Host projection and adapters. */
+  snapshotState(): ExecutionRegistryState {
+    return this.registry
+  }
+
+  /** Restore a verified persisted state before any operation is admitted. */
+  restoreState(state: ExecutionRegistryState): void {
+    this.registry = state
+    this.latestByRoot.clear()
+    for (const authorization of Object.values(state.authorizations)) {
+      if (authorization.rootSessionId === undefined) continue
+      this.latestByRoot.set(rootKeyOf(authorization), authorization.authorizationId)
+    }
+  }
 }
 
 export function createInMemoryExecutionService(
