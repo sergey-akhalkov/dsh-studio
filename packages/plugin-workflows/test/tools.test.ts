@@ -4,6 +4,13 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runWorkflowCommand } from '../src/host/commands.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
+import type { ExecutionResponse } from '../src/host/execution/contracts.ts'
+import type {
+  ExecutionBeginResult,
+  ExecutionStatusResult,
+  ExecutionStopResult,
+} from '../src/host/execution/scope.ts'
+import { createInMemoryExecutionService, type ScopeResolver } from '../src/host/execution/scope.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { registerActiveRunsContext, renderActiveRunsContext } from '../src/host/prompt.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
@@ -1124,5 +1131,326 @@ describe('observational review diagnostics', () => {
     expect(text).toContain('mode live (unmerged-index)')
     expect(text).toContain('admission=50ms')
     expect(text).not.toContain('mode snapshot')
+  })
+})
+
+describe('workflows execution tool actions', () => {
+  it('parses the three execution actions and refuses malformed selectors', () => {
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['add-x'] },
+        completion: 'implement',
+        parallel: false,
+      }),
+    ).toEqual({
+      action: 'execution_begin',
+      scope: { kind: 'changes', changes: ['add-x'] },
+      completion: 'implement',
+      parallel: false,
+    })
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'execution_begin',
+        scope: { kind: 'active_changes' },
+        completion: 'archive',
+      }),
+    ).toMatchObject({ action: 'execution_begin', completion: 'archive' })
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'execution_begin',
+        scope: { kind: 'task', description: 'Do the task', paths: ['packages/x/'] },
+        completion: 'integrate',
+      }),
+    ).toMatchObject({ action: 'execution_begin', completion: 'integrate' })
+    expect(parseWorkflowsToolArgs({ action: 'execution_status', executionId: 'exec-1' })).toEqual({
+      action: 'execution_status',
+      executionId: 'exec-1',
+    })
+    expect(parseWorkflowsToolArgs({ action: 'execution_stop', executionId: 'exec-1' })).toEqual({
+      action: 'execution_stop',
+      executionId: 'exec-1',
+    })
+    for (const invalid of [
+      { action: 'execution_begin', completion: 'implement' },
+      { action: 'execution_begin', scope: { kind: 'changes', changes: ['add-x'] } },
+      { action: 'execution_begin', scope: { kind: 'other' }, completion: 'implement' },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: [] },
+        completion: 'implement',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['../bad'] },
+        completion: 'implement',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'active_changes', changes: ['extra'] },
+        completion: 'implement',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'task', description: '', paths: ['packages/x/'] },
+        completion: 'implement',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'task', description: 'x', paths: [] },
+        completion: 'implement',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['add-x'] },
+        completion: 'publish',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['add-x'] },
+        completion: 'implement',
+        parallel: 'yes',
+      },
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['add-x'] },
+        completion: 'implement',
+        executionId: 'exec-1',
+      },
+      { action: 'execution_status' },
+      { action: 'execution_stop' },
+      { action: 'execution_status', executionId: 'exec-1', scope: { kind: 'active_changes' } },
+    ]) {
+      expect(() => parseWorkflowsToolArgs(invalid), JSON.stringify(invalid)).toThrow()
+    }
+  })
+
+  it('returns bounded begin, status and stop responses and refuses foreign callers', async () => {
+    const secret = 'SUPER-SECRET-TOKEN-98765'
+    const resolver: ScopeResolver = {
+      activeChanges: () => ['alpha', 'beta'],
+      readChange: (_workspace, change) =>
+        change === 'alpha'
+          ? { tasks: [{ id: 'a1', text: 'Alpha one' }], paths: ['packages/alpha/'] }
+          : change === 'beta'
+            ? { tasks: [{ id: 'b1', text: 'Beta one' }], paths: ['packages/beta/'] }
+            : undefined,
+    }
+    const service = createInMemoryExecutionService({
+      config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+      resolver,
+      hooks: { now: () => 1_000 },
+    })
+    const intake = await service.recordOwnerEvent({
+      eventId: 'evt-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: '/workspace',
+      repositoryId: '/workspace',
+      text: `implement alpha and beta with credential ${secret}`,
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const target: WorkflowsToolHost = {
+      ...host([], []),
+      execution: service,
+      executionCaller: {
+        sessionId: 'session-1',
+        workspace: '/workspace',
+        repositoryId: '/workspace',
+        originTurn: 1,
+      },
+    }
+    const beginText = await executeWorkflowsTool(
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+        completion: 'implement',
+      },
+      target,
+    )
+    expect(beginText).not.toContain(secret)
+    const begin = JSON.parse(beginText) as ExecutionResponse<ExecutionBeginResult>
+    expect(begin.ok).toBe(true)
+    if (!begin.ok) return
+    expect(begin.executionId).toBe(intake.executionId)
+    expect(begin.scopeRevision).toBe(1)
+    expect(begin.state).toBe('planning')
+    expect(begin.scope).toEqual({ kind: 'changes', changes: ['alpha', 'beta'] })
+    expect(begin.completion).toBe('implement')
+    expect(begin.parallel).toBe(true)
+    expect(begin.writingLimit).toBe(8)
+    expect(begin.assessmentIntervalSeconds).toBe(900)
+    expect(begin.units.map((unit) => unit.id)).toEqual(['alpha', 'beta'])
+
+    const partialText = await executeWorkflowsTool(
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        completion: 'implement',
+      },
+      target,
+    )
+    const partial = JSON.parse(partialText) as ExecutionResponse<ExecutionBeginResult>
+    expect(partial.ok).toBe(false)
+    if (!partial.ok) {
+      expect(partial.error.code).toBe('SCOPE_INCOMPLETE')
+      expect(partial.error.details).toMatchObject({
+        gaps: [{ id: 'beta', description: 'Implement change beta' }],
+      })
+      expect(Object.keys(partial.error).sort()).toEqual([
+        'code',
+        'details',
+        'executionId',
+        'laneId',
+        'message',
+        'requiresOwner',
+        'retryable',
+      ])
+    }
+    expect(partialText).not.toContain(secret)
+
+    const statusText = await executeWorkflowsTool(
+      { action: 'execution_status', executionId: intake.executionId },
+      target,
+    )
+    expect(statusText).not.toContain(secret)
+    const status = JSON.parse(statusText) as ExecutionResponse<ExecutionStatusResult>
+    expect(status.ok).toBe(true)
+    if (status.ok) {
+      expect(status.state).toBe('planning')
+      expect(status.coverage).toMatchObject({ total: 2, remaining: 2 })
+      expect(status.capacity.availableWriters).toBe(8)
+      expect(status.assessmentsDue.map((trigger) => trigger.kind)).toEqual(['intake'])
+    }
+
+    const missingText = await executeWorkflowsTool(
+      { action: 'execution_status', executionId: 'exec-missing' },
+      target,
+    )
+    const missing = JSON.parse(missingText) as ExecutionResponse<ExecutionStatusResult>
+    expect(missing.ok).toBe(false)
+    if (!missing.ok) {
+      expect(missing.error).toMatchObject({
+        code: 'EXECUTION_NOT_FOUND',
+        executionId: null,
+        laneId: null,
+        retryable: false,
+        requiresOwner: false,
+        details: {},
+      })
+    }
+
+    const foreign: WorkflowsToolHost = {
+      ...target,
+      executionCaller: {
+        sessionId: 'session-foreign',
+        workspace: '/workspace',
+        repositoryId: '/workspace',
+      },
+    }
+    for (const args of [
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+        completion: 'implement',
+      },
+      { action: 'execution_status', executionId: intake.executionId },
+      { action: 'execution_stop', executionId: intake.executionId },
+    ]) {
+      const text = await executeWorkflowsTool(args, foreign)
+      const response = JSON.parse(text) as ExecutionResponse<unknown>
+      expect(response.ok).toBe(false)
+      if (!response.ok) {
+        expect(response.error.code).toBe('SCOPE_NOT_AUTHORIZED')
+        expect(response.error.executionId).toBeNull()
+      }
+      expect(text).not.toContain('alpha')
+      expect(text).not.toContain(secret)
+    }
+
+    const stopText = await executeWorkflowsTool(
+      { action: 'execution_stop', executionId: intake.executionId },
+      target,
+    )
+    const stopped = JSON.parse(stopText) as ExecutionResponse<ExecutionStopResult>
+    expect(stopped).toMatchObject({
+      ok: true,
+      executionId: intake.executionId,
+      state: 'stopped',
+      admissionEnabled: false,
+      cancellationRequested: true,
+      preservedWorktrees: [],
+    })
+    const repeatedText = await executeWorkflowsTool(
+      { action: 'execution_stop', executionId: intake.executionId },
+      target,
+    )
+    expect(JSON.parse(repeatedText)).toEqual(stopped)
+    const afterStopText = await executeWorkflowsTool(
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+        completion: 'implement',
+      },
+      target,
+    )
+    const afterStop = JSON.parse(afterStopText) as ExecutionResponse<ExecutionBeginResult>
+    expect(afterStop.ok).toBe(false)
+    if (!afterStop.ok) expect(afterStop.error.code).toBe('EXECUTION_STOPPED')
+  })
+
+  it('returns CAPABILITY_UNAVAILABLE without a service or when disabled', async () => {
+    const withoutService = host([], [])
+    const disabledService = createInMemoryExecutionService({
+      config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+      resolver: {
+        activeChanges: () => ['alpha'],
+        readChange: () => ({ tasks: [], paths: ['packages/alpha/'] }),
+      },
+    })
+    for (const args of [
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        completion: 'implement',
+      },
+      { action: 'execution_status', executionId: 'exec-1' },
+      { action: 'execution_stop', executionId: 'exec-1' },
+    ]) {
+      const text = await executeWorkflowsTool(args, withoutService)
+      const response = JSON.parse(text) as ExecutionResponse<unknown>
+      expect(response.ok).toBe(false)
+      if (!response.ok) {
+        expect(response.error.code).toBe('CAPABILITY_UNAVAILABLE')
+        expect(response.error.executionId).toBeNull()
+        expect(response.error.laneId).toBeNull()
+        expect(response.error.details).toEqual({})
+      }
+    }
+    const disabledTarget: WorkflowsToolHost = { ...withoutService, execution: disabledService }
+    for (const [args, code] of [
+      [
+        {
+          action: 'execution_begin',
+          scope: { kind: 'changes', changes: ['alpha'] },
+          completion: 'implement',
+        },
+        'CAPABILITY_UNAVAILABLE',
+      ],
+      [{ action: 'execution_status', executionId: 'exec-1' }, 'EXECUTION_NOT_FOUND'],
+      [{ action: 'execution_stop', executionId: 'exec-1' }, 'EXECUTION_NOT_FOUND'],
+    ] as readonly [Record<string, unknown>, string][]) {
+      const text = await executeWorkflowsTool(args, disabledTarget)
+      const response = JSON.parse(text) as ExecutionResponse<unknown>
+      expect(response.ok).toBe(false)
+      if (!response.ok) {
+        expect(response.error.code).toBe(code)
+        expect(response.error.executionId).toBeNull()
+        expect(response.error.laneId).toBeNull()
+        expect(response.error.details).toEqual({})
+      }
+    }
   })
 })
