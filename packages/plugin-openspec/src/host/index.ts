@@ -652,6 +652,37 @@ function routeRead<T>(
   })
 }
 
+/**
+ * Execute one save-triggered known-file preview without retaining its result in
+ * the shared route cache. Its value may be produced from last-confirmed
+ * membership before the replacement CLI read settles; caching it would let a
+ * later ordinary request bypass the negative membership confirmation.
+ */
+async function previewRead<T>(
+  reads: WorkspaceReads,
+  workspace: string,
+  request: Request,
+  keep: readonly string[],
+  run: () => Promise<T>,
+): Promise<VersionedRead<T>> {
+  const observe = new URL(request.url).searchParams.get('observe')
+  const attempt = async (): Promise<VersionedRead<T>> => {
+    if (observe !== null && reads.applyObservation(workspace, observe)) {
+      reads.invalidate(workspace, keep)
+    }
+    const version = reads.versionOf(workspace)
+    try {
+      const value = await run()
+      if (reads.versionOf(workspace) !== version) return attempt()
+      return { version, value }
+    } catch (error) {
+      if (reads.versionOf(workspace) !== version) return attempt()
+      throw error
+    }
+  }
+  return attempt()
+}
+
 /** The additive response fields every read route carries. */
 function readResponse(workspace: string, version: number): Record<string, number | string> {
   return { workspace: workspaceIdentity(workspace), version }
@@ -960,34 +991,47 @@ function registerRoutes(ctx: Context): void {
           return { value: membership.value, known: false }
         }
         try {
+          const requireCurrentMembership = async (): Promise<void> => {
+            const membership = await rowsFor(false, false)
+            const familyRows = archived ? membership.value.archived : membership.value.changes
+            if (!familyRows.some((row) => row.name === name)) {
+              throw new UnreportedItemError(
+                archived ? unreportedArchivedChangeMessage(name) : unreportedChangeMessage(name),
+              )
+            }
+          }
           if (params.get('fast') === '1') {
-            const result = await routeRead(
-              reads,
-              workspace,
-              request,
-              `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
-              async (fresh) => {
-                const membership = await rowsFor(fresh, saveUpdate)
-                const rows = membership.value
-                const progressPending = membership.known
-                const pending =
-                  requestedArtifact === null
-                    ? archived
-                      ? ['tasks', 'commit']
-                      : ['deltas', 'tasks', 'commit']
-                    : ['bodies', 'deltas', 'tasks', 'commit']
-                return {
-                  change: await readWorkspaceChangeHeader(workspace, name, archived, {
-                    rows,
-                    ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
-                  }),
-                  // An artifact request marks a Host that reads parts on demand:
-                  // the rest are deferred and advertised by name.
-                  pending: progressPending ? [...pending, 'progress'] : pending,
-                  ...(requestedArtifact === null ? {} : { parts: true }),
-                }
-              },
-            )
+            const runFast = async (fresh: boolean) => {
+              const membership = await rowsFor(fresh, saveUpdate)
+              const rows = membership.value
+              const progressPending = membership.known
+              const pending =
+                requestedArtifact === null
+                  ? archived
+                    ? ['tasks', 'commit']
+                    : ['deltas', 'tasks', 'commit']
+                  : ['bodies', 'deltas', 'tasks', 'commit']
+              return {
+                change: await readWorkspaceChangeHeader(workspace, name, archived, {
+                  rows,
+                  ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
+                }),
+                // An artifact request marks a Host that reads parts on demand:
+                // the rest are deferred and advertised by name.
+                pending: progressPending ? [...pending, 'progress'] : pending,
+                ...(requestedArtifact === null ? {} : { parts: true }),
+              }
+            }
+            if (!saveUpdate) await requireCurrentMembership()
+            const result = saveUpdate
+              ? await previewRead(reads, workspace, request, [], () => runFast(false))
+              : await routeRead(
+                  reads,
+                  workspace,
+                  request,
+                  `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
+                  runFast,
+                )
             return jsonResponse(200, {
               ...result.value,
               ...readResponse(workspace, result.version),
@@ -1021,56 +1065,60 @@ function registerRoutes(ctx: Context): void {
             if (!isChangePart(part)) {
               return jsonResponse(400, { error: 'The requested part is not known.' })
             }
-            const result = await routeRead(
-              reads,
-              workspace,
-              request,
-              `change-${part}:${family}:${name}`,
-              async (fresh) => {
-                if (part === 'progress') {
-                  const rows = archived
-                    ? await workspaceMembership(reads, workspace, fresh)
-                    : await workspaceActiveMembership(reads, workspace, fresh)
-                  const familyRows = archived ? rows.value.archived : rows.value.changes
-                  const row = familyRows.find((entry) => entry.name === name)
-                  if (row === undefined) {
-                    throw new UnreportedItemError(
-                      archived
-                        ? unreportedArchivedChangeMessage(name)
-                        : unreportedChangeMessage(name),
-                    )
-                  }
+            const runPart = async (fresh: boolean) => {
+              if (part === 'progress') {
+                const rows = archived
+                  ? await workspaceMembership(reads, workspace, fresh)
+                  : await workspaceActiveMembership(reads, workspace, fresh)
+                const familyRows = archived ? rows.value.archived : rows.value.changes
+                const row = familyRows.find((entry) => entry.name === name)
+                if (row === undefined) {
+                  throw new UnreportedItemError(
+                    archived
+                      ? unreportedArchivedChangeMessage(name)
+                      : unreportedChangeMessage(name),
+                  )
+                }
+                return {
+                  progress: {
+                    status: row.status,
+                    completedTasks: row.completedTasks,
+                    totalTasks: row.totalTasks,
+                    phase: changePhase({ ...row, archived }),
+                  },
+                }
+              }
+              const rows = await rowsFor(fresh, saveUpdate)
+              const options = { rows: rows.value }
+              switch (part) {
+                case 'bodies':
                   return {
-                    progress: {
-                      status: row.status,
-                      completedTasks: row.completedTasks,
-                      totalTasks: row.totalTasks,
-                      phase: changePhase({ ...row, archived }),
-                    },
+                    bodies: await readWorkspaceChangeBodies(workspace, name, archived, options),
                   }
-                }
-                const rows = await rowsFor(fresh, saveUpdate)
-                const options = { rows: rows.value }
-                switch (part) {
-                  case 'bodies':
-                    return {
-                      bodies: await readWorkspaceChangeBodies(workspace, name, archived, options),
-                    }
-                  case 'deltas':
-                    return {
-                      deltas: await readWorkspaceChangeDeltas(workspace, name, archived, options),
-                    }
-                  case 'tasks':
-                    return {
-                      taskFiles: await readWorkspaceChangeTasks(workspace, name, archived, options),
-                    }
-                  case 'commit':
-                    return {
-                      commit: await readWorkspaceChangeCommit(workspace, name, archived, options),
-                    }
-                }
-              },
-            )
+                case 'deltas':
+                  return {
+                    deltas: await readWorkspaceChangeDeltas(workspace, name, archived, options),
+                  }
+                case 'tasks':
+                  return {
+                    taskFiles: await readWorkspaceChangeTasks(workspace, name, archived, options),
+                  }
+                case 'commit':
+                  return {
+                    commit: await readWorkspaceChangeCommit(workspace, name, archived, options),
+                  }
+              }
+            }
+            if (!saveUpdate) await requireCurrentMembership()
+            const result = saveUpdate
+              ? await previewRead(reads, workspace, request, [], () => runPart(false))
+              : await routeRead(
+                  reads,
+                  workspace,
+                  request,
+                  `change-${part}:${family}:${name}`,
+                  runPart,
+                )
             return jsonResponse(200, {
               ...result.value,
               ...readResponse(workspace, result.version),

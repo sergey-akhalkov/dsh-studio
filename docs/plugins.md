@@ -1483,6 +1483,9 @@ save-triggered refresh carrying an observation token (containment checks still r
 Refresh, Retry, hidden-to-visible return and part reads without that save context validate the
 current family membership, and a negative check never serves cached parts. A new name always waits
 for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
+Save-triggered previews produced from last-confirmed membership are not retained in the shared route
+cache; ordinary fast and named-part requests validate current family membership before any retained
+part is returned, so a failed confirmation excludes those previews from later requests.
 
 Reads are shared per canonical workspace inside the Host for its process lifetime: only successful
 values are retained, bounded per workspace and across workspaces, the workspace version advances on
@@ -1498,10 +1501,12 @@ directory canonicalize to the same shared workspace, while a lost session, a dif
 a missing local `openspec/` root is never answered from another workspace's retained data,
 including when an old workspace state was evicted while a read was in flight. A successful save
 batch advances the version once; the Host retains a bounded set of recently applied observation
-tokens and file versions, so the same save reported by another session, a reordered duplicate and
-a super-set reported by another view join the same post-write work instead of advancing again or
-starting another CLI read. A stale retry reads the current version normally rather than forcing a
-new CLI run.
+tokens and file versions, so a duplicate notification from another session or a reordered repeat
+whose file versions were all applied joins the current post-write work instead of advancing again
+or starting another CLI read. A token containing a new file version advances the version and
+starts its own reconciliation even when it also repeats older versions from another view; a later
+duplicate of that new version joins that read. A stale retry reads the current version normally
+rather than forcing a new CLI run.
 
 Page memory is keyed by the Host-issued workspace identity and is painted only after the current
 connection confirms that identity. A picker read started while the panel was closed grants no paint

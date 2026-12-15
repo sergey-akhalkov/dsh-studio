@@ -126,17 +126,6 @@ export class WorkspaceReads {
         if (state.recentTokens.includes(token))
             return false;
         const parts = token.split('\n').filter((part) => part.length > 0);
-        const previous = state.lastObservation;
-        if (previous !== undefined && parts.length > 0) {
-            const previousParts = previous.split('\n').filter((part) => part.length > 0);
-            if (parts.length > previousParts.length &&
-                previousParts.every((part) => parts.includes(part))) {
-                // A second view reports the same save batch with additional files:
-                // remember the superset as one post-write version, not a second write.
-                rememberObservation(state, token, parts);
-                return false;
-            }
-        }
         if (parts.length > 0 && parts.every((part) => state.appliedParts.has(part))) {
             rememberObservation(state, token, parts);
             return false;

@@ -4519,3 +4519,123 @@ describe('spec-review regressions', () => {
     ])
   })
 })
+
+describe('section1 fresh findings', () => {
+  it('does not serve cached save previews after a negative membership confirmation', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\n## Why\n\nSaved known text.\n',
+      tasks: '- [x] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const warm = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    await (await warm).json()
+    const token = encodeURIComponent('openspec/changes/add-auth/proposal.md@v2')
+    const saveList = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token}`,
+    )
+    expect(children).toHaveLength(2)
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1&version=0&observe=${token}`,
+    )
+    expect(fast.status).toBe(200)
+    const fastBody = (await fast.json()) as { change: { artifacts: { proposal: string | null } } }
+    expect(fastBody.change.artifacts.proposal).toContain('Saved known text.')
+    expect(children).toHaveLength(2)
+    const bodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s2&name=add-auth&part=bodies&fresh=1&version=1&observe=${token}`,
+    )
+    expect(bodies.status).toBe(200)
+    expect(children).toHaveLength(2)
+
+    // The replacement CLI list is empty at version 1: the previews above were
+    // only provisional and must not satisfy later ordinary requests.
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    expect((await (await saveList).json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    const progress = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s2&name=add-auth&part=progress&fresh=1&version=1&observe=${token}`,
+    )
+    expect(progress.status).toBe(400)
+    for (const query of [
+      '?session=s2&name=add-auth&fast=1&artifact=proposal',
+      '?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1',
+      '?session=s2&name=add-auth&part=bodies',
+    ]) {
+      const refused = await harness.request(CHANGE_DETAIL_ROUTE, query)
+      expect(refused.status).toBe(400)
+      await expect(refused.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+    }
+    expect(children).toHaveLength(2)
+  })
+
+  it('advances for a new file version in a batch token and ignores a later duplicate of it', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const rowsJson = (completed: number): string =>
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: completed, totalTasks: 2, status: 'in-progress' },
+      ])
+    const tokenA = 'openspec/changes/add-auth/proposal.md@v2'
+    const tokenB = 'openspec/changes/add-auth/tasks.md@v2'
+    const saveA = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&observe=${encodeURIComponent(tokenA)}`,
+    )
+    expect(children).toHaveLength(1)
+    // The second session reports A+B while A's CLI read is still pending. B is
+    // a new file version that read cannot cover, so it advances to version 2.
+    const batch = harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&active=1&fresh=1&observe=${encodeURIComponent(`${tokenA}\n${tokenB}`)}`,
+    )
+    expect(children).toHaveLength(2)
+    // A later standalone B notification is now a duplicate of the applied batch.
+    const saveB = harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&active=1&fresh=1&observe=${encodeURIComponent(tokenB)}`,
+    )
+    expect(children).toHaveLength(2)
+    complete(children[1] as FakeChild, 0, rowsJson(2))
+    complete(children[0] as FakeChild, 0, rowsJson(1))
+    for (const pending of [saveA, batch, saveB]) {
+      const response = await pending
+      const body = (await response.json()) as {
+        version: number
+        changes: Array<{ completedTasks: number }>
+      }
+      expect(body.version).toBe(2)
+      expect(body.changes[0]?.completedTasks).toBe(2)
+    }
+    expect(
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
+    ).toHaveLength(2)
+  })
+})

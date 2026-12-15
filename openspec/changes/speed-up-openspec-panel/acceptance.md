@@ -288,8 +288,8 @@ plugin-openspec lane:
   needed by the same save carry the observation token on their part requests.
 - **`WorkspaceReads` hardening:** retain last-confirmed values only for membership
   reads (`rows`/`activeRows`), bound recent observation tokens and applied
-  `path@version` parts (late duplicate A/B/A, reordered duplicates and a view's
-  super-set batch join current work), join the current version on obsolete errors,
+  `path@version` parts (late duplicate A/B/A and reordered repeats of already
+  applied versions join current work; a batch with a new version advances), join the current version on obsolete errors,
   retry stale reads with the normal current-version path (no forced extra CLI),
   and never return a result from a replaced/evicted workspace state.
 - **Client behavior:** detail/capability watches wait for CLI-confirmed names;
@@ -346,3 +346,36 @@ Post-fix checks (all on the lane worktree):
 `2.8` remains open for the cold p95 miss/quiet re-measurement or owner decision;
 `3.7` integration and the full gate remain with the lead residual. No live/desktop
 profile was modified.
+
+## Fresh section1 follow-up (2026-12-15)
+
+Fixed the two follow-up findings on top of `56faf3549`:
+
+- **P0 provisional cache bypass:** save-triggered `fast` and named-part responses that
+  use last-confirmed membership are now executed through a non-retained preview path;
+  their results never enter the shared route cache. Ordinary fast/named-part requests
+  validate current family membership before any retained part is returned, so after
+  the replacement CLI returns an empty list and progress confirms `400`, repeated
+  fast/bodies requests without `observe` also return `400` and never the old proposal
+  text.
+- **P1 new file version in a batch token:** removed the super-set-is-same-batch
+  shortcut. A token advances when any `path@version` part has not been applied, even
+  if it also repeats older versions. A token whose parts are all already applied
+  (a duplicate/reordered repeat) still joins without advancing. Sequence A, A+B, B:
+  A → version 1/CLI 1; A+B with new B → version 2/CLI 2; later standalone B → joins
+  version 2 without a third CLI; both old and new responses/cache return the final
+  version 2 count 2.
+
+Red evidence on pre-fix `src/` from `56faf3549` with both new tests kept
+(`change-detail.test.ts -t "section1 fresh findings"`): **2 of 2 failed** — stale
+preview returned `200` instead of `400` (P0), and the A+B batch spawned only 1 CLI
+instead of 2 (P1). Post-fix the same two pass.
+
+Post-fix checks: `pnpm exec vitest run packages/plugin-openspec/test` — 9 files,
+**451 tests passed**, exit 0; `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit`
+— exit 0; Biome check on touched Host/test files — exit 0; `pnpm build` — exit 0
+(29 packages, 10 client bundles); `pnpm gen` — exit 0 (1002 files, 970 vendored
+files; generated changes limited to the OpenSpec plugin and its vendored copy);
+`pnpm gen:check` — exit 0 (1002 generated files match); `pnpm validate:repo` — exit
+0 (2414 files scanned, no problems); `pnpm exec biome check docs/plugins.md` — exit
+0. No full gate or workflows review was run; `2.8` and `3.7` remain with lead/owner.
