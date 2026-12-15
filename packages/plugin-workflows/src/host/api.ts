@@ -2,6 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { type Definition, loadShippedDefinitions } from './definitions.js'
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js'
+import { type ExecutionProjection, unavailableExecutionProjection } from './execution/projection.js'
 import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
@@ -112,6 +113,13 @@ export interface WorkflowApiServices {
   ) => Promise<ReviewFeed>
   /** Stop one admitted live review run of the workspace; false when it is not live. */
   readonly cancelReviewFor?: (workspace: string, session: string, runId: string) => Promise<boolean>
+  /**
+   * Read-only continuous execution projection for one workspace. The provider
+   * only reads registry/observations; it never starts work or mutates state.
+   */
+  readonly executionStatusFor?: (
+    workspace: string,
+  ) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -408,10 +416,15 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       const definition = url.searchParams.get('definition')
       const order = url.searchParams.get('order')
       const run = url.searchParams.get('run')
+      const executionLookup =
+        services.executionStatusFor === undefined
+          ? undefined
+          : () => services.executionStatusFor?.(resolved.workspace)
       let runs: RunView[] = await sessionRuns(
         resolved.workspace,
         resolved.session,
         services.readAuthenticatedRun,
+        executionLookup,
       )
       if (source !== null && source !== '') runs = runs.filter((entry) => entry.source === source)
       if (definition !== null && definition !== '') {
@@ -688,11 +701,21 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       const matched = await sessionHasMatched(services, resolved.workspace, resolved.session)
       const lastEventAt = services.lastEventAtFor?.(resolved.session)
       const { lastEventAt: _workspaceLastEvent, ...snapshot } = health.snapshot()
+      let execution: ExecutionProjection | undefined
+      if (services.executionStatusFor !== undefined) {
+        try {
+          execution = await services.executionStatusFor(resolved.workspace)
+        } catch {
+          // An unreadable execution source is an explicit unknown, never a raw error leak.
+          execution = unavailableExecutionProjection(Date.now())
+        }
+      }
       return json(200, {
         session: resolved.session,
         state: health.stateFor(matched, true),
         ...snapshot,
         ...(lastEventAt === undefined ? {} : { lastEventAt }),
+        ...(execution === undefined ? {} : { execution }),
       })
     }),
     route(

@@ -1,5 +1,7 @@
 import type { Definition, Step } from './definitions.js';
 import type { EvidenceCheck, EvidenceContext } from './evidence.js';
+import type { CompletionBoundary, ExecutionChild, ExecutionLane } from './execution/contracts.js';
+import { type ManagedCheckpointGateContext } from './parity.js';
 import type { WorkflowReceipt } from './receipts.js';
 import { type WorkflowRun } from './runs.js';
 import { type SteerTarget } from './steer.js';
@@ -204,6 +206,8 @@ export declare function recognizeFileWrite(exec: {
     readonly name: string;
     readonly arguments?: unknown;
 }): FileWriteIntent | undefined;
+/** Normalize a model path into a workspace-relative slash path, or refuse it. */
+export declare function workspaceRelativePath(workspace: string, path: string): string | undefined;
 export interface AuthorizationWriteInput {
     readonly workspace: string;
     readonly exec: {
@@ -286,6 +290,8 @@ export declare function evaluateProgressParity(input: ProgressParityInput): Pari
 /** Parity-facing lane decision shared with the engine-owned gate. */
 export interface LaneParityInput {
     readonly plan: string;
+    /** The change whose plan is evaluated; managed plan identities bind change#n. */
+    readonly change?: string;
     /** The lead worktree root the mixed path forms resolve against. */
     readonly workspace?: string;
     readonly ticked: readonly string[];
@@ -298,6 +304,14 @@ export interface LaneParityInput {
     readonly blocked?: readonly string[];
     /** Middle lanes a serial note with a shared `resource:` decided. */
     readonly serial?: readonly string[];
+    /** Host-authenticated managed execution snapshot; absent preserves ordinary behavior. */
+    readonly managed?: ManagedLaneGateContext;
+}
+/** Managed plan-gate context: the shared snapshot plus exact child partitions. */
+export interface ManagedLaneGateContext extends ManagedCheckpointGateContext {
+    readonly children?: readonly ExecutionChild[];
+    readonly lanes?: readonly ExecutionLane[];
+    readonly blockedLaneIds?: readonly string[];
 }
 /** One lane the lane gate reports, with its owned paths and plan position. */
 export interface LaneParityLane {
@@ -329,3 +343,54 @@ export declare function evaluateLaneParity(input: LaneParityInput): ParityGateDe
     readonly lanes?: readonly LaneParityLane[];
     readonly overlap?: LaneOverlap;
 };
+/**
+ * Independent managed outcome completion guard (D12). It is separate from the
+ * task-review involvement guard and applies from accepted intake through final
+ * evidence, including standalone outcomes with no task-review definition.
+ */
+export type ManagedCompletionObligationKind = 'outcome' | 'task' | 'planning' | 'assessment' | 'assignment' | 'recovery' | 'correction' | 'handoff' | 'decision' | 'capacity_wait' | 'review' | 'verification' | 'synchronization' | 'archive' | 'integration' | 'authorization' | 'goal' | 'other';
+export interface ManagedCompletionObligation {
+    readonly id: string;
+    readonly kind: ManagedCompletionObligationKind;
+    readonly state: string;
+    readonly evidence?: string;
+    /** Whether this obligation applies; omitted means applicable unless boundary-limited. */
+    readonly required?: boolean;
+    /** The obligation's evidence is current at the checked revision; false is stale. */
+    readonly current?: boolean;
+    readonly verified?: boolean;
+}
+export interface ManagedCompletionInput {
+    /** True for linked authorized work, false for unrelated work/goals, unknown when unreadable. */
+    readonly linked: boolean | 'unknown';
+    readonly unreadable?: readonly string[];
+    readonly authorization?: {
+        readonly current: boolean;
+        readonly generation?: number;
+        readonly expectedGeneration?: number;
+        readonly ownerAuthorized?: boolean;
+    };
+    readonly goal?: {
+        readonly linked: boolean;
+        readonly matches?: boolean;
+        readonly epochCurrent?: boolean;
+    };
+    readonly execution?: {
+        readonly state?: string;
+        readonly scopeRevision?: number;
+        readonly scopeRevisionCurrent?: number;
+        readonly canceled?: boolean;
+    };
+    readonly completion?: CompletionBoundary;
+    readonly obligations: readonly ManagedCompletionObligation[];
+    /** Verified empty remainder may complete with no outstanding obligation rows. */
+    readonly emptyRemainderVerified?: boolean;
+}
+export interface ManagedCompletionDecision {
+    readonly ok: boolean;
+    readonly gaps: readonly string[];
+    readonly text?: string;
+}
+/** Evaluate the complete linked outcome before a done checkpoint, completion or goal fix. */
+export declare function evaluateManagedCompletion(input: ManagedCompletionInput): ManagedCompletionDecision;
+export declare function managedCompletionRefusal(input: ManagedCompletionInput): string | undefined;

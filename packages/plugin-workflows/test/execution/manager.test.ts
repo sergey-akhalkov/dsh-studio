@@ -1,0 +1,611 @@
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
+import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
+import type { ScopeResolver } from '../../src/host/execution/scope.ts'
+import { HostAuth } from '../../src/host/host-auth.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+function resolver(): ScopeResolver {
+  return {
+    activeChanges: () => ['alpha'],
+    readChange: () => ({
+      tasks: [
+        { id: 'task-1', text: 'Alpha one' },
+        { id: 'task-2', text: 'Alpha two' },
+      ],
+      paths: ['packages/alpha/'],
+    }),
+  }
+}
+
+const CONFIG = { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 } as const
+const AUTH = HostAuth.fromKey('a'.repeat(64))
+const STATE_DOMAIN = 'workflows/execution-state/v1'
+
+async function workspace(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-execution-manager-'))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  return dir
+}
+
+const runGit = promisify(execFile)
+
+async function gitWorkspace(): Promise<string> {
+  const dir = await workspace()
+  await runGit('git', ['init'], { cwd: dir })
+  await runGit('git', ['config', 'user.email', 'test@example.test'], { cwd: dir })
+  await runGit('git', ['config', 'user.name', 'Test'], { cwd: dir })
+  await writeFile(join(dir, 'README.md'), 'execution fixture\n', 'utf8')
+  await runGit('git', ['add', 'README.md'], { cwd: dir })
+  await runGit('git', ['commit', '-m', 'fixture'], { cwd: dir })
+  return dir
+}
+
+function fakeRuntime() {
+  let sequence = 0
+  const starts: Array<{ childId: string; runId: string; prompt: string }> = []
+  const resident = new Map<string, Record<string, unknown>>()
+  const runtime = {
+    manager: { resident, materializations: new Set<unknown>() },
+    config: { maxActiveSubagents: { get: () => 8 } },
+    getProvider: () => ({ name: 'spawn' }),
+    async startActivation(spec: { parent: { id: string }; prompt: Array<{ text?: string }> }) {
+      sequence += 1
+      const childId = `child-${String(sequence)}`
+      const runId = `run-${String(sequence)}`
+      const prompt = spec.prompt.map((block) => block.text ?? '').join('\n')
+      starts.push({ childId, runId, prompt })
+      resident.set(childId, {
+        childId,
+        runId,
+        provider: 'spawn',
+        root: { id: spec.parent.id },
+        accepted: true,
+        kind: 'local',
+      })
+      return {
+        childId,
+        messageId: `message-${String(sequence)}`,
+        result: Promise.resolve({ stopReason: 'completed' }),
+        dispose: async () => {
+          resident.delete(childId)
+        },
+      }
+    },
+  }
+  return { runtime, starts, resident }
+}
+
+describe('continuous execution manager adapter', () => {
+  it('persists authenticated intake and restores it for another manager instance', async () => {
+    const dir = await workspace()
+    const first = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => first.dispose())
+    const intake = await first.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const caller = { sessionId: 'session-owner', workspace: dir, repositoryId: dir }
+    const status = await first.status(caller, { executionId: intake.executionId })
+    expect(status.ok).toBe(true)
+    const projection = await first.projection(dir)
+    expect(
+      projection.executions.items.some((item) => item.executionId === intake.executionId),
+    ).toBe(true)
+    const refusal = await first.completionRefusal({
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-1',
+      outcome: 'done',
+      arguments: { outcome: 'done', next: 'finish' },
+      legacyAutomation: false,
+    })
+    expect(refusal).toContain('managed completion refused')
+    await first.dispose()
+
+    const second = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => second.dispose())
+    const restored = await second.status(caller, { executionId: intake.executionId })
+    expect(restored.ok).toBe(true)
+    if (!restored.ok) return
+    expect(restored.state).toBe('planning')
+    expect(restored.outcomes.map((outcome) => outcome.id)).toEqual(['alpha'])
+  })
+
+  it('refuses to restore a tampered persisted state', async () => {
+    const dir = await workspace()
+    const first = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => first.dispose())
+    const intake = await first.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    await first.dispose()
+    const { readFile, writeFile } = await import('node:fs/promises')
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const stored = JSON.parse(await readFile(file, 'utf8')) as { state: { generation: number } }
+    stored.state.generation += 1
+    await writeFile(file, JSON.stringify(stored), 'utf8')
+
+    const second = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => second.dispose())
+    const restored = await second.status(
+      { sessionId: 'session-owner', workspace: dir, repositoryId: dir },
+      { executionId: intake.executionId },
+    )
+    expect(restored.ok).toBe(false)
+    if (!restored.ok) expect(restored.error.code).toBe('CAPABILITY_UNAVAILABLE')
+  })
+
+  it('keeps a signed stop when another instance reads and registers work', async () => {
+    const dir = await workspace()
+    const first = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      now: () => 1_000,
+    })
+    const second = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      now: () => 2_000,
+    })
+    cleanups.push(
+      () => first.dispose(),
+      () => second.dispose(),
+    )
+    const caller = { sessionId: 'session-alpha', workspace: dir, repositoryId: dir }
+    const alpha = await first.recordOwnerEvent({
+      eventId: 'event-alpha',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-alpha',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(alpha.status).toBe('authorized')
+    if (alpha.status !== 'authorized') return
+    const beforeRead = await readFile(
+      join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json'),
+      'utf8',
+    )
+    const readProjection = await second.projection(dir, 1_500)
+    expect(readProjection.availability).toBe('available')
+    expect(
+      await readFile(join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json'), 'utf8'),
+    ).toBe(beforeRead)
+    const stopped = await first.stop(caller, { executionId: alpha.executionId })
+    expect(stopped.ok).toBe(true)
+    const beta = await second.recordOwnerEvent({
+      eventId: 'event-beta',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-beta',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['beta'] },
+    })
+    expect(beta.status).toBe('authorized')
+    await first.dispose()
+    await second.dispose()
+
+    const third = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => third.dispose())
+    const restoredAlpha = await third.status(caller, { executionId: alpha.executionId })
+    expect(restoredAlpha.ok).toBe(true)
+    if (!restoredAlpha.ok) return
+    expect(restoredAlpha.state).toBe('stopped')
+    expect(restoredAlpha.cancellationGeneration).toBe(1)
+    if (beta.status === 'authorized') {
+      const restoredBeta = await third.status(
+        { sessionId: 'session-beta', workspace: dir, repositoryId: dir },
+        { executionId: beta.executionId },
+      )
+      expect(restoredBeta.ok).toBe(true)
+    }
+    const stored = JSON.parse(beforeRead) as { state: { stopped: Record<string, unknown> } }
+    expect(Object.keys(stored.state.stopped)).toEqual([])
+    const after = JSON.parse(
+      await readFile(join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json'), 'utf8'),
+    ) as { state: { stopped: Record<string, unknown>; executions: Record<string, unknown> } }
+    expect(Object.keys(after.state.stopped)).toEqual([alpha.executionId])
+    expect(Object.keys(after.state.executions).length).toBe(2)
+  })
+
+  it('refuses an unsafe stop when HostAuth is unavailable and preserves signed state', async () => {
+    const dir = await workspace()
+    const first = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => first.dispose())
+    const caller = { sessionId: 'session-owner', workspace: dir, repositoryId: dir }
+    const alpha = await first.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(alpha.status).toBe('authorized')
+    if (alpha.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const before = await readFile(file, 'utf8')
+    const unavailable = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => undefined,
+    })
+    cleanups.push(() => unavailable.dispose())
+    const refused = await unavailable.stop(caller, { executionId: alpha.executionId })
+    expect(refused.ok).toBe(false)
+    if (!refused.ok) expect(refused.error.code).toBe('CAPABILITY_UNAVAILABLE')
+    expect(await readFile(file, 'utf8')).toBe(before)
+    const projection = await unavailable.projection(dir)
+    expect(projection.availability).toBe('unavailable')
+    await unavailable.dispose()
+    const restored = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => restored.dispose())
+    expect((await restored.stop(caller, { executionId: alpha.executionId })).ok).toBe(true)
+    await restored.dispose()
+    const disabled = createContinuousExecutionManager({
+      config: { ...CONFIG, enabled: false },
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => disabled.dispose())
+    const persisted = await disabled.status(caller, { executionId: alpha.executionId })
+    expect(persisted.ok).toBe(true)
+    if (persisted.ok) expect(persisted.state).toBe('stopped')
+  })
+
+  it('reads an absent registry without creating workspace state', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const projection = await manager.projection(dir, 123)
+    expect(projection.availability).toBe('available')
+    expect(projection.generatedAt).toBe(123)
+    expect(projection.executions.total).toBe(0)
+    await expect(
+      readFile(join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json'), 'utf8'),
+    ).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('maps completion obligations per unit, task, assessment and boundary', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+      completion: 'integrate',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const request = {
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-1',
+      outcome: 'done' as const,
+      arguments: { outcome: 'done', next: 'finish' },
+      legacyAutomation: false,
+    }
+    expect(await manager.completionRefusal(request)).toContain('managed completion refused')
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          {
+            state: string
+            assessmentsDue: unknown[]
+            lanes: Array<{ id: string; state: string }>
+          }
+        >
+      }
+      signature: string
+    }
+    const execution = envelope.state.executions[intake.executionId]
+    expect(execution).toBeDefined()
+    if (execution === undefined) return
+    execution.state = 'running'
+    execution.lanes = execution.lanes.map((lane) => ({
+      ...lane,
+      state: lane.id.startsWith('alpha') ? 'completed' : 'planned',
+    }))
+    const writeEnvelope = async (): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    await writeEnvelope()
+    const pendingAssessment = await manager.completionRefusal(request)
+    expect(pendingAssessment).toContain('assessment')
+    execution.assessmentsDue = []
+    await writeEnvelope()
+    const incompleteBeta = await manager.completionRefusal(request)
+    expect(incompleteBeta).toContain('managed completion refused')
+    expect(incompleteBeta).toContain('beta')
+    const context = await manager.checkpointContext(dir, 'session-owner', 5_000)
+    expect(context?.snapshot?.executionId).toBe(intake.executionId)
+    expect(context?.currentFingerprints).toBeDefined()
+    const prepared = await manager.prepareCheckpoint({
+      ...request,
+      outcome: 'continue',
+      now: 5_000,
+    })
+    expect(prepared?.coverage).toBeDefined()
+    expect(prepared?.pending?.queuedLaneIds).toEqual([])
+    delete envelope.state.executions[intake.executionId]
+    await writeEnvelope()
+    const authorizationOnly = await manager.completionRefusal(request)
+    expect(authorizationOnly).toContain('managed completion refused')
+  })
+
+  it('records bottleneck assessment and measurement on mandatory milestones', async () => {
+    const dir = await workspace()
+    const metrics = new ExecutionMetrics()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      metrics,
+      assessmentRoute: { provider: 'spawn', model: 'deepseek-flash', available: true },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    await manager.recordSessionMilestone(dir, 'session-owner', 'turn_close', 5_000)
+    const snapshot = metrics.snapshot()
+    expect(snapshot.assessments.attempts).toBeGreaterThan(0)
+    expect(snapshot.assessments.unknownUsageAssessments).toBeGreaterThan(0)
+    const stored = JSON.parse(
+      await readFile(join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json'), 'utf8'),
+    ) as {
+      state: {
+        bottlenecks: Record<string, Array<{ cause: string }>>
+        executions: Record<string, { bottleneckIds: string[] }>
+      }
+    }
+    const bottlenecks = stored.state.bottlenecks[intake.executionId] ?? []
+    expect(bottlenecks.some((entry) => entry.cause.includes('alpha'))).toBe(true)
+    expect(stored.state.executions[intake.executionId]?.bottleneckIds.length).toBeGreaterThan(0)
+  })
+
+  it('emits remedy lineage only from mapped Host observation sequences', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          { state: string; lanes: Array<{ id: string; fingerprint: string; state: string }> }
+        >
+        assignments: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const execution = envelope.state.executions[intake.executionId]
+    const lane = execution?.lanes.find((entry) => entry.id.startsWith('alpha'))
+    expect(execution).toBeDefined()
+    expect(lane).toBeDefined()
+    if (execution === undefined || lane === undefined) return
+    execution.state = 'running'
+    lane.state = 'running'
+    envelope.state.assignments['assignment-1'] = {
+      assignmentId: 'assignment-1',
+      executionId: intake.executionId,
+      laneId: lane.id,
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      root: dir,
+      fingerprint: lane.fingerprint,
+      tag: `lane-tag: ${lane.id}`,
+      generation: 1,
+      startedAt: 1_000,
+      confirmedAt: 1_001,
+      metadata: { checkpointId: 'checkpoint-1-abcdefgh', originTurn: 1 },
+    }
+    const writeEnvelope = async (): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    await writeEnvelope()
+    await manager.recordHostObservation(dir, 'session-owner', 'call-10', 10, {
+      kind: 'checkpoint',
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-11', 11, {
+      kind: 'worker_start',
+      arguments: { description: `lane-tag: ${lane.id}` },
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-12', 12, {
+      kind: 'checkpoint',
+    })
+    const prepared = await manager.prepareCheckpoint({
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-12',
+      outcome: 'continue',
+      arguments: {
+        bottleneck: {
+          id: 'bottleneck-1',
+          action: 'worker_start',
+          blockingLanes: [lane.id],
+        },
+      },
+      previousRecord: {
+        callId: 'call-10',
+        managedDigest: 'a'.repeat(64),
+        managedDeferral: {
+          version: 1,
+          checkpointId: 'checkpoint-1-abcdefgh',
+          callId: 'call-10',
+          bottleneckId: 'bottleneck-1',
+          action: 'worker_start',
+          laneId: lane.id,
+          targetFingerprint: lane.fingerprint,
+        },
+      },
+      legacyAutomation: false,
+      now: 5_000,
+    })
+    expect(prepared?.remedyLineage).toMatchObject({
+      originalCallId: 'call-10',
+      originalSequence: 10,
+      originalDigest: 'a'.repeat(64),
+      confirmedAttemptId: 'assignment-1',
+      confirmedStartSequence: 11,
+      laneId: lane.id,
+    })
+  })
+
+  it('starts real scheduler assignments for registered work and records capacity waits', async () => {
+    const dir = await gitWorkspace()
+    const changes = Array.from({ length: 8 }, (_, index) => `change-${String(index + 1)}`)
+    const fake = fakeRuntime()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: {
+        activeChanges: () => changes,
+        readChange: (_workspace, change) => ({
+          tasks: [{ id: `${change}-task`, text: `Task ${change}` }],
+          paths: [`packages/${change}/`],
+        }),
+      },
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => fake.runtime as never,
+        agent: () =>
+          ({
+            id: 'session-owner',
+            session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
+          }) as never,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const stored = JSON.parse(
+      await readFile(join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json'), 'utf8'),
+    ) as {
+      state: {
+        assignments: Record<string, { laneId: string; attemptState: string }>
+        waits: Record<string, unknown>
+      }
+    }
+    const assignments = Object.values(stored.state.assignments)
+    expect(assignments.length).toBe(6)
+    expect(Object.keys(stored.state.waits).length).toBe(2)
+    expect(fake.starts.length).toBe(6)
+    expect(assignments.every((attempt) => attempt.attemptState === 'accepted')).toBe(true)
+  }, 60_000)
+})

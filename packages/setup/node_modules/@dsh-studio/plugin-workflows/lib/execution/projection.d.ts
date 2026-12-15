@@ -1,0 +1,484 @@
+import type { AssessmentTrigger, AssignmentAttempt, CapacityWait, CoverageReference, ExecutionLane, ExecutionRegistryState, ExecutionState, ExecutionSummary, LaneMode, LaneState } from './contracts.js';
+/**
+ * Read-only projection of the continuous execution registry. The projection
+ * is a pure function: it never writes registry state, starts a worker, or
+ * schedules an assessment. Foreign workspaces contribute aggregate pressure
+ * only and every rendered string is redacted and bounded.
+ */
+export declare const EXECUTION_PROJECTION_LIMITS: {
+    readonly executions: 20;
+    readonly outcomes: 50;
+    readonly units: 100;
+    readonly lanes: 200;
+    readonly triggers: 100;
+    readonly assessments: 20;
+    readonly partitions: 100;
+    readonly constraints: 50;
+    readonly bottlenecks: 100;
+    readonly waits: 100;
+    readonly obligations: 100;
+    readonly decisions: 50;
+    readonly reviews: 100;
+    readonly integration: 50;
+    readonly stringList: 100;
+    readonly text: 240;
+    readonly identity: 120;
+};
+export interface ProjectedList<T> {
+    readonly items: readonly T[];
+    readonly total: number;
+    readonly truncated: boolean;
+}
+export interface ExecutionOutcomeView {
+    readonly id: string;
+    readonly description: string;
+}
+export interface ExecutionUnitView {
+    readonly id: string;
+    readonly change?: string;
+    readonly tasks: readonly string[];
+    readonly paths: readonly string[];
+}
+export interface OutcomeCoverageView {
+    readonly id: string;
+    readonly description: string;
+    readonly laneIds: ProjectedList<string>;
+    readonly assessed: boolean;
+}
+export interface UnitCoverageView {
+    readonly id: string;
+    readonly change?: string;
+    readonly tasks: readonly string[];
+    readonly paths: readonly string[];
+    readonly laneIds: ProjectedList<string>;
+    readonly coveredTasks: ProjectedList<string>;
+    readonly uncoveredTasks: ProjectedList<string>;
+    readonly state: 'covered' | 'partial' | 'uncovered';
+    readonly assessed: boolean;
+}
+export interface ScopeCoverageView {
+    readonly status: 'complete' | 'partial' | 'unknown';
+    readonly outcomes: ProjectedList<OutcomeCoverageView>;
+    readonly units: ProjectedList<UnitCoverageView>;
+    readonly counts: {
+        readonly outcomes: number;
+        readonly units: number;
+        readonly tasks: number;
+        readonly coveredTasks: number;
+        readonly uncoveredTasks: number;
+        readonly coveredObligations: number;
+        readonly uncoveredObligations: number;
+    };
+    readonly coveredObligations: readonly string[];
+    readonly uncoveredObligations: readonly string[];
+    readonly lastValidatedAssessmentId?: string;
+    readonly lastValidatedAt?: number;
+    readonly missing: readonly string[];
+}
+export interface LaneAssignmentView {
+    readonly method: 'fresh_activation' | 'resident_continuation' | 'cold_resume' | 'unassigned';
+    readonly kind?: AssignmentAttempt['kind'];
+    readonly state?: AssignmentAttempt['attemptState'];
+    readonly confirmed: boolean;
+    readonly tag?: string;
+    readonly root?: string;
+    readonly childId?: string;
+    readonly runId?: string;
+    readonly failure?: string;
+}
+export interface LaneChildView {
+    readonly childId: string;
+    readonly parentPlanKey: string;
+    readonly partitionRevision: number;
+    readonly taskIds: readonly string[];
+    readonly deliverableSubsets: readonly string[];
+    readonly paths: readonly string[];
+    readonly mode: LaneMode;
+    readonly fingerprint?: string;
+}
+export interface LaneView {
+    readonly id: string;
+    readonly unitId: string;
+    readonly kind: ExecutionLane['kind'];
+    readonly state: LaneState;
+    readonly mode: LaneMode;
+    readonly owner?: string;
+    readonly taskCoverage: readonly string[];
+    readonly paths: readonly string[];
+    readonly dependencies: readonly string[];
+    readonly worktree?: string;
+    readonly branch?: string;
+    readonly baseRevision?: string;
+    readonly child?: LaneChildView;
+    readonly assignment: LaneAssignmentView;
+}
+export interface CapacityWaitView {
+    readonly laneId: string;
+    readonly requiredResource: CapacityWait['requiredResource'];
+    readonly effectiveLimit: number;
+    readonly firstWaitingAt: number;
+    readonly waitedMs: number | null;
+    readonly releaseCondition?: string;
+    readonly queuePosition: number;
+    readonly occupyingReservationCount: number;
+    readonly foreignReservationCount: number;
+    readonly occupyingReservationIds: readonly string[];
+}
+export interface LimitingDependencyView {
+    readonly laneId: string;
+    readonly dependency: string;
+    readonly state: 'pending' | 'unknown' | 'satisfied';
+    readonly dependencyLaneState?: LaneState;
+    readonly reason?: string;
+    readonly releaseCondition?: string;
+}
+export interface ConstraintView {
+    readonly obligationId: string;
+    readonly reason: string;
+    readonly releaseCondition: string;
+}
+export interface PartitionView {
+    readonly childId: string;
+    readonly parentPlanKey: string;
+    readonly partitionRevision: number;
+    readonly taskIds: readonly string[];
+    readonly deliverableSubsets: readonly string[];
+    readonly paths: readonly string[];
+    readonly mode: LaneMode;
+    readonly status: 'proposed' | 'accepted' | 'queued' | 'active' | 'completed' | 'rejected';
+    readonly laneId?: string;
+    readonly laneState?: LaneState;
+}
+export interface RemedyView {
+    readonly attempted: readonly string[];
+    readonly expectedReleaseCondition: string;
+    readonly observedOutcome?: string;
+    readonly status: 'pending' | 'observed';
+}
+export interface BottleneckView {
+    readonly id: string;
+    readonly cause: string;
+    readonly affectedLanes: readonly string[];
+    readonly firstObservedAt: number | null;
+    readonly lastProgressAt?: number;
+    readonly ageMs: number | null;
+    readonly owner: string;
+    readonly remedies: RemedyView;
+    readonly nextReviewAt: number | null;
+    readonly reviewOverdue: boolean;
+}
+export interface AssessmentView {
+    readonly assessmentId: string;
+    readonly triggerIds: readonly string[];
+    readonly scopeRevision: number;
+    readonly inputDigest?: string;
+    readonly coveredObligations: readonly string[];
+    readonly coveredObligationCount: number;
+    readonly uncoveredObligations: readonly string[];
+    readonly uncoveredObligationCount: number;
+    readonly proposedPartitions: ProjectedList<PartitionView>;
+    readonly retainedConstraints: ProjectedList<ConstraintView>;
+    readonly alternatives: readonly string[];
+    readonly actions: readonly string[];
+    readonly releaseConditions: readonly string[];
+    readonly nextReviewAt: number | null;
+    readonly suspension?: 'owner_decision' | 'external_wait';
+}
+export interface AssessmentRouteView {
+    readonly provider: string | null;
+    readonly model: string | null;
+    readonly reasoningEffort: string | null;
+    readonly status: 'available' | 'unavailable' | 'unknown';
+    readonly reason?: string;
+    readonly recovery?: string;
+}
+export interface UsageCauseView {
+    readonly runs: number | null;
+    readonly inputTokens: number | null;
+    readonly outputTokens: number | null;
+    readonly unknownUsage: boolean;
+}
+export interface AssessmentUsageView {
+    readonly timer: UsageCauseView;
+    readonly events: UsageCauseView;
+    readonly unknownUsage: boolean;
+}
+export interface AssessmentTimerView {
+    readonly state: 'armed' | 'suspended' | 'disarmed';
+    readonly intervalSeconds: number | null;
+    readonly nextAssessmentAt: number | null;
+    readonly deadlineKnown: boolean;
+    readonly overdue: boolean;
+    readonly reason?: 'owner_decision' | 'external_wait';
+    readonly releaseCondition?: string;
+}
+export interface TriggerFreshnessView {
+    readonly triggerId: string;
+    readonly kind: AssessmentTrigger['kind'];
+    readonly observedAt: number | null;
+    readonly scopeRevision: number;
+    readonly ageMs: number | null;
+    readonly dueAt: number | null;
+    readonly status: 'pending' | 'validated' | 'overdue';
+    readonly coveredByAssessmentId?: string;
+    readonly overdue: boolean;
+}
+export interface ExecutionAssessmentsView {
+    readonly status: 'pending' | 'validated' | 'overdue' | 'unavailable';
+    readonly timer: AssessmentTimerView;
+    readonly route: AssessmentRouteView;
+    readonly usage: AssessmentUsageView;
+    readonly triggers: ProjectedList<TriggerFreshnessView>;
+    readonly history: ProjectedList<AssessmentView>;
+    readonly lastAssessment?: AssessmentView;
+    readonly lastValidatedAssessmentId?: string;
+    readonly lastValidatedAt?: number;
+    readonly oldestUncoveredAt?: number;
+    readonly oldestUncoveredAgeMs?: number;
+    readonly overdueByMs?: number;
+    readonly gaps: {
+        readonly covered: number;
+        readonly uncovered: number;
+        readonly uncoveredObligations: readonly string[];
+        readonly missing: readonly string[];
+    };
+}
+export interface LeadObligationView {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly kind?: string;
+    readonly action: string;
+    readonly state: 'pending' | 'delivered' | 'completed' | 'blocked' | 'unknown';
+    readonly reason?: string;
+    readonly dueAt?: number;
+    readonly overdue: boolean;
+    readonly recheckAt?: number;
+    readonly recheckCondition?: string;
+    readonly continuationAvailable: boolean | null;
+    readonly continuationReason?: string;
+}
+export interface PendingDecisionView {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly question: string;
+    readonly reason?: string;
+    readonly requestedAt?: number;
+    readonly ageMs: number | null;
+    readonly releaseCondition?: string;
+    readonly overdue: boolean;
+}
+export interface ReviewStageView {
+    readonly unitId: string;
+    readonly executionId?: string;
+    readonly reviewId?: string;
+    readonly stage: 'eligible' | 'admitted' | 'provider_attempt' | 'activated' | 'settled' | 'unknown';
+    readonly admission: {
+        readonly status: 'waiting' | 'admitted' | 'unknown';
+        readonly at?: number;
+        readonly latencyMs?: number;
+    };
+    readonly runtimeActivation: {
+        readonly status: 'not_started' | 'attempted' | 'waiting' | 'activated' | 'rejected' | 'unknown';
+        readonly at?: number;
+        readonly latencyMs?: number;
+        readonly reason?: string;
+    };
+    readonly waitingForRuntime: boolean;
+    readonly providerAttempted: boolean;
+    readonly retries: number | null;
+    readonly verdict?: string;
+}
+export interface IntegrationActivityView {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly unitId?: string;
+    readonly target?: string;
+    readonly state: 'waiting' | 'in_progress' | 'completed' | 'blocked' | 'unknown';
+    readonly receivedAt?: number;
+    readonly startedAt?: number;
+    readonly completedAt?: number;
+    readonly reason?: string;
+}
+export interface ExecutionView {
+    readonly executionId: string;
+    readonly rootSessionId: string;
+    readonly startedAt?: number;
+    readonly endedAt?: number;
+    readonly state: ExecutionState;
+    readonly completion: ExecutionSummary['completion'];
+    readonly parallel: boolean;
+    readonly scopeRevision: number;
+    readonly generation: number;
+    readonly cancellationGeneration: number;
+    readonly writingLimit: number;
+    readonly maxWriteLanes: number;
+    readonly outcomes: ProjectedList<ExecutionOutcomeView>;
+    readonly units: ProjectedList<ExecutionUnitView>;
+    readonly coverage: ScopeCoverageView;
+    readonly lanes: ProjectedList<LaneView>;
+    readonly queue: ProjectedList<CapacityWaitView>;
+    readonly limitingDependencies: ProjectedList<LimitingDependencyView>;
+    readonly bottlenecks: ProjectedList<BottleneckView>;
+    readonly assessments: ExecutionAssessmentsView;
+    readonly leadObligations: ProjectedList<LeadObligationView>;
+    readonly decisions: ProjectedList<PendingDecisionView>;
+    readonly reviews: ProjectedList<ReviewStageView>;
+    readonly integration: ProjectedList<IntegrationActivityView>;
+}
+export interface RepositoryCapacityView {
+    readonly limit: number | null;
+    readonly maxWriteLanes: number | null;
+    readonly ownOccupied: number;
+    readonly foreignOccupied: number | null;
+    readonly totalOccupied: number | null;
+    readonly headroom: number | null;
+    readonly unknown: boolean;
+}
+export interface RuntimeCapacityView {
+    readonly limit: number | null;
+    readonly occupied: number | null;
+    readonly pending: number | null;
+    readonly foreignOccupied: number | null;
+    readonly assessmentOccupants: number | null;
+    readonly reviewOccupants: number | null;
+    readonly reservedAssessment: number | null;
+    readonly reservedReview: number | null;
+    readonly headroom: number | null;
+    readonly unknown: boolean;
+}
+export interface ExecutionCapacityView {
+    readonly repository: RepositoryCapacityView;
+    readonly runtime: RuntimeCapacityView;
+    readonly coverageReference?: CoverageReference;
+}
+export interface ForeignPressureView {
+    readonly executionCount: number | null;
+    readonly writingOccupied: number | null;
+    readonly runtimeOccupied: number | null;
+    readonly queued: number | null;
+    readonly blocked: number | null;
+}
+export interface ExecutionProjection {
+    readonly availability: 'available' | 'unavailable';
+    readonly reason?: string;
+    readonly generatedAt: number;
+    readonly executions: ProjectedList<ExecutionView>;
+    readonly workspace: WorkspaceObservationsView;
+    readonly capacity: ExecutionCapacityView;
+    readonly foreignPressure: ForeignPressureView;
+}
+/** Observations with no confirmed execution attribution, kept workspace-scoped. */
+export interface WorkspaceObservationsView {
+    readonly leadObligations: ProjectedList<LeadObligationView>;
+    readonly decisions: ProjectedList<PendingDecisionView>;
+    readonly reviews: ProjectedList<ReviewStageView>;
+    readonly integration: ProjectedList<IntegrationActivityView>;
+}
+export interface AssessmentRouteObservation {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly available?: boolean;
+    readonly reason?: string;
+    readonly recovery?: string;
+}
+export interface UsageCauseObservation {
+    readonly runs?: number;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly unknown?: boolean;
+}
+export interface ExecutionUsageObservation {
+    readonly timer?: UsageCauseObservation;
+    readonly events?: UsageCauseObservation;
+    readonly unknown?: boolean;
+}
+export interface ExecutionCapacityObservation {
+    readonly repository?: {
+        readonly writingLimit?: number;
+        readonly foreignWritingOccupied?: number;
+    };
+    readonly runtime?: {
+        readonly limit?: number;
+        readonly occupied?: number;
+        readonly pending?: number;
+        readonly foreignOccupied?: number;
+        readonly assessmentOccupants?: number;
+        readonly reviewOccupants?: number;
+    };
+}
+export interface LeadObligationObservation {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly kind?: string;
+    readonly action: string;
+    readonly state?: 'pending' | 'delivered' | 'completed' | 'blocked' | 'unknown';
+    readonly reason?: string;
+    readonly dueAt?: number;
+    readonly recheckAt?: number;
+    readonly recheckCondition?: string;
+    readonly continuation?: {
+        readonly available?: boolean;
+        readonly reason?: string;
+    };
+}
+export interface PendingDecisionObservation {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly question: string;
+    readonly reason?: string;
+    readonly requestedAt?: number;
+    readonly releaseCondition?: string;
+    readonly requiredBy?: number;
+}
+export interface ReviewStageObservation {
+    readonly unitId: string;
+    readonly executionId?: string;
+    readonly reviewId?: string;
+    readonly eligibleAt?: number;
+    readonly admittedAt?: number;
+    readonly providerAttemptAt?: number;
+    readonly activationAt?: number;
+    readonly settledAt?: number;
+    readonly verdict?: 'PASS' | 'FINDINGS' | 'ERROR' | 'pending' | 'unknown';
+    readonly retries?: number;
+    readonly failure?: string;
+}
+export interface IntegrationActivityObservation {
+    readonly id: string;
+    readonly executionId?: string;
+    readonly unitId?: string;
+    readonly target?: string;
+    readonly state?: IntegrationActivityView['state'];
+    readonly receivedAt?: number;
+    readonly startedAt?: number;
+    readonly completedAt?: number;
+    readonly reason?: string;
+}
+export interface ExecutionObservations {
+    readonly capacity?: ExecutionCapacityObservation;
+    readonly assessmentRoute?: AssessmentRouteObservation;
+    readonly usage?: ExecutionUsageObservation;
+    readonly leadObligations?: readonly LeadObligationObservation[];
+    readonly decisions?: readonly PendingDecisionObservation[];
+    readonly reviews?: readonly ReviewStageObservation[];
+    readonly integration?: readonly IntegrationActivityObservation[];
+}
+export interface ExecutionProjectionSource {
+    readonly registry: ExecutionRegistryState;
+    readonly observations?: ExecutionObservations;
+    /** Set when the persisted registry could not be read, parsed or verified. */
+    readonly availability?: 'available' | 'unavailable';
+    readonly reason?: string;
+}
+export interface ExecutionProjectionScope {
+    readonly workspaceId: string;
+    readonly now: number;
+}
+export declare function unavailableExecutionProjection(generatedAt?: number, reason?: string): ExecutionProjection;
+/**
+ * Project one workspace's execution state. Own executions include every
+ * authorized record, lane, queue entry, assessment and bottleneck; foreign
+ * workspaces contribute only aggregate pressure counts.
+ */
+export declare function projectExecutionStatus(source: ExecutionProjectionSource | ExecutionRegistryState | undefined, scope: ExecutionProjectionScope): ExecutionProjection;

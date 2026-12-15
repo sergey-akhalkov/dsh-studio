@@ -32,6 +32,8 @@
     "lib/client.js",
     "lib/*.js",
     "lib/*.d.ts",
+    "lib/execution/*.js",
+    "lib/execution/*.d.ts",
     "cordis.patch.yml",
     "cordis.fragment.yml"
   ],

@@ -10,7 +10,14 @@ import {
   type ToolCallObservation,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
-import { evaluateLaneParity, evaluateProgressParity, type LaneParityLane } from './gates.js'
+import {
+  evaluateLaneParity,
+  evaluateProgressParity,
+  type LaneParityLane,
+  type ManagedCompletionInput,
+  type ManagedLaneGateContext,
+  managedCompletionRefusal,
+} from './gates.js'
 import { defaultGit, type GitRunner, worktreeDigest } from './git.js'
 import {
   notePathFor,
@@ -922,6 +929,8 @@ export interface LaneGateInput extends GateEvidence {
     readonly leadRoot: string
     readonly sessionCwd: string
   }>
+  /** Host-authenticated managed snapshot; absent preserves ordinary checks. */
+  readonly managed?: ManagedLaneGateContext
 }
 
 export interface LaneGateDecision extends GateDecision {
@@ -1357,6 +1366,7 @@ export async function evaluateOwnedLaneGate(input: LaneGateInput): Promise<LaneG
         : await input.resolvePaths()
   const decision = evaluateLaneParity({
     plan,
+    change: input.change,
     ticked,
     assigned: [...assigned],
     implementationChanged: input.codeChanged,
@@ -1364,6 +1374,7 @@ export async function evaluateOwnedLaneGate(input: LaneGateInput): Promise<LaneG
     blocked: evidence.blocked,
     serial: evidence.serial,
     workspace: resolved.leadRoot,
+    ...(input.managed === undefined ? {} : { managed: input.managed }),
   })
   if (decision.decision === 'allow') return decision
   return {
@@ -1390,6 +1401,11 @@ export interface GoalGuardInput {
    * and the task-review definition is installed.
    */
   readonly involved: () => Promise<ReadonlySet<string> | undefined>
+  /**
+   * Independent managed outcome guard for linked authorized work. It runs even
+   * without the task-review definition; absent preserves legacy behavior.
+   */
+  readonly managedCompletion?: () => Promise<ManagedCompletionInput | string | undefined>
 }
 
 /**
@@ -1402,6 +1418,21 @@ export async function goalCompletionRefusal(input: GoalGuardInput): Promise<stri
   if (input.exec.name !== 'update_goal') return undefined
   if (!isRecord(input.exec.arguments) || input.exec.arguments.action !== 'complete') {
     return undefined
+  }
+  if (input.managedCompletion !== undefined) {
+    let managedRefusal: string | undefined
+    try {
+      const result = await input.managedCompletion()
+      managedRefusal =
+        typeof result === 'string'
+          ? result
+          : result === undefined
+            ? undefined
+            : managedCompletionRefusal(result)
+    } catch (error) {
+      managedRefusal = `goal completion refused: the managed completion guard could not be verified (${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}); the goal stays active.`
+    }
+    if (managedRefusal !== undefined) return managedRefusal
   }
   if (!input.definitions.some((definition) => definition.id === 'task-review')) return undefined
   const involved = await input.involved()
@@ -1436,3 +1467,5 @@ export async function goalCompletionRefusal(input: GoalGuardInput): Promise<stri
   )
   return gaps.join('\n')
 }
+
+export { evaluateManagedCompletion, managedCompletionRefusal } from './gates.js'

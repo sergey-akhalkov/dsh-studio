@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { ExecutionProjection, ExecutionView } from './execution/projection.js'
 import { isInside } from './fs-change.js'
 import { redactPayload, redactText } from './redact.js'
 import { type SnapshotFallbackCategory, snapshotFallbackCategoryOf } from './review-snapshot.js'
@@ -12,13 +13,15 @@ import {
   type WorkflowRun,
 } from './runs.js'
 
+export * from './execution/projection.js'
+
 /**
  * Read-only run projection over the process records the setup already writes:
  * work checkpoints, native review records, and portable
  * task approvals. No adapter writes, repairs, deletes, or re-runs a record.
  */
 
-export type RunSource = 'checkpoint' | 'review' | 'workflow'
+export type RunSource = 'checkpoint' | 'review' | 'workflow' | 'execution'
 export type RunAttribution = 'local' | 'portable' | 'unattributed'
 export type RunStatus = 'running' | 'done' | 'failed' | 'unknown'
 
@@ -1091,17 +1094,112 @@ export async function workspaceRuns(
   return [...reviews, ...failures, ...engine].sort(compareRuns)
 }
 
+function executionRunStatus(state: ExecutionView['state']): {
+  readonly status: RunStatus
+  readonly lifecycle: RunLifecycle
+} {
+  if (state === 'completed') return { status: 'done', lifecycle: 'completed' }
+  if (state === 'failed') return { status: 'failed', lifecycle: 'failed' }
+  if (state === 'stopped' || state === 'stopping') {
+    return { status: 'unknown', lifecycle: 'cancelled' }
+  }
+  if (state === 'blocked') return { status: 'running', lifecycle: 'blocked' }
+  return { status: 'running', lifecycle: 'running' }
+}
+
+/** A bounded history row for one continuous execution attributed to its root session. */
+export function executionRuns(
+  projection: ExecutionProjection | undefined,
+  sessionId: string,
+): RunView[] {
+  if (projection === undefined || projection.availability !== 'available') return []
+  return projection.executions.items
+    .filter((view) => view.rootSessionId === sessionId)
+    .map((view): RunView => {
+      const { status, lifecycle } = executionRunStatus(view.state)
+      const steps: RunStep[] = [
+        {
+          id: 'execution',
+          title: 'Execution state',
+          state: view.state,
+          ...(view.startedAt === undefined ? {} : { at: view.startedAt }),
+        },
+        {
+          id: 'coverage',
+          title: 'Scope coverage',
+          state: view.coverage.status,
+          evidence: `${String(view.coverage.counts.coveredTasks)}/${String(view.coverage.counts.tasks)} tasks covered`,
+        },
+        { id: 'assessment', title: 'Assessment', state: view.assessments.status },
+      ]
+      for (const lane of view.lanes.items) {
+        steps.push({
+          id: `lane:${lane.id}`,
+          title: lane.owner === undefined ? lane.id : `${lane.id} (${lane.owner})`,
+          state: lane.state,
+          ...(lane.worktree === undefined ? {} : { evidence: lane.worktree }),
+        })
+      }
+      for (const wait of view.queue.items) {
+        steps.push({
+          id: `queue:${wait.laneId}`,
+          title: `Queued ${wait.laneId}`,
+          state: 'capacity_wait',
+          ...(wait.releaseCondition === undefined ? {} : { evidence: wait.releaseCondition }),
+        })
+      }
+      for (const bottleneck of view.bottlenecks.items) {
+        steps.push({
+          id: `bottleneck:${bottleneck.id}`,
+          title: bottleneck.cause,
+          state: bottleneck.remedies.status,
+          evidence: bottleneck.remedies.expectedReleaseCondition,
+        })
+      }
+      return {
+        id: `execution:${view.executionId}`,
+        source: 'execution',
+        session: view.rootSessionId,
+        attribution: 'local',
+        title: `Continuous execution ${view.executionId}`,
+        startedAt: view.startedAt ?? 0,
+        status,
+        lifecycle,
+        steps: steps.slice(0, 300),
+        ...(view.endedAt === undefined ? {} : { endedAt: view.endedAt }),
+      }
+    })
+}
+
+export type ExecutionProjectionLookup =
+  | ExecutionProjection
+  | (() => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined)
+
+async function resolveExecutionProjection(
+  lookup: ExecutionProjectionLookup | undefined,
+): Promise<ExecutionProjection | undefined> {
+  if (lookup === undefined) return undefined
+  try {
+    return typeof lookup === 'function' ? await lookup() : lookup
+  } catch {
+    // A history read stays readable when the execution source is unreadable.
+    return undefined
+  }
+}
+
 /** The requesting session's timeline: only attributed runs, in time order. */
 export async function sessionRuns(
   workspace: string,
   sessionId: string,
   authenticatedRun?: AuthenticatedRunLookup,
+  execution?: ExecutionProjectionLookup,
 ): Promise<RunView[]> {
-  const [checkpoints, workspaceRunsList] = await Promise.all([
+  const [checkpoints, workspaceRunsList, executionProjection] = await Promise.all([
     checkpointRuns(workspace, sessionId),
     workspaceRuns(workspace, authenticatedRun),
+    resolveExecutionProjection(execution),
   ])
-  return [...checkpoints, ...workspaceRunsList]
+  return [...checkpoints, ...workspaceRunsList, ...executionRuns(executionProjection, sessionId)]
     .filter(
       (run) =>
         (run.attribution !== 'unattributed' && run.session === sessionId) ||

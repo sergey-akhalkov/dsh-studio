@@ -242,6 +242,151 @@ default, not an optimisation the owner has to request.
 - **A fix lane keeps the win.** When a lane fixes a performance path, its brief requires before and
   after measurements, so correctness cannot silently cost the speed the path existed for.
 
+## Continuous execution
+
+Workflows can manage implementation through `continuousExecution` on the `dsh-studio-workflows`
+row. When enabled, the Host registers authorized owner intake automatically, keeps a complete
+inventory of the accepted outcomes, and repeatedly reassesses the whole remaining scope instead of
+trusting an initial lane plan. It starts compatible work as soon as capacity is available, reuses
+compatible resident workers, keeps repository-wide reservations, requests scoped reviews for
+eligible units, and drives pending lead obligations and recovery without owner scheduling messages.
+Disabled or unsupported configurations keep ordinary manual orchestration: manual tagged
+delegation, explicit `workflows` review starts, checkpoint gates and completion rules are unchanged.
+Manual delegation carries exactly one `lane-tag: <change>#<n>` or
+`checkpoint-lane: <checkpointId>/<laneId>` in the worker name or description; managed assignments
+carry the exact tag in Host-authenticated assignment description/metadata, never in the DSH child
+name.
+
+### Configuration and rollout
+
+`continuousExecution` accepts only these fields:
+
+| Field                       | Contract                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `enabled`                   | boolean; disabling it or the engine prevents new managed admissions while retained status stays readable |
+| `maxWriteLanes`             | positive integer repository writing ceiling; the verified shipped value is `8`                           |
+| `assessmentIntervalSeconds` | integer `1` through `900`; omitted defaults to `900`                                                     |
+
+The Workflows Host rejects invalid values by their full field name (for example
+`continuousExecution.assessmentIntervalSeconds` for null, a string, zero, negative, fractional or
+above 900, and `continuousExecution.maxWriteLanes` for zero, negative or fractional) and rejects
+unknown fields. The shipped setup stages the verified `maxWriteLanes: 8` and
+`assessmentIntervalSeconds: 900` with `enabled: false`: the runtime capability probe and isolated
+generated-candidate acceptance evidence remain outstanding and are not claimed. Enable the flag
+only after positive capability and acceptance evidence, keeping every unrelated Workflows,
+reviewer, passive-autostart, checkpoint and goal-continuity setting unchanged; no setup row sets
+`maxActiveSubagents`, so the shared Team child pool stays at the runtime default of eight.
+
+The 900-second interval is the maximum quiet gap between semantic assessments of an active
+execution. Owner experience places drift toward serial work within roughly 15 minutes; session
+retro flags width at most one over an episode of at least 40 steps or 20 active minutes, which
+misses a serial tail after initial overlap, and the shipped 40-step checkpoint notice has no fixed
+duration. 900 seconds is the longest interval within that planning estimate and precedes the
+20-active-minute threshold by five minutes. At 900 seconds a quiet active hour gets four timer
+checks (at 900, 1,800, 2,700 and 3,600 seconds) instead of 60 at one minute, 93.3% fewer timer
+checks. No historical drift distribution is available: total token savings depend on events,
+retries and actual usage, and the interval, ceiling and route are measured before tuning.
+
+### Assessment triggers and deadlines
+
+The Host records a durable assessment obligation and initiates an assessment immediately at each
+milestone:
+
+- accepted implementation intake, inventorying and decomposing all authorized work;
+- every managed root turn-close attempt, including turns without edits or task ticks;
+- checkpoint submission, using the proposed facts and current authenticated observations;
+- worker completion, exit or failure;
+- review result, considering corrections, newly available work and remaining review obligations;
+- resource release, considering compatible dispatch, previously constrained splits and bottleneck
+  remedies;
+- contract or dependency change, re-evaluating consumers and challenging obsolete dependencies;
+- integration transition, reconciling combined work, evidence and newly available capacity;
+- goal creation, material change or scope revision;
+- recovery or restored execution context, reconstructing pending work;
+- progress-review expiry, reconsidering all remaining work even with no other event.
+
+The timer is armed at intake. Every distinct initiation, including an expiry, sets the next quiet
+deadline one interval later, and deadlines persist across restarts. Polls, retries, unchanged
+output, busy workers and saturation never push a deadline back. An event arriving after an
+assessment's input snapshot freezes needs another pass; a running assessment cannot absorb it into
+stale results. Coincident expiry and event IDs captured before the snapshot share one assessment
+and count once, while earlier uncovered triggers retain their deadlines. The assessment's own
+worker ending releases capacity and triggers ordinary dispatch reconciliation, not a recursive
+semantic assessment solely because that worker ended. Within 60 seconds of the oldest uncovered
+trigger the Host records validated coverage or a visible overdue assessment with its cause,
+outstanding coverage and bounded recovery. Five-second reconciliation detects missed events and
+overdue work, and neither polling nor the 60-second diagnostic starts a periodic model call.
+
+### Suspended waits and stop
+
+The quiet timer is suspended only when the Host verifies that nothing but an authenticated owner
+decision or a verified external wait remains. Outstanding evidence is retained, the release is
+observed, and authorized release triggers immediate reassessment that rearms the timer for active
+work. An internal queue, a busy pool or an unexplored split cannot justify suspension. Stop,
+completion or loss of authority disarms the timer; a user stop, withdrawn authority or applicable
+continuation prohibition takes precedence over new execution actions, and late callbacks cannot
+rearm it.
+
+### Assessment route
+
+By default the Host dispatches bounded read-only assessments through the configured
+`reviewers.flash` route (shipped `provider: spawn`, `model: deepseek-flash`,
+`reasoningEffort: max`) and validates each unit independently. This grants no review authority. If
+the effective route is unavailable, the coverage gap stays visible with bounded recovery; the Host
+never silently substitutes the lead or the Codex reviewer, and a slow assessment cannot block
+independently verified ready work. When only implementation delegation is forbidden, the lead
+implements and permitted read-only assessment and required independent review remain available.
+When all children are banned, assessment stays in the authorized lead context and a required
+independent review is blocked as an authority conflict (`OWNER_DECISION_REQUIRED`) with no
+self-approval until authenticated resolution.
+
+### Limits
+
+`maxWriteLanes` is a repository ceiling counted across all participating sessions sharing the Git
+common directory, not a promise of eight concurrent writers. Actual concurrency is bounded by the
+runtime per-tree child limit, reserved headroom for at least one semantic assessment and one
+review, stricter job or provider limits, and compatible authorized work. Read-only analysis and
+review consume no writing slots. In an otherwise empty default eight-child tree at most six new
+writers start, leaving room for a planner and a reviewer; an additional ready lane waits as a
+verified `capacity_wait` and starts once a slot is released while its wait stays valid. Only a
+genuine saturated capacity wait can defer a pending start: it binds the execution, owner,
+revision, lane fingerprint, limit and queue, supplies no reservation, assignment or remedy, and
+expires within 60 seconds or when capacity frees. The existing DSH child pool policy is unchanged.
+On a healthy controlled local Host the targets are p95 dispatch decision latency at most two
+seconds, maximum reconciliation interval five seconds, p95 review admission at most five seconds,
+reserved reviewer activation within five seconds, immediate milestone initiation, active quiet
+gaps within the configured interval, and validated coverage or a visible overdue status within 60
+seconds of the oldest uncovered trigger.
+
+### Cost accounting
+
+The scheduler measures scheduling and assessment cost separately from parallelism: decision
+latency, preparation time, provider startup, assessment latency from the oldest captured trigger
+to validated assessment, assessment coverage (examined authoritative obligations divided by all
+outstanding obligations), discovery latency, review admission and startup, lead return,
+integration wait, avoidable idle capacity, delivery overhead and delivery time. Assessment cost
+records timer and event counts, the actual route, attempts, retries and input/output tokens by
+cause; a mixed capture is charged once to events, and unknown usage is marked explicitly rather
+than guessed. Assessment yield counts validated splits that reach overlapping execution per 1,000
+assessment tokens, by cause when usage is known. Avoidable idle capacity counts compatible unused
+writing slots multiplied by time while additional authorized ready work exists: three unused
+compatible slots with three ready lanes for ten seconds add thirty avoidable slot-seconds. A
+genuine dependency wait adds zero; a capacity wait adds zero only while compatible capacity stays
+exhausted, and avoidable admission delay counts once that capacity becomes available. Matched
+workloads are compared against existing behavior for useful splits, avoidable slot-seconds, active
+time to restored overlap and delivery time before tuning the interval or ceiling.
+
+### Rollback
+
+Rollback disables `continuousExecution.enabled` through the existing Workflows configuration while
+preserving every unrelated configuration value. It prevents new managed admissions and retains
+execution records, pending obligations and existing worktrees. Active assignments, pending
+handoffs, assessments and capacity waits are reconciled before affected work returns to ordinary
+manual orchestration; existing review evidence, checkpoint gates, goals and repository contents
+remain available. A published rollback follows the repository's existing version-downgrade
+procedure. No rollback operation clears Harness homes, resets unrelated changes or removes
+unfinished worktrees.
+
 ## Review cycle measurements
 
 Each review step may persist a bounded optional `phases` object with seven epoch-millisecond

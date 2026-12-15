@@ -96,47 +96,47 @@ describe('effective defaultOnPending in the working contract', () => {
     const reversible = fakeContext(true, 'reversible')
     apply(reversible.ctx)
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
-    expect(normalized).toContain('A reversible default is marked `(Recommended)`')
-    expect(normalized).toContain('says the choice is reversible')
-    expect(normalized).toContain('host confirmation for that ask')
-    expect(normalized).toContain('reuse the existing ask and its recorded outcome')
-    expect(normalized).toContain('Never repeat a pending or assumed decision')
+    expect(normalized).toContain('Reversible defaults: `(Recommended)`')
+    expect(normalized).toContain('reversible, restore granted resources after use')
+    expect(normalized).toContain('Timed `pending` needs host confirmation')
+    expect(normalized).toContain('reuse ask/outcome')
     expect(normalized).toContain('late answer supersedes')
+    expect(normalized).toContain('Never repeat a pending or assumed decision')
     expect(normalized).toContain(
-      'A direct turn, no goal, a failed write, or a multi-question ask has no confirmation',
+      'Direct turn, no goal, failed write, multi-question ask: no confirmation',
     )
     expect(normalized).toContain('independent work continues, dependent work waits')
-    expect(normalized).toContain(
-      'Any question with no reversible default, including under an enabled policy, uses `timeout: -1`',
-    )
+    expect(normalized).toContain('No reversible default (even enabled)')
+    expect(normalized).toContain('`timeout: -1`, block')
     expect(normalized).toContain('`workspace` under either policy')
-    expect(normalized).toContain('a `granted` fixture only under `reversible`')
-    expect(normalized).toContain('restores the grant-covered resource after use')
-    expect(normalized).toContain('choices never default: `timeout: -1`')
+    expect(normalized).toContain('`granted` fixture only under `reversible`')
+    expect(normalized).toContain('restore granted resources after use')
     expect(normalized).toContain(
-      'a decision question never ends the turn while independent work continues',
+      'decision questions never end the turn while independent work continues',
     )
     expect(normalized).toContain('A `continue` checkpoint adopts one')
     expect(normalized).toContain('A `continue` checkpoint adopts one on an eligible root turn')
     expect(normalized).toContain(
-      'A substantial turn adopts one only with the configured tool-call minimum',
+      'A substantial turn adopts one only with configured tool-call minimum',
     )
     expect(normalized).toContain('a worker start alone is not enough')
-    expect(normalized).toContain('Stopped, done, one-line, and single-turn requests adopt nothing')
-    expect(normalized).toContain('if only one operational option is viable, state it and take it')
-    expect(normalized).toContain('records lanes, owners, and scopes in the written plan')
-    expect(normalized).toContain('updates the plan at each checkpoint')
+    expect(normalized).toContain('Stopped, done, one-line, single-turn requests adopt nothing')
+    expect(normalized).toContain('state/take a sole viable operational option')
+    expect(normalized).toContain('write lanes, owners, scopes in the plan before first edit')
+    expect(normalized).toContain(
+      'each checkpoint refreshes the whole remaining plan and challenges earlier serial assumptions',
+    )
     // The dissent rule must survive into the always-on prompt.
-    expect(normalized).toContain('reopen only for new evidence or harm')
+    expect(normalized).toContain('reopen only for new evidence/harm')
     // A completion reply must still cite the commit and its passing check.
     expect(normalized).toContain('Name the commit and check in the reply')
     expect(normalized).toContain('lifecycle behavior, or acceptance scenario')
-    expect(normalized).toContain('tests needed for the agreed result')
+    expect(normalized).toContain('Pick tests for agreed result')
     expect(normalized).toContain('Do not edit in plan mode')
-    expect(normalized).toContain("A grant's named, scoped action needs no new approval")
-    expect(normalized).toContain("executes the reviewer's next action")
-    expect(normalized).toContain('while an authorized route remains')
-    expect(normalized).toContain('Verify tools, commands, and inputs first')
+    expect(normalized).toContain('A named, scoped grant needs no new approval')
+    expect(normalized).toContain("execute the reviewer's next action")
+    expect(normalized).toContain('with an authorized route')
+    expect(normalized).toContain('Verify tools, commands, inputs first')
     expect(normalized).toContain('tracked files or output')
   })
 
@@ -145,12 +145,13 @@ describe('effective defaultOnPending in the working contract', () => {
     apply(ctx)
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(assembled).toContain('Check cost:')
-    expect(assembled).toContain('a narrow check per commit and handoff')
-    expect(assembled).toContain('one full gate per integration batch on its pinned revision')
-    expect(assembled).toContain('each reused for verdict-only rounds')
-    expect(assembled).toContain('rerun after code or an asset changes')
-    expect(assembled).toContain('launch an expected overrun in the background once')
-    expect(assembled).toContain('a configured command outranks')
+    expect(assembled).toContain('narrow check per commit/handoff')
+    expect(assembled).toContain('one full gate per integration batch on pinned revision')
+    expect(assembled).toContain('reused for verdict-only rounds')
+    expect(assembled).toContain('rerun after code/asset changes')
+    expect(assembled).toContain('launch expected overrun in background')
+    expect(assembled).toContain('configured command outranks')
+    expect(assembled).toContain('report the unmet gate')
   })
 
   it('treats a timed-out foreground check as still running', () => {
@@ -159,11 +160,10 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     // A blocking check that hits the tool timeout returns a background handle; the prompt must
     // direct observing that handle, not reporting failure or relaunching the check.
-    expect(assembled).toContain('while a timed-out handle runs')
-    expect(assembled).toContain('observe it and never relaunch')
-    expect(assembled).toContain('its background result leaves the gate unmet')
+    expect(assembled).toContain('observe timed-out handle, never relaunch')
+    expect(assembled).toContain('background result leaves gate unmet')
     expect(assembled).toContain('one foreground retry with enough timeout')
-    expect(assembled).toContain('report the unmet gate')
+    expect(assembled).toContain('else report the unmet gate')
   })
 
   it('directs one batched review start and a lane-worktree review with no skill or run active', () => {
@@ -173,10 +173,61 @@ describe('effective defaultOnPending in the working contract', () => {
     // The contract section alone carries both tactics: no skill is loaded and no run is active.
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain('one selector-free `workflows(action: "start", all: true)` call')
-    expect(assembled).toContain('per calling session and workspace')
-    expect(assembled).toContain('not one per unit')
+    expect(assembled).toContain('per calling session/workspace')
+    expect(assembled).toContain('not per unit')
     expect(assembled).toContain(
-      "the owning session starts each lane's task or section review in that lane's worktree before merge",
+      'owning session starts each lane task/section review in its worktree before merge',
     )
+  })
+
+  it('explains managed execution, its restrictions, and its fallback in the same section', () => {
+    const { ctx, prompt } = fakeContext(true, 'reversible')
+    apply(ctx)
+    const assembled = assemble(prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
+    expect(prompt.sections).toHaveLength(1)
+    expect(assembled).toContain(
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
+    )
+    expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
+    expect(assembled).toContain('Use Host-confirmed assignments and verified waits')
+    expect(assembled).toContain(
+      'check coverage, split new independent work, resolve gaps, decide semantics',
+    )
+    expect(assembled).toContain('never repeat starts or ask owner to schedule')
+    expect(assembled).toContain(
+      'Lead-only mode keeps permitted assessment and required independent review',
+    )
+    expect(assembled).toContain(
+      'full child ban blocks mandatory child review without self-approval',
+    )
+    expect(assembled).toContain(
+      'Disabled/unsupported: note it, keep tagged delegation, explicit review',
+    )
+  })
+
+  it('leaves ticks to the lead after exclusive handoff and separates manual from managed tags', () => {
+    for (const policy of [
+      {
+        defaultOnPending: true,
+        assumptionPolicy: 'operational' as const,
+        label: 'enabled (operational)',
+      },
+      {
+        defaultOnPending: true,
+        assumptionPolicy: 'reversible' as const,
+        label: 'enabled (reversible)',
+      },
+      { defaultOnPending: false, assumptionPolicy: undefined, label: 'disabled' },
+    ]) {
+      const { ctx, prompt } = fakeContext(policy.defaultOnPending, policy.assumptionPolicy)
+      apply(ctx)
+      const assembled = assemble(prompt, policy.label).replace(/\s+/gu, ' ')
+      expect(assembled).toContain(
+        'Only the lead ticks verified tasks after exclusive working-copy handoff, in the handed-off sibling; never batch ticks',
+      )
+      expect(assembled).toContain(
+        'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+      )
+    }
   })
 })

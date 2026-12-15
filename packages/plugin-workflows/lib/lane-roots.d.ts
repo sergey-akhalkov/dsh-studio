@@ -45,6 +45,8 @@ export declare function reserveLaneRoot(workspace: string, input: {
 }, options?: {
     readonly ownerWriter?: (path: string, text: string) => Promise<void>;
     readonly store?: string;
+    /** Already verified Git common directory for a managed execution worktree. */
+    readonly storeRoot?: string;
 }): Promise<LaneRootReservationResult>;
 /** Bind the reserved root to the live child handle once the start is observed. */
 export declare function markLaneRootLive(workspace: string, callId: string, child: string, session?: string, store?: string): Promise<void>;

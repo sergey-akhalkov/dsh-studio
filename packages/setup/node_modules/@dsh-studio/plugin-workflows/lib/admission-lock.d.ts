@@ -10,6 +10,8 @@ export declare class AdmissionLockError extends Error {
 export interface FileLockOptions {
     readonly timeoutMs?: number;
     readonly pollMs?: number;
+    /** A lock older than this is reclaimed even when its owner PID is still alive. */
+    readonly staleMs?: number;
     readonly signal?: AbortSignal;
     readonly stopped?: () => boolean;
 }

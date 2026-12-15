@@ -18,6 +18,11 @@ import { listEditorDefinitions, readEditorDefinitionDocument, registerEditorRout
 import { activeChangeNames, activeChangeNamesResult, archivedChangeNames, codeChangedThisTurn, evaluateOwnedLaneGate, evaluateOwnedProgressGate, goalCompletionRefusal, laneFingerprint, PLAN_LANE_ID, pruneLaneDecisions, reviewRunSteer, reviewUnitSummary, reviewUnits, reviewUnitText, sectionCommandFits, sectionUnitIdentity, startTagsOf, taskTicksOf, } from './engine-gates.js';
 import { evaluateEvent } from './evaluate.js';
 import { commandMatches, currentSpecDigest, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
+import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, } from './execution/contracts.js';
+import { checkpointIdFor } from './execution/dispatch.js';
+import { createContinuousExecutionManager } from './execution/manager.js';
+import { ExecutionMetrics } from './execution/metrics.js';
+import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, reviewDeliveryFor, runReplaceable, } from './gates.js';
@@ -176,6 +181,23 @@ function lastUserText(messages) {
         return text === '' ? undefined : text.slice(0, 2000);
     }
     return undefined;
+}
+/** The bounded text of one message content value. */
+function contentText(content) {
+    if (typeof content === 'string')
+        return content.slice(0, 2000);
+    if (!Array.isArray(content))
+        return undefined;
+    const text = content
+        .map((part) => {
+        if (typeof part !== 'object' || part === null)
+            return '';
+        const block = part;
+        return block.type === 'text' && typeof block.text === 'string' ? block.text : '';
+    })
+        .filter((part) => part !== '')
+        .join('\n');
+    return text === '' ? undefined : text.slice(0, 2000);
 }
 /** Probe every required service; `undefined` means the plugin stays inert. */
 function hostServices(ctx) {
@@ -1217,6 +1239,13 @@ function configIssue(node, raw, path = []) {
     }
     return undefined;
 }
+/** Reject an invalid continuousExecution block with its full field name. */
+function continuousExecutionIssue(raw) {
+    if (!isRecord(raw) || !Object.hasOwn(raw, 'continuousExecution'))
+        return undefined;
+    const resolved = resolveContinuousExecutionSettings(raw.continuousExecution);
+    return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field };
+}
 /** A schema integer bounded by the range the consumer enforces. */
 function boundedInteger(bounds) {
     return z.number().min(bounds[0]).max(bounds[1]).step(1);
@@ -1259,6 +1288,14 @@ const configSchema = z.object({
     timeouts: z.object({
         review: boundedInteger(REVIEW_TIMEOUT_LIMITS).default(DEFAULT_REVIEW_TIMEOUT_MS).volatile(),
     }),
+    continuousExecution: z.object({
+        enabled: z.boolean().default(CONTINUOUS_EXECUTION_DEFAULTS.enabled),
+        maxWriteLanes: z.number().min(1).step(1).default(CONTINUOUS_EXECUTION_DEFAULTS.maxWriteLanes),
+        assessmentIntervalSeconds: boundedInteger([
+            ASSESSMENT_INTERVAL_LIMITS.min,
+            ASSESSMENT_INTERVAL_LIMITS.max,
+        ]).default(CONTINUOUS_EXECUTION_DEFAULTS.assessmentIntervalSeconds),
+    }),
 });
 /**
  * Cordis's schema hook. The review budget and timeout are volatile, so an
@@ -1274,6 +1311,9 @@ export const Config = new Proxy(configSchema, {
         const issue = configIssue(configSchema, args[0]);
         if (issue !== undefined)
             throw new Error(issue.message);
+        const continuous = continuousExecutionIssue(args[0]);
+        if (continuous !== undefined)
+            throw new Error(continuous.message);
         return Reflect.apply(target, thisArg, args);
     },
     get(target, key, receiver) {
@@ -1285,6 +1325,12 @@ export const Config = new Proxy(configSchema, {
                     const issue = configIssue(configSchema, value);
                     if (issue !== undefined)
                         return { issues: [issue] };
+                    const continuous = continuousExecutionIssue(value);
+                    if (continuous !== undefined) {
+                        return {
+                            issues: [{ message: continuous.message, path: continuous.field.split('.') }],
+                        };
+                    }
                     return configSchema['~standard'].validate(value);
                 },
             };
@@ -1302,6 +1348,10 @@ export function apply(ctx, config = {}, observers) {
     if (config.reviewAutostart !== undefined && typeof config.reviewAutostart !== 'boolean') {
         throw new Error('workflows reviewAutostart must be a boolean');
     }
+    const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution);
+    if (!resolvedContinuousExecution.ok)
+        throw new Error(resolvedContinuousExecution.issue.message);
+    const continuousExecutionConfig = resolvedContinuousExecution.config;
     const engineAllowIntent = config.allowIntent === true;
     const maxRuns = config.maxRuns ?? DEFAULT_MAX_RUNS;
     const checkpointApplicability = resolveCheckpointApplicability(config.checkpointApplicability);
@@ -1335,6 +1385,60 @@ export function apply(ctx, config = {}, observers) {
         console.error('workflows: required Host services are unavailable; the recorder is inert');
         return;
     }
+    const executionScopeResolver = {
+        activeChanges: async (workspace) => [...(await activeChangeNames(workspace))].sort(),
+        readChange: async (workspace, change) => {
+            try {
+                const markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+                const tasks = numberedTasks(markdown).map((task) => ({ id: task.id, text: task.text }));
+                const owned = reviewOwnedPaths(markdown);
+                return {
+                    tasks,
+                    paths: owned.length > 0 ? [...owned] : [`openspec/changes/${change}/`],
+                };
+            }
+            catch {
+                return undefined;
+            }
+        },
+    };
+    const executionMetrics = new ExecutionMetrics();
+    const flashReviewer = reviewers.flash;
+    const executionAssessmentRoute = flashReviewer === undefined
+        ? { available: false, reason: 'the reviewers.flash assessment route is not configured' }
+        : {
+            provider: flashReviewer.provider,
+            ...(flashReviewer.model === undefined ? {} : { model: flashReviewer.model }),
+            ...(flashReviewer.reasoningEffort === undefined
+                ? {}
+                : { reasoningEffort: flashReviewer.reasoningEffort }),
+            available: true,
+        };
+    const executionRuntimeAdapter = {
+        runtime: () => optionalService('subagents'),
+        agent: (sessionId) => ctx.get('agents')?.get(sessionId),
+    };
+    let leadContinuationAllowed;
+    const executionService = createContinuousExecutionManager({
+        config: continuousExecutionConfig,
+        resolver: executionScopeResolver,
+        auth: () => HostAuth.load().catch(() => undefined),
+        runtime: executionRuntimeAdapter,
+        metrics: executionMetrics,
+        assessmentRoute: executionAssessmentRoute,
+        continuationAllowed: (workspace, rootSessionId) => leadContinuationAllowed === undefined
+            ? true
+            : leadContinuationAllowed(workspace, rootSessionId),
+    });
+    try {
+        ctx.provide('workflowsExecution', executionService);
+    }
+    catch (error) {
+        console.error(`workflows: the execution service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
+    }
+    ctx.effect(() => () => {
+        void executionService.dispose();
+    });
     // Feature plugins contribute their read-only definitions through this host
     // service; no package scan and no profile path list is consulted.
     try {
@@ -2922,13 +3026,57 @@ export function apply(ctx, config = {}, observers) {
         return undefined;
     };
     /** The lane one tagged worker start names, resolved before dispatch. */
-    const laneStartTarget = (workspace, session, turn, args, checkpointRoot = workspace) => {
+    const laneStartTarget = async (workspace, session, turn, args, checkpointRoot = workspace) => {
         const tags = startTagsOf(args);
         if (tags.length !== 1)
             return undefined;
         const tag = tags[0];
         // The installed subagent tool forwards only cwd; workdir is a shell field.
         const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+        try {
+            const managed = await executionService.resolveLaneStart({
+                workspace,
+                sessionId: session,
+                ...(turn === undefined ? {} : { turn }),
+                checkpointId: tag.kind === 'checkpoint'
+                    ? (tag.checkpointId ?? '')
+                    : turn === undefined
+                        ? ''
+                        : checkpointIdFor(session, turn),
+                laneId: tag.kind === 'checkpoint'
+                    ? (tag.laneId ?? '')
+                    : `${tag.change ?? ''}#${String(tag.n ?? '')}`,
+                kind: tag.kind,
+                ...(tag.kind === 'plan' ? { change: tag.change, n: tag.n } : {}),
+                arguments: args,
+                ...(cwd === undefined ? {} : { cwd }),
+            });
+            if (managed !== undefined &&
+                managed.confirmed === true &&
+                managed.checkpointId !== undefined &&
+                managed.assignmentId !== undefined &&
+                managed.fingerprint !== '') {
+                return {
+                    callId: '',
+                    change: tag.kind === 'plan' ? (tag.change ?? '') : '',
+                    laneKey: managed.laneKey,
+                    ...(tag.kind === 'plan' ? { planTag: `${tag.change ?? ''}#${String(tag.n ?? '')}` } : {}),
+                    fingerprint: managed.fingerprint,
+                    mode: managed.mode,
+                    ...(managed.scope === undefined ? {} : { scope: managed.scope }),
+                    ...(managed.root === undefined ? {} : { root: managed.root }),
+                    ...(managed.root === undefined ? {} : { store: managed.root }),
+                    ...(cwd !== undefined
+                        ? { cwd }
+                        : managed.root !== undefined
+                            ? { cwd: managed.root }
+                            : {}),
+                };
+            }
+        }
+        catch {
+            // An unverifiable managed binding falls through to the ordinary record path.
+        }
         if (tag.kind === 'plan') {
             const change = tag.change ?? '';
             let plan;
@@ -3183,6 +3331,9 @@ export function apply(ctx, config = {}, observers) {
             undefined);
         if (uncertified)
             return undefined;
+        const managed = await executionService
+            .checkpointContext(workspace, session, journal.time())
+            .catch(() => undefined);
         const decision = await evaluateOwnedLaneGate({
             workspace,
             change,
@@ -3194,6 +3345,7 @@ export function apply(ctx, config = {}, observers) {
             checkpointRoot: agent.session.header.cwd ?? workspace,
             resolvePaths: () => lanePathsFor(agent, workspace),
             ...(retainedTicks === undefined ? {} : { retainedTicks: [...retainedTicks] }),
+            ...(managed === undefined ? {} : { managed }),
         });
         return decision.decision === 'refuse' ? decision.steer : undefined;
     };
@@ -4048,6 +4200,16 @@ export function apply(ctx, config = {}, observers) {
      * when it finally runs, so a user stop during the wait starts nothing.
      */
     const stoppedTurnKeys = new Set();
+    /** Sessions whose restored executions were checked for a recovery milestone. */
+    const executionRecoveryChecked = new Set();
+    /** Latest goal/change event identity per session, so each change is a distinct milestone. */
+    const executionGoalMilestoneSeen = new Map();
+    /** A direct user stop also stops every managed execution owned by the session. */
+    const stopManagedExecution = (workspace, sessionId) => {
+        if (!executionService.enabled)
+            return;
+        void executionService.stopSession(workspace, sessionId, 'owner_stop').catch(() => undefined);
+    };
     /**
      * Turn signals already watched for the stop mark. The pre-step payload carries
      * the turn's cancellation signal from its first step, so a stop before the
@@ -4056,6 +4218,10 @@ export function apply(ctx, config = {}, observers) {
     const watchedTurnSignals = new WeakSet();
     /** A turn's cancellation state, looked up by the turn that owns the start. */
     const turnCancelled = (sessionId, turn) => turn !== undefined && stoppedTurnKeys.has(`${sessionId}\u0000${turn}`);
+    leadContinuationAllowed = (_workspace, rootSessionId) => {
+        const turn = turns.get(rootSessionId) ?? recoveredTurns.get(rootSessionId);
+        return turn === undefined ? true : !turnCancelled(rootSessionId, turn);
+    };
     /**
      * Callers parked in a pre-step wait, by stop key. A stop releases them at once
      * so a queued turn leaves while its predecessor keeps the queue, instead of
@@ -4344,12 +4510,18 @@ export function apply(ctx, config = {}, observers) {
             // it after a stop never commits a resume or dispatches a reviewer.
             const stopKey = `${String(session.id)}\u0000${String(payload.turn)}`;
             const preStepSignal = payload.signal;
+            const preStepSessionId = String(session.id);
+            const stopSignalHandler = () => {
+                markStopped(stopKey);
+                if (workspace !== undefined)
+                    stopManagedExecution(workspace, preStepSessionId);
+            };
             if (preStepSignal !== undefined && !watchedTurnSignals.has(preStepSignal)) {
                 watchedTurnSignals.add(preStepSignal);
                 if (preStepSignal.aborted)
-                    markStopped(stopKey);
+                    stopSignalHandler();
                 else
-                    preStepSignal.addEventListener('abort', () => markStopped(stopKey), {
+                    preStepSignal.addEventListener('abort', stopSignalHandler, {
                         once: true,
                     });
             }
@@ -4367,6 +4539,81 @@ export function apply(ctx, config = {}, observers) {
                 turnSteps.set(sessionId, payload.step);
                 metricsFor(sessionId, payload.turn);
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
+                if (origin === 'root' && executionService.enabled) {
+                    try {
+                        executionService.registerWorkspace(activeWorkspace);
+                        const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
+                        if (!executionRecoveryChecked.has(recoveryKey)) {
+                            executionRecoveryChecked.add(recoveryKey);
+                            await executionService.recordRecovery(activeWorkspace, sessionId);
+                        }
+                        let goalEpochValue;
+                        try {
+                            const continuity = optionalService('goalContinuityStatus');
+                            const rawEpoch = continuity?.epochFor?.(payload.agent);
+                            if (isRecord(rawEpoch) &&
+                                typeof rawEpoch.goalId === 'string' &&
+                                typeof rawEpoch.objectiveDigest === 'string' &&
+                                typeof rawEpoch.materialCounter === 'number') {
+                                goalEpochValue = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
+                            }
+                        }
+                        catch {
+                            goalEpochValue = undefined;
+                        }
+                        const events = session.snapshotEvents();
+                        if (Array.isArray(events)) {
+                            let eventTurn = 0;
+                            let latestGoalChange;
+                            for (const [index, event] of events.entries()) {
+                                if (!isRecord(event))
+                                    continue;
+                                const data = isRecord(event.data) ? event.data : undefined;
+                                if (event.type === 'turn/start') {
+                                    if (typeof data?.turn === 'number')
+                                        eventTurn = data.turn;
+                                    continue;
+                                }
+                                if (event.type === 'goal/change') {
+                                    const id = `${typeof event.seq === 'number' ? String(event.seq) : String(index)}:${typeof data?.operation === 'string' ? data.operation : 'change'}`;
+                                    latestGoalChange = id;
+                                    continue;
+                                }
+                                if (event.type !== 'user/message' || data === undefined)
+                                    continue;
+                                const source = isRecord(data.source) ? data.source : undefined;
+                                const direct = source?.kind === 'user';
+                                const clarification = source?.kind === 'user-question-reply';
+                                if (!direct && !clarification)
+                                    continue;
+                                const turn = typeof data.turn === 'number' ? data.turn : eventTurn;
+                                if (turn !== payload.turn)
+                                    continue;
+                                const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
+                                const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`;
+                                const text = typeof data.text === 'string' ? data.text : contentText(data.content);
+                                await executionService.recordOwnerEvent({
+                                    eventId,
+                                    sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
+                                    rootSessionId: sessionId,
+                                    originTurn: payload.turn,
+                                    workspaceId: activeWorkspace,
+                                    repositoryId: activeWorkspace,
+                                    ...(text === undefined ? {} : { text }),
+                                    ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
+                                });
+                            }
+                            if (latestGoalChange !== undefined &&
+                                executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
+                                executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
+                                await executionService.recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`);
+                            }
+                        }
+                    }
+                    catch {
+                        // Owner intake observation is contained; a failure never breaks the turn.
+                    }
+                }
                 // A new root turn starts against the implementation state it inherited:
                 // comparing it at the close catches a shell edit no write was observed for.
                 if (previousTurn !== payload.turn ||
@@ -4379,8 +4626,14 @@ export function apply(ctx, config = {}, observers) {
                             fingerprint = await trace.measure('fingerprint', () => implementationFingerprint(activeWorkspace, defaultGit, payload.signal));
                         }
                         catch (error) {
-                            if (payload.signal?.aborted === true)
+                            if (payload.signal?.aborted === true) {
+                                if (executionService.enabled) {
+                                    await executionService
+                                        .stopSession(activeWorkspace, sessionId, 'owner_stop')
+                                        .catch(() => undefined);
+                                }
                                 return delegate();
+                            }
                             throw error;
                         }
                         implementationBaseline.set(sessionId, {
@@ -4404,8 +4657,14 @@ export function apply(ctx, config = {}, observers) {
                     bytes: Buffer.byteLength(summary, 'utf8'),
                     truncated: false,
                 }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true));
-                if (payload.signal?.aborted === true)
+                if (payload.signal?.aborted === true) {
+                    if (executionService.enabled) {
+                        await executionService
+                            .stopSession(activeWorkspace, sessionId, 'owner_stop')
+                            .catch(() => undefined);
+                    }
                     return delegate();
+                }
                 const text = lastUserText(payload.messages);
                 if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
                     intentTurns.set(sessionId, payload.turn);
@@ -4675,8 +4934,22 @@ export function apply(ctx, config = {}, observers) {
             // so the surface reports it as unfinished rather than measured.
             await flushStepPhases(workspace, String(session.id));
             const summary = `turn ${String(payload.turn)} stop attempt`;
-            if (payload.signal?.aborted === true)
+            const stopWorkspace = workspace;
+            const stopSessionId = String(session.id);
+            if (payload.signal !== undefined) {
+                payload.signal.addEventListener('abort', () => stopManagedExecution(stopWorkspace, stopSessionId), { once: true });
+            }
+            if (payload.signal?.aborted === true) {
+                if (executionService.enabled) {
+                    await executionService
+                        .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
+                        .catch(() => undefined);
+                }
                 return;
+            }
+            if (payload.agent.session.header.origin !== 'subagent') {
+                void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close', undefined, `turn:${String(payload.turn)}`);
+            }
             void record(workspace, {
                 at: journal.time(),
                 session: String(session.id),
@@ -4971,6 +5244,15 @@ export function apply(ctx, config = {}, observers) {
                 ...(turnSteps.get(sessionId) === undefined ? {} : { step: turnSteps.get(sessionId) }),
             };
             observed.push(observation);
+            if (observation.ok &&
+                (exec.name === 'write' || exec.name === 'edit') &&
+                typeof args.file_path === 'string') {
+                const changedPath = args.file_path.replaceAll('\\', '/').replace(/^\.\//u, '');
+                if (/^openspec\//u.test(changedPath) ||
+                    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|package-lock\.json|tsconfig[^/]*\.json)$/u.test(changedPath)) {
+                    void executionService.recordWorkspaceMilestone(workspace, 'dependency_change', undefined, `change:${String(exec.callId)}`);
+                }
+            }
             // The rolling buffer is not the only tick evidence: later results can
             // evict a checked task's tick, so retain its ids for this turn.
             const ticks = taskTicksOf(workspace, observation);
@@ -4987,6 +5269,14 @@ export function apply(ctx, config = {}, observers) {
                 observed.shift();
             sessionToolCalls.set(sessionId, observed);
             pendingCallSeq.delete(String(exec.callId));
+            if (observation.ok &&
+                observation.seq !== undefined &&
+                (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name))) {
+                void executionService.recordHostObservation(workspace, sessionId, observation.callId, observation.seq, {
+                    kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                    arguments: args,
+                });
+            }
             const command = isShellTool ? shellCommandOf(exec) : undefined;
             if (command !== undefined &&
                 shellOutcome.ok &&
@@ -5141,6 +5431,23 @@ export function apply(ctx, config = {}, observers) {
                     // never satisfy a pending tagged call.
                     if (parent !== session)
                         return;
+                    {
+                        const childAgent = services.agents.get(String(info.id));
+                        const childCwd = childAgent === undefined
+                            ? undefined
+                            : (childAgent.session.header.cwd ?? sessionCwd(services, childAgent.session));
+                        void executionService
+                            .observeRuntime(workspace, {
+                            childId: String(info.id),
+                            runId: String(info.runId),
+                            parentSessionId: parent,
+                            ...(childCwd === undefined ? {} : { cwd: childCwd }),
+                            accepted: true,
+                            active: true,
+                            provider: String(info.provider ?? ''),
+                        })
+                            .catch(() => undefined);
+                    }
                     const runId = String(info.runId ?? '');
                     const handle = String(info.id);
                     const resumed = pendingLaneResumes.get(`${session}\u0000${handle}`);
@@ -5192,6 +5499,27 @@ export function apply(ctx, config = {}, observers) {
             }), agent.ctx.on('subagent/end', (info) => {
                 try {
                     recordSubagent(agent, 'subagent/end', info);
+                    {
+                        const endSession = String(agent.session.id);
+                        const endWorkspace = workspaceFor(services, agent.session);
+                        const endParent = String(info.parentSessionId ?? endSession);
+                        if (endWorkspace !== undefined) {
+                            void executionService
+                                .observeRuntime(endWorkspace, {
+                                childId: String(info.id),
+                                runId: String(info.runId),
+                                parentSessionId: endParent,
+                                exited: true,
+                                stopReason: describe(info.stopReason),
+                            })
+                                .then(async () => {
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'worker_end', undefined, `worker:${String(info.runId ?? info.id)}:end`);
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'resource_release', undefined, `worker:${String(info.runId ?? info.id)}:release`);
+                                await executionService.deliverLeadReturns(endWorkspace);
+                            })
+                                .catch(() => undefined);
+                        }
+                    }
                     // An exited child no longer assigns its lane, and its root is free.
                     const session = String(agent.session.id);
                     const workspace = workspaceFor(services, agent.session);
@@ -6346,11 +6674,29 @@ export function apply(ctx, config = {}, observers) {
         },
         onSettled: (status) => {
             rememberSettledReview(status);
+            if (executionService.enabled &&
+                (status.verdict === 'PASS' || status.verdict === 'FINDINGS' || status.verdict === 'ERROR')) {
+                const attemptKey = `${status.run.id}:${status.stepId ?? 'settled'}`;
+                void executionService.recordWorkspaceMilestone(status.workspace, 'review_result', undefined, attemptKey);
+                if (status.run.definition.id === 'integration-review') {
+                    void executionService.recordWorkspaceMilestone(status.workspace, 'integration_transition', undefined, `integration:${attemptKey}`);
+                }
+            }
             const observer = observers?.reviewSettled;
             notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)));
         },
         onRecordedReview: (targetWorkspace, result, stepId) => {
             retainTerminalReview(targetWorkspace, result, stepId);
+            if (executionService.enabled &&
+                (result.record?.verdict === 'PASS' ||
+                    result.record?.verdict === 'FINDINGS' ||
+                    result.record?.verdict === 'ERROR')) {
+                const attemptKey = `${result.run.id}:${stepId ?? 'recorded'}`;
+                void executionService.recordWorkspaceMilestone(targetWorkspace, 'review_result', undefined, attemptKey);
+                if (result.run.definition.id === 'integration-review') {
+                    void executionService.recordWorkspaceMilestone(targetWorkspace, 'integration_transition', undefined, `integration:${attemptKey}`);
+                }
+            }
             // An accepted PASS is the publication boundary for the deterministic
             // coverage check: the pending completion step may settle without a
             // later model turn, including when another session supplied it.
@@ -9121,6 +9467,15 @@ export function apply(ctx, config = {}, observers) {
             const workspace = workspaceFor(services, agent.session);
             if (workspace === undefined)
                 return await next();
+            if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+                const sequence = pendingCallSeq.get(String(exec.callId));
+                if (sequence !== undefined && isRecord(exec.arguments)) {
+                    await executionService.recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+                        kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                        arguments: exec.arguments,
+                    });
+                }
+            }
             let auth = storedAuth;
             if (auth === undefined) {
                 try {
@@ -9132,6 +9487,9 @@ export function apply(ctx, config = {}, observers) {
             }
             const command = shellCommandOf(exec);
             const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
+            if (exec.name === 'work_checkpoint') {
+                void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint', undefined, `checkpoint:${String(exec.callId)}`);
+            }
             const definitions = await definitionsFor(workspace);
             // A signal-less call after a reload cannot see its turn's stop unless
             // the journal names the open turn; with none and the owner executing,
@@ -9706,12 +10064,43 @@ export function apply(ctx, config = {}, observers) {
             }
             // The goal must not complete while an involved change's checked task
             // has no portable PASS; another session's change never decides this goal.
+            const completionGoalEpoch = (() => {
+                try {
+                    const continuity = optionalService('goalContinuityStatus');
+                    const rawEpoch = continuity?.epochFor?.(agent);
+                    if (isRecord(rawEpoch) &&
+                        typeof rawEpoch.goalId === 'string' &&
+                        typeof rawEpoch.objectiveDigest === 'string' &&
+                        typeof rawEpoch.materialCounter === 'number') {
+                        return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
+                    }
+                }
+                catch {
+                    // Absence of a goal epoch leaves the session-linked execution guard active.
+                }
+                return undefined;
+            })();
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,
                 involved: async () => {
                     const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
                     return snapshot.complete ? snapshot.changes : undefined;
+                },
+                managedCompletion: async () => {
+                    const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
+                    return executionService.completionRefusal({
+                        workspace,
+                        sessionId,
+                        turn,
+                        checkpointId: checkpointIdFor(sessionId, turn),
+                        callId: String(exec.callId ?? ''),
+                        outcome: 'done',
+                        arguments: isRecord(exec.arguments) ? exec.arguments : {},
+                        legacyAutomation: config.checkpoint
+                            ?.automation === true,
+                        ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+                    });
                 },
                 exec: {
                     name: exec.name,
@@ -9728,6 +10117,13 @@ export function apply(ctx, config = {}, observers) {
             });
             if (writeDecision?.kind === 'deny')
                 return { kind: 'deny', reason: writeDecision.reason };
+            const executionWriteDecision = await executionService.executionWriteDecision(workspace, sessionId, {
+                name: exec.name,
+                ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
+            });
+            if (executionWriteDecision?.kind === 'deny') {
+                return { kind: 'deny', reason: executionWriteDecision.reason };
+            }
             return await next();
         }
         catch (error) {
@@ -9792,6 +10188,7 @@ export function apply(ctx, config = {}, observers) {
                 const text = result.transition === 'no-op'
                     ? `managed base update: no-op at ${result.head}`
                     : `managed base update: merged at ${result.head}`;
+                void executionService.recordWorkspaceMilestone(workspace, 'integration_transition', undefined, `base-update:${managed.change}:${result.head}`);
                 return {
                     isError: false,
                     value: { text },
@@ -9830,6 +10227,7 @@ export function apply(ctx, config = {}, observers) {
             }
             const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit);
             const text = `managed merge: ${managed.branch} (${pinnedBranch}) into ${managed.base} at ${mergedHead ?? 'unknown'}`;
+            void executionService.recordWorkspaceMilestone(workspace, 'integration_transition', undefined, `merge:${managed.change}:${String(mergedHead ?? '')}`);
             return {
                 isError: false,
                 value: { text },
@@ -9967,7 +10365,7 @@ export function apply(ctx, config = {}, observers) {
                 return await next();
             const session = String(agent.session.id);
             const effectiveCwd = sessionCwd(services, agent.session);
-            const target = laneStartTarget(workspace, session, turns.get(session), exec.arguments, agent.session.header.cwd ?? workspace);
+            const target = await laneStartTarget(workspace, session, turns.get(session), exec.arguments, agent.session.header.cwd ?? workspace);
             if (target === undefined)
                 return await next();
             const callId = String(exec.callId);
@@ -10159,8 +10557,15 @@ export function apply(ctx, config = {}, observers) {
             // keeps the pre-existing behavior.
             const stopSignal = payload.signal;
             const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`;
+            const stopSessionId = String(payload.agent.session.id);
+            const stopWorkspace = workspaceFor(services, payload.agent.session);
+            const stopManagedForTurn = () => {
+                if (stopWorkspace !== undefined)
+                    stopManagedExecution(stopWorkspace, stopSessionId);
+            };
             const markTurnStopped = () => {
                 markStopped(stopKey);
+                stopManagedForTurn();
             };
             if (stopSignal?.aborted === true)
                 markTurnStopped();
@@ -10169,8 +10574,14 @@ export function apply(ctx, config = {}, observers) {
             // A function, not a narrowed property read: an abort can land during any
             // await of this listener.
             const stopped = () => stopSignal?.aborted === true;
-            if (stopped())
+            if (stopped()) {
+                if (stopWorkspace !== undefined && executionService.enabled) {
+                    await executionService
+                        .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
+                        .catch(() => undefined);
+                }
                 return;
+            }
             const gateMessages = new Set();
             const revokeGateMessages = () => {
                 for (const id of gateMessages) {
@@ -10834,55 +11245,61 @@ export function apply(ctx, config = {}, observers) {
                     return undefined;
                 }
             })();
-            const checkpointOptions = (turn) => ({
-                ...checkpointFreshness(sessionId, turn),
-                workerVisible: workerToolVisible(payload.agent),
-                enforceParallel: checkpointApplicability.enforceParallel,
-                assignments: [
-                    ...(laneAssignments.get(sessionId) ?? new Map()).values(),
-                ].flatMap((lanes) => [...lanes.values()]),
-                questionReplies: replyEvidence.replies,
-                ...(replyEvidence.answerOrders === undefined
-                    ? {}
-                    : { answerOrders: replyEvidence.answerOrders }),
-                ...(replyEvidence.pendingAsks === undefined
-                    ? {}
-                    : { pendingAsks: replyEvidence.pendingAsks }),
-                ...(replyEvidence.checkpointOrder === undefined
-                    ? {}
-                    : { checkpointOrder: replyEvidence.checkpointOrder }),
-                ...(replyEvidence.lastDirectMessageSeq === undefined
-                    ? {}
-                    : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
-                defaultOnPending: effectiveDefaultOnPending,
-                ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
-                    ? {
-                        amendmentJournalState: (() => {
-                            try {
-                                const state = goalContinuity.amendmentJournalStateFor?.(payload.agent);
-                                return state === 'ok' || state === 'missing' ? state : 'unreadable';
-                            }
-                            catch {
-                                return 'unreadable';
-                            }
-                        })(),
-                    }
-                    : {}),
-                ...(typeof goalContinuity?.assumptionActiveFor === 'function'
-                    ? {
-                        assumptionActive: (askCallId, askCallIdKey, legacy) => {
-                            try {
-                                return (goalContinuity.assumptionActiveFor?.(payload.agent, askCallId, askCallIdKey, legacy) === true);
-                            }
-                            catch {
-                                return false;
-                            }
-                        },
-                    }
-                    : {}),
-                ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
-                ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
-            });
+            const checkpointOptions = async (turn) => {
+                const managed = await executionService
+                    .checkpointContext(workspace, sessionId, journal.time())
+                    .catch(() => undefined);
+                return {
+                    ...checkpointFreshness(sessionId, turn),
+                    workerVisible: workerToolVisible(payload.agent),
+                    enforceParallel: checkpointApplicability.enforceParallel,
+                    assignments: [
+                        ...(laneAssignments.get(sessionId) ?? new Map()).values(),
+                    ].flatMap((lanes) => [...lanes.values()]),
+                    questionReplies: replyEvidence.replies,
+                    ...(replyEvidence.answerOrders === undefined
+                        ? {}
+                        : { answerOrders: replyEvidence.answerOrders }),
+                    ...(replyEvidence.pendingAsks === undefined
+                        ? {}
+                        : { pendingAsks: replyEvidence.pendingAsks }),
+                    ...(replyEvidence.checkpointOrder === undefined
+                        ? {}
+                        : { checkpointOrder: replyEvidence.checkpointOrder }),
+                    ...(replyEvidence.lastDirectMessageSeq === undefined
+                        ? {}
+                        : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
+                    defaultOnPending: effectiveDefaultOnPending,
+                    ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+                        ? {
+                            amendmentJournalState: (() => {
+                                try {
+                                    const state = goalContinuity.amendmentJournalStateFor?.(payload.agent);
+                                    return state === 'ok' || state === 'missing' ? state : 'unreadable';
+                                }
+                                catch {
+                                    return 'unreadable';
+                                }
+                            })(),
+                        }
+                        : {}),
+                    ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+                        ? {
+                            assumptionActive: (askCallId, askCallIdKey, legacy) => {
+                                try {
+                                    return (goalContinuity.assumptionActiveFor?.(payload.agent, askCallId, askCallIdKey, legacy) === true);
+                                }
+                                catch {
+                                    return false;
+                                }
+                            },
+                        }
+                        : {}),
+                    ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+                    ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
+                    ...(managed === undefined ? {} : { managed }),
+                };
+            };
             const checkpointTurnOf = (path) => {
                 const name = path.replaceAll('\\', '/').split('/').at(-1) ?? '';
                 const turn = Number(name.replace(/\.json$/u, ''));
@@ -11494,7 +11911,7 @@ export function apply(ctx, config = {}, observers) {
                         definition.id === 'retro' &&
                         typeof run.context.checkpoint === 'string' &&
                         checkpointTurnOf(run.context.checkpoint) === payload.turn) {
-                        const DEBUG_ISSUE = checkpointGateIssue(workspace, run.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn));
+                        const DEBUG_ISSUE = checkpointGateIssue(workspace, run.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
                         if (DEBUG_ISSUE !== undefined) {
                             advanced.set(run.id, run);
                             advancedGenerations.set(run.id, generation);
@@ -11695,7 +12112,7 @@ export function apply(ctx, config = {}, observers) {
                         : { ok: false, text: `rule "task-review": ${text}` })
                     : undefined;
                 const checkpointIssue = definition.id === 'retro' && typeof current.context.checkpoint === 'string'
-                    ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn))
+                    ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn))
                     : undefined;
                 const closeContext = {
                     workspace,
@@ -11982,7 +12399,7 @@ export function apply(ctx, config = {}, observers) {
                     currentRetro.status !== 'interrupted' &&
                     currentRetro.status !== 'failed' &&
                     typeof currentRetro.context.checkpoint === 'string') {
-                    const issue = checkpointGateIssue(workspace, currentRetro.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn));
+                    const issue = checkpointGateIssue(workspace, currentRetro.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
                     const blocks = currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0;
                     const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3;
                     const alreadyUnchecked = (currentRetro.violations ?? []).some((violation) => violation.reason?.includes('checkpoint freshness refused') === true);
@@ -12123,6 +12540,13 @@ export function apply(ctx, config = {}, observers) {
             definitions,
             auth,
             maxRuns,
+            execution: executionService,
+            executionCaller: {
+                sessionId: String(agent.session.id),
+                workspace,
+                repositoryId: workspace,
+                ...(entryTurn === undefined ? {} : { originTurn: entryTurn }),
+            },
             ...(questions === undefined ? {} : { questions }),
             now: () => journal.time(),
             sessionExecuting: (session) => services.agents.get(session)?.status === 'running',
@@ -12594,13 +13018,25 @@ export function apply(ctx, config = {}, observers) {
     if (toolsService?.register !== undefined) {
         ctx.effect(() => toolsService.register({
             name: 'workflows',
-            description: 'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, or request adoption of an existing change after a direct user confirmation. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
+            description: 'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, request adoption of an existing change after a direct user confirmation, or begin, inspect, or stop a continuous execution. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
             parameters: {
                 type: 'object',
                 properties: {
                     action: {
                         type: 'string',
-                        enum: ['list', 'start', 'resume', 'status', 'evidence', 'cancel', 'adopt', 'note'],
+                        enum: [
+                            'list',
+                            'start',
+                            'resume',
+                            'status',
+                            'evidence',
+                            'cancel',
+                            'adopt',
+                            'note',
+                            'execution_begin',
+                            'execution_status',
+                            'execution_stop',
+                        ],
                         description: 'The bounded action to run.',
                     },
                     all: {
@@ -12630,6 +13066,31 @@ export function apply(ctx, config = {}, observers) {
                     reason: {
                         type: 'string',
                         description: 'The note action only: why the task spans turns or is blocked, recorded with the worktree digest.',
+                    },
+                    scope: {
+                        type: 'object',
+                        properties: {
+                            kind: { type: 'string', enum: ['changes', 'active_changes', 'task'] },
+                            changes: { type: 'array', items: { type: 'string' } },
+                            description: { type: 'string' },
+                            paths: { type: 'array', items: { type: 'string' } },
+                        },
+                        required: ['kind'],
+                        additionalProperties: false,
+                        description: 'execution_begin only: the scope to reconcile with the complete authenticated owner outcome.',
+                    },
+                    completion: {
+                        type: 'string',
+                        enum: ['implement', 'archive', 'integrate'],
+                        description: 'execution_begin only: the requested completion boundary.',
+                    },
+                    parallel: {
+                        type: 'boolean',
+                        description: 'execution_begin only: false restricts delegation further; true never relaxes an owner restriction.',
+                    },
+                    executionId: {
+                        type: 'string',
+                        description: 'execution_status and execution_stop only: the execution identity.',
                     },
                     evidence: {
                         type: 'object',
@@ -12902,6 +13363,7 @@ export function apply(ctx, config = {}, observers) {
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
         readAuthenticatedRun: authenticatedRunLookup,
+        executionStatusFor: (workspace) => executionService.projection(workspace),
         reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
             includeExpired: true,
         }),

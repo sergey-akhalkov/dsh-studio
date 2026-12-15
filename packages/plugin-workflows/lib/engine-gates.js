@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { lastCodeWriteAt, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, } from './evidence.js';
 import { isInside } from './fs-change.js';
-import { evaluateLaneParity, evaluateProgressParity } from './gates.js';
+import { evaluateLaneParity, evaluateProgressParity, managedCompletionRefusal, } from './gates.js';
 import { defaultGit, worktreeDigest } from './git.js';
 import { notePathFor, readProgressNote, readSerialDecisions, serialDecisionPath, } from './notes.js';
 import { bindingAcceptsProvider, reviewerBinding, taskReviewCoverage, } from './parity.js';
@@ -1072,6 +1072,7 @@ export async function evaluateOwnedLaneGate(input) {
             : await input.resolvePaths();
     const decision = evaluateLaneParity({
         plan,
+        change: input.change,
         ticked,
         assigned: [...assigned],
         implementationChanged: input.codeChanged,
@@ -1079,6 +1080,7 @@ export async function evaluateOwnedLaneGate(input) {
         blocked: evidence.blocked,
         serial: evidence.serial,
         workspace: resolved.leadRoot,
+        ...(input.managed === undefined ? {} : { managed: input.managed }),
     });
     if (decision.decision === 'allow')
         return decision;
@@ -1106,6 +1108,23 @@ export async function goalCompletionRefusal(input) {
         return undefined;
     if (!isRecord(input.exec.arguments) || input.exec.arguments.action !== 'complete') {
         return undefined;
+    }
+    if (input.managedCompletion !== undefined) {
+        let managedRefusal;
+        try {
+            const result = await input.managedCompletion();
+            managedRefusal =
+                typeof result === 'string'
+                    ? result
+                    : result === undefined
+                        ? undefined
+                        : managedCompletionRefusal(result);
+        }
+        catch (error) {
+            managedRefusal = `goal completion refused: the managed completion guard could not be verified (${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}); the goal stays active.`;
+        }
+        if (managedRefusal !== undefined)
+            return managedRefusal;
     }
     if (!input.definitions.some((definition) => definition.id === 'task-review'))
         return undefined;
@@ -1137,3 +1156,4 @@ export async function goalCompletionRefusal(input) {
     gaps.push('The goal stays active. Run the workflows review calls above and complete the goal again; to close the work instead, archive the change.');
     return gaps.join('\n');
 }
+export { evaluateManagedCompletion, managedCompletionRefusal } from './gates.js';

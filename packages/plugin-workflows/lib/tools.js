@@ -1,6 +1,7 @@
 import { adoptChange } from './adoption.js';
 import { CHANGE_NAME } from './command-parse.js';
 import { collectEvidencePaths, verifyEvidence } from './evidence.js';
+import { executionFailure } from './execution/scope.js';
 import { PROGRESS_STATUSES } from './notes.js';
 import { snapshotFallbackCategoryOf } from './review-snapshot.js';
 import { liveSlotCount, reviewDurationsView } from './runs.js';
@@ -20,6 +21,9 @@ export const WORKFLOWS_TOOL_ACTIONS = [
     'cancel',
     'adopt',
     'note',
+    'execution_begin',
+    'execution_status',
+    'execution_stop',
 ];
 function fail(message) {
     throw new Error(`workflows: ${message}`);
@@ -45,6 +49,10 @@ export function parseWorkflowsToolArgs(value) {
         'section',
         'status',
         'reason',
+        'scope',
+        'completion',
+        'parallel',
+        'executionId',
     ]);
     for (const key of Object.keys(args)) {
         if (!allowed.has(key)) {
@@ -93,9 +101,72 @@ export function parseWorkflowsToolArgs(value) {
     const task = text('task');
     const section = text('section');
     const reason = text('reason');
+    const executionId = text('executionId');
     const all = args.all;
     if (all !== undefined && typeof all !== 'boolean')
         fail('all must be a boolean');
+    let scope;
+    if (args.scope !== undefined) {
+        const raw = objectArgs(args.scope);
+        if (raw.kind === 'changes') {
+            if (Object.keys(raw).some((key) => key !== 'kind' && key !== 'changes')) {
+                fail('scope with kind changes accepts only kind and changes');
+            }
+            if (!Array.isArray(raw.changes) || raw.changes.length === 0) {
+                fail('scope.changes must be a non-empty array of change names');
+            }
+            const changes = [];
+            for (const entry of raw.changes) {
+                if (typeof entry !== 'string' || !CHANGE_NAME.test(entry)) {
+                    fail('scope.changes entries must be plain kebab-case change names');
+                }
+                if (!changes.includes(entry))
+                    changes.push(entry);
+            }
+            scope = { kind: 'changes', changes };
+        }
+        else if (raw.kind === 'active_changes') {
+            if (Object.keys(raw).some((key) => key !== 'kind')) {
+                fail('scope with kind active_changes accepts only kind');
+            }
+            scope = { kind: 'active_changes' };
+        }
+        else if (raw.kind === 'task') {
+            if (Object.keys(raw).some((key) => key !== 'kind' && key !== 'description' && key !== 'paths')) {
+                fail('scope with kind task accepts only kind, description, and paths');
+            }
+            if (typeof raw.description !== 'string' || raw.description.trim() === '') {
+                fail('scope.description must be a non-empty string');
+            }
+            if (!Array.isArray(raw.paths) || raw.paths.length === 0) {
+                fail('scope.paths must be a non-empty array of repository-relative paths');
+            }
+            const paths = [];
+            for (const entry of raw.paths) {
+                if (typeof entry !== 'string' || entry.trim() === '') {
+                    fail('scope.paths entries must be non-empty repository-relative paths');
+                }
+                paths.push(entry);
+            }
+            scope = { kind: 'task', description: raw.description, paths };
+        }
+        else {
+            fail('scope.kind must be changes, active_changes, or task');
+        }
+    }
+    let completion;
+    if (args.completion !== undefined) {
+        if (args.completion !== 'implement' &&
+            args.completion !== 'archive' &&
+            args.completion !== 'integrate') {
+            fail('completion must be implement, archive, or integrate');
+        }
+        completion = args.completion;
+    }
+    if (args.parallel !== undefined && typeof args.parallel !== 'boolean') {
+        fail('parallel must be a boolean');
+    }
+    const parallel = args.parallel;
     // The batch form owns the selection, so a named definition or selector is
     // refused instead of being silently ignored.
     if (all === true) {
@@ -117,6 +188,24 @@ export function parseWorkflowsToolArgs(value) {
     if (section !== undefined && action !== 'start') {
         fail('a section selector is available only to the start action');
     }
+    if (action === 'execution_begin') {
+        if (scope === undefined)
+            fail('execution_begin needs a scope');
+        if (completion === undefined) {
+            fail('execution_begin needs a completion boundary: implement, archive, or integrate');
+        }
+    }
+    if (action === 'execution_status' || action === 'execution_stop') {
+        if (executionId === undefined)
+            fail(`${action} needs an executionId`);
+    }
+    if (action !== 'execution_begin' &&
+        (scope !== undefined || completion !== undefined || parallel !== undefined)) {
+        fail('scope, completion, and parallel are available only to execution_begin');
+    }
+    if (action !== 'execution_status' && action !== 'execution_stop' && executionId !== undefined) {
+        fail('executionId is available only to execution_status and execution_stop');
+    }
     return {
         action: action,
         ...(all === undefined ? {} : { all }),
@@ -129,6 +218,10 @@ export function parseWorkflowsToolArgs(value) {
         ...(section === undefined ? {} : { section }),
         ...(status === undefined ? {} : { status }),
         ...(reason === undefined ? {} : { reason }),
+        ...(scope === undefined ? {} : { scope }),
+        ...(completion === undefined ? {} : { completion }),
+        ...(parallel === undefined ? {} : { parallel }),
+        ...(executionId === undefined ? {} : { executionId }),
     };
 }
 async function verifiedReferences(evidence, context) {
@@ -308,7 +401,22 @@ async function sessionRun(host, runId, options = {}) {
 }
 /** Execute one tool action. */
 export async function executeWorkflowsTool(value, host) {
-    const request = parseWorkflowsToolArgs(value);
+    let request;
+    try {
+        request = parseWorkflowsToolArgs(value);
+    }
+    catch (error) {
+        const rawAction = typeof value === 'object' && value !== null && !Array.isArray(value)
+            ? value.action
+            : undefined;
+        if (typeof rawAction === 'string' &&
+            (rawAction === 'execution_begin' ||
+                rawAction === 'execution_status' ||
+                rawAction === 'execution_stop')) {
+            return serializeExecutionResponse(executionFailure('OWNER_DECISION_REQUIRED', error instanceof Error ? error.message : String(error), { details: { field: 'arguments' } }));
+        }
+        throw error;
+    }
     const at = host.now?.() ?? Date.now();
     switch (request.action) {
         case 'list': {
@@ -511,5 +619,41 @@ export async function executeWorkflowsTool(value, host) {
             await host.cancelRun(request.runId, at);
             return `run ${request.runId} cancelled`;
         }
+        case 'execution_begin':
+        case 'execution_status':
+        case 'execution_stop': {
+            const caller = host.executionCaller ?? {
+                sessionId: host.session,
+                workspace: host.workspace,
+            };
+            const execution = host.execution;
+            if (execution === undefined) {
+                return serializeExecutionResponse(executionFailure('CAPABILITY_UNAVAILABLE', 'continuous execution is not available on this Host'));
+            }
+            if (request.action === 'execution_begin') {
+                if (request.scope === undefined || request.completion === undefined) {
+                    fail('execution_begin needs a scope and a completion boundary');
+                }
+                return serializeExecutionResponse(await execution.begin(caller, {
+                    scope: request.scope,
+                    completion: request.completion,
+                    ...(request.parallel === undefined ? {} : { parallel: request.parallel }),
+                }));
+            }
+            if (request.executionId === undefined)
+                fail(`${request.action} needs an executionId`);
+            if (request.action === 'execution_status') {
+                return serializeExecutionResponse(await execution.status(caller, { executionId: request.executionId }));
+            }
+            return serializeExecutionResponse(await execution.stop(caller, { executionId: request.executionId }));
+        }
     }
+}
+const MAX_EXECUTION_RESPONSE_CHARS = 16_000;
+/** Serialize one bounded execution response for the existing text tool transport. */
+function serializeExecutionResponse(response) {
+    const text = JSON.stringify(response);
+    if (text.length <= MAX_EXECUTION_RESPONSE_CHARS)
+        return text;
+    return JSON.stringify(executionFailure('INTERNAL_ERROR', 'the execution response exceeded the bounded tool transport limit', { retryable: true }));
 }

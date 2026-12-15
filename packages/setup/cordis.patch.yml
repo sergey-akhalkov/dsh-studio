@@ -388,6 +388,10 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
+    continuousExecution:
+      enabled: false
+      maxWriteLanes: 8
+      assessmentIntervalSeconds: 900
 - id: dsh-studio-worktrees
   config:
     staleDays: 7

@@ -1,6 +1,6 @@
 import type { Definition } from './definitions.js';
 import { type ToolCallObservation } from './evidence.js';
-import { type LaneParityLane } from './gates.js';
+import { type LaneParityLane, type ManagedCompletionInput, type ManagedLaneGateContext } from './gates.js';
 import { type GitRunner } from './git.js';
 import { type ProgressNote } from './notes.js';
 import { type ReviewUnit, type ReviewUnitSettlement, type ReviewUnitTextOptions } from './parity.js';
@@ -152,6 +152,8 @@ export interface LaneGateInput extends GateEvidence {
         readonly leadRoot: string;
         readonly sessionCwd: string;
     }>;
+    /** Host-authenticated managed snapshot; absent preserves ordinary checks. */
+    readonly managed?: ManagedLaneGateContext;
 }
 export interface LaneGateDecision extends GateDecision {
     readonly lanes?: readonly LaneParityLane[];
@@ -189,6 +191,11 @@ export interface GoalGuardInput {
      * and the task-review definition is installed.
      */
     readonly involved: () => Promise<ReadonlySet<string> | undefined>;
+    /**
+     * Independent managed outcome guard for linked authorized work. It runs even
+     * without the task-review definition; absent preserves legacy behavior.
+     */
+    readonly managedCompletion?: () => Promise<ManagedCompletionInput | string | undefined>;
 }
 /**
  * The goal-complete guard: completing a goal is refused while a change the
@@ -197,3 +204,4 @@ export interface GoalGuardInput {
  * changes outside the session's involvement never decide this goal.
  */
 export declare function goalCompletionRefusal(input: GoalGuardInput): Promise<string | undefined>;
+export { evaluateManagedCompletion, managedCompletionRefusal } from './gates.js';

@@ -12,6 +12,89 @@ declare module '@deepseek-ai/dsh-llm' {
 export declare const name = "@dsh-studio/plugin-goal-continuity";
 /** Services the supervisor and the checkpoint tool need. */
 export declare const inject: string[];
+/**
+ * Optional Workflows service used for managed checkpoint coverage, capacity
+ * deferrals, remedy lineage, standalone start bindings and the independent
+ * completion guard. The service is absent unless Workflows provides it; absence
+ * preserves legacy checkpoint behavior.
+ */
+export declare const MANAGED_EXECUTION_SERVICE = "workflowsExecution";
+export interface ManagedCheckpointHostBinding {
+    readonly coverage?: unknown;
+    readonly deferral?: unknown;
+    readonly remedyLineage?: unknown;
+    /** Verified non-inline pending identities, deduplicated into derivedRemaining. */
+    readonly pending?: {
+        readonly queuedLaneIds?: readonly string[];
+        readonly overflowLaneIds?: readonly string[];
+        readonly obligationIds?: readonly string[];
+        readonly queuedCount?: number;
+        readonly overflowCount?: number;
+        readonly obligationCount?: number;
+    };
+}
+export interface ManagedCheckpointPrepareRequest {
+    readonly workspace: string;
+    readonly sessionId: string;
+    readonly turn: number;
+    readonly checkpointId: string;
+    readonly callId: string;
+    readonly sequence?: number;
+    readonly outcome: 'done' | 'continue';
+    readonly arguments: Readonly<Record<string, unknown>>;
+    readonly previousRecord?: Readonly<Record<string, unknown>>;
+    readonly legacyAutomation: boolean;
+    readonly now: number;
+}
+export interface ManagedCompletionGuardRequest {
+    readonly workspace: string;
+    readonly sessionId: string;
+    readonly turn: number;
+    readonly checkpointId: string;
+    readonly callId: string;
+    readonly sequence?: number;
+    readonly outcome: 'done';
+    readonly arguments: Readonly<Record<string, unknown>>;
+    readonly legacyAutomation: boolean;
+}
+export interface ManagedLaneStartRequest {
+    readonly workspace: string;
+    readonly sessionId: string;
+    readonly turn?: number;
+    readonly checkpointId: string;
+    readonly laneId: string;
+    readonly kind: 'plan' | 'checkpoint';
+    readonly change?: string;
+    readonly n?: number;
+    readonly arguments: Readonly<Record<string, unknown>>;
+    readonly cwd?: string;
+}
+export interface ManagedLaneStartResolution {
+    readonly laneKey: string;
+    readonly fingerprint: string;
+    readonly mode: 'read' | 'write';
+    readonly scope?: readonly string[];
+    readonly root?: string;
+    readonly store?: string;
+    readonly cwd?: string;
+    readonly owner?: string;
+    readonly assignmentId?: string;
+    readonly checkpointId?: string;
+    readonly confirmed?: boolean;
+    readonly exited?: boolean;
+    readonly childId?: string;
+    readonly planKey?: string;
+    readonly rootSessionId?: string;
+    readonly executionId?: string;
+    readonly scopeRevision?: number;
+    readonly generation?: number;
+    readonly originTurn?: number;
+}
+export interface ManagedCheckpointHost {
+    prepareCheckpoint?(request: ManagedCheckpointPrepareRequest): Promise<ManagedCheckpointHostBinding | undefined> | ManagedCheckpointHostBinding | undefined;
+    completionRefusal?(request: ManagedCompletionGuardRequest): Promise<string | undefined> | string | undefined;
+    resolveLaneStart?(request: ManagedLaneStartRequest): Promise<ManagedLaneStartResolution | undefined> | ManagedLaneStartResolution | undefined;
+}
 /** Independent user-decision review policy nested under `blockReview`. */
 export interface BlockReviewConfig {
     /** Review proposed blocks at all (default true); the supervisor keeps running when false. */

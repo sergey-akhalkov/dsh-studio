@@ -12,31 +12,40 @@ export class AdmissionLockError extends Error {
 }
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_POLL_MS = 20;
+const DEFAULT_STALE_MS = 120_000;
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 export function fileLockPath(workspace, name) {
     if (!/^[A-Za-z0-9._-]+$/u.test(name))
         throw new AdmissionLockError('invalid lock name');
     return join(workspace, '.dsh', 'workflows', 'locks', `${name}.lock`);
 }
-async function ownerPid(lock) {
+async function ownerInfo(lock) {
     try {
         const parsed = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'));
         if (typeof parsed !== 'object' || parsed === null)
             return undefined;
-        const pid = parsed.pid;
-        return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+        const record = parsed;
+        const pid = record.pid;
+        if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0)
+            return undefined;
+        return {
+            pid,
+            ...(typeof record.at === 'number' && Number.isFinite(record.at) ? { at: record.at } : {}),
+        };
     }
     catch {
         return undefined;
     }
 }
 /** True only when the recorded owner process is proven dead. */
-async function ownerIsDead(lock) {
-    const pid = await ownerPid(lock);
-    if (pid === undefined)
+async function ownerIsDead(lock, staleMs) {
+    const owner = await ownerInfo(lock);
+    if (owner === undefined)
         return false;
+    if (owner.at !== undefined && Date.now() - owner.at >= staleMs)
+        return true;
     try {
-        process.kill(pid, 0);
+        process.kill(owner.pid, 0);
         return false;
     }
     catch (error) {
@@ -46,6 +55,7 @@ async function ownerIsDead(lock) {
 export async function acquireFileLock(workspace, name, options = {}) {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
+    const staleMs = options.staleMs ?? DEFAULT_STALE_MS;
     const lock = fileLockPath(workspace, name);
     const token = `${String(process.pid)}-${randomUUID()}`;
     const staged = `${lock}.${token}.tmp`;
@@ -107,7 +117,7 @@ export async function acquireFileLock(workspace, name, options = {}) {
                 await rm(staged, { recursive: true, force: true });
                 throw new AdmissionLockError(`the workflow lock could not be taken: ${String(error)}`);
             }
-            if (await ownerIsDead(lock)) {
+            if (await ownerIsDead(lock, staleMs)) {
                 // Move the dead lock aside atomically so a concurrent reclaimer never
                 // deletes the live lock another process just published.
                 const dead = `${lock}.dead.${token}`;

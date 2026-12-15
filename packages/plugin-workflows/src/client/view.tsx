@@ -4,6 +4,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode, RefObject } from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ExecutionPanel } from './execution.tsx'
 import {
   definitionEvaluationId,
   StepPreparation,
@@ -72,6 +73,7 @@ export const VIEW_CSS = `
 .dsh-wf-table th { padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxxs-strong-11); letter-spacing: 0.04em; text-transform: uppercase; font-weight: 600; text-align: left; }
 .dsh-wf-table td { padding: 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); text-align: left; vertical-align: top; }
 .dsh-wf-table tr:last-child td { border-bottom: none; }
+.dsh-wf-table-wrap { max-width: 100%; overflow-x: auto; }
 .dsh-wf-table td:first-child { font-weight: 600; }
 .dsh-wf-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xxs-12); white-space: nowrap; }
 .dsh-wf-evidence-kind { color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
@@ -444,6 +446,7 @@ export function WorkflowsLoaded(props: WorkflowsLoadedProps): ReactNode {
   } else if (segment === 'workflows') {
     body = (
       <>
+        <ExecutionPanel execution={loaded.health.execution} t={t} />
         <StepPreparation steps={loaded.phases ?? []} t={t} />
         <WorkflowOverview
           definitions={loaded.definitions}

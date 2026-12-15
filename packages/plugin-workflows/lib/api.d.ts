@@ -1,4 +1,5 @@
 import { type Definition } from './definitions.js';
+import { type ExecutionProjection } from './execution/projection.js';
 import type { WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
 import { type PhaseSpan } from './phases.js';
@@ -92,6 +93,11 @@ export interface WorkflowApiServices {
     readonly reviewFeedFor?: (workspace: string, sessions?: readonly string[], authenticatedRun?: AuthenticatedRunLookup) => Promise<ReviewFeed>;
     /** Stop one admitted live review run of the workspace; false when it is not live. */
     readonly cancelReviewFor?: (workspace: string, session: string, runId: string) => Promise<boolean>;
+    /**
+     * Read-only continuous execution projection for one workspace. The provider
+     * only reads registry/observations; it never starts work or mutates state.
+     */
+    readonly executionStatusFor?: (workspace: string) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined;
 }
 /** One measured step as the phases route serves it: pairs only, never prompt text. */
 export interface PhaseStepEntry {

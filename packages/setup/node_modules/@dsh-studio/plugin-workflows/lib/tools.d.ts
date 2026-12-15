@@ -1,5 +1,7 @@
 import type { Definition, Step } from './definitions.js';
 import { type EvidenceContext } from './evidence.js';
+import type { CompletionBoundary, ScopeInput } from './execution/contracts.js';
+import { type ExecutionCaller, type ExecutionService } from './execution/scope.js';
 import type { HumanQuestionService } from './executors.js';
 import type { HostAuth } from './host-auth.js';
 import { type NoteInput, type ProgressStatus } from './notes.js';
@@ -11,7 +13,7 @@ import { type WorkflowRun } from './runs.js';
  * accepts a script, a definition body, an install, a receipt write outside the
  * adoption path, or a text claim.
  */
-export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume", "status", "evidence", "cancel", "adopt", "note"];
+export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume", "status", "evidence", "cancel", "adopt", "note", "execution_begin", "execution_status", "execution_stop"];
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number];
 export interface WorkflowsToolRequest {
     readonly action: WorkflowsToolAction;
@@ -33,6 +35,14 @@ export interface WorkflowsToolRequest {
     readonly section?: string;
     readonly status?: ProgressStatus;
     readonly reason?: string;
+    /** execution_begin only: the scope proposed for reconciliation with owner intake. */
+    readonly scope?: ScopeInput;
+    /** execution_begin only: the requested completion boundary. */
+    readonly completion?: CompletionBoundary;
+    /** execution_begin only: a stricter delegation choice; never relaxes owner limits. */
+    readonly parallel?: boolean;
+    /** execution_status and execution_stop only: the execution to inspect or stop. */
+    readonly executionId?: string;
 }
 /** The read-time liveness of one review step: the executor, its unit, or nothing. */
 export interface ReviewLiveness {
@@ -109,6 +119,10 @@ export interface WorkflowsToolHost {
     evidenceContext?(run: WorkflowRun, step: Step): Partial<EvidenceContext>;
     /** Write the owned progress note; absent means this host cannot record one. */
     note?(input: NoteInput): Promise<string>;
+    /** The continuous execution facade; absent means the capability is unavailable. */
+    readonly execution?: ExecutionService;
+    /** Host-verified caller identity for execution actions. */
+    readonly executionCaller?: ExecutionCaller;
 }
 /** Parse and validate the tool arguments; an unknown field is refused. */
 export declare function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest;
