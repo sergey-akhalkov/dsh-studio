@@ -26,9 +26,14 @@ import {
 import {
   planExecutionWorktree,
   prepareExecutionWorktree,
+  verifyExecutionWorktree,
 } from '../../src/host/execution/worktrees.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
-import { reserveLaneRoot } from '../../src/host/lane-roots.ts'
+import {
+  LaneRootStoreError,
+  laneRootStoreRoot,
+  reserveLaneRoot,
+} from '../../src/host/lane-roots.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -99,18 +104,113 @@ function childDescriptor(
   id: string,
   paths: readonly string[],
   fingerprint: string,
+  taskIds: readonly string[] = [`task-${id}`],
+  deliverableSubsets: readonly string[] = [`deliverable-${id}`],
 ): ExecutionChild {
   return {
     childId: id,
     parentPlanKey: 'demo#1',
     parentHeadingFingerprint: 'heading-fingerprint',
     partitionRevision: 1,
-    taskIds: [`task-${id}`],
-    deliverableSubsets: [`deliverable-${id}`],
+    taskIds,
+    deliverableSubsets,
     paths,
     mode: 'write',
     fingerprint,
   }
+}
+
+function planLaneFixture(input: {
+  readonly executionId: string
+  readonly laneId: string
+  readonly taskCoverage?: readonly string[]
+  readonly paths?: readonly string[]
+  readonly scopeRevision?: number
+  readonly generation?: number
+}): { readonly lane: ExecutionLane; readonly summary: ExecutionSummary } {
+  const lane: ExecutionLane = {
+    id: input.laneId,
+    executionId: input.executionId,
+    unitId: 'unit-demo',
+    kind: 'plan',
+    state: 'running',
+    owner: 'worker-1',
+    taskCoverage: input.taskCoverage ?? ['task-a', 'task-b'],
+    paths: input.paths ?? ['src/a.ts', 'src/b.ts'],
+    mode: 'write',
+    dependencies: [],
+    fingerprint: 'broad-fp',
+  }
+  const summary: ExecutionSummary = {
+    executionId: input.executionId,
+    authorizationId: 'auth-demo',
+    rootSessionId: 's1',
+    workspaceId: 'w1',
+    repositoryId: 'repo',
+    scopeRevision: input.scopeRevision ?? 1,
+    state: 'running',
+    completion: 'implement',
+    parallel: true,
+    writingLimit: 8,
+    maxWriteLanes: 8,
+    assessmentIntervalSeconds: 900,
+    outcomes: [],
+    units: [],
+    lanes: [lane],
+    assessmentsDue: [],
+    bottleneckIds: [],
+    generation: input.generation ?? 1,
+    cancellationGeneration: 0,
+  }
+  return { lane, summary }
+}
+
+async function activateBroadReservation(
+  fixture: RepoFixture,
+  options: { readonly auth: HostAuth; readonly clock?: () => number },
+  input: {
+    readonly executionId: string
+    readonly laneId?: string
+    readonly taskCoverage?: readonly string[]
+    readonly writingLimit?: number
+  },
+): Promise<{ readonly reservationId: string; readonly lane: ExecutionLane }> {
+  const laneId = input.laneId ?? 'demo#1'
+  const { lane, summary } = planLaneFixture({
+    executionId: input.executionId,
+    laneId,
+    ...(input.taskCoverage === undefined ? {} : { taskCoverage: input.taskCoverage }),
+  })
+  const initialState: ExecutionRegistryState = {
+    ...EMPTY_EXECUTION_REGISTRY,
+    executions: { [input.executionId]: summary },
+    lanes: { [laneId]: lane },
+  }
+  await transactExecutionRegistry(fixture.repo, options, () => ({
+    state: initialState,
+    reservations: [],
+    recovery: { required: false },
+  }))
+  const broad = await reserveExecutionLane(fixture.repo, options, {
+    executionId: input.executionId,
+    laneId,
+    ownerSessionId: 's1',
+    workspaceId: 'w1',
+    fingerprint: 'broad-fp',
+    mode: 'write',
+    paths: ['src/a.ts', 'src/b.ts'],
+    scopeRevision: 1,
+    generation: 1,
+    writingLimit: input.writingLimit ?? 3,
+  })
+  if (!broad.ok) throw new Error(`broad reservation failed: ${broad.reason}`)
+  const active = await transitionExecutionReservation(fixture.repo, options, {
+    reservationId: broad.reservation.id,
+    state: 'active',
+    expectedFingerprint: 'broad-fp',
+  })
+  if (!active.ok) throw new Error(`broad activation failed: ${active.reason}`)
+  return { reservationId: broad.reservation.id, lane }
 }
 
 describe('authenticated repository reservation registry', () => {
@@ -413,6 +513,333 @@ describe('authenticated repository reservation registry', () => {
     )
     expect(result.ok).toBe(true)
   })
+
+  it('serializes recovery of an abandoned lock across independent registry instances', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const lock = join(fixture.commonDir, 'dsh-studio', 'execution', 'state.lock')
+    await mkdir(lock, { recursive: true })
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'dead', pid: 2147483646 }))
+    const loadCopy = async (id: 'a' | 'b') =>
+      (id === 'a'
+        ? // @ts-expect-error -- the Vite query loads an independent registry module instance
+          await import('../../src/host/execution/registry.ts?copy=a')
+        : // @ts-expect-error -- the Vite query loads an independent registry module instance
+          await import(
+            '../../src/host/execution/registry.ts?copy=b'
+          )) as typeof import('../../src/host/execution/registry.ts')
+    const [firstRegistry, secondRegistry] = await Promise.all([loadCopy('a'), loadCopy('b')])
+    expect(firstRegistry).not.toBe(secondRegistry)
+    const options = { auth, clock: () => 3100 }
+    const input = {
+      executionId: 'exec-lock-race',
+      laneId: 'demo#1',
+      ownerSessionId: 'session-a',
+      workspaceId: 'w-a',
+      fingerprint: 'fp-a',
+      mode: 'write' as const,
+      paths: ['src/a.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 1,
+    }
+    const [first, second] = await Promise.all([
+      firstRegistry.reserveExecutionLane(fixture.repo, options, input),
+      secondRegistry.reserveExecutionLane(fixture.repo, options, {
+        ...input,
+        ownerSessionId: 'session-b',
+        workspaceId: 'w-b',
+        fingerprint: 'fp-b',
+      }),
+    ])
+    expect([first, second].filter((entry) => entry.ok)).toHaveLength(1)
+    const loser = [first, second].find((entry) => !entry.ok)
+    expect(loser && !loser.ok ? loser.code : undefined).toBe('CONFLICT')
+    const stored = await readExecutionRegistry(fixture.repo, options)
+    expect(stored.document.reservations).toHaveLength(1)
+    expect(stored.document.state.generation).toBe(1)
+  })
+
+  it('refuses recovery without authenticated records and preserves stops and owners on key mismatch', async () => {
+    const fixture = await repoFixture({ linked: false })
+    let now = 8100
+    const options = { auth, clock: () => now }
+    const reserved = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-key',
+      laneId: 'lane-a',
+      ownerSessionId: 's1',
+      workspaceId: 'w1',
+      fingerprint: 'fp-a',
+      mode: 'write',
+      paths: ['src/a.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 1,
+    })
+    expect(reserved.ok).toBe(true)
+    now = 8200
+    const stopped = await stopExecution(fixture.repo, options, { executionId: 'exec-key' })
+    expect(stopped.ok).toBe(true)
+    const paths = [
+      statePath(fixture),
+      join(fixture.commonDir, 'dsh-studio', 'execution', 'state.backup.json'),
+      join(fixture.commonDir, 'dsh-studio', 'execution', 'stops.json'),
+    ]
+    const before = await Promise.all(paths.map(readText))
+    const otherOptions = { auth: HostAuth.fromKey(Buffer.alloc(32, 9)), clock: () => now }
+    const observed = await readExecutionRegistry(fixture.repo, otherOptions)
+    expect(observed.status).toBe('recovery')
+    await expect(recoverExecutionRegistry(fixture.repo, otherOptions)).rejects.toThrow()
+    await expect(
+      recoverExecutionRegistry(fixture.repo, otherOptions, {
+        expectedGeneration: observed.document.state.generation,
+        state: observed.document.state,
+        reservations: observed.document.reservations,
+      }),
+    ).rejects.toThrow()
+    const refusedStop = await stopExecution(fixture.repo, otherOptions, {
+      executionId: 'exec-key-other',
+    })
+    expect(refusedStop.ok).toBe(false)
+    if (!refusedStop.ok) expect(refusedStop.code).toBe('RECOVERY_REQUIRED')
+    expect(await Promise.all(paths.map(readText))).toEqual(before)
+    const files = await readdir(dirname(statePath(fixture)))
+    expect(files.some((name) => name.includes('.corrupt.'))).toBe(false)
+    const original = await readExecutionRegistry(fixture.repo, options)
+    expect(original.status).toBe('ok')
+    expect(original.stops['exec-key']).toEqual({ generation: 1, at: 8200 })
+    expect(original.document.reservations).toHaveLength(1)
+    const retryStopped = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-key',
+      laneId: 'lane-new',
+      ownerSessionId: 's2',
+      workspaceId: 'w2',
+      fingerprint: 'fp-new',
+      mode: 'write',
+      paths: ['src/b.ts'],
+      scopeRevision: 1,
+      generation: 2,
+      writingLimit: 1,
+    })
+    expect(retryStopped.ok).toBe(false)
+    if (!retryStopped.ok) expect(retryStopped.code).toBe('STOPPED')
+    const stillCharged = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-other',
+      laneId: 'lane-b',
+      ownerSessionId: 's2',
+      workspaceId: 'w2',
+      fingerprint: 'fp-b',
+      mode: 'write',
+      paths: ['src/b.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 1,
+    })
+    expect(stillCharged.ok).toBe(false)
+    if (!stillCharged.ok) expect(stillCharged.code).toBe('CAPACITY')
+  })
+
+  it('rejects a stale recovery snapshot after another session recovered and activated a writer', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const options = { auth, clock: () => 5100 }
+    const first = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-recover',
+      laneId: 'lane-a',
+      ownerSessionId: 's1',
+      workspaceId: 'w1',
+      fingerprint: 'fp-a',
+      mode: 'write',
+      paths: ['src/a.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 4,
+    })
+    expect(first.ok).toBe(true)
+    await writeFile(statePath(fixture), '{not valid json', 'utf8')
+    const recoveryRead = await readExecutionRegistry(fixture.repo, options)
+    expect(recoveryRead.status).toBe('recovery')
+    const snapshot = {
+      expectedGeneration: recoveryRead.document.state.generation,
+      state: recoveryRead.document.state,
+      reservations: recoveryRead.document.reservations,
+    }
+    const recovered = await recoverExecutionRegistry(fixture.repo, options)
+    expect(recovered.recovery.required).toBe(false)
+    const writerB = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-recover',
+      laneId: 'lane-b',
+      ownerSessionId: 's2',
+      workspaceId: 'w1',
+      fingerprint: 'fp-b',
+      mode: 'write',
+      paths: ['src/b.ts'],
+      scopeRevision: 1,
+      generation: 2,
+      writingLimit: 4,
+    })
+    expect(writerB.ok).toBe(true)
+    if (!writerB.ok) return
+    const active = await transitionExecutionReservation(fixture.repo, options, {
+      reservationId: writerB.reservation.id,
+      state: 'active',
+      expectedFingerprint: 'fp-b',
+    })
+    expect(active.ok).toBe(true)
+    const beforeStale = await readExecutionRegistry(fixture.repo, options)
+    await expect(recoverExecutionRegistry(fixture.repo, options, snapshot)).rejects.toThrow()
+    await expect(
+      recoverExecutionRegistry(fixture.repo, options, {
+        state: snapshot.state,
+        reservations: snapshot.reservations,
+      }),
+    ).rejects.toThrow()
+    const afterStale = await readExecutionRegistry(fixture.repo, options)
+    expect(afterStale.status).toBe('ok')
+    expect(afterStale.document.state.generation).toBe(beforeStale.document.state.generation)
+    expect(afterStale.document.reservations).toHaveLength(2)
+    expect(
+      afterStale.document.reservations.find((entry) => entry.id === writerB.reservation.id)?.state,
+    ).toBe('active')
+  })
+
+  it('applies a stop accepted during recovery to the registered active execution', async () => {
+    const fixture = await repoFixture({ linked: false })
+    let now = 9100
+    const options = { auth, clock: () => now }
+    const { lane, summary } = planLaneFixture({
+      executionId: 'exec-stop-recover',
+      laneId: 'lane-active',
+      taskCoverage: ['task-a'],
+      paths: ['src/a.ts'],
+    })
+    const initialState: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: { 'exec-stop-recover': summary },
+      lanes: { 'lane-active': lane },
+    }
+    await transactExecutionRegistry(fixture.repo, options, () => ({
+      state: initialState,
+      reservations: [],
+      recovery: { required: false },
+    }))
+    const reserved = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-stop-recover',
+      laneId: 'lane-active',
+      ownerSessionId: 's1',
+      workspaceId: 'w1',
+      fingerprint: 'broad-fp',
+      mode: 'write',
+      paths: ['src/a.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 1,
+    })
+    expect(reserved.ok).toBe(true)
+    if (!reserved.ok) return
+    const active = await transitionExecutionReservation(fixture.repo, options, {
+      reservationId: reserved.reservation.id,
+      state: 'active',
+      expectedFingerprint: 'broad-fp',
+    })
+    expect(active.ok).toBe(true)
+    await writeFile(statePath(fixture), '{corrupt primary', 'utf8')
+    now = 9200
+    const stopped = await stopExecution(fixture.repo, options, {
+      executionId: 'exec-stop-recover',
+    })
+    expect(stopped.ok).toBe(true)
+    const recovered = await recoverExecutionRegistry(fixture.repo, options)
+    expect(recovered.recovery.required).toBe(false)
+    expect(recovered.state.executions['exec-stop-recover']).toMatchObject({
+      state: 'stopped',
+      cancellationGeneration: 1,
+    })
+    expect(recovered.state.stopped['exec-stop-recover']).toEqual({ generation: 1, at: 9200 })
+    const after = await readExecutionRegistry(fixture.repo, options)
+    expect(after.status).toBe('ok')
+    expect(after.document.state.executions['exec-stop-recover']?.state).toBe('stopped')
+  })
+
+  it('rejects reservations and activation for a stale execution scopeRevision or generation', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const options = { auth, clock: () => 5300 }
+    const { lane, summary } = planLaneFixture({
+      executionId: 'exec-stale-scope',
+      laneId: 'lane-a',
+      taskCoverage: ['task-a', 'task-b'],
+    })
+    const initialState: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: { 'exec-stale-scope': summary },
+      lanes: { 'lane-a': lane },
+    }
+    await transactExecutionRegistry(fixture.repo, options, () => ({
+      state: initialState,
+      reservations: [],
+      recovery: { required: false },
+    }))
+    const reserved = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-stale-scope',
+      laneId: 'lane-a',
+      ownerSessionId: 's1',
+      workspaceId: 'w1',
+      fingerprint: 'broad-fp',
+      mode: 'write',
+      paths: ['src/a.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 3,
+    })
+    expect(reserved.ok).toBe(true)
+    if (!reserved.ok) return
+    await transactExecutionRegistry(fixture.repo, options, (base) => ({
+      ...base,
+      state: {
+        ...base.state,
+        executions: {
+          ...base.state.executions,
+          'exec-stale-scope': { ...summary, scopeRevision: 2, generation: 2 },
+        },
+      },
+    }))
+    const staleReserve = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-stale-scope',
+      laneId: 'lane-b',
+      ownerSessionId: 's2',
+      workspaceId: 'w1',
+      fingerprint: 'fp-b',
+      mode: 'write',
+      paths: ['src/b.ts'],
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 3,
+    })
+    expect(staleReserve.ok).toBe(false)
+    if (!staleReserve.ok) expect(staleReserve.code).toBe('CONFLICT')
+    const staleActivation = await transitionExecutionReservation(fixture.repo, options, {
+      reservationId: reserved.reservation.id,
+      state: 'active',
+      expectedFingerprint: 'broad-fp',
+    })
+    expect(staleActivation.ok).toBe(false)
+    if (!staleActivation.ok) expect(staleActivation.code).toBe('CONFLICT')
+    const afterStale = await readExecutionRegistry(fixture.repo, options)
+    expect(
+      afterStale.document.reservations.find((entry) => entry.id === reserved.reservation.id)?.state,
+    ).toBe('reserved')
+    const fresh = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-stale-scope',
+      laneId: 'lane-b',
+      ownerSessionId: 's2',
+      workspaceId: 'w1',
+      fingerprint: 'fp-b',
+      mode: 'write',
+      paths: ['src/b.ts'],
+      scopeRevision: 2,
+      generation: 2,
+      writingLimit: 3,
+    })
+    expect(fresh.ok).toBe(true)
+  })
 })
 
 describe('atomic ownership transfer', () => {
@@ -511,8 +938,20 @@ describe('atomic ownership transfer', () => {
     expect(blockerOne.ok && blockerTwo.ok).toBe(true)
     if (!blockerOne.ok || !blockerTwo.ok) return
 
-    const childA: ExecutionChild = childDescriptor('child-a', ['src/a.ts'], 'fp-a')
-    const childB: ExecutionChild = childDescriptor('child-b', ['src/b.ts'], 'fp-b')
+    const childA: ExecutionChild = childDescriptor(
+      'child-a',
+      ['src/a.ts'],
+      'fp-a',
+      ['task-a'],
+      ['deliverable-a'],
+    )
+    const childB: ExecutionChild = childDescriptor(
+      'child-b',
+      ['src/b.ts'],
+      'fp-b',
+      ['task-b'],
+      ['deliverable-b'],
+    )
     const capacityFailure = await splitExecutionReservation(fixture.repo, options, {
       reservationId: broad.reservation.id,
       expectedFingerprint: 'broad-fp',
@@ -546,7 +985,12 @@ describe('atomic ownership transfer', () => {
       reservationId: broad.reservation.id,
       expectedFingerprint: 'broad-fp',
       relinquishmentVerified: true,
-      children: [{ child: childA }, { child: childDescriptor('child-c', ['src/a.ts'], 'fp-c') }],
+      children: [
+        { child: childA },
+        {
+          child: childDescriptor('child-c', ['src/a.ts'], 'fp-c', ['task-a'], ['deliverable-c']),
+        },
+      ],
     })
     expect(overlapping.ok).toBe(false)
     if (!overlapping.ok) expect(overlapping.code).toBe('CONFLICT')
@@ -554,7 +998,11 @@ describe('atomic ownership transfer', () => {
       reservationId: broad.reservation.id,
       expectedFingerprint: 'broad-fp',
       relinquishmentVerified: true,
-      children: [{ child: childDescriptor('child-x', ['src/c.ts'], 'fp-x') }],
+      children: [
+        {
+          child: childDescriptor('child-x', ['src/c.ts'], 'fp-x', ['task-a'], ['deliverable-x']),
+        },
+      ],
     })
     expect(expanding.ok).toBe(false)
     if (!expanding.ok) expect(expanding.code).toBe('INVALID')
@@ -604,13 +1052,13 @@ describe('atomic ownership transfer', () => {
     expect(after.state.lanes['demo#1']?.taskCoverage).toEqual(['task-a', 'task-b'])
     expect(after.state.lanes['child-a']).toMatchObject({
       kind: 'child',
-      taskCoverage: ['task-child-a'],
+      taskCoverage: ['task-a'],
       paths: ['src/a.ts'],
       state: 'reserved',
     })
     expect(after.state.lanes['child-b']).toMatchObject({
       kind: 'child',
-      taskCoverage: ['task-child-b'],
+      taskCoverage: ['task-b'],
       paths: ['src/b.ts'],
     })
     expect(after.state.executions['exec-split']?.lanes.map((lane) => lane.id)).toEqual([
@@ -618,6 +1066,210 @@ describe('atomic ownership transfer', () => {
       'child-a',
       'child-b',
     ])
+  })
+
+  it('rejects conflicting sibling and existing ownership in a split and preserves the broad reservation', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const options = { auth, clock: () => 4200 }
+    const broad = await activateBroadReservation(fixture, options, {
+      executionId: 'exec-split-conflict',
+    })
+    const blocker = await reserveExecutionLane(fixture.repo, options, {
+      executionId: 'exec-blocker',
+      laneId: 'occupied-lane',
+      ownerSessionId: 's2',
+      workspaceId: 'w2',
+      fingerprint: 'blocker-fp',
+      mode: 'write',
+      paths: ['docs/blocker.md'],
+      worktree: folded(join(fixture.parent, 'wt-blocker')),
+      branch: 'lane/blocker/branch',
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 8,
+    })
+    expect(blocker.ok).toBe(true)
+    if (!blocker.ok) return
+    const childA = childDescriptor('child-a', ['src/a.ts'], 'fp-a', ['task-a'], ['deliverable-a'])
+    const childB = childDescriptor('child-b', ['src/b.ts'], 'fp-b', ['task-b'], ['deliverable-b'])
+    const assertPreserved = async (): Promise<void> => {
+      const doc = await readExecutionRegistry(fixture.repo, options)
+      const parent = doc.document.reservations.find((entry) => entry.id === broad.reservationId)
+      expect(parent?.state).toBe('active')
+      expect(parent?.childReservationIds).toBeUndefined()
+      expect(doc.document.reservations).toHaveLength(2)
+    }
+    const sameBranch = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [
+        { child: childA, branch: 'lane/shared/branch' },
+        { child: childB, branch: 'lane/shared/branch' },
+      ],
+    })
+    expect(sameBranch.ok).toBe(false)
+    if (!sameBranch.ok) expect(sameBranch.code).toBe('CONFLICT')
+    await assertPreserved()
+    const sharedRoot = folded(join(fixture.parent, 'wt-shared'))
+    const sameRoot = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [
+        { child: childA, worktree: sharedRoot, branch: 'lane/shared/one' },
+        { child: childB, worktree: sharedRoot, branch: 'lane/shared/two' },
+      ],
+    })
+    expect(sameRoot.ok).toBe(false)
+    if (!sameRoot.ok) expect(sameRoot.code).toBe('CONFLICT')
+    await assertPreserved()
+    const occupiedLane = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [{ child: childA, laneId: 'occupied-lane' }, { child: childB }],
+    })
+    expect(occupiedLane.ok).toBe(false)
+    if (!occupiedLane.ok) expect(occupiedLane.code).toBe('CONFLICT')
+    await assertPreserved()
+    const occupiedBranch = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [
+        { child: childA, branch: 'lane/blocker/branch' },
+        { child: childB, branch: 'lane/child/two' },
+      ],
+    })
+    expect(occupiedBranch.ok).toBe(false)
+    if (!occupiedBranch.ok) expect(occupiedBranch.code).toBe('CONFLICT')
+    await assertPreserved()
+    const split = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [
+        { child: childA, branch: 'lane/final/one' },
+        { child: childB, branch: 'lane/final/two' },
+      ],
+    })
+    expect(split.ok).toBe(true)
+    if (split.ok) {
+      expect(split.children).toHaveLength(2)
+      expect(split.parent.state).toBe('transferred')
+      expect(split.document.reservations).toHaveLength(4)
+    }
+  })
+
+  it('requires child task and deliverable coverage to belong to the confirmed parent transfer plan', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const options = { auth, clock: () => 4300 }
+    const broad = await activateBroadReservation(fixture, options, {
+      executionId: 'exec-split-coverage',
+      taskCoverage: ['task-a', 'task-b'],
+    })
+    const childA = childDescriptor('child-a', ['src/a.ts'], 'fp-a', ['task-a'], ['deliverable-a'])
+    const childB = childDescriptor('child-b', ['src/b.ts'], 'fp-b', ['task-b'], ['deliverable-b'])
+    const assertPreserved = async (): Promise<void> => {
+      const doc = await readExecutionRegistry(fixture.repo, options)
+      expect(doc.document.reservations).toHaveLength(1)
+      expect(doc.document.reservations[0]?.id).toBe(broad.reservationId)
+      expect(doc.document.reservations[0]?.state).toBe('active')
+    }
+    const emptyChild = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a'],
+      children: [
+        { child: childA },
+        { child: childDescriptor('child-b', ['src/b.ts'], 'fp-b', [], []) },
+      ],
+    })
+    expect(emptyChild.ok).toBe(false)
+    if (!emptyChild.ok) expect(emptyChild.code).toBe('INVALID')
+    await assertPreserved()
+    const unknownTask = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a', 'deliverable-b'],
+      children: [
+        { child: childA },
+        {
+          child: childDescriptor('child-b', ['src/b.ts'], 'fp-b', ['task-c'], ['deliverable-b']),
+        },
+      ],
+    })
+    expect(unknownTask.ok).toBe(false)
+    if (!unknownTask.ok) expect(unknownTask.code).toBe('INVALID')
+    await assertPreserved()
+    const incompleteTasks = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a', 'deliverable-b'],
+      children: [
+        { child: childA },
+        {
+          child: childDescriptor('child-b', ['src/b.ts'], 'fp-b', [], ['deliverable-b']),
+        },
+      ],
+    })
+    expect(incompleteTasks.ok).toBe(false)
+    if (!incompleteTasks.ok) expect(incompleteTasks.code).toBe('INVALID')
+    await assertPreserved()
+    const unknownDeliverable = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a', 'deliverable-b'],
+      children: [
+        { child: childA },
+        {
+          child: childDescriptor('child-b', ['src/b.ts'], 'fp-b', ['task-b'], ['deliverable-z']),
+        },
+      ],
+    })
+    expect(unknownDeliverable.ok).toBe(false)
+    if (!unknownDeliverable.ok) expect(unknownDeliverable.code).toBe('INVALID')
+    await assertPreserved()
+    const incompleteDeliverables = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a', 'deliverable-b', 'deliverable-c'],
+      children: [{ child: childA }, { child: childB }],
+    })
+    expect(incompleteDeliverables.ok).toBe(false)
+    if (!incompleteDeliverables.ok) expect(incompleteDeliverables.code).toBe('INVALID')
+    await assertPreserved()
+    const overlappingTasks = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      children: [
+        {
+          child: childDescriptor('child-a', ['src/a.ts'], 'fp-a', ['task-a', 'task-b'], []),
+        },
+        { child: childB },
+      ],
+    })
+    expect(overlappingTasks.ok).toBe(false)
+    if (!overlappingTasks.ok) expect(overlappingTasks.code).toBe('INVALID')
+    await assertPreserved()
+    const split = await splitExecutionReservation(fixture.repo, options, {
+      reservationId: broad.reservationId,
+      expectedFingerprint: 'broad-fp',
+      relinquishmentVerified: true,
+      requiredDeliverables: ['deliverable-a', 'deliverable-b'],
+      children: [{ child: childA }, { child: childB }],
+    })
+    expect(split.ok).toBe(true)
+    if (!split.ok) return
+    expect(split.document.state.lanes['child-a']?.taskCoverage).toEqual(['task-a'])
+    expect(split.document.state.lanes['child-b']?.taskCoverage).toEqual(['task-b'])
   })
 })
 
@@ -928,5 +1580,121 @@ describe('sibling worktree preparation and lane-root reservation', () => {
       laneKey: 'existing-lane',
     })
     expect(existsSync(join(fixture.parent, 'wt-exec-reserved-lane-reserved'))).toBe(true)
+  })
+
+  it('resolves HEAD in the canonical caller linked worktree and rejects verification against another base', async () => {
+    const fixture = await repoFixture()
+    await writeFile(join(fixture.sibling, 'src', 'b.ts'), 'export const b = 3\n', 'utf8')
+    git(fixture.sibling, 'add', '-A')
+    git(fixture.sibling, '-c', 'commit.gpgsign=false', 'commit', '-m', 'linked head')
+    const linkedHead = git(fixture.sibling, 'rev-parse', 'HEAD')
+    const mainHead = git(fixture.repo, 'rev-parse', 'HEAD')
+    expect(linkedHead).not.toBe(mainHead)
+    const planned = await planExecutionWorktree({
+      workspace: fixture.sibling,
+      executionId: 'exec-head',
+      laneId: 'demo#1',
+      baseRevision: 'HEAD',
+    })
+    expect(planned.ok).toBe(true)
+    if (!planned.ok) return
+    expect(planned.spec.baseRevision).toBe(linkedHead)
+    const prepared = await prepareExecutionWorktree({
+      workspace: fixture.sibling,
+      executionId: 'exec-head',
+      laneId: 'demo#1',
+      baseRevision: 'HEAD',
+      callId: 'call-head',
+      laneKey: 'lane-head',
+      session: 's1',
+    })
+    expect(prepared.ok).toBe(true)
+    if (!prepared.ok) return
+    expect(prepared.baseRevision).toBe(linkedHead)
+    expect(prepared.created).toBe(true)
+    expect(await readText(join(prepared.path, 'src', 'b.ts'))).toBe('export const b = 3\n')
+    const verifiedFromLinked = await verifyExecutionWorktree({
+      workspace: fixture.sibling,
+      executionId: 'exec-head',
+      laneId: 'demo#1',
+      baseRevision: 'HEAD',
+    })
+    expect(verifiedFromLinked.ok).toBe(true)
+    if (verifiedFromLinked.ok) expect(verifiedFromLinked.reused).toBe(true)
+    const verifiedFromMain = await verifyExecutionWorktree({
+      workspace: fixture.repo,
+      executionId: 'exec-head',
+      laneId: 'demo#1',
+      baseRevision: 'HEAD',
+    })
+    expect(verifiedFromMain.ok).toBe(false)
+    if (!verifiedFromMain.ok) expect(verifiedFromMain.code).toBe('BASE_REVISION_MISMATCH')
+  })
+
+  it('fails closed when the lane-root store cannot be resolved and keeps the verified common store', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const nonGit = join(fixture.parent, 'not-a-git-worktree')
+    await mkdir(nonGit, { recursive: true })
+    await expect(laneRootStoreRoot(nonGit)).rejects.toBeInstanceOf(LaneRootStoreError)
+    await expect(
+      reserveLaneRoot(nonGit, {
+        root: folded(join(fixture.parent, 'wt-outside')),
+        callId: 'call-outside',
+        laneKey: 'lane-outside',
+        session: 'session-outside',
+      }),
+    ).rejects.toBeInstanceOf(LaneRootStoreError)
+    await expect(readFile(join(nonGit, '.dsh', 'lane-roots.json'), 'utf8')).rejects.toThrow()
+    const root = folded(join(fixture.parent, 'wt-exec-common-lane-common'))
+    const existing = await reserveLaneRoot(fixture.repo, {
+      root,
+      callId: 'existing-call',
+      laneKey: 'existing-lane',
+      session: 'existing-session',
+    })
+    expect(existing.ok).toBe(true)
+    const storeRoot = await laneRootStoreRoot(fixture.repo)
+    expect(existsSync(join(storeRoot, '.dsh', 'lane-roots.json'))).toBe(true)
+    const prepared = await prepareExecutionWorktree({
+      workspace: fixture.repo,
+      executionId: 'exec-common',
+      laneId: 'lane-common',
+      baseRevision: fixture.base,
+      callId: 'new-call',
+      laneKey: 'new-lane',
+      session: 'new-session',
+    })
+    expect(prepared.ok).toBe(false)
+    if (!prepared.ok) expect(prepared.code).toBe('ROOT_RESERVED')
+    expect(existsSync(join(fixture.repo, '.dsh', 'lane-roots.json'))).toBe(false)
+  })
+
+  it('refuses to reuse the caller session linked worktree as a worker root', async () => {
+    const fixture = await repoFixture({ linked: false })
+    const laneRoot = join(fixture.parent, 'wt-exec-1-demo#1')
+    git(fixture.repo, 'worktree', 'add', '-b', 'lane/exec-1/demo#1', laneRoot, fixture.base)
+    const planned = await planExecutionWorktree({
+      workspace: laneRoot,
+      executionId: 'exec-1',
+      laneId: 'demo#1',
+      baseRevision: fixture.base,
+    })
+    expect(planned.ok).toBe(false)
+    if (!planned.ok) expect(planned.code).toBe('PATH_CONFLICT')
+    const prepared = await prepareExecutionWorktree({
+      workspace: laneRoot,
+      executionId: 'exec-1',
+      laneId: 'demo#1',
+      baseRevision: fixture.base,
+      callId: 'call-self',
+      laneKey: 'lane-self',
+      session: 's1',
+    })
+    expect(prepared.ok).toBe(false)
+    if (!prepared.ok) {
+      expect(prepared.code).toBe('PATH_CONFLICT')
+    }
+    await expect(readFile(laneRootsPath(fixture), 'utf8')).rejects.toThrow()
+    expect(await readText(join(laneRoot, 'src', 'a.ts'))).toBe('export const a = 1\n')
   })
 })

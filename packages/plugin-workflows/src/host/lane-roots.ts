@@ -276,7 +276,12 @@ async function writeReservations(
 /** The directory shared by every checkout of this repository that can target a root. */
 async function storeRoot(workspace: string): Promise<string> {
   const common = await git(workspace, ['rev-parse', '--git-common-dir'])
-  return common === undefined ? resolve(workspace) : resolve(workspace, common)
+  if (common === undefined || common === '') {
+    throw new LaneRootStoreError(
+      'the lane root store could not be resolved: the git common directory is unavailable',
+    )
+  }
+  return resolve(workspace, common)
 }
 
 /**
@@ -338,8 +343,9 @@ async function transaction<T>(
   workspace: string,
   action: (reservations: LaneRootReservation[], root: string) => Promise<T>,
   ownerWriter?: (path: string, text: string) => Promise<void>,
+  resolvedRoot?: string,
 ): Promise<T> {
-  const root = await storeRoot(workspace)
+  const root = resolvedRoot ?? (await storeRoot(workspace))
   return serialize(root, async () => {
     const release = await acquireLock(root, ownerWriter)
     try {
@@ -372,23 +378,26 @@ export async function reserveLaneRoot(
   options: {
     readonly ownerWriter?: (path: string, text: string) => Promise<void>
     readonly store?: string
+    /** Already verified Git common directory for a managed execution worktree. */
+    readonly storeRoot?: string
   } = {},
 ): Promise<LaneRootReservationResult> {
   return transaction(
     options.store ?? workspace,
     async (reservations, root) => {
-      const same = reservations.find(
-        (entry) =>
-          entry.root === input.root &&
-          entry.callId === input.callId &&
-          entry.session === input.session,
+      const sameCall = reservations.find(
+        (entry) => entry.callId === input.callId && entry.session === input.session,
       )
-      if (same !== undefined) return { ok: true, store: root }
-      const existing = reservations.find(
-        (entry) =>
-          entry.root === input.root &&
-          !(entry.callId === input.callId && entry.session === input.session),
-      )
+      if (sameCall !== undefined) {
+        if (sameCall.root === input.root && sameCall.laneKey === input.laneKey) {
+          return { ok: true, store: root }
+        }
+        return {
+          ok: false,
+          reason: `the call already holds a reservation for root "${sameCall.root}" and lane "${sameCall.laneKey}"; release it before reserving another root`,
+        }
+      }
+      const existing = reservations.find((entry) => entry.root === input.root)
       if (existing !== undefined) {
         return {
           ok: false,
@@ -397,9 +406,7 @@ export async function reserveLaneRoot(
       }
       const now = Date.now()
       await writeReservations(root, [
-        ...reservations.filter(
-          (entry) => entry.callId !== input.callId || entry.session !== input.session,
-        ),
+        ...reservations,
         {
           ...input,
           status: 'pending',
@@ -410,6 +417,7 @@ export async function reserveLaneRoot(
       return { ok: true, store: root }
     },
     options.ownerWriter,
+    options.storeRoot,
   )
 }
 
