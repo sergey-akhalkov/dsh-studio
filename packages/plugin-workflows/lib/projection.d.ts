@@ -1,3 +1,4 @@
+import type { ExecutionProjection } from './execution/projection.js';
 import { type SnapshotFallbackCategory } from './review-snapshot.js';
 import { type ReviewDurationsView, type ReviewMode, type WorkflowRun } from './runs.js';
 export * from './execution/projection.js';
@@ -6,7 +7,7 @@ export * from './execution/projection.js';
  * work checkpoints, native review records, and portable
  * task approvals. No adapter writes, repairs, deletes, or re-runs a record.
  */
-export type RunSource = 'checkpoint' | 'review' | 'workflow';
+export type RunSource = 'checkpoint' | 'review' | 'workflow' | 'execution';
 export type RunAttribution = 'local' | 'portable' | 'unattributed';
 export type RunStatus = 'running' | 'done' | 'failed' | 'unknown';
 /** A Host-owned authenticated run lookup: never a key or raw-file reader. */
@@ -118,8 +119,11 @@ export declare function portableReviewRuns(workspace: string, localRecords: read
 export declare function engineRuns(workspace: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
 /** Every projected run in one workspace, unattributed runs included. */
 export declare function workspaceRuns(workspace: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
+/** A bounded history row for one continuous execution attributed to its root session. */
+export declare function executionRuns(projection: ExecutionProjection | undefined, sessionId: string): RunView[];
+export type ExecutionProjectionLookup = ExecutionProjection | (() => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined);
 /** The requesting session's timeline: only attributed runs, in time order. */
-export declare function sessionRuns(workspace: string, sessionId: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
+export declare function sessionRuns(workspace: string, sessionId: string, authenticatedRun?: AuthenticatedRunLookup, execution?: ExecutionProjectionLookup): Promise<RunView[]>;
 /** Whether a path is inside the workspace; adapters never read outside it. */
 export declare function insideWorkspace(workspace: string, path: string): boolean;
 /** A file's age, used only to display and order error rows. */

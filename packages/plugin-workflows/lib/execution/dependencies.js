@@ -174,13 +174,26 @@ export function findDependencyCycles(edges) {
 export function evaluateReadiness(lanes, world) {
     const known = new Set(lanes.map((lane) => lane.laneId));
     const edges = {};
+    const evaluated = new Map();
     for (const lane of lanes) {
         edges[lane.laneId] = [];
+        const satisfied = [];
+        const blockers = [];
         for (const prerequisite of lane.prerequisites ?? []) {
-            if (known.has(prerequisite.targetId)) {
-                edges[lane.laneId]?.push(prerequisite.targetId);
+            const blocker = evaluatePrerequisite(prerequisite, world, lane.laneId);
+            if (blocker === null) {
+                satisfied.push(prerequisite);
+            }
+            else {
+                blockers.push(blocker);
+                // Only an unsatisfied prerequisite keeps a dependency waiting edge;
+                // an already satisfied contract cannot manufacture a false cycle.
+                if (known.has(prerequisite.targetId)) {
+                    edges[lane.laneId]?.push(prerequisite.targetId);
+                }
             }
         }
+        evaluated.set(lane.laneId, { satisfied, blockers });
     }
     const cycles = findDependencyCycles(edges);
     const cycleByLane = new Map();
@@ -204,15 +217,10 @@ export function evaluateReadiness(lanes, world) {
                 ],
             };
         }
-        const satisfied = [];
-        const blockers = [];
-        for (const prerequisite of lane.prerequisites ?? []) {
-            const blocker = evaluatePrerequisite(prerequisite, world, lane.laneId);
-            if (blocker === null)
-                satisfied.push(prerequisite);
-            else
-                blockers.push(blocker);
-        }
+        const { satisfied, blockers } = evaluated.get(lane.laneId) ?? {
+            satisfied: [],
+            blockers: [],
+        };
         return { laneId: lane.laneId, ready: blockers.length === 0, satisfied, blockers };
     });
     return {

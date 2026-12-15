@@ -63,6 +63,7 @@ export interface FlashAssessmentRoute {
     readonly provider: string;
     readonly model?: string;
     readonly reasoningEffort?: string;
+    readonly agentOptions?: Readonly<Record<string, unknown>>;
     readonly readOnly: true;
     readonly reviewAuthority: false;
     readonly bounds: typeof ASSESSMENT_BOUNDS;
@@ -145,6 +146,30 @@ export interface AssessmentRunFailure {
     };
 }
 export type AssessmentRunOutcome = AssessmentRunSuccess | AssessmentRunFailure;
+/** Exact launch request handed to the real subagent adapter boundary. */
+export interface AssessmentRunnerRequest {
+    readonly provider: string;
+    readonly prompt: string;
+    readonly label: string;
+    readonly delivery: 'caller';
+    readonly readOnly: true;
+    readonly reviewAuthority: false;
+    readonly bounds: typeof ASSESSMENT_BOUNDS;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly agentOptions?: Readonly<Record<string, unknown>>;
+}
+export interface AssessmentRunnerResult {
+    readonly completed: boolean;
+    readonly result?: unknown;
+    readonly text?: string;
+    readonly error?: string;
+}
+export interface AssessmentRunner {
+    run(request: AssessmentRunnerRequest, signal?: AbortSignal): Promise<AssessmentRunnerResult>;
+}
+/** Build the read-only launch request without dropping effective provider options. */
+export declare function buildAssessmentLaunch(request: AssessmentRequest): AssessmentRunnerRequest;
 /**
  * Run one bounded planner with timeout, retry and output caps. A slow planner
  * returns a structured failure; it never delays other ready work.
@@ -154,6 +179,17 @@ export declare function runBoundedAssessment(options: {
     readonly run: (request: AssessmentRequest, signal: AbortSignal) => Promise<unknown>;
     readonly signal?: AbortSignal;
     /** Test seam; defaults to the route bound. */
+    readonly timeoutMs?: number;
+    readonly retryDelayMs?: number;
+}): Promise<AssessmentRunOutcome>;
+/**
+ * Run the bounded assessment through the real subagent adapter boundary,
+ * preserving the effective Flash provider/options and the read-only bounds.
+ */
+export declare function runAssessmentWithRunner(options: {
+    readonly request: AssessmentRequest;
+    readonly runner: AssessmentRunner;
+    readonly signal?: AbortSignal;
     readonly timeoutMs?: number;
     readonly retryDelayMs?: number;
 }): Promise<AssessmentRunOutcome>;
@@ -174,6 +210,11 @@ export interface VerifiedRelinquishment {
     readonly revision: string;
     readonly releasedTaskIds: readonly string[];
     readonly releasedPaths: readonly string[];
+    readonly executionId?: string;
+    readonly scopeRevision?: number;
+    readonly attemptId?: string;
+    readonly generation?: number;
+    readonly fingerprint?: string;
 }
 export interface PartitionIssue {
     readonly code: AssessmentIssueCode;
@@ -237,6 +278,11 @@ export interface ProposedPartitionsOutcome {
     readonly rejected: readonly RejectedPartition[];
     readonly ordering: readonly ConflictOrder[];
     readonly issues: readonly PartitionIssue[];
+    readonly missingDeliverables: readonly MissingDeliverable[];
+}
+export interface MissingDeliverable {
+    readonly parentPlanKey: string;
+    readonly deliverable: string;
 }
 /** Validate proposed partitions independently per parent plan lane. */
 export declare function validateProposedPartitions(context: ProposedPartitionContext): ProposedPartitionsOutcome;
@@ -265,7 +311,9 @@ export interface AssessmentContext {
 export interface AssessmentCoverageGap {
     readonly obligationId: string;
     readonly reason: string;
-    readonly source: 'uncovered' | 'rejected_partition';
+    readonly source: 'uncovered' | 'rejected_partition' | 'missing_deliverable';
+    readonly deliverable?: string;
+    readonly parentPlanKey?: string;
 }
 export interface AssessmentValidationSuccess {
     readonly ok: true;
@@ -278,6 +326,7 @@ export interface AssessmentValidationSuccess {
     readonly remainingObligationIds: readonly string[];
     readonly examinedObligationIds: readonly string[];
     readonly coverageRatio: number;
+    readonly missingDeliverables: readonly string[];
 }
 export interface AssessmentValidationFailure {
     readonly ok: false;
@@ -365,6 +414,7 @@ export declare function captureAssessmentInputs(schedule: AssessmentSchedule, no
 /** Clear captured trigger debt only when the assessment validated. */
 export declare function completeAssessment(schedule: AssessmentSchedule, assessment: Pick<AssessmentResult, 'triggerIds'>, validation: {
     readonly ok: boolean;
+    readonly complete: boolean;
 }, now: number): AssessmentSchedule;
 export type SuspensionWorkKind = 'owner_decision' | 'external_wait' | 'internal_queue' | 'unexplored_split' | 'active_assignment' | 'close' | 'other';
 export interface SuspensionRequest {

@@ -812,13 +812,98 @@ export async function workspaceRuns(workspace, authenticatedRun) {
     const engine = await engineRuns(workspace, authenticatedRun);
     return [...reviews, ...failures, ...engine].sort(compareRuns);
 }
+function executionRunStatus(state) {
+    if (state === 'completed')
+        return { status: 'done', lifecycle: 'completed' };
+    if (state === 'failed')
+        return { status: 'failed', lifecycle: 'failed' };
+    if (state === 'stopped' || state === 'stopping') {
+        return { status: 'unknown', lifecycle: 'cancelled' };
+    }
+    if (state === 'blocked')
+        return { status: 'running', lifecycle: 'blocked' };
+    return { status: 'running', lifecycle: 'running' };
+}
+/** A bounded history row for one continuous execution attributed to its root session. */
+export function executionRuns(projection, sessionId) {
+    if (projection === undefined || projection.availability !== 'available')
+        return [];
+    return projection.executions.items
+        .filter((view) => view.rootSessionId === sessionId)
+        .map((view) => {
+        const { status, lifecycle } = executionRunStatus(view.state);
+        const steps = [
+            {
+                id: 'execution',
+                title: 'Execution state',
+                state: view.state,
+                ...(view.startedAt === undefined ? {} : { at: view.startedAt }),
+            },
+            {
+                id: 'coverage',
+                title: 'Scope coverage',
+                state: view.coverage.status,
+                evidence: `${String(view.coverage.counts.coveredTasks)}/${String(view.coverage.counts.tasks)} tasks covered`,
+            },
+            { id: 'assessment', title: 'Assessment', state: view.assessments.status },
+        ];
+        for (const lane of view.lanes.items) {
+            steps.push({
+                id: `lane:${lane.id}`,
+                title: lane.owner === undefined ? lane.id : `${lane.id} (${lane.owner})`,
+                state: lane.state,
+                ...(lane.worktree === undefined ? {} : { evidence: lane.worktree }),
+            });
+        }
+        for (const wait of view.queue.items) {
+            steps.push({
+                id: `queue:${wait.laneId}`,
+                title: `Queued ${wait.laneId}`,
+                state: 'capacity_wait',
+                ...(wait.releaseCondition === undefined ? {} : { evidence: wait.releaseCondition }),
+            });
+        }
+        for (const bottleneck of view.bottlenecks.items) {
+            steps.push({
+                id: `bottleneck:${bottleneck.id}`,
+                title: bottleneck.cause,
+                state: bottleneck.remedies.status,
+                evidence: bottleneck.remedies.expectedReleaseCondition,
+            });
+        }
+        return {
+            id: `execution:${view.executionId}`,
+            source: 'execution',
+            session: view.rootSessionId,
+            attribution: 'local',
+            title: `Continuous execution ${view.executionId}`,
+            startedAt: view.startedAt ?? 0,
+            status,
+            lifecycle,
+            steps: steps.slice(0, 300),
+            ...(view.endedAt === undefined ? {} : { endedAt: view.endedAt }),
+        };
+    });
+}
+async function resolveExecutionProjection(lookup) {
+    if (lookup === undefined)
+        return undefined;
+    try {
+        return typeof lookup === 'function' ? await lookup() : lookup;
+    }
+    catch {
+        // A history read stays readable when the execution source is unreadable.
+        return undefined;
+    }
+}
 /** The requesting session's timeline: only attributed runs, in time order. */
-export async function sessionRuns(workspace, sessionId, authenticatedRun) {
-    const [checkpoints, workspaceRunsList] = await Promise.all([
+export async function sessionRuns(workspace, sessionId, authenticatedRun, execution) {
+    const [checkpoints, workspaceRunsList, executionProjection] = await Promise.all([
         checkpointRuns(workspace, sessionId),
         workspaceRuns(workspace, authenticatedRun),
+        resolveExecutionProjection(execution),
     ]);
-    return [...checkpoints, ...workspaceRunsList]
+    return [...checkpoints, ...workspaceRunsList, ...executionRuns(executionProjection, sessionId)]
         .filter((run) => (run.attribution !== 'unattributed' && run.session === sessionId) ||
         // Only unattributed malformed workflow records are workspace diagnostics.
         (run.attribution === 'unattributed' &&

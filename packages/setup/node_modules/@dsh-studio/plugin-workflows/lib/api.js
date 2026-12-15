@@ -298,7 +298,10 @@ export function createWorkflowRoutes(services) {
             const definition = url.searchParams.get('definition');
             const order = url.searchParams.get('order');
             const run = url.searchParams.get('run');
-            let runs = await sessionRuns(resolved.workspace, resolved.session, services.readAuthenticatedRun);
+            const executionLookup = services.executionStatusFor === undefined
+                ? undefined
+                : () => services.executionStatusFor?.(resolved.workspace);
+            let runs = await sessionRuns(resolved.workspace, resolved.session, services.readAuthenticatedRun, executionLookup);
             if (source !== null && source !== '')
                 runs = runs.filter((entry) => entry.source === source);
             if (definition !== null && definition !== '') {

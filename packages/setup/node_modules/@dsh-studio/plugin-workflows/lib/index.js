@@ -19,7 +19,9 @@ import { activeChangeNames, activeChangeNamesResult, archivedChangeNames, codeCh
 import { evaluateEvent } from './evaluate.js';
 import { commandMatches, currentSpecDigest, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, } from './execution/contracts.js';
+import { checkpointIdFor } from './execution/dispatch.js';
 import { createContinuousExecutionManager } from './execution/manager.js';
+import { ExecutionMetrics } from './execution/metrics.js';
 import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher } from './fs-change.js';
@@ -1400,10 +1402,29 @@ export function apply(ctx, config = {}, observers) {
             }
         },
     };
+    const executionMetrics = new ExecutionMetrics();
+    const flashReviewer = reviewers.flash;
+    const executionAssessmentRoute = flashReviewer === undefined
+        ? { available: false, reason: 'the reviewers.flash assessment route is not configured' }
+        : {
+            provider: flashReviewer.provider,
+            ...(flashReviewer.model === undefined ? {} : { model: flashReviewer.model }),
+            ...(flashReviewer.reasoningEffort === undefined
+                ? {}
+                : { reasoningEffort: flashReviewer.reasoningEffort }),
+            available: true,
+        };
+    const executionRuntimeAdapter = {
+        runtime: () => optionalService('subagents'),
+        agent: (sessionId) => ctx.get('agents')?.get(sessionId),
+    };
     const executionService = createContinuousExecutionManager({
         config: continuousExecutionConfig,
         resolver: executionScopeResolver,
         auth: () => HostAuth.load().catch(() => undefined),
+        runtime: executionRuntimeAdapter,
+        metrics: executionMetrics,
+        assessmentRoute: executionAssessmentRoute,
     });
     try {
         ctx.provide('workflowsExecution', executionService);
@@ -3001,13 +3022,57 @@ export function apply(ctx, config = {}, observers) {
         return undefined;
     };
     /** The lane one tagged worker start names, resolved before dispatch. */
-    const laneStartTarget = (workspace, session, turn, args, checkpointRoot = workspace) => {
+    const laneStartTarget = async (workspace, session, turn, args, checkpointRoot = workspace) => {
         const tags = startTagsOf(args);
         if (tags.length !== 1)
             return undefined;
         const tag = tags[0];
         // The installed subagent tool forwards only cwd; workdir is a shell field.
         const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+        try {
+            const managed = await executionService.resolveLaneStart({
+                workspace,
+                sessionId: session,
+                ...(turn === undefined ? {} : { turn }),
+                checkpointId: tag.kind === 'checkpoint'
+                    ? (tag.checkpointId ?? '')
+                    : turn === undefined
+                        ? ''
+                        : checkpointIdFor(session, turn),
+                laneId: tag.kind === 'checkpoint'
+                    ? (tag.laneId ?? '')
+                    : `${tag.change ?? ''}#${String(tag.n ?? '')}`,
+                kind: tag.kind,
+                ...(tag.kind === 'plan' ? { change: tag.change, n: tag.n } : {}),
+                arguments: args,
+                ...(cwd === undefined ? {} : { cwd }),
+            });
+            if (managed !== undefined &&
+                managed.confirmed === true &&
+                managed.checkpointId !== undefined &&
+                managed.assignmentId !== undefined &&
+                managed.fingerprint !== '') {
+                return {
+                    callId: '',
+                    change: tag.kind === 'plan' ? (tag.change ?? '') : '',
+                    laneKey: managed.laneKey,
+                    ...(tag.kind === 'plan' ? { planTag: `${tag.change ?? ''}#${String(tag.n ?? '')}` } : {}),
+                    fingerprint: managed.fingerprint,
+                    mode: managed.mode,
+                    ...(managed.scope === undefined ? {} : { scope: managed.scope }),
+                    ...(managed.root === undefined ? {} : { root: managed.root }),
+                    ...(managed.root === undefined ? {} : { store: managed.root }),
+                    ...(cwd !== undefined
+                        ? { cwd }
+                        : managed.root !== undefined
+                            ? { cwd: managed.root }
+                            : {}),
+                };
+            }
+        }
+        catch {
+            // An unverifiable managed binding falls through to the ordinary record path.
+        }
         if (tag.kind === 'plan') {
             const change = tag.change ?? '';
             let plan;
@@ -3262,6 +3327,9 @@ export function apply(ctx, config = {}, observers) {
             undefined);
         if (uncertified)
             return undefined;
+        const managed = await executionService
+            .checkpointContext(workspace, session, journal.time())
+            .catch(() => undefined);
         const decision = await evaluateOwnedLaneGate({
             workspace,
             change,
@@ -3273,6 +3341,7 @@ export function apply(ctx, config = {}, observers) {
             checkpointRoot: agent.session.header.cwd ?? workspace,
             resolvePaths: () => lanePathsFor(agent, workspace),
             ...(retainedTicks === undefined ? {} : { retainedTicks: [...retainedTicks] }),
+            ...(managed === undefined ? {} : { managed }),
         });
         return decision.decision === 'refuse' ? decision.steer : undefined;
     };
@@ -4811,6 +4880,9 @@ export function apply(ctx, config = {}, observers) {
             const summary = `turn ${String(payload.turn)} stop attempt`;
             if (payload.signal?.aborted === true)
                 return;
+            if (payload.agent.session.header.origin !== 'subagent') {
+                void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close');
+            }
             void record(workspace, {
                 at: journal.time(),
                 session: String(session.id),
@@ -5121,6 +5193,14 @@ export function apply(ctx, config = {}, observers) {
                 observed.shift();
             sessionToolCalls.set(sessionId, observed);
             pendingCallSeq.delete(String(exec.callId));
+            if (observation.ok &&
+                observation.seq !== undefined &&
+                (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name))) {
+                void executionService.recordHostObservation(workspace, sessionId, observation.callId, observation.seq, {
+                    kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                    arguments: args,
+                });
+            }
             const command = isShellTool ? shellCommandOf(exec) : undefined;
             if (command !== undefined &&
                 shellOutcome.ok &&
@@ -5275,6 +5355,23 @@ export function apply(ctx, config = {}, observers) {
                     // never satisfy a pending tagged call.
                     if (parent !== session)
                         return;
+                    {
+                        const childAgent = services.agents.get(String(info.id));
+                        const childCwd = childAgent === undefined
+                            ? undefined
+                            : (childAgent.session.header.cwd ?? sessionCwd(services, childAgent.session));
+                        void executionService
+                            .observeRuntime(workspace, {
+                            childId: String(info.id),
+                            runId: String(info.runId),
+                            parentSessionId: parent,
+                            ...(childCwd === undefined ? {} : { cwd: childCwd }),
+                            accepted: true,
+                            active: true,
+                            provider: String(info.provider ?? ''),
+                        })
+                            .catch(() => undefined);
+                    }
                     const runId = String(info.runId ?? '');
                     const handle = String(info.id);
                     const resumed = pendingLaneResumes.get(`${session}\u0000${handle}`);
@@ -5326,6 +5423,26 @@ export function apply(ctx, config = {}, observers) {
             }), agent.ctx.on('subagent/end', (info) => {
                 try {
                     recordSubagent(agent, 'subagent/end', info);
+                    {
+                        const endSession = String(agent.session.id);
+                        const endWorkspace = workspaceFor(services, agent.session);
+                        const endParent = String(info.parentSessionId ?? endSession);
+                        if (endWorkspace !== undefined) {
+                            void executionService
+                                .observeRuntime(endWorkspace, {
+                                childId: String(info.id),
+                                runId: String(info.runId),
+                                parentSessionId: endParent,
+                                exited: true,
+                                stopReason: describe(info.stopReason),
+                            })
+                                .then(async () => {
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'worker_end');
+                                await executionService.recordSessionMilestone(endWorkspace, endParent, 'resource_release');
+                            })
+                                .catch(() => undefined);
+                        }
+                    }
                     // An exited child no longer assigns its lane, and its root is free.
                     const session = String(agent.session.id);
                     const workspace = workspaceFor(services, agent.session);
@@ -9255,6 +9372,15 @@ export function apply(ctx, config = {}, observers) {
             const workspace = workspaceFor(services, agent.session);
             if (workspace === undefined)
                 return await next();
+            if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+                const sequence = pendingCallSeq.get(String(exec.callId));
+                if (sequence !== undefined && isRecord(exec.arguments)) {
+                    await executionService.recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+                        kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                        arguments: exec.arguments,
+                    });
+                }
+            }
             let auth = storedAuth;
             if (auth === undefined) {
                 try {
@@ -9266,6 +9392,9 @@ export function apply(ctx, config = {}, observers) {
             }
             const command = shellCommandOf(exec);
             const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
+            if (exec.name === 'work_checkpoint') {
+                void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint');
+            }
             const definitions = await definitionsFor(workspace);
             // A signal-less call after a reload cannot see its turn's stop unless
             // the journal names the open turn; with none and the owner executing,
@@ -9840,12 +9969,43 @@ export function apply(ctx, config = {}, observers) {
             }
             // The goal must not complete while an involved change's checked task
             // has no portable PASS; another session's change never decides this goal.
+            const completionGoalEpoch = (() => {
+                try {
+                    const continuity = optionalService('goalContinuityStatus');
+                    const rawEpoch = continuity?.epochFor?.(agent);
+                    if (isRecord(rawEpoch) &&
+                        typeof rawEpoch.goalId === 'string' &&
+                        typeof rawEpoch.objectiveDigest === 'string' &&
+                        typeof rawEpoch.materialCounter === 'number') {
+                        return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
+                    }
+                }
+                catch {
+                    // Absence of a goal epoch leaves the session-linked execution guard active.
+                }
+                return undefined;
+            })();
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,
                 involved: async () => {
                     const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
                     return snapshot.complete ? snapshot.changes : undefined;
+                },
+                managedCompletion: async () => {
+                    const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
+                    return executionService.completionRefusal({
+                        workspace,
+                        sessionId,
+                        turn,
+                        checkpointId: checkpointIdFor(sessionId, turn),
+                        callId: String(exec.callId ?? ''),
+                        outcome: 'done',
+                        arguments: isRecord(exec.arguments) ? exec.arguments : {},
+                        legacyAutomation: config.checkpoint
+                            ?.automation === true,
+                        ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+                    });
                 },
                 exec: {
                     name: exec.name,
@@ -10101,7 +10261,7 @@ export function apply(ctx, config = {}, observers) {
                 return await next();
             const session = String(agent.session.id);
             const effectiveCwd = sessionCwd(services, agent.session);
-            const target = laneStartTarget(workspace, session, turns.get(session), exec.arguments, agent.session.header.cwd ?? workspace);
+            const target = await laneStartTarget(workspace, session, turns.get(session), exec.arguments, agent.session.header.cwd ?? workspace);
             if (target === undefined)
                 return await next();
             const callId = String(exec.callId);
@@ -10968,55 +11128,61 @@ export function apply(ctx, config = {}, observers) {
                     return undefined;
                 }
             })();
-            const checkpointOptions = (turn) => ({
-                ...checkpointFreshness(sessionId, turn),
-                workerVisible: workerToolVisible(payload.agent),
-                enforceParallel: checkpointApplicability.enforceParallel,
-                assignments: [
-                    ...(laneAssignments.get(sessionId) ?? new Map()).values(),
-                ].flatMap((lanes) => [...lanes.values()]),
-                questionReplies: replyEvidence.replies,
-                ...(replyEvidence.answerOrders === undefined
-                    ? {}
-                    : { answerOrders: replyEvidence.answerOrders }),
-                ...(replyEvidence.pendingAsks === undefined
-                    ? {}
-                    : { pendingAsks: replyEvidence.pendingAsks }),
-                ...(replyEvidence.checkpointOrder === undefined
-                    ? {}
-                    : { checkpointOrder: replyEvidence.checkpointOrder }),
-                ...(replyEvidence.lastDirectMessageSeq === undefined
-                    ? {}
-                    : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
-                defaultOnPending: effectiveDefaultOnPending,
-                ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
-                    ? {
-                        amendmentJournalState: (() => {
-                            try {
-                                const state = goalContinuity.amendmentJournalStateFor?.(payload.agent);
-                                return state === 'ok' || state === 'missing' ? state : 'unreadable';
-                            }
-                            catch {
-                                return 'unreadable';
-                            }
-                        })(),
-                    }
-                    : {}),
-                ...(typeof goalContinuity?.assumptionActiveFor === 'function'
-                    ? {
-                        assumptionActive: (askCallId, askCallIdKey, legacy) => {
-                            try {
-                                return (goalContinuity.assumptionActiveFor?.(payload.agent, askCallId, askCallIdKey, legacy) === true);
-                            }
-                            catch {
-                                return false;
-                            }
-                        },
-                    }
-                    : {}),
-                ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
-                ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
-            });
+            const checkpointOptions = async (turn) => {
+                const managed = await executionService
+                    .checkpointContext(workspace, sessionId, journal.time())
+                    .catch(() => undefined);
+                return {
+                    ...checkpointFreshness(sessionId, turn),
+                    workerVisible: workerToolVisible(payload.agent),
+                    enforceParallel: checkpointApplicability.enforceParallel,
+                    assignments: [
+                        ...(laneAssignments.get(sessionId) ?? new Map()).values(),
+                    ].flatMap((lanes) => [...lanes.values()]),
+                    questionReplies: replyEvidence.replies,
+                    ...(replyEvidence.answerOrders === undefined
+                        ? {}
+                        : { answerOrders: replyEvidence.answerOrders }),
+                    ...(replyEvidence.pendingAsks === undefined
+                        ? {}
+                        : { pendingAsks: replyEvidence.pendingAsks }),
+                    ...(replyEvidence.checkpointOrder === undefined
+                        ? {}
+                        : { checkpointOrder: replyEvidence.checkpointOrder }),
+                    ...(replyEvidence.lastDirectMessageSeq === undefined
+                        ? {}
+                        : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
+                    defaultOnPending: effectiveDefaultOnPending,
+                    ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+                        ? {
+                            amendmentJournalState: (() => {
+                                try {
+                                    const state = goalContinuity.amendmentJournalStateFor?.(payload.agent);
+                                    return state === 'ok' || state === 'missing' ? state : 'unreadable';
+                                }
+                                catch {
+                                    return 'unreadable';
+                                }
+                            })(),
+                        }
+                        : {}),
+                    ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+                        ? {
+                            assumptionActive: (askCallId, askCallIdKey, legacy) => {
+                                try {
+                                    return (goalContinuity.assumptionActiveFor?.(payload.agent, askCallId, askCallIdKey, legacy) === true);
+                                }
+                                catch {
+                                    return false;
+                                }
+                            },
+                        }
+                        : {}),
+                    ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+                    ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
+                    ...(managed === undefined ? {} : { managed }),
+                };
+            };
             const checkpointTurnOf = (path) => {
                 const name = path.replaceAll('\\', '/').split('/').at(-1) ?? '';
                 const turn = Number(name.replace(/\.json$/u, ''));
@@ -11628,7 +11794,7 @@ export function apply(ctx, config = {}, observers) {
                         definition.id === 'retro' &&
                         typeof run.context.checkpoint === 'string' &&
                         checkpointTurnOf(run.context.checkpoint) === payload.turn) {
-                        const DEBUG_ISSUE = checkpointGateIssue(workspace, run.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn));
+                        const DEBUG_ISSUE = checkpointGateIssue(workspace, run.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
                         if (DEBUG_ISSUE !== undefined) {
                             advanced.set(run.id, run);
                             advancedGenerations.set(run.id, generation);
@@ -11829,7 +11995,7 @@ export function apply(ctx, config = {}, observers) {
                         : { ok: false, text: `rule "task-review": ${text}` })
                     : undefined;
                 const checkpointIssue = definition.id === 'retro' && typeof current.context.checkpoint === 'string'
-                    ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn))
+                    ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn))
                     : undefined;
                 const closeContext = {
                     workspace,
@@ -12116,7 +12282,7 @@ export function apply(ctx, config = {}, observers) {
                     currentRetro.status !== 'interrupted' &&
                     currentRetro.status !== 'failed' &&
                     typeof currentRetro.context.checkpoint === 'string') {
-                    const issue = checkpointGateIssue(workspace, currentRetro.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, checkpointOptions(payload.turn));
+                    const issue = checkpointGateIssue(workspace, currentRetro.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
                     const blocks = currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0;
                     const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3;
                     const alreadyUnchecked = (currentRetro.violations ?? []).some((violation) => violation.reason?.includes('checkpoint freshness refused') === true);

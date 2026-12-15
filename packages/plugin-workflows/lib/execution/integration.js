@@ -1,14 +1,17 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { acquireFileLock } from '../admission-lock.js';
 import { decideArchiveAuthorization } from '../archive-authorization.js';
 import { CHANGE_NAME } from '../command-parse.js';
 import { verifyEvidence } from '../evidence.js';
 import { defaultGit, isAncestor, resolveCommit } from '../git.js';
 import { evaluateIntegrationReadiness, } from '../integration-readiness.js';
 import { readLaneHandoff } from '../lane-handoff.js';
+import { laneRootStoreRoot } from '../lane-roots.js';
 import { authorizeMerge } from '../merge-authorization.js';
 import { numberedTasks } from '../tasks.js';
-import { planShapeDigest, readSiblingHandoffs } from './reviews.js';
+import { planShapeDigest, readSiblingHandoffs, verifyHandoffContentPreserved, } from './reviews.js';
 /**
  * Managed integration boundaries: serialization per shared target, live-input
  * exclusion, combined handoff evidence, and the existing archive and exact-pair
@@ -24,14 +27,29 @@ function foldPath(value) {
 /* ------------------------------------------------------------------ */
 const integrationQueues = new Map();
 /**
- * Serialize integration work for one shared target. Different targets run
- * concurrently.
- * shortcut: this mutex is per Host process; cross-Host mutation is serialized by the shared execution registry reservation once wired.
+ * Serialize integration work for one shared target across linked worktrees
+ * and Host processes. Different targets run concurrently.
  */
 export async function withSerializedIntegrationTarget(input, action) {
-    const key = `${foldPath(input.workspace)}\u0000${input.target}`;
+    const root = await laneRootStoreRoot(input.workspace);
+    const key = `${foldPath(root)}\u0000${input.target}`;
+    const lockName = `integration-${createHash('sha256').update(input.target).digest('hex').slice(0, 32)}`;
     const previous = integrationQueues.get(key) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(action);
+    const run = previous
+        .catch(() => undefined)
+        .then(async () => {
+        const release = await acquireFileLock(root, lockName, {
+            timeoutMs: 30_000,
+            pollMs: 10,
+            staleMs: 60 * 60 * 1000,
+        });
+        try {
+            return await action();
+        }
+        finally {
+            await release();
+        }
+    });
     const tail = run.then(() => undefined, () => undefined);
     integrationQueues.set(key, tail);
     try {
@@ -142,6 +160,14 @@ export async function verifyCombinedHandoffs(input) {
                 ok: false,
                 code: 'MISSING_EVIDENCE',
                 reason: `handoff "${handoff.handoffId}" implementation revision is not included in the combined target`,
+            };
+        }
+        const preserved = await verifyHandoffContentPreserved(input.workspace, handoff, head, runGit, input.signal);
+        if (!preserved.ok) {
+            return {
+                ok: false,
+                code: 'REVISION_CHANGED',
+                reason: preserved.reason,
             };
         }
     }
@@ -364,7 +390,21 @@ export async function verifyBoundaryEvidence(input) {
  */
 export async function validatePinnedBoundaryEvidence(input) {
     const runGit = input.runGit ?? defaultGit;
-    const branch = input.branch ?? input.pinned.branch;
+    if (input.branch !== undefined && input.branch !== input.pinned.branch) {
+        return {
+            ok: false,
+            code: 'REVISION_CHANGED',
+            reason: 'the branch reference was substituted for the pinned boundary reference',
+        };
+    }
+    if (input.base !== undefined && input.base !== input.pinned.base) {
+        return {
+            ok: false,
+            code: 'REVISION_CHANGED',
+            reason: 'the base reference was substituted for the pinned boundary reference',
+        };
+    }
+    const branch = input.pinned.branch;
     const head = await resolveCommit(input.workspace, branch, runGit, input.signal);
     if (head === undefined) {
         return {
@@ -381,7 +421,7 @@ export async function validatePinnedBoundaryEvidence(input) {
         };
     }
     if (input.pinned.base !== undefined) {
-        const base = input.base ?? input.pinned.base;
+        const base = input.pinned.base;
         const baseHead = await resolveCommit(input.workspace, base, runGit, input.signal);
         if (baseHead === undefined || baseHead !== input.pinned.baseHead) {
             return {

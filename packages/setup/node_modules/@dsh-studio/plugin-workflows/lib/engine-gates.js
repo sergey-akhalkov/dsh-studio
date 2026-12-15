@@ -1072,6 +1072,7 @@ export async function evaluateOwnedLaneGate(input) {
             : await input.resolvePaths();
     const decision = evaluateLaneParity({
         plan,
+        change: input.change,
         ticked,
         assigned: [...assigned],
         implementationChanged: input.codeChanged,

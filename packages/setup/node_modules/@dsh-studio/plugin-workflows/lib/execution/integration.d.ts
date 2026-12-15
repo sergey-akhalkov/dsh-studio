@@ -6,9 +6,8 @@ import type { ReviewLiveEntry, ReviewSettledEntry } from '../review-status.js';
 import type { CompletionBoundary } from './contracts.js';
 import { type SiblingHandoffRecord } from './reviews.js';
 /**
- * Serialize integration work for one shared target. Different targets run
- * concurrently.
- * shortcut: this mutex is per Host process; cross-Host mutation is serialized by the shared execution registry reservation once wired.
+ * Serialize integration work for one shared target across linked worktrees
+ * and Host processes. Different targets run concurrently.
  */
 export declare function withSerializedIntegrationTarget<T>(input: {
     readonly workspace: string;

@@ -235,15 +235,17 @@ export async function durableStop(state, request, deps) {
             executionState: 'stopped',
             admissionEnabled: false,
             cancellationGeneration: transition.record.generation,
-            cancellationRequested: true,
+            cancellationRequested: false,
             repeated: true,
             preservedWorktrees: transition.preservedWorktrees,
             preservedEvidence: transition.preservedEvidence,
             revokedMessageIds: [],
-            revokedMessagesComplete: true,
+            revokedMessagesComplete: false,
             cancellationRequests: [],
-            cancellationComplete: true,
-            errors: [],
+            cancellationComplete: false,
+            errors: [
+                'the repeated stop does not repeat revocation or cancellation; the prior outcome is unconfirmed',
+            ],
         };
     }
     try {

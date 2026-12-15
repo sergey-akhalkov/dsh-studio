@@ -42,7 +42,7 @@ export interface ExecutionUnitView {
 export interface OutcomeCoverageView {
     readonly id: string;
     readonly description: string;
-    readonly laneIds: readonly string[];
+    readonly laneIds: ProjectedList<string>;
     readonly assessed: boolean;
 }
 export interface UnitCoverageView {
@@ -50,9 +50,9 @@ export interface UnitCoverageView {
     readonly change?: string;
     readonly tasks: readonly string[];
     readonly paths: readonly string[];
-    readonly laneIds: readonly string[];
-    readonly coveredTasks: readonly string[];
-    readonly uncoveredTasks: readonly string[];
+    readonly laneIds: ProjectedList<string>;
+    readonly coveredTasks: ProjectedList<string>;
+    readonly uncoveredTasks: ProjectedList<string>;
     readonly state: 'covered' | 'partial' | 'uncovered';
     readonly assessed: boolean;
 }
@@ -192,11 +192,15 @@ export interface AssessmentRouteView {
     readonly reason?: string;
     readonly recovery?: string;
 }
-export interface AssessmentUsageView {
-    readonly timerCount: number | null;
-    readonly eventCount: number | null;
+export interface UsageCauseView {
+    readonly runs: number | null;
     readonly inputTokens: number | null;
     readonly outputTokens: number | null;
+    readonly unknownUsage: boolean;
+}
+export interface AssessmentUsageView {
+    readonly timer: UsageCauseView;
+    readonly events: UsageCauseView;
     readonly unknownUsage: boolean;
 }
 export interface AssessmentTimerView {
@@ -297,6 +301,9 @@ export interface IntegrationActivityView {
 }
 export interface ExecutionView {
     readonly executionId: string;
+    readonly rootSessionId: string;
+    readonly startedAt?: number;
+    readonly endedAt?: number;
     readonly state: ExecutionState;
     readonly completion: ExecutionSummary['completion'];
     readonly parallel: boolean;
@@ -356,8 +363,16 @@ export interface ExecutionProjection {
     readonly reason?: string;
     readonly generatedAt: number;
     readonly executions: ProjectedList<ExecutionView>;
+    readonly workspace: WorkspaceObservationsView;
     readonly capacity: ExecutionCapacityView;
     readonly foreignPressure: ForeignPressureView;
+}
+/** Observations with no confirmed execution attribution, kept workspace-scoped. */
+export interface WorkspaceObservationsView {
+    readonly leadObligations: ProjectedList<LeadObligationView>;
+    readonly decisions: ProjectedList<PendingDecisionView>;
+    readonly reviews: ProjectedList<ReviewStageView>;
+    readonly integration: ProjectedList<IntegrationActivityView>;
 }
 export interface AssessmentRouteObservation {
     readonly provider?: string;
@@ -367,11 +382,15 @@ export interface AssessmentRouteObservation {
     readonly reason?: string;
     readonly recovery?: string;
 }
-export interface ExecutionUsageObservation {
-    readonly timerCount?: number;
-    readonly eventCount?: number;
+export interface UsageCauseObservation {
+    readonly runs?: number;
     readonly inputTokens?: number;
     readonly outputTokens?: number;
+    readonly unknown?: boolean;
+}
+export interface ExecutionUsageObservation {
+    readonly timer?: UsageCauseObservation;
+    readonly events?: UsageCauseObservation;
     readonly unknown?: boolean;
 }
 export interface ExecutionCapacityObservation {
@@ -448,6 +467,9 @@ export interface ExecutionObservations {
 export interface ExecutionProjectionSource {
     readonly registry: ExecutionRegistryState;
     readonly observations?: ExecutionObservations;
+    /** Set when the persisted registry could not be read, parsed or verified. */
+    readonly availability?: 'available' | 'unavailable';
+    readonly reason?: string;
 }
 export interface ExecutionProjectionScope {
     readonly workspaceId: string;

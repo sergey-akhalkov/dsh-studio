@@ -11536,6 +11536,7 @@ window.__ModuleLoader__.load({
       "runs.source.checkpoint": "checkpoint",
       "runs.source.review": "review",
       "runs.source.workflow": "workflow",
+      "runs.source.execution": "continuous execution",
       "events.empty": "No process event is recorded in this session yet.",
       "events.truncated": "payload truncated",
       "events.evaluations": "Trigger evaluations",
@@ -12045,7 +12046,8 @@ window.__ModuleLoader__.load({
       "execution.foreign.writing": "writing slots occupied",
       "execution.foreign.runtime": "runtime children",
       "execution.foreign.queued": "queued lanes",
-      "execution.foreign.blocked": "blocked lanes"
+      "execution.foreign.blocked": "blocked lanes",
+      "execution.workspaceObservations": "Workspace-level observations"
     };
     var fallbackTranslate = (key) => EN[key] ?? key;
     function reasonLabel(reason, t) {
@@ -13960,7 +13962,7 @@ window.__ModuleLoader__.load({
       if (!response.ok) throw new Error(body.error ?? `the request failed (${String(response.status)})`);
       return body;
     }
-    var PROJECTED_PREFIXES = ["workflow:", "review:", "checkpoint:", "local-review:"];
+    var PROJECTED_PREFIXES = ["workflow:", "review:", "checkpoint:", "local-review:", "execution:"];
     function projectedRunId(runId) {
       return PROJECTED_PREFIXES.some((prefix) => runId.startsWith(prefix)) ? runId : `workflow:${runId}`;
     }
@@ -15812,6 +15814,14 @@ window.__ModuleLoader__.load({
     function statusLabel(t, key, value2) {
       return t(`${key}.${value2}`);
     }
+    function usageText(label, cause, t) {
+      return [
+        `${label}: ${valueText(cause.runs, t)}`,
+        `${t("execution.usage.input")}: ${valueText(cause.inputTokens, t)}`,
+        `${t("execution.usage.output")}: ${valueText(cause.outputTokens, t)}`,
+        cause.unknownUsage ? t("execution.usage.unknown") : void 0
+      ].filter((entry) => entry !== void 0).join(" \xB7 ");
+    }
     function ForeignPressure(props) {
       const { execution, t } = props;
       const foreign = execution.foreignPressure;
@@ -16075,11 +16085,9 @@ window.__ModuleLoader__.load({
           ].filter((entry) => entry !== void 0).join(" \xB7 ") }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("dt", { children: t("execution.usage") }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("dd", { children: [
-            `${t("execution.usage.timer")}: ${valueText(usage.timerCount, t)}`,
-            `${t("execution.usage.event")}: ${valueText(usage.eventCount, t)}`,
-            `${t("execution.usage.input")}: ${valueText(usage.inputTokens, t)}`,
-            `${t("execution.usage.output")}: ${valueText(usage.outputTokens, t)}`,
-            usage.unknownUsage ? t("execution.usage.unknown") : void 0
+            usageText(t("execution.usage.timer"), usage.timer, t),
+            usageText(t("execution.usage.event"), usage.events, t),
+            usage.unknownUsage && !usage.timer.unknownUsage && !usage.events.unknownUsage ? t("execution.usage.unknown") : void 0
           ].filter((entry) => entry !== void 0).join(" \xB7 ") }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("dt", { children: t("execution.coverage.gaps") }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("dd", { children: [
@@ -16143,11 +16151,11 @@ window.__ModuleLoader__.load({
       ] });
     }
     function ObligationsAndDecisions(props) {
-      const { execution, t } = props;
+      const { obligations, decisions, t } = props;
       return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-obligations", children: [
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.obligations") }),
-          execution.leadObligations.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: t("execution.obligations.empty") }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: execution.leadObligations.items.map((obligation, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { "data-obligation": obligation.id, children: [
+          obligations.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: t("execution.obligations.empty") }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: obligations.items.map((obligation, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { "data-obligation": obligation.id, children: [
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-subject", children: obligation.action }),
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-chip", children: statusLabel(t, "execution.obligation.state", obligation.state) }),
             obligation.overdue ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-chip", children: t("execution.overdue") }) : null,
@@ -16158,7 +16166,7 @@ window.__ModuleLoader__.load({
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-decisions", children: [
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.decisions") }),
-          execution.decisions.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: t("execution.decisions.empty") }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: execution.decisions.items.map((decision, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { children: [
+          decisions.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: t("execution.decisions.empty") }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: decisions.items.map((decision, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-subject", children: decision.question }),
             decision.overdue ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-chip", children: t("execution.overdue") }) : null,
             decision.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-muted", children: `${t("execution.decision.reason")}: ${decision.reason}` }),
@@ -16169,8 +16177,8 @@ window.__ModuleLoader__.load({
       ] });
     }
     function ReviewsSection(props) {
-      const { execution, t } = props;
-      if (execution.reviews.items.length === 0) {
+      const { reviews, t } = props;
+      if (reviews.items.length === 0) {
         return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-reviews", "data-state": "empty", children: [
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.reviews") }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: t("execution.reviews.empty") })
@@ -16187,7 +16195,7 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: t("execution.review.retries") }),
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: t("execution.review.verdict") })
           ] }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: execution.reviews.items.map((review, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: reviews.items.map((review, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.unitId }),
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.stage }),
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: `${t(`execution.review.${review.admission.status}`)}${review.admission.at === void 0 ? "" : ` \xB7 ${formatTime(review.admission.at, t)}`}${review.admission.latencyMs === void 0 ? "" : ` \xB7 ${durationText(review.admission.latencyMs)}`}` }),
@@ -16199,11 +16207,11 @@ window.__ModuleLoader__.load({
       ] });
     }
     function IntegrationSection(props) {
-      const { execution, t } = props;
-      if (execution.integration.items.length === 0) return null;
+      const { integration, t } = props;
+      if (integration.items.length === 0) return null;
       return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-integration", children: [
         /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.integration") }),
-        /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: execution.integration.items.map((activity, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("ul", { className: "dsh-wf-runs", children: integration.items.map((activity, index2) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("li", { children: [
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-subject", children: activity.id }),
           /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-chip", children: activity.state }),
           activity.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "dsh-wf-muted", children: `${t("execution.integration.target")}: ${activity.target}` }),
@@ -16231,6 +16239,8 @@ window.__ModuleLoader__.load({
           }
         );
       }
+      const workspace = execution.workspace;
+      const workspaceHasItems = workspace !== void 0 && (workspace.leadObligations.items.length > 0 || workspace.decisions.items.length > 0 || workspace.reviews.items.length > 0 || workspace.integration.items.length > 0);
       return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
         "section",
         {
@@ -16263,13 +16273,33 @@ window.__ModuleLoader__.load({
                   /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(DependenciesAndConstraints, { execution: view, t }),
                   /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(AssessmentsSection, { execution: view, t }),
                   /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(BottlenecksSection, { execution: view, t }),
-                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ObligationsAndDecisions, { execution: view, t }),
-                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ReviewsSection, { execution: view, t }),
-                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(IntegrationSection, { execution: view, t })
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                    ObligationsAndDecisions,
+                    {
+                      obligations: view.leadObligations,
+                      decisions: view.decisions,
+                      t
+                    }
+                  ),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ReviewsSection, { reviews: view.reviews, t }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(IntegrationSection, { integration: view.integration, t })
                 ]
               },
               `${view.executionId}:${String(index2)}`
             )),
+            workspaceHasItems && workspace !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-workspace", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.workspaceObservations") }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                ObligationsAndDecisions,
+                {
+                  obligations: workspace.leadObligations,
+                  decisions: workspace.decisions,
+                  t
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ReviewsSection, { reviews: workspace.reviews, t }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(IntegrationSection, { integration: workspace.integration, t })
+            ] }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(ForeignPressure, { execution, t })
           ]
         }

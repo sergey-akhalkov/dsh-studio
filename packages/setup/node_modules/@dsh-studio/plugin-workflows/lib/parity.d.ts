@@ -344,6 +344,8 @@ export interface ManagedCheckpointSnapshot {
     readonly snapshotGeneration: number;
     readonly writingLimit: number;
     readonly runtimeLimit: number;
+    /** Current limit for waits whose required resource is a declared resource. */
+    readonly resourceLimit?: number;
     readonly live: readonly ManagedLiveLane[];
     readonly queued: readonly ManagedQueuedLane[];
     readonly remaining: readonly ManagedCheckpointObligation[];
@@ -491,6 +493,15 @@ export type IssueCapacityDeferralResult = {
 };
 /** Create a Host-owned waiting disposition only when every D12 condition holds. */
 export declare function issueCapacityDeferral(input: IssueCapacityDeferralInput): IssueCapacityDeferralResult;
+export interface ManagedWorkerStartTarget {
+    readonly laneId: string;
+    readonly targetFingerprint: string;
+}
+/**
+ * Resolve the single waiting or live lane a worker_start remedy must start:
+ * the declared blocking lane together with its current fingerprint.
+ */
+export declare function managedWorkerStartTarget(snapshot: ManagedCheckpointSnapshot, bottleneck: Record<string, unknown> | undefined, deferral?: unknown): ManagedWorkerStartTarget | undefined;
 export interface ManagedRemedyLineageInput {
     readonly record: CheckpointCloseRecord;
     readonly checkpointId: string;
@@ -550,6 +561,8 @@ export interface ManagedStandaloneContext {
     readonly currentScope?: readonly string[];
     readonly expectedPlanKey?: string;
     readonly expectedLaneId?: string;
+    readonly expectedChildId?: string;
+    readonly expectedRoot?: string;
     readonly exitedAssignments?: readonly string[];
 }
 export declare function resolveManagedStandaloneLane(input: {

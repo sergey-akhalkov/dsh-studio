@@ -149,6 +149,12 @@ export interface ManagedFindingsRoute {
     readonly routedAt: number;
 }
 export declare function reviewFindingsDigest(record: ReviewRecord, runId: string): string;
+export declare function verifyHandoffContentPreserved(workspace: string, handoff: Pick<SiblingHandoffRecord, 'handoffId' | 'implementationRevision' | 'changedPaths'>, targetRevision: string, runGit: GitRunner, signal?: AbortSignal): Promise<{
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
 export interface ManagedFindingsInput {
     readonly workspace: string;
     readonly change: string;
@@ -289,6 +295,8 @@ export interface HandoffCheck {
     readonly command: string;
     readonly passed: boolean;
     readonly result?: string;
+    /** The handed-off revision the Host bound this check observation to. */
+    readonly revision?: string;
 }
 export interface WorkerHandoffReport {
     readonly laneId: string;
