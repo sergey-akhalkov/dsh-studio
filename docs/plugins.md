@@ -329,8 +329,9 @@ issues into reviewable change pull requests and merged changes into batches. It 
 | [`@dsh-studio/plugin-backlog`](../packages/plugin-backlog) | `dsh-studio-backlog` | disabled      | [backlog-automation.md](backlog-automation.md) |
 
 The machine-local registry `.dsh/backlog.json` declares the four discovery jobs (triage,
-retrospective, exploratory, refactoring), the implementation job and exactly one monitor, each with
-its labels, caps and schedule. A bootstrap creates one Harness task per enabled job plus the monitor
+retrospective, exploratory, refactoring), the implementation job, the optional dependency-update and
+daily release jobs, and exactly one monitor, each with its labels, caps and schedule. A bootstrap
+creates one Harness task per enabled job plus the monitor
 inside one dedicated clean automation checkout and copies the registry there; the owner's main
 checkout is not written, and its `.dsh/backlog.json` stays the source the bootstrap reads. Every
 automation write is authored by the GitHub App whose private key lives in a profile secret, never in
@@ -348,6 +349,19 @@ routing marker, shared-change coordination, direct apply entry, one owner approv
 implementation head H1 that authorizes the verified archive-only H2 merge without a second
 approval, and release pull-request updates in place. The row remains disabled until explicit
 owner activation after #55 closes; installation creates no schedules.
+
+The optional daily `release` job ships **disabled** by default with id `release`, skill
+`backlog-release`, `cap: 1`, and the recurrence `DTSTART:20260101T061500Z` /
+`RRULE:FREQ=DAILY` (daily 06:15 UTC). The `backlog_release` Host tool provides read-only `plan`
+before activation plus guarded `prepare`, `publish`, and `status`; automated releases consume
+tracked `docs/release-notes/v<V>.md`, push only the validated release commit through the GitHub App
+after the complete local gate, and leave tags, Pages, GitHub Releases, and issue closeout to the
+existing CI workflow. Enabling it is an explicit owner act on one designated machine after #55 and
+the prerequisite backlog automation are verified; the plugin row stays disabled and installation
+creates no release task, and disabling the job is the kill switch for new initiation while
+reconciliation of an already accepted release continues. Recovery, the two-hour escalation, and
+rollback are documented in [backlog-automation.md](backlog-automation.md) and
+[releasing.md](releasing.md).
 
 ### Performance tuning
 

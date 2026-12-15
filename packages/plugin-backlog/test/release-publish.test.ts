@@ -1,0 +1,357 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import { parseBacklogConfig } from '../src/host/config.ts'
+import { publishPreparedRelease } from '../src/host/release-publish.ts'
+import {
+  initialReleaseState,
+  readReleaseState,
+  updateReleaseState,
+} from '../src/host/release-state.ts'
+import { readCheckoutLock } from '../src/host/state.ts'
+
+const NOW = Date.parse('2026-12-14T06:15:00.000Z')
+const HEAD = 'a1'.repeat(20)
+const COMMIT = 'b2'.repeat(20)
+const TREE = 'c3'.repeat(20)
+const OTHER = 'd4'.repeat(20)
+const BASE = 'e5'.repeat(20)
+const URL = 'https://github.com/owner/repo.git'
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'backlog-release-publish-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  return root
+}
+
+function ok(stdout = ''): CommandResult {
+  return { exitCode: 0, stdout, stderr: '' }
+}
+
+function failed(stderr = 'failed'): CommandResult {
+  return { exitCode: 1, stdout: '', stderr }
+}
+
+interface Call {
+  readonly args: readonly string[]
+  readonly env?: NodeJS.ProcessEnv
+}
+
+function configAt(root: string, enabled: boolean) {
+  return parseBacklogConfig(
+    enabled ? JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }) : undefined,
+    root,
+  )
+}
+
+async function preparedRoot(root: string): Promise<void> {
+  await updateReleaseState(root, () =>
+    initialReleaseState({
+      repository: 'owner/repo',
+      occurrence: '2026-12-14',
+      runId: 'run-1',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: HEAD,
+      version: '1.2.4',
+      expectedIssues: [7],
+      phase: 'prepared',
+      now: NOW,
+    }),
+  )
+  await updateReleaseState(root, (current) =>
+    current === undefined
+      ? undefined
+      : {
+          ...current,
+          preparedCommit: COMMIT,
+          preparedTree: TREE,
+          timestamps: { ...current.timestamps, preparedAt: new Date(NOW).toISOString() },
+        },
+  )
+}
+
+interface Scenario {
+  readonly tree?: string
+  readonly head?: string
+  readonly tag?: string
+  readonly push?: CommandResult
+  readonly remoteAfterPush?: string
+  readonly lsRemoteFailAfterPush?: boolean
+  readonly remoteFail?: boolean
+}
+
+function gitStub(input: Scenario = {}) {
+  let remote = input.head ?? HEAD
+  const calls: Call[] = []
+  let pushed = false
+  const git: CommandRunner = {
+    run(_command, args, options) {
+      calls.push({ args: [...args], ...(options?.env === undefined ? {} : { env: options.env }) })
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref')
+        return Promise.resolve(ok('HEAD\n'))
+      if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2]?.startsWith(COMMIT)) {
+        return Promise.resolve(ok(`${COMMIT}\n`))
+      }
+      if (args[0] === 'rev-list' && args[1] === '--parents') {
+        return Promise.resolve(ok(`${COMMIT} ${HEAD}\n`))
+      }
+      if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`) {
+        return Promise.resolve(ok(`${input.tree ?? TREE}\n`))
+      }
+      if (args[0] === 'remote' && args[1] === 'get-url') return Promise.resolve(ok(`${URL}\n`))
+      if (args[0] === 'ls-remote') {
+        const ref = args[2] ?? ''
+        if (input.remoteFail === true) return Promise.resolve(failed('network down'))
+        if (pushed && input.lsRemoteFailAfterPush === true) {
+          return Promise.resolve(failed('network down'))
+        }
+        if (ref === 'refs/heads/main') {
+          return Promise.resolve(remote === '' ? ok('') : ok(`${remote}\t${ref}\n`))
+        }
+        if (ref === 'refs/tags/v1.2.4') {
+          return Promise.resolve(input.tag === undefined ? ok('') : ok(`${input.tag}\t${ref}\n`))
+        }
+        return Promise.resolve(ok(''))
+      }
+      if (args[0] === '-c' && args[2] === 'push') {
+        pushed = true
+        if (input.push?.exitCode === 0) {
+          remote = input.remoteAfterPush ?? COMMIT
+        } else if (input.remoteAfterPush !== undefined) {
+          remote = input.remoteAfterPush
+        }
+        return Promise.resolve(input.push ?? ok())
+      }
+      if (args[0] === 'merge-base') {
+        const result = remote === COMMIT ? 0 : 1
+        return Promise.resolve({ exitCode: result, stdout: '', stderr: '' })
+      }
+      return Promise.resolve(ok())
+    },
+  }
+  return { git, calls }
+}
+
+function pushCalls(calls: readonly Call[]): readonly Call[] {
+  return calls.filter((call) => call.args[0] === '-c' && call.args[2] === 'push')
+}
+
+describe('guarded release publication', () => {
+  it('pushes only the validated commit to refs/heads/main through the app environment', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ push: ok() })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
+    const pushes = pushCalls(calls)
+    expect(pushes).toHaveLength(1)
+    const push = pushes[0]
+    expect(push?.args).toEqual([
+      '-c',
+      'push.followTags=false',
+      'push',
+      URL,
+      `${COMMIT}:refs/heads/main`,
+    ])
+    expect(push?.args.join(' ')).not.toContain('--force')
+    expect(push?.args.join(' ')).not.toContain('--tags')
+    expect(push?.args.join(' ')).not.toContain('app-token')
+    expect(push?.env?.GIT_CONFIG_COUNT).toBe('1')
+    expect(push?.env?.GIT_CONFIG_VALUE_0).toContain('AUTHORIZATION: basic ')
+    expect(push?.env?.GIT_CONFIG_VALUE_0).not.toContain('app-token')
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('ci_pending')
+    expect(await readCheckoutLock(root)).toBeUndefined()
+  })
+
+  it('refuses when the release job is disabled on entry without any command', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub()
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, false),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('disabled')
+    expect(calls).toEqual([])
+    expect((await readReleaseState(root))?.phase).toBe('prepared')
+  })
+
+  it('refuses a changed prepared tree or commit before pushing', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const changedTree = gitStub({ tree: OTHER })
+    const treeResult = await publishPreparedRelease({
+      root,
+      git: changedTree.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(treeResult.ok).toBe(false)
+    expect(treeResult.reason).toContain('validated tree')
+    expect(pushCalls(changedTree.calls)).toEqual([])
+  })
+
+  it('refuses when remote main advanced past the planned head and requires a new plan', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ head: OTHER })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('a new plan is required')
+    expect(pushCalls(calls)).toEqual([])
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('failed')
+    expect(state?.lastErrorStage).toBe('preflight')
+  })
+
+  it('refuses when the expected release tag already exists', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ tag: COMMIT })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('already exists')
+    expect(pushCalls(calls)).toEqual([])
+  })
+
+  it('rechecks the enabled flag immediately before push and reverts pending intent', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    let calls = 0
+    const readConfig = () => {
+      calls += 1
+      return configAt(root, calls < 4)
+    }
+    const { git, calls: gitCalls } = gitStub()
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      readConfig,
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('disabled immediately before push')
+    expect(pushCalls(gitCalls)).toEqual([])
+    expect((await readReleaseState(root))?.phase).toBe('prepared')
+  })
+
+  it('keeps push_pending and refuses a blind retry after a lost response, then reconciles acceptance', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const lost = gitStub({
+      push: { exitCode: 1, stdout: '', stderr: 'network reset', timedOut: true },
+      remoteAfterPush: COMMIT,
+    })
+    const retried = await publishPreparedRelease({
+      root,
+      git: lost.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(retried).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect(pushCalls(lost.calls)).toHaveLength(1)
+    await preparedRoot(root)
+    const undecided = gitStub({
+      push: { exitCode: 1, stdout: '', stderr: 'network reset', timedOut: true },
+      remoteAfterPush: HEAD,
+      lsRemoteFailAfterPush: true,
+    })
+    const pending = await publishPreparedRelease({
+      root,
+      git: undecided.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(pending).toMatchObject({ ok: false, pending: true, phase: 'push_pending' })
+    expect((await readReleaseState(root))?.phase).toBe('push_pending')
+    expect(pushCalls(undecided.calls)).toHaveLength(1)
+  })
+
+  it('rejects a concurrent push that advanced remote main during negotiation', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({
+      push: { exitCode: 1, stdout: '', stderr: 'non-fast-forward' },
+      remoteAfterPush: OTHER,
+    })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('remote main advanced')
+    expect(pushCalls(calls)).toHaveLength(1)
+    expect((await readReleaseState(root))?.phase).toBe('failed')
+  })
+
+  it('recovers an accepted commit after a lost response without a second push', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    await updateReleaseState(root, (current) =>
+      current === undefined ? undefined : { ...current, phase: 'push_pending' },
+    )
+    const { git, calls } = gitStub({ head: COMMIT })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
+    expect(pushCalls(calls)).toEqual([])
+    expect((await readReleaseState(root))?.phase).toBe('ci_pending')
+  })
+})

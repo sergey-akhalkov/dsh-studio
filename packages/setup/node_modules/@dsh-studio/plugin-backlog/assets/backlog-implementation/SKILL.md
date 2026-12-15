@@ -106,12 +106,23 @@ is an ordinary commit.
 
 ## Release
 
-After an implementation pull request merges, `action: "release"` reports whether a new merge exists
-after the last release and whether a release pull request is open. Open one release pull request only
-when a new merge exists and no release PR is open. Patch for fixes and documentation, minor for a new
-capability; a removed capability or requirement (including in an archived delta spec) stops the run
-and asks the owner for the major version. If an app-owned release pull request is already open,
-recompute the merged set and update that same branch and pull request in place.
+After an implementation pull request merges, `action: "release"` reports the batched release plan
+through the shared daily release planner (`planReleaseWindow`): the same published release tag,
+pinned `origin/main` window, classification, completed-issue attribution, and version decision the
+daily release job uses. The window includes direct commits, ordinary merged pull requests,
+automation implementations, archived proposals, documentation, and internal tests. Patch covers
+compatible fixes, maintenance, documentation, and internal tests; a substantive new capability is a
+minor; a removed capability or requirement (including in an archived delta spec), an explicit
+breaking declaration, or an unresolved compatibility concern stops the run and asks the owner for
+the major version. An empty window returns `none`; an open implementation pull request is excluded
+and does not block the release.
+
+Open one release pull request only when the plan asks to open one. While the daily `release` job is
+enabled in the registry, `action: "open-release"` is rejected before any branch, commit, lock write,
+or pull request: daily releases run only through `backlog_release` prepare and publish. When daily
+releases are disabled, the owner-controlled release pull request path remains usable; if an
+app-owned release pull request is already open, recompute the merged set and update that same branch
+and pull request in place.
 
 Prepare the release on its branch with the repository's `pnpm release:prepare --version X.Y.Z`, then
 `pnpm build` and `pnpm gen`, commit, and run `action: "open-release"` with the version. The app authors

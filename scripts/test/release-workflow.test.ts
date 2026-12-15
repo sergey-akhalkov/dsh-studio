@@ -56,10 +56,59 @@ describe('release workflow', () => {
     expect(jobs.gate?.if).toContain("github.event_name == 'push'")
     expect(jobs.gate?.if).toContain("github.ref == 'refs/heads/main'")
     expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
-    const run = runOf('gate', 'git/ref/tags/$tag')
-    expect(run).toContain('publish=false')
-    expect(run).toContain('publish=true')
-    expect(runOf('gate', 'packages/setup/package.json')).toContain('setup/package.json')
+    const run = runOf('gate', 'scripts/check-automated-release.ts')
+    expect(run).toContain('scripts/check-automated-release.ts')
+    expect(run).toContain('scripts/release-recover.ts')
+    expect(run).toContain('>> "$GITHUB_OUTPUT"')
+    const checkout = jobs.gate?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+    expect(checkout?.with?.['fetch-depth']).toBe(0)
+    expect(runOf('gate', 'git fetch --tags')).not.toBe('')
+    expect(jobs.gate?.outputs).toMatchObject({
+      version: '${{ steps.check.outputs.version }}',
+      publish: '${{ steps.check.outputs.publish }}',
+      automated: '${{ steps.check.outputs.automated }}',
+      release_sha: '${{ steps.check.outputs.release_sha }}',
+      resume_stage: '${{ steps.check.outputs.resume_stage }}',
+    })
+  })
+
+  it('classifies automated trailers and preserves manual notes paths in the release job', () => {
+    const run = runOf('release', 'gh release create')
+    expect(run).toContain('AUTOMATED')
+    expect(run).toContain('NOTES="docs/release-notes/v${{ needs.gate.outputs.version }}.md"')
+    expect(run).toContain('if [ ! -s "$NOTES" ]')
+    expect(run).toContain('gh release create "$TAG" --notes-file "$NOTES" --target "$GITHUB_SHA"')
+    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"')
+    expect(
+      jobs.release?.steps?.some(
+        (step) =>
+          step.env?.GITHUB_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+          step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}',
+      ),
+    ).toBe(true)
+  })
+
+  it('supports only verified recovery stages and preserves publication ordering', () => {
+    expect(document.on?.workflow_dispatch).toMatchObject({
+      inputs: {
+        resume_sha: expect.objectContaining({ type: 'string' }),
+        resume_stage: expect.objectContaining({ type: 'string' }),
+      },
+    })
+    expect(jobs.gate?.if).toContain("github.event_name == 'workflow_dispatch'")
+    expect(runOf('gate', 'release-recover.ts')).toContain('--stage "$RESUME_STAGE"')
+    expect(jobs.publish?.needs).toBe('gate')
+    expect(jobs.publish?.if).toBe("needs.gate.outputs.publish == 'true'")
+    expect(jobs.release?.needs).toEqual(['gate', 'publish'])
+    expect(jobs.release?.if).toContain("needs.gate.outputs.resume_stage == 'release'")
+    expect(jobs.release?.if).toContain("needs.publish.result == 'success'")
+    expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
+    expect(jobs['close-issues']?.if).toContain("needs.release.result == 'success'")
+    expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
+    for (const job of ['publish', 'release', 'close-issues']) {
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      expect(checkout?.with?.ref).toContain('inputs.resume_sha')
+    }
   })
 
   it('publishes the market after the gate without repeating the full gate', () => {

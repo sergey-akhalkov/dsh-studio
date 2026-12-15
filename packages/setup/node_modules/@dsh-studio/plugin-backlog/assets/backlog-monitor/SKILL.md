@@ -122,6 +122,18 @@ run each planned action once.
 - The monitor does not implement code, does not edit a plan, and does not write a review verdict.
 - The release pull request is planned and authored by the implementation job; this monitor does not
   merge it. The owner merges every release.
+- Daily release observation is read-only. When a durable release state exists, `scan` includes its
+  reconciled `releases` observation and monitor decision without preparing, building, pushing,
+  initiating a release, or merging a release pull request. For each unfinished release (or when the
+  plan is blocked or failed), call `backlog_release(action: "status")` to reconcile the remote
+  history, tag, Release, workflow run, and issue closure; the Host records at most one escalation per
+  unresolved incident using its stable marker.
+- A release publication that stays pending (`push_pending`, `ci_pending`, `published`, or
+  `closing_issues`) for two hours becomes an incident; an explicit failure, inconsistent remote
+  state, or blocked compatibility decision escalates at once. Repeated checks reuse the same
+  incident and do not post repetitive comments; an uncertain create checks the stable marker before
+  creating again. Disabling the release job stops new initiation but reconciliation of an already
+  accepted release continues.
 - Only the automation app's own pull requests in the target repository are automated. A pull request
   another account authored, or one whose head repository is a fork, is reported and never comments,
   approves, updates, archives, or merges.
