@@ -67,17 +67,24 @@ retro publisher or positions store. The harness now has an explicit
 (never silently passed) and uses a sentinel sibling positions file to verify the untouched
 window behavior independently.
 
-Re-run command:
-`DSH_ACCEPT_SKIP_LIVE_HOST=1 node scripts/manual/accept-session-retro.mjs` — exit 0,
-result `PASS`, with the seven live Host checks marked `"skipped": true`; all nine weekly
-windows, contaminated-plan refusal, bundled-tool-only publisher, interrupted replays,
-quiet close/reopen and public capture checks passed.
+The skip re-run (`DSH_ACCEPT_SKIP_LIVE_HOST=1`) also passed, exit 0 with the seven live
+Host checks marked skipped.
+
+Then the live Host was retried with the supported pinned CLI through a throwaway wrapper
+on `DSH_CLI` (`pnpm dlx @deepseek-ai/dsh@0.2.2-rc.2 --version` → `0.2.2-rc.2`):
+`node scripts/manual/accept-session-retro.mjs` — **exit 0**, `"result": "PASS"`,
+`"dshVersion": "0.2.2-rc.2"`, no skipped or failed checks. The real throwaway Host booted
+the profile, exposed the installed skill/evidence tool, read the persisted owner turn
+through `sessionQuery`, stored positions privately, made no GitHub call during boot, and
+then all nine weekly windows, contaminated-plan refusal, bundled-tool-only publisher,
+interrupted replays, quiet close/reopen and public capture checks passed. This completes
+the retro/publisher exercise for 10.4; discovery jobs remain covered by the isolated
+matrix suites below.
 
 Honest boundary: this matrix runs the shipped suites under a throwaway repository and
 `DSH_HOME`; it does not yet drive one single-process scenario through every combined step
 of 10.3 (especially two proposal PRs plus full monitor/H1/H2/release closure in one
-fixture), 10.4's live Host boot (requires a DSH CLI inside `enginesDsh`) and discovery in
-the same checkout, 10.5 concurrent monitor+nightly on one shared fixture, or 10.6's
+fixture), 10.5 concurrent monitor+nightly on one shared fixture, or 10.6's
 integrated #55/migration round in that one fixture. Those tasks remain unchecked for the
 lead.
 
@@ -88,9 +95,6 @@ lead.
   exercising the complete path in tasks 10.3 (idle installation, bootstrap, schedules,
   parallel issue sessions, exploration/proposal/discussion/merge/apply/implementation/H1/
   integration/H2/merge/labels/board/release-only closure, owner main tree untouched).
-- Exercise 10.4 in that isolated checkout (retro/discovery against the fake boundary,
-  disabled old weekly task, resume from main checkout progress, publication limits and
-  read-only tree).
 - Run 10.5 concurrent monitor and nightly ticks in that environment (grouped issues,
   direct apply, nightly-only eligibility, deferrals, > legacy caps, durable sessions,
   recovery, second tick reporting existing PR without another worker).
