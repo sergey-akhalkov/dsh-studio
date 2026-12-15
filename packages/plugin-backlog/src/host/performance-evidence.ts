@@ -127,7 +127,9 @@ export function resolveWindowInstant(input: {
     const replayed = terminal ?? last
     return { status: 'replay', instant: replayed.instant, record: replayed }
   }
-  if (latest - last.instant > step) {
+  const boundary =
+    last.instant < input.recurrence.first ? input.recurrence.first - step : last.instant
+  if (latest - boundary > step) {
     return { status: 'ambiguous', instant: latest, remedy: AMBIGUOUS_REMEDY }
   }
   return { status: 'next', instant: latest }

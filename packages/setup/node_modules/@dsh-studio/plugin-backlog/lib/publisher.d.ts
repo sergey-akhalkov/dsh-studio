@@ -162,6 +162,8 @@ export interface PublishInput {
     readonly logicalRunId?: string;
     /** Host session executing this call (same as runId when called through the tool). */
     readonly callerSessionId?: string;
+    /** Clock value used by ownership guards for this publication attempt. */
+    readonly guardNow?: number;
 }
 export interface PublishResult {
     readonly action: 'created' | 'commented' | 'reopened' | 'unchanged' | 'capped';
@@ -216,6 +218,8 @@ export interface PublishToolDeps {
     }) => Promise<void> | void;
     /** Optional stored draft labels of a verified pending intent (canonical order). */
     readonly draftLabels?: (input: PublishGuardInput, exec: ToolRunContext) => Promise<readonly string[] | undefined> | readonly string[] | undefined;
+    /** Clock seam for deterministic ownership checks; defaults to Date.now. */
+    readonly now?: () => number;
 }
 /** The publication tool; the only Host path that creates issues or comments. */
 export declare function buildPublishTool(deps: PublishToolDeps): ToolDefinition;

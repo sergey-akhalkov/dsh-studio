@@ -1023,6 +1023,8 @@ export interface PublishInput {
   readonly logicalRunId?: string
   /** Host session executing this call (same as runId when called through the tool). */
   readonly callerSessionId?: string
+  /** Clock value used by ownership guards for this publication attempt. */
+  readonly guardNow?: number
 }
 
 export interface PublishResult {
@@ -1334,7 +1336,7 @@ async function authorizeWrite(
     ...(context.input.callerSessionId === undefined
       ? {}
       : { callerSessionId: context.input.callerSessionId }),
-    now: Date.now(),
+    now: context.input.guardNow ?? Date.now(),
     operation,
     ...(issue === undefined ? {} : { issue }),
   })
@@ -1384,15 +1386,28 @@ function withoutAbsentMarker(
 ): PublicationRecord {
   if (record.pending === undefined) return record
   const entries = Object.entries(record.pending)
-  const kept = entries.filter(
-    ([fingerprint, entry]) =>
-      entry.issue !== undefined ||
+  const kept = entries.filter(([fingerprint, entry]) => {
+    if (entry.issue !== undefined) return true
+    if (
       issues.some(
         (issue) =>
           carriesOwnMarker(issue.body, job, fingerprint) &&
           issueAuthorState(issue, identity) !== 'foreign',
-      ),
-  )
+      )
+    ) {
+      return true
+    }
+    const expectedTitle = (entry.title ?? '').trim().replace(/\s+/gu, ' ').toLowerCase()
+    if (expectedTitle === '') return false
+    return issues.some(
+      (issue) =>
+        issueAuthorState(issue, identity) === 'app' &&
+        typeof issue.title === 'string' &&
+        issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
+        typeof issue.body === 'string' &&
+        !carriesOwnMarker(issue.body, job, fingerprint),
+    )
+  })
   if (kept.length === entries.length) return record
   return publicationRecord(
     record.findings,
@@ -1722,7 +1737,10 @@ async function updateDraft(
   // A reopen restores no labels: add every required label the issue lost,
   // never touching its body, and confirm them in the read-back below.
   const missing = labels.filter((label) => !current.labels.includes(label))
-  await addLabels(input, number, missing)
+  if (missing.length > 0) {
+    await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number)
+    await addLabels(input, number, missing)
+  }
   const seen = current.comments.some(
     (comment) =>
       typeof comment.body === 'string' &&
@@ -1748,6 +1766,7 @@ async function updateDraft(
   const commentBody = `${input.body}\n\n${markerText}`
   const rejection = sanitizePublicContent(commentBody)
   if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
+  await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number)
   const commented = await ghResult(
     input.gh,
     ['issue', 'comment', String(number), '--body', commentBody],
@@ -2029,6 +2048,8 @@ export interface PublishToolDeps {
     input: PublishGuardInput,
     exec: ToolRunContext,
   ) => Promise<readonly string[] | undefined> | readonly string[] | undefined
+  /** Clock seam for deterministic ownership checks; defaults to Date.now. */
+  readonly now?: () => number
 }
 
 const OUTPUT = {
@@ -2146,7 +2167,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),
         ...(runId === undefined ? {} : { callerSessionId: runId }),
-        now: Date.now(),
+        now: deps.now?.() ?? Date.now(),
       }
       if (deps.guard !== undefined) {
         const refusal = await deps.guard(guardInput, exec)
@@ -2163,6 +2184,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         body,
         ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
         ...(runId === undefined ? {} : { callerSessionId: runId }),
+        guardNow: guardInput.now,
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),

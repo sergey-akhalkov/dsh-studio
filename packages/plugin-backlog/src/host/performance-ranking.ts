@@ -386,12 +386,14 @@ export function rankCandidates(entries: readonly CandidateEntry[]): Ranking {
 
 /** A gap needs observed cost, the missing measurement, and a bounded check. */
 export function measurementGapQualifies(gap: MeasurementGap): boolean {
+  const nonBlank = (values: readonly string[]): boolean =>
+    values.length > 0 && values.every((value) => value.trim() !== '')
   return (
     gap.exposureMs >= SUBSTANTIVE_GAP_MS &&
     gap.blockedDecision.trim() !== '' &&
     gap.missingMeasurement.trim() !== '' &&
-    gap.checkedSources.length > 0 &&
-    gap.acceptance.length > 0
+    nonBlank(gap.checkedSources) &&
+    nonBlank(gap.acceptance)
   )
 }
 

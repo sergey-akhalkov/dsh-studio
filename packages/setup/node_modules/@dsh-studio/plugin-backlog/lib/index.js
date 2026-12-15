@@ -324,7 +324,7 @@ export function apply(ctx) {
             return { ...query, exclude: [...excluded] };
         }
         catch {
-            return query;
+            throw new Error('the session hierarchy could not be read for research exclusion; retry after restoring the session query');
         }
     };
     const performanceSources = createPerformanceSources({

@@ -894,7 +894,7 @@ async function authorizeWrite(context, operation, issue) {
         ...(context.input.callerSessionId === undefined
             ? {}
             : { callerSessionId: context.input.callerSessionId }),
-        now: Date.now(),
+        now: context.input.guardNow ?? Date.now(),
         operation,
         ...(issue === undefined ? {} : { issue }),
     });
@@ -934,9 +934,22 @@ function withoutAbsentMarker(record, job, issues, identity) {
     if (record.pending === undefined)
         return record;
     const entries = Object.entries(record.pending);
-    const kept = entries.filter(([fingerprint, entry]) => entry.issue !== undefined ||
-        issues.some((issue) => carriesOwnMarker(issue.body, job, fingerprint) &&
-            issueAuthorState(issue, identity) !== 'foreign'));
+    const kept = entries.filter(([fingerprint, entry]) => {
+        if (entry.issue !== undefined)
+            return true;
+        if (issues.some((issue) => carriesOwnMarker(issue.body, job, fingerprint) &&
+            issueAuthorState(issue, identity) !== 'foreign')) {
+            return true;
+        }
+        const expectedTitle = (entry.title ?? '').trim().replace(/\s+/gu, ' ').toLowerCase();
+        if (expectedTitle === '')
+            return false;
+        return issues.some((issue) => issueAuthorState(issue, identity) === 'app' &&
+            typeof issue.title === 'string' &&
+            issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
+            typeof issue.body === 'string' &&
+            !carriesOwnMarker(issue.body, job, fingerprint));
+    });
     if (kept.length === entries.length)
         return record;
     return publicationRecord(record.findings, record.runs, Object.fromEntries(kept), record.pendingEvents);
@@ -1137,7 +1150,10 @@ async function updateDraft(context, canonical, record) {
     // A reopen restores no labels: add every required label the issue lost,
     // never touching its body, and confirm them in the read-back below.
     const missing = labels.filter((label) => !current.labels.includes(label));
-    await addLabels(input, number, missing);
+    if (missing.length > 0) {
+        await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number);
+        await addLabels(input, number, missing);
+    }
     const seen = current.comments.some((comment) => typeof comment.body === 'string' &&
         comment.body.includes(markerText) &&
         isAppAuthor(comment, context.identity));
@@ -1157,6 +1173,7 @@ async function updateDraft(context, canonical, record) {
     const rejection = sanitizePublicContent(commentBody);
     if (!rejection.ok)
         throw new PublicationRejectedError(rejection.rule);
+    await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number);
     const commented = await ghResult(input.gh, ['issue', 'comment', String(number), '--body', commentBody], input.token, input.root, input.signal);
     ensureSuccess(commented, `commenting on issue #${String(number)}`);
     // Record the occurrence only after the read-back confirms the open state, the
@@ -1435,7 +1452,7 @@ export function buildPublishTool(deps) {
                 ...(runId === undefined ? {} : { runId }),
                 ...(logicalRunId === undefined ? {} : { logicalRunId }),
                 ...(runId === undefined ? {} : { callerSessionId: runId }),
-                now: Date.now(),
+                now: deps.now?.() ?? Date.now(),
             };
             if (deps.guard !== undefined) {
                 const refusal = await deps.guard(guardInput, exec);
@@ -1453,6 +1470,7 @@ export function buildPublishTool(deps) {
                 body,
                 ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
                 ...(runId === undefined ? {} : { callerSessionId: runId }),
+                guardNow: guardInput.now,
                 ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
                 ...(logicalRunId === undefined ? {} : { logicalRunId }),
