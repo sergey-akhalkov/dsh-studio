@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { resolveContinuousExecutionConfig } from '../../src/host/execution/contracts.ts'
+import { DEFAULT_RUNTIME_CHILD_LIMIT } from '../../src/host/execution/scheduler.ts'
 
 interface DefaultsRow {
   id?: string
@@ -13,6 +14,17 @@ const repo = join(import.meta.dirname, '..', '..', '..', '..')
 const defaults = parseYaml(
   readFileSync(join(repo, 'packages', 'setup', 'defaults.yml'), 'utf8'),
 ) as DefaultsRow[]
+const setupPatch = parseYaml(
+  readFileSync(join(repo, 'packages', 'setup', 'cordis.patch.yml'), 'utf8'),
+) as unknown
+
+function maxActiveSubagentsOverrides(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value.flatMap((entry) => maxActiveSubagentsOverrides(entry))
+  if (value === null || typeof value !== 'object') return []
+  return Object.entries(value).flatMap(([key, entry]) =>
+    key === 'maxActiveSubagents' ? [entry] : maxActiveSubagentsOverrides(entry),
+  )
+}
 
 function row(id: string): Record<string, unknown> {
   const entry = defaults.find((candidate) => candidate.id === id)
@@ -104,6 +116,22 @@ describe('continuous execution setup defaults', () => {
     expect(row('dsh-studio-goal-continuity')).toEqual(EXPECTED_GOAL_CONTINUITY_CONFIG)
     // The setup adds no shared child-pool override; the existing runtime and Team policy stay as shipped.
     expect(row('agent-team')).toEqual({ defaultEnabled: true, maxTasks: 256 })
+  })
+
+  it('leaves the Team shared child limit at the runtime default eight', () => {
+    const defaultsOverrides = maxActiveSubagentsOverrides(defaults)
+    expect(defaultsOverrides).toEqual([])
+    expect(maxActiveSubagentsOverrides(setupPatch)).toEqual([])
+    expect(DEFAULT_RUNTIME_CHILD_LIMIT).toBe(8)
+    const effectiveLimit = (overrides: readonly unknown[]): number =>
+      overrides.length === 0 ? DEFAULT_RUNTIME_CHILD_LIMIT : Number(overrides[0])
+    expect(effectiveLimit(defaultsOverrides)).toBe(8)
+    // Negative control: a nested setup override is detected and changes the effective limit.
+    const overridden = maxActiveSubagentsOverrides([
+      { id: 'subagents', config: { maxActiveSubagents: 4 } },
+    ])
+    expect(overridden).toEqual([4])
+    expect(effectiveLimit(overridden)).toBe(4)
   })
 
   it('defaults only an omitted interval to 900 and accepts shorter configured intervals', () => {

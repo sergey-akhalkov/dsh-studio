@@ -285,7 +285,9 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain('at most one runnable lane')
     expect(delegation).toContain('`lane-tag: <change>#<n>`')
     expect(delegation).toContain('`checkpoint-lane: <checkpointId>/<laneId>`')
-    expect(delegation).toContain('in its name or description')
+    expect(delegation).toContain(
+      'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+    )
     expect(delegation).toContain(
       'Final heading carries `serial` and `resource:` only if serialized',
     )
@@ -306,7 +308,7 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain('early/late standalone lanes, worker reuse, review requests')
     expect(delegation).toContain('Use Host-confirmed assignments and verified waits')
     expect(delegation).toContain(
-      'check coverage, split new independent work, resolve gaps, decide semantics, tick only in handed-off sibling',
+      'check coverage, split new independent work, resolve gaps, decide semantics',
     )
     expect(delegation).toContain('never repeat starts or ask owner to schedule')
     expect(delegation).toContain(
@@ -361,5 +363,25 @@ describe('always-on contract budget', () => {
       'owning session starts each lane task/section review in its worktree before merge',
     )
     expect(contract).not.toContain('## Review dispatch')
+  })
+
+  it('makes only the lead tick verified tasks after exclusive handoff', () => {
+    const claims = (contract.split('## Claims are evidence or they are nothing')[1] ?? '').replace(
+      /\s+/gu,
+      ' ',
+    )
+    expect(claims).toContain(
+      'Only the lead ticks verified tasks after exclusive working-copy handoff, in the handed-off sibling',
+    )
+    expect(claims).toContain('never batch ticks')
+  })
+
+  it('separates manual tag placement from managed authenticated assignment metadata', () => {
+    const delegation = (
+      contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
+    ).replace(/\s+/g, ' ')
+    expect(delegation).toContain(
+      'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+    )
   })
 })

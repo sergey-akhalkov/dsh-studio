@@ -191,7 +191,7 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
     expect(assembled).toContain('Use Host-confirmed assignments and verified waits')
     expect(assembled).toContain(
-      'check coverage, split new independent work, resolve gaps, decide semantics, tick only in handed-off sibling',
+      'check coverage, split new independent work, resolve gaps, decide semantics',
     )
     expect(assembled).toContain('never repeat starts or ask owner to schedule')
     expect(assembled).toContain(
@@ -203,5 +203,31 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain(
       'Disabled/unsupported: note it, keep tagged delegation, explicit review',
     )
+  })
+
+  it('leaves ticks to the lead after exclusive handoff and separates manual from managed tags', () => {
+    for (const policy of [
+      {
+        defaultOnPending: true,
+        assumptionPolicy: 'operational' as const,
+        label: 'enabled (operational)',
+      },
+      {
+        defaultOnPending: true,
+        assumptionPolicy: 'reversible' as const,
+        label: 'enabled (reversible)',
+      },
+      { defaultOnPending: false, assumptionPolicy: undefined, label: 'disabled' },
+    ]) {
+      const { ctx, prompt } = fakeContext(policy.defaultOnPending, policy.assumptionPolicy)
+      apply(ctx)
+      const assembled = assemble(prompt, policy.label).replace(/\s+/gu, ' ')
+      expect(assembled).toContain(
+        'Only the lead ticks verified tasks after exclusive working-copy handoff, in the handed-off sibling; never batch ticks',
+      )
+      expect(assembled).toContain(
+        'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+      )
+    }
   })
 })
