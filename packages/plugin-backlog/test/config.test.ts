@@ -47,7 +47,14 @@ describe('backlog registry', () => {
     expect(resolved.checkoutPath).toBe(join('work', 'checkout-automation'))
     expect(resolved.jobs.map((job) => job.id)).toEqual(DEFAULT_JOBS.map((job) => job.id))
     expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
-      new Set(['proposal', 'discovery', 'implementation', 'dependency-update', 'monitor']),
+      new Set([
+        'proposal',
+        'discovery',
+        'implementation',
+        'dependency-update',
+        'monitor',
+        'release',
+      ]),
     )
     expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
   })
@@ -97,6 +104,71 @@ describe('backlog registry', () => {
     ])
     expect(resolved.labels.dependencies).toBe('dependencies-updates')
     expect(DEFAULT_LABELS.dependencies).toBe('dependencies-updates')
+  })
+
+  it('ships the release job disabled with backlog-release, 06:15 UTC daily, and cap 1', () => {
+    const resolved = config(undefined)
+    expect(resolved.jobs.filter((job) => job.kind === 'release')).toEqual([
+      {
+        id: 'release',
+        kind: 'release',
+        skill: 'backlog-release',
+        enabled: false,
+        rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+      },
+    ])
+    expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+    const enabled = config(JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }))
+    expect(enabled.jobs.filter((job) => job.id === 'release')).toEqual([
+      {
+        id: 'release',
+        kind: 'release',
+        skill: 'backlog-release',
+        enabled: true,
+        rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+      },
+    ])
+    expect(enabled.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+    expect(enabled.jobs.find((job) => job.id === 'proposal')?.enabled).toBe(true)
+  })
+
+  it('rejects an invalid release override and keeps the existing job kinds', () => {
+    expect(() =>
+      config(JSON.stringify({ jobs: [{ id: 'release', rrule: 'FREQ=DAILY' }] })),
+    ).toThrow(/jobs\[0\]\.rrule/u)
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'release', cap: 0 }] }))).toThrow(
+      /jobs\.release\.cap/u,
+    )
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'release', kind: 'publish' }] }))).toThrow(
+      /jobs\[0\]\.kind.*publish.*release/u,
+    )
+    // Every pre-existing kind remains accepted; monitor stays single.
+    for (const kind of [
+      'proposal',
+      'discovery',
+      'implementation',
+      'dependency-update',
+      'release',
+    ]) {
+      expect(
+        config(
+          JSON.stringify({
+            jobs: [
+              {
+                id: `extra-${kind}`,
+                kind,
+                skill: 'backlog-x',
+                rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=WEEKLY',
+                cap: 1,
+              },
+            ],
+          }),
+        ).jobs.some((job) => job.kind === kind),
+      ).toBe(true)
+    }
+    expect(config(undefined).jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
   })
 
   it('ships the performance-tuning discovery job disabled with its daily 03:00 UTC rule', () => {
@@ -201,7 +273,7 @@ describe('backlog registry', () => {
 
   it('refuses an unknown kind with the key and the accepted kinds', () => {
     expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', kind: 'cron' }] }))).toThrow(
-      /jobs\[0\]\.kind.*cron.*proposal, discovery, implementation, dependency-update, monitor/u,
+      /jobs\[0\]\.kind.*cron.*proposal, discovery, implementation, dependency-update, monitor, release/u,
     )
   })
 
@@ -323,7 +395,14 @@ describe('tokenomics registry defaults', () => {
       ]),
     )
     expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
-      new Set(['proposal', 'discovery', 'implementation', 'dependency-update', 'monitor']),
+      new Set([
+        'proposal',
+        'discovery',
+        'implementation',
+        'dependency-update',
+        'monitor',
+        'release',
+      ]),
     )
   })
 

@@ -15,7 +15,7 @@ export const RANKING_POLICY = {
     minimumQuality: 2,
     minimumCauseConfidence: 2,
 };
-import { BASELINE_PRECEDENCE, } from './performance-contract.js';
+import { BASELINE_PRECEDENCE, SUBSTANTIVE_GAP_MS, } from './performance-contract.js';
 export { BASELINE_PRECEDENCE, FACTOR_NAMES } from './performance-contract.js';
 function compareText(a, b) {
     if (a < b)
@@ -326,11 +326,12 @@ export function rankCandidates(entries) {
 }
 /** A gap needs observed cost, the missing measurement, and a bounded check. */
 export function measurementGapQualifies(gap) {
-    return (gap.exposureMs > 0 &&
+    const nonBlank = (values) => values.length > 0 && values.every((value) => value.trim() !== '');
+    return (gap.exposureMs >= SUBSTANTIVE_GAP_MS &&
         gap.blockedDecision.trim() !== '' &&
         gap.missingMeasurement.trim() !== '' &&
-        gap.checkedSources.length > 0 &&
-        gap.acceptance.length > 0);
+        nonBlank(gap.checkedSources) &&
+        nonBlank(gap.acceptance));
 }
 /** Unobserved exposure in observed-cost units; never recoverable time. */
 export function unmeasuredExposure(gap) {

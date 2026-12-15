@@ -9,6 +9,7 @@ import {
   authorizeMerge,
   mergeResolutionError,
   readMergeState,
+  reconcileConflictObligation,
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
@@ -597,21 +598,54 @@ Added body.
 })
 
 describe('managed merge authorization', () => {
+  it('clears a conflict obligation only for a current PASS binding the recorded resolution', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'notes/resolution.md', 'resolved\n')
+    const resolved = await commit(root, 'resolve conflict')
+    const conflict = { baseHead: head, branchHead: head }
+    await writeMergeState(root, 'auth', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: head,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    // An earlier PASS at the same content digest does not cover the conflict.
+    await integrationPass(root, resolved)
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toMatchObject({
+      cleared: false,
+    })
+    const stillRequired = await readMergeState(root, 'auth')
+    if (!stillRequired.ok) throw new Error(stillRequired.reason)
+    expect(stillRequired.state?.state).toBe('review-required')
+    // A PASS binding the resolved revision and conflict identity clears it.
+    await integrationPass(root, resolved, {
+      resolutionRevision: { head: resolved, conflictAt: conflict },
+    })
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toEqual({
+      cleared: true,
+    })
+    const cleared = await readMergeState(root, 'auth')
+    if (!cleared.ok) throw new Error(cleared.reason)
+    expect(cleared.state).toMatchObject({ state: 'ready' })
+    expect(cleared.state?.conflictAt).toBeUndefined()
+  })
+
   it('authorizes the reviewed pair and refuses missing evidence', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work')
     git(root, 'checkout', 'work')
     git(root, 'branch', 'base', head)
     await integrationPass(root, head)
-    expect(
-      await authorizeMerge({
-        workspace: root,
-        change: 'auth',
-        branch: 'work',
-        base: 'base',
-        runGit: defaultGit,
-      }),
-    ).toEqual({ ok: true })
+    const authorized = await authorizeMerge({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    if (!authorized.ok) throw new Error(authorized.reason)
     // A later edit to the reviewed implementation makes the evidence stale.
     await write(root, 'src/late.ts', 'export const late = 1\n')
     expect(
@@ -636,6 +670,49 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('integration-review') })
+  })
+
+  it('preserves a PASS across a clean base merge that changes an owned path, but not an edit', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'src/engine.ts', 'export const engine = 1\n')
+    const planBase = await commit(root, 'engine before review')
+    await integrationPass(root, planBase)
+    git(root, 'branch', 'work', planBase)
+    git(root, 'branch', 'base', planBase)
+    git(root, 'checkout', 'base')
+    await write(root, 'src/engine.ts', 'export const engine = 2\n')
+    await commit(root, 'base advances an owned path')
+    git(root, 'checkout', 'work')
+    const updated = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(updated).toMatchObject({ ok: true, transition: 'updated' })
+    if (!updated.ok) throw new Error(updated.reason)
+    const cleanAuthorized = await authorizeMerge({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    if (!cleanAuthorized.ok) throw new Error(cleanAuthorized.reason)
+    // A normal commit after the reviewed revision is not a clean base merge.
+    await write(root, 'src/engine.ts', 'export const engine = 3\n')
+    await commit(root, 'unreviewed edit')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining('unreviewed change') })
+    expect(head).toBeTruthy()
   })
 
   it('refuses a record without the reviewed revision and a worktree-only match', async () => {

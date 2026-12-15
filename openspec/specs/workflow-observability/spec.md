@@ -344,6 +344,35 @@ and MUST NOT appear while the row already shows agent-turn activity.
 - **WHEN** the session has no live or waiting review
 - **THEN** the row renders its normal status and no review indicator
 
+### Requirement: Review indicator liveness bounds
+
+The shared live-review poll SHALL bound every request with a configured timeout that releases the
+in-flight guard so a hung host cannot pin the indicator, and SHALL expire the last live mark after
+a configured stale bound of failed reads while retaining due and settled rows. The client SHALL
+decode the optional host expiry fields (`ageMs`, `expired`, `expiryReason`) defensively, and an
+entry reported `expired: true` SHALL NOT render a live mark or spinner. The host live read SHALL
+report the projected `ageMs`; an executor-less (orphaned) projection older than the configured
+liveness bound SHALL be reported only on the read surface as `expired: true` with a bounded
+`expiryReason`, while an active scheduler attempt or in-flight admission SHALL NOT expire
+regardless of age and a pending thread-held or checkout-held waiter SHALL NOT expire. Expiry SHALL
+be report-only: it MUST NOT change gate authority, obligation settlement, admission, scheduler
+queues, durable runs, or run status, and a read MUST NOT cancel or fence a run.
+
+#### Scenario: A hung read cannot pin the spinner
+
+- **WHEN** a live-review read never resolves
+- **THEN** the configured request timeout clears the in-flight guard and the next poll sends a fresh read
+
+#### Scenario: Repeated failures expire the live mark
+
+- **WHEN** the live-review reads fail past the configured stale bound
+- **THEN** the client clears the retained live mark while due and settled rows stay visible
+
+#### Scenario: An expired host entry is not a live mark
+
+- **WHEN** the host reports a live entry with `expired: true`
+- **THEN** the indicator and header spinner treat it as not live
+
 ### Requirement: Review liveness read surface
 
 The plugin SHALL serve a read-only review-liveness surface with two request forms: one live

@@ -7,7 +7,7 @@ import { issueCompletionReceipt } from './receipts.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, errorContractOf, isTerminalReviewError, passContractOf, reviewFreshRoundCommand, } from './review.js';
 import { readUnitReviewRecord } from './review-restart.js';
 import { MAX_TOOL_STEP_ATTEMPTS, setRunStatus, settleStep, writeRun, } from './runs.js';
-import { checkedTaskIdsOf } from './tasks.js';
+import { checkedTaskIdsOf, reviewedUnitCurrent } from './tasks.js';
 /**
  * Whether a failed review step already carries the unchanged terminal ERROR it
  * settled on. Reopening that step would discard its settlement and rewrite the
@@ -250,6 +250,11 @@ export async function advanceIntake(input) {
         }
         const step = pending.step;
         const ownership = resolved.steps.find((entry) => entry.id === step.id)?.ownership ?? 'own';
+        if (step.evidence?.kind === 'check' &&
+            step.evidence.source === 'task-review-coverage' &&
+            ownership !== 'own') {
+            return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) };
+        }
         if (ownership === 'defer') {
             if (input.readRecord === undefined) {
                 return {
@@ -278,6 +283,13 @@ export async function advanceIntake(input) {
             continue;
         }
         if (step.executor === 'main') {
+            if (step.evidence?.kind === 'check' && step.evidence.source === 'task-review-coverage') {
+                const change = run.context.name;
+                if (typeof change !== 'string' ||
+                    !reviewedUnitCurrent(input.evidenceContext.workspace, change, run.context)) {
+                    return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) };
+                }
+            }
             const check = await verifyEvidence(step.evidence ?? { kind: 'declaration' }, input.evidenceContext);
             if (!check.ok)
                 return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) };

@@ -1383,6 +1383,116 @@ describe('issue publisher', () => {
     expect(Object.keys(record?.findings ?? {})).toHaveLength(2)
   })
 
+  it('keeps another pending finding whose accepted issue lost its marker and blocks duplicate retry', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const a = {
+      title: 'Finding A without marker',
+      body: 'The first finding in this run.',
+      labels: ['priority:P1'],
+      occurrence: 'window-a',
+      runId: 'run-1',
+      cap: 2,
+    }
+    const b = {
+      ...a,
+      title: 'Finding B cleanup',
+      body: 'The second finding in this run.',
+      occurrence: 'window-b',
+    }
+    const fingerprintA = fingerprintOf('exploratory', a.title)
+    github.loseCreate = true
+    await expect(publishDraft(input(root, github, config, a))).rejects.toThrow(
+      /creating the issue failed/u,
+    )
+    const issueA = github.issues[0]
+    if (issueA === undefined) throw new Error('accepted issue A missing')
+    issueA.body = issueA.body.replace(issueMarker('exploratory', fingerprintA), '')
+    expect(await publishDraft(input(root, github, config, b))).toMatchObject({
+      action: 'created',
+      issue: 2,
+    })
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+    await expect(
+      publishDraft(input(root, github, config, { ...a, occurrence: 'window-a2' })),
+    ).rejects.toThrow(/has the unfinished create title but not its marker/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+  })
+
+  it('keeps a lost-reply comment pending when the author is incomplete and sends no duplicate', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const call = (occurrence: string) => input(root, github, config, { occurrence })
+    await publishDraft(call('window-1'))
+    github.failAfterComment = true
+    await expect(publishDraft(call('window-2'))).rejects.toThrow(/transient read failure/u)
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('issue missing')
+    const posted = issue.comments.at(-1)
+    if (posted === undefined) throw new Error('posted comment missing')
+    delete (posted as { author?: { login: string; is_bot?: boolean } }).author
+    const before = callsOf(github, 'issue', 'comment').length
+    await expect(publishDraft(call('window-2'))).rejects.toThrow(/author could not be verified/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(before)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      pendingEvents: [{ fingerprint, occurrence: 'window-2' }],
+    })
+  })
+
+  it('keeps pending when an unlabelled marker carries incomplete author data', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const title = 'Incomplete author finding'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const call = {
+      title,
+      body: 'The checkout is slow on a warm cache.',
+      labels: ['priority:P2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 1,
+    }
+    github.loseCreate = true
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /creating the issue failed/u,
+    )
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('created issue missing')
+    issue.labels = []
+    delete (issue as { author?: { login: string; is_bot?: boolean } }).author
+    await expect(
+      publishDraft(input(root, github, config, { ...call, occurrence: 'window-2' })),
+    ).rejects.toThrow(/author could not be verified/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+    // Complete author data no longer treats the issue as uncertain, but an
+    // unlabelled unfinished create still stops instead of creating a duplicate.
+    ;(issue as { author?: { login: string; is_bot?: boolean } }).author = APP_AUTHOR
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /unfinished create/u,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+  })
+
   it('reconciles an unfinished create and counts it once', async () => {
     const root = await tempRoot()
     await writeIdentity(root, IDENTITY)

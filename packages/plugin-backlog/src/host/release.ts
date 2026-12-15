@@ -272,13 +272,13 @@ function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
   if (!Array.isArray(value)) fail(`${what} did not return a list`)
   const entries: PullRequestEntry[] = []
   for (const entry of value) {
-    if (!isRecord(entry)) continue
     if (
+      !isRecord(entry) ||
       typeof entry.number !== 'number' ||
       typeof entry.headRefName !== 'string' ||
       typeof entry.title !== 'string'
     ) {
-      continue
+      fail(`${what} returned a malformed pull request entry`)
     }
     const mergeCommit = isRecord(entry.mergeCommit) ? entry.mergeCommit.oid : undefined
     entries.push({
@@ -433,9 +433,16 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     }
     const parsed = parseJson(releases.stdout, 'gh release list')
     if (!Array.isArray(parsed)) fail('gh release list did not return a list')
+    if (parsed.length >= 100) {
+      fail(
+        'gh release list reached its 100-release page limit; pagination is required before the release baseline can be decided',
+      )
+    }
     const published: Array<{ tag: string; version: string; publishedAt: string }> = []
     for (const entry of parsed) {
-      if (!isRecord(entry) || typeof entry.tagName !== 'string') continue
+      if (!isRecord(entry) || typeof entry.tagName !== 'string') {
+        fail('gh release list returned a malformed release entry')
+      }
       if (entry.isDraft === true || entry.isPrerelease === true) continue
       const version = STABLE_TAG.exec(entry.tagName)?.[1]
       if (version === undefined) continue
@@ -522,10 +529,11 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   const log = await input.git.run('git', ['log', '--format=%H%x1f%s%x1e', range], options)
   if (log.exitCode !== 0) fail(`the release commits could not be read: ${firstLine(log.stderr)}`)
   const bodies = await input.git.run('git', ['log', '--format=%H%x1f%b%x1e', range], options)
-  const bodyByCommit = new Map<string, string>()
-  if (bodies.exitCode === 0) {
-    for (const record of logRecords(bodies.stdout)) bodyByCommit.set(record.sha, record.text)
+  if (bodies.exitCode !== 0) {
+    fail(`the release commit bodies could not be read: ${firstLine(bodies.stderr)}`)
   }
+  const bodyByCommit = new Map<string, string>()
+  for (const record of logRecords(bodies.stdout)) bodyByCommit.set(record.sha, record.text)
   const changes = await input.git.run(
     'git',
     [
@@ -622,7 +630,13 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     if (merged.exitCode !== 0) {
       fail(`the merged pull requests could not be read: ${firstLine(merged.stderr)}`)
     }
-    mergedPullRequests = parsePullRequests(parseJson(merged.stdout, 'gh pr list'), 'gh pr list')
+    const mergedParsed = parseJson(merged.stdout, 'gh pr list')
+    if (Array.isArray(mergedParsed) && mergedParsed.length >= 100) {
+      fail(
+        'gh pr list (merged) reached its 100-pull-request page limit; pagination is required before the release window can be decided',
+      )
+    }
+    mergedPullRequests = parsePullRequests(mergedParsed, 'gh pr list')
     const open = await input.gh.run(
       'gh',
       ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'],
@@ -632,13 +646,23 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       fail(`the open pull requests could not be read: ${firstLine(open.stderr)}`)
     }
     const openList = parseJson(open.stdout, 'gh pr list')
-    if (Array.isArray(openList)) {
-      for (const entry of openList) {
-        if (!isRecord(entry) || typeof entry.headRefName !== 'string') continue
-        if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
-        if (typeof entry.number === 'number') state.competingReleasePullRequest = entry.number
-        break
+    if (!Array.isArray(openList)) fail('gh pr list (open) did not return a list')
+    if (openList.length >= 100) {
+      fail(
+        'gh pr list (open) reached its 100-pull-request page limit; pagination is required before competing release pull requests can be ruled out',
+      )
+    }
+    for (const entry of openList) {
+      if (
+        !isRecord(entry) ||
+        typeof entry.number !== 'number' ||
+        typeof entry.headRefName !== 'string'
+      ) {
+        fail('gh pr list (open) returned a malformed pull request entry')
       }
+      if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
+      state.competingReleasePullRequest = entry.number
+      break
     }
   }
 
@@ -689,16 +713,30 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       fail(`the issue labels could not be read: ${firstLine(listedIssues.stderr)}`)
     }
     const parsed = parseJson(listedIssues.stdout, 'gh issue list')
+    if (!Array.isArray(parsed)) fail('gh issue list did not return a list')
+    if (parsed.length >= 200) {
+      fail(
+        'gh issue list reached its 200-issue page limit; pagination is required before issue eligibility can be decided',
+      )
+    }
     const labels = new Map<number, string[]>()
-    if (Array.isArray(parsed)) {
-      for (const entry of parsed) {
-        if (!isRecord(entry) || typeof entry.number !== 'number') continue
-        const names = Array.isArray(entry.labels)
-          ? entry.labels
-              .map((label) => (isRecord(label) && typeof label.name === 'string' ? label.name : ''))
-              .filter((name) => name !== '')
-          : []
-        labels.set(entry.number, names)
+    for (const entry of parsed) {
+      if (!isRecord(entry) || typeof entry.number !== 'number' || !Array.isArray(entry.labels)) {
+        fail('gh issue list returned a malformed issue entry')
+      }
+      const names = entry.labels.map((label) => {
+        if (!isRecord(label) || typeof label.name !== 'string') {
+          fail(`gh issue list returned a malformed label on issue #${String(entry.number)}`)
+        }
+        return label.name
+      })
+      labels.set(entry.number, names)
+    }
+    for (const issue of state.issues) {
+      if (!labels.has(issue)) {
+        fail(
+          `the labels of completed issue #${String(issue)} were not in the issue list; nothing is decided from an unknown label state`,
+        )
       }
     }
     const canonical = state.issues

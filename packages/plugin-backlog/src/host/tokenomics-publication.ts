@@ -1391,6 +1391,16 @@ export async function tokenomicsPublishGuard(
 
 export const tokenomicsPublishGuardAlias = tokenomicsPublishGuard
 
+/** The stored draft labels of one verified pending tokenomics intent, in canonical order. */
+export async function tokenomicsFrozenLabels(
+  input: TokenomicsPublishGuardInput,
+): Promise<readonly string[] | undefined> {
+  if (input.jobId !== TOKENOMICS_JOB) return undefined
+  const located = await locateFrozenIntent(input)
+  if (!located.ok || located.located.matches.length !== 1) return undefined
+  return located.located.matches[0]?.selection?.labels
+}
+
 const ALLOWED_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
   create: ['create', 'confirm-create'],
   comment: ['comment'],

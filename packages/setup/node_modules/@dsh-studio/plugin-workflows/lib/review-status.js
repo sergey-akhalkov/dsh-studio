@@ -2,10 +2,11 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, scopedCurrentWorktreeDigest, } from './evidence.js';
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit } from './git.js';
 import { SESSION_ID } from './involvement.js';
+import { readMergeState } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js';
@@ -27,7 +28,8 @@ export function dueReviewKey(entry) {
 }
 /** The obligation identity behind one due row: what the row is due *for*. */
 function obligationIdentity(entry) {
-    return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}`;
+    const conflict = entry.conflictAt;
+    return `${[...(entry.covered ?? [])].sort().join(',')}\u0000${entry.digest ?? ''}\u0000${conflict === undefined ? '' : `${conflict.baseHead}:${conflict.branchHead}`}`;
 }
 /** Replace one unit's due row: the last evaluation wins, the obligation stamp stays. */
 export function retainDueReview(previous, entry) {
@@ -84,6 +86,8 @@ export function forgetDueReviews(previous, change, unit) {
  * never hides a section that grew.
  */
 export function liveReviewCovers(entry, row) {
+    if (entry.expired === true)
+        return false;
     if (entry.change !== row.change)
         return false;
     // A due row names the definition its start command runs, which is the record
@@ -92,6 +96,14 @@ export function liveReviewCovers(entry, row) {
         return false;
     if (entry.unit !== row.unit)
         return false;
+    if (row.unit === 'integration' && row.conflictAt !== undefined) {
+        const conflict = entry.conflictAt;
+        if (conflict === undefined ||
+            conflict.baseHead !== row.conflictAt.baseHead ||
+            conflict.branchHead !== row.conflictAt.branchHead) {
+            return false;
+        }
+    }
     // A whole-scope row is covered only by a review of the same reviewed inputs;
     // a missing digest is not identity. A scoped worktree review carries its
     // binding in `scopeDigest`, the identity its gate compares.
@@ -127,6 +139,14 @@ export function settledReviewCovers(entry, row) {
         return false;
     if (entry.unit !== row.unit)
         return false;
+    if (row.unit === 'integration' && row.conflictAt !== undefined) {
+        const conflict = entry.conflictAt;
+        if (conflict === undefined ||
+            conflict.baseHead !== row.conflictAt.baseHead ||
+            conflict.branchHead !== row.conflictAt.branchHead) {
+            return false;
+        }
+    }
     // A transport failure that delivered no verdict is not a settlement.
     if (entry.verdict === 'ERROR' && entry.failureClass !== 'invalid-output')
         return false;
@@ -154,6 +174,10 @@ export function uncoveredDueReviews(due, live, settled) {
 }
 /** Most missing checked tasks one summary names; the card's tooltip stays bounded. */
 const MAX_MISSING = 20;
+/** Report-only age after which an executor-less projection is reported expired. */
+export const REVIEW_LIVE_EXPIRY_MS = 5 * 60 * 1000;
+/** Bounded reason an overdue projection is reported expired. */
+const REVIEW_LIVE_EXPIRED_REASON = 'no active executor or admission; the projected review exceeded the liveness bound';
 /** Longest raw checked line a task summary repeats. */
 const MAX_UNPARSED = 40;
 /** Longest unit label kept; the card's one review line stays one line. */
@@ -296,6 +320,38 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
                 : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
             current = digest !== undefined && raw.digest === digest;
         }
+    }
+    const merge = await readMergeState(workspace, change).catch(() => undefined);
+    if (merge !== undefined && !merge.ok)
+        current = false;
+    if (merge?.ok === true && merge.state?.state === 'review-required') {
+        const conflict = merge.state.conflictAt;
+        const resolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined;
+        const identity = resolution !== undefined && isRecord(resolution.conflictAt)
+            ? resolution.conflictAt
+            : undefined;
+        const matches = conflict !== undefined &&
+            identity !== undefined &&
+            identity.baseHead === conflict.baseHead &&
+            identity.branchHead === conflict.branchHead &&
+            typeof resolution?.head === 'string' &&
+            raw.reviewedHead === resolution.head &&
+            raw.verdict === 'PASS';
+        if (!matches)
+            current = false;
+    }
+    // A record that names its reviewed revision must be backed by the branch's
+    // committed inputs, as the archive gate verifies, not only by a matching worktree.
+    if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+        const reviewed = await reviewedRevisionError({
+            workspace,
+            change,
+            reviewedHead: raw.reviewedHead,
+            record: raw,
+            runGit,
+        });
+        if (reviewed !== undefined)
+            current = false;
     }
     const target = isRecord(raw.target) ? raw.target : {};
     const model = nonEmpty(target.model);
@@ -465,6 +521,208 @@ export async function sectionVerdicts(workspace, change, sections, settled) {
     }
     return verdicts;
 }
+/**
+ * Assignment-aware read-only review status. It binds the actual dispatch
+ * worktree and starting revision to the recorded review run, reviewed inputs
+ * and complete current checked set. Reading never writes evidence, gates or
+ * settings: every call returns a fresh observation from the filesystem.
+ */
+export async function assignmentReviewStatus(workspace, request, options = {}) {
+    const worktree = request.worktree ?? workspace;
+    const result = (status, reason, extra = {}) => ({
+        status,
+        current: status.startsWith('current-'),
+        kind: request.kind,
+        change: request.change,
+        worktree,
+        reason,
+        ...extra,
+    });
+    if (!CHANGE_NAME.test(request.change))
+        return result('missing', 'invalid change name');
+    const info = await stat(worktree).catch(() => undefined);
+    if (info?.isDirectory() !== true) {
+        return result('missing', `the assigned worktree ${worktree} does not exist`);
+    }
+    const git = options.runGit ?? defaultGit;
+    const revision = await git(['rev-parse', 'HEAD'], worktree)
+        .then((raw) => raw.toString('utf8').trim())
+        .catch(() => undefined);
+    if (request.startingRevision !== undefined &&
+        revision !== undefined &&
+        revision !== request.startingRevision) {
+        return result('stale', `the worktree is at ${revision}, not the assigned starting revision ${request.startingRevision}`, { revision });
+    }
+    const digest = await currentSpecDigest(worktree, request.change).catch(() => undefined);
+    const settled = await settledFromRecords(worktree, options.definitions ?? [], options.authenticatedRun);
+    if (request.kind === 'whole-spec' || request.kind === 'integration') {
+        const definitions = options.definitions ?? [];
+        const integration = definitions.length === 0
+            ? undefined
+            : integrationReviewEvidence(definitions, {
+                installed: new Set(definitions.map((entry) => entry.id)),
+                enabled: new Set(definitions.map((entry) => entry.id)),
+            });
+        const summary = await reviewSummary(worktree, request.change, currentSpecDigest, {
+            runGit: git,
+            ...(integration === undefined ? {} : { integration }),
+        }).catch(() => undefined);
+        const unit = request.kind === 'integration' ? summary?.integration : summary?.spec;
+        if (unit === undefined || unit === null) {
+            return result('missing', `no ${request.kind} review record exists in the assigned worktree`, {
+                ...(revision === undefined ? {} : { revision }),
+                ...(digest === undefined ? {} : { digest }),
+            });
+        }
+        if (request.runId !== undefined) {
+            const unitKind = request.kind === 'integration' ? 'integration' : 'spec';
+            const row = settled.find((entry) => entry.change === request.change &&
+                entry.unit === unitKind &&
+                entry.runId === request.runId);
+            if (row === undefined) {
+                return result('stale', `no recorded review run ${request.runId} matches this assignment`, {
+                    ...(revision === undefined ? {} : { revision }),
+                });
+            }
+        }
+        if (request.reviewedInputsDigest !== undefined && digest !== request.reviewedInputsDigest) {
+            return result('stale', 'the reviewed inputs digest differs from the current inputs', {
+                ...(revision === undefined ? {} : { revision }),
+                ...(digest === undefined ? {} : { digest }),
+            });
+        }
+        if (!unit.current) {
+            return result('stale', `the ${request.kind} review evidence is for another input digest`, {
+                ...(revision === undefined ? {} : { revision }),
+                ...(digest === undefined ? {} : { digest }),
+            });
+        }
+        const status = unit.verdict === 'PASS'
+            ? 'current-pass'
+            : unit.verdict === 'FINDINGS'
+                ? 'current-findings'
+                : 'current-error';
+        return result(status, `current ${request.kind} ${unit.verdict} on the reviewed inputs`, {
+            ...(revision === undefined ? {} : { revision }),
+            ...(digest === undefined ? {} : { digest }),
+        });
+    }
+    let markdown;
+    try {
+        markdown = await readFile(join(worktree, 'openspec', 'changes', request.change, 'tasks.md'), 'utf8');
+    }
+    catch {
+        return result('missing', 'tasks.md is missing or unreadable in the assigned worktree');
+    }
+    if (request.kind === 'section') {
+        if (request.sectionKey === undefined)
+            return result('missing', 'a section assignment needs its section key');
+        let section;
+        try {
+            section = resolveTaskSection(markdown, request.sectionKey, request.change);
+        }
+        catch (error) {
+            return result('missing', error instanceof Error ? error.message : String(error));
+        }
+        const checked = section.covered.map((task) => task.id);
+        const extra = {
+            ...(revision === undefined ? {} : { revision }),
+            sectionKey: section.key,
+            headingOrdinal: section.headingOrdinal,
+            checkedTaskIds: checked,
+        };
+        if (request.headingOrdinal !== undefined && request.headingOrdinal !== section.headingOrdinal) {
+            return result('stale', 'the resolved section heading ordinal differs from the assignment', extra);
+        }
+        if (section.unchecked.length > 0 ||
+            (request.assignedTaskIds !== undefined &&
+                (request.assignedTaskIds.length !== checked.length ||
+                    !checked.every((id) => request.assignedTaskIds?.includes(id))))) {
+            return result('stale', 'the section checked set differs from the assigned ids or still has unchecked tasks', extra);
+        }
+        const unitKey = `section:${sectionRecordId(section.key)}`;
+        const rows = settled.filter((entry) => entry.change === request.change && entry.unit === 'tasks' && entry.unitKey === unitKey);
+        if (rows.length === 0)
+            return result('pending', 'no settled section review covers this assignment', extra);
+        const row = rows[0];
+        if (request.runId !== undefined && row.runId !== request.runId) {
+            return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
+                ...extra,
+                runId: row.runId,
+            });
+        }
+        const covered = new Set(row.covered ?? []);
+        if (covered.size !== checked.length || !checked.every((id) => covered.has(id))) {
+            return result('stale', 'the settled section review covered another checked task set', {
+                ...extra,
+                runId: row.runId,
+            });
+        }
+        if (request.reviewedInputsDigest !== undefined && row.digest !== request.reviewedInputsDigest) {
+            return result('stale', 'the recorded section review bound another reviewed inputs digest', {
+                ...extra,
+                runId: row.runId,
+                ...(row.digest === undefined ? {} : { digest: row.digest }),
+            });
+        }
+        const status = row.verdict === 'PASS'
+            ? 'current-pass'
+            : row.verdict === 'FINDINGS'
+                ? 'current-findings'
+                : 'current-error';
+        return result(status, `current section ${row.verdict} for the assigned checked set`, {
+            ...extra,
+            runId: row.runId,
+            ...(row.digest === undefined ? {} : { digest: row.digest }),
+        });
+    }
+    if (request.taskId === undefined)
+        return result('missing', 'a task assignment needs its task id');
+    const task = taskOf(worktree, request.change, request.taskId);
+    const checked = numberedTasks(markdown)
+        .filter((entry) => entry.checked)
+        .map((entry) => entry.id);
+    const extra = {
+        ...(revision === undefined ? {} : { revision }),
+        checkedTaskIds: checked,
+    };
+    if (task === undefined || !checked.includes(request.taskId)) {
+        return result('stale', 'the assigned task is no longer a checked task in the worktree', extra);
+    }
+    if (request.assignedTaskIds !== undefined &&
+        (request.assignedTaskIds.length !== 1 || request.assignedTaskIds[0] !== request.taskId)) {
+        return result('stale', 'the task assignment names another assigned id', extra);
+    }
+    const rows = settled.filter((entry) => entry.change === request.change &&
+        entry.unit === 'tasks' &&
+        entry.unitKey === `task:${request.taskId}`);
+    if (rows.length === 0)
+        return result('pending', 'no settled task review covers this assignment', extra);
+    const row = rows[0];
+    if (request.runId !== undefined && row.runId !== request.runId) {
+        return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
+            ...extra,
+            runId: row.runId,
+        });
+    }
+    if (request.reviewedInputsDigest !== undefined && row.digest !== request.reviewedInputsDigest) {
+        return result('stale', 'the recorded task review bound another reviewed inputs digest', {
+            ...extra,
+            runId: row.runId,
+            ...(row.digest === undefined ? {} : { digest: row.digest }),
+        });
+    }
+    const status = row.verdict === 'PASS'
+        ? 'current-pass'
+        : row.verdict === 'FINDINGS'
+            ? 'current-findings'
+            : 'current-error';
+    return result(status, `current task ${row.verdict} for the assigned task`, {
+        ...extra,
+        runId: row.runId,
+        ...(row.digest === undefined ? {} : { digest: row.digest }),
+    });
+}
 /** The unit one review step produces; a custom whole-scope phase reads as spec. */
 function unitOf(step) {
     if (step.review?.scope === 'task')
@@ -521,7 +779,14 @@ async function verifiedDiagnostics(workspace, entry, definitions, authenticatedR
         run.id !== entry.runId ||
         run.definition.id !== definition.id ||
         run.context.name !== entry.change ||
-        (entry.session !== '' && run.session !== entry.session)) {
+        (entry.session !== '' && run.session !== entry.session) ||
+        (entry.unitKey !== undefined && entry.unitKey !== unitKeyOf(run.context)) ||
+        (entry.covered !== undefined &&
+            (() => {
+                const actual = new Set(coveredIdsOf(run.context));
+                const expected = new Set(entry.covered);
+                return actual.size !== expected.size || [...expected].some((id) => !actual.has(id));
+            })())) {
         return {};
     }
     const step = reviewStepFor(definition, entry.unit, run);
@@ -627,7 +892,8 @@ export function live(workspace, source) {
     const running = [];
     const waiting = [];
     for (const { run, liveness, starting } of source.candidatesFor(workspace)) {
-        if (liveness.state === 'orphaned')
+        const orphaned = liveness.state === 'orphaned';
+        if (orphaned && source.includeExpired !== true)
             continue;
         const change = typeof run.context.name === 'string' ? run.context.name : '';
         if (!CHANGE_NAME.test(change))
@@ -641,6 +907,15 @@ export function live(workspace, source) {
         }) ?? reviewSteps[0];
         const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id);
         if (definition === undefined || step === undefined || stored === undefined)
+            continue;
+        const attemptStartedAt = typeof stored.requestedAt === 'number' && Number.isFinite(stored.requestedAt)
+            ? stored.requestedAt
+            : run.createdAt;
+        const ageMs = source.now !== undefined && Number.isFinite(source.now)
+            ? Math.max(0, source.now - attemptStartedAt)
+            : undefined;
+        const expired = orphaned && ageMs !== undefined && ageMs >= REVIEW_LIVE_EXPIRY_MS;
+        if (orphaned && !expired)
             continue;
         const label = labelOf(workspace, change, run.context);
         const unitKey = unitKeyOf(run.context);
@@ -665,11 +940,17 @@ export function live(workspace, source) {
                 const scopeDigest = source.scopeDigestFor?.(run.id);
                 return scopeDigest === undefined ? {} : { scopeDigest };
             })(),
+            ...(() => {
+                const conflictAt = source.conflictAtFor?.(run.id);
+                return conflictAt === undefined ? {} : { conflictAt };
+            })(),
             ...(preview === undefined ? {} : { prompt: sanitizeReviewText(preview) }),
-            state: starting ? 'starting' : liveness.state,
+            state: starting ? 'starting' : orphaned ? 'live' : liveness.state,
             attempt: stored.attempts ?? liveness.attempt ?? 1,
             since: new Date(run.createdAt).toISOString(),
             ...stepDiagnostics(stored, definition),
+            ...(ageMs === undefined ? {} : { ageMs }),
+            ...(expired ? { expired: true, expiryReason: REVIEW_LIVE_EXPIRED_REASON } : {}),
         };
         // A unit can be both running and waited on; the first entry a client picks
         // for that unit must be the running one, never its waiter.
@@ -717,6 +998,7 @@ export function settled(workspace, facts, definitions) {
         ...(facts.digest === undefined ? {} : { digest: facts.digest }),
         ...(facts.scopeDigest === undefined ? {} : { scopeDigest: facts.scopeDigest }),
         ...(facts.failureClass === undefined ? {} : { failureClass: facts.failureClass }),
+        ...(facts.conflictAt === undefined ? {} : { conflictAt: facts.conflictAt }),
         state: 'settled',
         attempt: Math.max(1, facts.attempt),
         since: new Date(run.createdAt).toISOString(),
@@ -1027,6 +1309,17 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
             const digest = digestText !== undefined && /^[0-9a-f]{64}$/u.test(digestText) ? digestText : undefined;
             const scopeText = nonEmpty(raw.scopeDigest);
             const scopeDigest = scopeText !== undefined && /^[0-9a-f]{64}$/u.test(scopeText) ? scopeText : undefined;
+            const rawResolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined;
+            const rawConflict = rawResolution !== undefined && isRecord(rawResolution.conflictAt)
+                ? rawResolution.conflictAt
+                : undefined;
+            const conflictAt = rawConflict !== undefined &&
+                typeof rawConflict.baseHead === 'string' &&
+                /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.baseHead) &&
+                typeof rawConflict.branchHead === 'string' &&
+                /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(rawConflict.branchHead)
+                ? { baseHead: rawConflict.baseHead, branchHead: rawConflict.branchHead }
+                : undefined;
             // Only published failure classes cross the wire: a malformed record must
             // not smuggle an arbitrary string (a path, for example) into the feed.
             const publishedFailureClasses = new Set([
@@ -1068,6 +1361,7 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
                 ...(coveredIds.length === 0 ? {} : { covered: coveredIds }),
                 ...(digest === undefined ? {} : { digest }),
                 ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                ...(conflictAt === undefined ? {} : { conflictAt }),
                 ...(failureClass === undefined ? {} : { failureClass }),
                 title: producer?.name ?? definition?.name ?? key,
                 state: 'settled',

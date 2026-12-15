@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { appendFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { specDigest } from './evidence.js';
-import { repositoryRoot } from './git.js';
+import { repositoryRoot, repositoryRootStrict } from './git.js';
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
  * review input set, its lease, and the stale-snapshot sweep.
@@ -727,6 +727,57 @@ export async function scopedReviewTree(cwd, changeDir, ownedPaths, runGit, signa
         return undefined;
     }
 }
+/**
+ * The content tree of the same reviewed input set at one committed revision.
+ * Used to verify the reviewer's scoped or full digest against the reviewed
+ * commit when only verified clean base merges followed it.
+ */
+export async function scopedCommitTree(cwd, changeDir, ownedPaths, commit, runGit, signal) {
+    try {
+        const root = await repositoryRoot(cwd, runGit, signal);
+        const relChange = relative(await realpath(root), await realpath(changeDir))
+            .split(sep)
+            .join('/');
+        const listed = await runGit(['ls-tree', '-r', '-z', commit], root, signal);
+        const entries = [];
+        for (const record of listed.toString('utf8').split('\0')) {
+            if (record === '')
+                continue;
+            const tab = record.indexOf('\t');
+            if (tab < 0)
+                continue;
+            const meta = record.slice(0, tab).split(' ');
+            const path = record.slice(tab + 1);
+            const mode = meta[0];
+            const object = meta[2];
+            if (mode === undefined || object === undefined || path === '')
+                continue;
+            if (ignoredForDigest(path))
+                continue;
+            if (path === relChange || path.startsWith(`${relChange}/`))
+                continue;
+            if (ownedPaths !== undefined && !ownedPathMatches(path, ownedPaths))
+                continue;
+            entries.push(`${mode} ${object}\t${path}\n`);
+        }
+        const scratch = resolve(cwd, SCRATCH_DIR, `commit-${String(process.pid)}-${String(Date.now())}.index`);
+        try {
+            await mkdir(dirname(scratch), { recursive: true });
+            if (entries.length > 0) {
+                await runGit(['update-index', '--add', '--index-info'], root, signal, { GIT_INDEX_FILE: scratch }, entries.join(''));
+            }
+            return (await runGit(['write-tree'], root, signal, { GIT_INDEX_FILE: scratch }))
+                .toString('utf8')
+                .trim();
+        }
+        finally {
+            await unlink(scratch).catch(() => undefined);
+        }
+    }
+    catch {
+        return undefined;
+    }
+}
 /** The change-artifact signature; a whole-spec fallback tracks only its reviewed scope. */
 export async function specInputs(changeDir) {
     return inputSignature(await realpath(changeDir).catch(() => changeDir), CHANGE_INPUT_EXCLUDES);
@@ -807,7 +858,9 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
     };
     await sweepReviewSnapshots(cwd, runGit);
     const name = reviewSnapshotName(key);
-    const root = await repositoryRoot(cwd, runGit, signal);
+    const root = await repositoryRootStrict(cwd, runGit, signal);
+    if (root === undefined)
+        return unavailable('repo-root');
     let relChange;
     try {
         relChange = relative(await realpath(root), await realpath(change.dir))

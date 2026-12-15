@@ -656,6 +656,7 @@ describe('frozen intent guard and publisher integration', () => {
       callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(BOUND_ROOT))}.`,
       boundRoot: BOUND_ROOT,
       now: T + 17 * MINUTE,
+      runStart: T + 17 * MINUTE,
     }
     const claim = await executePerformanceWindow(
       { action: 'claim', runId: 'run-1', attempt: 'a1', leaseTtlMs: 60 * 60_000 },
@@ -692,6 +693,7 @@ describe('frozen intent guard and publisher integration', () => {
         return Promise.reject(new Error('token must not be minted'))
       },
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -916,6 +918,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -949,6 +952,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1096,6 +1100,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1156,6 +1161,7 @@ describe('frozen intent guard and publisher integration', () => {
         return Promise.resolve('ghs_app')
       },
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1244,6 +1250,7 @@ describe('frozen intent guard and publisher integration', () => {
       gh: github.runner,
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
+      now: () => T + 20 * MINUTE,
       guard: (input) => performancePublishGuard(input),
       authorizeOperation: (input) => performanceOperationGuard(input),
     })
@@ -1453,6 +1460,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
         },
       ],
@@ -1464,6 +1473,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
           remainder: {
             mechanism: 'queue scheduling wait',

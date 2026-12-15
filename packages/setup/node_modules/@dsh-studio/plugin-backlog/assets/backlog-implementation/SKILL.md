@@ -59,7 +59,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    From that worker's session in its own worktree, after the work and its checks pass, tick that
    section's tasks, then start the due task review with `workflows` `action: "start"`, `definitionId`
    as returned (`task-review`), and `change` plus `section`. Never enable review autostart and never
-   write a verdict.
+   write a verdict. Dispatch records the dispatched lane identities in the shared workflows lane
+   handoff; keep the dedicated implementation/change worktree separate from the automation root,
+   which keeps claims, receipts, presentations, owner approvals, and monitor records.
 6. `action: "status"` reads the current `task-review` verdict of each started lane from that lane's own
    worktree and maps it to the lane wait. Only a current `PASS` over a fully checked section completes
    a lane; a section whose assigned task is still unchecked reports pending even when an earlier PASS
@@ -74,7 +76,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    request: the code, the refreshed generated files, the checked tasks, and the review records; the
    change stays under `openspec/changes/<name>/` and the shared version does not move. The body uses
    `Refs #<n>` only and never a GitHub issue-closing keyword (`Fixes`, `Closes`, `Resolves`). The
-   monitor presents the head; the owner approves it with the standard GitHub review.
+   assembled handoff carries each lane's delivered head; the change worktree runs the host-owned
+   readiness/review checks, never the automation root's missing local evidence. The monitor presents
+   the head; the owner approves it with the standard GitHub review.
 
 ## Archive path
 
@@ -82,8 +86,11 @@ The owner's `APPROVED` review on the implementation head H1 is the one approval:
 archiving H1 and merging its verified archive-only successor H2 while the H1 approval remains in
 force. No second approval of H2 is required or requested.
 
-1. The monitor presents the implementation head. Once the owner approves it, the monitor starts the
-   integration review on the final branch and waits for its current `PASS`. Then `action:
+1. The monitor presents the implementation head. Once the owner approves it, the monitor checks
+   shared readiness (tasks, committed approvals, settled task reviews, current whole-spec PASS,
+   merged lanes, clean index, no unresolved conflict), then starts the integration review on the
+   final branch only when eligible and waits for its current `PASS`. A live task review, missing
+   approval, stale spec PASS, unmerged lane, or conflict keeps it waiting with a remedy. Then `action:
    "archive-prepare"` checks the live `APPROVED` owner review on H1 against the presented head, the
    local branch head, the live GitHub pull-request head, and the receipt digest against the current
    whole-spec `PASS`, then checks out the implementation branch.
@@ -101,17 +108,32 @@ force. No second approval of H2 is required or requested.
 
 A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
 the change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
-the affected reviews re-run, and a new approval is required. Never amend or force-push; every update
-is an ordinary commit.
+the affected reviews re-run, the conflict obligation and intervening base changes are preserved, and
+a new owner approval, fresh covering integration `PASS`, and new archive of the resulting head are
+required. A clean base update preserves the integration `PASS`; an implementation-changing remark
+invalidates it. Never amend or force-push; every update is an ordinary commit, and the monitor obtains
+`workflowsMergeGate.authorize` for the live source/base pair immediately before merging the
+implementation pull request.
 
 ## Release
 
-After an implementation pull request merges, `action: "release"` reports whether a new merge exists
-after the last release and whether a release pull request is open. Open one release pull request only
-when a new merge exists and no release PR is open. Patch for fixes and documentation, minor for a new
-capability; a removed capability or requirement (including in an archived delta spec) stops the run
-and asks the owner for the major version. If an app-owned release pull request is already open,
-recompute the merged set and update that same branch and pull request in place.
+After an implementation pull request merges, `action: "release"` reports the batched release plan
+through the shared daily release planner (`planReleaseWindow`): the same published release tag,
+pinned `origin/main` window, classification, completed-issue attribution, and version decision the
+daily release job uses. The window includes direct commits, ordinary merged pull requests,
+automation implementations, archived proposals, documentation, and internal tests. Patch covers
+compatible fixes, maintenance, documentation, and internal tests; a substantive new capability is a
+minor; a removed capability or requirement (including in an archived delta spec), an explicit
+breaking declaration, or an unresolved compatibility concern stops the run and asks the owner for
+the major version. An empty window returns `none`; an open implementation pull request is excluded
+and does not block the release.
+
+Open one release pull request only when the plan asks to open one. While the daily `release` job is
+enabled in the registry, `action: "open-release"` is rejected before any branch, commit, lock write,
+or pull request: daily releases run only through `backlog_release` prepare and publish. When daily
+releases are disabled, the owner-controlled release pull request path remains usable; if an
+app-owned release pull request is already open, recompute the merged set and update that same branch
+and pull request in place.
 
 Prepare the release on its branch with the repository's `pnpm release:prepare --version X.Y.Z`, then
 `pnpm build` and `pnpm gen`, commit, and run `action: "open-release"` with the version. The app authors

@@ -31,6 +31,90 @@ The installer resolves the newest version from the published index at run time, 
 per-release edit. Its standalone copy of the engines range and bundle list is checked against
 `dsh.json` by `pnpm validate:repo`; a release therefore cannot ship a stale installer.
 
+## Automated daily releases
+
+The optional daily release job (`backlog_release` plus the `release` registry entry, disabled by
+default on the designated single machine) drives the same release contract through four Host
+actions. The plugin row and job stay disabled until issue #55 is resolved and the prerequisite
+backlog automation is verified; installation creates no task. The owner activates only one machine
+after a read-only `plan` confirms the baseline, the remote head, the proposed version, the completed
+issue set, and no competing release pull request or unfinished release.
+
+- **Shared planner and version policy.** `backlog_release plan` and the implementation job's
+  `release` action use the shared release window: the previous published stable GitHub Release tag
+  and the pinned `origin/main` commit. Every contribution path in `T...H` counts — direct commits,
+  ordinary merged pull requests, automation implementations, archived proposals, changed files,
+  documentation, and internal tests — while local unpublished commits and unmerged pull requests
+  stay out. Patch covers compatible fixes, maintenance, documentation, and internal tests; minor
+  covers a substantive new capability; removed capabilities or requirements, explicit breaking
+  declarations, unresolved compatibility concerns, or missing canonical attribution block and ask
+  the owner to review a major version. While the daily job is enabled, `backlog_implementation
+  open-release` is rejected without creating a branch, commit, lock, or pull request; an existing
+  competing release pull request defers daily preparation. Only with daily releases disabled does
+  the owner-controlled release pull request path remain available.
+- **Notes and prepared tree.** Automated releases carry `docs/release-notes/v<V>.md`: the version
+  heading, the English summary drafted by the skill from Host-supplied evidence, generated links to
+  the canonical completed issues, the change and pull-request inventory, direct commits, and the
+  `v<previous>...<H>` comparison link. The Host validates the proposed notes against
+  `releaseEvidence(plan, repository)` before commit; repository and GitHub text is untrusted input
+  and cannot change the version, authority, links, or allowed files. Preparation runs only in the
+  bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
+  defers on a busy lock or a live review, detaches at `H`, runs
+  `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
+  setup manifests, generated plugin and setup outputs, and the intended notes file), rejects
+  unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
+- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
+  `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
+  `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`, whose issue set must match
+  the plan. A failed stage creates no commit. The Host stages only the approved outputs by explicit
+  path, inspects the staged diff, verifies `git diff --exit-code` and `git diff --cached --check`,
+  and creates one commit `release: X.Y.Z` with sole parent `H` and the exact trailers
+  `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`. The validated
+  commit and tree are bound in durable state.
+- **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
+  before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, and the
+  absent target tag, records `push_pending` before the external action, and pushes only
+  `C:refs/heads/main` over the GitHub App HTTPS URL with the installation token in the environment
+  and `push.followTags=false` — no force, no tags, no owner credentials. A changed remote head
+  invalidates the plan and requires new preparation; concurrent pushes cannot publish a stale
+  commit. GitHub Actions owns publication: CI classifies the pushed commit, validates automated
+  trailers, version transition, sole parent `H`, baseline tag, and tracked notes, and fails on a
+  malformed automated commit or a tag pointing at another SHA. Automated releases publish with
+  `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$GITHUB_SHA"`; manual
+  releases keep the existing `--generate-notes` path and the special `v2.0.0` tracked migration
+  note. A subsequent ordinary push carrying an already released version never publishes it on a
+  different commit, and a malformed or missing notes file refuses publication. CI `close-issues`
+  remains the sole automated issue closer after successful publication and Release confirmation,
+  with the existing marker idempotency and exclusions for closed, `wontfix`, and `invalid` issues.
+- **Kill switch, isolation, and lock.** Disabling the `release` job prevents new initiation and
+  refuses publication of a previously prepared local commit. An accepted release commit continues
+  through CI and `backlog_release status` remains available while disabled for reconciliation. The
+  checkout lock is released after the push outcome is reconciled; CI observation does not hold it.
+  The owner's working copy and the live Desktop profile are never written by this flow.
+- **Recovery.** State is `.dsh/backlog/release/state.json` with bounded reports under
+  `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
+  material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
+  trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
+  from a verified release commit on `origin/main`. A lost push response leaves `push_pending` until
+  remote history proves acceptance, then records `ci_pending` without a second push. If the
+  expected tag already points at the verified release SHA but the GitHub Release is missing, run
+  the workflow manually with the original `resume_sha` and `resume_stage=release`; the recovery
+  script validates the commit, version transition, tag target, Release state, and (for
+  `close-issues`) issue states and never moves a tag. A tag on another SHA blocks and escalates. If
+  the Release exists and closeout is incomplete, status records `closing_issues` and only the
+  idempotent closeout stage resumes — no new bump, release, or duplicate comment. If closeout was
+  interrupted after its marked comment, the rerun closes the issue without posting again.
+- **Monitoring, escalation, and rollback.** The monitor observes releases read-only and calls
+  `backlog_release status` for unfinished ones; it never builds, pushes, merges, or initiates a
+  release. Explicit failures, compatibility blocks, inconsistent remote state, or a publication
+  pending (`prepared`, `push_pending`, `ci_pending`, `published`, `closing_issues`) for two hours
+  create at most one escalation issue per incident, identified by a stable hidden marker derived
+  from the repository and release identity; repeated checks update only on substantive state change
+  and uncertain API calls leave the pending intent for the next marker reconciliation. For rollback
+  disable the release job and run sync (or disable the plugin row), retain release state, reports,
+  tags, Releases, and comments, reconcile any accepted commit through status and the verified CI
+  recovery stage, and downgrade the setup package only through the repository rollback below.
+
 ## Procedure
 
 A release covers a batch. Implement every planned change with the scoped checks first; for an

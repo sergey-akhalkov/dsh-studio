@@ -94,6 +94,9 @@ export interface WorkflowsToolHost {
   /** The due review units of the calling workspace; absent means no batch form. */
   dueReviewStarts?(): Promise<readonly DueReviewStart[]>
   /** The host-owned starter; it persists the run before returning. */
+  /** The durable integration merge state for an integration-review run. */
+  integrationState?(run: WorkflowRun): Promise<'ready' | 'review-required' | undefined>
+  /** The host-owned starter; it persists the run before returning. */
   startRun(
     definition: Definition,
     at: number,
@@ -522,7 +525,27 @@ export async function executeWorkflowsTool(
           .map((step) => step.id),
       )
       const review =
-        run.steps.find((step) => reviewStepIds.has(step.id)) ??
+        (current !== undefined && reviewStepIds.has(current.id)
+          ? run.steps.find((step) => step.id === current.id)
+          : undefined) ??
+        run.steps.find(
+          (step) =>
+            reviewStepIds.has(step.id) && (step.state === 'open' || step.state === 'blocked'),
+        ) ??
+        [...run.steps].reverse().find((step) => reviewStepIds.has(step.id)) ??
+        run.steps.find(
+          (step) =>
+            step.id === current?.id &&
+            (step.reviewMode !== undefined ||
+              step.fallbackReason !== undefined ||
+              (step.phases !== undefined && Object.keys(step.phases).length > 0)),
+        ) ??
+        run.steps.find(
+          (step) =>
+            (step.state === 'open' || step.state === 'blocked') &&
+            (step.reviewMode !== undefined ||
+              (step.phases !== undefined && Object.keys(step.phases).length > 0)),
+        ) ??
         run.steps.find(
           (step) =>
             step.reviewMode !== undefined ||
@@ -553,6 +576,10 @@ export async function executeWorkflowsTool(
         )
         if (measured !== '') diagnostics.push(`cycle ${measured}`)
       }
+      const integrationState =
+        host.integrationState === undefined
+          ? undefined
+          : await host.integrationState(run).catch(() => undefined)
       return bounded(
         `run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
           .map(
@@ -561,7 +588,9 @@ export async function executeWorkflowsTool(
                 step.attempts === undefined ? '' : ` (attempts ${String(step.attempts)})`
               }`,
           )
-          .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}`,
+          .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}${
+          integrationState === undefined ? '' : `; merge ${integrationState}`
+        }`,
       )
     }
     case 'evidence': {

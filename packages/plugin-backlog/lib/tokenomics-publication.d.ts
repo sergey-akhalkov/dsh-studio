@@ -269,6 +269,8 @@ export interface TokenomicsPublishGuardInput {
  */
 export declare function tokenomicsPublishGuard(input: TokenomicsPublishGuardInput): Promise<string | undefined>;
 export declare const tokenomicsPublishGuardAlias: typeof tokenomicsPublishGuard;
+/** The stored draft labels of one verified pending tokenomics intent, in canonical order. */
+export declare function tokenomicsFrozenLabels(input: TokenomicsPublishGuardInput): Promise<readonly string[] | undefined>;
 /** Refuse a concrete publisher write that contradicts the frozen intent kind. */
 export declare function tokenomicsOperationGuard(input: TokenomicsPublishGuardInput & {
     readonly operation: string;

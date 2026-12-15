@@ -1,0 +1,143 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  initialReleaseState,
+  occurrenceOf,
+  RELEASE_REPORTS_DIR,
+  RELEASE_STATE_PATH,
+  readReleaseState,
+  releaseReportFile,
+  releaseStateFile,
+  updateReleaseState,
+  writeReleaseReport,
+} from '../src/host/release-state.ts'
+
+const NOW = Date.parse('2026-12-14T06:15:00.000Z')
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'backlog-release-state-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  return root
+}
+
+function stateFixture(overrides: Partial<ReturnType<typeof initialReleaseState>> = {}) {
+  return {
+    ...initialReleaseState({
+      repository: 'owner/repo',
+      occurrence: occurrenceOf(NOW),
+      runId: 'run-1',
+      baseline: { tag: 'v1.2.3', commit: 'b0'.repeat(20), version: '1.2.3' },
+      head: 'a1'.repeat(20),
+      version: '1.2.4',
+      expectedIssues: [7, 8],
+      phase: 'planned',
+      now: NOW,
+    }),
+    ...overrides,
+  }
+}
+
+describe('durable release state', () => {
+  it('uses the exact state and report paths and returns undefined when absent', async () => {
+    expect(RELEASE_STATE_PATH).toBe('.dsh/backlog/release/state.json')
+    expect(RELEASE_REPORTS_DIR).toBe('.dsh/backlog/release/reports')
+    const root = await tempRoot()
+    expect(releaseStateFile(root)).toBe(join(root, '.dsh', 'backlog', 'release', 'state.json'))
+    expect(releaseReportFile(root, 'run-1')).toBe(
+      join(root, '.dsh', 'backlog', 'release', 'reports', 'run-1.json'),
+    )
+    expect(await readReleaseState(root)).toBeUndefined()
+  })
+
+  it('persists identity, occurrence, head, version, issues, phase, and timestamps atomically', async () => {
+    const root = await tempRoot()
+    const saved = await updateReleaseState(root, () => stateFixture())
+    expect(saved).toMatchObject({
+      schemaVersion: 1,
+      repository: 'owner/repo',
+      occurrence: '2026-12-14',
+      runId: 'run-1',
+      head: 'a1'.repeat(20),
+      version: '1.2.4',
+      expectedIssues: [7, 8],
+      phase: 'planned',
+      baseline: { tag: 'v1.2.3', commit: 'b0'.repeat(20), version: '1.2.3' },
+    })
+    expect(await readReleaseState(root)).toEqual(saved)
+    const entries = await readdir(join(root, '.dsh', 'backlog', 'release'))
+    expect(entries.filter((name) => name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('serializes concurrent updates and re-reads under the state lock', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ lastError: '' }))
+    await Promise.all(
+      Array.from({ length: 20 }, () =>
+        updateReleaseState(root, (current) => ({
+          ...(current ?? stateFixture()),
+          lastError: `${current?.lastError ?? ''}x`,
+        })),
+      ),
+    )
+    const state = await readReleaseState(root)
+    expect(state?.lastError).toHaveLength(20)
+  })
+
+  it('fails closed on a corrupted record without overwriting it', async () => {
+    const root = await tempRoot()
+    const file = releaseStateFile(root)
+    await updateReleaseState(root, () => stateFixture())
+    await writeFile(file, '{"schemaVersion":1,"phase":', 'utf8')
+    await expect(readReleaseState(root)).rejects.toThrow(/not valid JSON/u)
+    await expect(updateReleaseState(root, () => stateFixture())).rejects.toThrow(/not valid JSON/u)
+    expect(await readFile(file, 'utf8')).toBe('{"schemaVersion":1,"phase":')
+    await writeFile(file, JSON.stringify({ schemaVersion: 2 }), 'utf8')
+    await expect(readReleaseState(root)).rejects.toThrow(/unknown schema version/u)
+  })
+
+  it('writes bounded reports without authentication material', async () => {
+    const root = await tempRoot()
+    await writeReleaseReport(root, 'run-1', {
+      action: 'prepare',
+      token: 'secret-token',
+      nested: {
+        authorization: 'Bearer abc',
+        privateKey: 'pem',
+        password: 'pw',
+        ok: 'kept',
+        long: 'x'.repeat(5000),
+      },
+      list: Array.from({ length: 150 }, (_, index) => index),
+    })
+    const file = releaseReportFile(root, 'run-1')
+    const parsed = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+    expect(parsed.action).toBe('prepare')
+    expect(parsed.token).toBeUndefined()
+    const nested = parsed.nested as Record<string, unknown>
+    expect(nested.authorization).toBeUndefined()
+    expect(nested.privateKey).toBeUndefined()
+    expect(nested.password).toBeUndefined()
+    expect(nested.ok).toBe('kept')
+    expect(String(nested.long)).toHaveLength(4000)
+    expect(parsed.list as unknown[]).toHaveLength(100)
+    expect(JSON.stringify(parsed)).not.toContain('secret-token')
+    await expect(writeReleaseReport(root, '../escape', {})).rejects.toThrow(/report name/u)
+  })
+
+  it('derives the UTC occurrence from the scheduled instant', () => {
+    expect(occurrenceOf(NOW)).toBe('2026-12-14')
+    expect(occurrenceOf(Date.parse('2026-12-14T23:59:59.000Z'))).toBe('2026-12-14')
+  })
+})

@@ -19,16 +19,14 @@ engine decides reviews, and the automation starts and waits.
 > publication it never confirmed. The row ships disabled for this reason, and the guidance below
 > describes the intended behaviour, not a certified one.
 
-> **Three further defects are open and named here so they are not lost in a review record.** The public
-> text filter still passes Unicode absolute paths and quoted session text into an issue or comment
-> ([issue #58](https://github.com/sergey-akhalkov/dsh-studio/issues/58)). The implementation job runs in
-> the owner's main checkout and switches HEAD there, dispatches without a live confirmed claim, reads a
-> different worktree than it assigned, and publishes after a FINDINGS verdict
-> ([issue #59](https://github.com/sergey-akhalkov/dsh-studio/issues/59)). The retro publisher can still
-> lose saved event positions on a transient read error, and only the recovery-plan half of that class is
-> fixed ([issue #60](https://github.com/sergey-akhalkov/dsh-studio/issues/60)). The first of these is
-> why the row stays disabled even where the publication journal is the only concern: enabling it can leak
-> a private path into a public issue and can move the owner's own working tree.
+> **Still-open neighbour defects keep the row disabled.** The prerequisite hold above remains
+> [issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55). The dependency-update Host path
+> still writes the owner's checkout and loses state across a re-check
+> ([issue #62](https://github.com/sergey-akhalkov/dsh-studio/issues/62)) and its report write is not
+> compare-and-set ([issue #63](https://github.com/sergey-akhalkov/dsh-studio/issues/63)); the Pages
+> deployment race remains [issue #21](https://github.com/sergey-akhalkov/dsh-studio/issues/21). The
+> earlier #58/#59/#60 defects are closed and removed from this notice. The row and the daily release
+> job stay disabled until the owner resolves the hold and verifies the prerequisite.
 
 ## Prerequisites
 
@@ -96,19 +94,22 @@ Configuration is read at each invocation; a running job keeps the values it star
 
 `jobs` merges by `id` over the shipped defaults; a field present in the file wins, a new `id` is
 appended, and an omitted job keeps its default. Exactly one monitor entry is required. Every job has a
-`kind` (`proposal`, `discovery`, `implementation`, `monitor`), a `skill`, an `enabled` flag, an rrule
-(one `DTSTART` line and one `RRULE` line from the supported subset), and a `cap`.
+`kind` (`proposal`, `discovery`, `implementation`, `dependency-update`, `monitor`, `release`), a
+`skill`, an `enabled` flag, an rrule (one `DTSTART` line and one `RRULE` line from the supported
+subset), and a `cap`.
 
-| Job                  | Kind           | Default cadence           | Default cap | Default skill                |
-| -------------------- | -------------- | ------------------------- | ----------- | ---------------------------- |
-| `proposal`           | proposal       | daily 03:30 UTC           | 1           | `backlog-proposal`           |
-| `exploratory`        | discovery      | daily 02:00 UTC           | 3           | `backlog-exploratory`        |
-| `refactoring`        | discovery      | daily 02:30 UTC           | 3           | `backlog-refactoring`        |
-| `retro`              | discovery      | daily 01:00 UTC, disabled | 3           | `backlog-retro`              |
-| `performance-tuning` | discovery      | daily 03:00 UTC, disabled | 1           | `backlog-performance-tuning` |
-| `tokenomics`         | discovery      | daily 04:00 UTC, disabled | 1           | `backlog-tokenomics`         |
-| `implementation`     | implementation | daily 05:00 UTC           | 2           | `backlog-implementation`     |
-| `monitor`            | monitor        | every 30 minutes          | 1           | `backlog-monitor`            |
+| Job                  | Kind              | Default cadence           | Default cap | Default skill                |
+| -------------------- | ----------------- | ------------------------- | ----------- | ---------------------------- |
+| `proposal`           | proposal          | daily 03:30 UTC           | 1           | `backlog-proposal`           |
+| `exploratory`        | discovery         | daily 02:00 UTC           | 3           | `backlog-exploratory`        |
+| `refactoring`        | discovery         | daily 02:30 UTC           | 3           | `backlog-refactoring`        |
+| `retro`              | discovery         | daily 01:00 UTC, disabled | 3           | `backlog-retro`              |
+| `performance-tuning` | discovery         | daily 03:00 UTC, disabled | 1           | `backlog-performance-tuning` |
+| `tokenomics`         | discovery         | daily 04:00 UTC, disabled | 1           | `backlog-tokenomics`         |
+| `implementation`     | implementation    | daily 05:00 UTC           | 2           | `backlog-implementation`     |
+| `dependency-update`  | dependency-update | daily 00:00 UTC, disabled | 1           | `backlog-dependency-update`  |
+| `release`            | release           | daily 06:15 UTC, disabled | 1           | `backlog-release`            |
+| `monitor`            | monitor           | every 30 minutes          | 1           | `backlog-monitor`            |
 
 `repository` defaults to `gh repo view --json nameWithOwner` in the checkout; `checkout` defaults to a
 sibling `<main>-automation`. `labels.approval` is the owner's selection gate: the automation never
@@ -304,6 +305,106 @@ its owned task is removed while issues, private window/publication records, unre
 and owner-managed tariffs are preserved; a package downgrade follows the setup rollback
 procedure. Owner activation, label provisioning, and tariff configuration remain owner decisions.
 
+- **Release** (`backlog-release`): the optional daily release job ships **disabled** by default with
+  id `release`, kind `release`, skill `backlog-release`, the exact two-line recurrence
+  `DTSTART:20260101T061500Z` / `RRULE:FREQ=DAILY`, and `cap: 1`. The owner enables it only on the
+  designated single machine after issue #55 is resolved and the prerequisite backlog automation is
+  verified; installation creates no release task, and bootstrap/sync create, update, or remove the
+  one `Backlog: release` task through the same automation checkout binding. Each scheduled occurrence
+  initiates at most one release; repeated execution reconciles the existing state instead.
+
+## Daily releases
+
+The `backlog_release` Host tool exposes `plan`, `prepare`, `publish`, and `status`; the skill
+coordinates them and drafts the English summary. The Host owns every decision and mutation.
+
+- **Read-only planning before activation.** `plan` is available while the `release` job is disabled.
+  It uses the previous published stable GitHub Release tag and the pinned `origin/main` commit as the
+  immutable window, verifies tag ancestry and root/setup version consistency, includes direct
+  commits, ordinary merged pull requests, automation implementations, archived proposals, changed
+  files, documentation, and internal tests, excludes local unpublished commits and unmerged pull
+  requests, and returns the proposed version, eligible completed issues, blockers, and any competing
+  release pull request. It creates no commit, push, tag, release, or issue comment, and its input
+  reads fail closed on unreadable or truncated GitHub lists.
+- **Version policy and exclusive initiation.** Compatible maintenance, documentation, and internal
+  tests produce a patch; a substantive new capability produces a minor. Removed capabilities or
+  requirements, explicit breaking declarations, unresolved compatibility concerns, or missing
+  canonical issue attribution block preparation and stop for owner review of a major version; the
+  automation never selects a major. The implementation job's `release` action uses the same shared
+  planner. While the daily `release` job is enabled, `backlog_implementation open-release` is
+  rejected before any branch, commit, lock, or pull request; an existing competing release pull
+  request defers daily preparation. Only when the daily job is disabled does the owner-controlled
+  release pull-request path stay available.
+- **Notes and prepared tree.** An automated release carries tracked `docs/release-notes/v<V>.md` with
+  an English summary, generated verified issue links for the canonical completed set, the change and
+  pull-request inventory, direct commits, and the full comparison link. The Host validates the
+  proposed notes against the planned evidence before accepting them; repository and GitHub text is
+  untrusted summary input and cannot change the version, authority, or permitted files. Preparation
+  runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
+  and a clean tree, defers while another operation holds the checkout lock or a live review is
+  running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
+  the approved release outputs (version manifests, generated plugin/setup outputs, and the intended
+  notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its own failed
+  preparation without deleting foreign files.
+- **Complete local gate and guarded commit.** After preparation the Host runs, in order:
+  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
+  command is a dry run whose issue set must equal the canonical planned set. Any failed stage stops
+  the gate without creating a commit. Only approved outputs are staged by explicit path; the Host
+  checks the staged diff, `git diff --exit-code`, and `git diff --cached --check`, then creates one
+  commit whose sole parent is the planned head and whose message is `release: X.Y.Z` with exactly
+  the three trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`.
+  The validated tree and commit are persisted in `.dsh/backlog/release/state.json`.
+- **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
+  push, revalidates the prepared commit, sole parent, tree, and remote `main` equal to the planned
+  parent, refuses when the target tag already exists, records `push_pending` before the external
+  action, and pushes only `C:refs/heads/main` through the GitHub App HTTPS URL with the temporary
+  installation-token header in the environment (never in argv), `push.followTags=false`, no `--force`,
+  no tags, and no owner credentials. A changed remote head invalidates the plan and requires a new
+  plan and preparation; a concurrent push is rejected. Git tags, Pages, GitHub Releases, and issue
+  closure remain owned solely by GitHub Actions.
+- **Isolation and kill switch.** Release work uses the dedicated automation checkout and its existing
+  checkout lock; the owner's main checkout and write authority stay untouched. Disabling the
+  `release` job prevents new initiation and refuses publication of an already prepared local commit
+  before any push. A release commit already accepted by GitHub continues through CI and remains
+  observable and recoverable through `status` while the job is disabled. The plugin row remains the
+  global off switch. The checkout lock is released after the push outcome is reconciled; CI
+  observation never holds it.
+- **Recovery and escalation.** Durable state lives at `.dsh/backlog/release/state.json` and bounded
+  per-run reports under `.dsh/backlog/release/reports/`; the state is atomically replaced under its
+  own state lock, excludes authentication material, and fails closed when corrupted. `status`
+  reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
+  issue states, and recovers a missing local state from a verified release commit on `origin/main`.
+  A lost push response is confirmed from remote history and resumes observation without a second
+  push. When the expected tag already points to the verified release SHA without a GitHub Release,
+  CI recovery resumes only the release stage via a verified `workflow_dispatch` with `resume_sha`
+  and `resume_stage` (`release`, `close-issues`, or `publish`); a tag pointing to another commit
+  blocks recovery and records an incident without moving the tag. When the Release exists and
+  closeout is incomplete, status records `closing_issues` and only the idempotent `close-issues`
+  stage resumes, without another bump, release publication, or duplicate comment; publishing an
+  interrupted marked comment then closing the issue completes without a second comment, and closed,
+  `wontfix`, and `invalid` issues stay excluded. Disabling the job does not discard state or closeout
+  progress.
+- **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
+  observation of any persisted release and never builds, pushes, merges, or initiates a release.
+  For unfinished releases the monitor calls `backlog_release status`. An explicit failure, a
+  compatibility block, an inconsistent remote state, or publication still pending
+  (`prepared`, `push_pending`, `ci_pending`, `published`, `closing_issues`) after two hours
+  escalates through one GitHub App incident issue identified by a stable hidden marker derived from
+  the repository and release identity. Repeated observations and restarts update only when the
+  substantive state changes and never post duplicate incidents or repetitive comments; an uncertain
+  or unavailable API leaves the escalation pending locally and the next attempt checks the marker
+  before creating again.
+- **Activation and rollback.** Keep the plugin row and `release` job disabled until issue #55 is
+  resolved, the prerequisite backlog automation is verified and archived, the GitHub App
+  permissions and branch protection allow the guarded fast-forward, and the owner confirms the
+  designated single machine with a read-only `plan` showing no competing or unfinished release.
+  Enable the job only there and run bootstrap or sync; observe the first eligible production release
+  through GitHub Actions publication and completed issue closeout. For rollback disable the `release`
+  job and sync the owned task, or disable the plugin row; retain the release history, state, and
+  reports, reconcile any release commit already accepted by GitHub through `status` and the verified
+  recovery stage, and downgrade the setup package only through the documented repository rollback.
+
 ## Owner review and approvals
 
 The approval is the owner's **standard GitHub review**, submitted on the head the monitor presented.
@@ -426,3 +527,39 @@ history only: it was moved to
 `openspec/changes/archive/2026-12-12-add-autobatch/` without syncing its deltas, and its
 `/approve` comment requirement never became a second active protocol. The `backlog-automation` spec
 is the single source.
+
+## Change worktrees, readiness, conflicts, and final authorization
+
+Backlog automation consumes only the workflows host services (`workflowsReviewStatus` with
+`integrationStatus`, and `workflowsMergeGate`); it never imports workflows runtime internals. The
+automation root keeps claims, receipts, presentations, owner approvals, and monitor records; the
+dedicated implementation worktree of `automation/impl/<change>` is resolved from the git worktree
+mapping and owns readiness, status, archive git work, conflict state, and merge authorization.
+Missing or mismatched services refuse the action instead of falling back to an unchecked path.
+
+The implementation job dispatches lane worktrees and records the dispatched lane identities in the
+shared workflows lane handoff; `open` records each lane's delivered head so readiness checks Git
+ancestry in the assembled change worktree. After H1 is recorded and the receipt matches, the
+monitor returns the explicit `workflows(action: "start", definitionId: "integration-review",
+change: "<change>")` only when the change is eligible and no current PASS covers it; a live task
+review, missing approved task/receipt, stale whole-spec PASS, unmerged lane, conflict, or
+unavailable readiness service yields `wait` with the remedy and starts nothing.
+
+Base updates call `workflowsMergeGate.baseUpdate` with the resolved change workspace. A verified
+clean update or no-op preserves the integration PASS and requests no automatic re-review; the new
+head still needs any applicable owner approval and green checks, and an implementation-changing
+remark invalidates the evidence. A real conflict is persisted as `review-required` by the service
+before aborting, leaves the branch head unchanged, pushes nothing, survives restart and clean
+retries, and resumes through the ordinary push flow after resolution; a fresh integration PASS
+covering the resolution is required even for an identical digest, and force-push is never used.
+An archived branch with a post-archive conflict or implementation edit is restored through the
+unarchive path: only the archive commit's own spec sync is reversed, intervening base changes and
+conflict evidence are preserved, and new approvals, fresh covering integration PASS, new archive,
+and approval of the resulting head are required.
+
+Immediately before `gh pr merge` of an implementation pull request the monitor re-reads the live
+PR source and base heads, checks the local branch and fetched base, and calls
+`workflowsMergeGate.authorize` for the exact workspace/change/branch/base while retaining
+`--match-head-commit`. A denial, unavailable service, or moved head results in zero merge calls.
+Proposal PRs keep their existing receipt, whole-spec, and green-check path; release PR ownership
+is unchanged and the monitor never merges a release PR.

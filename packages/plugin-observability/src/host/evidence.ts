@@ -235,7 +235,7 @@ function resolveProjectScope(
   if (ids.size === 0) {
     return refusal(
       'unrelated root',
-      `Bind the root the bootstrap registry names; no recorded session ran under ${root}.`,
+      'Bind the root the bootstrap registry names; no recorded session ran under that bound project root.',
     )
   }
   addDescendants(listed, ids)

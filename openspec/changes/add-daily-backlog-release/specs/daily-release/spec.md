@@ -8,7 +8,7 @@ Define daily release automation for published changes on the main branch, includ
 
 ### Requirement: Release job registration
 
-The backlog registry SHALL support `release` as a fifth job kind and provide a default job with id `release`, skill `backlog-release`, `enabled: false`, and `cap: 1`. The registry SHALL preserve existing job kinds and the single-monitor constraint.
+The backlog registry SHALL support `release` as an additional job kind beside every existing kind and provide a default job with id `release`, skill `backlog-release`, `enabled: false`, and `cap: 1`. The registry SHALL preserve existing job kinds and the single-monitor constraint.
 
 #### Scenario: Loading the default registry
 

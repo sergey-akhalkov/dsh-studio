@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type IssueDiscussionComment } from './proposal.js';
+import { type ReleaseBump } from './release.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -27,11 +28,57 @@ export interface ReviewStatusApi {
     summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
     /** The current integration-review PASS the archive needs; read-only. */
     integrationPass?(workspace: string, change: string): Promise<boolean>;
+    /** The shared readiness and durable merge state from the workflows service. */
+    integrationStatus?(workspace: string, change: string): Promise<{
+        readonly readiness: {
+            readonly ready: boolean;
+            readonly state: string;
+            readonly detail: string;
+            readonly remedy: string;
+        };
+        readonly state: 'ready' | 'review-required';
+        readonly conflictAt?: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    }>;
     /**
      * The current task-review verdict of the requested tasks.md sections in one
      * workspace. A unit that never settled has no entry.
      */
     sectionVerdicts?(workspace: string, change: string, sections: readonly string[]): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>;
+}
+/** The workflows merge gate service consumed without importing its runtime. */
+export interface MergeGateApi {
+    authorize(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly branch: string;
+        readonly base: string;
+    }): Promise<{
+        readonly ok: true;
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+    }>;
+    baseUpdate(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly branch: string;
+        readonly base: string;
+        readonly signal?: AbortSignal;
+    }): Promise<{
+        readonly ok: true;
+        readonly head: string;
+        readonly transition: 'no-op' | 'updated';
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+        readonly conflict?: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    }>;
 }
 /** The read-only receipt check and the signing action the workflows Host provides. */
 export interface AutomationReceiptApi {
@@ -225,6 +272,29 @@ export declare function laneGroups(lanes: readonly string[], cap?: number): stri
 export declare function laneBranch(change: string, lane: number): string;
 /** The implementation branch of one change. */
 export declare function implementationBranch(change: string): string;
+/** The workflows lane-handoff record stored in a change worktree. */
+export declare function laneHandoffFile(workspace: string, change: string): string;
+/**
+ * Resolve the dedicated change worktree that owns the implementation branch,
+ * keeping the automation root for claims, receipts, and monitor records.
+ */
+export declare function resolveChangeWorkspace(input: {
+    readonly root: string;
+    readonly change: string;
+    readonly git: CommandRunner;
+    readonly signal?: AbortSignal;
+}): Promise<string>;
+/** Record the dispatched lanes and, when readable, their delivered lane heads. */
+export declare function writeLaneHandoff(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly git: CommandRunner;
+    readonly lanes: readonly {
+        readonly tag: string;
+        readonly worktree?: string;
+    }[];
+    readonly signal?: AbortSignal;
+}): Promise<void>;
 export interface LaneDispatch {
     readonly change: string;
     readonly lane: number;
@@ -359,6 +429,8 @@ export interface ArchiveIo {
      * plan (the monitor reads `integrationPass` before it plans the archive).
      */
     readonly reviews?: ReviewStatusApi;
+    /** The shared managed merge/base-update service, when the host provides it. */
+    readonly mergeGate?: MergeGateApi;
     readonly runId: string;
     /** The app installation token for the ordinary push. */
     readonly token: string;
@@ -422,7 +494,8 @@ export declare function unarchiveChange(input: ArchiveIo): Promise<{
 export declare function closeoutPlanFile(root: string, change: string): string;
 /** Record the closeout plan naming every issue an archived change resolves. */
 export declare function writeCloseoutPlan(root: string, change: string, issues: readonly number[]): Promise<void>;
-export type ReleaseBump = 'patch' | 'minor';
+export type { ReleaseBump } from './release.js';
+export { nextVersion } from './release.js';
 export interface ReleasePlan {
     readonly action: 'none' | 'open' | 'update' | 'stop';
     readonly reason: string;
@@ -430,21 +503,23 @@ export interface ReleasePlan {
     readonly bump?: ReleaseBump;
     readonly version?: string;
     readonly major?: string;
+    readonly deferred?: boolean;
+    readonly competingReleasePullRequest?: number;
 }
-export declare function nextVersion(current: string, bump: ReleaseBump): string;
 export interface ReleaseInput {
     readonly root: string;
     readonly git: CommandRunner;
     readonly gh: CommandRunner;
     readonly token: string;
+    readonly runner?: CommandRunner;
     readonly now?: number;
     readonly signal?: AbortSignal;
 }
 /**
- * Recompute the release batch: the implementation pull requests merged after
- * the last release, the open release pull request, and the version rule. The
- * app never opens a release without a new merge and never merges one itself; a
- * major change stops for the owner.
+ * Recompute the batched release plan through the shared daily release planner:
+ * the same published window, classification, issue attribution, and version
+ * decision the daily job uses. A major change stops for the owner; an open
+ * release pull request is updated in place by the owner-controlled path.
  */
 export declare function planRelease(input: ReleaseInput): Promise<ReleasePlan>;
 export interface ReleasePullRequestInput extends ReleaseInput {
@@ -469,6 +544,7 @@ export interface ImplementationToolDeps {
     readonly openspec: CommandRunner;
     readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     readonly reviews: () => ReviewStatusApi | undefined;
+    readonly mergeGate?: () => MergeGateApi | undefined;
     readonly receipts: () => AutomationReceiptApi | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;

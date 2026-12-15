@@ -103,6 +103,12 @@ export declare function reviewInputTree(cwd: string, change: {
  * outside the change's surface leaves a settled unit settled.
  */
 export declare function scopedReviewTree(cwd: string, changeDir: string, ownedPaths: readonly string[], runGit: GitRunner, signal: AbortSignal): Promise<string | undefined>;
+/**
+ * The content tree of the same reviewed input set at one committed revision.
+ * Used to verify the reviewer's scoped or full digest against the reviewed
+ * commit when only verified clean base merges followed it.
+ */
+export declare function scopedCommitTree(cwd: string, changeDir: string, ownedPaths: readonly string[] | undefined, commit: string, runGit: GitRunner, signal: AbortSignal): Promise<string | undefined>;
 /** The change-artifact signature; a whole-spec fallback tracks only its reviewed scope. */
 export declare function specInputs(changeDir: string): Promise<InputSignature>; /**
  * Make the harness scratch directory ignored without touching the project's

@@ -1,7 +1,7 @@
 # Measurements and verification evidence
 
-Implementation revision: `8c358f4bf` (review-cycle diagnostics, completion and recovery hardening),
-with regenerated artifacts and the admission measurement regression in `8325d41`.
+Implementation revision: initial diagnostics in `8c358f4bf`; review-hardening fixes on
+`lane/review-latency` after merging main (see the latest lane commit).
 All measurements ran in the lane worktree on Windows with Node 24 using the configured Vitest
 worker pool and throwaway temporary Git workspaces / `DSH_HOME` only.
 
@@ -48,17 +48,20 @@ snapshot fixtures remain in `review-snapshot.test.ts`.
 
 Test: `packages/plugin-workflows/test/review-host.test.ts` —
 `measures at least 20 durable completions from the final approval publication`.
-It starts a real Host task-review attempt with a controlled reviewer outcome and 19 additional
-eligible pending coverage runs, then observes durable settlement after the final reviewer
-publication without any model turn or turn-close event. Wall clock starts immediately before the
-final reviewer release (so it includes publication, verification and persistence delay) and ends
-at each durable completed run write.
+The revised acceptance starts 20 real Host task-review runs on 20 changes (two checked tasks
+each) with controlled reviewer `PASS` outcomes, waits for their accepted review records and
+portable task-A approvals, then atomically publishes each final task-B portable approval after
+an independent 20 ms controlled verification delay. Wall clock starts at that atomic rename and
+ends at the durable observer event for the completed run; any missing settlement fails the run.
 
 | Count | Median | Nearest-rank P95 | Max | Missing settlements |
 | --- | --- | --- | --- | --- |
-| 20 | 186 ms (repeat 160 ms) | 257 ms (repeat 222 ms) | 269 ms (repeat 230 ms) | 0 |
+| 20 | 553 ms (joint-run repeat 338 ms) | 1,149 ms (repeat 416 ms) | 2,469 ms (repeat 869 ms) | 0 |
 
-Nearest-rank P95 is 257 ms, below the 5,000 ms target; every eligible coverage step settled.
+Actual representative mode/fallback distribution: `snapshot` 20, `live` 0, fallback categories 0.
+Nearest-rank P95 is 1,149 ms, below the 5,000 ms target; every eligible coverage step settled.
+The 31-start snapshot classification table above remains a forced regression fixture set,
+separate from this representative acceptance workload.
 
 ## Activation and boundary counts (task 1.41)
 
@@ -71,6 +74,13 @@ Nearest-rank P95 is 257 ms, below the 5,000 ms target; every eligible coverage s
   new portable approval (run in the task 1.40 combined suite).
 - Stop during admission: no run committed and no reviewer activated
   (`commits no run when the user stops during pre-admission confirmation`).
+- Real Host start diagnostics: safe snapshot records `snapshot` with no fallback category;
+  a real unmerged index records `live` + `unmerged-index` before verdict and after settlement;
+  tampering the signed run removes diagnostics from the live route and makes status reject the
+  unauthenticated file (`real review diagnostic paths and recovery completion`).
+- Recovery completion without turn close: a recovered pending coverage run settles from the
+  approval watcher (20 ms+ debounce) with zero activations and preserved session
+  (`settles recovered coverage when the final approval arrives without a turn close`).
 
 ## Checks
 
@@ -93,3 +103,14 @@ Nearest-rank P95 is 257 ms, below the 5,000 ms target; every eligible coverage s
   reports pre-existing errors in `packages/plugin-notifications/src/client/engine.ts:207`
   (unrelated to this change). The final full `pnpm check` (task 1.45) and review/archive work are
   intentionally left to the lead after live reviews settle.
+- Post-review hardening: the joint task 1.40 nine-file suite passed **9 files, 524 tests** (exit 0)
+  after the fixes; build/gen/gen:check/validate:repo and strict OpenSpec validation are green on
+  the same tree. Admission measurement repeat: small 1 record 60 ms, large 1,554 records 5,073 ms.
+- Hardening red evidence against `7b3477668~1` source (new tests left in place, then source
+  restored from HEAD): 5 failures — section task replacement/deletion (old code returned
+  `completed`), individual task identity change (old code returned `completed`), scheduler
+  transaction barrier (`scheduler.publicationsBusy is not a function`), unprovable Git root
+  (old code still produced a snapshot instead of `repo-root`), and multi-phase status reported the
+  first completed review step instead of the executing step. The hardening commit is
+  `7b3477668`; its new diagnostics/recovery watcher behavior is additionally covered by the
+  real-Host tests recorded above.

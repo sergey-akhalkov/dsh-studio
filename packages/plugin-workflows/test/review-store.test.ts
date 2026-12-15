@@ -35,26 +35,58 @@ function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-/** A manual clock: one scheduled callback at a time, run only by `tick`. */
+/** A manual clock: scheduled callbacks run only by `tick` or `advance`. */
 function clock(): {
   setTimer: (callback: () => void, ms: number) => unknown
   clearTimer: (handle: unknown) => void
   tick: () => Promise<void>
+  advance: (ms: number) => Promise<void>
+  readonly now: number
 } {
-  let pending: (() => void) | undefined
+  let current = 0
+  let sequence = 0
+  const timers = new Map<
+    number,
+    { readonly callback: () => void; readonly at: number; readonly seq: number }
+  >()
+  const due = (
+    target?: number,
+  ): [number, { callback: () => void; at: number; seq: number }] | undefined =>
+    [...timers.entries()]
+      .filter(([, timer]) => target === undefined || timer.at <= target)
+      .sort((left, right) => left[1].at - right[1].at || left[1].seq - right[1].seq)[0]
+  const fire = async (id: number): Promise<void> => {
+    const timer = timers.get(id)
+    if (timer === undefined) return
+    timers.delete(id)
+    current = Math.max(current, timer.at)
+    timer.callback()
+    await flush()
+  }
   return {
-    setTimer: (callback: () => void) => {
-      pending = callback
-      return callback
+    setTimer: (callback: () => void, ms: number) => {
+      const id = ++sequence
+      timers.set(id, { callback, at: current + ms, seq: id })
+      return id
     },
-    clearTimer: () => {
-      pending = undefined
+    clearTimer: (handle: unknown) => {
+      timers.delete(handle as number)
     },
     tick: async () => {
-      const callback = pending
-      pending = undefined
-      callback?.()
-      await flush()
+      const next = due()
+      if (next !== undefined) await fire(next[0])
+    },
+    advance: async (ms: number) => {
+      const target = current + ms
+      for (;;) {
+        const next = due(target)
+        if (next === undefined) break
+        await fire(next[0])
+      }
+      current = target
+    },
+    get now() {
+      return current
     },
   }
 }
@@ -243,6 +275,27 @@ describe('live review wire', () => {
 
   it('builds the batch URL under the liveness route', () => {
     expect(liveReviewsUrl(['a b', 'c'])).toBe(`${LIVE_REVIEWS_PATH}?sessions=a%20b,c`)
+  })
+
+  it('decodes report-only expiry fields defensively', () => {
+    const decoded = decodeLiveReviews({
+      live: [
+        entry('session-a', { ageMs: 1234, expired: true, expiryReason: 'no active executor' }),
+        entry('session-b', {
+          ageMs: -1,
+          expired: 'yes' as never,
+          expiryReason: 'x'.repeat(500),
+        }),
+      ],
+    })
+    expect(decoded[0]).toMatchObject({
+      ageMs: 1234,
+      expired: true,
+      expiryReason: 'no active executor',
+    })
+    expect(decoded[1]).not.toHaveProperty('ageMs')
+    expect(decoded[1]).not.toHaveProperty('expired')
+    expect(decoded[1]?.expiryReason).toHaveLength(200)
   })
 })
 
@@ -578,6 +631,86 @@ describe('live review store', () => {
     for (const listener of listeners) listener()
     await flush()
     expect(urls).toHaveLength(1)
+    store.dispose()
+  })
+
+  it('times out a hung read so the guard clears and the next poll runs', async () => {
+    const manual = clock()
+    let calls = 0
+    let release: ((value: unknown) => void) | undefined
+    const store = createLiveReviewStore({
+      requestTimeoutMs: 100,
+      fetch: () => {
+        calls += 1
+        if (calls === 1) {
+          return new Promise<unknown>((resolve) => {
+            release = resolve
+          })
+        }
+        return Promise.resolve({ live: [entry('session-a')] })
+      },
+      setTimer: manual.setTimer,
+      clearTimer: manual.clearTimer,
+    })
+    const seen: ReviewEntry[][] = []
+    store.subscribe('session-a', (entries) => seen.push([...entries]))
+    await flush()
+    expect(calls).toBe(1)
+    await manual.advance(100)
+    await manual.tick()
+    expect(calls).toBe(2)
+    expect(seen.at(-1)?.map((value) => value.state)).toEqual(['live'])
+    // A late resolution of the timed-out read is ignored.
+    release?.({ live: [] })
+    await flush()
+    expect(seen.at(-1)?.map((value) => value.state)).toEqual(['live'])
+    store.dispose()
+  })
+
+  it('expires the live mark after the stale bound and keeps due and settled rows', async () => {
+    const manual = clock()
+    let now = 0
+    let fail = false
+    const settled = {
+      ...entry('session-a'),
+      runId: 'run-settled',
+      state: 'settled',
+      title: 'Task review',
+      verdict: 'PASS',
+      findings: 0,
+      classes: [],
+      settledAt: '2026-11-19T10:01:00.000Z',
+    }
+    const due = {
+      session: 'session-a',
+      change: 'show-review-status',
+      definition: 'integration-review',
+      unit: 'integration',
+      command:
+        'workflows(action: "start", definitionId: "integration-review", change: "show-review-status")',
+    }
+    const store = createLiveReviewStore({
+      staleMs: 1000,
+      now: () => now,
+      fetch: async () => {
+        if (fail) throw new Error('the host is unreachable')
+        return { live: [entry('session-a')], settled: [settled], due: [due] }
+      },
+      setTimer: manual.setTimer,
+      clearTimer: manual.clearTimer,
+    })
+    const seen: ReviewEntry[][] = []
+    store.subscribe('session-a', (entries) => seen.push([...entries]))
+    await flush()
+    expect(seen.at(-1)?.map((value) => value.state)).toEqual(['live', 'due', 'settled'])
+    fail = true
+    now = 500
+    await manual.tick()
+    // Before the bound a failed read keeps the last state.
+    expect(seen.at(-1)?.map((value) => value.state)).toEqual(['live', 'due', 'settled'])
+    now = 1000
+    await manual.tick()
+    expect(seen.at(-1)?.map((value) => value.state)).toEqual(['due', 'settled'])
     store.dispose()
   })
 })

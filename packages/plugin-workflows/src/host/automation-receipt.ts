@@ -82,6 +82,19 @@ export function acceptedOwnerReview(input: {
       accepted = review
     }
   }
+  if (accepted !== undefined) {
+    const acceptedAt = Date.parse(accepted.submittedAt)
+    // A later changes-requested or dismissed owner review revokes the
+    // approval; the earlier APPROVED row may still be listed by GitHub.
+    const revoked = input.reviews.some(
+      (review) =>
+        review.login === owner &&
+        review.commitId === input.presentation.headSha &&
+        (review.state === 'CHANGES_REQUESTED' || review.state === 'DISMISSED') &&
+        Date.parse(review.submittedAt) > acceptedAt,
+    )
+    if (revoked) return undefined
+  }
   return accepted
 }
 

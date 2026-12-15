@@ -1,8 +1,9 @@
 /**
  * The shared live-review poll: every mounted sidebar row names its session, and
  * the store sends one batched read per interval for all of them. A failed read
- * keeps the last known state so an indicator never blinks off, and the poll
- * pauses while the document is hidden.
+ * keeps the last known state briefly so an indicator never blinks off, the
+ * stale bound expires the live mark when the host stays unreachable, and the
+ * poll pauses while the document is hidden.
  */
 
 /** The read-only liveness route; document-relative for the Web and shell carriers. */
@@ -10,6 +11,12 @@ export const LIVE_REVIEWS_PATH = '/api/workflows/reviews/live'
 
 /** A review runs for tens of seconds at minimum, so four seconds is a deliberate approximation. */
 export const LIVE_POLL_MS = 4000
+
+/** The longest one live-review read may stay in flight before its guard clears. */
+export const LIVE_REQUEST_TIMEOUT_MS = 10_000
+
+/** The longest the last live state stays published without a successful read. */
+export const LIVE_STALE_MS = 30_000
 
 /** The route's bounded session list. */
 export const MAX_LIVE_SESSIONS = 100
@@ -102,6 +109,12 @@ export interface LiveReviewEntry {
   readonly fallbackReason?: ReviewFallbackCategory
   /** Measured or unknown review-cycle intervals. */
   readonly durations?: ReviewDiagnosticDurations
+  /** Report-only age of the projected entry at the host read, in milliseconds. */
+  readonly ageMs?: number
+  /** The host reports this projection as expired; it is no longer a live mark. */
+  readonly expired?: boolean
+  /** Bounded reason for an expired projection. */
+  readonly expiryReason?: string
 }
 
 /** One settled review the panel retains until the owner clears it. */
@@ -198,6 +211,13 @@ function decodeEntry(value: unknown): LiveReviewEntry | undefined {
     ? (value.fallbackReason as ReviewFallbackCategory)
     : undefined
   const durations = decodeDurations(value.durations)
+  const ageMs =
+    typeof value.ageMs === 'number' && Number.isFinite(value.ageMs) && value.ageMs >= 0
+      ? value.ageMs
+      : undefined
+  const expired = value.expired === true
+  const expiryReasonRaw = nonEmpty(value.expiryReason)
+  const expiryReason = expiryReasonRaw === undefined ? undefined : expiryReasonRaw.slice(0, 200)
   return {
     session,
     runId,
@@ -216,6 +236,9 @@ function decodeEntry(value: unknown): LiveReviewEntry | undefined {
     ...(reviewMode === undefined ? {} : { reviewMode }),
     ...(fallbackReason === undefined ? {} : { fallbackReason }),
     ...(durations === undefined ? {} : { durations }),
+    ...(ageMs === undefined ? {} : { ageMs }),
+    ...(expired ? { expired: true } : {}),
+    ...(expiryReason === undefined ? {} : { expiryReason }),
   }
 }
 
@@ -273,8 +296,9 @@ function decodeSettledEntry(value: unknown): SettledReviewEntry | undefined {
   ) {
     return undefined
   }
+  const { ageMs: _ageMs, expired: _expired, expiryReason: _expiryReason, ...live } = base
   return {
-    ...base,
+    ...live,
     state: 'settled',
     title,
     verdict,
@@ -433,6 +457,12 @@ export interface LiveReviewStoreOptions {
   /** The read seam; production calls the route and returns its JSON body. */
   readonly fetch?: (url: string) => Promise<unknown>
   readonly intervalMs?: number
+  /** How long one read may stay in flight; the guard clears when it elapses. */
+  readonly requestTimeoutMs?: number
+  /** How long a failed read keeps the last live mark before expiring it. */
+  readonly staleMs?: number
+  /** Clock for the stale bound; tests inject a manual clock. */
+  readonly now?: () => number
   readonly setTimer?: (callback: () => void, ms: number) => unknown
   readonly clearTimer?: (handle: unknown) => void
   /** The document whose visibility pauses the poll; absent means always visible. */
@@ -455,6 +485,9 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
   const listeners = new Map<string, Set<(entries: readonly ReviewEntry[]) => void>>()
   const last = new Map<string, ReviewEntry[]>()
   const intervalMs = options.intervalMs ?? LIVE_POLL_MS
+  const requestTimeoutMs = options.requestTimeoutMs ?? LIVE_REQUEST_TIMEOUT_MS
+  const staleMs = options.staleMs ?? LIVE_STALE_MS
+  const now = options.now ?? Date.now
   const fetchLive = options.fetch ?? defaultFetch
   const setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms))
   const clearTimer =
@@ -464,6 +497,10 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
   let disposed = false
   /** One read at a time: an older response never overwrites a newer state. */
   let inFlight = false
+  /** The timer that bounds the one read in flight. */
+  let requestTimer: unknown
+  /** When the last successful read published; absent until the first success. */
+  let lastSuccessAt: number | undefined
   /** The header's session: reserved in every batch and never rotated out. */
   let activeSession: string | undefined
   /** The one subscription that owns the reservation; only it may clear it. */
@@ -478,6 +515,19 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
       const entries = last.get(session) ?? []
       for (const listener of sessionListeners) listener(entries)
     }
+  }
+
+  const expireStale = (): void => {
+    if (lastSuccessAt === undefined || now() - lastSuccessAt < staleMs) return
+    let changed = false
+    for (const [session, entries] of last) {
+      const kept = entries.filter((entry) => entry.state === 'due' || entry.state === 'settled')
+      if (kept.length !== entries.length) {
+        last.set(session, kept)
+        changed = true
+      }
+    }
+    if (changed) publish()
   }
 
   const poll = async (): Promise<void> => {
@@ -498,7 +548,19 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
     }
     inFlight = true
     try {
-      const body = await fetchLive(liveReviewsUrl(sessions))
+      const read = Promise.resolve().then(() => fetchLive(liveReviewsUrl(sessions)))
+      // A late rejection after the timeout must not surface as unhandled.
+      read.catch(() => undefined)
+      const timed = new Promise<never>((_resolve, reject) => {
+        requestTimer = setTimer(() => {
+          reject(new Error('the live review read timed out'))
+        }, requestTimeoutMs)
+      })
+      const body = await Promise.race([read, timed])
+      if (requestTimer !== undefined) {
+        clearTimer(requestTimer)
+        requestTimer = undefined
+      }
       if (disposed) return
       const bySession = new Map<string, ReviewEntry[]>()
       for (const entry of decodeReviewFeed(body)) {
@@ -511,10 +573,16 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
         }
       }
       for (const session of sessions) last.set(session, bySession.get(session) ?? [])
+      lastSuccessAt = now()
       publish()
     } catch {
-      // A failed read keeps the last state: the indicator must not blink off.
+      // A failed read keeps the last state until the stale bound expires the mark.
+      expireStale()
     } finally {
+      if (requestTimer !== undefined) {
+        clearTimer(requestTimer)
+        requestTimer = undefined
+      }
       inFlight = false
     }
   }
@@ -570,6 +638,8 @@ export function createLiveReviewStore(options: LiveReviewStoreOptions = {}): Liv
       activeOwner = undefined
       if (timer !== undefined) clearTimer(timer)
       timer = undefined
+      if (requestTimer !== undefined) clearTimer(requestTimer)
+      requestTimer = undefined
       documentLike?.removeEventListener?.('visibilitychange', onVisibility)
     },
   }

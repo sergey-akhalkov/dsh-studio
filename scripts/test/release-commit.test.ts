@@ -1,0 +1,271 @@
+import { describe, expect, it } from 'vitest'
+import { type Command, checkAutomatedRelease } from '../check-automated-release.ts'
+import {
+  parseReleaseCommitMessage,
+  releaseCommitMessage,
+  validateAutomatedReleaseCommit,
+} from '../lib/release-commit.ts'
+
+const SHA = 'a1'.repeat(20)
+const PARENT = 'b2'.repeat(20)
+const BASE = 'c3'.repeat(20)
+const NOTES =
+  '# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[x](https://example.test)\n'
+
+function messageFor(version = '1.2.4', baseline = 'v1.2.3', head = PARENT): string {
+  return releaseCommitMessage({ version, baselineTag: baseline, head })
+}
+
+interface FixtureInput {
+  readonly message: string
+  readonly version?: string
+  readonly parentVersion?: string
+  readonly files?: Readonly<Record<string, string>>
+  readonly tags?: Readonly<Record<string, string | undefined>>
+  readonly parents?: string
+}
+
+function fixture(input: FixtureInput): Command {
+  const version = input.version ?? '1.2.4'
+  const parentVersion = input.parentVersion ?? '1.2.3'
+  const files = input.files ?? {
+    'packages/setup/package.json': JSON.stringify({ version }),
+    'package.json': JSON.stringify({ version }),
+    [`docs/release-notes/v${version}.md`]: NOTES,
+  }
+  const tags = input.tags ?? {}
+  return (command, args) => {
+    if (command !== 'git') return { status: 1, stdout: '', stderr: `unexpected ${command}` }
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+      return { status: 0, stdout: `${SHA}\n`, stderr: '' }
+    }
+    if (args[0] === 'rev-parse' && args[1] === '--verify') {
+      const ref = args[3] ?? ''
+      const tag = /^refs\/tags\/(v[^^{]+)/u.exec(ref)?.[1]
+      const target = tag === undefined ? undefined : tags[tag]
+      return target === undefined
+        ? { status: 1, stdout: '', stderr: '' }
+        : { status: 0, stdout: `${target}\n`, stderr: '' }
+    }
+    if (args[0] === 'show' && args[1] === '-s') {
+      return { status: 0, stdout: input.message, stderr: '' }
+    }
+    if (args[0] === 'rev-list') {
+      return { status: 0, stdout: input.parents ?? `${SHA} ${PARENT}\n`, stderr: '' }
+    }
+    if (args[0] === 'show') {
+      const spec = args[1] ?? ''
+      const separator = spec.indexOf(':')
+      const revision = spec.slice(0, separator)
+      const path = spec.slice(separator + 1)
+      if (revision === PARENT) {
+        const parentFile = files[`parent:${path}`]
+        if (parentFile !== undefined) return { status: 0, stdout: parentFile, stderr: '' }
+        if (path === 'packages/setup/package.json') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ version: parentVersion }),
+            stderr: '',
+          }
+        }
+        return { status: 1, stdout: '', stderr: 'missing' }
+      }
+      const content = files[path]
+      return content === undefined
+        ? { status: 1, stdout: '', stderr: 'missing' }
+        : { status: 0, stdout: content, stderr: '' }
+    }
+    return { status: 1, stdout: '', stderr: `unexpected git ${args.join(' ')}` }
+  }
+}
+
+describe('release commit message parsing', () => {
+  it('builds and parses the exact three trailers', () => {
+    const message = messageFor()
+    expect(message).toBe(
+      `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${PARENT}\n`,
+    )
+    expect(parseReleaseCommitMessage(message)).toEqual({
+      kind: 'automated',
+      trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT },
+    })
+  })
+
+  it('keeps manual messages manual and rejects automated-shaped messages without valid trailers', () => {
+    expect(parseReleaseCommitMessage('feat: add a capability\n')).toEqual({ kind: 'manual' })
+    expect(parseReleaseCommitMessage('Release v1.2.4\n')).toEqual({ kind: 'manual' })
+    expect(parseReleaseCommitMessage('release: 1.2.4\n')).toMatchObject({ kind: 'malformed' })
+    expect(parseReleaseCommitMessage('release: 1.2.4\n\nBacklog-Release: 1.2.4\n')).toMatchObject({
+      kind: 'malformed',
+    })
+    expect(
+      parseReleaseCommitMessage(
+        `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: 1.2.3\nRelease-Head: ${PARENT}\n`,
+      ),
+    ).toMatchObject({ kind: 'malformed' })
+    expect(
+      parseReleaseCommitMessage(
+        `release: 1.2.5\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${PARENT}\n`,
+      ),
+    ).toMatchObject({ kind: 'malformed' })
+  })
+
+  it('validates version transition, parent, baseline tag, and notes', () => {
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
+    const base = {
+      trailers,
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      notesContent: NOTES,
+    }
+    expect(validateAutomatedReleaseCommit(base)).toEqual([])
+    expect(validateAutomatedReleaseCommit({ ...base, version: '1.2.5' }).join(' ')).toMatch(
+      /does not match the repository version/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, parentVersion: '1.2.2' }).join(' ')).toMatch(
+      /parent version/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, baselineTagExists: false }).join(' ')).toMatch(
+      /does not exist/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, soleParent: false }).join(' ')).toMatch(
+      /single-parent/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, parentCommit: SHA }).join(' ')).toMatch(
+      /Release-Head/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: undefined }).join(' ')).toMatch(
+      /notes file .* is missing/u,
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: ' ' }).join(' ')).toMatch(
+      /empty/u,
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...base, notesContent: '# other\n' }).join(' '),
+    ).toMatch(/do not name the release version/u)
+    expect(
+      validateAutomatedReleaseCommit({ ...base, notesContent: '# dsh-studio 1.2.4\n' }).join(' '),
+    ).toMatch(/comparison section/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        trailers: { ...trailers, version: '2.0.0' },
+        version: '2.0.0',
+        notesContent: NOTES.replaceAll('1.2.4', '2.0.0'),
+      }).join(' '),
+    ).toMatch(/not the next patch or minor/u)
+  })
+})
+
+describe('release workflow commit gate', () => {
+  it('publishes a valid automated release commit on its tracked notes', () => {
+    const result = checkAutomatedRelease({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toEqual({
+      automated: 'true',
+      version: '1.2.4',
+      previous_version: '1.2.3',
+      release_sha: SHA,
+      publish: 'true',
+    })
+  })
+
+  it.each([
+    ['missing trailers', 'release: 1.2.4\n', /without release trailers|malformed/u],
+    ['missing notes', messageFor(), /notes file .* is missing/u],
+    ['version mismatch', messageFor('1.2.5'), /does not match the repository version/u],
+    [
+      'parent mismatch',
+      messageFor('1.2.4', 'v1.2.3', SHA),
+      /not the sole child|does not match Release-Head/u,
+    ],
+  ])('refuses a malformed automated commit: %s', (_label, message, expected) => {
+    const result = checkAutomatedRelease({
+      command: fixture({
+        message,
+        files:
+          _label === 'missing notes'
+            ? {
+                'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+                'package.json': JSON.stringify({ version: '1.2.4' }),
+              }
+            : undefined,
+        tags: { 'v1.2.3': BASE },
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.errors.join(' ')).toMatch(expected)
+    expect(result.outputs).toEqual({})
+  })
+
+  it('fails when the released tag points at another commit and allows a same-SHA tag only without republishing', () => {
+    const foreign = checkAutomatedRelease({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE, 'v1.2.4': PARENT },
+      }),
+    })
+    expect(foreign.code).toBe(1)
+    expect(foreign.errors.join(' ')).toMatch(/points to/u)
+    const same = checkAutomatedRelease({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE, 'v1.2.4': SHA },
+      }),
+    })
+    expect(same.code).toBe(0)
+    expect(same.outputs['publish']).toBe('false')
+  })
+
+  it('publishes a manual version-changing commit once and not a later ordinary push', () => {
+    const manual = checkAutomatedRelease({
+      command: fixture({
+        message: 'Release v1.2.4\n',
+        tags: { 'v1.2.3': BASE },
+      }),
+    })
+    expect(manual.code).toBe(0)
+    expect(manual.outputs).toMatchObject({
+      automated: 'false',
+      version: '1.2.4',
+      previous_version: '1.2.3',
+      release_sha: SHA,
+      publish: 'true',
+    })
+    const ordinary = checkAutomatedRelease({
+      command: fixture({
+        message: 'docs: follow-up\n',
+        version: '1.2.4',
+        parentVersion: '1.2.4',
+        tags: { 'v1.2.3': BASE, 'v1.2.4': SHA },
+      }),
+    })
+    expect(ordinary.code).toBe(0)
+    expect(ordinary.outputs).toMatchObject({
+      automated: 'false',
+      version: '1.2.4',
+      previous_version: '1.2.4',
+      publish: 'false',
+    })
+  })
+
+  it('fails a manual version-changing push whose tag points at another commit', () => {
+    const foreign = checkAutomatedRelease({
+      command: fixture({
+        message: 'Release v1.2.4\n',
+        tags: { 'v1.2.3': BASE, 'v1.2.4': PARENT },
+      }),
+    })
+    expect(foreign.code).toBe(1)
+    expect(foreign.errors.join(' ')).toMatch(/points to/u)
+  })
+})

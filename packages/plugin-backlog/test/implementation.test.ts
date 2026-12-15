@@ -20,6 +20,7 @@ import {
   composeBatches,
   dispatchLanes,
   type ImplementationCandidate,
+  laneHandoffFile,
   laneReviewStarts,
   laneReviews,
   nextVersion,
@@ -29,11 +30,13 @@ import {
   prepareArchive,
   pushEnvironment,
   type ReviewStatusApi,
+  resolveChangeWorkspace,
   selectEligibleChanges,
   startDirectImplementation,
   unarchiveChange,
   writeCloseoutPlan,
 } from '../src/host/implementation.ts'
+import { planReleaseWindow } from '../src/host/release.ts'
 import {
   acquireCheckoutLock,
   acquireLease,
@@ -3384,200 +3387,357 @@ describe('lane status through the tool', () => {
 // 8.6 Release planning
 // ---------------------------------------------------------------------------
 
-function releaseStub(input: {
-  readonly merged: readonly unknown[]
-  readonly open: readonly unknown[]
-  readonly proposal: string
-  readonly proposals?: Readonly<Record<string, string>>
+function releaseSharedStub(input: {
+  readonly head?: string
+  readonly headEqualsBase?: boolean
+  readonly headVersion?: string
+  readonly baseVersion?: string
+  readonly commits?: ReadonlyArray<{
+    readonly sha: string
+    readonly subject: string
+    readonly body?: string
+  }>
+  readonly archived?: ReadonlyArray<{
+    readonly directory: string
+    readonly proposal: string
+    readonly specs?: Readonly<Record<string, string>>
+    readonly fixes?: readonly number[]
+  }>
+  readonly merged?: readonly unknown[]
+  readonly open?: readonly unknown[]
+  readonly releases?: readonly unknown[]
+  readonly labels?: readonly unknown[]
+  readonly prepareResult?: CommandResult
 }): Stub {
+  const base = 'b0'.repeat(20)
+  const head = input.head ?? SHA
+  const baseVersion = input.baseVersion ?? '1.2.3'
+  const headVersion = input.headVersion ?? '1.2.3'
+  const archived = input.archived ?? []
+  let prepared = false
+  let dirty = false
+  const changeName = (directory: string): string =>
+    (directory.split('/').pop() ?? directory).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+  const fixesOf = (proposal: string): number[] => {
+    const issues: number[] = []
+    for (const line of proposal.split(/\r?\n/u)) {
+      const match = /^Fixes #(\d+)$/u.exec(line.trim())
+      if (match?.[1] !== undefined) issues.push(Number(match[1]))
+    }
+    return [...new Set(issues)]
+  }
+  const window = {
+    from: 'v1.2.3',
+    to: input.headEqualsBase === true ? base : head,
+    changes: archived.map((entry) => ({
+      name: changeName(entry.directory),
+      date: '',
+      changePath: entry.directory,
+      fixes: entry.fixes ?? fixesOf(entry.proposal),
+    })),
+    issues: [...new Set(archived.flatMap((entry) => entry.fixes ?? fixesOf(entry.proposal)))]
+      .sort((left, right) => left - right)
+      .map((issue) => ({
+        issue,
+        change: changeName(
+          archived.find((entry) => (entry.fixes ?? fixesOf(entry.proposal)).includes(issue))
+            ?.directory ?? '',
+        ),
+        date: '',
+        changePath:
+          archived.find((entry) => (entry.fixes ?? fixesOf(entry.proposal)).includes(issue))
+            ?.directory ?? '',
+        alsoNamedBy: [],
+      })),
+  }
   return new Stub((command, args) => {
+    if (command === process.execPath) {
+      if (args[0]?.replaceAll('\\', '/').endsWith('scripts/release-window.ts')) {
+        return ok(JSON.stringify(window))
+      }
+      if (args[0]?.replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) {
+        prepared = true
+        dirty = true
+        return input.prepareResult ?? ok()
+      }
+      return ok()
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      if (args.includes('merged')) return ok(JSON.stringify(input.merged ?? []))
+      return ok(JSON.stringify(input.open ?? []))
+    }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
       return ok('https://github.com/owner/repo/pull/88\n')
     }
-    if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-      return ok(JSON.stringify(args.includes('merged') ? input.merged : input.open))
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') return ok()
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      return ok(
+        JSON.stringify({
+          number: 45,
+          title: 'Release v1.2.4',
+          body: 'Release batch\n',
+          state: 'OPEN',
+        }),
+      )
     }
+    if (command === 'gh' && args[0] === 'release' && args[1] === 'list') {
+      return ok(
+        JSON.stringify(
+          input.releases ?? [
+            {
+              tagName: 'v1.2.3',
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-01-10T00:00:00Z',
+            },
+          ],
+        ),
+      )
+    }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+      const defaultLabels = [
+        ...new Set(archived.flatMap((entry) => entry.fixes ?? fixesOf(entry.proposal))),
+      ].map((issue) => ({ number: issue, labels: [] }))
+      return ok(JSON.stringify(input.labels ?? defaultLabels))
+    }
+    if (command === 'gh' && args[0] === 'repo' && args[1] === 'view') {
+      return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+    }
+    if (command === 'git' && args[0] === 'fetch') return ok()
     if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
       return ok('https://github.com/owner/repo.git\n')
     }
-    if (command === 'git' && args[0] === 'fetch') return ok()
-    if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+    if (command === 'git' && args[0] === 'rev-parse') {
+      if (args[1] === '--abbrev-ref') return ok('automation/release/1.2.4\n')
+      if (args[1] === 'origin/main') {
+        return ok(`${input.headEqualsBase === true ? base : head}\n`)
+      }
+      if ((args[1] ?? '').startsWith('refs/tags/')) return ok(`${base}\n`)
+      if (args[1] === 'HEAD') return ok(`${head}\n`)
+      if ((args[1] ?? '').endsWith('^{tree}')) return ok(`${'e7'.repeat(20)}\n`)
+      return ok(`${head}\n`)
+    }
+    if (command === 'git' && args[0] === 'merge-base') return ok()
+    if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
     if (command === 'git' && args[0] === 'ls-tree') {
       const path = args.at(-1) ?? ''
-      if (path === 'openspec/changes/archive') return ok('')
-      return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
-    }
-    if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json') === true) {
-      return ok('{"version":"1.2.3"}')
+      const listed = archived.flatMap((entry) =>
+        Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
+      )
+      return ok(
+        listed
+          .filter((entry) => entry.startsWith(path))
+          .map((entry) => `${entry}\n`)
+          .join(''),
+      )
     }
     if (command === 'git' && args[0] === 'show') {
-      const change = /changes\/([^/]+)\//u.exec(args[1] ?? '')?.[1]
-      return ok((change === undefined ? undefined : input.proposals?.[change]) ?? input.proposal)
+      const spec = args[1] ?? ''
+      const separator = spec.indexOf(':')
+      const revision = spec.slice(0, separator)
+      const path = spec.slice(separator + 1)
+      if (path === 'package.json' || path === 'packages/setup/package.json') {
+        return ok(JSON.stringify({ version: revision === base ? baseVersion : headVersion }))
+      }
+      for (const entry of archived) {
+        if (path === `${entry.directory}/proposal.md`) return ok(entry.proposal)
+        for (const [name, body] of Object.entries(entry.specs ?? {})) {
+          if (path === `${entry.directory}/${name}`) return ok(body)
+        }
+      }
+      return failed('no such path')
     }
+    if (command === 'git' && args[0] === 'log') {
+      if (args.includes('--diff-filter=A')) {
+        return ok(archived.map((entry) => `\n${entry.directory}/proposal.md\n`).join(''))
+      }
+      const withBody = (args[1] ?? '').includes('%b')
+      return ok(
+        (input.commits ?? [])
+          .map(
+            (commit) =>
+              `${commit.sha}\u001f${withBody ? (commit.body ?? '') : commit.subject}\u001e\n`,
+          )
+          .join(''),
+      )
+    }
+    if (command === 'git' && args[0] === 'diff') return ok('')
+    if (command === 'git' && args[0] === 'status') {
+      return ok(prepared && dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
+    }
+    if (command === 'git' && args[0] === 'add') return ok()
+    if (command === 'git' && args[0] === 'commit') {
+      dirty = false
+      prepared = false
+      return ok()
+    }
+    if (command === 'git' && args[0] === 'push') return ok()
     if (command === 'git' && args[0] === 'grep') return failed()
     return ok()
   })
 }
 
-const RELEASE_MERGED = [
-  {
-    number: 40,
-    headRefName: 'automation/release/1.2.3',
-    mergedAt: '2026-01-10T00:00:00.000Z',
-    title: 'Release v1.2.3',
-  },
-  {
-    number: 41,
-    headRefName: 'automation/impl/alpha',
-    mergedAt: '2026-01-11T00:00:00.000Z',
-    title: 'Implement alpha',
-  },
-]
+const RELEASE_DIRECT = { sha: 'd5'.repeat(20), subject: 'docs: describe the daily release' }
 
 describe('release planning', () => {
-  it('opens nothing when no implementation merge follows the last release', async () => {
+  it('uses the shared planner for planRelease and backlog_implementation release', async () => {
     const root = await tempRoot()
-    const gh = releaseStub({ merged: [RELEASE_MERGED[0]], open: [], proposal: '' })
-    const plan = await planRelease({ root, git: gh, gh, token: 'token', now: NOW })
-    expect(plan).toMatchObject({ action: 'none' })
-  })
-
-  it('opens one patch release and recomputes an open one to minor for a new capability', async () => {
-    const root = await tempRoot()
-    const patch = releaseStub({
-      merged: RELEASE_MERGED,
-      open: [],
-      proposal: '### New Capabilities\n\n',
+    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
+    const plan = await planRelease({ root, git: stub, gh: stub, token: 'token', now: NOW })
+    const window = await planReleaseWindow({
+      root,
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runner: stub,
     })
-    expect(
-      await planRelease({ root, git: patch, gh: patch, token: 'token', now: NOW }),
-    ).toMatchObject({
+    expect(plan.action).toBe(window.decision === 'planned' ? 'open' : 'stop')
+    expect(plan).toMatchObject({
       action: 'open',
-      bump: 'patch',
-      version: '1.2.4',
+      bump: window.bump,
+      version: window.version,
+      merged: [],
     })
-    const minor = releaseStub({
-      merged: RELEASE_MERGED,
-      open: [{ number: 45, headRefName: 'automation/release/1.2.4' }],
-      proposal: '### New Capabilities\n\n- a new one\n',
-    })
-    expect(
-      await planRelease({ root, git: minor, gh: minor, token: 'token', now: NOW }),
-    ).toMatchObject({
-      action: 'update',
-      bump: 'minor',
-      version: '1.3.0',
-    })
+    expect(window).toMatchObject({ decision: 'planned', bump: 'patch', version: '1.2.4' })
+    expect(plan.reason).toBe(window.reason)
+    const tool = implementationTool(root, { git: stub, gh: stub, openspec: stub })
+    const viaTool = (await tool.execute({ action: 'release' }, EXEC)) as {
+      action: string
+      bump?: string
+      version?: string
+    }
+    expect(viaTool).toMatchObject({ action: 'open', bump: window.bump, version: window.version })
   })
 
-  it('classifies a mixed batch with removal precedence and ignores foreign-authored merges on authenticated release discovery', async () => {
+  it('returns none when origin/main equals the published release', async () => {
     const root = await tempRoot()
-    await writeIdentity(root, {
-      appLogin: 'dsh-agent[bot]',
-      ownerLogin: 'owner',
-      monitorLogin: 'dsh-agent[bot]',
+    const stub = releaseSharedStub({ headEqualsBase: true })
+    const plan = await planRelease({ root, git: stub, gh: stub, token: 'token', now: NOW })
+    expect(plan).toMatchObject({ action: 'none', merged: [] })
+    const window = await planReleaseWindow({
+      root,
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runner: stub,
     })
-    const beta = {
-      number: 42,
-      headRefName: 'automation/impl/beta',
-      mergedAt: '2026-01-12T00:00:00.000Z',
-      title: 'Implement beta',
-      author: { login: 'app/dsh-agent' },
-    }
-    const mixed = releaseStub({
-      merged: [...RELEASE_MERGED, beta],
-      open: [],
-      proposal: '',
-      proposals: {
-        alpha: '### New Capabilities\n\n- alpha capability\n',
-        beta: 'Fixes docs.',
-      },
-    })
-    expect(
-      await planRelease({ root, git: mixed, gh: mixed, token: 'token', now: NOW }),
-    ).toMatchObject({ action: 'open', bump: 'minor', version: '1.3.0' })
-    const removal = releaseStub({
-      merged: [RELEASE_MERGED[1], beta],
-      open: [],
-      proposal: '',
-      proposals: {
-        alpha: '### Removed Capabilities\n\n- removed capability\n',
-        beta: '### New Capabilities\n\n- beta capability\n',
-      },
-    })
-    const stopped = await planRelease({ root, git: removal, gh: removal, token: 'token', now: NOW })
-    expect(stopped.action).toBe('stop')
-    expect(stopped.reason).toMatch(/removes/u)
-    const foreign = releaseStub({
-      merged: [
+    expect(window.decision).toBe('no_changes')
+  })
+
+  it('shares minor and breaking classification with the archived planner', async () => {
+    const root = await tempRoot()
+    const feature = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      archived: [
         {
-          ...RELEASE_MERGED[1],
-          author: { login: 'stranger' },
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a new requirement\n' },
         },
       ],
-      open: [],
-      proposal: '### New Capabilities\n\n- foreign capability\n',
     })
     expect(
-      await planRelease({ root, git: foreign, gh: foreign, token: 'token', now: NOW }),
-    ).toMatchObject({ action: 'none' })
+      await planRelease({ root, git: feature, gh: feature, token: 'token', now: NOW }),
+    ).toMatchObject({ action: 'open', bump: 'minor', version: '1.3.0' })
+    const emptyTemplate = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\n### New Capabilities\n\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    expect(
+      await planRelease({ root, git: emptyTemplate, gh: emptyTemplate, token: 'token', now: NOW }),
+    ).toMatchObject({ action: 'open', bump: 'patch', version: '1.2.4' })
+    const removal = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## REMOVED Requirements\n\n- the old requirement\n' },
+        },
+      ],
+    })
+    const stopped = await planRelease({
+      root,
+      git: removal,
+      gh: removal,
+      token: 'token',
+      now: NOW,
+    })
+    expect(stopped.action).toBe('stop')
+    expect(stopped.major).toContain('removed requirement')
   })
 
-  it('prepares the release version through scripts/release-prepare.ts and commits generated setup before publication', async () => {
+  it('excludes open implementation pull requests and defers for a competing release pull request', async () => {
+    const root = await tempRoot()
+    const open = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      open: [{ number: 60, headRefName: 'automation/impl/beta' }],
+    })
+    const planned = await planRelease({ root, git: open, gh: open, token: 'token', now: NOW })
+    expect(planned.action).toBe('open')
+    expect(planned.deferred).toBeUndefined()
+    const competing = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      open: [{ number: 52, headRefName: 'automation/release/1.2.4' }],
+    })
+    const deferred = await planRelease({
+      root,
+      git: competing,
+      gh: competing,
+      token: 'token',
+      now: NOW,
+    })
+    expect(deferred).toMatchObject({
+      action: 'update',
+      deferred: true,
+      competingReleasePullRequest: 52,
+    })
+  })
+
+  it('rejects open-release while daily releases are enabled before any write', async () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
-    await writeIdentity(root, {
-      appLogin: 'dsh-agent[bot]',
-      ownerLogin: 'owner',
-      monitorLogin: 'dsh-agent[bot]',
+    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const opened = await openReleasePullRequest({
+      root,
+      config,
+      version: '1.2.4',
+      body: 'Release batch',
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
     })
-    let prepared = false
-    let dirty = false
-    const commits: string[][] = []
-    const scriptCalls: string[][] = []
-    const stub = new Stub((command, args) => {
-      if (command === process.execPath) {
-        scriptCalls.push([...args])
-        prepared = true
-        dirty = true
-        return ok()
-      }
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
-      }
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
-        return ok('https://github.com/owner/repo/pull/88\n')
-      }
-      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
-        return ok('https://github.com/owner/repo.git\n')
-      }
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
-        return ok('automation/release/1.2.4\n')
-      }
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'status') {
-        return ok(dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
-      }
-      if (command === 'git' && args[0] === 'add') return ok()
-      if (command === 'git' && args[0] === 'commit') {
-        commits.push([...args])
-        dirty = false
-        return ok()
-      }
-      if (command === 'git' && args[0] === 'push') return ok()
-      if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        if (path === 'openspec/changes/archive') return ok('')
-        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
-      }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json') === true) {
-        return ok('{"version":"1.2.3"}')
-      }
-      if (command === 'git' && args[0] === 'show') return ok('A fix.\n')
-      if (command === 'git' && args[0] === 'grep') return failed()
-      return ok()
-    })
+    expect(opened.ok).toBe(false)
+    expect(opened.reason).toContain('daily release job is enabled')
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === process.execPath ||
+          (call.command === 'git' && ['commit', 'push', 'add'].includes(call.args[0] ?? '')) ||
+          (call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
+
+  it('keeps the owner-controlled release pull request path while daily releases are disabled', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
     const opened = await openReleasePullRequest({
       root,
       config: configAt(root),
@@ -3591,37 +3751,32 @@ describe('release planning', () => {
       clock: CLOCK,
     })
     expect(opened).toMatchObject({ ok: true, number: 88 })
-    expect(prepared).toBe(true)
-    expect(scriptCalls).toHaveLength(1)
-    expect(scriptCalls[0]?.[0]?.replaceAll('\\', '/')).toMatch(/scripts\/release-prepare\.ts$/u)
-    expect(scriptCalls[0]).toEqual([
-      join(root, 'scripts', 'release-prepare.ts'),
-      '--version',
-      '1.2.4',
-    ])
-    expect(commits).toHaveLength(1)
-    expect(commits[0]).toEqual(['commit', '-m', 'Release v1.2.4'])
-    expect(dirty).toBe(false)
     expect(
-      stub.calls.filter((call) => call.args[0] === 'pr' && call.args[1] === 'create'),
+      stub.calls.some(
+        (call) =>
+          call.command === process.execPath &&
+          (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+      ),
+    ).toBe(true)
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === 'git' &&
+          call.args[0] === 'commit' &&
+          call.args.includes('Release v1.2.4'),
+      ),
+    ).toBe(true)
+    expect(
+      stub.calls.filter((call) => call.command === 'git' && call.args[0] === 'push'),
     ).toHaveLength(1)
-    expect(stub.calls.filter((call) => call.args[0] === 'push')).toHaveLength(1)
   })
 
-  it('refuses release publication when scripts/release-prepare.ts fails', async () => {
+  it('refuses owner release preparation when scripts/release-prepare.ts fails', async () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
-    const stub = new Stub((command, args) => {
-      if (command === process.execPath) return failed('release-prepare: invalid workspace state')
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'remote')
-        return ok('https://github.com/owner/repo.git\n')
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
-      }
-      if (command === 'git' && args[0] === 'status') return ok('')
-      return ok()
+    const stub = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      prepareResult: failed('release-prepare: invalid workspace state'),
     })
     const opened = await openReleasePullRequest({
       root,
@@ -3640,262 +3795,14 @@ describe('release planning', () => {
       /release preparation failed: release-prepare: invalid workspace state/u,
     )
     expect(stub.calls.some((call) => call.args[0] === 'push')).toBe(false)
-    expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'create')).toBe(
-      false,
-    )
-  })
-
-  it('stops for the owner when the merged set removes a capability', async () => {
-    const root = await tempRoot()
-    const gh = releaseStub({
-      merged: RELEASE_MERGED,
-      open: [],
-      proposal: '### Removed Capabilities\n\n- the old one\n',
-    })
-    const plan = await planRelease({ root, git: gh, gh, token: 'token', now: NOW })
-    expect(plan.action).toBe('stop')
-    expect(plan.major).toContain('alpha')
-  })
-
-  function archivedReleaseStub(input: { readonly proposal: string; readonly delta: string }): Stub {
-    return new Stub((command, args) => {
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(
-          JSON.stringify(
-            args.includes('merged')
-              ? RELEASE_MERGED
-              : [{ number: 45, headRefName: 'automation/release/1.2.3' }],
-          ),
-        )
-      }
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        if (path === 'openspec/changes/archive') {
-          return ok('openspec/changes/archive/2026-11-24-alpha/proposal.md\n')
-        }
-        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
-      }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json')) {
-        return ok('{"version":"1.2.3"}')
-      }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('/proposal.md')) {
-        return ok(input.proposal)
-      }
-      if (command === 'git' && args[0] === 'show' && args[1]?.includes('/specs/')) {
-        return ok(input.delta)
-      }
-      return ok()
-    })
-  }
-
-  it('classifies a merged change from its archive directory, not the active one', async () => {
-    const root = await tempRoot()
-    const gh = archivedReleaseStub({
-      proposal: '### New Capabilities\n\n- a new one\n',
-      delta: '## ADDED Requirements\n\n- the new requirement\n',
-    })
-    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
-    const plan = (await tool.execute({ action: 'release' }, EXEC)) as {
-      action: string
-      bump?: string
-      version?: string
-    }
-    expect(plan).toMatchObject({ action: 'update', bump: 'minor', version: '1.3.0' })
-  })
-
-  it('stops for a removed requirement detected in the archived delta', async () => {
-    const root = await tempRoot()
-    const gh = archivedReleaseStub({
-      proposal: 'A fix.\n',
-      delta: '## REMOVED Requirements\n\n- the old requirement\n',
-    })
-    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
-    const plan = (await tool.execute({ action: 'release' }, EXEC)) as {
-      action: string
-      major?: string
-    }
-    expect(plan.action).toBe('stop')
-    expect(plan.major).toContain('removed requirement')
-  })
-
-  it('reads the merged artifacts from the fetched target tree, never a stale ref', async () => {
-    const root = await tempRoot()
-    const FRESH = 'f5'.repeat(20)
-    const git = new Stub((command, args) => {
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
-      }
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${FRESH}\n`)
-      if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        const ref = args[3] ?? ''
-        if (path === 'openspec/changes/archive') {
-          return ref === FRESH
-            ? ok('openspec/changes/archive/2026-11-24-alpha/proposal.md\n')
-            : ok('')
-        }
-        if (path === 'openspec/changes/alpha') {
-          return ref === FRESH ? failed('stale ref only') : ok(`${path}/proposal.md\n`)
-        }
-        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
-      }
-      if (command === 'git' && args[0] === 'show') {
-        if (args[1]?.endsWith('package.json')) return ok('{"version":"1.2.3"}')
-        const ref = args[1]?.split(':')[0]
-        return ref === FRESH
-          ? ok('A fix.\n## REMOVED Requirements\n\n- the old requirement\n')
-          : ok('A fix.\n')
-      }
-      return ok()
-    })
-    const plan = await planRelease({ root, git, gh: git, token: 'token', now: NOW })
-    // A stale `origin/main` classified the merged change as a patch; the fetched
-    // tree carries the archived delta that removes a requirement.
-    expect(plan.action).toBe('stop')
-    expect(plan.major).toContain('removed requirement')
-    expect(git.calls.some((call) => call.args[0] === 'fetch' && call.args.includes('main'))).toBe(
-      true,
-    )
-  })
-
-  it('stops when the merged change artifacts cannot be enumerated', async () => {
-    const root = await tempRoot()
-    const git = new Stub((command, args) => {
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
-      }
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        if (path === 'openspec/changes/archive') return ok('')
-        return failed('the tree could not be listed')
-      }
-      if (command === 'git' && args[0] === 'show') {
-        if (args[1]?.endsWith('package.json')) return ok('{"version":"1.2.3"}')
-        return ok('A fix.\n')
-      }
-      return ok()
-    })
-    const plan = await planRelease({ root, git, gh: git, token: 'token', now: NOW })
-    // A failed enumeration used to be read as "no artifact", which published a
-    // patch release; the class cannot be decided, so the release stops.
-    expect(plan.action).toBe('stop')
-  })
-
-  it('updates an existing release pull request in place for a patch-to-minor promotion and stops it when a newly discovered removal blocks release', async () => {
-    const root = await tempRoot()
-    await acquireRunLock(root, 'run-1')
-    await writeIdentity(root, {
-      appLogin: 'dsh-agent[bot]',
-      ownerLogin: 'owner',
-      monitorLogin: 'dsh-agent[bot]',
-    })
-    let proposal = '### New Capabilities\n\n- a new capability\n'
-    let title = ''
-    let body = ''
-    const stub = new Stub((command, args) => {
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(
-          JSON.stringify(
-            args.includes('merged')
-              ? RELEASE_MERGED
-              : [
-                  {
-                    number: 45,
-                    headRefName: 'automation/release/1.2.4',
-                    author: { login: 'app/dsh-agent' },
-                  },
-                ],
-          ),
-        )
-      }
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') {
-        title = args[args.indexOf('--title') + 1] ?? ''
-        body = args[args.indexOf('--body') + 1] ?? ''
-        return ok()
-      }
-      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
-        return ok(JSON.stringify({ number: 45, title, body, state: 'OPEN' }))
-      }
-      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
-        return ok('https://github.com/owner/repo.git\n')
-      }
-      if (command === 'git' && args[0] === 'fetch') return ok()
-      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
-        return ok('automation/release/1.2.4\n')
-      }
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'status') return ok('')
-      if (command === 'git' && args[0] === 'push') return ok()
-      if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
-      }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json') === true) {
-        return ok('{"version":"1.2.3"}')
-      }
-      if (command === 'git' && args[0] === 'show') return ok(proposal)
-      return ok()
-    })
-    const config = configAt(root)
-    const updated = await openReleasePullRequest({
-      root,
-      config,
-      version: '1.3.0',
-      body: 'Updated release batch',
-      git: stub,
-      gh: stub,
-      token: 'token',
-      runId: 'run-1',
-      now: NOW,
-      clock: CLOCK,
-    })
-    expect(updated).toMatchObject({ ok: true, number: 45 })
-    expect(
-      stub.calls.some(
-        (call) =>
-          call.args[0] === 'push' &&
-          call.args.some((arg) => arg === 'HEAD:refs/heads/automation/release/1.2.4'),
-      ),
-    ).toBe(true)
-    expect(title).toBe('Release v1.3.0')
-    expect(body).toBe('Updated release batch\n')
-    // A newly discovered removal blocks the update and leaves the open PR alone.
-    proposal = '### Removed Capabilities\n\n- removed\n'
-    title = 'Release v1.3.0'
-    body = 'Updated release batch\n'
-    const editsBefore = stub.calls.filter((call) => call.args[1] === 'edit').length
-    const blocked = await openReleasePullRequest({
-      root,
-      config,
-      version: '1.3.0',
-      body: 'Should not publish',
-      git: stub,
-      gh: stub,
-      token: 'token',
-      runId: 'run-1',
-      now: NOW,
-      clock: CLOCK,
-    })
-    expect(blocked.ok).toBe(false)
-    expect(blocked.reason).toMatch(/stop|removes a capability/u)
-    expect(stub.calls.filter((call) => call.args[1] === 'edit')).toHaveLength(editsBefore)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {
     const root = await tempRoot()
     await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
     await acquireRunLock(root, 'run-2')
-    const gh = releaseStub({
-      merged: RELEASE_MERGED,
-      open: [],
-      proposal: '### New Capabilities\n\n',
-    })
-    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
+    const tool = implementationTool(root, { git: stub, gh: stub, openspec: stub })
     const opened = (await tool.execute(
       { action: 'open-release', version: '1.2.4', body: 'The releases.', runId: 'run-1' },
       EXEC,
@@ -3903,7 +3810,7 @@ describe('release planning', () => {
     expect(opened.ok).toBe(false)
     expect(opened.reason).toContain('the checkout lock is foreign')
     expect(
-      gh.calls.some(
+      stub.calls.some(
         (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
       ),
     ).toBe(false)
@@ -4517,16 +4424,47 @@ describe('publication intent', () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
     await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
+    const base = 'b0'.repeat(20)
+    const head = SHA
     let pushes = 0
     let creates = 0
-    const gh = new Stub((command, args) => {
+    let prepared = false
+    let dirty = false
+    const stub = new Stub((command, args) => {
+      if (command === process.execPath) {
+        if ((args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-window.ts')) {
+          return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
+        }
+        if ((args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) {
+          if (!prepared) {
+            prepared = true
+            dirty = true
+          }
+          return ok()
+        }
+        return ok()
+      }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
         creates += 1
         return ok('https://github.com/owner/repo/pull/88\n')
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
+        return ok('[]')
       }
+      if (command === 'gh' && args[0] === 'release' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            {
+              tagName: 'v1.2.3',
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') return ok('[]')
+      if (command === 'gh') return ok('[]')
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
@@ -4534,25 +4472,46 @@ describe('publication intent', () => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/release/1.2.4\n')
       }
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      if (command === 'git' && args[0] === 'status') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return ok(`${head}\n`)
+      }
+      if (
+        command === 'git' &&
+        args[0] === 'rev-parse' &&
+        (args[1] ?? '').startsWith('refs/tags/')
+      ) {
+        return ok(`${base}\n`)
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${head}\n`)
+      if (command === 'git' && args[0] === 'merge-base') return ok()
+      if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
+      if (command === 'git' && args[0] === 'status') {
+        return ok(dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
+      }
+      if (command === 'git' && args[0] === 'add') return ok()
+      if (command === 'git' && args[0] === 'commit') {
+        dirty = false
+        return ok()
+      }
       if (command === 'git' && args[0] === 'push') {
         pushes += 1
         return ok()
       }
       if (command === 'git' && args[0] === 'ls-tree') {
-        const path = args.at(-1) ?? ''
-        if (path === 'openspec/changes/archive') return ok('')
-        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
+        return ok('')
       }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json')) {
-        return ok('{"version":"1.2.3"}')
+      if (command === 'git' && args[0] === 'show') {
+        if (args[1]?.endsWith('package.json')) {
+          return ok(JSON.stringify({ version: '1.2.3' }))
+        }
+        return failed('missing')
       }
-      if (command === 'git' && args[0] === 'show') return ok('A fix.\n')
+      if (command === 'git' && args[0] === 'log') return ok('')
+      if (command === 'git' && args[0] === 'diff') return ok('')
       if (command === 'git' && args[0] === 'grep') return failed()
       return ok()
     })
-    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const tool = implementationTool(root, { git: stub, gh: stub, openspec: stub })
     const release = (): Promise<unknown> =>
       tool.execute(
         { action: 'open-release', version: '1.2.4', body: 'The releases.', runId: 'run-1' },
@@ -4571,5 +4530,31 @@ describe('publication intent', () => {
     // The confirmed release pull request is not created again.
     expect(await release()).toMatchObject({ ok: true, number: 88 })
     expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })
+  })
+})
+
+describe('change worktree and lane handoff', () => {
+  it('resolves the dedicated implementation worktree per change', async () => {
+    const root = await tempRoot()
+    const changePath = join(dirname(root), `${basename(root)}-change-auth`)
+    const git = new Stub((_command, args) =>
+      args[0] === 'worktree' && args[1] === 'list'
+        ? ok(
+            `worktree ${root}\nbranch refs/heads/main\n\nworktree ${changePath}\nbranch refs/heads/automation/impl/auth\n\n`,
+          )
+        : ok(),
+    )
+    await expect(resolveChangeWorkspace({ root, change: 'auth', git })).resolves.toBe(changePath)
+    await expect(resolveChangeWorkspace({ root, change: 'other', git })).resolves.toBe(root)
+  })
+
+  it('writes dispatched lane identities into the shared workflows handoff', async () => {
+    const root = await dispatchedWorkspace('- [ ] 1.1 Task\n')
+    const handoff = JSON.parse(await readFile(laneHandoffFile(root, 'auth'), 'utf8')) as unknown
+    expect(handoff).toMatchObject({
+      version: 1,
+      change: 'auth',
+      lanes: [{ lane: 'auth#1' }],
+    })
   })
 })

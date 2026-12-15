@@ -329,8 +329,9 @@ issues into reviewable change pull requests and merged changes into batches. It 
 | [`@dsh-studio/plugin-backlog`](../packages/plugin-backlog) | `dsh-studio-backlog` | disabled      | [backlog-automation.md](backlog-automation.md) |
 
 The machine-local registry `.dsh/backlog.json` declares the four discovery jobs (triage,
-retrospective, exploratory, refactoring), the implementation job and exactly one monitor, each with
-its labels, caps and schedule. A bootstrap creates one Harness task per enabled job plus the monitor
+retrospective, exploratory, refactoring), the implementation job, the optional dependency-update and
+daily release jobs, and exactly one monitor, each with its labels, caps and schedule. A bootstrap
+creates one Harness task per enabled job plus the monitor
 inside one dedicated clean automation checkout and copies the registry there; the owner's main
 checkout is not written, and its `.dsh/backlog.json` stays the source the bootstrap reads. Every
 automation write is authored by the GitHub App whose private key lives in a profile secret, never in
@@ -348,6 +349,19 @@ routing marker, shared-change coordination, direct apply entry, one owner approv
 implementation head H1 that authorizes the verified archive-only H2 merge without a second
 approval, and release pull-request updates in place. The row remains disabled until explicit
 owner activation after #55 closes; installation creates no schedules.
+
+The optional daily `release` job ships **disabled** by default with id `release`, skill
+`backlog-release`, `cap: 1`, and the recurrence `DTSTART:20260101T061500Z` /
+`RRULE:FREQ=DAILY` (daily 06:15 UTC). The `backlog_release` Host tool provides read-only `plan`
+before activation plus guarded `prepare`, `publish`, and `status`; automated releases consume
+tracked `docs/release-notes/v<V>.md`, push only the validated release commit through the GitHub App
+after the complete local gate, and leave tags, Pages, GitHub Releases, and issue closeout to the
+existing CI workflow. Enabling it is an explicit owner act on one designated machine after #55 and
+the prerequisite backlog automation are verified; the plugin row stays disabled and installation
+creates no release task, and disabling the job is the kill switch for new initiation while
+reconciliation of an already accepted release continues. Recovery, the two-hour escalation, and
+rollback are documented in [backlog-automation.md](backlog-automation.md) and
+[releasing.md](releasing.md).
 
 ### Performance tuning
 
@@ -1347,8 +1361,21 @@ fills the composer with a repair request for that change, without submitting it:
 the plan to be finished, `AI spec review outdated` for the review to be refreshed, `AI spec review:
 N findings` for the findings to be fixed and the review re-run, `AI spec review failed` for the
 review to be retried, and `AI spec review not run` for it to be started (archive still needs that
-review). A passed review and the informational statuses stay plain facts. The row keeps one uniform
-gap between facts. The navigation row holds one text button per artifact
+review). A passed review and the informational statuses stay plain facts. After the whole-spec unit,
+the integration record reads `AI integration review passed`, `AI integration review not run`,
+`AI integration review outdated`, `AI integration review: N findings`, or
+`AI integration review failed`: passed carries the green success dot, not run and outdated the amber
+warning dot, and findings and failed the red error dot. The unit appears only while the change's task
+list is non-empty and fully checked and the workspace's `integration-review` definition is installed
+and owned; an open task, an empty plan, or a missing, foreign, or disabled definition omits it.
+Warning and error integration facts are buttons whose click fills the composer with a draft naming
+`integration-review` for the start, refresh, fix-findings-and-re-run, or retry request, without
+starting or submitting it; their tooltip names the action, and not run and outdated also state that
+archive needs the review. A passed integration review is not a button. While an integration review
+is live its unit keeps the existing `AI code review · N` name (or `Waiting for the AI reviewer` while
+waiting), replaces only that integration unit, and the settled integration fact returns when the
+live review ends. The row keeps one uniform gap between facts. The navigation row holds one text
+button per artifact
 the change carries (`proposal`, `design`, `specs N`, `tasks N`) beside both actions: `Apply` while the
 change is not complete and `Archive` once every task is done, with the inapplicable one disabled and
 its reason on the control. An active row states no commit fact — the change detail header carries it —
@@ -2014,3 +2041,9 @@ A failed Host replacement stays inactive until the next successful rebuild; the 
 does not print the failure itself, so watch the page, fix the error, and let the next rebuild recover it.
 A Client swap drops the plugin's React state. Interrupting the command stops its host and watcher trees;
 remove the profile with `Remove-Item ~/.dsh/profiles/dev` (or wherever `DSH_HOME` pointed).
+
+### Performance evidence round-four/five hardening
+
+- performance_evidence accepts optional structured confirmations keyed by measured candidate ids to supply investigation evidence fragments; the Host recomputes verified optimizations in confirmed/estimated modes and explicit D8 measurement gaps without accepting prebuilt candidates. Raw durations alone never trigger a gap, and exposure is the measured duration sum.
+- Performance research excludes Vitest runs with matching session origin (unknown-origin reports are skipped while exclusions exist) and fails closed when session hierarchy lookup fails. Repeat reviews match runId.
+- Performance freeze validates canonical title and label structure, stores label order, and publisher guards recheck window owner/lease before every external write. Ambiguous accepted creates and lost comments with incomplete author data remain pending instead of duplicating. Reconciliation checks full coverage across all work sources before partial remainders, requires distinguishing mechanism tokens and numeric token boundaries, and suppresses conflicting canonical PR criteria.

@@ -7,6 +7,7 @@ import { currentSpecDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { evaluateIntegrationReadiness } from '../src/host/integration-readiness.ts'
 import { writeMergeState } from '../src/host/merge-authorization.ts'
+import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from '../src/host/lane-handoff.ts'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../src/host/review-status.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
@@ -151,6 +152,42 @@ async function approvedChange(): Promise<{ root: string; approvalHead: string }>
 }
 
 describe('integration readiness', () => {
+  it('persists dispatched lane handoffs and requires a delivered included head', async () => {
+    const { root, approvalHead } = await approvedChange()
+    await recordLaneDispatch(root, 'auth', 'auth#1')
+    const dispatched = await readLaneHandoff(root, 'auth')
+    expect(dispatched).toEqual({ ok: true, deliveries: [{ lane: 'auth#1' }] })
+    if (!dispatched.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: dispatched.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead)
+    const delivered = await readLaneHandoff(root, 'auth')
+    expect(delivered).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: approvalHead }],
+    })
+    if (!delivered.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: delivered.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+    // A malformed handoff fails closed and is not silently replaced.
+    await write(root, '.dsh/workflows/lane-handoff/auth.json', '{ broken')
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+    await recordLaneDispatch(root, 'auth', 'auth#2')
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+  })
+
   it('accepts a fully approved assembled change', async () => {
     const { root } = await approvedChange()
     const readiness = await evaluateIntegrationReadiness({

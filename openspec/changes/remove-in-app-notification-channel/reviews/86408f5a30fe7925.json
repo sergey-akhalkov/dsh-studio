@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "remove-in-app-notification-channel",
+  "scope": "task",
+  "taskId": "86408f5a30fe7925",
+  "digest": "d6de68059dbb2ed330280e66f43d8a6e94e661a4139b25ffb99183ccd5a52d08",
+  "worktreeDigest": "21204c100e3aa85bae7950fad58be6db7bca139d263d534c4605999a9adf733c",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-14T21:07:54.444Z"
+}

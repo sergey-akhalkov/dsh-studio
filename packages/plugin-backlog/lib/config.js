@@ -8,13 +8,14 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
  */
 /** Repository-relative path of the registry document. */
 export const CONFIG_RELATIVE_PATH = join('.dsh', 'backlog.json');
-/** The five job kinds; a monitor is one registry entry of its own kind. */
+/** The six job kinds; a monitor is one registry entry of its own kind. */
 export const JOB_KINDS = [
     'proposal',
     'discovery',
     'implementation',
     'dependency-update',
     'monitor',
+    'release',
 ];
 /** Default labels; a file may override any of them. */
 export const DEFAULT_LABELS = {
@@ -116,9 +117,75 @@ export const DEFAULT_JOBS = [
         rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY',
         cap: 1,
     },
+    {
+        id: 'release',
+        kind: 'release',
+        skill: 'backlog-release',
+        enabled: false,
+        rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
 ];
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/u;
 const REPOSITORY = /^[^/\s]+\/[^/\s]+$/u;
+/** One parser for the performance schedule, used before config copy and before schedule sync. */
+export function parsePerformanceRrule(rrule) {
+    const lines = rrule
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line !== '');
+    if (lines.length !== 2)
+        return undefined;
+    const start = lines.find((line) => line.startsWith('DTSTART:'));
+    const rule = lines.find((line) => line.startsWith('RRULE:'));
+    if (start === undefined || rule === undefined)
+        return undefined;
+    const match = /^DTSTART:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/u.exec(start);
+    if (match === null)
+        return undefined;
+    const params = new Map();
+    for (const part of rule.slice('RRULE:'.length).split(';')) {
+        const separator = part.indexOf('=');
+        if (separator <= 0)
+            return undefined;
+        const key = part.slice(0, separator).toUpperCase();
+        const value = part.slice(separator + 1).toUpperCase();
+        if (params.has(key))
+            return undefined;
+        params.set(key, value);
+    }
+    if (params.get('FREQ') !== 'DAILY')
+        return undefined;
+    if ([...params.keys()].some((key) => key !== 'FREQ' && key !== 'INTERVAL'))
+        return undefined;
+    const intervalText = params.get('INTERVAL') ?? '1';
+    if (!/^[1-9]\d{0,2}$/u.test(intervalText))
+        return undefined;
+    const interval = Number(intervalText);
+    if (!Number.isSafeInteger(interval) || interval < 1)
+        return undefined;
+    const [, year, month, day, hour, minute, second] = match;
+    if (year === undefined ||
+        month === undefined ||
+        day === undefined ||
+        hour === undefined ||
+        minute === undefined ||
+        second === undefined) {
+        return undefined;
+    }
+    const first = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+    const date = new Date(first);
+    if (!Number.isFinite(first) ||
+        date.getUTCFullYear() !== Number(year) ||
+        date.getUTCMonth() !== Number(month) - 1 ||
+        date.getUTCDate() !== Number(day) ||
+        date.getUTCHours() !== Number(hour) ||
+        date.getUTCMinutes() !== Number(minute) ||
+        date.getUTCSeconds() !== Number(second)) {
+        return undefined;
+    }
+    return { first, intervalMs: 24 * 60 * 60 * 1000 * interval };
+}
 const RRULE_START = /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:\d{8}T\d{6}Z?$/u;
 const RRULE_RULE = /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u;
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u;
@@ -211,22 +278,9 @@ function validateJob(job) {
         fail(`"${key}.cap" must be an integer between 1 and 100`);
     }
     const rrule = validateRrule(job.rrule, `${key}.rrule`);
-    if (job.id === 'performance-tuning' || job.id === 'tokenomics') {
-        const lines = rrule.split('\n');
-        const rule = lines[1] ?? '';
-        const params = new Map();
-        for (const part of rule.replace(/^RRULE:/u, '').split(';')) {
-            const index = part.indexOf('=');
-            if (index <= 0)
-                fail(`"${key}.rrule" has an invalid RRULE parameter`);
-            params.set(part.slice(0, index).toUpperCase(), part.slice(index + 1).toUpperCase());
-        }
-        const interval = params.get('INTERVAL') ?? '1';
-        if (params.get('FREQ') !== 'DAILY' ||
-            [...params.keys()].some((name) => name !== 'FREQ' && name !== 'INTERVAL') ||
-            !/^[1-9]\d{0,2}$/u.test(interval)) {
-            fail(`"${key}.rrule" supports only FREQ=DAILY with an optional positive INTERVAL; set DTSTART and RRULE:FREQ=DAILY;INTERVAL=N before syncing the performance job`);
-        }
+    if ((job.id === 'performance-tuning' || job.id === 'tokenomics') &&
+        parsePerformanceRrule(rrule) === undefined) {
+        fail(`"${key}.rrule" supports only one UTC DTSTART:...Z line and RRULE:FREQ=DAILY with at most one optional positive INTERVAL; fix it before copying or syncing the ${job.id} job`);
     }
     return {
         id: job.id,

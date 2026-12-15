@@ -1071,6 +1071,100 @@ describe('review scheduler', () => {
   })
 })
 
+describe('publication confirmation and transaction barrier', () => {
+  it('does not stamp verdictAt or settledAt when the local verdict write fails', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const persisted: WorkflowRun[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = requestFor(root, digest, {
+      writeLocal: async () => ({ ok: false, error: 'injected local verdict write failure' }),
+    })
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await waitFor(async () => statuses.length === 1)
+      const phases = persisted.at(-1)?.steps[0]?.phases
+      expect(phases?.verdictAt).toBeUndefined()
+      expect(phases?.settledAt).toBeUndefined()
+      expect(statuses[0]).not.toHaveProperty('recordPath')
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('marks a failed publication transaction busy until its temporary approval is rolled back', async () => {
+    const { root } = await reviewWorkspace()
+    const persisted: WorkflowRun[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    let enteredLocal: (() => void) | undefined
+    const localEntered = new Promise<void>((resolve) => {
+      enteredLocal = resolve
+    })
+    let releaseLocal: (() => void) | undefined
+    const localGate = new Promise<void>((resolve) => {
+      releaseLocal = resolve
+    })
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = taskRequestFor(root, 'a'.repeat(64), {
+      writeLocal: async () => {
+        enteredLocal?.()
+        await localGate
+        return { ok: false, error: 'injected local verdict write failure' }
+      },
+    })
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'task-review',
+        change: 'auth',
+        taskId: TASK_ID,
+        digest: reviewDigest({ scope: 'task', specDigest: 'a'.repeat(64) }),
+      })
+      await localEntered
+      // The portable approval is on disk, but the publication is still in its
+      // critical section; completion must wait for the transaction outcome.
+      const approval = join(root, portableApprovalPath('auth', TASK_ID))
+      expect(existsSync(approval)).toBe(true)
+      expect(scheduler.publicationsBusy(root)).toBe(true)
+      const settledSignal = scheduler.whenPublicationsSettled(root).then(() => 'settled')
+      releaseLocal?.()
+      await waitFor(async () => statuses.length === 1)
+      await expect(settledSignal).resolves.toBe('settled')
+      expect(scheduler.publicationsBusy(root)).toBe(false)
+      expect(existsSync(approval)).toBe(false)
+      const phases = persisted.at(-1)?.steps[0]?.phases
+      expect(phases?.verdictAt).toBeUndefined()
+      expect(phases?.settledAt).toBeUndefined()
+    } finally {
+      releaseLocal?.()
+      scheduler.dispose()
+    }
+  })
+})
+
 it('retries a transient review start before settling', async () => {
   const { root, digest } = await reviewWorkspace()
   const def = definition()
