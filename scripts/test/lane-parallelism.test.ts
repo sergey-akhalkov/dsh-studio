@@ -82,7 +82,7 @@ function text(harness: CheckpointHarness): string {
 
 /** A real lane plan for the workflows plan gate. */
 async function laneWorkspace(markdown: string): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'lane-parallelism-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-parallelism-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
@@ -388,7 +388,7 @@ describe('session-1950ab52 replay', () => {
   })
 
   it('retains aged live and pending reservations until confirmed termination', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'lane-aged-'))
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-aged-')))
     cleanups.push(async () => {
       await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
     })
@@ -455,7 +455,7 @@ describe('session-1950ab52 replay', () => {
   })
 
   it('prints a checkpoint commit that succeeds in a clean repository', async () => {
-    const parent = await mkdtemp(join(tmpdir(), 'lane-clean-'))
+    const parent = await realpath(await mkdtemp(join(tmpdir(), 'lane-clean-')))
     cleanups.push(async () => {
       await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
     })
@@ -562,7 +562,7 @@ describe('session-1950ab52 replay', () => {
 })
 
 it('does not reclaim a live lock just because it is old', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-lock-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-lock-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -586,7 +586,7 @@ it('does not reclaim a live lock just because it is old', async () => {
 })
 
 it('denies a reservation whose timestamp cannot be verified', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-stamp-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-stamp-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -612,7 +612,7 @@ it('denies a reservation whose timestamp cannot be verified', async () => {
 })
 
 it('rejects a linked checkout nested inside the lead tree', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-nested-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-nested-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -635,7 +635,7 @@ it('rejects a linked checkout nested inside the lead tree', async () => {
 })
 
 it('recovers a lock interrupted before its owner was published', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-interrupted-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-interrupted-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -654,7 +654,7 @@ it('recovers a lock interrupted before its owner was published', async () => {
 })
 
 it('accepts a version-1 reservation and releases it', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-v1-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-v1-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -691,7 +691,7 @@ it('accepts a version-1 reservation and releases it', async () => {
 })
 
 it('serializes two stale-lock reclaimers into one reservation', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-reclaim-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-reclaim-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -718,7 +718,7 @@ it('serializes two stale-lock reclaimers into one reservation', async () => {
 })
 
 it('scopes reservation ownership by session and call id', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-session-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-session-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -752,7 +752,7 @@ it('scopes reservation ownership by session and call id', async () => {
 })
 
 it('arbitrates one canonical root across separate lead checkouts', async () => {
-  const parent = await mkdtemp(join(tmpdir(), 'lane-shared-root-'))
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'lane-shared-root-')))
   cleanups.push(async () => {
     await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -785,7 +785,7 @@ it('arbitrates one canonical root across separate lead checkouts', async () => {
   expect(second.ok).toBe(false)
 })
 it('removes a lock whose owner could not be published and retries', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-owner-write-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-owner-write-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -807,7 +807,7 @@ it('removes a lock whose owner could not be published and retries', async () => 
   await wfReleaseLaneRoot(root, input.callId, input.session)
 })
 it('migrates a live workspace reservation into the shared store', async () => {
-  const parent = await mkdtemp(join(tmpdir(), 'lane-migrate-'))
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'lane-migrate-')))
   cleanups.push(async () => {
     await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -854,7 +854,7 @@ it('migrates a live workspace reservation into the shared store', async () => {
 })
 
 it('recovers from an abandoned reclaim claim', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-reclaim-claim-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-reclaim-claim-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -875,7 +875,7 @@ it('recovers from an abandoned reclaim claim', async () => {
   expect(result.ok).toBe(true)
 })
 it('does not release another session root when a call id is reused', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-session-release-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-session-release-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
@@ -893,7 +893,7 @@ it('does not release another session root when a call id is reused', async () =>
   await wfReleaseLaneRoot(root, 'shared-call', 'session-a')
 })
 it('does not steal a live lock whose directory is older than the stale interval', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'lane-live-lock-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-live-lock-')))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   })
