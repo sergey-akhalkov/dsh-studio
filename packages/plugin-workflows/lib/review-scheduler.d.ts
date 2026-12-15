@@ -127,6 +127,16 @@ export declare class ReviewScheduler {
     private readonly attemptApprovals;
     private readonly recordLocks;
     private readonly approvalLocks;
+    /** Approval publication/rollback transactions in flight per workspace. */
+    private readonly publicationTransactions;
+    private readonly publicationWaiters;
+    /** Whether an approval publication or its rollback is still in progress. */
+    publicationsBusy(workspace: string): boolean;
+    /** Whether a workspace still holds an approval awaiting rollback. */
+    hasPendingRollback(workspace: string): boolean;
+    /** Resolve once every in-flight publication/rollback for a workspace ends. */
+    whenPublicationsSettled(workspace: string): Promise<void>;
+    private beginPublication;
     /** Rollbacks held until the approval lock can confirm the destination. */
     private readonly pendingRestores;
     /** Workspaces whose persisted rollback registry was already reloaded. */

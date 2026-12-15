@@ -120,13 +120,22 @@ export async function repositoryRoot(
   runGit: GitRunner,
   signal?: AbortSignal,
 ): Promise<string> {
+  return (await repositoryRootStrict(cwd, runGit, signal)) ?? cwd
+}
+
+/** The repository root, or undefined when Git cannot prove it. */
+export async function repositoryRootStrict(
+  cwd: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   try {
     const raw = (await runGit(['rev-parse', '--show-toplevel'], cwd, signal))
       .toString('utf8')
       .trim()
-    return raw === '' ? cwd : resolve(raw)
+    return raw === '' ? undefined : resolve(raw)
   } catch {
-    return cwd
+    return undefined
   }
 }
 

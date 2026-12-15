@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { specDigest } from './evidence.js'
-import { type GitRunner, repositoryRoot } from './git.js'
+import { type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
 
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
@@ -1075,7 +1075,8 @@ export async function createReviewSnapshot(
   }
   await sweepReviewSnapshots(cwd, runGit)
   const name = reviewSnapshotName(key)
-  const root = await repositoryRoot(cwd, runGit, signal)
+  const root = await repositoryRootStrict(cwd, runGit, signal)
+  if (root === undefined) return unavailable('repo-root')
   let relChange: string
   try {
     relChange = relative(await realpath(root), await realpath(change.dir))

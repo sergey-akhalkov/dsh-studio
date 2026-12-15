@@ -47,6 +47,16 @@ The existing Workflows read surface SHALL project each review step's measured ph
 - **WHEN** one run contains review steps for different review units
 - **THEN** each projected review uses only the timestamps, input mode, and fallback category belonging to its own step
 
+#### Scenario: Status follows the executing review step
+
+- **WHEN** one run has an earlier completed review step and a later open or blocked review step
+- **THEN** `workflows status` and the review surface report the executed step's mode, category, and measured intervals, both before and after a later restart
+
+#### Scenario: Different reviewed unit cannot borrow diagnostics
+
+- **WHEN** a review row or status refers to another task, section, covered set, definition, session, or change than the authenticated run's signed context
+- **THEN** that row supplies no mode, category, or durations from the mismatched run
+
 #### Scenario: Diagnostic fields remain bounded
 
 - **WHEN** the surface renders review-cycle diagnostics from a run whose underlying operations encountered errors
@@ -56,6 +66,12 @@ The existing Workflows read surface SHALL project each review step's measured ph
 
 - **WHEN** the owner opens or refreshes review-cycle details
 - **THEN** the existing read path returns the available values without starting a reviewer, advancing a run, writing an approval, steering an agent, or blocking a turn
+
+#### Scenario: Both signed read routes and status agree
+
+- **WHEN** the run detail route, live review feed route, and status read a signed review run for the requested session and workspace
+- **THEN** they expose the same verified mode, applicable category, and measured durations for the executing step
+- **AND** modifying the signed run removes those diagnostic values from both routes while valid review history remains readable with unknown intervals
 
 ## MODIFIED Requirements
 
