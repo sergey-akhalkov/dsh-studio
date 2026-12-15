@@ -6225,11 +6225,26 @@ describe('OpenSpec panel snapshot paint', () => {
       expect(shown().taskFiles?.[0]?.body).toContain('TWO-NEW')
       expect(textOf(ChangeView(view() as never))).toContain('TWO-NEW')
       expect(shown().completedTasks).toBe(1)
-      const observationUrl = fetchMock.mock.calls
-        .map(([url]) => String(url))
-        .find((url) => url.includes('observe='))
-      expect(observationUrl).toBeDefined()
-      expect(observationUrl).not.toContain('part=')
+      const savedUrls = fetchMock.mock.calls.map(([url]) => String(url))
+      const savedHeaderUrl = savedUrls.find(
+        (url) => url.includes('fast=1') && url.includes('observe='),
+      )
+      expect(savedHeaderUrl).toBeDefined()
+      const savedHeader = new URL(savedHeaderUrl as string, 'http://host')
+      expect(savedHeader.searchParams.get('fresh')).toBe('1')
+      const saveToken = savedHeader.searchParams.get('observe')
+      expect(saveToken).toContain('openspec/changes/add-auth/plan.md@v2')
+      const savedParts = new Map(
+        savedUrls
+          .map((url) => new URL(url, 'http://host'))
+          .filter((url) => url.searchParams.has('part') && url.searchParams.has('observe'))
+          .map((url) => [url.searchParams.get('part'), url] as const),
+      )
+      expect([...savedParts.keys()].sort()).toEqual(['bodies', 'commit', 'progress', 'tasks'])
+      for (const [, url] of savedParts) {
+        expect(url.searchParams.get('fresh')).toBe('1')
+        expect(url.searchParams.get('observe')).toBe(saveToken)
+      }
 
       // Releasing the shared active progress read updates the open detail and row.
       progress.resolve(
@@ -10916,7 +10931,7 @@ describe('spec-review regression fixes', () => {
       }
       const findingsReview = {
         spec: {
-          verdict: 'FINDINGS',
+          verdict: 'FINDINGS' as const,
           current: true,
           at: '2026-11-19T10:00:00.000Z',
           findings: 2,
@@ -10926,7 +10941,7 @@ describe('spec-review regression fixes', () => {
       }
       const passReview = {
         spec: {
-          verdict: 'PASS',
+          verdict: 'PASS' as const,
           current: true,
           at: '2026-11-19T10:05:00.000Z',
           findings: 0,
@@ -11445,6 +11460,7 @@ describe('section1 follow-up fixes', () => {
   it('reopens Archive for a removed row even when the removal keeps the row version', async () => {
     let rowCalls = 0
     let archiveCalls = 0
+    let previewCalls = 0
     const fetchMock = vi.fn(async (url: string) => {
       const target = String(url)
       if (target.includes('row=add-auth')) {
@@ -11461,13 +11477,14 @@ describe('section1 follow-up fixes', () => {
           counts: { archived: archiveCalls === 1 ? 1 : 3 },
           pending: [],
           workspace: 'w',
-          version: archiveCalls === 1 ? 0 : 1,
+          version: 1,
         })
       }
       if (target.includes('preview=1')) {
+        previewCalls += 1
         return response({
           changes: [],
-          archived: [],
+          archived: [ARCHIVED_ROW],
           counts: { archived: 3 },
           pending: [],
           preview: true,
@@ -11481,7 +11498,7 @@ describe('section1 follow-up fixes', () => {
         counts: { active: 1, archived: 0, capabilities: 0 },
         pending: ['archive'],
         workspace: 'w',
-        version: 0,
+        version: 1,
       })
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -11497,14 +11514,23 @@ describe('section1 follow-up fixes', () => {
     body.render()
     await settle()
     body.render()
+    await settle()
+    body.render()
     expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 1'])
+    expect(archiveCalls).toBe(1)
+    expect(previewCalls).toBe(0)
     const first = nodes(body.tree).find((node) => node.type === ChangeListObservation)
     if (first === undefined) throw new Error('observation missing')
     ;(first.props.refreshRow as (name: string) => void)('add-auth')
     await settle()
     body.render()
     await settle()
+    body.render()
+    await settle()
+    body.render()
     expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 1'])
+    expect(archiveCalls).toBe(1)
+    expect(previewCalls).toBe(0)
     const second = nodes(body.tree).find((node) => node.type === ChangeListObservation)
     if (second === undefined) throw new Error('observation missing')
     ;(second.props.refreshRow as (name: string) => void)('add-auth')
@@ -11515,6 +11541,7 @@ describe('section1 follow-up fixes', () => {
     await settle()
     body.render()
     expect(archiveCalls).toBe(2)
+    expect(previewCalls).toBe(1)
     expect(labels()).toEqual(['Changes 0', 'Specs 0', 'Archive 3'])
     body.destroy()
   })

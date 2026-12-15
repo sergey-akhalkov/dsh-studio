@@ -1529,8 +1529,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             return
           }
           if (next.specs.length === 0 && next.deltas === undefined) return
+          const currentDetail = base.current
+          if (currentDetail === undefined) return
           base.current = {
-            ...base.current,
+            ...currentDetail,
             ...(next.specs.length === 0 ? {} : { specs: next.specs }),
             ...(next.deltas === undefined ? {} : { deltas: next.deltas }),
             ...(next.modified === null ? {} : { modified: next.modified }),
@@ -1806,11 +1808,9 @@ export function ChangeListObservation(props: {
     const pending = batch.current
     batch.current = { names: new Set(), membership: false, versions: new Map() }
     const fresh = observationFreshness(
-      [...pending.versions.entries()].map(([address, [version, previous]]) => [
-        address,
-        version,
-        previous,
-      ]),
+      [...pending.versions.entries()].map(
+        ([address, [version, previous]]) => [address, version, previous] as const,
+      ),
     )
     if (pending.membership) {
       latest.current.reconcile(fresh)
@@ -1861,11 +1861,9 @@ export function DirectoryObservation(props: {
 }): ReactNode {
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
-      address,
-      version,
-      previous,
-    ])
+    const entries = [...dirty.current.entries()].map(
+      ([address, [version, previous]]) => [address, version, previous] as const,
+    )
     dirty.current.clear()
     props.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
@@ -2568,11 +2566,9 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   )
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
-      address,
-      version,
-      previous,
-    ])
+    const entries = [...dirty.current.entries()].map(
+      ([address, [version, previous]]) => [address, version, previous] as const,
+    )
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
@@ -2793,11 +2789,9 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
       read.state.value.workspace === workspaceOf(sessionId))
   const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : undefined
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
-      address,
-      version,
-      previous,
-    ])
+    const entries = [...dirty.current.entries()].map(
+      ([address, [version, previous]]) => [address, version, previous] as const,
+    )
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
