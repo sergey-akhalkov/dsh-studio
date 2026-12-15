@@ -280,6 +280,15 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
+    # Continuous execution is staged for rollout: the verified repository ceiling
+    # and assessment interval are present, but managed admission stays inactive
+    # while the capability probe and isolated acceptance evidence remain
+    # outstanding. Enable only after positive evidence; rollback disables this
+    # flag and keeps every other Workflows setting.
+    continuousExecution:
+      enabled: false
+      maxWriteLanes: 8
+      assessmentIntervalSeconds: 900
 
 # Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
 # A configuration patch replaces the whole object, so every key is restated.
