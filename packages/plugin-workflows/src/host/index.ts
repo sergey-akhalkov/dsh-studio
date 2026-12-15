@@ -12,6 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
 import { adoptChange } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js'
@@ -2520,7 +2521,9 @@ export function apply(
     const auth = storedAuth
     if (auth === undefined) return
     try {
-      const runs = await listAuthenticatedRuns(workspace, auth)
+      const listing = await listAuthenticatedRunsReporting(workspace, auth)
+      if (!listing.complete) return
+      const runs = listing.runs
       promptRunsByWorkspace.set(
         workspace,
         runs.filter(
@@ -3022,7 +3025,7 @@ export function apply(
     for (const candidate of candidates) {
       try {
         const generation = runGeneration(candidate.id)
-        await withRunLock(candidate.id, async () => {
+        await withRunLock(workspace, candidate.id, async () => {
           if (pluginDisposed || runGeneration(candidate.id) !== generation) return
           const current = await readAuthenticatedRun(workspace, candidate.id, auth)
           if (
@@ -3088,7 +3091,9 @@ export function apply(
     if (activeAtRequest === undefined || !activeAtRequest.has(change)) return
     let runs: WorkflowRun[]
     try {
-      runs = await listAuthenticatedRuns(workspace, auth)
+      const listing = await listAuthenticatedRunsReporting(workspace, auth)
+      if (!listing.complete) return
+      runs = listing.runs
     } catch {
       return
     }
@@ -3106,7 +3111,7 @@ export function apply(
       const coverage = coverageStepOf(definition)
       if (coverage === undefined) continue
       if (pending !== coverage.id && pending !== reviewStep.id) continue
-      await withRunLock(run.id, async () => {
+      await withRunLock(workspace, run.id, async () => {
         const generation = runGeneration(run.id)
         const current = await readAuthenticatedRun(workspace, run.id, auth)
         if (current === undefined) return
@@ -3655,6 +3660,7 @@ export function apply(
   const stableRuns = async (
     workspace: string,
     auth: HostAuth,
+    stopped?: () => boolean,
   ): Promise<
     {
       readonly runs: WorkflowRun[]
@@ -3677,14 +3683,18 @@ export function apply(
     // file must never pass as stable.
     let last: { readonly runs: WorkflowRun[]; readonly complete: boolean } | undefined
     for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (stopped?.() === true) break
       const epoch = runStoreRevision(workspace)
       let listing: Awaited<ReturnType<typeof listAuthenticatedRunsReporting>>
       try {
-        listing = await listAuthenticatedRunsReporting(workspace, auth)
+        listing = await listAuthenticatedRunsReporting(workspace, auth, {
+          ...(stopped === undefined ? {} : { stopped }),
+        })
       } catch {
         // A failed listing or stat is an incomplete read, not an empty store.
         continue
       }
+      if (stopped?.() === true) break
       last = listing
       if (listing.complete && runStoreRevision(workspace) === epoch) {
         return snapshot(listing.runs, true, listing.revision)
@@ -3711,18 +3721,24 @@ export function apply(
   const stableRunsCached = async (
     workspace: string,
     auth: HostAuth,
+    stopped?: () => boolean,
   ): Promise<Awaited<ReturnType<typeof stableRuns>>> => {
+    if (stopped?.() === true) return { runs: [], generations: new Map(), stable: false }
     const key = workspaceStoreKey(workspace)
     const cached = stableSnapshots.get(key)
     if (cached !== undefined) {
-      const proof = await readRunStoreProof(workspace).catch(() => undefined)
+      const proof = await readRunStoreProof(workspace, stopped).catch(() => undefined)
+      if (stopped?.() === true) return { runs: [], generations: new Map(), stable: false }
       if (proof?.complete === true && proof.revision === cached.revision) return cached.value
       stableSnapshots.delete(key)
     }
     for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (stopped?.() === true) return { runs: [], generations: new Map(), stable: false }
       const revision = runStoreRevision(workspace)
       const probe = await runsDirectoryProbe(workspace)
-      const value = await stableRuns(workspace, auth)
+      if (stopped?.() === true) return { runs: [], generations: new Map(), stable: false }
+      const value = await stableRuns(workspace, auth, stopped)
+      if (stopped?.() === true) return { runs: [], generations: new Map(), stable: false }
       // A write by another process moves the directory probe. A read that
       // straddles such a change may mix two store states, so it is neither
       // returned nor stored under the newer marker: discard it and read again.
@@ -3736,7 +3752,7 @@ export function apply(
     }
     // The store kept moving across every attempt: report the read as unstable
     // so no caller gates on evidence a concurrent change may have superseded.
-    return { ...(await stableRuns(workspace, auth)), stable: false }
+    return { ...(await stableRuns(workspace, auth, stopped)), stable: false }
   }
   /** The last turn whose user message was classified, one classification per turn. */
   const intentTurns = new Map<string, number>()
@@ -3879,7 +3895,7 @@ export function apply(
     // had already saved for other changes.
     await ensureDueLoaded(workspace)
     const trace = phaseTrace(input.session)
-    const seed = (): Promise<void> => seedTriggerIdentities(workspace, input.session)
+    const seed = (): Promise<void> => seedTriggerIdentities(workspace, input.session, stopped)
     try {
       // The seed runs whether or not a step trace is open; only its timing is
       // conditional, so a missing trace can never skip restoring identities.
@@ -3901,22 +3917,37 @@ export function apply(
         // A run start is suppressed and journaled if the key cannot load.
       }
     }
-    trace?.begin('shared-wait')
+    // Prepare verified run history outside the shared hold: only the final
+    // freshness/cancellation check and reservation belong under it.
+    let preparedKnown: Awaited<ReturnType<typeof stableRuns>> | undefined
+    if (storedAuth !== undefined && !stopped()) {
+      const preparedAuth = storedAuth
+      const prepareKnown = (): Promise<Awaited<ReturnType<typeof stableRuns>>> =>
+        stableRunsCached(workspace, preparedAuth, stopped)
+      try {
+        preparedKnown =
+          trace === undefined
+            ? await prepareKnown()
+            : await trace.measure('history-verification', prepareKnown)
+      } catch {
+        preparedKnown = undefined
+      }
+    }
+    if (stopped()) return
+    const recordWait = trace?.begin('shared-wait')
     const releaseAdmission = await acquireAdmission(workspace, {
       session: input.session,
       ...(input.turn === undefined ? {} : { turn: input.turn }),
     })
-    trace?.end('shared-wait')
+    if (recordWait !== undefined) trace?.end(recordWait)
     // A stop that lands while this event waits for shared access starts nothing.
     if (stopped()) {
-      releaseAdmission()
+      await releaseAdmission()
       return
     }
-    trace?.begin('shared-hold')
+    const recordHold = trace?.begin('shared-hold')
     try {
-      // The run history is read only when a trigger actually starts or resumes a
-      // run: reading every stored run before each step dominated the step start.
-      let stableKnownCache: Awaited<ReturnType<typeof stableRuns>> | undefined
+      let stableKnownCache: Awaited<ReturnType<typeof stableRuns>> | undefined = preparedKnown
       const stableKnownNow = async (): Promise<Awaited<ReturnType<typeof stableRuns>>> =>
         (stableKnownCache ??=
           storedAuth === undefined
@@ -3925,7 +3956,7 @@ export function apply(
                 generations: new Map<string, number>(),
                 stable: true,
               }
-            : await stableRunsCached(workspace, storedAuth))
+            : await stableRunsCached(workspace, storedAuth, stopped))
       let startedThisEvent = 0
       const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at)
       const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session)
@@ -4147,7 +4178,7 @@ export function apply(
               // resume. The full matcher decides: a foreign or ineligible run
               // must not lift the suppression and start a fresh local round.
               const auth = storedAuth
-              const runs = auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth)
+              const runs = auth === undefined ? [] : (await stableKnownNow()).runs
               const published = await publishedReviewRunId(
                 workspace,
                 definition,
@@ -4207,6 +4238,13 @@ export function apply(
               startRun: async (definition, matched, capture) => {
                 const stableKnown = await stableKnownNow()
                 const knownRuns = stableKnown.runs
+                if (!stableKnown.stable) {
+                  return {
+                    ok: false,
+                    reason:
+                      'the run history could not be read completely; no run was started; retry',
+                  }
+                }
                 const runLimitReached = storedAuth !== undefined && atRunLimit(workspace, knownRuns)
                 // A suppressed start would drop the turn's obligation, so an
                 // unverified listing still admits; capacity overshoot is the
@@ -4366,6 +4404,8 @@ export function apply(
                       explicit: false,
                       cancelled,
                       ...(deferReviewDispatch ? { deferred: REVIEW_START_DEFERRED_REASON } : {}),
+                      runs: knownRuns,
+                      historyComplete: stableKnown.stable,
                       dedupeKey: effectiveTriggerKey(
                         obligationDedupeKey(
                           definition.id,
@@ -4601,6 +4641,8 @@ export function apply(
                   activationStep: definition.steps[0],
                   context,
                   explicit: false,
+                  runs: knownRuns,
+                  historyComplete: stableKnown.stable,
                   ...(() => {
                     const target = explicitTargets.get(
                       `${definition.id}\0${String((context as { name?: unknown }).name ?? '')}`,
@@ -4767,8 +4809,8 @@ export function apply(
       })
       watchChanges(workspace)
     } finally {
-      trace?.end('shared-hold')
-      releaseAdmission()
+      if (recordHold !== undefined) trace?.end(recordHold)
+      await releaseAdmission()
     }
   }
 
@@ -4861,31 +4903,33 @@ export function apply(
    * journaled with its start only, so an interrupted step stays distinguishable
    * from a measured zero.
    */
-  const flushStepPhases = async (workspace: string, session: string): Promise<void> => {
+  const flushStepPhases = (workspace: string, session: string): void => {
     const open = stepTraces.get(session)
     if (open === undefined) return
     stepTraces.delete(session)
-    const { spans, dropped } = open.trace.snapshot()
-    if (spans.length === 0) return
-    const interrupted = open.trace.unfinished()
-    const summary = `step ${String(open.step)} ${interrupted ? 'interrupted' : 'measured'}`
-    const { record: bounded } = journal.record({
-      at: journal.time(),
-      session,
-      turn: open.turn,
-      step: open.step,
-      kind: 'agent/step-phases',
-      subject: interrupted ? 'interrupted' : 'complete',
-      summary,
-      bytes: Buffer.byteLength(summary, 'utf8'),
-      truncated: dropped,
-      phases: spans,
-    })
-    // Queued behind the session's own records so a surviving event of the step
-    // is never overtaken by its timing record.
+    // Snapshot only after the events already queued for this session have run,
+    // and keep the telemetry append outside the event queue so a slow journal
+    // write never delays the next step or reorders observed events.
     const previous = recordQueues.get(session) ?? Promise.resolve()
-    const write = previous
+    void previous
+      .catch(() => undefined)
       .then(async () => {
+        const { spans, dropped } = open.trace.snapshot()
+        if (spans.length === 0) return
+        const interrupted = open.trace.unfinished()
+        const summary = `step ${String(open.step)} ${interrupted ? 'interrupted' : 'measured'}`
+        const { record: bounded } = journal.record({
+          at: journal.time(),
+          session,
+          turn: open.turn,
+          step: open.step,
+          kind: 'agent/step-phases',
+          subject: interrupted ? 'interrupted' : 'complete',
+          summary,
+          bytes: Buffer.byteLength(summary, 'utf8'),
+          truncated: dropped,
+          phases: spans,
+        })
         const result = await journal.append(workspace, bounded)
         if (result.ok) {
           notifyJournalAppended(workspace, bounded, [])
@@ -4895,8 +4939,6 @@ export function apply(
         healthFor(workspace).recordError(result.error)
       })
       .catch(() => undefined)
-    recordQueues.set(session, write)
-    await write
   }
 
   const record = (
@@ -4910,25 +4952,41 @@ export function apply(
     batchClaims.begin(workspace, event.batch)
     // Observed to queued: the wait behind earlier events of the same session.
     const trace = phaseTrace(input.session)
-    trace?.begin('queue-wait')
+    const queueWait = trace?.begin('queue-wait')
     const previous = recordQueues.get(input.session) ?? Promise.resolve()
-    const stop = cancelled === undefined ? undefined : parkStop(input.session, input.turn)
-    const next = (
-      stop === undefined ? previous : Promise.race([previous, stop.woken]).then(() => undefined)
-    )
-      // A stopped turn starts no review: the queued evaluation re-checks the
-      // caller's signal before it can create a run. A deferred review dispatch
-      // still journals and reconciles due work; only the review start waits.
+    const stop =
+      cancelled === undefined
+        ? undefined
+        : cancelled()
+          ? { woken: Promise.resolve(), done: (): void => undefined }
+          : parkStop(input.session, input.turn)
+    // The chain always waits for its predecessor so surviving events stay in
+    // order; a stopped caller leaves early, and its abandoned slot is skipped
+    // when the predecessor finally clears.
+    const chain = previous
+      .catch(() => undefined)
       .then(async () => {
         stop?.done()
-        trace?.end('queue-wait')
-        if (cancelled?.() === true) return
-        await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery)
+        if (queueWait !== undefined) trace?.end(queueWait)
+        try {
+          if (cancelled?.() === true) return
+          await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery)
+        } catch (error) {
+          publishListenerError(workspace, error)
+        } finally {
+          batchClaims.finish(workspace, event.batch)
+        }
       })
-      .catch((error: unknown) => publishListenerError(workspace, error))
-      .finally(() => batchClaims.finish(workspace, event.batch))
-    recordQueues.set(input.session, next)
-    return next
+      .catch(() => undefined)
+    recordQueues.set(input.session, chain)
+    if (stop === undefined) return chain
+    // Early completion for the stopped caller; the queue chain keeps waiting.
+    return Promise.race([
+      chain,
+      stop.woken.then(() => {
+        if (queueWait !== undefined) trace?.end(queueWait)
+      }),
+    ])
   }
 
   // One change-tree watcher per workspace; it starts on the workspace's first
@@ -5040,17 +5098,22 @@ export function apply(
     ctx.on('agent/pre-step', async (payload, next) => {
       let workspace: string | undefined
       let trace: PhaseTrace | undefined
+      let beforeOperation: number | undefined
       /**
        * Delegate with the listener's own work paired on each side of `next()`.
        * Every exit path uses this, so a stop can never leave a start mark open.
        */
       const delegate = async (): ReturnType<typeof next> => {
-        trace?.end(listenerBeforePhase('agent/pre-step'))
-        trace?.begin(listenerAfterPhase('agent/pre-step'))
+        if (beforeOperation !== undefined) {
+          trace?.end(beforeOperation)
+          beforeOperation = undefined
+        }
+        const result = await next()
+        const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step'))
         try {
-          return await next()
+          return result
         } finally {
-          trace?.end(listenerAfterPhase('agent/pre-step'))
+          if (afterOperation !== undefined) trace?.end(afterOperation)
         }
       }
       try {
@@ -5075,7 +5138,7 @@ export function apply(
           // Close the previous step's pairs before this one starts measuring.
           await flushStepPhases(activeWorkspace, sessionId)
           trace = beginStepPhases(sessionId, payload.turn, payload.step)
-          trace.begin(listenerBeforePhase('agent/pre-step'))
+          beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
           turns.set(sessionId, payload.turn)
           recoveredTurns.delete(sessionId)
@@ -5117,6 +5180,7 @@ export function apply(
                 at: journal.time(),
                 session: String(session.id),
                 turn: payload.turn,
+                step: payload.step,
                 kind: 'agent/pre-step',
                 subject: origin,
                 summary,
@@ -5124,36 +5188,59 @@ export function apply(
                 truncated: false,
               },
               { kind: 'agent.turn-start', subject: origin },
+              () => payload.signal?.aborted === true,
             ),
           )
+          if (payload.signal?.aborted === true) return delegate()
           const text = lastUserText(payload.messages as readonly unknown[])
           if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
             intentTurns.set(sessionId, payload.turn)
             trace.begin('intent')
+            const intentAborted = (): boolean => payload.signal?.aborted === true
             const classification = classifyIntent(text)
             const definitions = await definitionsFor(activeWorkspace)
+            if (intentAborted()) {
+              trace.end('intent')
+              return delegate()
+            }
             const intentDefinitions = definitions.filter(
               (definition) => definition.trigger.kind === 'intent',
             )
             if (classification !== undefined && intentDefinitions.length > 0) {
               await recoverIfNeeded(activeWorkspace)
-              const intentAborted = (): boolean => payload.signal?.aborted === true
-              trace?.begin('shared-wait')
+              if (intentAborted()) {
+                trace.end('intent')
+                return delegate()
+              }
+              const intentAuth = storedAuth
+              let intentRuns: WorkflowRun[] = []
+              let intentComplete = true
+              if (intentAuth !== undefined) {
+                const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted)
+                intentRuns = [...snapshot.runs]
+                intentComplete = snapshot.stable
+              }
+              if (intentAborted()) {
+                trace.end('intent')
+                return delegate()
+              }
+              const intentWait = trace?.begin('shared-wait')
               const releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                 session: sessionId,
                 turn: payload.turn,
                 ...(payload.signal === undefined ? {} : { signal: payload.signal }),
               })
-              trace?.end('shared-wait')
-              trace?.begin('shared-hold')
+              if (intentWait !== undefined) trace?.end(intentWait)
+              if (intentAborted()) {
+                await releaseIntentAdmission()
+                trace.end('intent')
+                return delegate()
+              }
+              const intentHold = trace?.begin('shared-hold')
               try {
-                const intentAuth = storedAuth
-                const intentRuns =
-                  intentAuth === undefined
-                    ? []
-                    : await listAuthenticatedRuns(activeWorkspace, intentAuth)
                 const intentFull =
-                  intentAuth !== undefined && atRunLimit(activeWorkspace, intentRuns)
+                  !intentComplete ||
+                  (intentAuth !== undefined && atRunLimit(activeWorkspace, intentRuns))
                 let intentStarted = 0
                 const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
                 seen.set(sessionId, sessionSeen)
@@ -5181,7 +5268,15 @@ export function apply(
                     ) {
                       return {
                         ok: false,
-                        reason: `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+                        reason: !intentComplete
+                          ? 'the run history could not be read completely; no run was created'
+                          : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+                      }
+                    }
+                    if (!intentComplete) {
+                      return {
+                        ok: false,
+                        reason: 'the run history could not be read completely; no run was created',
                       }
                     }
                     reserveStart(activeWorkspace)
@@ -5275,8 +5370,8 @@ export function apply(
                   })),
                 )
               } finally {
-                trace?.end('shared-hold')
-                releaseIntentAdmission()
+                if (intentHold !== undefined) trace?.end(intentHold)
+                await releaseIntentAdmission()
               }
             }
             trace.end('intent')
@@ -6112,7 +6207,7 @@ export function apply(
       // Bind to the generation captured when the disposal event arrived; a run
       // resumed afterwards must not be interrupted by this delayed batch.
       if ((expectedGenerations.get(run.id) ?? 0) !== runGeneration(run.id)) continue
-      await withRunLock(run.id, async () => {
+      await withRunLock(workspace, run.id, async () => {
         if ((expectedGenerations.get(run.id) ?? 0) !== runGeneration(run.id)) return
         const current = await readAuthenticatedRun(workspace, run.id, auth)
         if (current === undefined) return
@@ -6202,48 +6297,40 @@ export function apply(
   }
   const atRunLimit = (workspace: string, runs: readonly WorkflowRun[]): boolean =>
     liveSlotCount(runs) + (reservedStarts.get(workspace) ?? 0) >= maxRuns
-  /** Serialize capacity read, admission, and persistence across sessions. */
-  const admissionTails = new Map<string, Promise<void>>()
   /**
-   * Enter the workspace's shared access. With a turn named, the wait ends at
-   * once when that turn stops: the reservation is released immediately so the
-   * successor proceeds, and the caller sees its own cancellation and starts
-   * nothing. The returned release is always safe to call, including twice.
+   * Enter the workspace's short cross-process shared access. The lock file is
+   * shared by every host process of the workspace; a stopped turn leaves the
+   * wait without acquiring it. The returned release is idempotent.
    */
   const acquireAdmission = async (
     workspace: string,
     stop?: { readonly session: string; readonly turn?: number; readonly signal?: AbortSignal },
-  ): Promise<() => void> => {
-    const previous = admissionTails.get(workspace) ?? Promise.resolve()
-    let release!: () => void
-    const hold = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    admissionTails.set(
-      workspace,
-      previous.then(() => hold),
-    )
-    if (
+  ): Promise<() => Promise<void>> => {
+    const stopped = (): boolean =>
       stop !== undefined &&
       (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)
-    ) {
-      // The turn already stopped: never park behind work that may still be slow.
-      release()
-      return release
+    const noop = async (): Promise<void> => undefined
+    if (stopped()) return noop
+    let releaseLock: (() => Promise<void>) | undefined
+    try {
+      releaseLock = await acquireFileLock(workspace, 'admission', {
+        ...(stop?.signal === undefined ? {} : { signal: stop.signal }),
+        stopped,
+      })
+    } catch (error) {
+      if (stopped() && error instanceof AdmissionLockError) return noop
+      throw error
     }
-    const parked = stop === undefined ? undefined : parkStop(stop.session, stop.turn, stop.signal)
-    if (parked === undefined) {
-      await previous
-      return release
+    if (stopped()) {
+      await releaseLock()
+      return noop
     }
-    await Promise.race([previous, parked.woken])
-    parked.done()
-    if (turnCancelled(stop?.session ?? '', stop?.turn) || stop?.signal?.aborted === true) {
-      // Leave the wait now; the successor's hold is not blocked by this one.
-      release()
-      return release
+    let released = false
+    return async (): Promise<void> => {
+      if (released) return
+      released = true
+      await releaseLock()
     }
-    return release
   }
   /** Dedupe keys whose triggering call has not finished starting its run yet. */
   const inFlightTriggers = new Set<string>()
@@ -6657,20 +6744,29 @@ export function apply(
   }
   /** Serialize lifecycle commits per run so a stale advance cannot win a race. */
   const runWriteLocks = new Map<string, Promise<void>>()
-  const withRunLock = async <T>(runId: string, action: () => Promise<T>): Promise<T> => {
-    const previous = runWriteLocks.get(runId) ?? Promise.resolve()
+  const withRunLock = async <T>(
+    workspace: string,
+    runId: string,
+    action: () => Promise<T>,
+  ): Promise<T> => {
+    const key = `${workspaceStoreKey(workspace)}\u0000${runId}`
+    const previous = runWriteLocks.get(key) ?? Promise.resolve()
     let release: () => void = () => undefined
     const current = new Promise<void>((resolve) => {
       release = resolve
     })
     const tail = previous.then(() => current)
-    runWriteLocks.set(runId, tail)
+    runWriteLocks.set(key, tail)
     await previous.catch(() => undefined)
+    const lockName = `run-${runId.replace(/[^A-Za-z0-9._-]+/gu, '_')}`
+    let releaseFile: (() => Promise<void>) | undefined
     try {
+      releaseFile = await acquireFileLock(workspace, lockName)
       return await action()
     } finally {
+      await releaseFile?.().catch(() => undefined)
       release()
-      if (runWriteLocks.get(runId) === tail) runWriteLocks.delete(runId)
+      if (runWriteLocks.get(key) === tail) runWriteLocks.delete(key)
     }
   }
   /** Write one run without a lock/expected check; commits use the guards below. */
@@ -6850,7 +6946,7 @@ export function apply(
     expectedUpdatedAt?: number,
     cancelled?: () => boolean,
   ): Promise<WorkflowRun> =>
-    withRunLock(run.id, () =>
+    withRunLock(workspace, run.id, () =>
       persistRunLocked(
         workspace,
         run,
@@ -6915,7 +7011,7 @@ export function apply(
     const auth = storedAuth
     if (auth === undefined) return
     try {
-      await withRunLock(runId, async () => {
+      await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
         const stamped = stampReviewPhase(
@@ -6941,7 +7037,7 @@ export function apply(
     const auth = storedAuth
     if (auth === undefined) return
     try {
-      await withRunLock(runId, async () => {
+      await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
         const next = resetReviewActivation(stored, stepId)
@@ -7271,6 +7367,15 @@ export function apply(
       stepId === undefined ? undefined : run.steps.find((step) => step.id === stepId)?.state
     return state === 'open' || state === 'blocked'
   }
+  /** A persisted reservation owned by another process must not be dispatched twice. */
+  const reviewStepReserved = (run: WorkflowRun, definition: Definition | undefined): boolean => {
+    const step = definition?.steps.find((entry) => entry.executor === 'review')
+    const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id)
+    return (
+      (stored?.state === 'open' || stored?.state === 'blocked') &&
+      (stored.phases?.requestedAt !== undefined || stored.phases?.admittedAt !== undefined)
+    )
+  }
   /**
    * A host reload kills a live reviewer and leaves its run interrupted with the
    * host-ended reason until some start path fires. The owner's first live event
@@ -7301,7 +7406,11 @@ export function apply(
     if (auth === undefined) return
     // Newest first: the round that carries the review is the newest resumable
     // one, matching the resume matcher's order.
-    const runs = (await listAuthenticatedRuns(workspace, auth).catch(() => [])).sort(
+    const adoptionListing = await listAuthenticatedRunsReporting(workspace, auth).catch(
+      () => undefined,
+    )
+    if (adoptionListing === undefined || !adoptionListing.complete) return
+    const runs = [...adoptionListing.runs].sort(
       (left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id),
     )
     if (runs.length === 0) return
@@ -7335,7 +7444,7 @@ export function apply(
         archivedChanges.has(changeName)
       ) {
         let settledOk = false
-        await withRunLock(run.id, async () => {
+        await withRunLock(workspace, run.id, async () => {
           // A stop during the lock wait must not write: the run stays as it is.
           if (aborted()) return
           const current = await readAuthenticatedRun(workspace, run.id, auth).catch(() => undefined)
@@ -7393,6 +7502,8 @@ export function apply(
           cancelled: () => signal?.aborted === true,
           targetId: run.id,
           adoption: true,
+          runs,
+          historyComplete: true,
           create: () => {
             throw new Error('a load-time adoption never creates a fresh run')
           },
@@ -7427,7 +7538,7 @@ export function apply(
       } catch (error) {
         publishListenerError(workspace, error)
       } finally {
-        release()
+        await release()
       }
     }
     // Mark the session scanned only after every candidate was considered: a
@@ -8240,7 +8351,7 @@ export function apply(
               definitions: definitionsByWorkspace.get(workspace) ?? [],
               listRuns: () => listAuthenticatedRuns(workspace, auth),
               readRun: (runId) => readAuthenticatedRun(workspace, runId, auth),
-              withRunLock: (runId, action) => withRunLock(runId, action),
+              withRunLock: (runId, action) => withRunLock(workspace, runId, action),
               writeRun: async (run, prior) => {
                 const published = await writeCommit(workspace, run, auth, aborted).catch(
                   () => false,
@@ -8969,13 +9080,20 @@ export function apply(
     context: Readonly<Record<string, unknown>> = {},
     dedupeKey?: string,
     cancelled?: () => boolean,
+    preparedHistory?: { readonly runs: readonly WorkflowRun[]; readonly complete: boolean },
   ): Promise<WorkflowRun> => {
     const entryGeneration = sessionGeneration(sessionId)
     // A review start is exempt from the generic open-run limit: the number of due
     // units is bounded by the plan, not by the run history, so it reads no full
     // listing for that check. That listing is the expensive part of admission.
     if (!isReviewDefinition(definition)) {
-      const runs = await listAuthenticatedRuns(workspace, auth)
+      if (preparedHistory?.complete === false) {
+        throw new Error(
+          'the run history could not be read completely, so no run was started; retry',
+        )
+      }
+      const runs =
+        preparedHistory?.runs ?? (await listAuthenticatedRunsReporting(workspace, auth)).runs
       if (atRunLimit(workspace, runs)) {
         throw new Error(
           `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
@@ -9022,7 +9140,7 @@ export function apply(
         : run
       // The initial write and its disposal rollback share the per-run lock
       // with resume/cancel, so a cancellation always wins or is seen here.
-      const committed = await withRunLock(run.id, async () => {
+      const committed = await withRunLock(workspace, run.id, async () => {
         await writeCommit(workspace, toWrite, auth, cancelled)
         // A disposal can finish listing runs before this new file appeared.
         if (
@@ -9054,11 +9172,33 @@ export function apply(
     context: Readonly<Record<string, unknown>> = {},
     dedupeKey?: string,
   ): Promise<WorkflowRun> => {
+    let preparedHistory:
+      | { readonly runs: readonly WorkflowRun[]; readonly complete: boolean }
+      | undefined
+    if (!isReviewDefinition(definition)) {
+      const snapshot = await stableRunsCached(workspace, auth).catch(() => undefined)
+      preparedHistory =
+        snapshot === undefined
+          ? { runs: [], complete: false }
+          : {
+              runs: [...snapshot.runs],
+              complete: snapshot.stable && snapshot.revision !== undefined,
+            }
+    }
     const release = await acquireAdmission(workspace)
     try {
-      return await startRunForUnlocked(workspace, sessionId, auth, definition, context, dedupeKey)
+      return await startRunForUnlocked(
+        workspace,
+        sessionId,
+        auth,
+        definition,
+        context,
+        dedupeKey,
+        undefined,
+        preparedHistory,
+      )
     } finally {
-      release()
+      await release()
     }
   }
 
@@ -9210,12 +9350,12 @@ export function apply(
     /** The caller's session: a resume marker alone covers only for its owner. */
     readonly session: string
     /** A history the caller prepared outside the hold and pinned to its revision. */
-    readonly runs?: readonly WorkflowRun[]
+    readonly runs: readonly WorkflowRun[]
   }): Promise<{ complete?: WorkflowRun; partial?: WorkflowRun }> => {
     const resumedHere = resumedReviewUnits.get(
       `${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`,
     )
-    const runs = input.runs ?? (await listAuthenticatedRuns(input.workspace, input.auth))
+    const runs = input.runs
     const live = runs.filter(
       (run) =>
         run.definition.id === input.definition.id &&
@@ -9224,6 +9364,7 @@ export function apply(
         reviewStepPending(run, input.definition) &&
         (reviewLive(run) ||
           reviewStarting.has(run.id) ||
+          reviewStepReserved(run, input.definition) ||
           (resumedHere === run.id && run.session === input.session)),
     )
     const sameUnit = (run: WorkflowRun): boolean =>
@@ -9325,7 +9466,9 @@ export function apply(
      */
     readonly deferred?: string
     /** The history prepared outside admission, pinned to the store revision. */
-    readonly runs?: readonly WorkflowRun[]
+    readonly runs: readonly WorkflowRun[]
+    /** False when that listing could not prove the whole store. */
+    readonly historyComplete?: boolean
     readonly create: (
       context: Readonly<Record<string, unknown>>,
       cancelled?: () => boolean,
@@ -9402,7 +9545,7 @@ export function apply(
         const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
         return published ? stamped : current
       }
-      return alreadyLocked ? stamp() : withRunLock(run.id, stamp)
+      return alreadyLocked ? stamp() : withRunLock(input.workspace, run.id, stamp)
     }
     /**
      * A stop that lands after the fresh run's rename must not leave a running
@@ -9410,7 +9553,7 @@ export function apply(
      * the trigger identities it accepted.
      */
     const withdrawFreshRun = async (run: WorkflowRun): Promise<void> => {
-      await withRunLock(run.id, async () => {
+      await withRunLock(input.workspace, run.id, async () => {
         const current = await readAuthenticatedRun(input.workspace, run.id, input.auth).catch(
           () => undefined,
         )
@@ -9574,12 +9717,13 @@ export function apply(
     const reviewKey = reviewKeyOfContext(step, input.context)
     if (reviewKey === undefined) return createFresh(input.context)
     const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined
-    let runs: WorkflowRun[]
-    try {
-      runs = await listAuthenticatedRuns(input.workspace, input.auth)
-    } catch {
-      return createFresh(input.context)
+    if (input.historyComplete === false) {
+      return {
+        kind: 'failed',
+        reason: 'the run history could not be read completely, so no review was started; retry',
+      }
     }
+    const runs: WorkflowRun[] = [...input.runs]
     const publication = await publishedReviewState(
       input.workspace,
       input.definition,
@@ -9617,7 +9761,7 @@ export function apply(
         ids,
         section: context.section !== undefined,
         session: input.sessionId,
-        ...(input.runs === undefined ? {} : { runs: input.runs }),
+        runs,
       })
       if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
       if (coverage.partial !== undefined) {
@@ -9645,7 +9789,7 @@ export function apply(
             reviewKeyOfContext(step, entry.context) === reviewKey,
         )
         if (recoveredTarget !== undefined) {
-          await withRunLock(recoveredTarget.id, async () => {
+          await withRunLock(input.workspace, recoveredTarget.id, async () => {
             if (stoppedNow()) {
               decision = { kind: 'stopped' }
               return
@@ -9699,7 +9843,7 @@ export function apply(
       return createReviewed(refreshed.context, refreshed.ids)
     }
 
-    await withRunLock(candidate.id, async () => {
+    await withRunLock(input.workspace, candidate.id, async () => {
       if (stoppedNow()) {
         decision = { kind: 'stopped' }
         return
@@ -9827,7 +9971,7 @@ export function apply(
         ids: refreshed.ids,
         section: refreshed.context.section !== undefined,
         session: input.sessionId,
-        ...(input.runs === undefined ? {} : { runs: input.runs }),
+        runs,
       })
       if (coverage.complete !== undefined) {
         decision = { kind: 'live', run: coverage.complete }
@@ -10054,6 +10198,7 @@ export function apply(
       ids: refreshed.ids,
       section: refreshed.context.section !== undefined,
       session: input.sessionId,
+      runs,
     })
     if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
     if (coverage.partial !== undefined) {
@@ -10067,10 +10212,15 @@ export function apply(
 
   const seeding = new Map<string, Promise<void>>()
   /** Restore persisted trigger identities after a reload; one shared read per session. */
-  const seedTriggerIdentities = (workspace: string, sessionId: string): Promise<void> => {
+  const seedTriggerIdentities = (
+    workspace: string,
+    sessionId: string,
+    stopped?: () => boolean,
+  ): Promise<void> => {
     const existing = seeding.get(sessionId)
     if (existing !== undefined) return existing
     const promise = (async () => {
+      if (stopped?.() === true) return
       let auth = storedAuth
       if (auth === undefined) {
         try {
@@ -10079,8 +10229,12 @@ export function apply(
           auth = undefined
         }
       }
+      if (stopped?.() === true) return
       if (auth === undefined) throw new Error('the host key is unavailable')
-      const runs = await listAuthenticatedRuns(workspace, auth)
+      const runs = await listAuthenticatedRunsReporting(workspace, auth, {
+        ...(stopped === undefined ? {} : { stopped }),
+      }).then((listing) => listing.runs)
+      if (stopped?.() === true) return
       const map = seen.get(sessionId) ?? new Map<string, number>()
       seen.set(sessionId, map)
       for (const run of runs) {
@@ -10198,7 +10352,7 @@ export function apply(
         if (!statusRead) await recoverIfNeeded(workspace)
         const trace = phaseTrace(sessionId)
         const seed = (): Promise<void> =>
-          seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
+          seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined)
         await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
@@ -10219,13 +10373,18 @@ export function apply(
         const prepareHistory = async (): Promise<{
           readonly runs: WorkflowRun[]
           readonly complete: boolean
+          readonly revision?: string
         }> => {
           if (auth === undefined) return { runs: [], complete: true }
-          const snapshot = await stableRunsCached(workspace, auth)
-          return { runs: [...snapshot.runs], complete: snapshot.stable }
+          const snapshot = await stableRunsCached(workspace, auth, cancelled)
+          return {
+            runs: [...snapshot.runs],
+            complete: snapshot.stable && snapshot.revision !== undefined,
+            ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+          }
         }
         let preparedHistory: Awaited<ReturnType<typeof prepareHistory>> | undefined
-        let preparedRevision = runStoreRevision(workspace)
+        let preparedRevision: string | undefined
         const couldAct = definitions.some(
           (definition) =>
             evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched,
@@ -10235,20 +10394,36 @@ export function apply(
             trace === undefined
               ? await prepareHistory()
               : await trace.measure('history-verification', prepareHistory)
-          preparedRevision = runStoreRevision(workspace)
+          preparedRevision = preparedHistory.revision
         }
         if (cancelled()) {
           // The turn stopped during preparation: no run is started for it, and
           // the gate stays closed so the stopped call runs no guarded work.
           return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
         }
-        trace?.begin('shared-wait')
+        if (couldAct && preparedHistory?.complete !== true) {
+          return {
+            kind: 'deny',
+            reason:
+              'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+          }
+        }
+        const firstWait = trace?.begin('shared-wait')
         let releaseAdmission = await acquireAdmission(workspace, {
           session: sessionId,
           ...(entryTurn === undefined ? {} : { turn: entryTurn }),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
-        trace?.end('shared-wait')
+        if (firstWait !== undefined) trace?.end(firstWait)
+        const revisionIsCurrent = async (): Promise<boolean> => {
+          if (preparedRevision === undefined) return true
+          try {
+            const proof = await readRunStoreProof(workspace, cancelled)
+            return proof.complete && proof.revision === preparedRevision
+          } catch {
+            return false
+          }
+        }
         // A prepared listing authorizes a reservation only at the revision it was
         // read at: when another admission wrote meanwhile, release access and
         // refresh outside the hold before checking coverage again.
@@ -10257,47 +10432,55 @@ export function apply(
           attempt < 2 && couldAct && preparedHistory !== undefined;
           attempt += 1
         ) {
-          if (runStoreRevision(workspace) === preparedRevision) break
-          releaseAdmission()
-          preparedHistory = await prepareHistory()
-          preparedRevision = runStoreRevision(workspace)
-          trace?.begin('shared-wait')
+          if (await revisionIsCurrent()) break
+          await releaseAdmission()
+          if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+          preparedHistory =
+            trace === undefined
+              ? await prepareHistory()
+              : await trace.measure('history-verification', prepareHistory)
+          preparedRevision = preparedHistory.revision
+          if (!preparedHistory.complete) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+            }
+          }
+          const refreshedWait = trace?.begin('shared-wait')
           releaseAdmission = await acquireAdmission(workspace, {
             session: sessionId,
             ...(entryTurn === undefined ? {} : { turn: entryTurn }),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
-          trace?.end('shared-wait')
+          if (refreshedWait !== undefined) trace?.end(refreshedWait)
+          if (cancelled()) {
+            await releaseAdmission()
+            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+          }
         }
-        if (
-          couldAct &&
-          preparedHistory !== undefined &&
-          runStoreRevision(workspace) !== preparedRevision
-        ) {
-          // The store keeps moving: verify under the hold rather than reserve
-          // from a listing another writer already superseded.
-          preparedHistory = undefined
+        if (couldAct && preparedHistory !== undefined && !(await revisionIsCurrent())) {
+          await releaseAdmission()
+          return {
+            kind: 'deny',
+            reason:
+              'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
+          }
         }
         if (cancelled()) {
-          releaseAdmission()
+          await releaseAdmission()
           return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
         }
-        trace?.begin('shared-hold')
+        const sharedHold = trace?.begin('shared-hold')
         try {
-          // The full run history is read only when a definition can actually act:
-          // most tool admissions never touch it. Its completeness is kept with
-          // it, so a partial listing is never read as an empty history.
+          // The prepared history carries its completeness; nothing re-reads the
+          // store while the shared hold is held.
           type KnownHistory = { readonly runs: WorkflowRun[]; readonly complete: boolean }
           let knownRunsCache: KnownHistory | undefined = preparedHistory
           const knownRuns = async (): Promise<KnownHistory> => {
             if (knownRunsCache !== undefined) return knownRunsCache
             const loaded: KnownHistory =
-              auth === undefined
-                ? { runs: [], complete: true }
-                : await listAuthenticatedRunsReporting(workspace, auth).then((listing) => ({
-                    runs: listing.runs,
-                    complete: listing.complete,
-                  }))
+              auth === undefined ? { runs: [], complete: true } : { runs: [], complete: false }
             knownRunsCache = loaded
             return loaded
           }
@@ -10443,13 +10626,14 @@ export function apply(
                         { name },
                         dedupeKey,
                         cancelled,
+                        history,
                       )
                       startedThisEvent += 1
                       return { runId: run.id }
                     },
                     resumeRun: async (runId) => {
                       const entryGeneration = sessionGenerationAtEntry
-                      const committed = await withRunLock(runId, async () => {
+                      const committed = await withRunLock(workspace, runId, async () => {
                         try {
                           const prior = await readAuthenticatedRun(workspace, runId, auth)
                           const result = await resumeRun(
@@ -10565,12 +10749,14 @@ export function apply(
                   context,
                   explicit: false,
                   cancelled,
+                  runs: (await knownRuns()).runs,
+                  historyComplete: (await knownRuns()).complete,
                   ...(reviewStartPending !== undefined &&
                   definition.steps.some((step) => step.executor === 'review')
                     ? { deferred: reviewStartPending }
                     : {}),
                   dedupeKey,
-                  create: (selection, createCancelled) =>
+                  create: async (selection, createCancelled) =>
                     startRunForUnlocked(
                       workspace,
                       sessionId,
@@ -10579,6 +10765,7 @@ export function apply(
                       selection,
                       dedupeKey,
                       createCancelled ?? cancelled,
+                      await knownRuns(),
                     ),
                 })
                 if (started.kind === 'started' || started.kind === 'live') {
@@ -10648,8 +10835,8 @@ export function apply(
             return { kind: 'deny', reason: capacityReason }
           }
         } finally {
-          trace?.end('shared-hold')
-          releaseAdmission()
+          if (sharedHold !== undefined) trace?.end(sharedHold)
+          await releaseAdmission()
         }
         if (command !== undefined) {
           const declaredWorkdir = shellWorkdirOf(exec)
@@ -12361,6 +12548,8 @@ export function apply(
                     explicit: true,
                     targetId: explicit.id,
                     signal: stopSignal,
+                    runs,
+                    historyComplete: true,
                     create: createRunFor(definition),
                   })
                   const outcome = await dispatchOutcome(started)
@@ -12438,6 +12627,8 @@ export function apply(
                       context,
                       explicit: false,
                       signal: stopSignal,
+                      runs,
+                      historyComplete: true,
                       create: createRunFor(taskReview),
                     })
                     const handled = await dispatchOutcome(outcome)
@@ -12473,6 +12664,8 @@ export function apply(
                           context: { name: change, taskId: task.id },
                           explicit: false,
                           signal: stopSignal,
+                          runs,
+                          historyComplete: true,
                           create: createRunFor(taskReview),
                         })
                         const subHandled = await dispatchOutcome(sub)
@@ -12513,7 +12706,7 @@ export function apply(
                 ordered.push(run)
               }
             } finally {
-              releaseAdmission()
+              await releaseAdmission()
             }
           } catch (error) {
             // A failed dispatch must not leave an admission hint behind.
@@ -13596,9 +13789,30 @@ export function apply(
         // keeps the freshness check, the selection refresh, the coverage decision
         // and the single reservation; a revision that moved meanwhile refreshes
         // the listing outside the hold first.
-        let preparedHistory: WorkflowRun[] | undefined
-        let preparedRevision = runStoreRevision(workspace)
+        let preparedHistory:
+          | {
+              readonly runs: WorkflowRun[]
+              readonly complete: boolean
+              readonly revision?: string
+            }
+          | undefined
         const stoppedReview = (): Error => new Error('the review start was stopped by the user')
+        const incompleteHistory = (): Error =>
+          new Error(
+            'the run history could not be read completely, so no review was started; retry the start',
+          )
+        const prepareHistory = async (): Promise<{
+          readonly runs: WorkflowRun[]
+          readonly complete: boolean
+          readonly revision?: string
+        }> => {
+          const snapshot = await stableRunsCached(workspace, auth, cancelled)
+          return {
+            runs: [...snapshot.runs],
+            complete: snapshot.stable && snapshot.revision !== undefined,
+            ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+          }
+        }
         const reviewWait =
           reviewStep === undefined
             ? undefined
@@ -13607,33 +13821,43 @@ export function apply(
                 ...(startTurn === undefined ? {} : { turn: startTurn }),
                 ...(entrySignal === undefined ? {} : { signal: entrySignal }),
               }
-        if (reviewStep !== undefined) {
-          preparedHistory = await listAuthenticatedRuns(workspace, auth)
-          preparedRevision = runStoreRevision(workspace)
-          if (cancelled()) throw stoppedReview()
-        }
+        preparedHistory = await prepareHistory()
+        if (cancelled()) throw stoppedReview()
+        if (!preparedHistory.complete) throw incompleteHistory()
         let release = await acquireAdmission(workspace, reviewWait)
-        if (reviewStep !== undefined && cancelled()) {
+        if (cancelled()) {
           // A turn that stopped while the queue waited starts nothing.
-          release()
+          await release()
           throw stoppedReview()
         }
-        for (let attempt = 0; attempt < 2 && reviewStep !== undefined; attempt += 1) {
-          if (runStoreRevision(workspace) === preparedRevision) break
-          release()
-          preparedHistory = await listAuthenticatedRuns(workspace, auth)
-          preparedRevision = runStoreRevision(workspace)
+        const revisionIsCurrent = async (): Promise<boolean> => {
+          const expected = preparedHistory?.revision
+          if (expected === undefined) return true
+          try {
+            const proof = await readRunStoreProof(workspace, cancelled)
+            return proof.complete && proof.revision === expected
+          } catch {
+            return false
+          }
+        }
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (await revisionIsCurrent()) break
+          await release()
           if (cancelled()) throw stoppedReview()
+          preparedHistory = await prepareHistory()
+          if (cancelled()) throw stoppedReview()
+          if (!preparedHistory.complete) throw incompleteHistory()
           release = await acquireAdmission(workspace, reviewWait)
-          if (reviewStep !== undefined && cancelled()) {
-            release()
+          if (cancelled()) {
+            await release()
             throw stoppedReview()
           }
         }
-        if (reviewStep !== undefined && runStoreRevision(workspace) !== preparedRevision) {
-          // The store kept moving: read under the hold rather than decide coverage
-          // from a listing another writer already superseded.
-          preparedHistory = undefined
+        if (!(await revisionIsCurrent())) {
+          await release()
+          throw new Error(
+            'the run history changed while it was being verified, so no review was started; retry the start',
+          )
         }
         try {
           if (reviewStep === undefined) {
@@ -13645,6 +13869,7 @@ export function apply(
               context,
               undefined,
               cancelled,
+              preparedHistory,
             )
             dispatchNow = true
           } else {
@@ -13678,10 +13903,8 @@ export function apply(
                   ? [values.taskId]
                   : []
             const wanted = idsOf(context)
-            // The listing prepared outside the hold, or a read here when it could
-            // not be pinned to the current revision.
-            const history = preparedHistory ?? (await listAuthenticatedRuns(workspace, auth))
-            preparedHistory = undefined
+            if (preparedHistory === undefined) throw incompleteHistory()
+            const history = preparedHistory.runs
             const live = history.filter((candidate) => {
               if (
                 candidate.definition.id !== definition.id ||
@@ -13697,7 +13920,13 @@ export function apply(
               if (step === undefined || (step.state !== 'open' && step.state !== 'blocked')) {
                 return false
               }
-              if (reviewLive(candidate) || reviewStarting.has(candidate.id)) return true
+              if (
+                reviewLive(candidate) ||
+                reviewStarting.has(candidate.id) ||
+                reviewStepReserved(candidate, definition)
+              ) {
+                return true
+              }
               const candidateKey = reviewKeyOfContext(reviewStep, candidate.context)
               return (
                 candidateKey !== undefined &&
@@ -13732,6 +13961,7 @@ export function apply(
                 pending === undefined &&
                 !reviewLive(complete) &&
                 !reviewStarting.has(complete.id) &&
+                !reviewStepReserved(complete, definition) &&
                 !cancelled()
               ) {
                 dispatchNow = true
@@ -13758,6 +13988,7 @@ export function apply(
                 cancelled,
                 ...(pending === undefined ? {} : { deferred: pending }),
                 runs: history,
+                historyComplete: true,
                 create: (selection, createCancelled) =>
                   startRunForUnlocked(
                     workspace,
@@ -13767,6 +13998,7 @@ export function apply(
                     selection,
                     undefined,
                     createCancelled ?? cancelled,
+                    preparedHistory,
                   ),
               })
               if (started.kind === 'started') {
@@ -13797,7 +14029,7 @@ export function apply(
           // run (fresh or resumed) before its reviewer is admitted.
           if (dispatchNow && reviewStep !== undefined) reviewStarting.set(run.id, run)
         } finally {
-          release()
+          await release()
         }
         if (!dispatchNow) {
           // A reused PASS already carried by this run can settle its pending
@@ -13838,7 +14070,7 @@ export function apply(
         const entryGeneration = sessionGenerationAtEntry
         // The transition is read, validated and committed inside the lock; a
         // disposal that lands while it waits makes the commit fail.
-        const committed = await withRunLock(runId, async () => {
+        const committed = await withRunLock(workspace, runId, async () => {
           try {
             const prior = await readAuthenticatedRun(workspace, runId, auth)
             const resumed = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false)
@@ -13856,7 +14088,7 @@ export function apply(
         // The transition is read, validated and committed inside the lock; a
         // delayed disposal either goes first (and the cancel reads it) or sees
         // the terminal cancellation and skips.
-        const committed = await withRunLock(runId, async () => {
+        const committed = await withRunLock(workspace, runId, async () => {
           try {
             const cancelled = await cancelRun(workspace, runId, auth, Date.now(), undefined, false)
             await writeCommit(workspace, cancelled, auth)
@@ -14143,7 +14375,7 @@ export function apply(
                 resume: async (runId) => {
                   await recoverIfNeeded(workspace)
                   const entryGeneration = sessionGeneration(sessionId)
-                  const committed = await withRunLock(runId, async () => {
+                  const committed = await withRunLock(workspace, runId, async () => {
                     try {
                       const prior = await readAuthenticatedRun(workspace, runId, auth)
                       const result = await resumeRun(

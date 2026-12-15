@@ -16035,6 +16035,18 @@ window.__ModuleLoader__.load({
     function durationMs(ms) {
       return ms < 1e3 ? `${String(Math.round(ms))} ms` : `${(ms / 1e3).toFixed(2)} s`;
     }
+    var REQUIRED_PHASES = [
+      "queue-wait",
+      "history-seeding",
+      "history-verification",
+      "shared-wait",
+      "shared-hold",
+      "intent",
+      "fingerprint",
+      "recorder",
+      "listener:agent/pre-step:before",
+      "listener:agent/pre-step:after"
+    ];
     function StepPreparation(props) {
       const { steps, t } = props;
       return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("section", { className: "dsh-wf-section", "data-section": "step-phases", children: [
@@ -16051,29 +16063,53 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
                 /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
               ] }),
-              step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("table", { className: "dsh-wf-table", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("tr", { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.phase") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.duration") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.boundary") })
-                ] }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("tbody", { children: step.phases.map((span, spanIndex) => {
-                  const duration = phaseDuration(span);
-                  return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
-                    "tr",
-                    {
-                      "data-phase": span.phase,
-                      "data-unmeasured": duration === void 0 ? "true" : "false",
-                      children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: span.phase }),
-                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: duration === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-muted", children: t("phases.notMeasured") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: durationMs(duration) }) }),
-                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { className: "dsh-wf-muted", children: phaseBoundary(span.phase, t) })
-                      ]
-                    },
-                    `${span.phase}:${String(spanIndex)}`
-                  );
-                }) })
-              ] })
+              step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : null,
+              (() => {
+                const byPhase = /* @__PURE__ */ new Map();
+                for (const span of step.phases) {
+                  const list = byPhase.get(span.phase) ?? [];
+                  list.push(span);
+                  byPhase.set(span.phase, list);
+                }
+                const names = [
+                  ...REQUIRED_PHASES,
+                  ...[...byPhase.keys()].filter(
+                    (phase) => !REQUIRED_PHASES.includes(phase)
+                  )
+                ];
+                const rows = [];
+                for (const phase of names) {
+                  const spans = byPhase.get(phase);
+                  if (spans === void 0 || spans.length === 0) {
+                    rows.push({ phase });
+                  } else {
+                    for (const span of spans) rows.push({ span, phase });
+                  }
+                }
+                return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("table", { className: "dsh-wf-table", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("tr", { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.phase") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.duration") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.boundary") })
+                  ] }) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("tbody", { children: rows.map((row, spanIndex) => {
+                    const duration = row.span === void 0 ? void 0 : phaseDuration(row.span);
+                    return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+                      "tr",
+                      {
+                        "data-phase": row.phase,
+                        "data-unmeasured": duration === void 0 ? "true" : "false",
+                        children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: row.phase }),
+                          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: duration === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-muted", children: t("phases.notMeasured") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: durationMs(duration) }) }),
+                          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { className: "dsh-wf-muted", children: phaseBoundary(row.phase, t) })
+                        ]
+                      },
+                      `${row.phase}:${String(spanIndex)}`
+                    );
+                  }) })
+                ] });
+              })()
             ]
           },
           `${String(step.at)}:${String(index2)}`

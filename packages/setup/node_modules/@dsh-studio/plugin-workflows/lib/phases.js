@@ -6,6 +6,62 @@
  */
 /** Spans one step record keeps; a later mark is counted, never summarized. */
 export const MAX_PHASE_SPANS = 32;
+/** Phase names the Workflows plugin journals and the surface documents. */
+export const PHASE_NAMES = [
+    'queue-wait',
+    'history-seeding',
+    'history-verification',
+    'shared-wait',
+    'shared-hold',
+    'intent',
+    'fingerprint',
+    'recorder',
+];
+/** The plugin-owned phases shown even when an older step recorded none. */
+export const MANDATORY_PHASES = [
+    ...PHASE_NAMES,
+    'listener:agent/pre-step:before',
+    'listener:agent/pre-step:after',
+];
+const LISTENER_PHASE = /^listener:[a-z0-9][a-z0-9./-]{0,79}:(?:before|after)$/u;
+const PHASE_NAME = /^[a-z0-9][a-z0-9./:_-]{0,79}$/u;
+/** Whether a phase name is one this surface documents or a bounded listener pair. */
+export function isKnownPhase(phase) {
+    return PHASE_NAMES.includes(phase) || LISTENER_PHASE.test(phase);
+}
+/**
+ * Keep only bounded, documented phase pairs. Unknown names, stray fields, and
+ * non-finite marks are dropped at the read boundary, never rendered.
+ */
+export function sanitizePhaseSpans(input) {
+    if (!Array.isArray(input))
+        return [];
+    const spans = [];
+    for (const raw of input) {
+        if (spans.length >= MAX_PHASE_SPANS)
+            break;
+        if (typeof raw !== 'object' || raw === null)
+            continue;
+        const value = raw;
+        if (typeof value.phase !== 'string' || !PHASE_NAME.test(value.phase))
+            continue;
+        if (!isKnownPhase(value.phase))
+            continue;
+        if (typeof value.start !== 'number' || !Number.isFinite(value.start) || value.start < 0) {
+            continue;
+        }
+        if (value.end !== undefined) {
+            if (typeof value.end !== 'number' || !Number.isFinite(value.end) || value.end < value.start) {
+                continue;
+            }
+            spans.push({ phase: value.phase, start: value.start, end: value.end });
+        }
+        else {
+            spans.push({ phase: value.phase, start: value.start });
+        }
+    }
+    return spans;
+}
 /** The phase a listener's own work before its delegation is recorded under. */
 export function listenerBeforePhase(event) {
     return `listener:${event}:before`;
@@ -22,37 +78,54 @@ export function listenerAfterPhase(event) {
 export class PhaseTrace {
     now;
     spans = [];
+    nextId = 1;
     dropped = 0;
     constructor(now) {
         this.now = now;
     }
-    /** Open one phase; the same name may be opened again after it closed. */
+    /**
+     * Open one phase and return its operation id. Closing by id pairs the exact
+     * operation even when two operations of one phase overlap.
+     */
     begin(phase) {
+        const id = this.nextId;
+        this.nextId += 1;
         if (this.spans.length >= MAX_PHASE_SPANS) {
             this.dropped += 1;
+            return id;
+        }
+        this.spans.push({ id, phase, start: this.now() });
+        return id;
+    }
+    /** Close one operation by id, or the newest unfinished span of a phase name. */
+    end(target) {
+        const at = this.now();
+        if (typeof target === 'number') {
+            const index = this.spans.findIndex((span) => span.id === target && span.end === undefined);
+            if (index === -1)
+                return;
+            const span = this.spans[index];
+            if (span === undefined)
+                return;
+            this.spans[index] = { id: span.id, phase: span.phase, start: span.start, end: at };
             return;
         }
-        this.spans.push({ phase, start: this.now() });
-    }
-    /** Close the newest unfinished span of one phase; an unopened name is ignored. */
-    end(phase) {
-        const at = this.now();
         for (let index = this.spans.length - 1; index >= 0; index -= 1) {
             const span = this.spans[index];
-            if (span === undefined || span.phase !== phase || span.end !== undefined)
+            if (span === undefined || span.phase !== target || span.end !== undefined)
                 continue;
-            this.spans[index] = { phase: span.phase, start: span.start, end: at };
+            this.spans[index] = { id: span.id, phase: span.phase, start: span.start, end: at };
             return;
         }
     }
     /** Pair one phase around work; a throwing or abandoned body still closes it. */
     async measure(phase, work) {
-        this.begin(phase);
+        const operation = this.begin(phase);
         try {
             return await work();
         }
         finally {
-            this.end(phase);
+            this.end(operation);
         }
     }
     /** A phase whose start has no end: the step was cut off before it finished. */
@@ -61,7 +134,14 @@ export class PhaseTrace {
     }
     /** The bounded pairs, plus whether a mark beyond the bound was dropped. */
     snapshot() {
-        return { spans: this.spans.map((span) => ({ ...span })), dropped: this.dropped > 0 };
+        return {
+            spans: this.spans.map((span) => ({
+                phase: span.phase,
+                start: span.start,
+                ...(span.end === undefined ? {} : { end: span.end }),
+            })),
+            dropped: this.dropped > 0,
+        };
     }
     /** How many pairs the trace holds, for the flush's own bound. */
     size() {

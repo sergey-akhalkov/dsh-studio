@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-15T02:11:46.306Z",
+  "repositoryRevision": "cb9326672c1452c8ddbb866eaf4223ac2a19a112",
+  "packageVersion": "7.0.0-rc2",
+  "workflowsBundle": {
+    "package": "@dsh-studio/plugin-workflows",
+    "version": "7.0.0-rc2",
+    "libSha256": "5359076c82dc2fce17607e86bf55510ceb05c5b2c09fe1a2e95586eb55f0a86b"
+  },
+  "dsh": {
+    "version": "unknown",
+    "compatible": false,
+    "source": "unavailable"
+  },
+  "procedure": "pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only",
+  "fixtures": {
+    "small": {
+      "runs": 12
+    },
+    "large": {
+      "runs": 1553
+    }
+  },
+  "intervals": {
+    "small": {
+      "runs": 12,
+      "history-verification-cold": {
+        "unit": "ms",
+        "count": 15,
+        "median": 22.486,
+        "p90": 26.002,
+        "p95": 38.388,
+        "max": 38.388,
+        "fullVerifications": 1
+      },
+      "history-verification-warm": {
+        "unit": "ms",
+        "count": 15,
+        "median": 3.056,
+        "p90": 4.543,
+        "p95": 18.187,
+        "max": 18.187,
+        "fullVerifications": 0
+      },
+      "store-revision-proof": {
+        "unit": "ms",
+        "count": 15,
+        "median": 1.909,
+        "p90": 2.345,
+        "p95": 2.727,
+        "max": 2.727
+      }
+    },
+    "large": {
+      "runs": 1553,
+      "history-verification-cold": {
+        "unit": "ms",
+        "count": 15,
+        "median": 1815.064,
+        "p90": 2739.539,
+        "p95": 3437.707,
+        "max": 3437.707,
+        "fullVerifications": 1
+      },
+      "history-verification-warm": {
+        "unit": "ms",
+        "count": 15,
+        "median": 76.85,
+        "p90": 88.833,
+        "p95": 108.013,
+        "max": 108.013,
+        "fullVerifications": 0
+      },
+      "store-revision-proof": {
+        "unit": "ms",
+        "count": 15,
+        "median": 42.914,
+        "p90": 57.161,
+        "p95": 71.278,
+        "max": 71.278
+      }
+    },
+    "open-click-to-frame": {
+      "status": "unavailable",
+      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+    },
+    "stop-click-to-frame": {
+      "status": "unavailable",
+      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+    },
+    "open-to-ready": {
+      "status": "unavailable",
+      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+    },
+    "turn-start-to-first-step": {
+      "status": "unavailable",
+      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+    },
+    "request-to-first-chunk": {
+      "status": "unavailable",
+      "reason": "external model latency has no provider probe in this repository; measured separately by the compatible DSH host"
+    }
+  }
+}

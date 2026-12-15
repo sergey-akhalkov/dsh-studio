@@ -39,8 +39,19 @@ describe('step preparation surface', () => {
       ],
     })
     const rows = phaseRows(rendered)
-    expect(rows.map((row) => row['data-phase'])).toEqual(['queue-wait', 'recorder', 'intent'])
-    expect(rows.map((row) => row['data-unmeasured'])).toEqual(['false', 'false', 'true'])
+    expect(rows.map((row) => row['data-phase'])).toEqual(
+      expect.arrayContaining(['queue-wait', 'recorder', 'intent']),
+    )
+    const byPhase = new Map(rows.map((row) => [String(row['data-phase']), row['data-unmeasured']]))
+    expect(['queue-wait', 'recorder', 'intent'].map((phase) => byPhase.get(phase))).toEqual([
+      'false',
+      'false',
+      'true',
+    ])
+    // Absent mandatory phases are rendered as unmeasured as well.
+    expect(
+      rows.find((row) => row['data-phase'] === 'history-verification')?.['data-unmeasured'],
+    ).toBe('true')
     const body = text(rendered)
     expect(body).toContain('0 ms')
     expect(body).toContain('320 ms')
@@ -68,6 +79,8 @@ describe('step preparation surface', () => {
       steps: [{ turn: 1, step: 2, at: 20, interrupted: false, phases: [] }],
     })
     expect(text(legacy)).toContain(EN['phases.legacy'] ?? '')
+    expect(text(legacy)).toContain('Not measured')
+    expect(phaseRows(legacy).length).toBeGreaterThan(0)
     // A journal with no phase record is the legacy sample of the whole surface.
     const empty = call(ui, 'StepPreparation', { t: english, steps: [] })
     expect(text(empty)).toContain(EN['phases.empty'] ?? '')
@@ -80,7 +93,7 @@ describe('step preparation surface', () => {
     ])
     const rendered = call(ui, 'StepPreparation', { t: english, steps })
     expect(text(rendered)).toContain('4 ms')
-    expect(phaseRows(rendered)).toHaveLength(1)
+    expect(phaseRows(rendered).some((row) => row['data-phase'] === 'queue-wait')).toBe(true)
     // The surface offers no control: a read-only section of the existing view.
     const interactive = elements(rendered).filter(
       (element) =>

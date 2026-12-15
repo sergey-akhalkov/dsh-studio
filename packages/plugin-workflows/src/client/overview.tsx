@@ -643,6 +643,20 @@ export function durationMs(ms: number): string {
   return ms < 1000 ? `${String(Math.round(ms))} ms` : `${(ms / 1000).toFixed(2)} s`
 }
 
+/** Phases the plugin can measure for every step; absent ones render "Not measured". */
+export const REQUIRED_PHASES = [
+  'queue-wait',
+  'history-seeding',
+  'history-verification',
+  'shared-wait',
+  'shared-hold',
+  'intent',
+  'fingerprint',
+  'recorder',
+  'listener:agent/pre-step:before',
+  'listener:agent/pre-step:after',
+] as const
+
 /**
  * The newest measured steps and their phase breakdown. Every row is a pair the
  * host journaled; an unpaired mark stays "Not measured", so a zero duration is
@@ -681,39 +695,63 @@ export function StepPreparation(props: {
               <p className="dsh-wf-muted" data-state="unmeasured">
                 {t('phases.legacy')}
               </p>
-            ) : (
-              <table className="dsh-wf-table">
-                <thead>
-                  <tr>
-                    <th>{t('phases.phase')}</th>
-                    <th>{t('phases.duration')}</th>
-                    <th>{t('phases.boundary')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {step.phases.map((span, spanIndex) => {
-                    const duration = phaseDuration(span)
-                    return (
-                      <tr
-                        key={`${span.phase}:${String(spanIndex)}`}
-                        data-phase={span.phase}
-                        data-unmeasured={duration === undefined ? 'true' : 'false'}
-                      >
-                        <td>{span.phase}</td>
-                        <td>
-                          {duration === undefined ? (
-                            <span className="dsh-wf-muted">{t('phases.notMeasured')}</span>
-                          ) : (
-                            <span className="dsh-wf-time">{durationMs(duration)}</span>
-                          )}
-                        </td>
-                        <td className="dsh-wf-muted">{phaseBoundary(span.phase, t)}</td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            )}
+            ) : null}
+            {(() => {
+              const byPhase = new Map<string, PhaseSpanView[]>()
+              for (const span of step.phases) {
+                const list = byPhase.get(span.phase) ?? []
+                list.push(span)
+                byPhase.set(span.phase, list)
+              }
+              const names = [
+                ...REQUIRED_PHASES,
+                ...[...byPhase.keys()].filter(
+                  (phase) => !(REQUIRED_PHASES as readonly string[]).includes(phase),
+                ),
+              ]
+              const rows: Array<{ readonly span?: PhaseSpanView; readonly phase: string }> = []
+              for (const phase of names) {
+                const spans = byPhase.get(phase)
+                if (spans === undefined || spans.length === 0) {
+                  rows.push({ phase })
+                } else {
+                  for (const span of spans) rows.push({ span, phase })
+                }
+              }
+              return (
+                <table className="dsh-wf-table">
+                  <thead>
+                    <tr>
+                      <th>{t('phases.phase')}</th>
+                      <th>{t('phases.duration')}</th>
+                      <th>{t('phases.boundary')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row, spanIndex) => {
+                      const duration = row.span === undefined ? undefined : phaseDuration(row.span)
+                      return (
+                        <tr
+                          key={`${row.phase}:${String(spanIndex)}`}
+                          data-phase={row.phase}
+                          data-unmeasured={duration === undefined ? 'true' : 'false'}
+                        >
+                          <td>{row.phase}</td>
+                          <td>
+                            {duration === undefined ? (
+                              <span className="dsh-wf-muted">{t('phases.notMeasured')}</span>
+                            ) : (
+                              <span className="dsh-wf-time">{durationMs(duration)}</span>
+                            )}
+                          </td>
+                          <td className="dsh-wf-muted">{phaseBoundary(row.phase, t)}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              )
+            })()}
           </div>
         ))
       )}

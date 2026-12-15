@@ -93,4 +93,34 @@ describe('implementationFingerprint', () => {
     expect(after).toBeDefined()
     expect(after).not.toBe(before)
   })
+
+  it('propagates an aborted git status or ls-tree instead of returning a fallback identity', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'workflows-fingerprint-abort-'))
+    roots.push(root)
+    const abort = (): Error => {
+      const error = new Error('aborted')
+      error.name = 'AbortError'
+      return error
+    }
+    const statusAbort = new AbortController()
+    statusAbort.abort()
+    const failingStatus = async (args: readonly string[], _cwd: string, signal?: AbortSignal) => {
+      if (args[0] === 'status') throw abort()
+      if (signal?.aborted === true) throw abort()
+      return Buffer.from(`${root}\n`)
+    }
+    await expect(
+      implementationFingerprint(root, failingStatus, statusAbort.signal),
+    ).rejects.toThrow(/aborted/u)
+    const treeAbort = new AbortController()
+    treeAbort.abort()
+    const failingTree = async (args: readonly string[]) => {
+      if (args[0] === 'ls-tree') throw abort()
+      if (args[0] === 'status') return Buffer.from('')
+      return Buffer.from(`${root}\n`)
+    }
+    await expect(implementationFingerprint(root, failingTree, treeAbort.signal)).rejects.toThrow(
+      /aborted/u,
+    )
+  })
 })

@@ -27,6 +27,18 @@ export class GitError extends Error {
   }
 }
 
+/** A cancelled signal must reject, never read as an unreadable/absent git result. */
+function rethrowIfAborted(error: unknown, signal?: AbortSignal): void {
+  const code = (error as { code?: unknown } | undefined)?.code
+  if (
+    signal?.aborted === true ||
+    (error instanceof Error && error.name === 'AbortError') ||
+    code === 'ABORT_ERR'
+  ) {
+    throw error
+  }
+}
+
 /** The production runner: spawn git with the fixed argument list. */
 export function defaultGit(
   args: readonly string[],
@@ -125,7 +137,8 @@ export async function repositoryRoot(
       .toString('utf8')
       .trim()
     return raw === '' ? cwd : resolve(raw)
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return cwd
   }
 }
@@ -153,7 +166,8 @@ async function committedImplementationState(
   let raw: Buffer
   try {
     raw = await runGit(['ls-tree', '-r', '-z', '--full-tree', 'HEAD'], root, signal)
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return undefined
   }
   const entries: string[] = []
@@ -184,7 +198,8 @@ export async function implementationFingerprint(
   let status: Buffer
   try {
     status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal)
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return undefined
   }
   const entries = parseStatus(status).filter((entry) => isImplementationPath(entry.path))
@@ -221,7 +236,8 @@ export async function worktreeDigest(
   let status: Buffer
   try {
     status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal)
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return undefined
   }
   const entries = parseStatus(status)
@@ -241,12 +257,14 @@ export async function worktreeDigest(
     // Include the committed tree identity: a clean checkout's status is empty,
     // so two different revisions would otherwise hash identically.
     parts.push(await runGit(['rev-parse', 'HEAD'], cwd, signal))
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     // An unborn HEAD has no committed tree; the working status still identifies it.
   }
   try {
     parts.push(await runGit(['diff', '--binary', 'HEAD'], cwd, signal))
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return undefined
   }
   return hashParts(parts)
@@ -433,7 +451,8 @@ export async function treeBlobs(
       cwd,
       signal,
     )
-  } catch {
+  } catch (error) {
+    rethrowIfAborted(error, signal)
     return undefined
   }
   const blobs: TreeBlob[] = []

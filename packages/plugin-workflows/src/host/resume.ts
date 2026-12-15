@@ -1,6 +1,6 @@
 import type { HostAuth } from './host-auth.js'
 import {
-  listAuthenticatedRuns,
+  listAuthenticatedRunsReporting,
   readAuthenticatedRun,
   setRunStatus,
   settleStep,
@@ -53,7 +53,11 @@ export async function recoverRuns(
       () => true,
       () => false,
     )
-  for (const run of await listAuthenticatedRuns(workspace, auth)) {
+  const listing = await listAuthenticatedRunsReporting(workspace, auth)
+  if (!listing.complete) {
+    throw new Error('the workflow run history could not be read completely')
+  }
+  for (const run of listing.runs) {
     // A retry pass touches only the runs whose earlier write failed: a run that
     // resumed since the failure must never be re-interrupted.
     if (only !== undefined && !only.has(run.id)) {

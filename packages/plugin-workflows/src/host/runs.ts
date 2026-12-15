@@ -832,16 +832,24 @@ const PROOF_ATTEMPTS = 4
  * this string instead of reading every record: any in-place replacement moves a
  * file's change time, and any addition, deletion, or rename moves the listing.
  */
-export async function readRunStoreProof(workspace: string): Promise<RunStoreProof> {
+export async function readRunStoreProof(
+  workspace: string,
+  stopped?: () => boolean,
+): Promise<RunStoreProof> {
   for (let attempt = 0; attempt < PROOF_ATTEMPTS; attempt += 1) {
+    abortIfStopped(stopped)
     const before = await runsDirectoryProbe(workspace)
+    abortIfStopped(stopped)
     const entries = await storedRuns(workspace)
+    abortIfStopped(stopped)
     // A removal or rename while the entries were collected leaves a listing
     // that spans two store states: it names a record that no longer exists, or
     // misses one that does. Only a listing bounded by the same directory
     // marker proves the current revision.
     if (before !== (await runsDirectoryProbe(workspace))) continue
-    return { revision: listingRevision(entries), complete: await runsDirectoryContained(workspace) }
+    const contained = await runsDirectoryContained(workspace)
+    abortIfStopped(stopped)
+    return { revision: listingRevision(entries), complete: contained }
   }
   throw new Error('the run store kept moving while its revision was read')
 }
@@ -995,6 +1003,15 @@ export async function listRuns(workspace: string): Promise<WorkflowRun[]> {
 export interface ListReportingOptions {
   /** Test seam: called when the history is verified instead of reused. */
   readonly onFullVerification?: () => void | Promise<void>
+  /** Cancellation of the owning turn while the history is read. */
+  readonly stopped?: () => boolean
+}
+
+function abortIfStopped(stopped?: () => boolean): void {
+  if (stopped?.() !== true) return
+  const error = new Error('the run history read was stopped')
+  error.name = 'AbortError'
+  throw error
 }
 
 /** The outcome of reading one listed run for verification. */
@@ -1048,26 +1065,33 @@ export async function listAuthenticatedRunsReporting(
   readonly complete: boolean
   readonly revision?: string
 }> {
+  abortIfStopped(options.stopped)
   const entries = await storedRuns(workspace)
+  abortIfStopped(options.stopped)
   // The revision is a freshness proof over each file's identity. It needs no
   // content read: an in-place replacement moves the change time, which
   // `utimes` cannot restore, and any addition, deletion, or rename moves the
   // listing itself.
   const contained = await runsDirectoryContained(workspace)
+  abortIfStopped(options.stopped)
   const revision = listingRevision(entries)
   // Reuse what another process verified at this exact revision: the snapshot is
   // signed by the current signing authority, so a forged or foreign one is a
   // miss and the history is read again.
   const snapshot = contained ? await readVerifiedSnapshot(workspace, auth, revision) : undefined
+  abortIfStopped(options.stopped)
   if (snapshot?.complete === true) {
     return { runs: [...snapshot.runs], complete: true, revision }
   }
   await options.onFullVerification?.()
+  abortIfStopped(options.stopped)
   const runs: WorkflowRun[] = []
   let complete = true
   let bound = contained
   for (const entry of entries) {
+    abortIfStopped(options.stopped)
     const read = await readStoredVerified(workspace, entry)
+    abortIfStopped(options.stopped)
     if (!read.complete) complete = false
     if (!read.bound) bound = false
     const parsed = read.parsed
@@ -1087,6 +1111,7 @@ export async function listAuthenticatedRunsReporting(
   // replacement or a deletion proves nothing, and its runs must not be pinned
   // under the listing revision it happened to start from.
   const proven = complete && bound
+  abortIfStopped(options.stopped)
   if (proven) {
     await writeVerifiedSnapshot(workspace, auth, revision, sorted, true).catch(() => undefined)
   }

@@ -1,5 +1,5 @@
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
-import type { PhaseSpan } from './phases.js';
+import { type PhaseSpan } from './phases.js';
 /**
  * Bounded per-session event journal: one JSONL line per observed process
  * event, an index of the session log rather than a copy of it. Everything here

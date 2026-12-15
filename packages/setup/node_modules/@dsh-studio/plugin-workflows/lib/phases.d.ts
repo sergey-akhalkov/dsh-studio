@@ -12,6 +12,17 @@ export interface PhaseSpan {
 }
 /** Spans one step record keeps; a later mark is counted, never summarized. */
 export declare const MAX_PHASE_SPANS = 32;
+/** Phase names the Workflows plugin journals and the surface documents. */
+export declare const PHASE_NAMES: readonly ["queue-wait", "history-seeding", "history-verification", "shared-wait", "shared-hold", "intent", "fingerprint", "recorder"];
+/** The plugin-owned phases shown even when an older step recorded none. */
+export declare const MANDATORY_PHASES: readonly ["queue-wait", "history-seeding", "history-verification", "shared-wait", "shared-hold", "intent", "fingerprint", "recorder", "listener:agent/pre-step:before", "listener:agent/pre-step:after"];
+/** Whether a phase name is one this surface documents or a bounded listener pair. */
+export declare function isKnownPhase(phase: string): boolean;
+/**
+ * Keep only bounded, documented phase pairs. Unknown names, stray fields, and
+ * non-finite marks are dropped at the read boundary, never rendered.
+ */
+export declare function sanitizePhaseSpans(input: unknown): PhaseSpan[];
 /** The phase a listener's own work before its delegation is recorded under. */
 export declare function listenerBeforePhase(event: string): string;
 /** The phase a listener's own work after its delegation is recorded under. */
@@ -24,12 +35,16 @@ export declare function listenerAfterPhase(event: string): string;
 export declare class PhaseTrace {
     private readonly now;
     private readonly spans;
+    private nextId;
     private dropped;
     constructor(now: () => number);
-    /** Open one phase; the same name may be opened again after it closed. */
-    begin(phase: string): void;
-    /** Close the newest unfinished span of one phase; an unopened name is ignored. */
-    end(phase: string): void;
+    /**
+     * Open one phase and return its operation id. Closing by id pairs the exact
+     * operation even when two operations of one phase overlap.
+     */
+    begin(phase: string): number;
+    /** Close one operation by id, or the newest unfinished span of a phase name. */
+    end(target: string | number): void;
     /** Pair one phase around work; a throwing or abandoned body still closes it. */
     measure<T>(phase: string, work: () => Promise<T>): Promise<T>;
     /** A phase whose start has no end: the step was cut off before it finished. */
