@@ -365,9 +365,10 @@ class ContinuousHarness {
       maxWriteLanes: WRITER_CAPACITY,
       assessmentIntervalSeconds: 900,
       outcomes: AUTHORIZATION.outcomes,
-      units: AUTHORIZATION.units,
+      units: UNITS,
       lanes,
       assessmentsDue: [],
+      bottleneckIds: [],
       generation: AUTHORIZATION.generation,
       cancellationGeneration: 1,
     }
@@ -926,6 +927,7 @@ class ContinuousHarness {
     if (parent === undefined || parent.retired) return
     const attempt = this.activeConfirmedAttempt(parent.id)
     if (attempt === undefined) return
+    if (attempt.childId === undefined || attempt.runId === undefined) return
     const at = this.clock.now()
     const outcomes = this.scheduler.applyObservations([
       {
@@ -1125,6 +1127,7 @@ class ContinuousHarness {
       if (lane === undefined || lane.retired) continue
       const attempt = this.activeConfirmedAttempt(laneId)
       if (attempt === undefined) continue
+      if (attempt.childId === undefined || attempt.runId === undefined) continue
       const outcomes = this.scheduler.applyObservations([
         {
           assignmentId: attempt.assignmentId,

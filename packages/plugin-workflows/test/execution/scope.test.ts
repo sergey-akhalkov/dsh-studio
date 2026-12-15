@@ -656,7 +656,7 @@ describe('status, stop, persistence hooks and disabled configuration', () => {
     expect(milestone.nextAssessmentAt).toBe(2_000 + 900 * 1000)
   })
 
-  it('stops once, preserves worktrees, disarms assessments and refuses reopening', async () => {
+  it('stops once, preserves worktrees and pending triggers, disarms the timer and refuses reopening', async () => {
     const fx = fixture()
     let saved: ExecutionRegistryState | undefined
     let stops = 0
@@ -698,7 +698,10 @@ describe('status, stop, persistence hooks and disabled configuration', () => {
     if (status.ok) {
       expect(status.state).toBe('stopped')
       expect(status.nextAssessmentAt).toBeNull()
-      expect(status.assessmentsDue).toEqual([])
+      // Stop disarms the timer and admission while preserving pending evidence.
+      expect(status.assessmentsDue).toMatchObject([
+        { executionId: intake.executionId, kind: 'intake' },
+      ])
     }
     const reopened = await service.begin(OWNER, {
       scope: { kind: 'changes', changes: ['alpha', 'beta', 'gamma'] },

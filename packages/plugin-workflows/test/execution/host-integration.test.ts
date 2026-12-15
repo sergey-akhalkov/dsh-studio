@@ -209,6 +209,10 @@ describe('continuous execution Host integration', () => {
       new Request(`http://localhost${RUNS_ROUTE}?session=session-1`),
     )
     expect(runsResponse?.status).toBe(200)
+    const runsBody = (await runsResponse?.json()) as {
+      runs?: Array<{ id: string; source?: string }>
+    }
+    expect(runsBody.runs?.some((row) => row.source === 'execution')).toBe(true)
     expect(await readFile(file, 'utf8')).toBe(before)
   })
 })
