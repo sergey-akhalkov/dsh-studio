@@ -50,6 +50,7 @@ export declare class WorkspaceReads {
      */
     read<T>(workspace: string, name: string, run: () => Promise<T>, options?: {
         readonly fresh?: boolean;
+        readonly retry?: () => Promise<T>;
     }): Promise<VersionedRead<T>>;
     /**
      * A write: advance the workspace version so retained and in-flight values

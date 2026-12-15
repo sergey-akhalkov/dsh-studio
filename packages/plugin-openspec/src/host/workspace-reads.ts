@@ -42,6 +42,8 @@ interface WorkspaceState {
   readonly retained: Map<string, RetainedValue>
   readonly running: Map<string, RunningRead>
   readonly lastSuccess: Map<string, unknown>
+  readonly recentTokens: string[]
+  readonly appliedParts: Map<string, true>
   lastObservation?: string
 }
 
@@ -50,6 +52,15 @@ export const WORKSPACE_READ_MAX = 32
 
 /** Most named reads retained per workspace; every name keeps one current value. */
 export const WORKSPACE_READ_ENTRIES_MAX = 16
+
+/** Most observation tokens remembered for duplicate/reordered notifications. */
+const RECENT_OBSERVATION_TOKENS_MAX = 64
+
+/** Most individual `path@version` observation parts retained per workspace. */
+const APPLIED_OBSERVATION_PARTS_MAX = 256
+
+/** Only membership reads may retain a last-confirmed value for known-file saves. */
+const LAST_CONFIRMED_READS = new Set(['rows', 'activeRows'])
 
 /** Shares named workspace reads by canonical workspace and data version. */
 export class WorkspaceReads {
@@ -99,7 +110,7 @@ export class WorkspaceReads {
     workspace: string,
     name: string,
     run: () => Promise<T>,
-    options: { readonly fresh?: boolean } = {},
+    options: { readonly fresh?: boolean; readonly retry?: () => Promise<T> } = {},
   ): Promise<VersionedRead<T>> {
     const state = this.state(workspace)
     const version = state.version
@@ -121,20 +132,33 @@ export class WorkspaceReads {
         ) {
           state.running.delete(name)
           state.retained.set(name, { version, value })
-          state.lastSuccess.set(name, value)
+          if (LAST_CONFIRMED_READS.has(name)) state.lastSuccess.set(name, value)
           trimRetained(state)
         }
         // A write advanced the version while this read ran, so the value
         // describes a state no caller may paint any more. Re-read what is
         // current (joining its read or retained value) instead of handing an
         // obsolete value back to a caller.
-        if (this.states.get(workspace) === state && state.version !== version) {
-          return this.read<T>(workspace, name, run)
+        if (this.states.get(workspace) !== state || state.version !== version) {
+          return options.retry === undefined
+            ? this.read<T>(workspace, name, run)
+            : this.read<T>(workspace, name, options.retry, {
+                fresh: false,
+                retry: options.retry,
+              })
         }
         return { version, value }
       },
       (error: unknown) => {
         if (state.running.get(name)?.token === token) state.running.delete(name)
+        if (this.states.get(workspace) !== state || state.version !== version) {
+          return options.retry === undefined
+            ? this.read<T>(workspace, name, run)
+            : this.read<T>(workspace, name, options.retry, {
+                fresh: false,
+                retry: options.retry,
+              })
+        }
         throw error
       },
     )
@@ -168,8 +192,26 @@ export class WorkspaceReads {
    */
   applyObservation(workspace: string, token: string): boolean {
     const state = this.state(workspace)
-    if (state.lastObservation === token) return false
-    state.lastObservation = token
+    if (state.recentTokens.includes(token)) return false
+    const parts = token.split('\n').filter((part) => part.length > 0)
+    const previous = state.lastObservation
+    if (previous !== undefined && parts.length > 0) {
+      const previousParts = previous.split('\n').filter((part) => part.length > 0)
+      if (
+        parts.length > previousParts.length &&
+        previousParts.every((part) => parts.includes(part))
+      ) {
+        // A second view reports the same save batch with additional files:
+        // remember the superset as one post-write version, not a second write.
+        rememberObservation(state, token, parts)
+        return false
+      }
+    }
+    if (parts.length > 0 && parts.every((part) => state.appliedParts.has(part))) {
+      rememberObservation(state, token, parts)
+      return false
+    }
+    rememberObservation(state, token, parts)
     return true
   }
 
@@ -186,6 +228,8 @@ export class WorkspaceReads {
       retained: new Map(),
       running: new Map(),
       lastSuccess: new Map(),
+      recentTokens: [],
+      appliedParts: new Map(),
     }
     this.states.set(workspace, created)
     while (this.states.size > WORKSPACE_READ_MAX) {
@@ -203,5 +247,20 @@ function trimRetained(state: WorkspaceState): void {
     const oldest = state.retained.keys().next().value
     if (oldest === undefined) break
     state.retained.delete(oldest)
+  }
+}
+
+function rememberObservation(state: WorkspaceState, token: string, parts: readonly string[]): void {
+  if (!state.recentTokens.includes(token)) state.recentTokens.push(token)
+  while (state.recentTokens.length > RECENT_OBSERVATION_TOKENS_MAX) state.recentTokens.shift()
+  state.lastObservation = token
+  for (const part of parts) {
+    state.appliedParts.delete(part)
+    state.appliedParts.set(part, true)
+  }
+  while (state.appliedParts.size > APPLIED_OBSERVATION_PARTS_MAX) {
+    const oldest = state.appliedParts.keys().next().value
+    if (oldest === undefined) break
+    state.appliedParts.delete(oldest)
   }
 }

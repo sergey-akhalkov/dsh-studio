@@ -275,3 +275,74 @@ data is intentionally not treated as acceptance evidence. The earlier clean n=30
 cold result remains **p95 3,934.7 ms, miss**; this safe micro-optimization cannot
 close the 434.7 ms gap, and 2.8 stays unticked pending quiet re-measurement or owner
 exception/scope decision.
+
+## Task-review fix round (2026-12-15)
+
+Merged `main` at `5dcc089d9` and fixed the accumulated task-review findings on the
+plugin-openspec lane:
+
+- **P0 membership security:** `fast=1` and named parts may reuse last-confirmed
+  membership only for a save-triggered refresh carrying `observe`; manual Refresh,
+  Retry, hidden-to-visible return and non-save part reads validate the current CLI
+  family list, and a negative check never serves cached parts. Known-file reads
+  needed by the same save carry the observation token on their part requests.
+- **`WorkspaceReads` hardening:** retain last-confirmed values only for membership
+  reads (`rows`/`activeRows`), bound recent observation tokens and applied
+  `path@version` parts (late duplicate A/B/A, reordered duplicates and a view's
+  super-set batch join current work), join the current version on obsolete errors,
+  retry stale reads with the normal current-version path (no forced extra CLI),
+  and never return a result from a replaced/evicted workspace state.
+- **Client behavior:** detail/capability watches wait for CLI-confirmed names;
+  schema task paths survive a failed task refresh and recover; hidden observation
+  loss does not schedule a second debounce after the visible-return check; a first
+  failed remount drops remembered continuity; review settlement forces fresh row
+  summaries (FINDINGS→PASS); direct detail responses carry engine availability;
+  normal row saves preserve confirmed Archive/Specs counters and Host capabilities
+  while a removed row reopens Archive/preview; counters, preview, Retry and picker
+  version advances reconcile the list once; root-loss archive POST clears only the
+  current binding generation; a selected unloaded Specs artifact requests its own
+  `artifact=specs` fast response when shared bodies/deltas fail.
+- `docs/plugins.md` documents the membership/save-token boundary, bounded
+  membership retention, token/file-version replay handling, review detail polling,
+  counter/row/Retry reconciliation, confirmed subscriptions and independent Specs
+  loading. `tasks.md` section 6 records this fix round.
+
+Red evidence (new regression tests kept, pre-fix `src/` restored from
+`5dcc089d9` temporarily):
+
+- `change-detail.test.ts -t "spec-review regressions"`: **9 of 11 failed**, e.g.
+  stale membership returned 200 instead of 400, `lastConfirmed` retained
+  non-membership keys, obsolete error rejected instead of joining version 2,
+  stale route retry timed out, evicted workspace state returned version 0,
+  A/B/A + batch spawned 4 CLI children instead of 2, duplicate-save card timed
+  out, engine availability was undefined and archive root refusal lacked `code:
+  'root'`. Two tests passed on old code as coverage guards (cached-root refusal and
+  delta requirement-count refresh).
+- `panel.test.ts -t "spec-review regression fixes"`: **10 of 11 failed**, e.g.
+  canceled/unconfirmed details created 4/1 watches, failed task refresh lost the
+  plan.md watch, archive root refusal threw plain `Error`, remount continuity
+  stayed true, direct card made 0 live-review calls, row save/removal and Retry
+  left counters pending/stale, Specs fast artifact was not requested and preview
+  Retry did not reload the list. The remaining test passed as a coverage guard.
+- `apply-picker.test.ts`: corrected the missing-version test to hold the session
+  binding and assert confirmed `versionOf`; this passed on the pre-fix code because
+  the picker behavior was already fixed in 4.8 (missing-test correction, not a
+  behavioral red).
+
+Post-fix checks (all on the lane worktree):
+
+- `pnpm exec vitest run packages/plugin-openspec/test` — 9 files, **449 tests
+  passed**, exit 0.
+- `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit` — exit 0.
+- `pnpm exec biome check --write` on touched source/test files, then check — exit 0
+  (6 warnings, 1 pre-existing info).
+- `pnpm exec biome check docs/plugins.md` — exit 0.
+- `pnpm build` — exit 0 (29 packages, 10 client bundles); `pnpm gen` — exit 0
+  (964 files, 932 vendored files). Generated changes are limited to
+  `packages/plugin-openspec/lib/**` and its vendored copy under `packages/setup`.
+- `pnpm gen:check` — exit 0 (`964 generated files match`); `pnpm validate:repo`
+  — exit 0 (2290 files scanned, no problems).
+
+`2.8` remains open for the cold p95 miss/quiet re-measurement or owner decision;
+`3.7` integration and the full gate remain with the lead residual. No live/desktop
+profile was modified.

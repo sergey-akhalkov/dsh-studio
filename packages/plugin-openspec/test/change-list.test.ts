@@ -1341,9 +1341,10 @@ describe('change list route', () => {
 
     const servedRead = spawnQueue()
     const served = harness.request(SPECS_ROUTE, '?session=s1')
-    expect(servedRead).toHaveLength(2)
-    complete(servedRead[0], 0, specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]))
-    complete(servedRead[1], 0, rows())
+    // The accepted capability inventory is independent of an active-row save
+    // and stays retained; only the archive/membership rows need a CLI read.
+    expect(servedRead).toHaveLength(1)
+    complete(servedRead[0], 0, rows())
     expect(((await (await served).json()) as { version?: number }).version).toBe(1)
     // The row update could not touch the archive tree: the scan is not repeated.
     expect(archiveAccess()).toHaveLength(scans)

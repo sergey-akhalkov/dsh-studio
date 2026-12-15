@@ -286,6 +286,8 @@ export interface ChangeDetail {
   readonly initial?: ArtifactKind
   /** Reads the fast part still waits for; absent means the view is complete. */
   readonly pending?: readonly string[]
+  /** The workflows engine provides live review state for this change. */
+  readonly reviewAvailable?: boolean
   readonly workspace?: string
   readonly version?: number
 }
@@ -1827,6 +1829,8 @@ export type BindingNotice =
       readonly sessionId: string
       readonly workspace?: string
       readonly name: string
+      /** A settled review invalidated the row's cached review facts. */
+      readonly fresh?: boolean
     }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
@@ -1850,12 +1854,14 @@ export function notifyRowChanged(
   sessionId: string,
   workspace: string | undefined,
   name: string,
+  fresh = false,
 ): void {
   notifyBinding({
     kind: 'row',
     sessionId,
     ...(workspace === undefined ? {} : { workspace }),
     name,
+    ...(fresh ? { fresh: true } : {}),
   })
 }
 
@@ -2342,6 +2348,7 @@ export async function requestChangeFast(
       // The change carries its binding so retained parts can be matched to it.
       const bound: ChangeDetail = {
         ...(pending.length === 0 ? change : { ...change, pending }),
+        ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2349,6 +2356,7 @@ export async function requestChangeFast(
         change: bound,
         pending,
         ...(body.parts === true ? { parts: true } : {}),
+        ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2394,10 +2402,11 @@ function changePartPath(
   name: string,
   archived: boolean,
   part: 'bodies' | 'deltas' | 'tasks' | 'commit' | 'progress',
+  fresh: ReadFreshness = false,
 ): string {
   return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
     archived ? '&archived=1' : ''
-  }&part=${part}`
+  }&part=${part}${freshness(sessionId, fresh)}`
 }
 
 /** Read the artifact bodies a change header deferred. */
@@ -2405,13 +2414,14 @@ export async function requestChangeBodies(
   sessionId: string,
   name: string,
   archived = false,
+  fresh: ReadFreshness = false,
 ): Promise<PartRead<ChangeBodies>> {
   return request(
     sessionId,
     'change',
     name,
     archived,
-    changePartPath(sessionId, name, archived, 'bodies'),
+    changePartPath(sessionId, name, archived, 'bodies', fresh),
     'The OpenSpec change bodies request failed',
     'The OpenSpec change bodies response was not understood.',
     (body) => {
@@ -2434,13 +2444,14 @@ export async function requestChangeDeltas(
   sessionId: string,
   name: string,
   archived = false,
+  fresh: ReadFreshness = false,
 ): Promise<PartRead<readonly Delta[]>> {
   return request(
     sessionId,
     'change',
     name,
     archived,
-    changePartPath(sessionId, name, archived, 'deltas'),
+    changePartPath(sessionId, name, archived, 'deltas', fresh),
     'The OpenSpec change deltas request failed',
     'The OpenSpec change deltas response was not understood.',
     (body) => {
@@ -2463,13 +2474,14 @@ export async function requestChangeTasks(
   sessionId: string,
   name: string,
   archived = false,
+  fresh: ReadFreshness = false,
 ): Promise<PartRead<readonly TaskFile[]>> {
   return request(
     sessionId,
     'change',
     name,
     archived,
-    changePartPath(sessionId, name, archived, 'tasks'),
+    changePartPath(sessionId, name, archived, 'tasks', fresh),
     'The OpenSpec change task files request failed',
     'The OpenSpec change task files response was not understood.',
     (body) => {
@@ -2492,13 +2504,14 @@ export async function requestChangeCommit(
   sessionId: string,
   name: string,
   archived = false,
+  fresh: ReadFreshness = false,
 ): Promise<PartRead<CommitFact | null>> {
   return request(
     sessionId,
     'change',
     name,
     archived,
-    changePartPath(sessionId, name, archived, 'commit'),
+    changePartPath(sessionId, name, archived, 'commit', fresh),
     'The OpenSpec change commit request failed',
     'The OpenSpec change commit response was not understood.',
     (body) => {
@@ -2521,13 +2534,14 @@ export async function requestChangeProgress(
   sessionId: string,
   name: string,
   archived = false,
+  fresh: ReadFreshness = false,
 ): Promise<PartRead<ChangeCliProgress>> {
   return request(
     sessionId,
     'change',
     name,
     archived,
-    changePartPath(sessionId, name, archived, 'progress'),
+    changePartPath(sessionId, name, archived, 'progress', fresh),
     'The OpenSpec change progress request failed',
     'The OpenSpec change progress response was not understood.',
     (body) => {
@@ -2759,6 +2773,11 @@ export async function requestArchive(
       record !== undefined && typeof record.error === 'string' ? record.error : undefined
     const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`
     if (response.status === 400 && isSessionLoss(message, record)) {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      loseBinding(sessionId, message)
+      throw new SessionLostError(message)
+    }
+    if (isRootLoss(message, record)) {
       if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)

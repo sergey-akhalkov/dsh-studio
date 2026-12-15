@@ -1055,12 +1055,13 @@ window.__ModuleLoader__.load({
     function notifyBinding(notice) {
       for (const listener of [...bindingListeners]) listener(notice);
     }
-    function notifyRowChanged(sessionId, workspace, name) {
+    function notifyRowChanged(sessionId, workspace, name, fresh = false) {
       notifyBinding({
         kind: "row",
         sessionId,
         ...workspace === void 0 ? {} : { workspace },
-        name
+        name,
+        ...fresh ? { fresh: true } : {}
       });
     }
     var sessionHolds = /* @__PURE__ */ new Map();
@@ -1308,6 +1309,7 @@ window.__ModuleLoader__.load({
           const version = integer(body.version);
           const bound = {
             ...pending.length === 0 ? change : { ...change, pending },
+            ...body.reviewAvailable === true ? { reviewAvailable: true } : {},
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
           };
@@ -1315,6 +1317,7 @@ window.__ModuleLoader__.load({
             change: bound,
             pending,
             ...body.parts === true ? { parts: true } : {},
+            ...body.reviewAvailable === true ? { reviewAvailable: true } : {},
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
           };
@@ -1345,16 +1348,16 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    function changePartPath(sessionId, name, archived, part) {
-      return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${archived ? "&archived=1" : ""}&part=${part}`;
+    function changePartPath(sessionId, name, archived, part, fresh = false) {
+      return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${archived ? "&archived=1" : ""}&part=${part}${freshness(sessionId, fresh)}`;
     }
-    async function requestChangeBodies(sessionId, name, archived = false) {
+    async function requestChangeBodies(sessionId, name, archived = false, fresh = false) {
       return request(
         sessionId,
         "change",
         name,
         archived,
-        changePartPath(sessionId, name, archived, "bodies"),
+        changePartPath(sessionId, name, archived, "bodies", fresh),
         "The OpenSpec change bodies request failed",
         "The OpenSpec change bodies response was not understood.",
         (body) => {
@@ -1371,13 +1374,13 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    async function requestChangeDeltas(sessionId, name, archived = false) {
+    async function requestChangeDeltas(sessionId, name, archived = false, fresh = false) {
       return request(
         sessionId,
         "change",
         name,
         archived,
-        changePartPath(sessionId, name, archived, "deltas"),
+        changePartPath(sessionId, name, archived, "deltas", fresh),
         "The OpenSpec change deltas request failed",
         "The OpenSpec change deltas response was not understood.",
         (body) => {
@@ -1394,13 +1397,13 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    async function requestChangeTasks(sessionId, name, archived = false) {
+    async function requestChangeTasks(sessionId, name, archived = false, fresh = false) {
       return request(
         sessionId,
         "change",
         name,
         archived,
-        changePartPath(sessionId, name, archived, "tasks"),
+        changePartPath(sessionId, name, archived, "tasks", fresh),
         "The OpenSpec change task files request failed",
         "The OpenSpec change task files response was not understood.",
         (body) => {
@@ -1417,13 +1420,13 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    async function requestChangeCommit(sessionId, name, archived = false) {
+    async function requestChangeCommit(sessionId, name, archived = false, fresh = false) {
       return request(
         sessionId,
         "change",
         name,
         archived,
-        changePartPath(sessionId, name, archived, "commit"),
+        changePartPath(sessionId, name, archived, "commit", fresh),
         "The OpenSpec change commit request failed",
         "The OpenSpec change commit response was not understood.",
         (body) => {
@@ -1440,13 +1443,13 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    async function requestChangeProgress(sessionId, name, archived = false) {
+    async function requestChangeProgress(sessionId, name, archived = false, fresh = false) {
       return request(
         sessionId,
         "change",
         name,
         archived,
-        changePartPath(sessionId, name, archived, "progress"),
+        changePartPath(sessionId, name, archived, "progress", fresh),
         "The OpenSpec change progress request failed",
         "The OpenSpec change progress response was not understood.",
         (body) => {
@@ -1609,6 +1612,11 @@ window.__ModuleLoader__.load({
         const error = record !== void 0 && typeof record.error === "string" ? record.error : void 0;
         const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`;
         if (response.status === 400 && isSessionLoss(message, record)) {
+          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
+          loseBinding(sessionId, message);
+          throw new SessionLostError(message);
+        }
+        if (isRootLoss(message, record)) {
           if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
           loseBinding(sessionId, message);
           throw new SessionLostError(message);
@@ -2187,6 +2195,7 @@ window.__ModuleLoader__.load({
           current.baseline = version;
           current.live = status === "live";
           if (status !== "live" || version === void 0) {
+            forgetObservedVersion(props.address);
             settled.current(props.address, status === "live", false);
             return;
           }
@@ -2287,13 +2296,18 @@ window.__ModuleLoader__.load({
         },
         []
       );
-      return () => {
+      const schedule = (() => {
         if (timer.current !== void 0) clearTimeout(timer.current);
         timer.current = setTimeout(() => {
           timer.current = void 0;
           latest.current();
         }, LIVE_DEBOUNCE_MS);
+      });
+      schedule.cancel = () => {
+        if (timer.current !== void 0) clearTimeout(timer.current);
+        timer.current = void 0;
       };
+      return schedule;
     }
     var LIVE_REVIEW_POLL_MS = 4e3;
     var liveReviewHubs = /* @__PURE__ */ new Map();
@@ -2401,11 +2415,11 @@ window.__ModuleLoader__.load({
       }, [sessionId, active]);
       return live;
     }
-    function changePartsFor(detail, artifact, archived) {
+    function changePartsFor(detail, artifact) {
       const kind = artifact ?? detail.initial ?? initialArtifact(detail);
       const parts = ["bodies", "commit"];
       if ((detail.pending ?? []).includes("progress")) parts.push("progress");
-      if (kind === "specs" && !archived) parts.push("deltas");
+      if (kind === "specs") parts.push("deltas");
       if (kind === "tasks") parts.push("tasks");
       return parts;
     }
@@ -2419,6 +2433,7 @@ window.__ModuleLoader__.load({
       const parts = (0, import_react.useRef)({});
       const requested = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const artifactRequests = (0, import_react.useRef)(/* @__PURE__ */ new Set());
+      const partFreshness = (0, import_react.useRef)(false);
       const due = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const failures = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const servesParts = (0, import_react.useRef)(false);
@@ -2471,7 +2486,7 @@ window.__ModuleLoader__.load({
         if (requested.current.has(part)) return;
         requested.current.add(part);
         const current = sequence.current;
-        const read = part === "bodies" ? options.bodies() : part === "deltas" ? options.deltas() : part === "tasks" ? options.tasks() : part === "progress" ? options.progress() : options.commit();
+        const read = part === "bodies" ? options.bodies(partFreshness.current) : part === "deltas" ? options.deltas(partFreshness.current) : part === "tasks" ? options.tasks(partFreshness.current) : part === "progress" ? options.progress(partFreshness.current) : options.commit(partFreshness.current);
         void read.then(
           (value) => {
             if (sequence.current !== current) return;
@@ -2532,11 +2547,56 @@ window.__ModuleLoader__.load({
       };
       const ensure = (artifact) => {
         if (base.current === void 0 || !servesParts.current) return;
-        for (const part of changePartsFor(base.current, artifact, base.current.archived === true)) {
+        for (const part of changePartsFor(base.current, artifact)) {
           requestPart(part);
         }
-        if (artifact === void 0 || artifact === "specs") return;
+        if (artifact === void 0) return;
         const effective = mergeChangeParts(base.current, parts.current);
+        if (artifact === "specs") {
+          const loaded = effective.specs.length > 0 || (effective.deltas?.length ?? 0) > 0;
+          if (loaded || !hasArtifact(effective, "specs") || !(effective.pending ?? []).some((part) => part === "bodies" || part === "deltas") || artifactRequests.current.has("specs")) {
+            return;
+          }
+          artifactRequests.current.add("specs");
+          const current2 = sequence.current;
+          void options.fast(false, "specs").then(
+            (response) => {
+              if (sequence.current !== current2) return;
+              const next = response.change;
+              const bound = binding.current;
+              if (next.workspace !== void 0 && bound.workspace !== void 0 && next.workspace !== bound.workspace || next.version !== void 0 && bound.version !== void 0 && next.version < bound.version) {
+                return;
+              }
+              if (next.specs.length === 0 && next.deltas === void 0) return;
+              base.current = {
+                ...base.current,
+                ...next.specs.length === 0 ? {} : { specs: next.specs },
+                ...next.deltas === void 0 ? {} : { deltas: next.deltas },
+                ...next.modified === null ? {} : { modified: next.modified },
+                pending: (base.current.pending ?? []).filter(
+                  (part) => part !== "bodies" && part !== "deltas"
+                )
+              };
+              failures.current.delete("artifact:specs");
+              setFailure(
+                failures.current.size === 0 ? void 0 : [...failures.current.values()].join(" ")
+              );
+              publish();
+            },
+            (error) => {
+              if (sequence.current !== current2) return;
+              if (error instanceof StaleBindingError) return;
+              if (error instanceof SessionLostError) {
+                fail(error);
+                return;
+              }
+              const message = error instanceof Error ? error.message : String(error);
+              failures.current.set("artifact:specs", message);
+              setFailure([...failures.current.values()].join(" "));
+            }
+          );
+          return;
+        }
         if (effective.artifacts[artifact] !== null || !hasArtifact(effective, artifact) || !(effective.pending ?? []).includes("bodies") || artifactRequests.current.has(artifact)) {
           return;
         }
@@ -2601,15 +2661,13 @@ window.__ModuleLoader__.load({
             setFailure(void 0);
             publish();
             if (fast.parts === true) {
+              partFreshness.current = fresh;
               setRefreshing(true);
-              for (const part of changePartsFor(
-                fast.change,
-                void 0,
-                fast.change.archived === true
-              )) {
+              for (const part of changePartsFor(fast.change, void 0)) {
                 due.current.add(part);
               }
               ensure();
+              partFreshness.current = false;
               if (due.current.size === 0) {
                 busy.current = false;
                 setRefreshing(false);
@@ -2738,6 +2796,8 @@ window.__ModuleLoader__.load({
         if (disposed.current) return;
         const target = observedChange(props.sessionId, address);
         if (target === void 0) return;
+        const visible = typeof props.visible === "function" ? props.visible() : props.visible;
+        if (version === void 0 && visible === false) return;
         batch.current.versions.set(address, version);
         if ("membership" in target) batch.current.membership = true;
         else batch.current.names.add(target.name);
@@ -2771,6 +2831,8 @@ window.__ModuleLoader__.load({
           useResource: props.useResource,
           settle: observation.settle,
           change: (version) => {
+            const visible = typeof props.visible === "function" ? props.visible() : props.visible;
+            if (version === void 0 && visible === false) return;
             dirty.current.set(address, version);
             observation.change();
           }
@@ -2808,6 +2870,28 @@ window.__ModuleLoader__.load({
       const listKey = list === void 0 ? void 0 : `${list.workspace ?? ""}\0${String(list.version ?? "")}`;
       const listRef = (0, import_react.useRef)(void 0);
       listRef.current = list;
+      const forced = (0, import_react.useRef)({
+        segments: /* @__PURE__ */ new Set(),
+        preview: false
+      });
+      const versionReload = (0, import_react.useRef)(void 0);
+      const reloadForNewerVersion = (response) => {
+        const current = listRef.current;
+        if (current === void 0 || response.workspace === void 0 || response.version === void 0 || current.workspace === void 0 || current.version === void 0) {
+          return false;
+        }
+        if (response.workspace !== current.workspace || response.version <= current.version) {
+          return false;
+        }
+        const key = `${response.workspace}\0${String(response.version)}`;
+        if (versionReload.current !== key) {
+          versionReload.current = key;
+          forced.current.segments.clear();
+          forced.current.preview = false;
+          changes.reload(false);
+        }
+        return true;
+      };
       const totalsKey = (0, import_react.useRef)(void 0);
       (0, import_react.useEffect)(() => {
         if (listKey === void 0 || totalsKey.current === listKey) return;
@@ -2819,6 +2903,7 @@ window.__ModuleLoader__.load({
       const mergeTotals = (response) => {
         const current = listRef.current;
         if (current === void 0) return;
+        if (reloadForNewerVersion(response)) return;
         if (response.workspace !== current.workspace || response.version !== current.version) return;
         setTotals((previous) => {
           const sameVersion = previous.workspace === current.workspace && previous.version === current.version;
@@ -2833,16 +2918,14 @@ window.__ModuleLoader__.load({
           };
         });
       };
-      const forced = (0, import_react.useRef)({
-        segments: /* @__PURE__ */ new Set(),
-        preview: false
-      });
       (0, import_react.useEffect)(() => {
         if (list === void 0 || listKey === void 0) return;
         for (const key of [...totalsRequests.current]) {
           if (!key.startsWith(`${listKey}\0`)) totalsRequests.current.delete(key);
         }
         for (const segment2 of pending) {
+          const confirmedForVersion = totals.workspace === list.workspace && totals.version === list.version && (segment2 === "archive" ? totals.counts.archived !== void 0 : totals.counts.capabilities !== void 0);
+          if (confirmedForVersion) continue;
           const requestKey = `${listKey}\0${segment2}`;
           if (totalsRequests.current.has(requestKey)) continue;
           totalsRequests.current.add(requestKey);
@@ -2883,6 +2966,7 @@ window.__ModuleLoader__.load({
             forced.current.preview = false;
             const current = listRef.current;
             if (current === void 0) return;
+            if (reloadForNewerVersion(response)) return;
             if (response.workspace !== current.workspace || response.version !== current.version) return;
             setPreview({ key: listKey, cards: response.archived });
             setPreviewFailure(void 0);
@@ -2943,6 +3027,9 @@ window.__ModuleLoader__.load({
         requestActiveRow(sessionId, name, fresh).then(
           (response) => {
             if (rowSequences.current.get(name) !== current) return;
+            const previousList = listRef.current;
+            const rowWasPresent = previousList?.changes.some((entry) => entry.name === name) === true;
+            const removedKnown = (response.row === null || response.row === void 0) && rowWasPresent;
             changes.apply((value) => {
               const row = response.row;
               const next = row === null || row === void 0 ? value.changes.filter((entry) => entry.name !== name) : value.changes.map((entry) => entry.name === name ? row : entry);
@@ -2950,12 +3037,38 @@ window.__ModuleLoader__.load({
                 ...value,
                 changes: next,
                 counts: { ...value.counts, active: next.length },
+                ...removedKnown ? {
+                  pending: [.../* @__PURE__ */ new Set([...value.pending ?? [], "archive"])]
+                } : {},
                 // A forced row check advances the shared version: adopt it so the
                 // new version's totals are requested and old replies cannot win.
                 ...response.workspace === void 0 ? {} : { workspace: response.workspace },
                 ...response.version === void 0 ? {} : { version: response.version }
               };
             });
+            if (previousList !== void 0 && response.workspace !== void 0 && response.version !== void 0 && previousList.workspace === response.workspace && previousList.version !== void 0 && response.version !== previousList.version) {
+              const oldKey = `${previousList.workspace}\0${String(previousList.version)}`;
+              const newKey = `${response.workspace}\0${String(response.version)}`;
+              totalsKey.current = newKey;
+              if (removedKnown) {
+                setTotals((previous) => ({
+                  workspace: response.workspace,
+                  version: response.version,
+                  counts: previous.workspace === previousList.workspace && previous.counts.capabilities !== void 0 ? { capabilities: previous.counts.capabilities } : {},
+                  failures: {}
+                }));
+                setPreview(void 0);
+                setPreviewFailure(void 0);
+                previewRequests.current.clear();
+              } else {
+                setTotals(
+                  (previous) => previous.workspace === previousList.workspace ? { ...previous, workspace: response.workspace, version: response.version } : previous
+                );
+                setPreview(
+                  (previous) => previous?.key === oldKey ? { ...previous, key: newKey } : previous
+                );
+              }
+            }
           },
           () => {
             if (rowSequences.current.get(name) === current) changes.reload(true);
@@ -2966,7 +3079,7 @@ window.__ModuleLoader__.load({
       const settleReload = useLiveReload(() => {
         const names = [...settledNames.current];
         settledNames.current.clear();
-        for (const name of names) refreshRow(name);
+        for (const name of names) refreshRow(name, true);
       });
       const onSettled = (entries) => {
         for (const entry of entries) settledNames.current.add(entry.change);
@@ -2982,6 +3095,8 @@ window.__ModuleLoader__.load({
       const knownRows = (0, import_react.useRef)([]);
       if (changes.state.phase === "ready") knownRows.current = changes.state.value.changes;
       const useResource = props.useResource ?? noResource;
+      const visibleRef = (0, import_react.useRef)(tab.visible);
+      visibleRef.current = tab.visible;
       const started = (0, import_react.useRef)({ specs: false, archive: false });
       const loadSpecs = (fresh = false) => {
         started.current.specs = true;
@@ -3045,7 +3160,7 @@ window.__ModuleLoader__.load({
           }
           if (notice.kind === "row") {
             const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
-            if (mine) refreshRow(notice.name, false);
+            if (mine) refreshRow(notice.name, notice.fresh === true);
             return;
           }
           if (notice.kind === "confirmed") return;
@@ -3094,6 +3209,7 @@ window.__ModuleLoader__.load({
             sessionId,
             rows: knownRows.current,
             useResource,
+            visible: () => visibleRef.current,
             refreshRow,
             reconcile: (fresh) => changes.reload(fresh ?? true)
           }
@@ -3104,6 +3220,7 @@ window.__ModuleLoader__.load({
             sessionId,
             path: "openspec/specs",
             useResource,
+            visible: () => visibleRef.current,
             reload: (fresh) => capabilities.reload(fresh ?? true)
           }
         ) : null,
@@ -3161,11 +3278,11 @@ window.__ModuleLoader__.load({
         sessionId,
         fast: (fresh, requested) => requestChangeFast(sessionId, name, archived, fresh, requested ?? selected.current ?? "auto"),
         rest: () => requestChangeRest(sessionId, name, archived),
-        bodies: () => requestChangeBodies(sessionId, name, archived),
-        deltas: () => requestChangeDeltas(sessionId, name, archived),
-        tasks: () => requestChangeTasks(sessionId, name, archived),
-        commit: () => requestChangeCommit(sessionId, name, archived),
-        progress: () => requestChangeProgress(sessionId, name, archived),
+        bodies: (fresh) => requestChangeBodies(sessionId, name, archived, fresh),
+        deltas: (fresh) => requestChangeDeltas(sessionId, name, archived, fresh),
+        tasks: (fresh) => requestChangeTasks(sessionId, name, archived, fresh),
+        commit: (fresh) => requestChangeCommit(sessionId, name, archived, fresh),
+        progress: (fresh) => requestChangeProgress(sessionId, name, archived, fresh),
         ...archived ? {} : { onProgress: (workspace) => notifyRowChanged(sessionId, workspace, name) }
       });
       const [delta, setDelta] = (0, import_react.useState)(void 0);
@@ -3214,13 +3331,13 @@ window.__ModuleLoader__.load({
       const observation = useObservation(() => notify());
       const changeWorkspace = workspaceOf(sessionId);
       const listSnapshot = changeWorkspace === void 0 ? void 0 : lastReadForWorkspace(changeWorkspace, "changes");
-      const enginePresent = listSnapshot?.reviewAvailable === true || listSnapshot?.changes.some((row) => row.archived !== true && row.review !== void 0) === true;
+      const enginePresent = read.state.phase === "ready" && read.state.value.reviewAvailable === true || listSnapshot?.reviewAvailable === true || listSnapshot?.changes.some((row) => row.archived !== true && row.review !== void 0) === true;
       const settledNames = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const settleReload = useLiveReload(() => {
         const names = [...settledNames.current];
         settledNames.current.clear();
         for (const settledName of names) {
-          notifyRowChanged(sessionId, workspaceOf(sessionId), settledName);
+          notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true);
         }
       });
       useLiveReviews(
@@ -3239,19 +3356,25 @@ window.__ModuleLoader__.load({
       );
       const labels = useMarkdownLabels(t);
       const knownDeltas = (0, import_react.useRef)(/* @__PURE__ */ new Set());
+      const knownTaskFiles = (0, import_react.useRef)(/* @__PURE__ */ new Set());
+      const knownPathsWorkspace = (0, import_react.useRef)(void 0);
+      const confirmedWorkspace = read.state.phase === "ready" && read.state.value.workspace !== void 0 ? read.state.value.workspace : void 0;
+      if (confirmedWorkspace !== void 0 && knownPathsWorkspace.current !== void 0 && knownPathsWorkspace.current !== confirmedWorkspace) {
+        knownDeltas.current.clear();
+        knownTaskFiles.current.clear();
+      }
+      if (confirmedWorkspace !== void 0) knownPathsWorkspace.current = confirmedWorkspace;
       if (read.state.phase === "ready") {
         for (const spec of read.state.value.specs) knownDeltas.current.add(spec.capability);
         for (const entry of read.state.value.deltas ?? []) knownDeltas.current.add(entry.capability);
+        for (const path of read.state.value.taskFilePaths ?? []) knownTaskFiles.current.add(path);
+        for (const file of read.state.value.taskFiles ?? []) knownTaskFiles.current.add(file.path);
       }
-      const addresses = archived ? [] : [
-        ...changeWatchPaths(
-          name,
-          [...knownDeltas.current],
-          [
-            ...read.state.phase === "ready" ? read.state.value.taskFilePaths ?? [] : [],
-            ...read.state.phase === "ready" ? (read.state.value.taskFiles ?? []).map((file) => file.path) : []
-          ]
-        ).map((path) => fileAddress(sessionId, path)),
+      const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
+      const addresses = archived || !confirmed ? [] : [
+        ...changeWatchPaths(name, [...knownDeltas.current], [...knownTaskFiles.current]).map(
+          (path) => fileAddress(sessionId, path)
+        ),
         fileAddress(sessionId, `openspec/changes/${name}/specs`)
       ];
       observation.add(addresses);
@@ -3264,6 +3387,7 @@ window.__ModuleLoader__.load({
             useResource,
             settle: observation.settle,
             change: (version) => {
+              if (!tab.visible && version === void 0) return;
               dirty.current.set(address, version);
               observation.change();
             }
@@ -3347,7 +3471,8 @@ window.__ModuleLoader__.load({
         }
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
-      const address = fileAddress(sessionId, capabilitySpecPath(id));
+      const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
+      const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
       const notify = useLiveReload(() => {
         const entries = [...dirty.current.entries()];
         dirty.current.clear();
@@ -3355,16 +3480,17 @@ window.__ModuleLoader__.load({
       });
       const observation = useObservation(() => notify());
       const labels = useMarkdownLabels(t);
-      observation.add([address]);
+      observation.add(address === void 0 ? [] : [address]);
       const useResource = props.useResource ?? noResource;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        address === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           FileWatch,
           {
             address,
             useResource,
             settle: observation.settle,
             change: (version) => {
+              if (!tab.visible && version === void 0) return;
               dirty.current.set(address, version);
               observation.change();
             }
