@@ -63,6 +63,9 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
     if (job.id === 'performance-tuning' && options.mainRoot !== undefined) {
         lines.push(`Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to performance_evidence; claim and freeze the derived scheduled window with performance_window only.`);
     }
+    if (job.id === 'tokenomics' && options.mainRoot !== undefined) {
+        lines.push(`Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to tokenomics_evidence; claim and freeze the derived scheduled window with tokenomics_window only.`);
+    }
     if (job.kind === 'release') {
         lines.push('Never create tags or GitHub Releases, never push outside backlog_release, never override the Host version or the validated notes, and stop with the reported reason on a deferred, blocked, or breaking decision.');
     }
@@ -159,8 +162,9 @@ export async function applyBacklogTasks(input) {
         return Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0];
     };
     for (const job of enabledJobs.values()) {
-        if (job.id === 'performance-tuning' && parsePerformanceRrule(job.rrule) === undefined) {
-            throw new Error('"jobs.performance-tuning.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the performance task');
+        if ((job.id === 'performance-tuning' || job.id === 'tokenomics') &&
+            parsePerformanceRrule(job.rrule) === undefined) {
+            throw new Error(`"jobs.${job.id}.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the ${job.id} task`);
         }
     }
     const created = [];

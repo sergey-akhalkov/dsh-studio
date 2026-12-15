@@ -427,6 +427,110 @@ owned task while historical issues, private window records, and unrelated schedu
 package downgrade follows the setup's existing rollback procedure. Enabling the job in a real
 profile, creating the label, and the first production-publishing run remain owner decisions.
 
+### Tokenomics
+
+The `tokenomics` discovery job ships **disabled** by default with skill `backlog-tokenomics`, rrule
+`DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY` (daily 04:00 UTC), and cap `1`. The backlog row stays
+disabled while issue #55 restricts activation; install creates no schedule and tokenomics
+activation remains independent of `performance-tuning` and other optional discovery jobs. Enabling
+the job requires the owner-provisioned exact lower-case `tokenomics` label, the
+`backlog-tokenomics` and installed `openspec-explore` skills, and the `tokenomics_evidence`,
+`tokenomics_window`, and `backlog_publish` tools through the observability evidence service. The
+label is passed as a draft label and the existing registry label map and job keys are unchanged.
+Preflight reports a case variant as a rename, requires the exact label without creating it, and
+stops with the registry configuration as the remedy when `labels.approval`, `labels.explore`,
+`labels.propose`, or `labels.apply` collides case-insensitively. Missing `.dsh/tokenomics.json`
+permits resource analysis. Bootstrap creates exactly one `Backlog: tokenomics` task with a
+fresh-session target in the automation checkout and the bound main-project context; repeated
+bootstrap is idempotent and sync updates or removes only its owned task.
+
+Each run claims its derived daily UTC window, resumes claimed or pending occurrences, replays a
+terminal `quiet`, `published`, or `withheld` outcome without reconsidering selection, and treats
+multiple unmatched missed recurrences as ambiguous with a remedy. Collection uses the bounded
+read-only `tokenomics_evidence` tool over the bound main project and explicit half-open selectors
+`current` `[T-24h, T)`, `previous` `[T-48h, T-24h)`, `recent` `[T-7d, T)`, and `historical`
+`[T-30d, T)`, with attempt, route, component, and outcome coverage explicit. It preserves
+`billed`, `estimated`, and `resource` modes separately: confirmed attributable charges take
+precedence over estimates, four components (`inputTokens`, `cacheReadTokens`, `cacheWriteTokens`,
+`outputTokens`) are priced independently as `(I * Pi + R * Pr + W * Pw + O * Po) / 1000000`, and
+`totalTokens` is never a pricing input. Absent fields, invalid counts, and unknown prices leave the
+complete estimate unknown; explicit zeros contribute zero and are never substituted for missing
+data. The execution route comes from `assistant/message.data.message.source`, not a title route,
+and a sentinel such as `codex-default` stays unresolved without explicit evidence or an applicable
+owner tariff. Subscription allocation requires the fixed amount, `allocationBasis`, complete
+`[billingPeriodFrom, billingPeriodTo)`, positive `billingPeriodQuotaUnits`, and compatible task
+quota units; it is only an allocation and never a confirmed payment saving. Unsuccessful
+attempts, retries, cancellations, rework, and attributed children count once; copied prefixes,
+ambiguous attempts, unlinked children, and work outside episodes remain explicit separate
+categories. Effectiveness uses `CostPerVerifiedResult` over comparable seven- to thirty-day
+cohorts with a completed episode and verified `done` checkpoint; zero verified results or
+incompatible bases stay unknown.
+
+Initial policy is one tested constant: 1 current observation, 3 independent direct observations
+within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
+coverage, at most 25% relative uncertainty, 7- to 30-day effectiveness horizons, a 30-minute
+investigation budget, one isolated experiment, up to three repetitions, and a five-minute
+combined experiment budget. Ranking uses current exposure and conservative daily saving within
+comparable populations, prefers controlled, comparable, historical, then demonstrably attainable
+budget baselines, and requires preserved verified and overall completion, failures/cuts, active
+time p50/p90, verification, owner autonomy, and process effort. Scorecards establish association
+only; unavailable material guardrails block a verified optimization. Research sessions,
+descendants, and experiment activity are excluded from every workload window and accounted
+separately through their own cutoff with a partial flag. The investigation never installs
+dependencies, edits production files or configuration, adds instrumentation, starts production
+workflows, rebuilds live, creates a change, commits, or approves work, and skips experiments when a
+live review or production intervention would be needed. Calibration status: representative
+independent workload samples are not yet available, only synthetic fixtures; thresholds remain
+unchanged and unsupported comparisons stay unknown.
+
+The canonical public titles are `[Tokenomics][Optimize] <component> - <stable mechanism>` and
+`[Tokenomics][Measure] <component> - <missing measurement>`. Both finding types use the
+owner-provisioned `tokenomics` label and an eight-section body in fixed order: expected daily
+impact, selection rationale and anonymized comparison, measurement evidence, mechanism or
+measured gap, direction or smallest measurement, acceptance criteria and verification,
+quality/speed/verification/autonomy/privacy guardrails, and related work. Recurrence preserves
+that order with previous/current/delta metrics. Measurement gaps require measured exposure, the
+exact missing relationship or measurement, a specific blocked decision, checked existing
+sources, bounded acceptance criteria, and explicitly unknown recoverable savings; missing
+tariffs or telemetry alone create no issue. Existing issues, pull requests, active changes,
+private records, and performance findings with a different fingerprint are reconciled before
+selection. The commercial disclosure check runs before the publisher sanitizer and rejects
+private identifiers, machine paths, session material, secrets, hidden markers, tariffs, billing
+records, and reconstructible combinations; public bodies use disclosure-safe resource or relative
+values and never include a tariff table.
+
+Private state lives only in the automation checkout under `.dsh/backlog/tokenomics/` with
+`YYYYMMDDTHHMMSSZ.json` occurrence records and `.dsh/backlog/publications/tokenomics.json`. Only the
+live claim holder freezes or completes; the complete frozen intent includes bounds, mode, type,
+identity, canonical title, fingerprint, occurrence, run identity, body/metadata digests, body, and
+labels. At most one finding is published per fixed window, independently of a configured new-issue
+cap; a canonical comment or reopen with its occurrence comment consumes the same allowance. A
+definitive pre-send sanitizer or commercial rejection becomes terminal `withheld`, keeps the
+draft and diagnostics private, sends nothing, and permits neither retry nor substitute for that
+occurrence; the next daily occurrence may start. An uncertain GitHub result stays `pending` and
+replays the same intent. Recovery reconciles a claimed or pending window without selecting a new
+candidate, and `withheld` never reopens that occurrence. To stop the job, disable `tokenomics` and
+run sync, preserving issues, publication records, window history, and owner tariffs; package
+downgrade follows the rollback procedure. Never close issue #55, enable the row, or create the
+label from the automation.
+
+Optional `.dsh/tokenomics.json` in the bound main checkout is owner-managed, git-ignored, and
+independent of `.dsh/backlog.json`; no commercial rates ship with the setup. It contains
+`{ "tariffs": [ ... ] }`. Each entry has non-empty `provider` and `model`, `billingMode`
+(`metered`, `subscription`, `quota`, or `unknown`), optional `currency`, inclusive
+`effectiveFrom`, optional exclusive `effectiveTo`, optional finite non-negative
+`inputPerMillion`, `cacheReadPerMillion`, `cacheWritePerMillion`, `outputPerMillion`,
+`subscriptionAmount`, optional non-empty `quotaUnit`, `allocationBasis`, `billingPeriodFrom`,
+`billingPeriodTo`, and positive `billingPeriodQuotaUnits`. Monetary values require a currency;
+inverted or overlapping intervals, invalid timestamps, negative/non-finite values, unknown keys,
+and unsupported modes are rejected with field-path diagnostics that never echo private values.
+Resolution uses provider, model, and consumption time at inclusive start/exclusive end boundaries;
+no route inherits another provider's or model's rate. Missing configuration or an unmatched route
+permits resource-only operation; read or format errors affect only the affected monetary
+calculation. Removing the file disables estimates without altering provider configuration,
+billing arrangements, or published findings. Privacy requires keeping the tariff table and
+commercial calculations out of prompts, tool responses, and public findings.
+
 ## Goal continuity
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor

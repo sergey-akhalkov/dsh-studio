@@ -758,6 +758,113 @@ describe('bootstrap and sync', () => {
   })
 })
 
+describe('tokenomics bootstrap and sync', () => {
+  it('creates no tokenomics task for the disabled default or installation, preserving unrelated enabled tasks', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(undefined, ROOT)
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(config.jobs.find((job) => job.id === 'tokenomics')?.enabled).toBe(false)
+    expect(plan.tasks.some((task) => task.title === 'Backlog: tokenomics')).toBe(false)
+    expect(schedule.creates.some((create) => create.title === 'Backlog: tokenomics')).toBe(false)
+    expect(schedule.creates.map((create) => create.title)).toEqual(
+      expect.arrayContaining([
+        'Backlog: proposal',
+        'Backlog: exploratory',
+        'Backlog: implementation',
+        'Backlog: monitor',
+      ]),
+    )
+  })
+
+  it('creates one fresh-session tokenomics task in the automation checkout with the exact recurrence, private marker, and bound main-project context', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = configWith([{ id: 'tokenomics', enabled: true }])
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.created.filter((id) => id === 'tokenomics')).toHaveLength(1)
+    const creates = schedule.creates.filter((create) => create.title === 'Backlog: tokenomics')
+    expect(creates).toHaveLength(1)
+    const created = creates[0]
+    expect(created).toMatchObject({
+      title: 'Backlog: tokenomics',
+      rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+      cwd: checkout,
+      targetKind: 'new',
+    })
+    expect(created?.prompt).toContain(
+      'Run the "backlog-tokenomics" skill in this checkout for the backlog job "tokenomics".',
+    )
+    expect(created?.prompt).toContain(backlogTaskMarker('tokenomics', checkout, REGISTRY))
+    expect(created?.prompt).toContain(`Evidence root: ${ROOT}.`)
+    expect(created?.prompt).toContain('tokenomics_evidence')
+    expect(created?.prompt).toContain('tokenomics_window')
+    expect(created?.prompt).not.toContain('performance_evidence')
+    const binding = await readTaskBinding(checkout)
+    const tokenomicsTaskId = binding?.jobs.tokenomics
+    expect(tokenomicsTaskId).toBeDefined()
+    const otherIds = schedule.tasks
+      .filter((task) => task.id !== tokenomicsTaskId)
+      .map((task) => task.id)
+      .sort()
+    // Repeated bootstrap is idempotent and retains ownership.
+    const repeat = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(repeat.created).toEqual([])
+    expect(repeat.updated).toEqual([])
+    expect(repeat.removed).toEqual([])
+    expect((await readTaskBinding(checkout))?.jobs.tokenomics).toBe(tokenomicsTaskId)
+    expect(schedule.tasks.filter((task) => task.title === 'Backlog: tokenomics')).toHaveLength(1)
+    // Sync updates only the owned task on a cadence change.
+    const changed = configWith([
+      { id: 'tokenomics', enabled: true, rrule: 'DTSTART:20260101T050000Z\nRRULE:FREQ=DAILY' },
+    ])
+    const updated = await applyBacklogTasks({
+      config: changed,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(updated.updated).toEqual(['tokenomics'])
+    expect(updated.created).toEqual([])
+    expect(schedule.tasks.find((task) => task.id === tokenomicsTaskId)?.rrule).toBe(
+      'DTSTART:20260101T050000Z\nRRULE:FREQ=DAILY',
+    )
+    expect(
+      schedule.tasks
+        .filter((task) => task.id !== tokenomicsTaskId)
+        .map((task) => task.id)
+        .sort(),
+    ).toEqual(otherIds)
+    // Sync removes only the owned task when disabled, preserving unrelated schedules.
+    const disabled = configWith([{ id: 'tokenomics', enabled: false }])
+    const removed = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(removed.removed).toEqual(['tokenomics'])
+    expect(schedule.tasks.some((task) => task.id === tokenomicsTaskId)).toBe(false)
+    expect(schedule.tasks.map((task) => task.id).sort()).toEqual(otherIds)
+    expect((await readTaskBinding(checkout))?.jobs.tokenomics).toBeUndefined()
+  })
+})
+
 describe('persistent issue sessions', () => {
   const repository = 'owner/name'
 

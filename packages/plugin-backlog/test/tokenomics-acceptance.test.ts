@@ -1,0 +1,1506 @@
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { collectProjectUsageEvidence } from '../../plugin-observability/src/host/evidence.ts'
+import {
+  closer,
+  FixtureQuery,
+  session as fixtureSession,
+  human,
+  step,
+} from '../../plugin-observability/test/fixtures/evidence.ts'
+import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import { parseBacklogConfig } from '../src/host/config.ts'
+import { buildPublishTool, type PublishInput } from '../src/host/publisher.ts'
+import {
+  applyBacklogTasks,
+  backlogTaskMarker,
+  registryIdOf,
+  type ScheduleApi,
+  type ScheduleTask,
+} from '../src/host/schedule.ts'
+import { writeIdentity, writeTaskBinding } from '../src/host/state.ts'
+import {
+  accountModes,
+  allocateSubscription,
+  costPerVerifiedResult,
+  estimateComponentCost,
+} from '../src/host/tokenomics-accounting.ts'
+import {
+  collectTokenomicsEvidence,
+  type ProjectUsageResultShape,
+  type TokenomicsEvidenceSource,
+} from '../src/host/tokenomics-evidence.ts'
+import {
+  assertFrozenSelection,
+  buildFrozenIntent,
+  buildPublicDraft,
+  buildRecurrenceComment,
+  canonicalTitleFor,
+  checkTokenomicsDisclosure,
+  reconcileExistingWork,
+  tokenomicsOperationGuard,
+  tokenomicsPublishGuard,
+  verifyTokenomicsFollowUp,
+} from '../src/host/tokenomics-publication.ts'
+import {
+  evaluateGuardrails,
+  qualifyCandidate,
+  rankCandidates,
+  selectFinding,
+} from '../src/host/tokenomics-ranking.ts'
+import { loadTokenomicsConfig, resolveTariff } from '../src/host/tokenomics-tariffs.ts'
+import {
+  executeTokenomicsWindow,
+  readTokenomicsWindowRecords,
+  recordTokenomicsRejection,
+  type TokenomicsWindowContext,
+  tokenomicsWindowDirectory,
+} from '../src/host/tokenomics-window.ts'
+import {
+  DAY,
+  HOUR,
+  MINUTE,
+  preservedGuardrails,
+  SYNTHETIC_TARIFFS,
+  syntheticUsage,
+  T,
+  TOKENOMICS_CONFIG,
+  tokenomicsCandidate,
+  tokenomicsGap,
+} from './fixtures/tokenomics/index.ts'
+
+const cleanups: Array<() => void> = []
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.()
+  if (previousDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousDshHome
+})
+
+function snapshot(root: string): Record<string, string> {
+  const result: Record<string, string> = {}
+  const walk = (directory: string): void => {
+    for (const name of readdirSync(directory).sort()) {
+      const full = join(directory, name)
+      try {
+        readdirSync(full)
+        result[`${relative(root, full)}|dir`] = 'dir'
+        walk(full)
+      } catch {
+        result[relative(root, full)] = readFileSync(full).toString('base64')
+      }
+    }
+  }
+  walk(root)
+  return result
+}
+
+let previousDshHome: string | undefined
+let base = ''
+let dshHome = ''
+let project = ''
+let automation = ''
+let seq = 0
+type FixtureEvent = Parameters<typeof fixtureSession>[1][number]
+
+beforeEach(() => {
+  previousDshHome = process.env.DSH_HOME
+  base = mkdtempSync(join(tmpdir(), 'tokenomics-acceptance-'))
+  cleanups.push(() => rmSync(base, { recursive: true, force: true }))
+  dshHome = join(base, 'dsh-home')
+  project = join(base, 'main')
+  automation = join(base, 'automation')
+  mkdirSync(dshHome, { recursive: true })
+  mkdirSync(join(project, '.dsh', 'workflows', 'runs'), { recursive: true })
+  mkdirSync(automation, { recursive: true })
+  writeFileSync(join(project, 'tracked.txt'), 'unchanged tracked content\n')
+  writeFileSync(
+    join(project, '.dsh', 'workflows', 'runs', 'synthetic-run.json'),
+    '{"state":"completed"}',
+  )
+  writeFileSync(join(project, 'index.fixture'), 'index placeholder')
+  process.env.DSH_HOME = dshHome
+})
+
+function event(type: string, data: Record<string, unknown>, time: number): FixtureEvent {
+  seq += 1
+  return { type, seq, time, data } as unknown as FixtureEvent
+}
+
+function message(
+  at: number,
+  input: number,
+  options: {
+    readonly output?: number
+    readonly cacheRead?: number
+    readonly cacheWrite?: number
+    readonly provider?: string
+    readonly model?: string
+    readonly includeTotal?: boolean
+    readonly omitUsage?: boolean
+  } = {},
+) {
+  const output = options.output ?? 10
+  const cacheRead = options.cacheRead ?? 0
+  const cacheWrite = options.cacheWrite ?? 0
+  return event(
+    'assistant/message',
+    {
+      turn: 1,
+      step: 1,
+      ...(options.omitUsage === true
+        ? {}
+        : {
+            usage: {
+              inputTokens: input,
+              cacheReadTokens: cacheRead,
+              cacheWriteTokens: cacheWrite,
+              outputTokens: output,
+              ...(options.includeTotal === false
+                ? {}
+                : { totalTokens: input + cacheRead + cacheWrite + output }),
+            },
+          }),
+      message: {
+        role: 'assistant',
+        source: {
+          provider: options.provider ?? 'synthetic-provider',
+          model: options.model ?? 'synthetic-model',
+        },
+      },
+    },
+    at,
+  )
+}
+
+function attempt(
+  at: number,
+  id: string,
+  input: number,
+  kind: 'delta' | 'cumulative' | 'ambiguous',
+) {
+  return event(
+    'assistant/attempt',
+    {
+      attemptId: id,
+      semantics: kind,
+      content: 'private synthetic attempt text never returned',
+      stream: [
+        { type: 'text', text: 'private synthetic attempt text never returned' },
+        {
+          type: 'usage',
+          usage: {
+            inputTokens: input,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 1,
+            totalTokens: input + 1,
+          },
+        },
+      ],
+    },
+    at,
+  )
+}
+
+function acceptanceConfig() {
+  const parsed = parseBacklogConfig(
+    JSON.stringify({ checkout: automation, jobs: [{ id: 'tokenomics', enabled: true, cap: 5 }] }),
+    project,
+  )
+  return { ...parsed, checkoutPath: automation }
+}
+
+function context(overrides: Partial<TokenomicsWindowContext> = {}): TokenomicsWindowContext {
+  return {
+    checkoutPath: automation,
+    config: { ...TOKENOMICS_CONFIG, checkoutPath: automation },
+    callerPrompt: `Task ${backlogTaskMarker('tokenomics', automation, registryIdOf(project))}`,
+    boundRoot: project,
+    now: T + 17 * MINUTE,
+    runStart: T + 17 * MINUTE,
+    ...overrides,
+  }
+}
+
+function usageSource(): TokenomicsEvidenceSource {
+  return {
+    collectProjectUsageEvidence: async (query) => {
+      const result = await collectProjectUsageEvidence({
+        query: new FixtureQuery(acceptanceSessions),
+        root: query.root,
+        from: query.from,
+        to: query.to,
+        ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+        ...(query.include === undefined ? {} : { include: query.include }),
+        ...(query.kind === undefined ? {} : { kind: query.kind }),
+      })
+      return result as unknown as ProjectUsageResultShape
+    },
+  }
+}
+
+const acceptanceSessions = Array.from({ length: 0 }, (_unused, index) =>
+  fixtureSession(`placeholder-${String(index)}`, [], { cwd: '/placeholder' }),
+)
+
+function seedSessions(cwd: string) {
+  const workEvents = [
+    human(T - 3 * HOUR),
+    ...step(1, T - 3 * HOUR, 10 * MINUTE),
+    message(T - 2 * HOUR - 54 * MINUTE, 1_000_000, {
+      cacheRead: 2_000_000,
+      cacheWrite: 0,
+      output: 250_000,
+      includeTotal: false,
+    }),
+    attempt(T - 2 * HOUR - 50 * MINUTE, 'failed-attempt', 100, 'delta'),
+    attempt(T - 2 * HOUR - 49 * MINUTE, 'ambiguous-attempt', 7, 'ambiguous'),
+    closer('completed', T - 2 * HOUR - 30 * MINUTE),
+  ]
+  const childOwn = [
+    event('step/start', { turn: 2, step: 1 }, T - 2 * HOUR - 40 * MINUTE),
+    message(T - 2 * HOUR - 39 * MINUTE, 50_000, { output: 1000 }),
+  ]
+  const work1 = fixtureSession('work-1', workEvents, { cwd })
+  const child = fixtureSession('child-1', [...workEvents, ...childOwn], {
+    cwd,
+    parent: 'work-1',
+    inheritedEventCount: workEvents.length,
+  })
+  const work2 = fixtureSession(
+    'work-2',
+    [
+      human(T - 2 * HOUR),
+      ...step(1, T - 2 * HOUR, 5 * MINUTE),
+      message(T - 2 * HOUR + MINUTE, 10_000, {
+        provider: 'codex',
+        model: 'codex-default',
+        output: 100,
+      }),
+      message(T - 2 * HOUR + 2 * MINUTE, 5_000, {
+        omitUsage: true,
+        output: 0,
+        provider: 'synthetic-extra',
+        model: 'synthetic-extra-model',
+      }),
+      closer('completed', T - 2 * HOUR + 4 * MINUTE),
+    ],
+    { cwd },
+  )
+  const orphan = fixtureSession(
+    'orphan-child',
+    [
+      ...step(1, T - HOUR, 2 * MINUTE),
+      message(T - HOUR + MINUTE, 1000, { output: 100 }),
+      closer('completed', T - HOUR + 2 * MINUTE),
+    ],
+    { cwd, parent: 'missing-parent' },
+  )
+  const old = fixtureSession(
+    'old-work',
+    [
+      human(T - 30 * HOUR),
+      ...step(1, T - 30 * HOUR, 3 * MINUTE),
+      message(T - 30 * HOUR + MINUTE, 500),
+      closer('completed', T - 30 * HOUR + 2 * MINUTE),
+    ],
+    { cwd },
+  )
+  const research = fixtureSession(
+    'research-1',
+    [
+      human(T - 45 * MINUTE),
+      ...step(1, T - 45 * MINUTE, 2 * MINUTE),
+      message(T - 44 * MINUTE, 900),
+      closer('completed', T - 43 * MINUTE),
+    ],
+    { cwd },
+  )
+  const researchChild = fixtureSession(
+    'research-child',
+    [
+      ...step(1, T - 45 * MINUTE + MINUTE, MINUTE),
+      message(T - 45 * MINUTE + 90_000, 50),
+      closer('completed', T - 43 * MINUTE),
+    ],
+    { cwd, parent: 'research-1' },
+  )
+  return [work1, child, work2, orphan, old, research, researchChild]
+}
+
+describe('tokenomics isolated acceptance: collection and accounting', () => {
+  it('exercises all three measurement modes, four components, tariffs, boundaries, subscription limits, attempts, unlinked children, adjacent windows, and insufficient outcomes', async () => {
+    const sessions = seedSessions(project)
+    acceptanceSessions.splice(0, acceptanceSessions.length, ...sessions)
+    writeFileSync(
+      join(project, '.dsh', 'tokenomics.json'),
+      JSON.stringify({
+        tariffs: [
+          {
+            provider: 'synthetic-provider',
+            model: 'synthetic-model',
+            billingMode: 'metered',
+            currency: 'SYN',
+            effectiveFrom: '2026-01-01T00:00:00Z',
+            effectiveTo: '2026-12-14T03:00:00Z',
+            inputPerMillion: 2,
+            cacheReadPerMillion: 0.5,
+            cacheWritePerMillion: 3,
+            outputPerMillion: 8,
+          },
+          {
+            provider: 'synthetic-provider',
+            model: 'synthetic-model',
+            billingMode: 'metered',
+            currency: 'SYN',
+            effectiveFrom: '2026-12-14T03:00:00Z',
+            inputPerMillion: 4,
+            cacheReadPerMillion: 1,
+            cacheWritePerMillion: 6,
+            outputPerMillion: 16,
+          },
+        ],
+      }),
+    )
+    await writeIdentity(automation, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    await writeTaskBinding(automation, {
+      checkout: automation,
+      mainRoot: project,
+      jobs: { tokenomics: 'task-1' },
+    })
+    const mainBefore = snapshot(project)
+    const deps = {
+      boundRoot: project,
+      automationCheckout: automation,
+      config: {
+        ...TOKENOMICS_CONFIG,
+        checkoutPath: automation,
+        jobs: [{ ...TOKENOMICS_CONFIG.jobs[0]!, cap: 5 }],
+      },
+      callerPrompt: context().callerPrompt,
+      callerSessionId: 'research-1',
+      now: T + 17 * MINUTE,
+      runStart: T + 17 * MINUTE,
+      isDirectory: () => true,
+      loadRecords: async () => [],
+      loadResearchSessions: async () => ['research-1'],
+      loadTariffs: loadTokenomicsConfig,
+      source: usageSource(),
+    }
+    const current = await collectTokenomicsEvidence({ window: 'current' }, deps)
+    expect(current.ok).toBe(true)
+    if (!current.ok) return
+    expect(current.mode).toBe('estimated')
+    expect(current.window).toEqual({ from: T - DAY, to: T, label: 'current' })
+    const usage = current.usage as {
+      components: {
+        inputTokens: number
+        cacheReadTokens: number
+        cacheWriteTokens: number
+        outputTokens: number
+        messages: number
+        completeMessages: number
+      }
+      attempts: {
+        attributed: { inputTokens: number }
+        unresolved: { inputTokens: number }
+        independentDeltas: number
+        ambiguous: number
+      }
+      byRoute: Array<{ provider?: string; model?: string; resolved: boolean }>
+    }
+    expect(usage.components).toMatchObject({
+      inputTokens: 1_000_000 + 50_000 + 10_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 0,
+      outputTokens: 250_000 + 1000 + 100,
+    })
+    expect(usage.components.messages).toBeGreaterThan(usage.components.completeMessages)
+    expect(
+      usage.byRoute.some(
+        (route) =>
+          route.provider === 'synthetic-provider' &&
+          route.model === 'synthetic-model' &&
+          route.resolved,
+      ),
+    ).toBe(true)
+    expect(usage.byRoute.some((route) => route.model === 'codex-default' && !route.resolved)).toBe(
+      true,
+    )
+    expect(usage.attempts.independentDeltas).toBe(1)
+    expect(usage.attempts.ambiguous).toBe(1)
+    expect(usage.attempts.unresolved.inputTokens).toBe(7)
+    expect(usage.attempts.attributed.inputTokens).toBe(100)
+    const cost = current.cost as {
+      mode: string
+      unknown: string[]
+      totals: Array<{ mode: string; currency?: string; amount: number }>
+    }
+    expect(cost.mode).toBe('estimated')
+    expect(cost.unknown.length).toBeGreaterThan(0)
+    const outcomes = current.outcomes as {
+      verifiedResult: number
+      percentiles: { tokensPerEpisode: { p50?: number } }
+    }
+    expect(outcomes.verifiedResult).toBe(0)
+    const effectiveness = current.effectiveness as { known: boolean; reason: string }
+    expect(effectiveness.known).toBe(false)
+    expect(effectiveness.reason).toMatch(/horizon|zero verified results|insufficient|unsupported/u)
+    const candidates = current.candidates as Array<{
+      type: string
+      gap?: { missingMeasurement: string; observedExposure: number; savings: string }
+    }>
+    expect(
+      candidates.some(
+        (candidate) =>
+          candidate.type === 'measurement-gap' &&
+          candidate.gap?.missingMeasurement.includes('child') === true,
+      ),
+    ).toBe(true)
+    expect(JSON.stringify(current)).not.toContain('private synthetic attempt text')
+    const research = current.research as {
+      available: boolean
+      partial: boolean
+      cutoff: number
+      usage: { inputTokens: number; outputTokens: number }
+      netSaving: string
+    }
+    expect(research).toMatchObject({
+      available: true,
+      partial: true,
+      cutoff: T + 17 * MINUTE,
+      netSaving: 'unknown',
+    })
+    expect(research.usage.inputTokens).toBe(950)
+    expect(research.usage.outputTokens).toBe(20)
+
+    // Adjacent windows reconcile; research stays outside the workload in both.
+    const previous = await collectTokenomicsEvidence({ window: 'previous' }, deps)
+    const recent = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+    expect(previous.ok && recent.ok).toBe(true)
+    if (!previous.ok || !recent.ok) return
+    const inputOf = (value: Record<string, unknown>) =>
+      (value.usage as { components: { inputTokens: number } }).components.inputTokens
+    expect(inputOf(previous as unknown as Record<string, unknown>)).toBe(500)
+    expect(
+      inputOf(current as unknown as Record<string, unknown>) +
+        inputOf(previous as unknown as Record<string, unknown>),
+    ).toBe(inputOf(recent as unknown as Record<string, unknown>))
+
+    // Three modes: confirmed billed precedence, estimated tariff, and resource-only.
+    const modes = accountModes({
+      billed: [
+        { amount: 12, currency: 'SYN', population: 'pop', attributable: true, confirmed: true },
+      ],
+      estimated: [{ amount: 7, currency: 'SYN', population: 'pop', complete: true }],
+      resource: [{ amount: 1000, unit: 'tokens', population: 'pop' }],
+    })
+    expect(modes.mode).toBe('billed')
+    expect(modes.entries.some((entry) => entry.mode === 'estimated')).toBe(false)
+    const resourceOnly = accountModes({ resource: [{ amount: 42, unit: 'tokens' }] })
+    expect(resourceOnly.mode).toBe('resource')
+    // Mixed routes, missing fields, explicit zeros, and tariff boundaries.
+    expect(
+      estimateComponentCost(syntheticUsage({ W: 0 }), {
+        inputPerMillion: 2,
+        cacheReadPerMillion: 0.5,
+        outputPerMillion: 8,
+        currency: 'SYN',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      estimateComponentCost(syntheticUsage({ W: undefined }), SYNTHETIC_TARIFFS[1]!),
+    ).toMatchObject({ ok: false })
+    const tariffAtBoundary = resolveTariff(
+      [
+        {
+          provider: 'p',
+          model: 'm',
+          billingMode: 'metered',
+          currency: 'SYN',
+          effectiveFrom: '2026-01-01T00:00:00Z',
+          effectiveTo: '2026-12-14T03:00:00Z',
+          inputPerMillion: 1,
+        },
+        {
+          provider: 'p',
+          model: 'm',
+          billingMode: 'metered',
+          currency: 'SYN',
+          effectiveFrom: '2026-12-14T03:00:00Z',
+          inputPerMillion: 2,
+        },
+      ],
+      { provider: 'p', model: 'm' },
+      Date.UTC(2026, 11, 14, 3),
+    )
+    expect(tariffAtBoundary.ok && tariffAtBoundary.tariff.inputPerMillion).toBe(2)
+    const subscription = allocateSubscription({
+      subscriptionAmount: 100,
+      currency: 'SYN',
+      allocationBasis: 'task-minutes',
+      billingPeriodFrom: '2026-12-01T00:00:00Z',
+      billingPeriodTo: '2027-01-01T00:00:00Z',
+      billingPeriodQuotaUnits: 10_000,
+      observedPeriodFrom: '2026-12-01T00:00:00Z',
+      observedPeriodTo: '2027-01-01T00:00:00Z',
+      taskQuotaUnits: 250,
+      taskBasis: 'task-minutes',
+      quotaUnit: 'quota-units',
+      taskUnit: 'quota-units',
+    })
+    expect(subscription).toMatchObject({
+      ok: true,
+      allocatedCost: 2.5,
+      isAllocation: true,
+      confirmedPaymentSaving: false,
+    })
+    expect(
+      allocateSubscription({
+        subscriptionAmount: 100,
+        allocationBasis: 'task-minutes',
+        billingPeriodFrom: '2026-12-01T00:00:00Z',
+        billingPeriodTo: '2027-01-01T00:00:00Z',
+        billingPeriodQuotaUnits: 0,
+      }),
+    ).toMatchObject({ ok: false })
+    // Insufficient outcome evidence and incompatible cohorts remain unknown.
+    const insufficient = costPerVerifiedResult({
+      episodes: [
+        {
+          id: 'one',
+          start: T - HOUR,
+          completedAt: T - 30 * MINUTE,
+          outcome: 'completed',
+          checkpoints: [{ outcome: 'done', verifiedCount: 1 }],
+        },
+      ],
+      attempts: [{ episodeId: 'one', cost: 5, mode: 'estimated', unit: 'SYN' }],
+      cohort: { from: T - 7 * DAY, to: T, mode: 'estimated', unit: 'SYN' },
+    })
+    expect(insufficient).toMatchObject({ ok: false, reason: 'insufficient-observations' })
+    const unknown = costPerVerifiedResult({
+      episodes: [],
+      cohort: { from: T - 7 * DAY, to: T, mode: 'resource', unit: 'tokens' },
+    })
+    expect(unknown).toMatchObject({ ok: false, reason: 'zero-verified-results' })
+    expect(
+      checkTokenomicsDisclosure({
+        body: 'Resource use fell 20% relative; see docs/contributing.md.',
+        mode: 'resource',
+      }),
+    ).toEqual({ ok: true })
+    expect(snapshot(project)).toEqual(mainBefore)
+    expect(readdirSync(dshHome)).toEqual([])
+  })
+})
+
+interface StubTask {
+  id: string
+  title: string
+  prompt: string
+  rrule: string
+  status?: string
+}
+
+class StubSchedule implements ScheduleApi {
+  tasks: StubTask[] = []
+  creates = 0
+  private next = 1
+  async create(request: {
+    title: string
+    prompt: string
+    timing: { rrule: string }
+    target: { create: { cwd: string } }
+  }): Promise<ScheduleTask> {
+    this.creates += 1
+    const task: StubTask = {
+      id: `task-${String(this.next)}`,
+      title: request.title,
+      prompt: request.prompt,
+      rrule: request.timing.rrule,
+      status: 'active',
+    }
+    this.next += 1
+    this.tasks.push(task)
+    return task
+  }
+  async list(request: { limit?: number; offset?: number }) {
+    const offset = request.offset ?? 0
+    const limit = request.limit ?? 100
+    return { items: this.tasks.slice(offset, offset + limit), total: this.tasks.length }
+  }
+  async edit(
+    request:
+      | { id: string; action: 'delete' }
+      | {
+          id: string
+          action: 'update'
+          patch: { title?: string; prompt?: string; timing?: { rrule: string }; target?: unknown }
+        },
+  ) {
+    if (request.action === 'delete')
+      this.tasks = this.tasks.filter((task) => task.id !== request.id)
+    else {
+      const task = this.tasks.find((entry) => entry.id === request.id)
+      if (task !== undefined) {
+        if (request.patch.title !== undefined) task.title = request.patch.title
+        if (request.patch.prompt !== undefined) task.prompt = request.patch.prompt
+        if (request.patch.timing !== undefined) task.rrule = request.patch.timing.rrule
+      }
+    }
+    return { ok: true }
+  }
+}
+
+interface AcceptanceIssue {
+  number: number
+  title: string
+  body: string
+  state: 'OPEN' | 'CLOSED'
+  labels: string[]
+  author: { login: string; is_bot: boolean }
+  comments: Array<{ author: { login: string; is_bot: boolean }; body: string }>
+}
+
+function acceptanceGithub(initial: AcceptanceIssue[] = []) {
+  const calls: string[][] = []
+  const issues = initial.map((issue) => ({
+    ...issue,
+    labels: [...issue.labels],
+    comments: [...issue.comments],
+  }))
+  let loseNextCreate = false
+  let failAfterComment = false
+  let lastWasComment = false
+  const runner: CommandRunner = {
+    run: (_command, args): Promise<CommandResult> => {
+      calls.push([...args])
+      if (lastWasComment && args[1] === 'view' && failAfterComment) {
+        lastWasComment = false
+        failAfterComment = false
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'could not be read back' })
+      }
+      lastWasComment = false
+      if (args[0] === 'issue' && args[1] === 'list') {
+        const labelIndex = args.indexOf('--label')
+        const label = labelIndex === -1 ? undefined : args[labelIndex + 1]
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: JSON.stringify(
+            issues
+              .filter((issue) => label === undefined || issue.labels.includes(label ?? ''))
+              .map((issue) => ({
+                number: issue.number,
+                title: issue.title,
+                body: issue.body,
+                state: issue.state,
+                labels: issue.labels.map((name) => ({ name })),
+                author: issue.author,
+              })),
+          ),
+          stderr: '',
+        })
+      }
+      if (args[0] === 'issue' && args[1] === 'create') {
+        const title = args[args.indexOf('--title') + 1] ?? ''
+        const body = args[args.indexOf('--body') + 1] ?? ''
+        const labels: string[] = []
+        for (let index = 0; index < args.length; index += 1) {
+          if (args[index] === '--label') labels.push(args[index + 1] ?? '')
+        }
+        const number =
+          issues.length === 0 ? 100 : Math.max(...issues.map((issue) => issue.number)) + 1
+        issues.push({
+          number,
+          title,
+          body,
+          state: 'OPEN',
+          labels,
+          author: { login: 'synthetic-app[bot]', is_bot: true },
+          comments: [],
+        })
+        if (loseNextCreate) {
+          loseNextCreate = false
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'lost create response' })
+        }
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: `https://github.com/owner/name/issues/${String(number)}`,
+          stderr: '',
+        })
+      }
+      if (args[0] === 'issue' && args[1] === 'view') {
+        const number = Number(args[2])
+        const issue = issues.find((entry) => entry.number === number)
+        if (issue === undefined)
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'missing' })
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: issue.number,
+            title: issue.title,
+            body: issue.body,
+            state: issue.state,
+            labels: issue.labels.map((name) => ({ name })),
+            author: issue.author,
+            comments: issue.comments,
+          }),
+          stderr: '',
+        })
+      }
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        const issue = issues.find((entry) => entry.number === Number(args[2]))
+        if (issue === undefined)
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'missing' })
+        issue.comments.push({
+          author: { login: 'synthetic-app[bot]', is_bot: true },
+          body: args[args.indexOf('--body') + 1] ?? '',
+        })
+        lastWasComment = true
+        return Promise.resolve({ exitCode: 0, stdout: 'ok', stderr: '' })
+      }
+      if (args[0] === 'issue' && args[1] === 'reopen') {
+        const issue = issues.find((entry) => entry.number === Number(args[2]))
+        if (issue !== undefined) issue.state = 'OPEN'
+        return Promise.resolve({ exitCode: 0, stdout: 'ok', stderr: '' })
+      }
+      if (args[0] === 'issue' && args[1] === 'edit') {
+        const issue = issues.find((entry) => entry.number === Number(args[2]))
+        if (issue !== undefined) {
+          for (let index = 0; index < args.length; index += 1) {
+            if (
+              args[index] === '--add-label' &&
+              args[index + 1] !== undefined &&
+              !issue.labels.includes(args[index + 1] ?? '')
+            )
+              issue.labels.push(args[index + 1] ?? '')
+          }
+        }
+        return Promise.resolve({ exitCode: 0, stdout: 'ok', stderr: '' })
+      }
+      return Promise.resolve({ exitCode: 1, stdout: '', stderr: `unsupported ${args.join(' ')}` })
+    },
+  }
+  return {
+    runner,
+    calls,
+    issues,
+    loseNextCreate: () => {
+      loseNextCreate = true
+    },
+    failNextReadbackAfterComment: () => {
+      failAfterComment = true
+    },
+  }
+}
+
+function publishToolFor(root: string, rig: ReturnType<typeof acceptanceGithub>, tokens: string[]) {
+  return buildPublishTool({
+    resolveRoot: () => root,
+    gh: rig.runner,
+    token: async () => {
+      tokens.push('token')
+      return 'ghs_app'
+    },
+    readConfig: () => ({ ...TOKENOMICS_CONFIG, checkoutPath: root }) as PublishInput['config'],
+    guard: (input) => tokenomicsPublishGuard(input),
+    authorizeOperation: (input) => tokenomicsOperationGuard(input),
+    onRejected: async (rejected) => {
+      const recorded = await recordTokenomicsRejection({
+        checkoutPath: rejected.root,
+        ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
+        ...((rejected.logicalRunId ?? rejected.runId) === undefined
+          ? {}
+          : { runId: rejected.logicalRunId ?? rejected.runId }),
+        reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
+        diagnostics: [`rule ${rejected.rule}`],
+      })
+      if (!recorded.ok) throw new Error(recorded.remedy)
+    },
+  })
+}
+
+function execFor(runId: string): ToolRunContext {
+  return { signal: new AbortController().signal, agent: { id: runId } } as unknown as ToolRunContext
+}
+
+describe('tokenomics isolated acceptance: schedule, windows, publication, and follow-up', () => {
+  it('supports disabled/bootstrap/sync with a stubbed schedule and keeps private state out of the main project', async () => {
+    await writeIdentity(automation, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    const schedule = new StubSchedule()
+    const mainBefore = snapshot(project)
+    const disabled = parseBacklogConfig(JSON.stringify({ checkout: automation }), project)
+    const disabledPlan = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: automation,
+      registryRoot: project,
+      schedule,
+    })
+    expect(disabled.jobs.find((job) => job.id === 'tokenomics')?.enabled).toBe(false)
+    expect(disabledPlan.tasks.some((task) => task.title === 'Backlog: tokenomics')).toBe(false)
+    expect(schedule.tasks.some((task) => task.title === 'Backlog: tokenomics')).toBe(false)
+    const enabled = acceptanceConfig()
+    const bootstrap = await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: automation,
+      registryRoot: project,
+      schedule,
+    })
+    expect(bootstrap.created.filter((id) => id === 'tokenomics')).toEqual(['tokenomics'])
+    const tokenomicsTask = schedule.tasks.find((task) => task.title === 'Backlog: tokenomics')
+    expect(tokenomicsTask?.rrule).toBe('DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY')
+    expect(tokenomicsTask?.prompt).toContain(tokenomicsMarkerForAutomation())
+    expect(schedule.tasks.filter((task) => task.title === 'Backlog: tokenomics')).toHaveLength(1)
+    const repeat = await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: automation,
+      registryRoot: project,
+      schedule,
+    })
+    expect(repeat.created).toEqual([])
+    expect(snapshot(project)).toEqual(mainBefore)
+    expect(snapshot(dshHome)).toEqual({})
+  })
+
+  it('covers both finding types, guardrail regressions, quiet, recurrence, concurrency, lost response, failed read-back, commercial rejection, replay, and follow-up with at most one finding per window', async () => {
+    await writeIdentity(automation, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    await writeTaskBinding(automation, {
+      checkout: automation,
+      mainRoot: project,
+      jobs: { tokenomics: 'task-1' },
+    })
+    mkdirSync(join(automation, '.dsh', 'backlog', 'approvals'), { recursive: true })
+    writeFileSync(
+      join(automation, '.dsh', 'backlog', 'approvals', '42.json'),
+      '{"approval":"sentinel"}',
+    )
+    const approvalsBefore = readFileSync(
+      join(automation, '.dsh', 'backlog', 'approvals', '42.json'),
+      'utf8',
+    )
+    const mainBefore = snapshot(project)
+    const rig = acceptanceGithub()
+    const tokens: string[] = []
+    const tool = publishToolFor(automation, rig, tokens)
+
+    // Concurrent delivery of the same occurrence: only one claim holder.
+    const first = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-a', attempt: 'attempt-a', leaseTtlMs: 4 * HOUR },
+      context({ now: T + 5 * MINUTE }),
+    )
+    expect(first.ok).toBe(true)
+    const competitor = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-b', attempt: 'attempt-b' },
+      context({ now: T + 6 * MINUTE }),
+    )
+    expect(competitor).toMatchObject({ ok: false, reason: 'window-claimed' })
+    // Quiet window and replay.
+    const quiet = await executeTokenomicsWindow(
+      {
+        action: 'complete',
+        runId: 'run-a',
+        attempt: 'attempt-a',
+        outcome: 'quiet',
+        report: 'quiet-private-report',
+      },
+      context({ now: T + 7 * MINUTE }),
+    )
+    expect(quiet.ok).toBe(true)
+    const quietReplay = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'fresh' },
+      context({ now: T + 15 * MINUTE }),
+    )
+    expect(quietReplay).toMatchObject({ ok: true, replayed: true, record: { state: 'quiet' } })
+
+    // Guardrail regressions block verified optimization: lower spend with higher CPVR, abandonment, and slower active time.
+    const regressed = evaluateGuardrails({
+      scorecards: [
+        {
+          rowId: 'row',
+          label: 'synthetic',
+          matched: true,
+          deltas: { verifiedShare: 0, activeMinutesP50: 4 },
+          treated: { n: 10 },
+          control: { n: 10 },
+        },
+      ],
+      completion: {
+        verifiedBefore: 0.5,
+        verifiedAfter: 0.7,
+        overallBefore: 0.6,
+        overallAfter: 0.4,
+        failedBefore: 0.1,
+        failedAfter: 0.2,
+        cutBefore: 0.05,
+        cutAfter: 0.05,
+      },
+      activeTime: { beforeP50: 10, afterP50: 14, beforeP90: 20, afterP90: 30 },
+      verificationPreserved: true,
+      ownerIntervention: { before: 1, after: 1 },
+      processEffort: { before: 2, after: 2 },
+      costPerVerifiedResult: { before: 10, after: 12 },
+      workloadComparable: true,
+      routeComparable: true,
+      tariffComparable: true,
+      cacheComparable: true,
+      mechanismDemonstrated: true,
+    })
+    expect(regressed.preserved).toBe(false)
+    expect(regressed.regressed).toBe(true)
+    const blocked = tokenomicsCandidate({
+      id: 'blocked-opt',
+      guardrails: preservedGuardrails().map((entry) =>
+        entry.name === 'overall-completion' ? { ...entry, status: 'regressed' } : entry,
+      ),
+    })
+    expect(qualifyCandidate(blocked).level).not.toBe('verified')
+    expect(selectFinding({ ranking: rankCandidates([blocked]) }).outcome).toBe('quiet')
+
+    // Both finding types: verified optimization and qualifying measurement gap.
+    const optimizationCandidate = tokenomicsCandidate({ id: 'verified-opt' })
+    const optimizationTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: optimizationCandidate.component,
+      mechanism: optimizationCandidate.mechanism,
+    })
+    const optimizationDraft = buildPublicDraft({
+      type: 'optimization',
+      mode: 'resource',
+      unit: 'tokens/day',
+      component: optimizationCandidate.component,
+      mechanism: optimizationCandidate.mechanism,
+      impact: {
+        supportedSaving: '1200 tokens/day',
+        affectedResults: 5,
+        rank: 1,
+        totalRanked: 1,
+        evidenceQuality: 'verified',
+        causeConfidence: 'controlled',
+      },
+      selection: {
+        rationale: 'Highest verified resource saving.',
+        candidates: [
+          { label: 'Candidate A', summary: 'repeated context', impact: '1200 tokens/day' },
+        ],
+      },
+      evidence: {
+        window: { from: '2026-12-07T04:00:00Z', to: '2026-12-14T04:00:00Z', label: 'recent' },
+        occurrences: 5,
+        independentSamples: 3,
+        coverage: '100%',
+        baselineProvenance: 'controlled',
+        calculationMethod: 'observed minus baseline',
+        publicSafeValues: '1200 tokens/day',
+      },
+      cause: 'Unchanged context was repeatedly transmitted.',
+      direction: 'Reuse unchanged context for the next comparable work.',
+      acceptance: ['cost per verified result falls over seven comparable days'],
+      guardrails: ['verified completion preserved', 'active time p50 and p90 preserved'],
+    })
+    expect(optimizationTitle).toContain('[Tokenomics][Optimize]')
+    const gap = tokenomicsGap({
+      id: 'child-gap',
+      observedExposure: 5000,
+      blockedDecision: 'decide child attribution',
+    })
+    const gapCandidate = tokenomicsCandidate({
+      id: 'gap-cand',
+      type: 'measurement-gap',
+      mechanism: gap.missingMeasurement,
+      missingMeasurement: gap.missingMeasurement,
+      gap,
+    })
+    const gapSelection = selectFinding({ ranking: rankCandidates([gapCandidate]), gaps: [gap] })
+    expect(gapSelection.outcome).toBe('measurement-gap')
+    const measurementDraft = buildPublicDraft({
+      type: 'measurement-gap',
+      mode: 'resource',
+      unit: 'tokens',
+      component: 'Observability',
+      mechanism: gap.missingMeasurement,
+      missingMeasurement: gap.missingMeasurement,
+      impact: {
+        observedExposure: '5000 tokens',
+        affectedResults: 49,
+        rank: 1,
+        totalRanked: 1,
+        evidenceQuality: 'observed',
+        causeConfidence: 'unknown',
+      },
+      selection: { rationale: 'Observed exposure blocks a decision.', candidates: [] },
+      evidence: {
+        window: { from: '2026-12-07T04:00:00Z', to: '2026-12-14T04:00:00Z', label: 'recent' },
+        coverage: 'coverage limitations listed',
+        observedExposure: '5000 tokens',
+      },
+      cause: 'Unresolved child sessions carry recorded consumption.',
+      direction:
+        'Capture the smallest durable relationship linking a child launch to its originating operation.',
+      acceptance: ['attribute parallel children and adjacent windows exactly once'],
+      guardrails: ['no child content is published'],
+    })
+    expect(measurementDraft.body).toContain('Recoverable savings: unknown')
+
+    // Quiet replay does not reconsider; day 2 creates the canonical optimization issue.
+    const day2 = T + DAY
+    const claim2 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-create', attempt: 'attempt-create', leaseTtlMs: 4 * HOUR },
+      context({ now: day2 + 17 * MINUTE, runStart: day2 + 17 * MINUTE }),
+    )
+    expect(claim2.ok).toBe(true)
+    if (!claim2.ok) return
+    const intentCreate = buildFrozenIntent({
+      window: { instant: claim2.record!.instant, from: day2 - DAY, to: day2, label: 'current' },
+      mode: 'resource',
+      type: 'optimization',
+      candidateId: optimizationCandidate.id,
+      title: optimizationDraft.title,
+      runId: 'run-create',
+      intent: 'create',
+      body: optimizationDraft.body,
+      labels: optimizationDraft.labels,
+    })
+    const frozenCreate = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-create', attempt: 'attempt-create', intent: intentCreate },
+      context({ now: day2 + 18 * MINUTE }),
+    )
+    expect(frozenCreate.ok).toBe(true)
+    expect(
+      await assertFrozenSelection({
+        root: automation,
+        config: acceptanceConfig(),
+        jobId: 'tokenomics',
+        title: intentCreate.title,
+        body: intentCreate.body,
+        labels: ['tokenomics'],
+        occurrence: intentCreate.occurrence,
+        runId: 'run-create',
+      }),
+    ).toMatchObject({ ok: true })
+    const created = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intentCreate.title,
+        body: intentCreate.body,
+        labels: ['tokenomics'],
+        occurrence: intentCreate.occurrence,
+      },
+      execFor('run-create'),
+    )
+    expect(created).toMatchObject({ action: 'created', issue: 100 })
+    const published2 = await executeTokenomicsWindow(
+      { action: 'complete', runId: 'run-create', attempt: 'attempt-create', outcome: 'published' },
+      context({ now: day2 + 20 * MINUTE }),
+    )
+    expect(published2.ok).toBe(true)
+    expect(tokens).toHaveLength(1)
+
+    // Day 3: canonical recurrence is a comment, consuming the window allowance even with cap 5.
+    const day3 = T + 2 * DAY
+    const claim3 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-comment', attempt: 'attempt-comment', leaseTtlMs: 4 * HOUR },
+      context({ now: day3 + 17 * MINUTE, runStart: day3 + 17 * MINUTE }),
+    )
+    expect(claim3.ok).toBe(true)
+    if (!claim3.ok) return
+    const existingIssue = rig.issues.find((issue) => issue.number === 100)
+    if (existingIssue === undefined) throw new Error('created issue missing')
+    const reconciled = reconcileExistingWork(optimizationCandidate, {
+      issues: [
+        {
+          number: existingIssue.number,
+          title: existingIssue.title,
+          body: existingIssue.body,
+          appAuthor: true,
+          author: existingIssue.author.login,
+          state: 'OPEN',
+          labels: existingIssue.labels,
+        },
+      ],
+      appLogin: 'synthetic-app@[bot]',
+    })
+    expect(reconciled).toMatchObject({ status: 'full', action: 'comment', canonicalIssue: 100 })
+    const recurrenceBody = buildRecurrenceComment({
+      type: 'optimization',
+      metrics: [{ label: 'Tokens/day', previous: '1400', current: '1200', delta: '-200' }],
+      affectedResults: { previous: 5, current: 5, delta: 0 },
+      coverageDelta: 'unchanged',
+    })
+    const intentComment = buildFrozenIntent({
+      window: { instant: claim3.record!.instant, from: day3 - DAY, to: day3, label: 'current' },
+      mode: 'resource',
+      type: 'optimization',
+      candidateId: optimizationCandidate.id,
+      title: optimizationDraft.title,
+      runId: 'run-comment',
+      intent: 'comment',
+      body: recurrenceBody,
+      labels: ['tokenomics'],
+    })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-comment', attempt: 'attempt-comment', intent: intentComment },
+      context({ now: day3 + 18 * MINUTE }),
+    )
+    const commented = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intentComment.title,
+        body: intentComment.body,
+        labels: ['tokenomics'],
+        occurrence: intentComment.occurrence,
+      },
+      execFor('run-comment'),
+    )
+    expect(commented).toMatchObject({ action: 'commented', issue: 100 })
+    expect(existingIssue.comments).toHaveLength(1)
+    expect(
+      (
+        await executeTokenomicsWindow(
+          {
+            action: 'complete',
+            runId: 'run-comment',
+            attempt: 'attempt-comment',
+            outcome: 'published',
+          },
+          context({ now: day3 + 20 * MINUTE }),
+        )
+      ).ok,
+    ).toBe(true)
+    await expect(
+      tool.execute(
+        {
+          job: 'tokenomics',
+          title: intentComment.title,
+          body: intentComment.body,
+          labels: ['tokenomics'],
+          occurrence: intentComment.occurrence,
+        },
+        execFor('run-comment'),
+      ),
+    ).rejects.toThrow(/no frozen tokenomics publication intent/u)
+    expect(existingIssue.comments).toHaveLength(1)
+
+    // Day 4: a lost create response stays pending; retry reconciles one create with no duplicate comment.
+    const day4 = T + 3 * DAY
+    const claim4 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-lost', attempt: 'attempt-lost', leaseTtlMs: 4 * HOUR },
+      context({ now: day4 + 17 * MINUTE, runStart: day4 + 17 * MINUTE }),
+    )
+    expect(claim4.ok).toBe(true)
+    if (!claim4.ok) return
+    const secondTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: 'Observability',
+      mechanism: 'avoid repeated recomputation',
+    })
+    const secondBody = '## 1. Expected daily impact\n\nSynthetic resource finding.'
+    const intentLost = buildFrozenIntent({
+      window: { instant: claim4.record!.instant, from: day4 - DAY, to: day4, label: 'current' },
+      mode: 'resource',
+      type: 'optimization',
+      candidateId: 'second-opt',
+      title: secondTitle,
+      runId: 'run-lost',
+      intent: 'create',
+      body: secondBody,
+      labels: ['tokenomics'],
+    })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-lost', attempt: 'attempt-lost', intent: intentLost },
+      context({ now: day4 + 18 * MINUTE }),
+    )
+    rig.loseNextCreate()
+    await expect(
+      tool.execute(
+        {
+          job: 'tokenomics',
+          title: intentLost.title,
+          body: intentLost.body,
+          labels: ['tokenomics'],
+          occurrence: intentLost.occurrence,
+        },
+        execFor('run-lost'),
+      ),
+    ).rejects.toThrow(/creating the issue failed/u)
+    expect(
+      (await readTokenomicsWindowRecords(automation)).find((record) => record.instant === day4)
+        ?.state,
+    ).toBe('pending')
+    const retryLost = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intentLost.title,
+        body: intentLost.body,
+        labels: ['tokenomics'],
+        occurrence: intentLost.occurrence,
+      },
+      execFor('run-lost'),
+    )
+    expect(retryLost).toMatchObject({ action: 'created' })
+    expect(rig.issues.filter((issue) => issue.title === secondTitle)).toHaveLength(1)
+    expect(rig.issues.find((issue) => issue.title === secondTitle)?.comments).toHaveLength(0)
+    expect(
+      (
+        await executeTokenomicsWindow(
+          { action: 'complete', runId: 'run-lost', attempt: 'attempt-lost', outcome: 'published' },
+          context({ now: day4 + 20 * MINUTE }),
+        )
+      ).ok,
+    ).toBe(true)
+
+    // Day 5: failed read-back leaves a comment intent pending.
+    const day5 = T + 4 * DAY
+    const claim5 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-readback', attempt: 'attempt-readback', leaseTtlMs: 4 * HOUR },
+      context({ now: day5 + 17 * MINUTE, runStart: day5 + 17 * MINUTE }),
+    )
+    expect(claim5.ok).toBe(true)
+    if (!claim5.ok) return
+    const intentReadback = buildFrozenIntent({
+      window: { instant: claim5.record!.instant, from: day5 - DAY, to: day5, label: 'current' },
+      mode: 'resource',
+      type: 'optimization',
+      candidateId: 'second-opt',
+      title: secondTitle,
+      runId: 'run-readback',
+      intent: 'comment',
+      body: recurrenceBody,
+      labels: ['tokenomics'],
+    })
+    await executeTokenomicsWindow(
+      {
+        action: 'freeze',
+        runId: 'run-readback',
+        attempt: 'attempt-readback',
+        intent: intentReadback,
+      },
+      context({ now: day5 + 18 * MINUTE }),
+    )
+    rig.failNextReadbackAfterComment()
+    await expect(
+      tool.execute(
+        {
+          job: 'tokenomics',
+          title: intentReadback.title,
+          body: intentReadback.body,
+          labels: ['tokenomics'],
+          occurrence: intentReadback.occurrence,
+        },
+        execFor('run-readback'),
+      ),
+    ).rejects.toThrow(/could not be read back/u)
+    expect(
+      (await readTokenomicsWindowRecords(automation)).find((record) => record.instant === day5)
+        ?.state,
+    ).toBe('pending')
+    const reconciledReadback = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intentReadback.title,
+        body: intentReadback.body,
+        labels: ['tokenomics'],
+        occurrence: intentReadback.occurrence,
+      },
+      execFor('run-readback'),
+    )
+    expect(reconciledReadback).toMatchObject({ action: 'unchanged' })
+    expect(
+      (
+        await executeTokenomicsWindow(
+          {
+            action: 'complete',
+            runId: 'run-readback',
+            attempt: 'attempt-readback',
+            outcome: 'published',
+          },
+          context({ now: day5 + 22 * MINUTE }),
+        )
+      ).ok,
+    ).toBe(true)
+
+    // Day 6: commercial disclosure rejection withholds privately, permits no retry/substitute, and frees day 7.
+    const day6 = T + 5 * DAY
+    const claim6 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-reject', attempt: 'attempt-reject', leaseTtlMs: 4 * HOUR },
+      context({ now: day6 + 17 * MINUTE, runStart: day6 + 17 * MINUTE }),
+    )
+    expect(claim6.ok).toBe(true)
+    if (!claim6.ok) return
+    const commercialBody = '## 1. Expected daily impact\n\ninputPerMillion: 2'
+    const intentReject = buildFrozenIntent({
+      window: { instant: claim6.record!.instant, from: day6 - DAY, to: day6, label: 'current' },
+      mode: 'resource',
+      type: 'optimization',
+      candidateId: 'rejected-opt',
+      title: canonicalTitleFor({
+        type: 'optimization',
+        component: 'Workflows',
+        mechanism: 'rejected mechanism',
+      }),
+      runId: 'run-reject',
+      intent: 'create',
+      body: commercialBody,
+      labels: ['tokenomics'],
+    })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-reject', attempt: 'attempt-reject', intent: intentReject },
+      context({ now: day6 + 18 * MINUTE }),
+    )
+    const callsBeforeReject = rig.calls.length
+    const tokensBeforeReject = tokens.length
+    await expect(
+      tool.execute(
+        {
+          job: 'tokenomics',
+          title: intentReject.title,
+          body: intentReject.body,
+          labels: ['tokenomics'],
+          occurrence: intentReject.occurrence,
+        },
+        execFor('run-reject'),
+      ),
+    ).rejects.toThrow(/disclosure check rejected/u)
+    expect(rig.calls).toHaveLength(callsBeforeReject)
+    expect(tokens).toHaveLength(tokensBeforeReject)
+    const withheld = (await readTokenomicsWindowRecords(automation)).find(
+      (record) => record.instant === day6,
+    )
+    expect(withheld).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+      selection: intentReject,
+    })
+    const freshReplay = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'fresh-replay' },
+      context({ now: day6 + 30 * MINUTE, runStart: day6 + 30 * MINUTE }),
+    )
+    expect(freshReplay).toMatchObject({ ok: true, replayed: true, record: { state: 'withheld' } })
+    const day7 = T + 6 * DAY
+    const claim7 = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-measure', attempt: 'attempt-measure', leaseTtlMs: 4 * HOUR },
+      context({ now: day7 + 17 * MINUTE, runStart: day7 + 17 * MINUTE }),
+    )
+    expect(claim7.ok).toBe(true)
+    if (!claim7.ok) return
+    // Publish the measurement-gap finding for day 7.
+    const intentMeasure = buildFrozenIntent({
+      window: { instant: claim7.record!.instant, from: day7 - DAY, to: day7, label: 'current' },
+      mode: 'resource',
+      type: 'measurement-gap',
+      candidateId: gapCandidate.id,
+      title: measurementDraft.title,
+      runId: 'run-measure',
+      intent: 'create',
+      body: measurementDraft.body,
+      labels: measurementDraft.labels,
+    })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-measure', attempt: 'attempt-measure', intent: intentMeasure },
+      context({ now: day7 + 18 * MINUTE }),
+    )
+    const measurePublished = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intentMeasure.title,
+        body: intentMeasure.body,
+        labels: ['tokenomics'],
+        occurrence: intentMeasure.occurrence,
+      },
+      execFor('run-measure'),
+    )
+    expect(measurePublished).toMatchObject({ action: 'created' })
+    expect(
+      rig.issues.some(
+        (issue) => issue.title === measurementDraft.title && issue.labels.includes('tokenomics'),
+      ),
+    ).toBe(true)
+    expect(
+      (
+        await executeTokenomicsWindow(
+          {
+            action: 'complete',
+            runId: 'run-measure',
+            attempt: 'attempt-measure',
+            outcome: 'published',
+          },
+          context({ now: day7 + 20 * MINUTE }),
+        )
+      ).ok,
+    ).toBe(true)
+
+    // Follow-up verification: improvement stops recurrence, missed target does not; never auto-close or approve.
+    const followTarget = {
+      candidateId: 'second-opt',
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+    }
+    const improved = verifyTokenomicsFollowUp(followTarget, {
+      comparable: true,
+      observedCost: 70,
+      samples: 3,
+      unit: 'tokens',
+      mode: 'resource',
+    })
+    expect(improved).toMatchObject({
+      status: 'improved',
+      stopRecurrence: true,
+      autoClose: false,
+      ownerApproval: false,
+    })
+    expect(
+      verifyTokenomicsFollowUp(followTarget, {
+        comparable: true,
+        observedCost: 90,
+        samples: 3,
+        unit: 'tokens',
+        mode: 'resource',
+      }),
+    ).toMatchObject({ status: 'missed-target', stopRecurrence: false })
+    expect(
+      verifyTokenomicsFollowUp(followTarget, {
+        comparable: true,
+        observedCost: 70,
+        samples: 3,
+        unit: 'tokens',
+        mode: 'resource',
+        guardrails: [{ name: 'active-time-p90', status: 'regressed' }],
+      }),
+    ).toMatchObject({ status: 'regressed', autoClose: false, ownerApproval: false })
+
+    // Data integrity: main project unchanged, approvals preserved, private state only under automation .dsh, no live services touched.
+    expect(snapshot(project)).toEqual(mainBefore)
+    expect(readFileSync(join(automation, '.dsh', 'backlog', 'approvals', '42.json'), 'utf8')).toBe(
+      approvalsBefore,
+    )
+    expect(snapshot(dshHome)).toEqual({})
+    const privateEntries = readdirSync(tokenomicsWindowDirectory(automation)).filter((name) =>
+      name.endsWith('.json'),
+    )
+    expect(privateEntries.length).toBeGreaterThanOrEqual(6)
+    expect(readdirSync(join(automation, '.dsh', 'backlog', 'publications'))).toEqual(
+      expect.arrayContaining(['tokenomics.json']),
+    )
+  })
+})
+
+function tokenomicsMarkerForAutomation(): string {
+  return backlogTaskMarker('tokenomics', automation, registryIdOf(project))
+}

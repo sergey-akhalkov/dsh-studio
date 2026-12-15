@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 import { aggregate, rangeWindow } from '../src/host/aggregate.ts'
 import { builtinRows } from '../src/host/builtins.ts'
 import { SessionCache } from '../src/host/cache.ts'
+import { collectProjectUsageEvidence } from '../src/host/evidence.ts'
 import { readBaseline, readSessions, type SessionQueryService } from '../src/host/reader.ts'
 import { buildReport } from '../src/host/report.ts'
 
@@ -759,5 +760,90 @@ describe('session reader', () => {
     })
     expect(query.calls.map((call) => call.id)).toEqual(['solo'])
     expect(meta.map((entry) => entry.id)).toEqual(['solo'])
+  })
+})
+
+describe('project-scoped tokenomics reader', () => {
+  it('reads inherited prefixes, child joins, and missing parents through the grounding boundary', async () => {
+    const at = NOW - 2 * HOUR
+    const events = [
+      event('user/message', { role: 'user', content: [], source: { kind: 'user' } }, at),
+      event('step/start', { turn: 1, step: 1 }, at),
+      event(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          usage: {
+            inputTokens: 100,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            totalTokens: 100,
+          },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'synthetic-model' },
+          },
+        },
+        at + 1000,
+      ),
+      event('step/end', { turn: 1, step: 1 }, at + 2000),
+      event('turn/end', { turn: 1, reason: { kind: 'completed' } }, at + 8000),
+    ]
+    const childOwn = [
+      event('step/start', { turn: 2, step: 1 }, at + 4000),
+      event(
+        'assistant/message',
+        {
+          turn: 2,
+          step: 1,
+          usage: {
+            inputTokens: 50,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            totalTokens: 50,
+          },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'synthetic-model' },
+          },
+        },
+        at + 5000,
+      ),
+      event('step/end', { turn: 2, step: 1 }, at + 6000),
+    ]
+    const query = new FakeQuery(
+      [
+        record('parent', '/workspace'),
+        record('child', '/workspace', 'parent'),
+        record('nested', '/workspace', 'child'),
+      ],
+      new Map([
+        ['parent', snapshot('parent', events)],
+        ['child', snapshot('child', [...events, ...childOwn], events.length)],
+        [
+          'nested',
+          snapshot(
+            'nested',
+            [...events, ...childOwn, event('step/start', { turn: 3, step: 1 }, at + 7000)],
+            events.length + childOwn.length,
+          ),
+        ],
+      ]),
+    )
+    const result = await collectProjectUsageEvidence({
+      query,
+      root: '/workspace',
+      from: at - HOUR,
+      to: at + 2 * HOUR,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.evidence.episodes).toHaveLength(1)
+    expect([...(result.evidence.episodes[0]?.children ?? [])].sort()).toEqual(['child', 'nested'])
+    expect(result.evidence.usage.attributed.inputTokens).toBe(150)
+    expect(result.evidence.unlinkedChildren).toBe(0)
   })
 })

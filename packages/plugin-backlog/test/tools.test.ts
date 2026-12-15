@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
+import { buildPublishTool, type PublishInput } from '../src/host/publisher.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
+import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import {
   acquireLease,
   journalFile,
@@ -18,9 +20,26 @@ import {
   readLease,
   readTaskBinding,
   writeClaimRecord,
+  writeIdentity,
   writeTaskBinding,
 } from '../src/host/state.ts'
+import {
+  tokenomicsOperationGuard,
+  tokenomicsPublishGuard,
+} from '../src/host/tokenomics-publication.ts'
+import {
+  executeTokenomicsWindow,
+  readTokenomicsWindowRecords,
+  recordTokenomicsRejection,
+  type TokenomicsWindowContext,
+} from '../src/host/tokenomics-window.ts'
 import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
+import {
+  BOUND_ROOT,
+  frozenTokenomicsIntent,
+  T,
+  TOKENOMICS_CONFIG,
+} from './fixtures/tokenomics/index.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -353,6 +372,328 @@ describe('backlog lock tool', () => {
         unknown
       >,
     ).toMatchObject({ released: true })
+  })
+})
+
+describe('registered backlog_publish tokenomics frozen window gate', () => {
+  interface FakeIssue {
+    number: number
+    title: string
+    body: string
+    state: string
+    labels: string[]
+    author: { login: string; is_bot: boolean }
+    comments: Array<{ author: { login: string; is_bot: boolean }; body: string }>
+  }
+  function publishingRig(_root: string) {
+    const calls: string[][] = []
+    const issues: FakeIssue[] = []
+    let failCreateResponse = false
+    let failView = false
+    const runner: CommandRunner = {
+      run: (_command, args) => {
+        calls.push([...args])
+        if (args[0] === 'issue' && args[1] === 'list') {
+          const labelIndex = args.indexOf('--label')
+          const label = labelIndex === -1 ? undefined : args[labelIndex + 1]
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: JSON.stringify(
+              issues
+                .filter((issue) => label === undefined || issue.labels.includes(label ?? ''))
+                .map((issue) => ({
+                  number: issue.number,
+                  title: issue.title,
+                  body: issue.body,
+                  state: issue.state,
+                  labels: issue.labels.map((name) => ({ name })),
+                  author: issue.author,
+                })),
+            ),
+            stderr: '',
+          })
+        }
+        if (args[0] === 'issue' && args[1] === 'create') {
+          const title = args[args.indexOf('--title') + 1] ?? ''
+          const body = args[args.indexOf('--body') + 1] ?? ''
+          const labels: string[] = []
+          for (let index = 0; index < args.length; index += 1) {
+            if (args[index] === '--label') labels.push(args[index + 1] ?? '')
+          }
+          const number = issues.length + 1
+          issues.push({
+            number,
+            title,
+            body,
+            state: 'OPEN',
+            labels,
+            author: { login: 'synthetic-app[bot]', is_bot: true },
+            comments: [],
+          })
+          if (failCreateResponse)
+            return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'lost response' })
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: `https://github.com/o/r/issues/${String(number)}`,
+            stderr: '',
+          })
+        }
+        if (args[0] === 'issue' && args[1] === 'view') {
+          if (failView)
+            return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'transient read failure' })
+          const number = Number(args[2])
+          const issue = issues.find((entry) => entry.number === number)
+          if (issue === undefined)
+            return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'missing' })
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: issue.number,
+              title: issue.title,
+              body: issue.body,
+              state: issue.state,
+              labels: issue.labels.map((name) => ({ name })),
+              author: issue.author,
+              comments: issue.comments,
+            }),
+            stderr: '',
+          })
+        }
+        if (args[0] === 'issue' && args[1] === 'comment') {
+          const issue = issues.find((entry) => entry.number === Number(args[2]))
+          if (issue === undefined)
+            return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'missing' })
+          issue.comments.push({
+            author: { login: 'synthetic-app[bot]', is_bot: true },
+            body: args[args.indexOf('--body') + 1] ?? '',
+          })
+          return Promise.resolve({ exitCode: 0, stdout: 'ok', stderr: '' })
+        }
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unsupported' })
+      },
+    }
+    return {
+      runner,
+      calls,
+      issues,
+      failNextCreateResponse: () => {
+        failCreateResponse = true
+      },
+      failNextView: () => {
+        failView = true
+      },
+    }
+  }
+  function contextFor(root: string): TokenomicsWindowContext {
+    return {
+      checkoutPath: root,
+      config: TOKENOMICS_CONFIG,
+      callerPrompt: `Task ${backlogTaskMarker('tokenomics', root, registryIdOf(BOUND_ROOT))}`,
+      boundRoot: BOUND_ROOT,
+      now: T + 60_000,
+      runStart: T + 60_000,
+    }
+  }
+  async function prepare(
+    root: string,
+    body = '## 1. Expected daily impact\n\nSynthetic resource finding.',
+  ) {
+    await writeIdentity(root, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    const intent = frozenTokenomicsIntent({ runId: 'run-1', body })
+    await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-1', attempt: 'attempt-1', leaseTtlMs: 60 * 60_000 },
+      contextFor(root),
+    )
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent },
+      contextFor(root),
+    )
+    return intent
+  }
+  function toolFor(root: string, rig: ReturnType<typeof publishingRig>, tokens: string[]) {
+    return buildPublishTool({
+      resolveRoot: () => root,
+      gh: rig.runner,
+      token: async () => {
+        tokens.push('minted')
+        return 'ghs_app'
+      },
+      readConfig: () => TOKENOMICS_CONFIG as PublishInput['config'],
+      guard: (input) => tokenomicsPublishGuard(input),
+      authorizeOperation: (input) => tokenomicsOperationGuard(input),
+      onRejected: async (rejected) => {
+        const recorded = await recordTokenomicsRejection({
+          checkoutPath: rejected.root,
+          ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
+          ...((rejected.logicalRunId ?? rejected.runId) === undefined
+            ? {}
+            : { runId: rejected.logicalRunId ?? rejected.runId }),
+          reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
+          diagnostics: [`rule ${rejected.rule}`],
+        })
+        if (!recorded.ok) throw new Error(recorded.remedy)
+      },
+    })
+  }
+  const execFor = (runId: string) =>
+    ({ signal: new AbortController().signal, agent: { id: runId } }) as unknown as ToolRunContext
+
+  it('refuses unsolicited findings, wrong occurrence, label, title, body, and run identity before any token or gh call', async () => {
+    const root = await tempRoot()
+    const intent = await prepare(root)
+    const rig = publishingRig(root)
+    const tokens: string[] = []
+    const tool = toolFor(root, rig, tokens)
+    const base = {
+      job: 'tokenomics',
+      title: intent.title,
+      body: intent.body,
+      labels: ['tokenomics'],
+      occurrence: intent.occurrence,
+    }
+    const attempts: Array<[Record<string, unknown>, string]> = [
+      [
+        {
+          ...base,
+          title: '[Tokenomics][Optimize] Workflows - substitute finding',
+          body: 'Substitute body.',
+        },
+        'run-1',
+      ],
+      [{ ...base, occurrence: '20261213T040000Z' }, 'run-1'],
+      [{ ...base, labels: ['performance-optimization'] }, 'run-1'],
+      [{ ...base, title: '[Tokenomics][Optimize] Workflows - changed title' }, 'run-1'],
+      [{ ...base, body: `${intent.body} changed` }, 'run-1'],
+      [{ ...base }, 'run-2'],
+    ]
+    for (const [args, runId] of attempts) {
+      await expect(tool.execute(args, execFor(runId))).rejects.toThrow(/backlog publish:/u)
+    }
+    expect(tokens).toEqual([])
+    expect(rig.calls).toEqual([])
+    expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+  })
+
+  it('confirms a frozen create through the registered tool and completes pending to published only after read-back', async () => {
+    const root = await tempRoot()
+    const intent = await prepare(root)
+    const rig = publishingRig(root)
+    const tokens: string[] = []
+    const tool = toolFor(root, rig, tokens)
+    const result = await tool.execute(
+      {
+        job: 'tokenomics',
+        title: intent.title,
+        body: intent.body,
+        labels: ['tokenomics'],
+        occurrence: intent.occurrence,
+      },
+      execFor('run-1'),
+    )
+    expect(result).toMatchObject({ action: 'created', issue: 1 })
+    expect(tokens).toHaveLength(1)
+    expect(rig.issues).toHaveLength(1)
+    const confirmed = await executeTokenomicsWindow(
+      {
+        action: 'complete',
+        runId: 'run-1',
+        attempt: 'attempt-1',
+        outcome: 'published',
+        report: 'private-report',
+      },
+      contextFor(root),
+    )
+    expect(confirmed.ok).toBe(true)
+    if (!confirmed.ok) return
+    expect(confirmed.record).toMatchObject({
+      state: 'published',
+      outcome: 'published',
+      report: 'private-report',
+    })
+    // Replaying or submitting a second finding after published stays refused.
+    await expect(
+      tool.execute(
+        {
+          job: 'tokenomics',
+          title: intent.title,
+          body: intent.body,
+          labels: ['tokenomics'],
+          occurrence: intent.occurrence,
+        },
+        execFor('run-1'),
+      ),
+    ).rejects.toThrow(/no frozen tokenomics publication intent/u)
+    expect(tokens).toHaveLength(1)
+  })
+
+  it('withholds a definitive commercial refusal and leaves an uncertain create pending', async () => {
+    const rejectedRoot = await tempRoot()
+    const rejectedIntent = await prepare(rejectedRoot, 'inputPerMillion: 2')
+    const rejectedRig = publishingRig(rejectedRoot)
+    const rejectedTokens: string[] = []
+    const rejectedTool = toolFor(rejectedRoot, rejectedRig, rejectedTokens)
+    await expect(
+      rejectedTool.execute(
+        {
+          job: 'tokenomics',
+          title: rejectedIntent.title,
+          body: rejectedIntent.body,
+          labels: ['tokenomics'],
+          occurrence: rejectedIntent.occurrence,
+        },
+        execFor('run-1'),
+      ),
+    ).rejects.toThrow(/disclosure check rejected/u)
+    expect(rejectedTokens).toEqual([])
+    expect(rejectedRig.calls).toEqual([])
+    expect((await readTokenomicsWindowRecords(rejectedRoot))[0]).toMatchObject({
+      state: 'withheld',
+      selection: rejectedIntent,
+    })
+    // An uncertain create response remains pending and never records confirmed publication.
+    const uncertainRoot = await tempRoot()
+    const uncertainIntent = await prepare(uncertainRoot)
+    const uncertainRig = publishingRig(uncertainRoot)
+    const uncertainTokens: string[] = []
+    const uncertainTool = toolFor(uncertainRoot, uncertainRig, uncertainTokens)
+    uncertainRig.failNextCreateResponse()
+    await expect(
+      uncertainTool.execute(
+        {
+          job: 'tokenomics',
+          title: uncertainIntent.title,
+          body: uncertainIntent.body,
+          labels: ['tokenomics'],
+          occurrence: uncertainIntent.occurrence,
+        },
+        execFor('run-1'),
+      ),
+    ).rejects.toThrow(/creating the issue failed/u)
+    expect(uncertainTokens).toHaveLength(1)
+    expect((await readTokenomicsWindowRecords(uncertainRoot))[0]?.state).toBe('pending')
+    // A failed comment read-back also leaves the window pending.
+    const readbackRoot = await tempRoot()
+    const readbackIntent = await prepare(readbackRoot)
+    const readbackRig = publishingRig(readbackRoot)
+    const readbackTool = toolFor(readbackRoot, readbackRig, [])
+    readbackRig.failNextView()
+    await expect(
+      readbackTool.execute(
+        {
+          job: 'tokenomics',
+          title: readbackIntent.title,
+          body: readbackIntent.body,
+          labels: ['tokenomics'],
+          occurrence: readbackIntent.occurrence,
+        },
+        execFor('run-1'),
+      ),
+    ).rejects.toThrow(/read back|failed/u)
+    expect((await readTokenomicsWindowRecords(readbackRoot))[0]?.state).toBe('pending')
   })
 })
 

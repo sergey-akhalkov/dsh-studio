@@ -17,6 +17,10 @@ import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
 import { buildReleaseTool } from './release-tool.js';
 import { taskBindingFile } from './state.js';
+import { TOKENOMICS_JOB } from './tokenomics-contract.js';
+import { buildTokenomicsEvidenceTool, } from './tokenomics-evidence.js';
+import { tokenomicsFrozenLabels, tokenomicsOperationGuard, tokenomicsPublishGuard, } from './tokenomics-publication.js';
+import { buildTokenomicsWindowTool, readTokenomicsWindowRecords, recordTokenomicsRejection, } from './tokenomics-window.js';
 import { buildAdminTool, buildClaimTool, buildConfigTool, buildLockTool, } from './tools.js';
 /**
  * Backlog-automation plugin: registers the machine-local job registry and the
@@ -65,6 +69,11 @@ const SKILLS = [
         name: 'backlog-performance-tuning',
         directory: 'backlog-performance-tuning',
         description: 'Backlog performance-tuning discovery job: run one bounded, read-only investigation of the engineering cycle from project evidence, rank recoverable bottlenecks, and publish at most one app-authored finding per observation window with the performance-optimization label. Use for the evidence collection, openspec-explore handoff, candidate register, owner gate, frozen publication intent, measurement gaps, and private report; it writes no code and opens no change.',
+    },
+    {
+        name: 'backlog-tokenomics',
+        directory: 'backlog-tokenomics',
+        description: 'Backlog tokenomics discovery job: run one bounded, read-only investigation of the cost of verified engineering results from project evidence, preserve billing, estimate, and resource modes, rank attainable savings under quality, speed, verification, and autonomy guardrails, and publish at most one app-authored finding per observation window with the tokenomics label. Use for the bounded evidence, openspec-explore handoff, component accounting, tariffs, measurement gaps, frozen publication intent, and private report; it writes no code and opens no change.',
     },
     {
         name: 'backlog-implementation',
@@ -333,6 +342,15 @@ export function apply(ctx) {
         reviewRecords: async (query) => readProjectReviewEvidence(await expandExclusions(query)),
         testMeasurements: readVitestMeasurements,
     });
+    const tokenomicsEvidenceSource = () => {
+        const service = evidenceService();
+        const collect = service?.collectProjectUsageEvidence;
+        if (typeof collect !== 'function')
+            return undefined;
+        return {
+            collectProjectUsageEvidence: (query) => collect.call(service, query),
+        };
+    };
     const boundMainRoot = (exec) => mainRootOf(workspaceOf(exec));
     const sessions = () => {
         try {
@@ -381,17 +399,31 @@ export function apply(ctx) {
                 if (callerJob !== undefined && callerJob !== input.jobId) {
                     return `backlog publish: this scheduled session is bound to the backlog job "${callerJob}", not "${input.jobId}"; nothing was sent`;
                 }
-                return performancePublishGuard(input);
+                return (await performancePublishGuard(input)) ?? (await tokenomicsPublishGuard(input));
             },
-            authorizeOperation: (input, exec) => {
+            authorizeOperation: async (input, exec) => {
                 const callerJob = callerJobOf(exec);
                 if (callerJob !== undefined && callerJob !== input.jobId) {
                     return `backlog publish: this scheduled session is bound to the backlog job "${callerJob}", not "${input.jobId}"; nothing was sent`;
                 }
-                return performanceOperationGuard(input);
+                return (await performanceOperationGuard(input)) ?? (await tokenomicsOperationGuard(input));
             },
-            draftLabels: async (input) => performanceFrozenLabels(input),
+            draftLabels: async (input) => (await performanceFrozenLabels(input)) ?? (await tokenomicsFrozenLabels(input)),
             onRejected: async (rejected) => {
+                if (rejected.jobId === TOKENOMICS_JOB) {
+                    const logicalRunId = rejected.logicalRunId ?? rejected.runId;
+                    const recorded = await recordTokenomicsRejection({
+                        checkoutPath: rejected.root,
+                        ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
+                        ...(logicalRunId === undefined ? {} : { runId: logicalRunId }),
+                        reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
+                        diagnostics: [`publisher sanitizer rule "${rejected.rule}"`],
+                    });
+                    if (!recorded.ok) {
+                        throw new Error(`backlog publish: the sanitizer rejected the draft (${rejected.rule}) and the tokenomics window rejection could not be recorded (${recorded.remedy}); nothing was sent`);
+                    }
+                    return;
+                }
                 if (rejected.jobId !== PERFORMANCE_JOB)
                     return;
                 const logicalRunId = rejected.logicalRunId ?? rejected.runId;
@@ -428,6 +460,26 @@ export function apply(ctx) {
             runStart: sessionStartOf,
         }),
         buildPerformanceWindowTool({
+            resolveRoot: workspaceOf,
+            readConfig,
+            mainRoot: boundMainRoot,
+            callerPrompt: callerPromptOf,
+            now: () => Date.now(),
+            runStart: sessionStartOf,
+            callerSessionId: callerSessionIdOf,
+        }),
+        buildTokenomicsEvidenceTool({
+            resolveRoot: workspaceOf,
+            readConfig,
+            mainRoot: boundMainRoot,
+            callerPrompt: callerPromptOf,
+            callerSessionId: callerSessionIdOf,
+            readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
+            evidenceService: tokenomicsEvidenceSource,
+            now: () => Date.now(),
+            runStart: sessionStartOf,
+        }),
+        buildTokenomicsWindowTool({
             resolveRoot: workspaceOf,
             readConfig,
             mainRoot: boundMainRoot,

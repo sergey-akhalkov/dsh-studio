@@ -1,4 +1,5 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { AttemptUsageObservation, ExecutionRoute, RecordedUsage } from './evidence-types.js';
 /**
  * Token usage recorded on one assistant message. A record without it carries
  * no usage at all, which lowers the reported coverage instead of guessing.
@@ -66,6 +67,14 @@ export interface TraceRecord {
     readonly turnEnd?: string;
     /** Assistant message usage; absent when the event recorded none. */
     readonly usage?: TokenUsage;
+    /** Original usage presence and validity before report normalization. */
+    readonly usageObservation?: RecordedUsage;
+    /** The assistant message's own execution route; title routes are never stored here. */
+    readonly route?: ExecutionRoute;
+    /** Structured `assistant/attempt` usage observations without any stream content. */
+    readonly attempts?: readonly AttemptUsageObservation[];
+    /** Explicit producer attempt identity, used only to join represented observations. */
+    readonly attemptId?: string;
     /** `goal/change` operation; the objective text is never kept. */
     readonly goalOperation?: string;
     /** The goal's opaque id, so its lifecycle can be followed without its objective. */

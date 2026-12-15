@@ -1,4 +1,10 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type {
+  AttemptUsageObservation,
+  ExecutionRoute,
+  Observed,
+  RecordedUsage,
+} from './evidence-types.js'
 import { boundText, redact } from './redact.js'
 
 /** One redacted excerpt and whether the bound cut it. */
@@ -77,6 +83,14 @@ export interface TraceRecord {
   readonly turnEnd?: string
   /** Assistant message usage; absent when the event recorded none. */
   readonly usage?: TokenUsage
+  /** Original usage presence and validity before report normalization. */
+  readonly usageObservation?: RecordedUsage
+  /** The assistant message's own execution route; title routes are never stored here. */
+  readonly route?: ExecutionRoute
+  /** Structured `assistant/attempt` usage observations without any stream content. */
+  readonly attempts?: readonly AttemptUsageObservation[]
+  /** Explicit producer attempt identity, used only to join represented observations. */
+  readonly attemptId?: string
   /** `goal/change` operation; the objective text is never kept. */
   readonly goalOperation?: string
   /** The goal's opaque id, so its lifecycle can be followed without its objective. */
@@ -543,6 +557,241 @@ function tokenUsage(value: unknown): TokenUsage | undefined {
   }
 }
 
+function observedCount(value: unknown): Observed<number> {
+  if (value === undefined || value === null) return { status: 'absent' }
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    return { status: 'invalid', reason: 'not a finite non-negative integer count' }
+  }
+  return { status: 'value', value }
+}
+
+function observedText(value: unknown): Observed<string> {
+  if (value === undefined || value === null) return { status: 'absent' }
+  if (typeof value !== 'string' || value.trim() === '') {
+    return { status: 'invalid', reason: 'not a non-empty route identifier' }
+  }
+  return { status: 'value', value }
+}
+
+const SENTINEL_ROUTE = /^(?:codex-)?(?:default|auto|unknown)(?:[-_:].*)?$/iu
+
+function recordedUsageOf(value: unknown): RecordedUsage {
+  const raw = asRecord(value)
+  if (value === undefined || value === null) {
+    return {
+      present: false,
+      inputTokens: { status: 'absent' },
+      cacheReadTokens: { status: 'absent' },
+      cacheWriteTokens: { status: 'absent' },
+      outputTokens: { status: 'absent' },
+      totalTokens: { status: 'absent' },
+    }
+  }
+  if (raw === undefined) {
+    const invalid: Observed<number> = { status: 'invalid', reason: 'usage is not an object' }
+    return {
+      present: true,
+      inputTokens: invalid,
+      cacheReadTokens: invalid,
+      cacheWriteTokens: invalid,
+      outputTokens: invalid,
+      totalTokens: invalid,
+    }
+  }
+  const inputTokens = observedCount(raw.inputTokens)
+  const cacheReadTokens = observedCount(raw.cacheReadTokens)
+  const cacheWriteTokens = observedCount(raw.cacheWriteTokens)
+  const outputTokens = observedCount(raw.outputTokens)
+  const totalTokens = observedCount(raw.totalTokens)
+  const components = [inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens]
+  const complete = components.every((entry) => entry.status === 'value')
+  const totalConsistent =
+    complete && totalTokens.status === 'value'
+      ? components.reduce((sum, entry) => sum + (entry.status === 'value' ? entry.value : 0), 0) ===
+        totalTokens.value
+      : undefined
+  return {
+    present: true,
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    totalTokens,
+    ...(totalConsistent === undefined ? {} : { totalConsistent }),
+  }
+}
+
+function routeOf(data: Record<string, unknown>): ExecutionRoute {
+  const message = asRecord(data.message)
+  const source = asRecord(message?.source)
+  const provider = observedText(source?.provider)
+  const model = observedText(source?.model)
+  const sentinel = model.status === 'value' && SENTINEL_ROUTE.test(model.value.trim())
+  return {
+    provider,
+    model,
+    sentinel,
+    resolved: provider.status === 'value' && model.status === 'value' && !sentinel,
+  }
+}
+
+function usageFromChunk(chunk: Record<string, unknown>): RecordedUsage | undefined {
+  const data = asRecord(chunk.data)
+  const nested = asRecord(chunk.message)
+  const raw = chunk.usage ?? data?.usage ?? nested?.usage ?? asRecord(chunk.delta)?.usage
+  if (raw === undefined) return undefined
+  return recordedUsageOf(raw)
+}
+
+function lowerText(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim().toLowerCase()
+  }
+  return ''
+}
+
+function attemptKindOf(
+  value: string,
+): 'delta' | 'cumulative' | 'represented' | 'ambiguous' | undefined {
+  if (/delta|increment|incremental/u.test(value)) return 'delta'
+  if (/cumulative|snapshot|total/u.test(value)) return 'cumulative'
+  if (/represented|committed|duplicate/u.test(value)) return 'represented'
+  if (/ambiguous|unknown|unresolved/u.test(value)) return 'ambiguous'
+  return undefined
+}
+
+/**
+ * Extract structured attempt-usage observations from `assistant/attempt`.
+ * Only usage counts, explicit semantics, and ownership links survive; stream
+ * chunk text and tool data are never retained.
+ */
+function attemptsOf(
+  sessionId: string,
+  seq: number,
+  time: number,
+  data: Record<string, unknown>,
+): readonly AttemptUsageObservation[] | undefined {
+  const attemptId = text(data.attemptId) ?? text(data.attempt)
+  const stream = data.stream
+  const streamRecord = asRecord(stream)
+  const rawChunks = Array.isArray(stream)
+    ? stream
+    : Array.isArray(streamRecord?.chunks)
+      ? (streamRecord.chunks as unknown[])
+      : data.usage !== undefined
+        ? [{ usage: data.usage }]
+        : []
+  const chunks: Array<{
+    readonly usage: RecordedUsage
+    readonly kind?: string
+    readonly representedBySeq?: number
+  }> = []
+  for (const raw of rawChunks) {
+    const record = asRecord(raw)
+    if (record === undefined) continue
+    const usage = usageFromChunk(record)
+    if (usage === undefined) continue
+    const kind = lowerText(
+      record.kind,
+      record.type,
+      record.usageKind,
+      record.semantics,
+      asRecord(record.data)?.kind,
+    )
+    const represented =
+      number(record.representedBySeq) ??
+      number(record.messageSeq) ??
+      number(asRecord(record.data)?.representedBySeq)
+    chunks.push({
+      usage,
+      ...(kind === '' ? {} : { kind }),
+      ...(represented === undefined ? {} : { representedBySeq: represented }),
+    })
+  }
+  if (chunks.length === 0) return undefined
+  const inherited = lowerText(
+    data.semantics,
+    data.usageSemantics,
+    data.streamSemantics,
+    data.kind,
+    streamRecord?.semantics,
+    streamRecord?.kind,
+  )
+  const idOf = (index: number): string =>
+    `${sessionId}:attempt:${attemptId === undefined ? String(seq) : attemptId}:${String(index)}`
+  const make = (
+    index: number,
+    kind: AttemptUsageObservation['kind'],
+    chunk: (typeof chunks)[number],
+    extra: Partial<AttemptUsageObservation> = {},
+  ): AttemptUsageObservation => ({
+    id: idOf(index),
+    sessionId,
+    seq,
+    time,
+    kind,
+    ...(attemptId === undefined ? {} : { attemptId }),
+    usage: chunk.usage,
+    ...(chunk.representedBySeq === undefined && extra.representedBySeq === undefined
+      ? {}
+      : { representedBySeq: chunk.representedBySeq ?? extra.representedBySeq }),
+    ...extra,
+  })
+  const explicit = attemptKindOf(inherited)
+  if (
+    explicit === 'represented' ||
+    chunks.every((chunk) => attemptKindOf(chunk.kind ?? '') === 'represented')
+  ) {
+    const last = chunks[chunks.length - 1]
+    if (last === undefined) return undefined
+    return [make(0, 'already-represented', last)]
+  }
+  if (
+    explicit === 'cumulative' ||
+    chunks.every((chunk) => attemptKindOf(chunk.kind ?? '') === 'cumulative')
+  ) {
+    const last = chunks[chunks.length - 1]
+    if (last === undefined) return undefined
+    return [make(0, 'cumulative', last)]
+  }
+  if (
+    explicit === 'delta' ||
+    chunks.every((chunk) => attemptKindOf(chunk.kind ?? '') === 'delta')
+  ) {
+    return chunks.map((chunk, index) => make(index, 'independent-delta', chunk))
+  }
+  if (
+    explicit === 'ambiguous' ||
+    chunks.some((chunk) => attemptKindOf(chunk.kind ?? '') === 'ambiguous')
+  ) {
+    const last = chunks[chunks.length - 1]
+    if (last === undefined) return undefined
+    return [make(0, 'ambiguous', last, { reason: 'attempt usage ownership is ambiguous' })]
+  }
+  // A single unsemanticised observation cannot be assumed independent or cumulative.
+  if (chunks.length === 1) {
+    const only = chunks[0]
+    if (only === undefined) return undefined
+    return [
+      make(0, 'ambiguous', only, {
+        reason: 'producer usage semantics are unavailable; ownership is ambiguous',
+      }),
+    ]
+  }
+  const last = chunks[chunks.length - 1]
+  if (last === undefined) return undefined
+  return [
+    make(0, 'ambiguous', last, {
+      reason: 'mixed or unknown stream usage semantics; ownership is ambiguous',
+    }),
+  ]
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -638,6 +887,10 @@ export function extractRecords(
     let delegateStartedValue: boolean | undefined
     let turnEnd: string | undefined
     let usage: TokenUsage | undefined
+    let usageObservation: RecordedUsage | undefined
+    let route: ExecutionRoute | undefined
+    let attempts: readonly AttemptUsageObservation[] | undefined
+    let attemptId: string | undefined
     let goalOperation: string | undefined
     let goalId: string | undefined
     let goalPhase: string | undefined
@@ -726,6 +979,13 @@ export function extractRecords(
       }
       case 'assistant/message': {
         usage = tokenUsage(data.usage)
+        usageObservation = recordedUsageOf(data.usage)
+        route = routeOf(data)
+        attemptId = text(data.attemptId) ?? text(asRecord(data.message)?.attemptId)
+        break
+      }
+      case 'assistant/attempt': {
+        attempts = attemptsOf(sessionId, event.seq, event.time, data)
         break
       }
       case 'goal/change': {
@@ -783,12 +1043,43 @@ export function extractRecords(
       ...(delegateStartedValue === undefined ? {} : { delegateStarted: delegateStartedValue }),
       ...(turnEnd === undefined ? {} : { turnEnd }),
       ...(usage === undefined ? {} : { usage }),
+      ...(usageObservation === undefined ? {} : { usageObservation }),
+      ...(route === undefined ? {} : { route }),
+      ...(attempts === undefined ? {} : { attempts }),
+      ...(attemptId === undefined ? {} : { attemptId }),
       ...(goalOperation === undefined ? {} : { goalOperation }),
       ...(goalId === undefined ? {} : { goalId }),
       ...(goalPhase === undefined ? {} : { goalPhase }),
       ...(goalRounds === undefined ? {} : { goalRounds }),
     })
     if (type === 'turn/end') currentTurn = undefined
+  }
+  const committedAttempts = new Map<string, number>()
+  for (const record of records) {
+    if (record.eventType === 'assistant/message' && record.attemptId !== undefined) {
+      committedAttempts.set(record.attemptId, record.seq)
+    }
+  }
+  if (committedAttempts.size > 0) {
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index]
+      if (record === undefined || record.attempts === undefined) continue
+      let changed = false
+      const normalized = record.attempts.map((observation) => {
+        if (observation.attemptId === undefined || observation.kind === 'already-represented') {
+          return observation
+        }
+        const representedBySeq = committedAttempts.get(observation.attemptId)
+        if (representedBySeq === undefined) return observation
+        changed = true
+        return {
+          ...observation,
+          kind: 'already-represented' as const,
+          representedBySeq,
+        }
+      })
+      if (changed) records[index] = { ...record, attempts: normalized }
+    }
   }
   // A checkpoint only contributes facts when its result did not fail. A failed
   // call is not an age step, a remedy boundary, or a plan-metric sample.

@@ -1,0 +1,1085 @@
+import { publicationWindowKey } from './publication-window.js';
+import { fingerprintOf, sanitizePublicContent } from './publisher.js';
+import { TOKENOMICS_JOB, TOKENOMICS_LABEL, } from './tokenomics-contract.js';
+import { followUp } from './tokenomics-ranking.js';
+import { publicationBodyDigest, publicationDigests, publicationMetadataDigest, readTokenomicsWindowRecords, recordTokenomicsRejection, tokenomicsDraftLabelsConflict, tokenomicsLabelConflict, } from './tokenomics-window.js';
+export const TOKENOMICS_OPTIMIZE_TITLE_PREFIX = '[Tokenomics][Optimize] ';
+export const TOKENOMICS_MEASURE_TITLE_PREFIX = '[Tokenomics][Measure] ';
+export const TOKENOMICS_PUBLIC_SECTIONS = [
+    '1. Expected daily impact',
+    '2. Selection rationale and anonymized comparison',
+    '3. Measurement evidence',
+    '4. Root cause and reproduction',
+    '5. Proposed optimization direction',
+    '6. Checkable acceptance criteria and independent verification',
+    '7. Quality, speed, verification, autonomy, and privacy guardrails',
+    '8. Related issues, pull requests, and active OpenSpec changes',
+];
+function normalizeIdentityPart(value) {
+    return value.trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+function collapseWhitespace(value) {
+    return value.trim().replace(/\s+/gu, ' ');
+}
+export function canonicalFindingIdentity(input) {
+    const part = input.type === 'optimization' ? input.mechanism : input.missingMeasurement;
+    if (part === undefined || part.trim() === '') {
+        throw new Error(`tokenomics publication: a ${input.type} finding needs its ${input.type === 'optimization' ? 'mechanism' : 'missing measurement'}`);
+    }
+    return {
+        type: input.type,
+        component: normalizeIdentityPart(input.component),
+        mechanism: normalizeIdentityPart(part),
+        ...(input.type === 'measurement-gap'
+            ? { missingMeasurement: normalizeIdentityPart(part) }
+            : {}),
+    };
+}
+export function canonicalTitleFor(input) {
+    const part = input.type === 'optimization' ? input.mechanism : input.missingMeasurement;
+    if (part === undefined || part.trim() === '') {
+        throw new Error('tokenomics publication: missing canonical finding part');
+    }
+    const prefix = input.type === 'optimization'
+        ? TOKENOMICS_OPTIMIZE_TITLE_PREFIX
+        : TOKENOMICS_MEASURE_TITLE_PREFIX;
+    return `${prefix}${collapseWhitespace(input.component)} - ${collapseWhitespace(part)}`;
+}
+export function tokenomicsFingerprint(title) {
+    return fingerprintOf(TOKENOMICS_JOB, title);
+}
+function findingPart(candidate) {
+    return candidate.type === 'measurement-gap'
+        ? (candidate.missingMeasurement ?? candidate.mechanism)
+        : candidate.mechanism;
+}
+function titleOfCandidate(candidate) {
+    return canonicalTitleFor({
+        type: candidate.type,
+        component: candidate.component,
+        ...(candidate.type === 'optimization'
+            ? { mechanism: candidate.mechanism }
+            : { missingMeasurement: findingPart(candidate) }),
+    });
+}
+const STOP_WORDS = new Set([
+    'a',
+    'an',
+    'and',
+    'the',
+    'of',
+    'to',
+    'in',
+    'for',
+    'measure',
+    'reduce',
+    'eliminate',
+    'fix',
+    'optimize',
+    'avoid',
+    'repeated',
+    'redundant',
+]);
+function words(value) {
+    return normalizeIdentityPart(value)
+        .split(/[^a-z0-9]+/u)
+        .filter((word) => word.length > 1 && !STOP_WORDS.has(word));
+}
+function mechanismsEquivalent(left, right) {
+    if (normalizeIdentityPart(left) === normalizeIdentityPart(right))
+        return true;
+    const leftWords = new Set(words(left));
+    const rightWords = new Set(words(right));
+    if (leftWords.size === 0 || rightWords.size === 0)
+        return false;
+    const [small, large] = leftWords.size <= rightWords.size ? [leftWords, rightWords] : [rightWords, leftWords];
+    return [...small].every((word) => large.has(word));
+}
+function parseCanonicalTitle(title) {
+    const match = /^\[Tokenomics\]\[(Optimize|Measure)\] (.+) - (.+)$/u.exec(title.trim());
+    if (match === null)
+        return undefined;
+    const [, kind, component, mechanism] = match;
+    if (kind === undefined || component === undefined || mechanism === undefined)
+        return undefined;
+    return {
+        type: kind === 'Optimize' ? 'optimization' : 'measurement-gap',
+        component: normalizeIdentityPart(component),
+        mechanism: normalizeIdentityPart(mechanism),
+    };
+}
+function criteriaMatch(entry, candidate) {
+    if (entry.interval !== undefined) {
+        const candidateInterval = candidate
+            .interval;
+        if (candidateInterval === undefined ||
+            normalizeIdentityPart(entry.interval) !== normalizeIdentityPart(candidateInterval)) {
+            return false;
+        }
+    }
+    if (entry.acceptance !== undefined && entry.acceptance.length > 0) {
+        const acceptance = candidate.acceptance ?? candidate.gap?.acceptance;
+        if (acceptance === undefined)
+            return false;
+        const left = entry.acceptance.map(normalizeIdentityPart).sort();
+        const right = [...acceptance].map(normalizeIdentityPart).sort();
+        if (left.length !== right.length || left.some((value, index) => value !== right[index]))
+            return false;
+    }
+    return true;
+}
+function mentions(text, part) {
+    const normalizedText = normalizeIdentityPart(text);
+    const normalizedPart = normalizeIdentityPart(part);
+    return normalizedPart !== '' && normalizedText.includes(normalizedPart);
+}
+function isForeign(subject, existing) {
+    return !(subject.appAuthor === true ||
+        (existing.appLogin !== undefined && subject.author === existing.appLogin));
+}
+/**
+ * Reconcile a candidate with canonical issues, pull requests, active changes,
+ * private records, and performance findings. Measurement and optimization
+ * identities stay distinct and linked; full coverage suppresses a duplicate,
+ * a proven uncovered remainder stays eligible, and implemented work awaits
+ * private verification rather than being republished.
+ */
+export function reconcileExistingWork(candidate, existing) {
+    const part = findingPart(candidate);
+    const identity = canonicalFindingIdentity({
+        type: candidate.type,
+        component: candidate.component,
+        ...(candidate.type === 'optimization'
+            ? { mechanism: candidate.mechanism }
+            : { missingMeasurement: part }),
+    });
+    const component = normalizeIdentityPart(candidate.component);
+    const normalizedPart = normalizeIdentityPart(part);
+    const candidateFingerprint = tokenomicsFingerprint(titleOfCandidate(candidate));
+    const issues = existing.issues ?? [];
+    const relatedMeasurement = candidate.type === 'optimization'
+        ? issues.find((issue) => {
+            const parsed = parseCanonicalTitle(issue.title);
+            return (parsed?.type === 'measurement-gap' &&
+                parsed.component === component &&
+                mechanismsEquivalent(parsed.mechanism, normalizedPart));
+        })
+        : undefined;
+    const relatedFields = relatedMeasurement === undefined
+        ? {}
+        : {
+            relatedMeasurementIssue: relatedMeasurement.number,
+            references: [`measurement:#${String(relatedMeasurement.number)}`],
+        };
+    const issueMatches = (issue) => {
+        const parsed = parseCanonicalTitle(issue.title);
+        if (parsed !== undefined) {
+            if (parsed.type !== candidate.type || parsed.component !== component)
+                return false;
+            if (!mechanismsEquivalent(parsed.mechanism, normalizedPart))
+                return false;
+            if (issue.type !== undefined && issue.type !== candidate.type)
+                return false;
+            return criteriaMatch(issue, candidate);
+        }
+        const text = `${issue.title}\n${issue.body ?? ''}`;
+        if (!mentions(text, candidate.component) || !mentions(text, part))
+            return false;
+        if (issue.type !== undefined && issue.type !== candidate.type)
+            return false;
+        const lower = text.toLowerCase();
+        if (candidate.type === 'optimization' &&
+            /\[tokenomics\]\[measure\]|\[performance\]\[measure\]|measurement-gap/u.test(lower))
+            return false;
+        if (candidate.type === 'measurement-gap' &&
+            /\[tokenomics\]\[optimize\]|\[performance\]\[optimize\]/u.test(lower))
+            return false;
+        return criteriaMatch(issue, candidate);
+    };
+    const matchIssue = (issue, refs) => {
+        if (issue.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with #${String(issue.number)} is uncertain; keep it private`,
+                references: refs,
+                ...relatedFields,
+            };
+        }
+        const appOwned = !isForeign(issue, existing);
+        const parsed = parseCanonicalTitle(issue.title);
+        const canonicalTitle = parsed === undefined
+            ? canonicalTitleFor({
+                type: candidate.type,
+                component: candidate.component,
+                ...(candidate.type === 'optimization'
+                    ? { mechanism: candidate.mechanism }
+                    : { missingMeasurement: part }),
+            })
+            : issue.title;
+        if (!appOwned) {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'foreign',
+                action: 'none',
+                coverage: 'full',
+                canonicalIssue: issue.number,
+                canonicalTitle,
+                canonicalFingerprint: tokenomicsFingerprint(canonicalTitle),
+                reason: `equivalent work #${String(issue.number)} belongs to another author; preserve it and suppress automatic duplication`,
+                references: refs,
+                ...relatedFields,
+            };
+        }
+        if (issue.implemented === true || issue.merged === true) {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'implemented',
+                action: 'none',
+                coverage: 'full',
+                canonicalIssue: issue.number,
+                canonicalTitle,
+                canonicalFingerprint: tokenomicsFingerprint(canonicalTitle),
+                reason: 'the finding is implemented; follow-up verification remains pending until comparable observations exist',
+                references: refs,
+                ...relatedFields,
+            };
+        }
+        if (issue.coverage === 'partial') {
+            const remainder = issue.remainder;
+            if (remainder !== undefined &&
+                remainder.verified &&
+                remainder.mechanism.trim() !== '' &&
+                remainder.acceptance.length > 0) {
+                return {
+                    candidateId: candidate.id,
+                    identity: canonicalFindingIdentity({
+                        type: candidate.type,
+                        component: candidate.component,
+                        ...(candidate.type === 'optimization'
+                            ? { mechanism: remainder.mechanism }
+                            : { missingMeasurement: remainder.mechanism }),
+                    }),
+                    status: 'partial',
+                    action: 'create',
+                    coverage: 'partial',
+                    canonicalIssue: issue.number,
+                    canonicalTitle,
+                    canonicalFingerprint: tokenomicsFingerprint(canonicalTitle),
+                    reason: `#${String(issue.number)} covers part of the finding; publish only the independently supported remainder`,
+                    references: refs,
+                    ...relatedFields,
+                    uncoveredRemainder: { mechanism: remainder.mechanism, acceptance: remainder.acceptance },
+                };
+            }
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'partial',
+                action: 'none',
+                coverage: 'partial',
+                canonicalIssue: issue.number,
+                canonicalTitle,
+                canonicalFingerprint: tokenomicsFingerprint(canonicalTitle),
+                reason: `#${String(issue.number)} covers part of the finding without a proven remainder; keep private`,
+                references: refs,
+                ...relatedFields,
+            };
+        }
+        const closed = issue.state === 'CLOSED';
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: 'full',
+            action: closed ? 'reopen' : 'comment',
+            coverage: 'full',
+            canonicalIssue: issue.number,
+            canonicalTitle,
+            canonicalFingerprint: tokenomicsFingerprint(canonicalTitle),
+            reason: closed
+                ? `canonical issue #${String(issue.number)} is closed; reopen it with one occurrence comment`
+                : `canonical issue #${String(issue.number)} is open; add one occurrence comment`,
+            references: refs,
+            ...relatedFields,
+        };
+    };
+    // An existing canonical title with the same fingerprint but different criteria suppresses a duplicate.
+    for (const issue of issues) {
+        if (parseCanonicalTitle(issue.title) === undefined)
+            continue;
+        if (tokenomicsFingerprint(issue.title) !== candidateFingerprint)
+            continue;
+        if (criteriaMatch(issue, candidate))
+            continue;
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: isForeign(issue, existing) ? 'foreign' : 'full',
+            action: 'none',
+            coverage: 'full',
+            canonicalIssue: issue.number,
+            canonicalTitle: issue.title,
+            canonicalFingerprint: candidateFingerprint,
+            reason: 'existing canonical issue has different interval or acceptance criteria; suppress this occurrence',
+            references: [`issue:#${String(issue.number)}`],
+            ...relatedFields,
+        };
+    }
+    for (const issue of issues) {
+        if (!issueMatches(issue))
+            continue;
+        const result = matchIssue(issue, [`issue:#${String(issue.number)}`]);
+        if (result !== undefined)
+            return result;
+    }
+    const matchChange = (entry) => (entry.type === undefined || entry.type === candidate.type) &&
+        (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
+        (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
+        criteriaMatch(entry, candidate);
+    for (const change of existing.activeChanges ?? []) {
+        if (!matchChange(change))
+            continue;
+        if (change.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with active change ${change.name} is uncertain; keep it private`,
+                references: [`change:${change.name}`],
+                ...relatedFields,
+            };
+        }
+        if (change.coverage === 'full') {
+            const implemented = change.implemented === true || change.archived === true;
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: implemented ? 'implemented' : 'full',
+                action: 'none',
+                coverage: 'full',
+                reason: implemented
+                    ? `active change ${change.name} implements the finding; follow-up verification stays pending`
+                    : `fully covered by active change ${change.name}; suppress the duplicate`,
+                references: [`change:${change.name}`],
+                ...relatedFields,
+            };
+        }
+        const remainder = change.remainder;
+        if (remainder !== undefined &&
+            remainder.verified &&
+            remainder.mechanism.trim() !== '' &&
+            remainder.acceptance.length > 0) {
+            return {
+                candidateId: candidate.id,
+                identity: canonicalFindingIdentity({
+                    type: candidate.type,
+                    component: candidate.component,
+                    ...(candidate.type === 'optimization'
+                        ? { mechanism: remainder.mechanism }
+                        : { missingMeasurement: remainder.mechanism }),
+                }),
+                status: 'partial',
+                action: 'create',
+                coverage: 'partial',
+                reason: `active change ${change.name} covers part; publish the proven uncovered remainder`,
+                references: [`change:${change.name}`],
+                ...relatedFields,
+                uncoveredRemainder: { mechanism: remainder.mechanism, acceptance: remainder.acceptance },
+            };
+        }
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: 'partial',
+            action: 'none',
+            coverage: 'partial',
+            reason: `active change ${change.name} covers part without a proven remainder; keep private`,
+            references: [`change:${change.name}`],
+            ...relatedFields,
+        };
+    }
+    for (const pull of existing.pullRequests ?? []) {
+        const text = `${pull.title}\n${pull.body ?? ''}`;
+        const parsed = parseCanonicalTitle(pull.title);
+        const type = parsed?.type ?? pull.type;
+        const pullComponent = parsed?.component ??
+            (pull.component === undefined ? undefined : normalizeIdentityPart(pull.component));
+        const pullMechanism = parsed?.mechanism ??
+            (pull.mechanism === undefined ? undefined : normalizeIdentityPart(pull.mechanism));
+        const matches = (type === candidate.type &&
+            pullComponent === component &&
+            pullMechanism !== undefined &&
+            mechanismsEquivalent(pullMechanism, normalizedPart) &&
+            criteriaMatch(pull, candidate)) ||
+            (pull.type === undefined &&
+                mentions(text, candidate.component) &&
+                mentions(text, part) &&
+                (candidate.type === 'optimization' ? /optimi[sz]/iu : /measur/iu).test(text));
+        if (!matches)
+            continue;
+        if (pull.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with pull request #${String(pull.number)} is uncertain; keep it private`,
+                references: [`pr:#${String(pull.number)}`],
+                ...relatedFields,
+            };
+        }
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: pull.merged === true || pull.implemented === true ? 'implemented' : 'full',
+            action: 'none',
+            coverage: 'full',
+            reason: pull.merged === true || pull.implemented === true
+                ? `pull request #${String(pull.number)} implements the finding; verification is pending`
+                : `covered by pull request #${String(pull.number)}; suppress the duplicate`,
+            references: [`pr:#${String(pull.number)}`],
+            ...relatedFields,
+        };
+    }
+    for (const record of existing.privateRecords ?? []) {
+        if ((record.type === undefined || record.type === candidate.type) &&
+            normalizeIdentityPart(record.component) === component &&
+            normalizeIdentityPart(record.mechanism) === normalizedPart &&
+            criteriaMatch(record, candidate)) {
+            if (record.association === 'uncertain') {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'uncertain',
+                    action: 'none',
+                    coverage: 'none',
+                    reason: `association with private record ${record.id} is uncertain; keep it private`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                };
+            }
+            if (record.implemented === true) {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'implemented',
+                    action: 'none',
+                    coverage: 'full',
+                    ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
+                    reason: `private record ${record.id} marks the finding implemented; verify follow-up privately`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                };
+            }
+            if ((record.coverage ?? 'full') === 'full') {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'full',
+                    action: 'none',
+                    coverage: 'full',
+                    ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
+                    reason: `already associated with private record ${record.id}; suppress duplicate`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                };
+            }
+            const remainder = record.remainder;
+            if (remainder !== undefined &&
+                remainder.verified &&
+                remainder.mechanism.trim() !== '' &&
+                remainder.acceptance.length > 0) {
+                return {
+                    candidateId: candidate.id,
+                    identity: canonicalFindingIdentity({
+                        type: candidate.type,
+                        component: candidate.component,
+                        ...(candidate.type === 'optimization'
+                            ? { mechanism: remainder.mechanism }
+                            : { missingMeasurement: remainder.mechanism }),
+                    }),
+                    status: 'partial',
+                    action: 'create',
+                    coverage: 'partial',
+                    reason: `private record ${record.id} covers part; publish the proven remainder`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                    uncoveredRemainder: { mechanism: remainder.mechanism, acceptance: remainder.acceptance },
+                };
+            }
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'partial',
+                action: 'none',
+                coverage: 'partial',
+                reason: `private record ${record.id} covers part without a proven remainder; keep private`,
+                references: [`private:${record.id}`],
+                ...relatedFields,
+            };
+        }
+    }
+    for (const finding of existing.performanceFindings ?? []) {
+        const parsed = finding.title === undefined ? undefined : parsePerformanceTitle(finding.title);
+        const type = parsed?.type ?? finding.type;
+        const findingComponent = parsed?.component ?? normalizeIdentityPart(finding.component);
+        const findingMechanism = parsed?.mechanism ?? normalizeIdentityPart(finding.mechanism);
+        if ((type === undefined || type === candidate.type) &&
+            findingComponent === component &&
+            mechanismsEquivalent(findingMechanism, normalizedPart) &&
+            criteriaMatch(finding, candidate)) {
+            if (finding.association === 'uncertain') {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'uncertain',
+                    action: 'none',
+                    coverage: 'none',
+                    reason: `association with performance finding ${finding.id ?? finding.title ?? 'unknown'} is uncertain`,
+                    references: [`performance:${finding.id ?? finding.issue ?? 'finding'}`],
+                    ...relatedFields,
+                };
+            }
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'full',
+                action: 'none',
+                coverage: finding.coverage ?? 'full',
+                ...(finding.issue === undefined ? {} : { canonicalIssue: finding.issue }),
+                reason: 'related performance finding already covers the same mechanism despite a different job fingerprint',
+                references: [`performance:${finding.id ?? finding.issue ?? 'finding'}`],
+                ...relatedFields,
+            };
+        }
+    }
+    return {
+        candidateId: candidate.id,
+        identity,
+        status: 'eligible',
+        action: 'create',
+        coverage: 'none',
+        reason: 'no existing work covers this finding',
+        references: [],
+        ...relatedFields,
+    };
+}
+function parsePerformanceTitle(title) {
+    const match = /^\[Performance\]\[(Optimize|Measure)\] (.+) - (.+)$/u.exec(title.trim());
+    if (match === null)
+        return undefined;
+    const [, kind, component, mechanism] = match;
+    if (kind === undefined || component === undefined || mechanism === undefined)
+        return undefined;
+    return {
+        type: kind === 'Optimize' ? 'optimization' : 'measurement-gap',
+        component: normalizeIdentityPart(component),
+        mechanism: normalizeIdentityPart(mechanism),
+    };
+}
+/** Choose the highest-ranked candidate with an eligible public action, preserving its actual rank. */
+export function selectNextEligible(ranking, candidates, reconciliations) {
+    const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]));
+    const byReconciliation = new Map(reconciliations.map((entry) => [entry.candidateId, entry]));
+    for (const entry of ranking.order) {
+        if (entry.type !== 'optimization' || entry.level !== 'verified' || entry.gates.length > 0)
+            continue;
+        if (entry.covered === true)
+            continue;
+        const candidate = byId.get(entry.id) ?? entry;
+        const reconciliation = byReconciliation.get(entry.id);
+        if (reconciliation === undefined)
+            continue;
+        if (reconciliation.action === 'none' ||
+            (reconciliation.status !== 'eligible' &&
+                reconciliation.status !== 'full' &&
+                reconciliation.status !== 'partial')) {
+            continue;
+        }
+        const mechanism = reconciliation.uncoveredRemainder?.mechanism ?? candidate.mechanism;
+        const title = reconciliation.uncoveredRemainder === undefined && reconciliation.canonicalTitle !== undefined
+            ? reconciliation.canonicalTitle
+            : canonicalTitleFor({
+                type: 'optimization',
+                component: candidate.component,
+                mechanism,
+            });
+        const fingerprint = reconciliation.uncoveredRemainder === undefined &&
+            reconciliation.canonicalFingerprint !== undefined
+            ? reconciliation.canonicalFingerprint
+            : tokenomicsFingerprint(title);
+        return {
+            candidate,
+            rank: entry.rank,
+            reconciliation,
+            title,
+            fingerprint,
+        };
+    }
+    return undefined;
+}
+const PRIVATE_IDENTIFIER = /\b(?:session|sessionId|session_id|runId|run_id|traceId|attemptId)\b\s*[:=]\s*[A-Za-z0-9._:-]{4,}/iu;
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu;
+const HIDDEN_MARKER = /<!--[\s\S]*?-->/u;
+const PRIVATE_CONFIG = /\.dsh\/(?:tokenomics|backlog)(?:\.json|\/)|tokenomics\.json|private report/iu;
+const TARIFF_KEY = /\b(?:inputPerMillion|cacheReadPerMillion|cacheWritePerMillion|outputPerMillion|subscriptionAmount|billingPeriodQuotaUnits|allocationBasis|billingPeriodFrom|billingPeriodTo|quotaUnit)\b/u;
+const CURRENCY = /(?:^|[^A-Za-z])(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD|₽|€|£|¥|\$)\s*\d|\b\d+(?:\.\d+)?\s*(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD)\b|[$€£₽¥]\s*\d/iu;
+const PER_MILLION = /\b\d+(?:\.\d+)?\s*(?:per\s+million|per\s+1[,\s]?000[,\s]?000|\/\s*(?:M|1e6))\b|\b(?:per\s+million|per\s+1[,\s]?000[,\s]?000)\b[^.\n]{0,20}\d/iu;
+const MONETARY_CLAIM = /\b(?:tariff|subscription amount|allocated cost|allocated expenditure|billing record|invoice|confirmed charge|provider charge|unit price|price per|rate per|cost per million)\b/iu;
+const COMMERCIAL_NUMBER = /\b(?:cost|saving|savings|expense|expenditure|charge|payment|price|rate|allocated)\b[^.\n]{0,40}(?:[$€£₽¥]|\b\d+(?:\.\d+)?\s*(?:currency|monetary|cash)\b)/iu;
+/**
+ * Tokenomics disclosure boundary applied before the shared publisher sanitizer.
+ * Public findings carry aggregated resource or relative values only; private
+ * identifiers, machine paths, session material, secrets, hidden markers,
+ * tariffs, billing records, and reconstructible commercial combinations fail closed.
+ */
+export function checkTokenomicsDisclosure(input) {
+    const text = [input.title ?? '', input.body ?? '', ...(input.labels ?? [])].join('\n');
+    const fail = (rule, diagnostics) => ({
+        ok: false,
+        rule,
+        diagnostics,
+    });
+    const sanitized = sanitizePublicContent(text);
+    if (!sanitized.ok) {
+        const rule = sanitized.rule;
+        return fail(rule === 'machine path'
+            ? 'machine-path'
+            : rule === 'session identifier'
+                ? 'private-identifier'
+                : rule === 'session quote'
+                    ? 'session-content'
+                    : 'secret', [`publisher sanitizer rule "${rule}" applies to tokenomics public content`]);
+    }
+    if (HIDDEN_MARKER.test(text))
+        return fail('hidden-marker', ['hidden HTML markers are reserved for publisher bookkeeping']);
+    if (PRIVATE_CONFIG.test(text) || TARIFF_KEY.test(text) || MONETARY_CLAIM.test(text)) {
+        return fail('commercial-terms', [
+            'public content may not carry tariffs, billing records, subscription terms, or private configuration paths',
+        ]);
+    }
+    if (PRIVATE_IDENTIFIER.test(text) || UUID.test(text)) {
+        return fail('private-identifier', ['session and run identifiers are private operational data']);
+    }
+    if (CURRENCY.test(text) || PER_MILLION.test(text) || COMMERCIAL_NUMBER.test(text)) {
+        return fail('commercial-terms', [
+            'monetary values, currency amounts, and substituted rates are withheld from public tokenomics findings',
+        ]);
+    }
+    for (const value of input.privateValues ?? []) {
+        if (value.trim() !== '' && text.includes(value)) {
+            return fail('private-value', [
+                'the outgoing draft repeats a private configuration or identifier value',
+            ]);
+        }
+    }
+    if (input.substitutedRates !== undefined &&
+        input.substitutedRates.length > 0 &&
+        input.resourceQuantities !== undefined &&
+        input.resourceQuantities.length > 0) {
+        if (input.mode !== 'resource' &&
+            (input.substitutedRates.some((rate) => Number.isFinite(rate)) ||
+                input.resourceQuantities.some((q) => Number.isFinite(q)))) {
+            return fail('reconstructible-disclosure', [
+                'substituted rates combined with resource quantities could reveal private commercial terms',
+            ]);
+        }
+    }
+    if (input.mode !== undefined && input.mode !== 'resource' && CURRENCY.test(text)) {
+        return fail('commercial-terms', [
+            'monetary mode content must use disclosure-safe resource or relative values',
+        ]);
+    }
+    return { ok: true };
+}
+function display(value) {
+    if (value === undefined || value === null)
+        return 'unknown';
+    const text = String(value);
+    return text.trim() === '' ? 'unknown' : text;
+}
+function bullets(values, fallback = '- unknown') {
+    const present = values.filter((value) => value.trim() !== '');
+    return present.length === 0 ? fallback : present.map((value) => `- ${value}`).join('\n');
+}
+/** Build the canonical public issue draft: both title forms and eight ordered sections. */
+export function buildPublicDraft(input) {
+    const identity = canonicalFindingIdentity({
+        type: input.type,
+        component: input.component,
+        ...(input.type === 'optimization'
+            ? { mechanism: input.mechanism }
+            : { missingMeasurement: input.missingMeasurement }),
+    });
+    const title = canonicalTitleFor({
+        type: input.type,
+        component: input.component,
+        ...(input.type === 'optimization'
+            ? { mechanism: input.mechanism }
+            : { missingMeasurement: input.missingMeasurement }),
+    });
+    const fingerprint = tokenomicsFingerprint(title);
+    const saving = input.impact.supportedSaving !== undefined
+        ? display(input.impact.supportedSaving)
+        : input.impact.lowerSaving !== undefined && input.impact.upperSaving !== undefined
+            ? `${String(input.impact.lowerSaving)}..${String(input.impact.upperSaving)} ${input.unit}/day`
+            : 'unknown';
+    const rank = input.impact.rank === undefined
+        ? 'unknown'
+        : `${String(input.impact.rank)}${input.impact.totalRanked === undefined ? '' : ` of ${String(input.impact.totalRanked)}`}`;
+    const comparison = input.selection.candidates.length === 0
+        ? '- unknown'
+        : [
+            '| Candidate | Finding | Supported impact |',
+            '| --- | --- | --- |',
+            ...input.selection.candidates.map((candidate) => `| ${display(candidate.label)} | ${display(candidate.summary)} | ${display(candidate.impact)} |`),
+        ].join('\n');
+    const relatedIssues = [...(input.related?.issues ?? [])];
+    if (input.related?.measurementIssue !== undefined)
+        relatedIssues.push(input.related.measurementIssue);
+    const relatedLines = [
+        ...(relatedIssues.length === 0
+            ? []
+            : [
+                `- Issues: ${[...new Set(relatedIssues)].map((issue) => `#${String(issue)}`).join(', ')}`,
+            ]),
+        ...(input.related?.pullRequests?.length
+            ? [
+                `- Pull requests: ${input.related.pullRequests.map((pull) => `#${String(pull)}`).join(', ')}`,
+            ]
+            : []),
+        ...(input.related?.activeChanges?.length
+            ? [`- Active changes: ${input.related.activeChanges.join(', ')}`]
+            : []),
+    ];
+    const causeHeading = input.type === 'optimization'
+        ? '## 4. Root cause and reproduction'
+        : '## 4. Observed costly scenario and exact measurement gap';
+    const directionHeading = input.type === 'optimization'
+        ? '## 5. Proposed optimization direction'
+        : '## 5. Smallest sufficient additional measurement';
+    const evidenceLines = [
+        `- Window: ${input.evidence.window.label} [${display(input.evidence.window.from)}, ${display(input.evidence.window.to)})`,
+        `- Measurement mode: ${display(input.mode)}`,
+        `- Unit: ${display(input.unit)}`,
+        `- Occurrences: ${display(input.evidence.occurrences)}`,
+        `- Independent samples: ${display(input.evidence.independentSamples)}`,
+        `- Coverage: ${display(input.evidence.coverage)}`,
+        `- Baseline provenance: ${display(input.evidence.baselineProvenance ?? input.evidence.baseline)}`,
+        `- Calculation method: ${display(input.evidence.calculationMethod)}`,
+        `- Public-safe values: ${display(input.evidence.publicSafeValues)}`,
+        ...(input.type === 'measurement-gap'
+            ? [
+                `- Observed exposure: ${display(input.evidence.observedExposure ?? input.impact.observedExposure)}`,
+                '- Recoverable savings: unknown',
+            ]
+            : []),
+        ...(input.evidence.limitations ?? []).map((line) => `- Limitation: ${line}`),
+    ];
+    const sections = [
+        [
+            '## 1. Expected daily impact',
+            '',
+            '| Impact | Value |',
+            '| --- | --- |',
+            `| Measurement mode | ${display(input.mode)} |`,
+            `| Unit | ${display(input.unit)} |`,
+            `| Supported saving / observed exposure | ${input.type === 'measurement-gap' ? display(input.impact.observedExposure ?? 'unknown') : saving} |`,
+            `| Affected results | ${display(input.impact.affectedResults)} |`,
+            `| Rank | ${rank} |`,
+            `| Evidence quality | ${display(input.impact.evidenceQuality)} |`,
+            `| Cause confidence | ${display(input.impact.causeConfidence)} |`,
+        ].join('\n'),
+        [
+            '## 2. Selection rationale and anonymized comparison',
+            '',
+            display(input.selection.rationale),
+            '',
+            comparison,
+        ].join('\n'),
+        ['## 3. Measurement evidence', '', ...evidenceLines].join('\n'),
+        [causeHeading, '', display(input.cause)].join('\n'),
+        [directionHeading, '', display(input.direction)].join('\n'),
+        [
+            '## 6. Checkable acceptance criteria and independent verification',
+            '',
+            bullets(input.acceptance),
+        ].join('\n'),
+        [
+            '## 7. Quality, speed, verification, autonomy, and privacy guardrails',
+            '',
+            bullets(input.guardrails),
+        ].join('\n'),
+        [
+            '## 8. Related issues, pull requests, and active OpenSpec changes',
+            '',
+            bullets(relatedLines, '- None recorded'),
+        ].join('\n'),
+    ];
+    const body = `${sections.join('\n\n')}\n`;
+    return {
+        title,
+        body,
+        labels: [TOKENOMICS_LABEL],
+        sections,
+        identity,
+        fingerprint,
+        type: input.type,
+        mode: input.mode,
+    };
+}
+/** Recurrence comment preserves eight-section order and reports previous/current/delta metrics. */
+export function buildRecurrenceComment(input) {
+    const rows = input.metrics.length === 0
+        ? [
+            '| Metric | Previous | Current | Delta |',
+            '| --- | --- | --- | --- |',
+            '| unknown | unknown | unknown | unknown |',
+        ]
+        : [
+            '| Metric | Previous | Current | Delta |',
+            '| --- | --- | --- | --- |',
+            ...input.metrics.map((row) => `| ${display(row.label)} | ${display(row.previous)} | ${display(row.current)} | ${display(row.delta)} |`),
+        ];
+    const affected = `Previous: ${display(input.affectedResults.previous)}, current: ${display(input.affectedResults.current)}, delta: ${display(input.affectedResults.delta)}`;
+    const direction = input.type === 'optimization'
+        ? '## 5. Proposed optimization direction'
+        : '## 5. Smallest sufficient additional measurement';
+    return [
+        '## 1. Expected daily impact',
+        '',
+        ...rows,
+        '',
+        '## 2. Selection rationale and anonymized comparison',
+        '',
+        'The same canonical finding recurred; fresh observations are reported without replacing the existing description.',
+        '',
+        '## 3. Measurement evidence',
+        '',
+        `- Affected results: ${affected}`,
+        `- Coverage or comparability change: ${display(input.coverageDelta ?? 'none recorded')}`,
+        ...(input.comparabilityNote === undefined
+            ? []
+            : [`- Comparability: ${input.comparabilityNote}`]),
+        '',
+        '## 4. Root cause and reproduction, or observed costly scenario and attribution gap',
+        '',
+        'Unchanged from the canonical issue; the recurrence comment adds fresh evidence only.',
+        '',
+        direction,
+        '',
+        'See the canonical issue for the recorded direction and criteria.',
+        '',
+        '## 6. Checkable acceptance criteria and independent verification',
+        '',
+        'Keep the recorded acceptance criteria on the canonical issue.',
+        '',
+        '## 7. Quality, speed, verification, autonomy, and privacy guardrails',
+        '',
+        'The existing correctness, verification, privacy, and autonomy guardrails remain in force.',
+        '',
+        '## 8. Related issues, pull requests, and active OpenSpec changes',
+        '',
+        '- The canonical issue and its linked work remain unchanged.',
+        '',
+    ].join('\n');
+}
+async function locateFrozenIntent(input) {
+    const occurrence = input.occurrence?.trim() || input.runId?.trim() || '';
+    if (occurrence === '') {
+        return { ok: false, reason: 'a tokenomics publication requires the frozen occurrence' };
+    }
+    let records;
+    try {
+        records = await readTokenomicsWindowRecords(input.root);
+    }
+    catch (error) {
+        return {
+            ok: false,
+            reason: `the tokenomics window journal could not be read (${error instanceof Error ? error.message : String(error)})`,
+        };
+    }
+    const fingerprint = fingerprintOf(TOKENOMICS_JOB, input.title);
+    const title = input.title.trim();
+    const bodyDigest = publicationBodyDigest(input.body);
+    const metadataDigest = publicationMetadataDigest({
+        jobId: TOKENOMICS_JOB,
+        title: input.title,
+        labels: input.labels ?? [],
+        occurrence,
+    });
+    const pending = records.filter((record) => record.state === 'pending' && record.selection !== undefined);
+    const matches = pending.filter((record) => record.selection?.fingerprint === fingerprint &&
+        record.selection.title === title &&
+        record.selection.occurrence === occurrence &&
+        record.selection.bodyDigest === bodyDigest &&
+        record.selection.metadataDigest === metadataDigest &&
+        (input.runId === undefined || record.selection.runId === input.runId.trim()));
+    return { ok: true, located: { pending, matches } };
+}
+/**
+ * Refuse any tokenomics publication that does not match one pending frozen
+ * intent, and apply the tokenomics disclosure boundary before the shared
+ * publisher sanitizer. A definitive pre-send commercial refusal records the
+ * frozen window as withheld without any external write.
+ */
+export async function tokenomicsPublishGuard(input) {
+    if (input.jobId !== TOKENOMICS_JOB)
+        return undefined;
+    const refuse = (reason) => `backlog publish: ${reason}; nothing was sent`;
+    const labelRefusal = tokenomicsDraftLabelsConflict(input.config, input.labels ?? []);
+    if (labelRefusal !== undefined)
+        return refuse(labelRefusal);
+    const located = await locateFrozenIntent(input);
+    if (!located.ok)
+        return refuse(located.reason);
+    const { pending, matches } = located.located;
+    if (matches.length > 1) {
+        return refuse('more than one pending tokenomics window matches this intent; reconcile the journal before publishing');
+    }
+    if (matches.length === 0) {
+        if (pending.length === 0) {
+            return refuse('no frozen tokenomics publication intent exists; freeze the selected finding with tokenomics_window action "freeze" before publishing');
+        }
+        return refuse('the draft does not match the frozen tokenomics publication intent; retry the frozen intent or keep the rejection private');
+    }
+    const selection = matches[0]?.selection;
+    if (selection === undefined)
+        return refuse('the frozen tokenomics intent is unreadable');
+    const disclosure = checkTokenomicsDisclosure({
+        title: input.title,
+        body: input.body,
+        labels: input.labels ?? [],
+        mode: selection.mode,
+    });
+    if (!disclosure.ok) {
+        const recorded = await recordTokenomicsRejection({
+            checkoutPath: input.root,
+            occurrence: selection.occurrence,
+            runId: selection.runId,
+            reason: `disclosure rejected the frozen draft: ${disclosure.rule}`,
+            diagnostics: disclosure.diagnostics,
+        });
+        if (!recorded.ok) {
+            return refuse(`the tokenomics disclosure check rejected the draft (${disclosure.rule}) and withholding could not be recorded (${recorded.remedy})`);
+        }
+        return refuse(`the tokenomics disclosure check rejected the draft (${disclosure.rule}); the frozen window is withheld and the rejected text is never retried`);
+    }
+    const sanitized = sanitizePublicContent(`${input.title}\n${input.body}`);
+    if (!sanitized.ok) {
+        const recorded = await recordTokenomicsRejection({
+            checkoutPath: input.root,
+            occurrence: selection.occurrence,
+            runId: selection.runId,
+            reason: `sanitizer rejected the frozen draft: ${sanitized.rule}`,
+            diagnostics: [`publisher sanitizer rule "${sanitized.rule}"`],
+        });
+        if (!recorded.ok) {
+            return refuse(`the publisher sanitizer rejected the draft (${sanitized.rule}) and withholding could not be recorded (${recorded.remedy})`);
+        }
+        return refuse(`the publisher sanitizer rejected the draft (${sanitized.rule}); the frozen window is withheld`);
+    }
+    return undefined;
+}
+export const tokenomicsPublishGuardAlias = tokenomicsPublishGuard;
+/** The stored draft labels of one verified pending tokenomics intent, in canonical order. */
+export async function tokenomicsFrozenLabels(input) {
+    if (input.jobId !== TOKENOMICS_JOB)
+        return undefined;
+    const located = await locateFrozenIntent(input);
+    if (!located.ok || located.located.matches.length !== 1)
+        return undefined;
+    return located.located.matches[0]?.selection?.labels;
+}
+const ALLOWED_OPERATIONS = {
+    create: ['create', 'confirm-create'],
+    comment: ['comment'],
+    reopen: ['reopen', 'comment'],
+};
+/** Refuse a concrete publisher write that contradicts the frozen intent kind. */
+export async function tokenomicsOperationGuard(input) {
+    if (input.jobId !== TOKENOMICS_JOB)
+        return undefined;
+    const refusal = await tokenomicsPublishGuard(input);
+    if (refusal !== undefined)
+        return refusal;
+    const located = await locateFrozenIntent(input);
+    if (!located.ok)
+        return `backlog publish: ${located.reason}; nothing was sent`;
+    const { pending, matches } = located.located;
+    if (matches.length !== 1) {
+        return `backlog publish: ${pending.length === 0 ? 'no frozen tokenomics publication intent exists for this operation' : 'the concrete publication operation does not match one frozen tokenomics intent'}; nothing was sent`;
+    }
+    const intent = matches[0]?.selection;
+    if (intent === undefined)
+        return 'backlog publish: the frozen tokenomics intent is unreadable; nothing was sent';
+    if (!(ALLOWED_OPERATIONS[intent.intent] ?? []).includes(input.operation)) {
+        return `backlog publish: the frozen tokenomics publication intent is "${intent.intent}", which does not allow the concrete "${input.operation}" operation; nothing was sent`;
+    }
+    return undefined;
+}
+/** Assert the outgoing draft exactly matches one frozen tokenomics selection. */
+export async function assertFrozenSelection(input) {
+    if (input.jobId !== TOKENOMICS_JOB)
+        return { ok: true };
+    const labelRefusal = tokenomicsDraftLabelsConflict(input.config, input.labels ?? []);
+    if (labelRefusal !== undefined)
+        return { ok: false, reason: labelRefusal };
+    const located = await locateFrozenIntent(input);
+    if (!located.ok)
+        return { ok: false, reason: located.reason };
+    const { matches } = located.located;
+    if (matches.length !== 1) {
+        return {
+            ok: false,
+            reason: matches.length > 1
+                ? 'more than one pending tokenomics window matches the frozen intent'
+                : 'no single pending frozen tokenomics intent matches the draft',
+        };
+    }
+    const selection = matches[0]?.selection;
+    if (selection === undefined)
+        return { ok: false, reason: 'the frozen tokenomics intent is unreadable' };
+    return { ok: true, selection };
+}
+export function tokenomicsLabelConflictRemedy(config) {
+    return tokenomicsLabelConflict(config);
+}
+/** Verify a completed optimization privately; never closes an issue or grants approval. */
+export function verifyTokenomicsFollowUp(target, observation) {
+    return followUp(target, observation);
+}
+/** Re-exported helper for constructing a freeze payload without duplicating digest rules. */
+export function buildFrozenIntent(input) {
+    const labels = input.labels ?? [TOKENOMICS_LABEL];
+    const occurrence = publicationWindowKey(input.window.instant);
+    const digests = publicationDigests({
+        title: input.title,
+        body: input.body,
+        labels,
+        occurrence,
+        jobId: TOKENOMICS_JOB,
+    });
+    return {
+        window: input.window,
+        mode: input.mode,
+        type: input.type,
+        candidateId: input.candidateId,
+        title: input.title,
+        fingerprint: tokenomicsFingerprint(input.title),
+        occurrence,
+        runId: input.runId,
+        intent: input.intent,
+        body: input.body,
+        labels,
+        ...digests,
+    };
+}

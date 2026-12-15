@@ -86,6 +86,14 @@ export const DEFAULT_JOBS = [
         cap: 1,
     },
     {
+        id: 'tokenomics',
+        kind: 'discovery',
+        skill: 'backlog-tokenomics',
+        enabled: false,
+        rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
+    {
         id: 'implementation',
         kind: 'implementation',
         skill: 'backlog-implementation',
@@ -270,8 +278,9 @@ function validateJob(job) {
         fail(`"${key}.cap" must be an integer between 1 and 100`);
     }
     const rrule = validateRrule(job.rrule, `${key}.rrule`);
-    if (job.id === 'performance-tuning' && parsePerformanceRrule(rrule) === undefined) {
-        fail(`"${key}.rrule" supports only one UTC DTSTART:...Z line and RRULE:FREQ=DAILY with at most one optional positive INTERVAL; fix it before copying or syncing the performance job`);
+    if ((job.id === 'performance-tuning' || job.id === 'tokenomics') &&
+        parsePerformanceRrule(rrule) === undefined) {
+        fail(`"${key}.rrule" supports only one UTC DTSTART:...Z line and RRULE:FREQ=DAILY with at most one optional positive INTERVAL; fix it before copying or syncing the ${job.id} job`);
     }
     return {
         id: job.id,
