@@ -6,7 +6,7 @@ import { buildBoardTool } from './board.js';
 import { defaultCommandRunner } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
-import { buildImplementationTool } from './implementation.js';
+import { buildImplementationTool, } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
 import { buildPerformanceEvidenceTool } from './performance-evidence.js';
@@ -264,6 +264,14 @@ export function apply(ctx) {
             return undefined;
         }
     };
+    const mergeGate = () => {
+        try {
+            return ctx.get('workflowsMergeGate');
+        }
+        catch {
+            return undefined;
+        }
+    };
     const evidenceService = () => {
         try {
             return ctx.get(PROJECT_EVIDENCE_SERVICE);
@@ -451,6 +459,7 @@ export function apply(ctx) {
             openspec: defaultCommandRunner,
             token,
             reviews,
+            mergeGate,
             receipts,
             readConfig,
             now: () => Date.now(),
@@ -462,6 +471,7 @@ export function apply(ctx) {
             token,
             api,
             reviews,
+            mergeGate,
             receipts,
             readConfig,
             now: () => Date.now(),

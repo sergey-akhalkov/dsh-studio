@@ -2,7 +2,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type GithubApi } from './github.js';
-import { type AutomationReceiptApi, type OwnerReview, ownerApprovalOnHead, type ReviewStatusApi } from './implementation.js';
+import { type AutomationReceiptApi, type MergeGateApi, type OwnerReview, ownerApprovalOnHead, type ReviewStatusApi } from './implementation.js';
 import { type IssueSessionApi } from './issue-delivery.js';
 import type { ScheduleApi } from './schedule.js';
 import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from './state.js';
@@ -66,6 +66,20 @@ export interface MonitorEntry {
     readonly receipt: 'match' | 'mismatch' | 'missing';
     /** Whether the current integration review PASS exists for the change. */
     readonly integration: boolean;
+    /** The shared readiness and merge-state decision when the workflows service exposes it. */
+    readonly integrationStatus?: {
+        readonly readiness: {
+            readonly ready: boolean;
+            readonly state: string;
+            readonly detail: string;
+            readonly remedy: string;
+        };
+        readonly state: 'ready' | 'review-required';
+        readonly conflictAt?: {
+            readonly baseHead: string;
+            readonly branchHead: string;
+        };
+    };
 }
 export type MonitorAction = 'ignore' | 'present' | 'approve' | 'review' | 'archive' | 'merge' | 'update' | 'unarchive' | 'escalate' | 'wait';
 export interface MonitorDecision {
@@ -154,6 +168,7 @@ export interface MonitorToolDeps {
     readonly api: GithubApi;
     readonly receipts: () => AutomationReceiptApi | undefined;
     readonly reviews: () => ReviewStatusApi | undefined;
+    readonly mergeGate?: () => MergeGateApi | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
     readonly sessions?: () => IssueSessionApi | undefined;

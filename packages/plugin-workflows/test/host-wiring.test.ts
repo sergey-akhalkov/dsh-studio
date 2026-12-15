@@ -38,6 +38,78 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
   }
 })
 
+describe('managed merge host services', () => {
+  it('provides the merge gate and the shared integration status service', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const status = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | { integrationStatus?: (workspace: string, change: string) => Promise<unknown> }
+      | undefined
+    expect(typeof status?.integrationStatus).toBe('function')
+    const result = await status?.integrationStatus?.(workspace, 'auth')
+    expect(result).toMatchObject({
+      readiness: { ready: false },
+      state: 'ready',
+    })
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as
+      | { authorize?: unknown; baseUpdate?: unknown }
+      | undefined
+    expect(typeof gate?.authorize).toBe('function')
+    expect(typeof gate?.baseUpdate).toBe('function')
+  })
+
+  it('denies an unauthorized final change merge before execution', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    execFileSync('git', ['branch', 'automation/impl/auth'], { cwd: workspace })
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const decision = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-managed-merge',
+        name: 'pwsh',
+        arguments: { command: 'git merge automation/impl/auth' },
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(decision).toMatchObject({ kind: 'deny' })
+    expect((decision as { reason?: string }).reason).toContain('managed merge is refused')
+    // The unauthorized merge runs nothing: no merge commit or MERGE_HEAD appears.
+    const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    expect(headAfter).toBe(headBefore)
+    await expect(readFile(join(workspace, '.git', 'MERGE_HEAD'), 'utf8')).rejects.toThrow()
+  })
+})
+
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'

@@ -3228,6 +3228,54 @@ describe('integration review worktree binding', () => {
     expect(stale.run.steps[0]?.state).toBe('blocked')
     expect(stale.run.steps[0]?.reason).toContain('stale')
   })
+
+  it('focuses an equal-digest conflict resolution and carries the conflict context', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const reviewedHead = 'a'.repeat(40)
+    const conflict = { baseHead: 'b'.repeat(40), branchHead: 'c'.repeat(40) }
+    await writeIntegrationPrior(root, {
+      verdict: 'PASS',
+      overrides: { reviewedHead },
+    })
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_BEFORE,
+      reviewCwd: '/snapshot/run-1',
+      reviewedHead,
+      baseRef: 'main',
+      baseHead: conflict.baseHead,
+      resolutionRevision: { head: reviewedHead, conflictAt: conflict },
+    }
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+    const { prompt, outcome } = await integrationAttempt(root, prepared, {
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      runGit: fakeGit({ statuses: '', patch: '' }).runGit,
+    })
+    expect(prompt).toContain('## Conflict resolution')
+    expect(prompt).toContain(conflict.baseHead)
+    expect(prompt).toContain(conflict.branchHead)
+    expect(prompt).toContain('## Changes since the last review')
+    expect(prompt).toContain('Changed paths (0):')
+    expect(prompt).toContain('This focused integration round is stricter')
+    expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+  })
+
+  it('does not focus an equal-digest round without an uncovered conflict', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, { verdict: 'PASS' })
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_BEFORE,
+      reviewCwd: '/snapshot/run-1',
+    }
+    const { prompt } = await integrationAttempt(root, prepared, {
+      runGit: fakeGit({ statuses: '', patch: '' }).runGit,
+    })
+    expect(prompt).not.toContain('## Changes since the last review')
+    expect(prompt).not.toContain('## Conflict resolution')
+  })
 })
 
 describe('whole-scope snapshot review', () => {

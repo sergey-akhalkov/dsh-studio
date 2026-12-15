@@ -94,6 +94,9 @@ export interface WorkflowsToolHost {
   /** The due review units of the calling workspace; absent means no batch form. */
   dueReviewStarts?(): Promise<readonly DueReviewStart[]>
   /** The host-owned starter; it persists the run before returning. */
+  /** The durable integration merge state for an integration-review run. */
+  integrationState?(run: WorkflowRun): Promise<'ready' | 'review-required' | undefined>
+  /** The host-owned starter; it persists the run before returning. */
   startRun(
     definition: Definition,
     at: number,
@@ -553,6 +556,10 @@ export async function executeWorkflowsTool(
         )
         if (measured !== '') diagnostics.push(`cycle ${measured}`)
       }
+      const integrationState =
+        host.integrationState === undefined
+          ? undefined
+          : await host.integrationState(run).catch(() => undefined)
       return bounded(
         `run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
           .map(
@@ -561,7 +568,9 @@ export async function executeWorkflowsTool(
                 step.attempts === undefined ? '' : ` (attempts ${String(step.attempts)})`
               }`,
           )
-          .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}`,
+          .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}${
+          integrationState === undefined ? '' : `; merge ${integrationState}`
+        }`,
       )
     }
     case 'evidence': {

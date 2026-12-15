@@ -1,5 +1,7 @@
 import { type Definition, type RecordEvidence } from './definitions.js';
 import { type GitRunner } from './git.js';
+import type { IntegrationReadiness } from './integration-readiness.js';
+import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js';
 import { type SnapshotFallbackCategory } from './review-snapshot.js';
 import { type ReviewDurationsView, type WorkflowRun } from './runs.js';
 import type { ReviewLiveness } from './tools.js';
@@ -73,6 +75,8 @@ export interface ReviewLiveEntry {
     readonly digest?: string;
     /** The scoped digest of the change's owned surface, for whole-scope coverage. */
     readonly scopeDigest?: string;
+    /** The conflict resolution identity this run covers on an integration round. */
+    readonly conflictAt?: MergeConflictIdentity;
     /** The engine's failure class on an ERROR settlement. */
     readonly failureClass?: string;
     /** The installed definition's display name, when the workspace has it. */
@@ -146,6 +150,8 @@ export interface ReviewDueEntry {
     readonly covered?: readonly string[];
     /** The reviewed-inputs digest the obligation is due at; the identity for whole scope. */
     readonly digest?: string;
+    /** The outstanding conflict obligation an integration row requires coverage of. */
+    readonly conflictAt?: MergeConflictIdentity;
     /**
      * ISO time this due observation was made. A retained settlement older than
      * this observation is history: the current worktree may have invalidated it.
@@ -212,6 +218,8 @@ export interface ReviewSettlementFacts {
     readonly digest?: string;
     /** The scoped worktree digest the attempt bound, when its record carries one. */
     readonly scopeDigest?: string;
+    /** The conflict resolution identity an integration verdict covers. */
+    readonly conflictAt?: MergeConflictIdentity;
     /** The engine's failure class on an ERROR settlement. */
     readonly failureClass?: string;
     /** Epoch milliseconds when the settlement was observed. */
@@ -236,10 +244,18 @@ export interface ReviewLiveSource {
     digestFor?(runId: string): string | undefined;
     /** The scoped worktree digest the current attempt bound, for whole-scope identity. */
     scopeDigestFor?(runId: string): string | undefined;
+    /** The conflict identity an integration attempt was prepared under. */
+    conflictAtFor?(runId: string): MergeConflictIdentity | undefined;
     /** Read time for the report-only expiry age; absent omits expiry fields. */
     readonly now?: number;
     /** Include overdue orphaned projections as expired report-only rows. */
     readonly includeExpired?: boolean;
+}
+/** The shared integration decision exposed to feature plugins and status reads. */
+export interface IntegrationReviewStatus {
+    readonly readiness: IntegrationReadiness;
+    readonly state: MergeStateStatus;
+    readonly conflictAt?: MergeConflictIdentity;
 }
 /** The host service a feature plugin reads as `workflowsReviewStatus`. */
 export interface WorkflowsReviewStatusService {
@@ -251,6 +267,11 @@ export interface WorkflowsReviewStatusService {
      * The automation monitor reads this before the archive; it writes nothing.
      */
     integrationPass(workspace: string, change: string): Promise<boolean>;
+    /**
+     * The read-only shared integration decision: current readiness and the durable
+     * merge state (`ready` or `review-required`) for the canonical change worktree.
+     */
+    integrationStatus(workspace: string, change: string): Promise<IntegrationReviewStatus>;
     /**
      * The current `task-review` verdict of each requested tasks.md section, read
      * from one workspace's settled records. The automation's lane wait reads it in

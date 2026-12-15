@@ -1,6 +1,7 @@
 import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult } from './review.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';
 import { type ReviewPhases, type WorkflowRun } from './runs.js';
+import type { MergeConflictIdentity } from './merge-authorization.js';
 /**
  * The engine-side review scheduler: it admits one prepared review immediately
  * (only a shared unit key waits), runs the review executor in the background,
@@ -81,6 +82,8 @@ export interface ReviewSettlementStatus {
     readonly digest?: string;
     /** The scoped worktree digest the attempt bound, for whole-scope coverage. */
     readonly scopeDigest?: string;
+    /** The conflict resolution identity an integration attempt covered. */
+    readonly conflictAt?: MergeConflictIdentity;
     /** Epoch milliseconds when the settlement was observed. */
     readonly settledAt: number;
     /** The verdict record's finding count; zero for a missing or ERROR record. */
@@ -112,6 +115,8 @@ export declare class ReviewScheduler {
     private readonly digests;
     /** The scoped worktree digest each live attempt bound, for whole-scope identity. */
     private readonly scopeDigests;
+    /** The conflict resolution each live integration attempt bound. */
+    private readonly conflicts;
     /** Live reviews by complete identity, so the host admits before a snapshot. */
     private readonly liveRuns;
     private readonly liveKeys;
@@ -179,6 +184,8 @@ export declare class ReviewScheduler {
     digestFor(runId: string): string | undefined;
     /** The scoped worktree digest the current attempt bound, for whole-scope identity. */
     scopeDigestFor(runId: string): string | undefined;
+    /** The conflict resolution identity the current attempt bound, if any. */
+    conflictAtFor(runId: string): MergeConflictIdentity | undefined;
     /** The run already covering this review, before any snapshot is prepared. */
     liveRun(input: {
         workspace: string;
@@ -188,6 +195,7 @@ export declare class ReviewScheduler {
         phase?: string;
         digest?: string;
         reviewer?: string;
+        conflict?: string;
     }): WorkflowRun | undefined;
     /**
      * A live review of the same unit at any input digest, under any rule. Two

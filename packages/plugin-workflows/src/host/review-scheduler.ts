@@ -51,6 +51,7 @@ import {
   stampReviewPhase,
   type WorkflowRun,
 } from './runs.js'
+import type { MergeConflictIdentity } from './merge-authorization.js'
 
 /**
  * The engine-side review scheduler: it admits one prepared review immediately
@@ -183,6 +184,8 @@ export interface ReviewSettlementStatus {
   readonly digest?: string
   /** The scoped worktree digest the attempt bound, for whole-scope coverage. */
   readonly scopeDigest?: string
+  /** The conflict resolution identity an integration attempt covered. */
+  readonly conflictAt?: MergeConflictIdentity
   /** Epoch milliseconds when the settlement was observed. */
   readonly settledAt: number
   /** The verdict record's finding count; zero for a missing or ERROR record. */
@@ -205,8 +208,9 @@ function liveIdentity(input: {
   phase?: string
   digest?: string
   reviewer?: string
+  conflict?: string
 }): string {
-  return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}`
+  return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`
 }
 
 function queueIdentity(input: {
@@ -217,9 +221,20 @@ function queueIdentity(input: {
   phase?: string
   digest: string
   reviewer: string
+  conflict?: string
 }): string {
   const scope = input.taskId ?? input.phase ?? 'whole'
-  return `${input.workspace}/${input.rule}/${input.change}/${scope}/${input.digest}/${input.reviewer}`
+  return `${input.workspace}/${input.rule}/${input.change}/${scope}/${input.digest}/${input.reviewer}/${input.conflict ?? ''}`
+}
+
+function conflictOfPrepared(
+  prepared: ReviewRunInput['prepared'],
+): MergeConflictIdentity | undefined {
+  return prepared.resolutionRevision?.conflictAt
+}
+
+function conflictKey(conflict: MergeConflictIdentity | undefined): string | undefined {
+  return conflict === undefined ? undefined : `${conflict.baseHead}:${conflict.branchHead}`
 }
 
 function queueFile(input: ScheduledReview): QueueRunFile {
@@ -237,6 +252,10 @@ function queueFile(input: ScheduledReview): QueueRunFile {
       ...(input.phase === undefined ? {} : { phase: input.phase }),
       digest: input.digest,
       reviewer: input.request.reviewer.id,
+      ...(() => {
+        const conflict = conflictKey(conflictOfPrepared(input.request.prepared))
+        return conflict === undefined ? {} : { conflict }
+      })(),
     }),
     state: 'queued',
   }
@@ -376,6 +395,8 @@ export class ReviewScheduler {
   private readonly digests = new Map<string, string>()
   /** The scoped worktree digest each live attempt bound, for whole-scope identity. */
   private readonly scopeDigests = new Map<string, string>()
+  /** The conflict resolution each live integration attempt bound. */
+  private readonly conflicts = new Map<string, MergeConflictIdentity>()
   /** Live reviews by complete identity, so the host admits before a snapshot. */
   private readonly liveRuns = new Map<string, WorkflowRun>()
   private readonly liveKeys = new Map<string, string>()
@@ -1079,6 +1100,11 @@ export class ReviewScheduler {
     return this.scopeDigests.get(runId)
   }
 
+  /** The conflict resolution identity the current attempt bound, if any. */
+  conflictAtFor(runId: string): MergeConflictIdentity | undefined {
+    return this.conflicts.get(runId)
+  }
+
   /** The run already covering this review, before any snapshot is prepared. */
   liveRun(input: {
     workspace: string
@@ -1088,6 +1114,7 @@ export class ReviewScheduler {
     phase?: string
     digest?: string
     reviewer?: string
+    conflict?: string
   }): WorkflowRun | undefined {
     const exact = this.liveRuns.get(liveIdentity(input))
     if (exact !== undefined) return exact
@@ -1252,6 +1279,7 @@ export class ReviewScheduler {
         this.previews.delete(entry.run.id)
         this.digests.delete(entry.run.id)
         this.scopeDigests.delete(entry.run.id)
+        this.conflicts.delete(entry.run.id)
         this.lastSettled.delete(entry.run.id)
         if (!this.disposed) {
           this.host.onSettled?.({
@@ -1264,6 +1292,9 @@ export class ReviewScheduler {
             ...(entry.request.prepared.scopeDigest === undefined
               ? {}
               : { scopeDigest: entry.request.prepared.scopeDigest }),
+            ...(entry.request.prepared.resolutionRevision === undefined
+              ? {}
+              : { conflictAt: entry.request.prepared.resolutionRevision.conflictAt }),
             settledAt:
               settled?.settledAt === undefined ? Date.now() : Date.parse(settled.settledAt),
             findings: fenced ? 0 : (settled?.findings ?? 0),
@@ -1419,6 +1450,9 @@ export class ReviewScheduler {
       ...(request.prepared.section === undefined
         ? {}
         : { covered: request.prepared.section.covered.map((task) => task.id) }),
+      ...(request.prepared.resolutionRevision === undefined
+        ? {}
+        : { conflictAt: request.prepared.resolutionRevision.conflictAt }),
       // A whole-scope record is due only at its prepared digest or its scoped
       // worktree binding: an unrelated file moving the full tree leaves a
       // scoped record current.
@@ -1617,6 +1651,10 @@ export class ReviewScheduler {
       ...(entry.phase === undefined ? {} : { phase: entry.phase }),
       digest: outcome.digest,
       reviewer: entry.request.reviewer.id,
+      ...(() => {
+        const conflict = conflictKey(conflictOfPrepared(outcome.prepared))
+        return conflict === undefined ? {} : { conflict }
+      })(),
     })
     const replaced = await this.queue.replaceIdentity(entry, identity)
     if (!replaced.replaced) {
@@ -1639,6 +1677,9 @@ export class ReviewScheduler {
     }
     if (outcome.prepared.scopeDigest === undefined) this.scopeDigests.delete(entry.run.id)
     else this.scopeDigests.set(entry.run.id, outcome.prepared.scopeDigest)
+    const replacedConflict = conflictOfPrepared(outcome.prepared)
+    if (replacedConflict === undefined) this.conflicts.delete(entry.run.id)
+    else this.conflicts.set(entry.run.id, replacedConflict)
     this.rememberLive(entry, outcome.liveDigest)
   }
 
@@ -2132,6 +2173,10 @@ export class ReviewScheduler {
       ...(entry.phase === undefined ? {} : { phase: entry.phase }),
       digest: liveDigest,
       reviewer: entry.request.reviewer.id,
+      ...(() => {
+        const conflict = conflictKey(conflictOfPrepared(entry.request.prepared))
+        return conflict === undefined ? {} : { conflict }
+      })(),
     })
     this.liveRuns.set(key, entry.run)
     this.liveKeys.set(entry.run.id, key)
@@ -2246,6 +2291,10 @@ export class ReviewScheduler {
       ...(input.phase === undefined ? {} : { phase: input.phase }),
       digest: input.liveDigest ?? input.digest,
       reviewer,
+      ...(() => {
+        const conflict = conflictKey(conflictOfPrepared(input.request.prepared))
+        return conflict === undefined ? {} : { conflict }
+      })(),
     })
     const existing = this.liveRuns.get(key)
     if (existing !== undefined) {
@@ -2287,6 +2336,8 @@ export class ReviewScheduler {
     if (entry.request.prepared.scopeDigest !== undefined) {
       this.scopeDigests.set(entry.run.id, entry.request.prepared.scopeDigest)
     }
+    const preparedConflict = conflictOfPrepared(entry.request.prepared)
+    if (preparedConflict !== undefined) this.conflicts.set(entry.run.id, preparedConflict)
     // Reserve the coverage before awaiting the queue: a section and a task that
     // it covers must not both admit when two sessions advance at once.
     const overlapping = this.coveringEntry(entry)

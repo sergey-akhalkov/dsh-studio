@@ -251,7 +251,9 @@ describe('read-only safety', () => {
     expect(host.injects).toEqual([])
     // The engine gate is registered by design; it must stay inert without runs.\n    expect(host.registered).toContain('tools/pre-execute')
     expect(host.registered).not.toContain('tools/post-execute')
-    expect(host.registered).not.toContain('tools/execute')
+    // The managed merge wrapper is registered for the final authorization
+    // execution path and stays inert for every non-merge tool call.
+    expect(host.registered).toContain('tools/execute')
     const paths = await walk(workspace)
     expect(paths.length).toBeGreaterThan(0)
     // CI's temp path can use an 8.3 short name while the plugin resolves the

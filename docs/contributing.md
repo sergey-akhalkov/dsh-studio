@@ -835,3 +835,45 @@ Long interactive sessions slow down when the machine is busy. Measured on the ow
 | Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**` |
 | Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                            |
 | DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)              |
+
+## Change branches, integration review, and managed merges
+
+Each OpenSpec change integrates in its own change branch and dedicated worktree; lane workers
+continue to review their sections in their own lane worktrees, commit their portable task
+approvals, and deliver their lane heads to the change branch. Readiness uses the persisted lane
+handoff and Git ancestry: every dispatched lane must be included and a lane implemented directly
+by the lead needs no separate merge. Keep one change's local integration evidence in its own
+worktree; `.dsh/workflows/records/` is workspace-local and is never copied to another checkout.
+Local integration PASS does not travel with a merged branch, and portable task approvals never
+authorize a merge.
+
+Run one full exit `integration-review` in the change worktree after all tasks are checked, every
+checked task has a committed matching task-review PASS, task reviews are settled, the whole-spec
+PASS is current, dispatched lanes are merged, and the Git index has no unresolved entries.
+Independent changes can run their exit reviews concurrently under the existing admission rules;
+a matching current PASS is reused without re-review, and `reviewAutostart: false` exposes the
+eligible due row and explicit start without launching a reviewer. After the first full round,
+focused re-review is used when the latest authoritative PASS/FINDINGS baseline covers the same
+frozen plan and the complete comparison from its reviewed tree fits 200 paths, 400 lines, and
+32 KiB (an empty verified diff is eligible for a post-conflict round); otherwise the full prompt
+is used. A focused PASS must close every prior finding and have zero findings.
+
+Verified clean automatic merges, base updates, and the standard archive preserve the integration
+PASS; unreviewed commits, edits hidden in administrative commits, and unverifiable transitions
+require a fresh round. A conflict is recorded durably as `review-required` with the attempted
+base/branch heads before the failed automatic attempt is aborted, leaving the branch unchanged.
+The obligation survives restart, clean retries, and an identical content digest: resolve the
+conflict on the change branch, run a fresh integration round covering that resolution, and only
+that current PASS clears the obligation. The agent archive gate refuses while integration
+evidence is missing, stale, or uncovered by a conflict resolution; the user-clicked archive is
+the explicit human override and grants no merge permission.
+
+Immediately before a managed change merge, call
+`workflowsMergeGate.authorize({ workspace, change, branch, base })` against the exact pinned
+source and base pair; a clean authorized pair executes immediately (the engine re-reads both
+heads and pins commit identities), while a moved head, missing/stale evidence, conflict without
+covering PASS, unsafe command, or unavailable service executes nothing. Base updates in backlog
+automation use `workflowsMergeGate.baseUpdate`; final implementation PR merges re-read the live
+PR heads and authorize immediately before `gh pr merge`. The integration batch gate and CI still
+run on the merged batch revision to catch semantic incompatibilities. Manual merges performed
+outside the engine bypass this boundary and must be reported as such.

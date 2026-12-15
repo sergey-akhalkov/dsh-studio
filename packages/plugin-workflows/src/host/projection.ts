@@ -554,6 +554,45 @@ export function localRecordError(record: Record<string, unknown>): string | unde
   ) {
     return 'field "reviewedTree" must be a hex tree id'
   }
+  const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
+  if (record.baseRef !== undefined) {
+    if (typeof record.baseRef !== 'string' || record.baseRef.trim() === '') {
+      return 'field "baseRef" must be a non-empty string'
+    }
+  }
+  if (record.baseHead !== undefined) {
+    if (typeof record.baseHead !== 'string' || !commit.test(record.baseHead)) {
+      return 'field "baseHead" must be a commit id'
+    }
+  }
+  if (record.resolutionRevision !== undefined) {
+    const revision = record.resolutionRevision
+    if (!isRecord(revision)) return 'field "resolutionRevision" must be an object'
+    for (const key of Object.keys(revision)) {
+      if (key !== 'head' && key !== 'conflictAt') {
+        return `field "resolutionRevision" has an unknown field "${key}"`
+      }
+    }
+    if (typeof revision.head !== 'string' || !commit.test(revision.head)) {
+      return 'field "resolutionRevision.head" must be a commit id'
+    }
+    if (!isRecord(revision.conflictAt)) {
+      return 'field "resolutionRevision.conflictAt" must be an object'
+    }
+    for (const key of Object.keys(revision.conflictAt)) {
+      if (key !== 'baseHead' && key !== 'branchHead') {
+        return `field "resolutionRevision.conflictAt" has an unknown field "${key}"`
+      }
+    }
+    if (
+      typeof revision.conflictAt.baseHead !== 'string' ||
+      !commit.test(revision.conflictAt.baseHead) ||
+      typeof revision.conflictAt.branchHead !== 'string' ||
+      !commit.test(revision.conflictAt.branchHead)
+    ) {
+      return 'field "resolutionRevision.conflictAt" must carry two commit ids'
+    }
+  }
   if (
     record.previous !== undefined &&
     (!Array.isArray(record.previous) || !record.previous.every(validConfirmation))

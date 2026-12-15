@@ -400,9 +400,12 @@ export async function executeWorkflowsTool(value, host) {
                 if (measured !== '')
                     diagnostics.push(`cycle ${measured}`);
             }
+            const integrationState = host.integrationState === undefined
+                ? undefined
+                : await host.integrationState(run).catch(() => undefined);
             return bounded(`run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
                 .map((step) => `${step.id}:${step.state}${step.attempts === undefined ? '' : ` (attempts ${String(step.attempts)})`}`)
-                .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}`);
+                .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}${integrationState === undefined ? '' : `; merge ${integrationState}`}`);
         }
         case 'evidence': {
             if (request.runId === undefined ||

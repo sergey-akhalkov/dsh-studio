@@ -1,7 +1,7 @@
 {
   "v": 1,
   "change": "retire-legacy-gates",
-  "at": "2026-12-14T00:47:36.062Z",
+  "at": "2026-12-15T01:38:58.479Z",
   "baseline": "794e2efcc17c963f692a7c9d188789917b47593b1737af10a9617a1cf1d8586e",
   "templates": {
     "retro": "sha256-e4df72e46947fb54cad338495b65489155da181bb77130158360ae549e1a8566",
