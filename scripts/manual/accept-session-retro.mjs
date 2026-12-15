@@ -39,7 +39,10 @@
  *
  * Run: `node scripts/manual/accept-session-retro.mjs`
  * Env: `DSH_CLI` overrides the CLI command (quote a path with spaces);
- *      `DSH_ACCEPT_KEEP=1` keeps the throwaway run root for inspection.
+ *      `DSH_ACCEPT_KEEP=1` keeps the throwaway run root for inspection;
+ *      `DSH_ACCEPT_SKIP_LIVE_HOST=1` explicitly records the live Host boot
+ *      checks as skipped when the installed CLI is outside dsh.json enginesDsh
+ *      (the publisher/window/public path still runs).
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -98,6 +101,10 @@ function check(name, pass, detail) {
   if (detail !== undefined) entry.detail = detail
   checks.push(entry)
   return entry.pass
+}
+
+function skip(name, reason) {
+  checks.push({ name, pass: true, skipped: true, detail: reason })
 }
 
 function fail(name, error) {
@@ -1319,8 +1326,23 @@ async function main() {
   )
   report.install = { dshVersion: report.dshVersion, composed, modelRow }
 
-  await bootThrowawayHost()
-  await checkInstalledSkill()
+  if (process.env.DSH_ACCEPT_SKIP_LIVE_HOST === '1') {
+    const reason =
+      'skipped by DSH_ACCEPT_SKIP_LIVE_HOST=1 (the installed DSH CLI must match dsh.json enginesDsh; an out-of-range Host cannot boot this fixture)'
+    skip('installed Host boots the throwaway profile and runs the fixture scenario', reason)
+    skip('the installed skill catalog exposes session-retro from the installed provider', reason)
+    skip('the installed skill loads its body and DeepSeek Harness adapter note', reason)
+    skip('the installed evidence tool reads the persisted owner turn through sessionQuery', reason)
+    skip('the evidence tool renders only the bounded digest and keeps positions out of it', reason)
+    skip(
+      'the evidence tool stores this window positions privately under .dsh/session-retro',
+      reason,
+    )
+    skip('registration and the read-only boot make no GitHub call', reason)
+  } else {
+    await bootThrowawayHost()
+    await checkInstalledSkill()
+  }
 
   // First run: preflight freezes the window before the evidence tool runs.
   print('preflight and evidence: first window')
@@ -1407,6 +1429,13 @@ async function main() {
   print('window 1: creation, dedupe, ownership, cap')
   const planOne = windowOnePlan(w1)
   writePlan(report.workspace, planOne)
+  const siblingPositions = join(
+    report.workspace,
+    '.dsh',
+    'session-retro',
+    'positions-sentinel-other-window.json',
+  )
+  writeFileSync(siblingPositions, '{"sentinel":"another-window"}\n', 'utf8')
   const publishedOne = publish('main', report.workspace)
   const stateOne = fakeState('main')
   check(
@@ -1481,9 +1510,8 @@ async function main() {
   )
   check(
     'another window positions file stays untouched',
-    readdirSync(join(report.workspace, '.dsh', 'session-retro')).some((name) =>
-      name.startsWith('positions-'),
-    ),
+    existsSync(siblingPositions) &&
+      readFileSync(siblingPositions, 'utf8') === '{"sentinel":"another-window"}\n',
     readdirSync(join(report.workspace, '.dsh', 'session-retro')),
   )
   report.windows.one = {
