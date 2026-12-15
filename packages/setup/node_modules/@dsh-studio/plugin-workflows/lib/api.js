@@ -3,6 +3,7 @@ import { join, relative } from 'node:path';
 import { loadShippedDefinitions } from './definitions.js';
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js';
 import { isInside } from './fs-change.js';
+import { sanitizePhaseSpans } from './phases.js';
 import { sessionRuns } from './projection.js';
 import { redactPayload, redactValue } from './redact.js';
 import { sanitizeReviewTextForWorkspace, validReviewIdentity, } from './review-status.js';
@@ -63,26 +64,71 @@ function parsePaging(url) {
  * pairs is a legacy or interrupted sample the surface renders as unmeasured.
  */
 async function measuredSteps(services, workspace, session) {
+    // One pass over the session's existing journal: the route never re-reads the
+    // whole file per page and never writes a timing record of its own.
+    const page = await services.journal.read(workspace, session, 0, Number.MAX_SAFE_INTEGER);
     const steps = [];
-    let cursor = 0;
-    for (;;) {
-        const page = await services.journal.read(workspace, session, cursor, MAX_LIMIT);
-        for (const record of page.records) {
-            if (record.kind !== 'agent/step-phases' || record.phases === undefined)
-                continue;
+    const measured = new Set();
+    let order = 0;
+    for (const record of page.records) {
+        order += 1;
+        if (typeof record.at !== 'number' || !Number.isFinite(record.at) || record.at < 0)
+            continue;
+        const turn = typeof record.turn === 'number' && Number.isSafeInteger(record.turn) && record.turn >= 0
+            ? record.turn
+            : undefined;
+        let step = typeof record.step === 'number' && Number.isSafeInteger(record.step) && record.step >= 0
+            ? record.step
+            : undefined;
+        if (step === undefined && record.kind === 'agent/pre-step') {
+            const named = /^step\s+(\d+)$/u.exec(record.summary);
+            const parsed = named === null ? NaN : Number(named[1]);
+            if (Number.isSafeInteger(parsed) && parsed >= 0)
+                step = parsed;
+        }
+        if (record.kind === 'agent/step-phases') {
+            if (turn !== undefined && step !== undefined)
+                measured.add(`${String(turn)}:${String(step)}`);
             steps.push({
-                ...(record.turn === undefined ? {} : { turn: record.turn }),
-                ...(record.step === undefined ? {} : { step: record.step }),
+                ...(turn === undefined ? {} : { turn }),
+                ...(step === undefined ? {} : { step }),
                 at: record.at,
                 interrupted: record.subject === 'interrupted',
-                phases: record.phases,
+                legacy: record.phases === undefined,
+                phases: sanitizePhaseSpans(record.phases),
+                order,
             });
+            continue;
         }
-        if (page.next === undefined)
-            break;
-        cursor = Number(page.next);
+        if (record.kind !== 'agent/pre-step' || step === undefined)
+            continue;
+        if (turn !== undefined && measured.has(`${String(turn)}:${String(step)}`))
+            continue;
+        steps.push({
+            ...(turn === undefined ? {} : { turn }),
+            ...(typeof record.step === 'number' ? { step: record.step } : { step }),
+            at: record.at,
+            interrupted: false,
+            legacy: true,
+            phases: [],
+            order,
+        });
     }
-    return steps.slice(-MAX_PHASE_STEPS).reverse();
+    // Drop legacy pre-step placeholders when a later phase record identified the
+    // same step; keep the newest bounded steps, newest first.
+    const seen = new Set();
+    const deduped = [...steps].reverse().filter((entry) => {
+        if (entry.turn === undefined || entry.step === undefined)
+            return true;
+        const key = `${String(entry.turn)}:${String(entry.step)}`;
+        if (entry.legacy === true && measured.has(key))
+            return false;
+        if (entry.legacy !== true && seen.has(key))
+            return false;
+        seen.add(key);
+        return true;
+    });
+    return deduped.slice(0, MAX_PHASE_STEPS).map(({ order: _order, ...entry }) => entry);
 }
 function resolveSession(services, request) {
     const session = new URL(request.url).searchParams.get('session');

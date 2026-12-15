@@ -1,6 +1,7 @@
 import { appendFile, mkdir, readdir, readFile, realpath, rename, stat, truncate, unlink, } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isInside } from './fs-change.js';
+import { sanitizePhaseSpans } from './phases.js';
 import { redactPayload, redactValue } from './redact.js';
 /**
  * Bounded per-session event journal: one JSONL line per observed process
@@ -208,7 +209,7 @@ export class Journal {
             // its text with one marker and the stored line is short.
             truncated: input.truncated || input.bytes > this.maxRecordBytes,
             ...(input.triggers === undefined ? {} : { triggers: input.triggers }),
-            ...(input.phases === undefined ? {} : { phases: input.phases }),
+            ...(input.phases === undefined ? {} : { phases: sanitizePhaseSpans(input.phases) }),
         };
         // Whole-record redaction also covers any structured field a later producer
         // adds; a secret-named key never reaches the file even inside JSON text.

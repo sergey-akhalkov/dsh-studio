@@ -1,7 +1,7 @@
 import { type Definition } from './definitions.js';
 import type { WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
-import type { PhaseSpan } from './phases.js';
+import { type PhaseSpan } from './phases.js';
 import { type AuthenticatedRunLookup } from './projection.js';
 import type { WorkflowReceipt } from './receipts.js';
 import type { InstalledDefinition, InstalledTrigger } from './registry.js';
@@ -99,6 +99,7 @@ export interface PhaseStepEntry {
     readonly step?: number;
     readonly at: number;
     readonly interrupted: boolean;
+    readonly legacy?: boolean;
     readonly phases: readonly PhaseSpan[];
 }
 /** Build the read-only routes. */

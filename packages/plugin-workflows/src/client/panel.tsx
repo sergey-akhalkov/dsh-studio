@@ -50,6 +50,7 @@ export interface PhaseStepView {
   readonly step?: number
   readonly at: number
   readonly interrupted: boolean
+  readonly legacy?: boolean
   readonly phases: readonly PhaseSpanView[]
 }
 

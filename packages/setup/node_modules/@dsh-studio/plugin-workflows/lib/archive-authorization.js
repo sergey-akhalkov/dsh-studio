@@ -2,7 +2,7 @@ import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } 
 import { evaluateArchiveGate } from './gates.js';
 import { taskReviewCoverage } from './parity.js';
 import { issueAdoptionReceipt, listReceipts } from './receipts.js';
-import { hasTamperedRuns, listAuthenticatedRuns } from './runs.js';
+import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js';
 /** The archive gate's decision with the evidence already read. */
 export async function decideArchiveAuthorization(workspace, change, deps) {
     const specRecord = await verifyWholeSpecRecord(workspace, change);
@@ -11,10 +11,20 @@ export async function decideArchiveAuthorization(workspace, change, deps) {
     const specEligibility = await verifySpecEligibility(workspace, change);
     const taskReviewOwned = deps.definitions.some((definition) => definition.id === 'task-review' && definition.settings.gateOwnership === 'own');
     const coverage = taskReviewOwned ? taskReviewCoverage(workspace, change) : undefined;
+    let runs;
+    if (deps.auth !== undefined) {
+        runs = await listAuthenticatedRunsReporting(workspace, deps.auth);
+        if (!runs.complete) {
+            return {
+                kind: 'deny',
+                reason: `the archive of "${change}" is refused: the workflow run history could not be read completely; retry after the store is readable`,
+            };
+        }
+    }
     return evaluateArchiveGate({
         change,
         tamperedRuns: deps.auth === undefined ? false : await hasTamperedRuns(workspace, deps.auth),
-        runs: deps.auth === undefined ? [] : await listAuthenticatedRuns(workspace, deps.auth),
+        runs: deps.auth === undefined ? [] : (runs?.runs ?? []),
         receipts: deps.auth === undefined ? [] : await listReceipts(workspace, deps.auth),
         specRecord,
         specEligibility,

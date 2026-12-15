@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { acquireFileLock } from '../src/host/admission-lock.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { eventsDirectory, Journal } from '../src/host/journal.ts'
 import { PhaseTrace } from '../src/host/phases.ts'
@@ -300,11 +301,16 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       stopReason: 'completed',
     })
 
-    await waitFor(async () =>
-      (await journal.read(workspace, 'session-1', 0, 50)).records.some(
-        (record) => record.kind === 'subagent/end',
-      ),
-    )
+    await waitFor(async () => {
+      const kinds = (await journal.read(workspace, 'session-1', 0, 50)).records.map(
+        (record) => record.kind,
+      )
+      return (
+        kinds.includes('subagent/end') &&
+        kinds.includes('agent/step-phases') &&
+        kinds.includes('agent/turn-stopping')
+      )
+    })
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
     expect(records.map((record) => record.kind)).toEqual([
       'agent/pre-step',
@@ -366,23 +372,26 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     // The refused turn is still open, so the loop runs another step.
     await step(host, host.agent, 1, 2)
 
-    await waitFor(
-      async () =>
-        (await journal.read(workspace, 'session-1', 0, 50)).records.filter(
-          (record) => record.kind === 'agent/pre-step',
-        ).length === 2,
-    )
+    await waitFor(async () => {
+      const kinds = (await journal.read(workspace, 'session-1', 0, 50)).records.map(
+        (record) => record.kind,
+      )
+      return (
+        kinds.filter((kind) => kind === 'agent/pre-step').length === 2 &&
+        kinds.includes('agent/turn-stopping')
+      )
+    })
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
     expect(records.map((record) => record.kind)).toEqual([
       'agent/pre-step',
       'agent/step-phases',
-      'agent/pre-step',
       'agent/turn-stopping',
+      'agent/pre-step',
     ])
     expect(records[0]?.turn).toBe(1)
     expect(records[1]?.step).toBe(1)
-    expect(records[2]?.turn).toBe(1)
-    expect(records[3]?.summary).toContain('stop attempt')
+    expect(records[2]?.summary).toContain('stop attempt')
+    expect(records[3]?.turn).toBe(1)
     expect(records.some((record) => record.kind.includes('turn/end'))).toBe(false)
     // The recorder never steered; only the fake gate did.
     expect(host.steers).toHaveLength(1)
@@ -1324,5 +1333,164 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     zero.end('queue-wait')
     expect(zero.snapshot().spans).toEqual([{ phase: 'queue-wait', start: 7, end: 7 }])
     expect(zero.unfinished()).toBe(false)
+  })
+
+  it('closes overlapping operations of the same phase by their own id', () => {
+    let now = 10
+    const trace = new PhaseTrace(() => now)
+    now = 20
+    const first = trace.begin('shared-wait')
+    now = 30
+    const second = trace.begin('shared-wait')
+    now = 40
+    trace.end(first)
+    now = 50
+    expect(trace.snapshot().spans).toEqual([
+      { phase: 'shared-wait', start: 20, end: 40 },
+      { phase: 'shared-wait', start: 30 },
+    ])
+    expect(trace.unfinished()).toBe(true)
+    trace.end(second)
+    expect(trace.snapshot().spans).toEqual([
+      { phase: 'shared-wait', start: 20, end: 40 },
+      { phase: 'shared-wait', start: 30, end: 50 },
+    ])
+    expect(trace.unfinished()).toBe(false)
+  })
+
+  it('starts listener after-work only after next() returns and keeps phase records off the next step path', async () => {
+    const workspace = await tempWorkspace()
+    const host = createHost(workspace)
+    apply(host.ctx as never)
+    const journal = new Journal()
+    const messages = [{ role: 'user', content: 'plain task' }]
+    let nextStarted = 0
+    let nextReturned = 0
+    const first = host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 1,
+        step: 1,
+        messages,
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => {
+        nextStarted = Date.now()
+        await new Promise((resolve) => setTimeout(resolve, 35))
+        nextReturned = Date.now()
+        return { kind: 'continue' }
+      },
+    )
+    await first
+    // Delay telemetry writes; the next step's next() must not wait for them.
+    const original = Journal.prototype.append
+    let releaseTelemetry: () => void = () => undefined
+    const telemetryGate = new Promise<void>((resolve) => {
+      releaseTelemetry = resolve
+    })
+    let blockedTelemetry = false
+    const spy = vi.spyOn(Journal.prototype, 'append').mockImplementation(async function (
+      this: Journal,
+      target: string,
+      record: Parameters<Journal['append']>[1],
+    ) {
+      if (record.kind === 'agent/step-phases') {
+        blockedTelemetry = true
+        await telemetryGate
+      }
+      return original.call(this, target, record)
+    })
+    try {
+      const before = Date.now()
+      const stepTwo = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 2,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      ) as Promise<unknown>
+      const outcome = await Promise.race([
+        stepTwo.then(() => 'done'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 150)),
+      ])
+      expect(outcome).toBe('done')
+      expect(blockedTelemetry).toBe(true)
+      expect(Date.now() - before).toBeLessThan(1000)
+      releaseTelemetry()
+      await waitFor(async () => {
+        const records = (await journal.read(workspace, 'session-1', 0, 50)).records
+        return records.some((record) => record.kind === 'agent/step-phases' && record.step === 1)
+      })
+      const phases = (await journal.read(workspace, 'session-1', 0, 50)).records.find(
+        (record) => record.kind === 'agent/step-phases' && record.step === 1,
+      )
+      const spans = (phases?.phases ?? []) as Array<{ phase: string; start: number; end?: number }>
+      const beforeSpan = spans.find((span) => span.phase === 'listener:agent/pre-step:before')
+      const afterSpan = spans.find((span) => span.phase === 'listener:agent/pre-step:after')
+      expect(beforeSpan?.end).toBeDefined()
+      expect(afterSpan?.start).toBeDefined()
+      expect(beforeSpan?.end as number).toBeLessThanOrEqual(nextStarted)
+      expect(afterSpan?.start as number).toBeGreaterThanOrEqual(nextReturned)
+    } finally {
+      releaseTelemetry()
+      spy.mockRestore()
+    }
+  })
+
+  it('lets a stopped queued turn leave while its predecessor is blocked and keeps surviving order', async () => {
+    const workspace = await tempWorkspace()
+    const host = createHost(workspace)
+    apply(host.ctx as never)
+    const journal = new Journal()
+    // Hold the cross-process admission lock so the first recorded event waits.
+    const held = await acquireFileLock(workspace, 'admission', { timeoutMs: 1_000 })
+    const emitStep = (step: number, signal: AbortSignal): Promise<unknown> =>
+      host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step,
+          messages: [],
+          signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      ) as Promise<unknown>
+    try {
+      const first = emitStep(1, new AbortController().signal)
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      const stopController = new AbortController()
+      const stopped = emitStep(2, stopController.signal)
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      const third = emitStep(3, new AbortController().signal)
+      stopController.abort()
+      const outcome = await Promise.race([
+        stopped.then(() => 'done'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 300)),
+      ])
+      expect(outcome).toBe('done')
+      await held()
+      await Promise.all([first, stopped, third])
+      await waitFor(
+        async () =>
+          (await journal.read(workspace, 'session-1', 0, 100)).records.filter(
+            (record) => record.kind === 'agent/pre-step',
+          ).length === 2,
+      )
+      const records = (await journal.read(workspace, 'session-1', 0, 100)).records.filter(
+        (record) => record.kind === 'agent/pre-step',
+      )
+      expect(records.map((record) => record.step)).toEqual([1, 3])
+    } finally {
+      await held().catch(() => undefined)
+    }
   })
 })

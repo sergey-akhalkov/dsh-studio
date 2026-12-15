@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
+import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
 import { adoptChange } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js';
@@ -1933,7 +1934,10 @@ export function apply(ctx, config = {}, observers) {
         if (auth === undefined)
             return;
         try {
-            const runs = await listAuthenticatedRuns(workspace, auth);
+            const listing = await listAuthenticatedRunsReporting(workspace, auth);
+            if (!listing.complete)
+                return;
+            const runs = listing.runs;
             promptRunsByWorkspace.set(workspace, runs.filter((run) => run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted'));
             promptWorkspace = workspace;
         }
@@ -2400,7 +2404,7 @@ export function apply(ctx, config = {}, observers) {
         for (const candidate of candidates) {
             try {
                 const generation = runGeneration(candidate.id);
-                await withRunLock(candidate.id, async () => {
+                await withRunLock(workspace, candidate.id, async () => {
                     if (pluginDisposed || runGeneration(candidate.id) !== generation)
                         return;
                     const current = await readAuthenticatedRun(workspace, candidate.id, auth);
@@ -2554,7 +2558,10 @@ export function apply(ctx, config = {}, observers) {
             return;
         let runs;
         try {
-            runs = await listAuthenticatedRuns(workspace, auth);
+            const listing = await listAuthenticatedRunsReporting(workspace, auth);
+            if (!listing.complete)
+                return;
+            runs = listing.runs;
         }
         catch {
             return;
@@ -2578,7 +2585,7 @@ export function apply(ctx, config = {}, observers) {
                 continue;
             if (pending !== coverage.id && pending !== reviewStep.id)
                 continue;
-            await withRunLock(run.id, async () => {
+            await withRunLock(workspace, run.id, async () => {
                 const generation = runGeneration(run.id);
                 const current = await readAuthenticatedRun(workspace, run.id, auth);
                 if (current === undefined)
@@ -3045,7 +3052,7 @@ export function apply(ctx, config = {}, observers) {
      * resume/disposal lands during the asynchronous read so a snapshot read
      * before the bump cannot be paired with the post-bump generation.
      */
-    const stableRuns = async (workspace, auth) => {
+    const stableRuns = async (workspace, auth, stopped) => {
         const snapshot = (runs, stable, revision) => {
             for (const run of runs)
                 knownRunsById.set(run.id, run.session);
@@ -3061,15 +3068,21 @@ export function apply(ctx, config = {}, observers) {
         // file must never pass as stable.
         let last;
         for (let attempt = 0; attempt < 4; attempt += 1) {
+            if (stopped?.() === true)
+                break;
             const epoch = runStoreRevision(workspace);
             let listing;
             try {
-                listing = await listAuthenticatedRunsReporting(workspace, auth);
+                listing = await listAuthenticatedRunsReporting(workspace, auth, {
+                    ...(stopped === undefined ? {} : { stopped }),
+                });
             }
             catch {
                 // A failed listing or stat is an incomplete read, not an empty store.
                 continue;
             }
+            if (stopped?.() === true)
+                break;
             last = listing;
             if (listing.complete && runStoreRevision(workspace) === epoch) {
                 return snapshot(listing.runs, true, listing.revision);
@@ -3087,19 +3100,29 @@ export function apply(ctx, config = {}, observers) {
      * no directory observer can see still invalidates the warm value.
      */
     const stableSnapshots = new Map();
-    const stableRunsCached = async (workspace, auth) => {
+    const stableRunsCached = async (workspace, auth, stopped) => {
+        if (stopped?.() === true)
+            return { runs: [], generations: new Map(), stable: false };
         const key = workspaceStoreKey(workspace);
         const cached = stableSnapshots.get(key);
         if (cached !== undefined) {
-            const proof = await readRunStoreProof(workspace).catch(() => undefined);
+            const proof = await readRunStoreProof(workspace, stopped).catch(() => undefined);
+            if (stopped?.() === true)
+                return { runs: [], generations: new Map(), stable: false };
             if (proof?.complete === true && proof.revision === cached.revision)
                 return cached.value;
             stableSnapshots.delete(key);
         }
         for (let attempt = 0; attempt < 4; attempt += 1) {
+            if (stopped?.() === true)
+                return { runs: [], generations: new Map(), stable: false };
             const revision = runStoreRevision(workspace);
             const probe = await runsDirectoryProbe(workspace);
-            const value = await stableRuns(workspace, auth);
+            if (stopped?.() === true)
+                return { runs: [], generations: new Map(), stable: false };
+            const value = await stableRuns(workspace, auth, stopped);
+            if (stopped?.() === true)
+                return { runs: [], generations: new Map(), stable: false };
             // A write by another process moves the directory probe. A read that
             // straddles such a change may mix two store states, so it is neither
             // returned nor stored under the newer marker: discard it and read again.
@@ -3114,7 +3137,7 @@ export function apply(ctx, config = {}, observers) {
         }
         // The store kept moving across every attempt: report the read as unstable
         // so no caller gates on evidence a concurrent change may have superseded.
-        return { ...(await stableRuns(workspace, auth)), stable: false };
+        return { ...(await stableRuns(workspace, auth, stopped)), stable: false };
     };
     /** The last turn whose user message was classified, one classification per turn. */
     const intentTurns = new Map();
@@ -3228,7 +3251,7 @@ export function apply(ctx, config = {}, observers) {
         // had already saved for other changes.
         await ensureDueLoaded(workspace);
         const trace = phaseTrace(input.session);
-        const seed = () => seedTriggerIdentities(workspace, input.session);
+        const seed = () => seedTriggerIdentities(workspace, input.session, stopped);
         try {
             // The seed runs whether or not a step trace is open; only its timing is
             // conditional, so a missing trace can never skip restoring identities.
@@ -3249,30 +3272,67 @@ export function apply(ctx, config = {}, observers) {
                 // A run start is suppressed and journaled if the key cannot load.
             }
         }
-        trace?.begin('shared-wait');
-        const releaseAdmission = await acquireAdmission(workspace, {
-            session: input.session,
-            ...(input.turn === undefined ? {} : { turn: input.turn }),
-        });
-        trace?.end('shared-wait');
-        // A stop that lands while this event waits for shared access starts nothing.
-        if (stopped()) {
-            releaseAdmission();
+        // Prepare verified run history outside the shared hold: only the final
+        // freshness/cancellation check and reservation belong under it.
+        const prepareKnown = async () => {
+            if (storedAuth === undefined)
+                return undefined;
+            const preparedAuth = storedAuth;
+            try {
+                const read = () => stableRunsCached(workspace, preparedAuth, stopped);
+                return trace === undefined
+                    ? await read()
+                    : await trace.measure('history-verification', read);
+            }
+            catch {
+                return undefined;
+            }
+        };
+        let preparedKnown = await prepareKnown();
+        if (stopped())
             return;
+        let releaseAdmission = async () => undefined;
+        let acquiredHold = false;
+        for (let attempt = 0; attempt < 64; attempt += 1) {
+            const recordWait = trace?.begin('shared-wait');
+            releaseAdmission = await acquireAdmission(workspace, {
+                session: input.session,
+                ...(input.turn === undefined ? {} : { turn: input.turn }),
+            });
+            if (recordWait !== undefined)
+                trace?.end(recordWait);
+            acquiredHold = true;
+            // A stop that lands while this event waits for shared access starts nothing.
+            if (stopped()) {
+                await releaseAdmission();
+                return;
+            }
+            if (storedAuth === undefined)
+                break;
+            const expected = preparedKnown?.revision;
+            const fresh = preparedKnown?.stable === true &&
+                expected !== undefined &&
+                (await readRunStoreProof(workspace, stopped)
+                    .then((proof) => proof.complete && proof.revision === expected)
+                    .catch(() => false));
+            if (fresh)
+                break;
+            await releaseAdmission();
+            acquiredHold = false;
+            if (stopped())
+                return;
+            preparedKnown = await prepareKnown();
         }
-        trace?.begin('shared-hold');
+        if (!acquiredHold)
+            return;
+        const recordHold = trace?.begin('shared-hold');
         try {
-            // The run history is read only when a trigger actually starts or resumes a
-            // run: reading every stored run before each step dominated the step start.
-            let stableKnownCache;
-            const stableKnownNow = async () => (stableKnownCache ??=
-                storedAuth === undefined
-                    ? {
-                        runs: [],
-                        generations: new Map(),
-                        stable: true,
-                    }
-                    : await stableRunsCached(workspace, storedAuth));
+            let stableKnownCache = preparedKnown;
+            const stableKnownNow = async () => (stableKnownCache ??= {
+                runs: [],
+                generations: new Map(),
+                stable: storedAuth === undefined,
+            });
             let startedThisEvent = 0;
             const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at);
             const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session);
@@ -3434,7 +3494,7 @@ export function apply(ctx, config = {}, observers) {
                             // resume. The full matcher decides: a foreign or ineligible run
                             // must not lift the suppression and start a fresh local round.
                             const auth = storedAuth;
-                            const runs = auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth);
+                            const runs = auth === undefined ? [] : (await stableKnownNow()).runs;
                             const published = await publishedReviewRunId(workspace, definition, suppressedStep, suppressedChange);
                             const reviewKey = reviewKeyOfContext(suppressedStep, { name: suppressedChange });
                             const retry = runs.filter((run) => run.context.explicitReview === true &&
@@ -3482,6 +3542,12 @@ export function apply(ctx, config = {}, observers) {
                         startRun: async (definition, matched, capture) => {
                             const stableKnown = await stableKnownNow();
                             const knownRuns = stableKnown.runs;
+                            if (!stableKnown.stable) {
+                                return {
+                                    ok: false,
+                                    reason: 'the run history could not be read completely; no run was started; retry',
+                                };
+                            }
                             const runLimitReached = storedAuth !== undefined && atRunLimit(workspace, knownRuns);
                             // A suppressed start would drop the turn's obligation, so an
                             // unverified listing still admits; capacity overshoot is the
@@ -3618,6 +3684,8 @@ export function apply(ctx, config = {}, observers) {
                                         requestedAt: eventRequestedAt,
                                         cancelled,
                                         ...(deferReviewDispatch ? { deferred: REVIEW_START_DEFERRED_REASON } : {}),
+                                        runs: knownRuns,
+                                        historyComplete: stableKnown.stable,
                                         dedupeKey: effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, typeof context.name === 'string' ? context.name : undefined)),
                                         create: createRunFor,
                                     });
@@ -3824,6 +3892,8 @@ export function apply(ctx, config = {}, observers) {
                                 activationStep: definition.steps[0],
                                 context,
                                 explicit: false,
+                                runs: knownRuns,
+                                historyComplete: stableKnown.stable,
                                 requestedAt: eventRequestedAt,
                                 ...(() => {
                                     const target = explicitTargets.get(`${definition.id}\0${String(context.name ?? '')}`);
@@ -3966,8 +4036,9 @@ export function apply(ctx, config = {}, observers) {
             watchChanges(workspace);
         }
         finally {
-            trace?.end('shared-hold');
-            releaseAdmission();
+            if (recordHold !== undefined)
+                trace?.end(recordHold);
+            await releaseAdmission();
         }
     };
     /** Preserve observation order per session while definitions and keys load. */
@@ -4052,33 +4123,35 @@ export function apply(ctx, config = {}, observers) {
      * journaled with its start only, so an interrupted step stays distinguishable
      * from a measured zero.
      */
-    const flushStepPhases = async (workspace, session) => {
+    const flushStepPhases = (workspace, session) => {
         const open = stepTraces.get(session);
         if (open === undefined)
             return;
         stepTraces.delete(session);
-        const { spans, dropped } = open.trace.snapshot();
-        if (spans.length === 0)
-            return;
-        const interrupted = open.trace.unfinished();
-        const summary = `step ${String(open.step)} ${interrupted ? 'interrupted' : 'measured'}`;
-        const { record: bounded } = journal.record({
-            at: journal.time(),
-            session,
-            turn: open.turn,
-            step: open.step,
-            kind: 'agent/step-phases',
-            subject: interrupted ? 'interrupted' : 'complete',
-            summary,
-            bytes: Buffer.byteLength(summary, 'utf8'),
-            truncated: dropped,
-            phases: spans,
-        });
-        // Queued behind the session's own records so a surviving event of the step
-        // is never overtaken by its timing record.
+        // Snapshot only after the events already queued for this session have run,
+        // and keep the telemetry append outside the event queue so a slow journal
+        // write never delays the next step or reorders observed events.
         const previous = recordQueues.get(session) ?? Promise.resolve();
-        const write = previous
+        void previous
+            .catch(() => undefined)
             .then(async () => {
+            const { spans, dropped } = open.trace.snapshot();
+            if (spans.length === 0)
+                return;
+            const interrupted = open.trace.unfinished();
+            const summary = `step ${String(open.step)} ${interrupted ? 'interrupted' : 'measured'}`;
+            const { record: bounded } = journal.record({
+                at: journal.time(),
+                session,
+                turn: open.turn,
+                step: open.step,
+                kind: 'agent/step-phases',
+                subject: interrupted ? 'interrupted' : 'complete',
+                summary,
+                bytes: Buffer.byteLength(summary, 'utf8'),
+                truncated: dropped,
+                phases: spans,
+            });
             const result = await journal.append(workspace, bounded);
             if (result.ok) {
                 notifyJournalAppended(workspace, bounded, []);
@@ -4088,31 +4161,51 @@ export function apply(ctx, config = {}, observers) {
             healthFor(workspace).recordError(result.error);
         })
             .catch(() => undefined);
-        recordQueues.set(session, write);
-        await write;
     };
     const record = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false) => {
         batchClaims.begin(workspace, event.batch);
         // Observed to queued: the wait behind earlier events of the same session.
         const trace = phaseTrace(input.session);
-        trace?.begin('queue-wait');
+        const queueWait = trace?.begin('queue-wait');
         const previous = recordQueues.get(input.session) ?? Promise.resolve();
-        const stop = cancelled === undefined ? undefined : parkStop(input.session, input.turn);
-        const next = (stop === undefined ? previous : Promise.race([previous, stop.woken]).then(() => undefined))
-            // A stopped turn starts no review: the queued evaluation re-checks the
-            // caller's signal before it can create a run. A deferred review dispatch
-            // still journals and reconciles due work; only the review start waits.
+        const stop = cancelled === undefined
+            ? undefined
+            : cancelled()
+                ? { woken: Promise.resolve(), done: () => undefined }
+                : parkStop(input.session, input.turn);
+        // The chain always waits for its predecessor so surviving events stay in
+        // order; a stopped caller leaves early, and its abandoned slot is skipped
+        // when the predecessor finally clears.
+        const chain = previous
+            .catch(() => undefined)
             .then(async () => {
             stop?.done();
-            trace?.end('queue-wait');
-            if (cancelled?.() === true)
-                return;
-            await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery);
+            if (queueWait !== undefined)
+                trace?.end(queueWait);
+            try {
+                if (cancelled?.() === true)
+                    return;
+                await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery);
+            }
+            catch (error) {
+                publishListenerError(workspace, error);
+            }
+            finally {
+                batchClaims.finish(workspace, event.batch);
+            }
         })
-            .catch((error) => publishListenerError(workspace, error))
-            .finally(() => batchClaims.finish(workspace, event.batch));
-        recordQueues.set(input.session, next);
-        return next;
+            .catch(() => undefined);
+        recordQueues.set(input.session, chain);
+        if (stop === undefined)
+            return chain;
+        // Early completion for the stopped caller; the queue chain keeps waiting.
+        return Promise.race([
+            chain,
+            stop.woken.then(() => {
+                if (queueWait !== undefined)
+                    trace?.end(queueWait);
+            }),
+        ]);
     };
     // One change-tree watcher per workspace; it starts on the workspace's first
     // observed event and attributes a change to the session active there.
@@ -4223,18 +4316,24 @@ export function apply(ctx, config = {}, observers) {
     listen(() => ctx.on('agent/pre-step', async (payload, next) => {
         let workspace;
         let trace;
+        let beforeOperation;
         /**
          * Delegate with the listener's own work paired on each side of `next()`.
          * Every exit path uses this, so a stop can never leave a start mark open.
          */
         const delegate = async () => {
-            trace?.end(listenerBeforePhase('agent/pre-step'));
-            trace?.begin(listenerAfterPhase('agent/pre-step'));
+            if (beforeOperation !== undefined) {
+                trace?.end(beforeOperation);
+                beforeOperation = undefined;
+            }
+            const result = await next();
+            const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step'));
             try {
-                return await next();
+                return result;
             }
             finally {
-                trace?.end(listenerAfterPhase('agent/pre-step'));
+                if (afterOperation !== undefined)
+                    trace?.end(afterOperation);
             }
         };
         try {
@@ -4260,7 +4359,7 @@ export function apply(ctx, config = {}, observers) {
                 // Close the previous step's pairs before this one starts measuring.
                 await flushStepPhases(activeWorkspace, sessionId);
                 trace = beginStepPhases(sessionId, payload.turn, payload.step);
-                trace.begin(listenerBeforePhase('agent/pre-step'));
+                beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'));
                 const previousTurn = turns.get(sessionId);
                 turns.set(sessionId, payload.turn);
                 recoveredTurns.delete(sessionId);
@@ -4298,36 +4397,62 @@ export function apply(ctx, config = {}, observers) {
                     at: journal.time(),
                     session: String(session.id),
                     turn: payload.turn,
+                    step: payload.step,
                     kind: 'agent/pre-step',
                     subject: origin,
                     summary,
                     bytes: Buffer.byteLength(summary, 'utf8'),
                     truncated: false,
-                }, { kind: 'agent.turn-start', subject: origin }));
+                }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true));
+                if (payload.signal?.aborted === true)
+                    return delegate();
                 const text = lastUserText(payload.messages);
                 if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
                     intentTurns.set(sessionId, payload.turn);
                     trace.begin('intent');
+                    const intentAborted = () => payload.signal?.aborted === true;
                     const classification = classifyIntent(text);
                     const definitions = await definitionsFor(activeWorkspace);
+                    if (intentAborted()) {
+                        trace.end('intent');
+                        return delegate();
+                    }
                     const intentDefinitions = definitions.filter((definition) => definition.trigger.kind === 'intent');
                     if (classification !== undefined && intentDefinitions.length > 0) {
                         await recoverIfNeeded(activeWorkspace);
-                        const intentAborted = () => payload.signal?.aborted === true;
-                        trace?.begin('shared-wait');
+                        if (intentAborted()) {
+                            trace.end('intent');
+                            return delegate();
+                        }
+                        const intentAuth = storedAuth;
+                        let intentRuns = [];
+                        let intentComplete = true;
+                        if (intentAuth !== undefined) {
+                            const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted);
+                            intentRuns = [...snapshot.runs];
+                            intentComplete = snapshot.stable;
+                        }
+                        if (intentAborted()) {
+                            trace.end('intent');
+                            return delegate();
+                        }
+                        const intentWait = trace?.begin('shared-wait');
                         const releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                             session: sessionId,
                             turn: payload.turn,
                             ...(payload.signal === undefined ? {} : { signal: payload.signal }),
                         });
-                        trace?.end('shared-wait');
-                        trace?.begin('shared-hold');
+                        if (intentWait !== undefined)
+                            trace?.end(intentWait);
+                        if (intentAborted()) {
+                            await releaseIntentAdmission();
+                            trace.end('intent');
+                            return delegate();
+                        }
+                        const intentHold = trace?.begin('shared-hold');
                         try {
-                            const intentAuth = storedAuth;
-                            const intentRuns = intentAuth === undefined
-                                ? []
-                                : await listAuthenticatedRuns(activeWorkspace, intentAuth);
-                            const intentFull = intentAuth !== undefined && atRunLimit(activeWorkspace, intentRuns);
+                            const intentFull = !intentComplete ||
+                                (intentAuth !== undefined && atRunLimit(activeWorkspace, intentRuns));
                             let intentStarted = 0;
                             const sessionSeen = seen.get(sessionId) ?? new Map();
                             seen.set(sessionId, sessionSeen);
@@ -4353,7 +4478,15 @@ export function apply(ctx, config = {}, observers) {
                                         (intentFull || liveSlotCount(intentRuns) + intentStarted >= maxRuns)) {
                                         return {
                                             ok: false,
-                                            reason: `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+                                            reason: !intentComplete
+                                                ? 'the run history could not be read completely; no run was created'
+                                                : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+                                        };
+                                    }
+                                    if (!intentComplete) {
+                                        return {
+                                            ok: false,
+                                            reason: 'the run history could not be read completely; no run was created',
                                         };
                                     }
                                     reserveStart(activeWorkspace);
@@ -4422,8 +4555,9 @@ export function apply(ctx, config = {}, observers) {
                             })));
                         }
                         finally {
-                            trace?.end('shared-hold');
-                            releaseIntentAdmission();
+                            if (intentHold !== undefined)
+                                trace?.end(intentHold);
+                            await releaseIntentAdmission();
                         }
                     }
                     trace.end('intent');
@@ -5200,7 +5334,7 @@ export function apply(ctx, config = {}, observers) {
             // resumed afterwards must not be interrupted by this delayed batch.
             if ((expectedGenerations.get(run.id) ?? 0) !== runGeneration(run.id))
                 continue;
-            await withRunLock(run.id, async () => {
+            await withRunLock(workspace, run.id, async () => {
                 if ((expectedGenerations.get(run.id) ?? 0) !== runGeneration(run.id))
                     return;
                 const current = await readAuthenticatedRun(workspace, run.id, auth);
@@ -5280,40 +5414,42 @@ export function apply(ctx, config = {}, observers) {
             reservedStarts.set(workspace, left);
     };
     const atRunLimit = (workspace, runs) => liveSlotCount(runs) + (reservedStarts.get(workspace) ?? 0) >= maxRuns;
-    /** Serialize capacity read, admission, and persistence across sessions. */
-    const admissionTails = new Map();
     /**
-     * Enter the workspace's shared access. With a turn named, the wait ends at
-     * once when that turn stops: the reservation is released immediately so the
-     * successor proceeds, and the caller sees its own cancellation and starts
-     * nothing. The returned release is always safe to call, including twice.
+     * Enter the workspace's short cross-process shared access. The lock file is
+     * shared by every host process of the workspace; a stopped turn leaves the
+     * wait without acquiring it. The returned release is idempotent.
      */
     const acquireAdmission = async (workspace, stop) => {
-        const previous = admissionTails.get(workspace) ?? Promise.resolve();
-        let release;
-        const hold = new Promise((resolve) => {
-            release = resolve;
-        });
-        admissionTails.set(workspace, previous.then(() => hold));
-        if (stop !== undefined &&
-            (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)) {
-            // The turn already stopped: never park behind work that may still be slow.
-            release();
-            return release;
+        const stopped = () => stop !== undefined &&
+            (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
+        const noop = async () => undefined;
+        if (stopped())
+            return noop;
+        let releaseLock;
+        try {
+            releaseLock = await acquireFileLock(workspace, 'admission', {
+                timeoutMs: 30_000,
+                pollMs: 5,
+                ...(stop?.signal === undefined ? {} : { signal: stop.signal }),
+                stopped,
+            });
         }
-        const parked = stop === undefined ? undefined : parkStop(stop.session, stop.turn, stop.signal);
-        if (parked === undefined) {
-            await previous;
-            return release;
+        catch (error) {
+            if (stopped() && error instanceof AdmissionLockError)
+                return noop;
+            throw error;
         }
-        await Promise.race([previous, parked.woken]);
-        parked.done();
-        if (turnCancelled(stop?.session ?? '', stop?.turn) || stop?.signal?.aborted === true) {
-            // Leave the wait now; the successor's hold is not blocked by this one.
-            release();
-            return release;
+        if (stopped()) {
+            await releaseLock();
+            return noop;
         }
-        return release;
+        let released = false;
+        return async () => {
+            if (released)
+                return;
+            released = true;
+            await releaseLock();
+        };
     };
     /** Dedupe keys whose triggering call has not finished starting its run yet. */
     const inFlightTriggers = new Set();
@@ -5815,22 +5951,27 @@ export function apply(ctx, config = {}, observers) {
     };
     /** Serialize lifecycle commits per run so a stale advance cannot win a race. */
     const runWriteLocks = new Map();
-    const withRunLock = async (runId, action) => {
-        const previous = runWriteLocks.get(runId) ?? Promise.resolve();
+    const withRunLock = async (workspace, runId, action) => {
+        const key = `${workspaceStoreKey(workspace)}\u0000${runId}`;
+        const previous = runWriteLocks.get(key) ?? Promise.resolve();
         let release = () => undefined;
         const current = new Promise((resolve) => {
             release = resolve;
         });
         const tail = previous.then(() => current);
-        runWriteLocks.set(runId, tail);
+        runWriteLocks.set(key, tail);
         await previous.catch(() => undefined);
+        const lockName = `run-${runId.replace(/[^A-Za-z0-9._-]+/gu, '_')}`;
+        let releaseFile;
         try {
+            releaseFile = await acquireFileLock(workspace, lockName);
             return await action();
         }
         finally {
+            await releaseFile?.().catch(() => undefined);
             release();
-            if (runWriteLocks.get(runId) === tail)
-                runWriteLocks.delete(runId);
+            if (runWriteLocks.get(key) === tail)
+                runWriteLocks.delete(key);
         }
     };
     /** Write one run without a lock/expected check; commits use the guards below. */
@@ -5972,7 +6113,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return merged;
     };
-    const persistRun = async (workspace, run, auth, generation, capturedSessionGeneration, expectedUpdatedAt, cancelled) => withRunLock(run.id, () => persistRunLocked(workspace, run, auth, generation, capturedSessionGeneration, expectedUpdatedAt, cancelled));
+    const persistRun = async (workspace, run, auth, generation, capturedSessionGeneration, expectedUpdatedAt, cancelled) => withRunLock(workspace, run.id, () => persistRunLocked(workspace, run, auth, generation, capturedSessionGeneration, expectedUpdatedAt, cancelled));
     /**
      * Record the review attempt's selected input mode and fallback cause on its
      * step. The write keeps the stored revision: a diagnostic never advances the
@@ -6017,7 +6158,7 @@ export function apply(ctx, config = {}, observers) {
         if (auth === undefined)
             return;
         try {
-            await withRunLock(runId, async () => {
+            await withRunLock(workspace, runId, async () => {
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
                     return;
@@ -6039,7 +6180,7 @@ export function apply(ctx, config = {}, observers) {
         if (auth === undefined)
             return;
         try {
-            await withRunLock(runId, async () => {
+            await withRunLock(workspace, runId, async () => {
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
                     return;
@@ -6318,6 +6459,13 @@ export function apply(ctx, config = {}, observers) {
         const state = stepId === undefined ? undefined : run.steps.find((step) => step.id === stepId)?.state;
         return state === 'open' || state === 'blocked';
     };
+    /** A persisted reservation owned by another process must not be dispatched twice. */
+    const reviewStepReserved = (run, definition) => {
+        const step = definition?.steps.find((entry) => entry.executor === 'review');
+        const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id);
+        return ((stored?.state === 'open' || stored?.state === 'blocked') &&
+            (stored.phases?.requestedAt !== undefined || stored.phases?.admittedAt !== undefined));
+    };
     /**
      * A host reload kills a live reviewer and leaves its run interrupted with the
      * host-ended reason until some start path fires. The owner's first live event
@@ -6346,7 +6494,10 @@ export function apply(ctx, config = {}, observers) {
             return;
         // Newest first: the round that carries the review is the newest resumable
         // one, matching the resume matcher's order.
-        const runs = (await listAuthenticatedRuns(workspace, auth).catch(() => [])).sort((left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id));
+        const adoptionListing = await listAuthenticatedRunsReporting(workspace, auth).catch(() => undefined);
+        if (adoptionListing === undefined || !adoptionListing.complete)
+            return;
+        const runs = [...adoptionListing.runs].sort((left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id));
         if (runs.length === 0)
             return;
         const definitions = await definitionsFor(workspace);
@@ -6383,7 +6534,7 @@ export function apply(ctx, config = {}, observers) {
                 !activeChanges.has(changeName) &&
                 archivedChanges.has(changeName)) {
                 let settledOk = false;
-                await withRunLock(run.id, async () => {
+                await withRunLock(workspace, run.id, async () => {
                     // A stop during the lock wait must not write: the run stays as it is.
                     if (aborted())
                         return;
@@ -6446,6 +6597,8 @@ export function apply(ctx, config = {}, observers) {
                     cancelled: () => signal?.aborted === true,
                     targetId: run.id,
                     adoption: true,
+                    runs,
+                    historyComplete: true,
                     create: () => {
                         throw new Error('a load-time adoption never creates a fresh run');
                     },
@@ -6472,7 +6625,7 @@ export function apply(ctx, config = {}, observers) {
                 publishListenerError(workspace, error);
             }
             finally {
-                release();
+                await release();
             }
         }
         // Mark the session scanned only after every candidate was considered: a
@@ -7200,7 +7353,7 @@ export function apply(ctx, config = {}, observers) {
                         definitions: definitionsByWorkspace.get(workspace) ?? [],
                         listRuns: () => listAuthenticatedRuns(workspace, auth),
                         readRun: (runId) => readAuthenticatedRun(workspace, runId, auth),
-                        withRunLock: (runId, action) => withRunLock(runId, action),
+                        withRunLock: (runId, action) => withRunLock(workspace, runId, action),
                         writeRun: async (run, prior) => {
                             const published = await writeCommit(workspace, run, auth, aborted).catch(() => false);
                             if (!published)
@@ -7873,13 +8026,16 @@ export function apply(ctx, config = {}, observers) {
         return result.run;
     };
     const boundedError = (error) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
-    const startRunForUnlocked = async (workspace, sessionId, auth, definition, context = {}, dedupeKey, cancelled) => {
+    const startRunForUnlocked = async (workspace, sessionId, auth, definition, context = {}, dedupeKey, cancelled, preparedHistory) => {
         const entryGeneration = sessionGeneration(sessionId);
         // A review start is exempt from the generic open-run limit: the number of due
         // units is bounded by the plan, not by the run history, so it reads no full
         // listing for that check. That listing is the expensive part of admission.
         if (!isReviewDefinition(definition)) {
-            const runs = await listAuthenticatedRuns(workspace, auth);
+            if (preparedHistory?.complete === false) {
+                throw new Error('the run history could not be read completely, so no run was started; retry');
+            }
+            const runs = preparedHistory?.runs ?? (await listAuthenticatedRunsReporting(workspace, auth)).runs;
             if (atRunLimit(workspace, runs)) {
                 throw new Error(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
             }
@@ -7925,7 +8081,7 @@ export function apply(ctx, config = {}, observers) {
                 : run;
             // The initial write and its disposal rollback share the per-run lock
             // with resume/cancel, so a cancellation always wins or is seen here.
-            const committed = await withRunLock(run.id, async () => {
+            const committed = await withRunLock(workspace, run.id, async () => {
                 await writeCommit(workspace, toWrite, auth, cancelled);
                 // A disposal can finish listing runs before this new file appeared.
                 if (!fenced &&
@@ -7944,13 +8100,36 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     const startRunFor = async (workspace, sessionId, auth, definition, context = {}, dedupeKey) => {
-        const release = await acquireAdmission(workspace);
-        try {
-            return await startRunForUnlocked(workspace, sessionId, auth, definition, context, dedupeKey);
+        if (isReviewDefinition(definition)) {
+            const release = await acquireAdmission(workspace);
+            try {
+                return await startRunForUnlocked(workspace, sessionId, auth, definition, context, dedupeKey);
+            }
+            finally {
+                await release();
+            }
         }
-        finally {
-            release();
+        for (let attempt = 0; attempt < 64; attempt += 1) {
+            const snapshot = await stableRunsCached(workspace, auth).catch(() => undefined);
+            if (snapshot === undefined || !snapshot.stable || snapshot.revision === undefined)
+                continue;
+            const preparedHistory = {
+                runs: [...snapshot.runs],
+                complete: true,
+                revision: snapshot.revision,
+            };
+            const release = await acquireAdmission(workspace);
+            try {
+                const proof = await readRunStoreProof(workspace).catch(() => undefined);
+                if (proof?.complete === true && proof.revision === preparedHistory.revision) {
+                    return await startRunForUnlocked(workspace, sessionId, auth, definition, context, dedupeKey, undefined, preparedHistory);
+                }
+            }
+            finally {
+                await release();
+            }
         }
+        throw new Error('the run history could not be proved current, so no run was started; retry the command');
     };
     /** The bounded cause a review start reports while it waits for its owner turn. */
     const REVIEW_START_DEFERRED_REASON = 'the originating turn has no live cancellation state; the review stays due for the next owner event';
@@ -8046,13 +8225,14 @@ export function apply(ctx, config = {}, observers) {
      */
     const liveReviewCoverage = async (input) => {
         const resumedHere = resumedReviewUnits.get(`${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`);
-        const runs = input.runs ?? (await listAuthenticatedRuns(input.workspace, input.auth));
+        const runs = input.runs;
         const live = runs.filter((run) => run.definition.id === input.definition.id &&
             run.context.name === input.change &&
             (run.status === 'running' || run.status === 'blocked') &&
             reviewStepPending(run, input.definition) &&
             (reviewLive(run) ||
                 reviewStarting.has(run.id) ||
+                reviewStepReserved(run, input.definition) ||
                 (resumedHere === run.id && run.session === input.session)));
         const sameUnit = (run) => reviewKeyOfContext(input.step, run.context) === input.reviewKey;
         if (input.step.review?.scope !== 'task') {
@@ -8227,7 +8407,7 @@ export function apply(ctx, config = {}, observers) {
                 const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false);
                 return published ? stamped : current;
             };
-            return alreadyLocked ? stamp() : withRunLock(run.id, stamp);
+            return alreadyLocked ? stamp() : withRunLock(input.workspace, run.id, stamp);
         };
         /**
          * A stop that lands after the fresh run's rename must not leave a running
@@ -8235,7 +8415,7 @@ export function apply(ctx, config = {}, observers) {
          * the trigger identities it accepted.
          */
         const withdrawFreshRun = async (run) => {
-            await withRunLock(run.id, async () => {
+            await withRunLock(input.workspace, run.id, async () => {
                 const current = await readAuthenticatedRun(input.workspace, run.id, input.auth).catch(() => undefined);
                 if (current === undefined)
                     return;
@@ -8378,20 +8558,13 @@ export function apply(ctx, config = {}, observers) {
             ? await currentConflictAt(input.workspace, change).catch(() => undefined)
             : undefined;
         const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined;
-        let runs;
-        if (input.runs !== undefined) {
-            // The caller proved this listing at the store revision under admission;
-            // candidate selection and live coverage must use that same snapshot.
-            runs = [...input.runs];
+        if (input.historyComplete === false) {
+            return {
+                kind: 'failed',
+                reason: 'the run history could not be read completely, so no review was started; retry',
+            };
         }
-        else {
-            try {
-                runs = await listAuthenticatedRuns(input.workspace, input.auth);
-            }
-            catch {
-                return createFresh(input.context);
-            }
-        }
+        const runs = [...input.runs];
         const publication = await publishedReviewState(input.workspace, input.definition, step, change, recordId);
         // A record that cannot be read now is not proof of an absent publisher:
         // defer both resume and fresh creation until it is readable again, so a
@@ -8423,7 +8596,7 @@ export function apply(ctx, config = {}, observers) {
                 ids,
                 section: context.section !== undefined,
                 session: input.sessionId,
-                ...(input.runs === undefined ? {} : { runs: input.runs }),
+                runs,
             });
             if (coverage.complete !== undefined)
                 return { kind: 'live', run: coverage.complete };
@@ -8449,7 +8622,7 @@ export function apply(ctx, config = {}, observers) {
                     entry.context.name === change &&
                     reviewKeyOfContext(step, entry.context) === reviewKey);
                 if (recoveredTarget !== undefined) {
-                    await withRunLock(recoveredTarget.id, async () => {
+                    await withRunLock(input.workspace, recoveredTarget.id, async () => {
                         if (stoppedNow()) {
                             decision = { kind: 'stopped' };
                             return;
@@ -8497,7 +8670,7 @@ export function apply(ctx, config = {}, observers) {
                 return { kind: 'overflow', ids: refreshed.ids };
             return createReviewed(refreshed.context, refreshed.ids);
         }
-        await withRunLock(candidate.id, async () => {
+        await withRunLock(input.workspace, candidate.id, async () => {
             if (stoppedNow()) {
                 decision = { kind: 'stopped' };
                 return;
@@ -8612,7 +8785,7 @@ export function apply(ctx, config = {}, observers) {
                 ids: refreshed.ids,
                 section: refreshed.context.section !== undefined,
                 session: input.sessionId,
-                ...(input.runs === undefined ? {} : { runs: input.runs }),
+                runs,
             });
             if (coverage.complete !== undefined) {
                 decision = { kind: 'live', run: coverage.complete };
@@ -8812,6 +8985,7 @@ export function apply(ctx, config = {}, observers) {
             ids: refreshed.ids,
             section: refreshed.context.section !== undefined,
             session: input.sessionId,
+            runs,
         });
         if (coverage.complete !== undefined)
             return { kind: 'live', run: coverage.complete };
@@ -8825,11 +8999,13 @@ export function apply(ctx, config = {}, observers) {
     };
     const seeding = new Map();
     /** Restore persisted trigger identities after a reload; one shared read per session. */
-    const seedTriggerIdentities = (workspace, sessionId) => {
+    const seedTriggerIdentities = (workspace, sessionId, stopped) => {
         const existing = seeding.get(sessionId);
         if (existing !== undefined)
             return existing;
         const promise = (async () => {
+            if (stopped?.() === true)
+                return;
             let auth = storedAuth;
             if (auth === undefined) {
                 try {
@@ -8839,9 +9015,15 @@ export function apply(ctx, config = {}, observers) {
                     auth = undefined;
                 }
             }
+            if (stopped?.() === true)
+                return;
             if (auth === undefined)
                 throw new Error('the host key is unavailable');
-            const runs = await listAuthenticatedRuns(workspace, auth);
+            const runs = await listAuthenticatedRunsReporting(workspace, auth, {
+                ...(stopped === undefined ? {} : { stopped }),
+            }).then((listing) => listing.runs);
+            if (stopped?.() === true)
+                return;
             const map = seen.get(sessionId) ?? new Map();
             seen.set(sessionId, map);
             for (const run of runs) {
@@ -8971,7 +9153,7 @@ export function apply(ctx, config = {}, observers) {
             if (!statusRead)
                 await recoverIfNeeded(workspace);
             const trace = phaseTrace(sessionId);
-            const seed = () => seedTriggerIdentities(workspace, sessionId).catch(() => undefined);
+            const seed = () => seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined);
             await (trace === undefined ? seed() : trace.measure('history-seeding', seed));
             const observed = {
                 kind: 'tool.pre-execute',
@@ -8992,11 +9174,15 @@ export function apply(ctx, config = {}, observers) {
             const prepareHistory = async () => {
                 if (auth === undefined)
                     return { runs: [], complete: true };
-                const snapshot = await stableRunsCached(workspace, auth);
-                return { runs: [...snapshot.runs], complete: snapshot.stable };
+                const snapshot = await stableRunsCached(workspace, auth, cancelled);
+                return {
+                    runs: [...snapshot.runs],
+                    complete: snapshot.stable && snapshot.revision !== undefined,
+                    ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+                };
             };
             let preparedHistory;
-            let preparedRevision = runStoreRevision(workspace);
+            let preparedRevision;
             const couldAct = definitions.some((definition) => evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched);
             if (couldAct) {
                 const revisionBefore = runStoreRevision(workspace);
@@ -9006,7 +9192,7 @@ export function apply(ctx, config = {}, observers) {
                         : await trace.measure('history-verification', prepareHistory);
                 const revisionAfter = runStoreRevision(workspace);
                 // A read that crossed a store write cannot prove one revision.
-                preparedRevision = revisionAfter;
+                preparedRevision = preparedHistory.revision;
                 if (revisionBefore !== revisionAfter)
                     preparedHistory = undefined;
             }
@@ -9015,57 +9201,84 @@ export function apply(ctx, config = {}, observers) {
                 // the gate stays closed so the stopped call runs no guarded work.
                 return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
             }
-            trace?.begin('shared-wait');
+            if (couldAct && preparedHistory?.complete !== true) {
+                return {
+                    kind: 'deny',
+                    reason: 'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+                };
+            }
+            const firstWait = trace?.begin('shared-wait');
             let releaseAdmission = await acquireAdmission(workspace, {
                 session: sessionId,
                 ...(entryTurn === undefined ? {} : { turn: entryTurn }),
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             });
-            trace?.end('shared-wait');
+            if (firstWait !== undefined)
+                trace?.end(firstWait);
+            const revisionIsCurrent = async () => {
+                if (preparedRevision === undefined)
+                    return true;
+                try {
+                    const proof = await readRunStoreProof(workspace, cancelled);
+                    return proof.complete && proof.revision === preparedRevision;
+                }
+                catch {
+                    return false;
+                }
+            };
             // A prepared listing authorizes a reservation only at the revision it was
             // read at: when another admission wrote meanwhile, release access and
             // refresh outside the hold before checking coverage again.
-            for (let attempt = 0; attempt < 2 && couldAct && preparedHistory !== undefined; attempt += 1) {
-                if (runStoreRevision(workspace) === preparedRevision)
+            for (let attempt = 0; attempt < 64 && couldAct && preparedHistory !== undefined; attempt += 1) {
+                if (await revisionIsCurrent())
                     break;
-                releaseAdmission();
+                await releaseAdmission();
+                if (cancelled())
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
                 const revisionBefore = runStoreRevision(workspace);
-                preparedHistory = await prepareHistory();
+                const nextHistory = trace === undefined
+                    ? await prepareHistory()
+                    : await trace.measure('history-verification', prepareHistory);
                 const revisionAfter = runStoreRevision(workspace);
-                preparedRevision = revisionAfter;
-                if (revisionBefore !== revisionAfter)
-                    preparedHistory = undefined;
-                trace?.begin('shared-wait');
+                preparedHistory = revisionBefore === revisionAfter ? nextHistory : undefined;
+                preparedRevision = preparedHistory?.revision;
+                if (!preparedHistory?.complete) {
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+                    };
+                }
+                const refreshedWait = trace?.begin('shared-wait');
                 releaseAdmission = await acquireAdmission(workspace, {
                     session: sessionId,
                     ...(entryTurn === undefined ? {} : { turn: entryTurn }),
                     ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                 });
-                trace?.end('shared-wait');
+                if (refreshedWait !== undefined)
+                    trace?.end(refreshedWait);
+                if (cancelled()) {
+                    await releaseAdmission();
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                }
             }
-            if (couldAct &&
-                preparedHistory !== undefined &&
-                runStoreRevision(workspace) !== preparedRevision) {
-                // The store keeps moving: verify under the hold rather than reserve
-                // from a listing another writer already superseded.
-                preparedHistory = undefined;
+            if (couldAct && preparedHistory !== undefined && !(await revisionIsCurrent())) {
+                await releaseAdmission();
+                return {
+                    kind: 'deny',
+                    reason: 'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
+                };
             }
             if (cancelled()) {
-                releaseAdmission();
+                await releaseAdmission();
                 return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
             }
-            trace?.begin('shared-hold');
+            const sharedHold = trace?.begin('shared-hold');
             try {
                 let knownRunsCache = preparedHistory;
                 const knownRuns = async () => {
                     if (knownRunsCache !== undefined)
                         return knownRunsCache;
-                    const loaded = auth === undefined
-                        ? { runs: [], complete: true }
-                        : await listAuthenticatedRunsReporting(workspace, auth).then((listing) => ({
-                            runs: listing.runs,
-                            complete: listing.complete,
-                        }));
+                    const loaded = auth === undefined ? { runs: [], complete: true } : { runs: [], complete: false };
                     knownRunsCache = loaded;
                     return loaded;
                 };
@@ -9191,13 +9404,13 @@ export function apply(ctx, config = {}, observers) {
                                             liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns) {
                                             throw new Error('workflows-run-limit');
                                         }
-                                        const run = await startRunForUnlocked(workspace, sessionId, auth, entry, { name }, dedupeKey, cancelled);
+                                        const run = await startRunForUnlocked(workspace, sessionId, auth, entry, { name }, dedupeKey, cancelled, history);
                                         startedThisEvent += 1;
                                         return { runId: run.id };
                                     },
                                     resumeRun: async (runId) => {
                                         const entryGeneration = sessionGenerationAtEntry;
-                                        const committed = await withRunLock(runId, async () => {
+                                        const committed = await withRunLock(workspace, runId, async () => {
                                             try {
                                                 const prior = await readAuthenticatedRun(workspace, runId, auth);
                                                 const result = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
@@ -9302,12 +9515,13 @@ export function apply(ctx, config = {}, observers) {
                                 requestedAt: eventRequestedAt,
                                 cancelled,
                                 runs: (await knownRuns()).runs,
+                                historyComplete: (await knownRuns()).complete,
                                 ...(reviewStartPending !== undefined &&
                                     definition.steps.some((step) => step.executor === 'review')
                                     ? { deferred: reviewStartPending }
                                     : {}),
                                 dedupeKey,
-                                create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, dedupeKey, createCancelled ?? cancelled),
+                                create: async (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, dedupeKey, createCancelled ?? cancelled, await knownRuns()),
                             });
                             if (started.kind === 'started' || started.kind === 'live') {
                                 if (started.kind === 'started' && !started.resumed)
@@ -9374,8 +9588,9 @@ export function apply(ctx, config = {}, observers) {
                 }
             }
             finally {
-                trace?.end('shared-hold');
-                releaseAdmission();
+                if (sharedHold !== undefined)
+                    trace?.end(sharedHold);
+                await releaseAdmission();
             }
             if (command !== undefined) {
                 const declaredWorkdir = shellWorkdirOf(exec);
@@ -11034,6 +11249,8 @@ export function apply(ctx, config = {}, observers) {
                                     requestedAt: turnRequestedAt,
                                     targetId: explicit.id,
                                     signal: stopSignal,
+                                    runs,
+                                    historyComplete: true,
                                     create: createRunFor(definition),
                                 });
                                 const outcome = await dispatchOutcome(started);
@@ -11115,6 +11332,8 @@ export function apply(ctx, config = {}, observers) {
                                         explicit: false,
                                         requestedAt: turnRequestedAt,
                                         signal: stopSignal,
+                                        runs,
+                                        historyComplete: true,
                                         create: createRunFor(taskReview),
                                     });
                                     const handled = await dispatchOutcome(outcome);
@@ -11148,6 +11367,8 @@ export function apply(ctx, config = {}, observers) {
                                                 explicit: false,
                                                 requestedAt: turnRequestedAt,
                                                 signal: stopSignal,
+                                                runs,
+                                                historyComplete: true,
                                                 create: createRunFor(taskReview),
                                             });
                                             const subHandled = await dispatchOutcome(sub);
@@ -11183,7 +11404,7 @@ export function apply(ctx, config = {}, observers) {
                         }
                     }
                     finally {
-                        releaseAdmission();
+                        await releaseAdmission();
                     }
                 }
                 catch (error) {
@@ -12073,8 +12294,27 @@ export function apply(ctx, config = {}, observers) {
                 // and the single reservation; a revision that moved meanwhile refreshes
                 // the listing outside the hold first.
                 let preparedHistory;
-                let preparedRevision = runStoreRevision(workspace);
                 const stoppedReview = () => new Error('the review start was stopped by the user');
+                const incompleteHistory = () => new Error('the run history could not be read completely, so no review was started; retry the start');
+                const prepareHistory = async () => {
+                    const snapshot = await stableRunsCached(workspace, auth, cancelled);
+                    return {
+                        runs: [...snapshot.runs],
+                        complete: snapshot.stable && snapshot.revision !== undefined,
+                        ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+                    };
+                };
+                const prepareCompleteHistory = async () => {
+                    let last = { runs: [], complete: false };
+                    for (let attempt = 0; attempt < 64; attempt += 1) {
+                        if (cancelled())
+                            throw stoppedReview();
+                        last = await prepareHistory();
+                        if (last.complete)
+                            return last;
+                    }
+                    return last;
+                };
                 const reviewWait = reviewStep === undefined
                     ? undefined
                     : {
@@ -12082,66 +12322,53 @@ export function apply(ctx, config = {}, observers) {
                         ...(startTurn === undefined ? {} : { turn: startTurn }),
                         ...(entrySignal === undefined ? {} : { signal: entrySignal }),
                     };
-                if (reviewStep !== undefined) {
-                    let observedRevision = runStoreRevision(workspace);
-                    let pinned;
-                    for (let attempt = 0; attempt < 3; attempt += 1) {
-                        const revisionBefore = observedRevision;
-                        const list = await listAuthenticatedRuns(workspace, auth);
-                        observedRevision = runStoreRevision(workspace);
-                        if (revisionBefore === observedRevision) {
-                            pinned = list;
-                            break;
-                        }
-                    }
-                    preparedHistory = pinned;
-                    preparedRevision = observedRevision;
-                    if (cancelled())
-                        throw stoppedReview();
-                }
+                preparedHistory = await prepareCompleteHistory();
+                if (cancelled())
+                    throw stoppedReview();
+                if (!preparedHistory.complete)
+                    throw incompleteHistory();
                 let release = await acquireAdmission(workspace, reviewWait);
-                if (reviewStep !== undefined && cancelled()) {
+                if (cancelled()) {
                     // A turn that stopped while the queue waited starts nothing.
-                    release();
+                    await release();
                     throw stoppedReview();
                 }
-                for (let attempt = 0; attempt < 2 && reviewStep !== undefined; attempt += 1) {
-                    if (runStoreRevision(workspace) === preparedRevision &&
-                        (preparedHistory !== undefined || attempt > 0)) {
+                const revisionIsCurrent = async () => {
+                    const expected = preparedHistory?.revision;
+                    if (expected === undefined)
+                        return true;
+                    try {
+                        const proof = await readRunStoreProof(workspace, cancelled);
+                        return proof.complete && proof.revision === expected;
+                    }
+                    catch {
+                        return false;
+                    }
+                };
+                for (let attempt = 0; attempt < 64; attempt += 1) {
+                    if (await revisionIsCurrent())
                         break;
-                    }
-                    release();
-                    let observedRevision = runStoreRevision(workspace);
-                    let pinned;
-                    for (let readAttempt = 0; readAttempt < 3; readAttempt += 1) {
-                        const revisionBefore = observedRevision;
-                        const list = await listAuthenticatedRuns(workspace, auth);
-                        observedRevision = runStoreRevision(workspace);
-                        if (revisionBefore === observedRevision) {
-                            pinned = list;
-                            break;
-                        }
-                    }
-                    preparedHistory = pinned;
-                    preparedRevision = observedRevision;
+                    await release();
                     if (cancelled())
                         throw stoppedReview();
+                    preparedHistory = await prepareCompleteHistory();
+                    if (cancelled())
+                        throw stoppedReview();
+                    if (!preparedHistory.complete)
+                        throw incompleteHistory();
                     release = await acquireAdmission(workspace, reviewWait);
-                    if (reviewStep !== undefined && cancelled()) {
-                        release();
+                    if (cancelled()) {
+                        await release();
                         throw stoppedReview();
                     }
                 }
-                if (reviewStep !== undefined &&
-                    preparedHistory !== undefined &&
-                    runStoreRevision(workspace) !== preparedRevision) {
-                    // The store kept moving: read under the hold rather than decide coverage
-                    // from a listing another writer already superseded.
-                    preparedHistory = undefined;
+                if (!(await revisionIsCurrent())) {
+                    await release();
+                    throw new Error('the run history changed while it was being verified, so no review was started; retry the start');
                 }
                 try {
                     if (reviewStep === undefined) {
-                        run = await startRunForUnlocked(workspace, sessionId, auth, definition, context, undefined, cancelled);
+                        run = await startRunForUnlocked(workspace, sessionId, auth, definition, context, undefined, cancelled, preparedHistory);
                         dispatchNow = true;
                     }
                     else {
@@ -12173,10 +12400,9 @@ export function apply(ctx, config = {}, observers) {
                                 ? [values.taskId]
                                 : [];
                         const wanted = idsOf(context);
-                        // The listing prepared outside the hold, or a read here when it could
-                        // not be pinned to the current revision.
-                        const history = preparedHistory ?? (await listAuthenticatedRuns(workspace, auth));
-                        preparedHistory = undefined;
+                        if (preparedHistory === undefined)
+                            throw incompleteHistory();
+                        const history = preparedHistory.runs;
                         const live = history.filter((candidate) => {
                             if (candidate.definition.id !== definition.id ||
                                 candidate.context.name !== context.name) {
@@ -12190,8 +12416,11 @@ export function apply(ctx, config = {}, observers) {
                             if (step === undefined || (step.state !== 'open' && step.state !== 'blocked')) {
                                 return false;
                             }
-                            if (reviewLive(candidate) || reviewStarting.has(candidate.id))
+                            if (reviewLive(candidate) ||
+                                reviewStarting.has(candidate.id) ||
+                                reviewStepReserved(candidate, definition)) {
                                 return true;
+                            }
                             const candidateKey = reviewKeyOfContext(reviewStep, candidate.context);
                             return (candidateKey !== undefined &&
                                 // Only the owning session may claim a resumed run that has no
@@ -12222,6 +12451,7 @@ export function apply(ctx, config = {}, observers) {
                             if (pending === undefined &&
                                 !reviewLive(complete) &&
                                 !reviewStarting.has(complete.id) &&
+                                !reviewStepReserved(complete, definition) &&
                                 !cancelled()) {
                                 dispatchNow = true;
                             }
@@ -12246,7 +12476,8 @@ export function apply(ctx, config = {}, observers) {
                                 cancelled,
                                 ...(pending === undefined ? {} : { deferred: pending }),
                                 runs: history,
-                                create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, undefined, createCancelled ?? cancelled),
+                                historyComplete: true,
+                                create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, undefined, createCancelled ?? cancelled, preparedHistory),
                             });
                             if (started.kind === 'started') {
                                 run = started.run;
@@ -12280,7 +12511,7 @@ export function apply(ctx, config = {}, observers) {
                         reviewStarting.set(run.id, run);
                 }
                 finally {
-                    release();
+                    await release();
                 }
                 if (!dispatchNow) {
                     // A reused PASS already carried by this run can settle its pending
@@ -12310,7 +12541,7 @@ export function apply(ctx, config = {}, observers) {
                 const entryGeneration = sessionGenerationAtEntry;
                 // The transition is read, validated and committed inside the lock; a
                 // disposal that lands while it waits makes the commit fail.
-                const committed = await withRunLock(runId, async () => {
+                const committed = await withRunLock(workspace, runId, async () => {
                     try {
                         const prior = await readAuthenticatedRun(workspace, runId, auth);
                         const resumed = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
@@ -12330,7 +12561,7 @@ export function apply(ctx, config = {}, observers) {
                 // The transition is read, validated and committed inside the lock; a
                 // delayed disposal either goes first (and the cancel reads it) or sees
                 // the terminal cancellation and skips.
-                const committed = await withRunLock(runId, async () => {
+                const committed = await withRunLock(workspace, runId, async () => {
                     try {
                         const cancelled = await cancelRun(workspace, runId, auth, Date.now(), undefined, false);
                         await writeCommit(workspace, cancelled, auth);
@@ -12571,7 +12802,7 @@ export function apply(ctx, config = {}, observers) {
                         resume: async (runId) => {
                             await recoverIfNeeded(workspace);
                             const entryGeneration = sessionGeneration(sessionId);
-                            const committed = await withRunLock(runId, async () => {
+                            const committed = await withRunLock(workspace, runId, async () => {
                                 try {
                                     const prior = await readAuthenticatedRun(workspace, runId, auth);
                                     const result = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);

@@ -272,7 +272,7 @@ export interface RunStoreProof {
  * this string instead of reading every record: any in-place replacement moves a
  * file's change time, and any addition, deletion, or rename moves the listing.
  */
-export declare function readRunStoreProof(workspace: string): Promise<RunStoreProof>;
+export declare function readRunStoreProof(workspace: string, stopped?: () => boolean): Promise<RunStoreProof>;
 /**
  * A cheap cross-process change probe for the run store: its own directory's
  * identity. Every durable write renames a fresh file into the directory, so any
@@ -298,6 +298,8 @@ export declare function listRuns(workspace: string): Promise<WorkflowRun[]>;
 export interface ListReportingOptions {
     /** Test seam: called when the history is verified instead of reused. */
     readonly onFullVerification?: () => void | Promise<void>;
+    /** Cancellation of the owning turn while the history is read. */
+    readonly stopped?: () => boolean;
 }
 /**
  * Every run that authenticates against the host key. The returned revision is

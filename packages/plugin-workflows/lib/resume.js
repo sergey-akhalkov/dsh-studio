@@ -1,4 +1,4 @@
-import { listAuthenticatedRuns, readAuthenticatedRun, setRunStatus, settleStep, writeRun, } from './runs.js';
+import { listAuthenticatedRunsReporting, readAuthenticatedRun, setRunStatus, settleStep, writeRun, } from './runs.js';
 /**
  * Startup recovery and resume-by-run-id. An unfinished run from a previous
  * process is interrupted, never auto-completed; resume re-evaluates only its
@@ -16,7 +16,11 @@ export async function recoverRuns(workspace, auth, now = Date.now(), reconcile, 
     const skipped = [];
     const failed = [];
     const publish = async (run) => writeRun(workspace, run, auth).then(() => true, () => false);
-    for (const run of await listAuthenticatedRuns(workspace, auth)) {
+    const listing = await listAuthenticatedRunsReporting(workspace, auth);
+    if (!listing.complete) {
+        throw new Error('the workflow run history could not be read completely');
+    }
+    for (const run of listing.runs) {
         // A retry pass touches only the runs whose earlier write failed: a run that
         // resumed since the failure must never be re-interrupted.
         if (only !== undefined && !only.has(run.id)) {

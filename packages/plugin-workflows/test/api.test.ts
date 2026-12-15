@@ -829,12 +829,14 @@ describe('workflows read API', () => {
         phases: Array<{ phase: string; start: number; end?: number }>
       }>
     }
-    expect(body.steps.map((entry) => entry.step)).toEqual([2, 1])
-    expect(body.steps[0]?.interrupted).toBe(true)
-    expect(body.steps[0]?.phases.find((span) => span.phase === 'intent')?.end).toBeUndefined()
-    expect(body.steps[1]?.interrupted).toBe(false)
+    expect(body.steps.map((entry) => entry.step)).toEqual([3, 2, 1])
+    // The legacy pre-step is identifiable without phase pairs and stays visible.
+    expect(body.steps[0]?.phases).toEqual([])
+    expect(body.steps[1]?.interrupted).toBe(true)
+    expect(body.steps[1]?.phases.find((span) => span.phase === 'intent')?.end).toBeUndefined()
+    expect(body.steps[2]?.interrupted).toBe(false)
     // A measured zero stays a pair; it never reads as a missing measurement.
-    expect(body.steps[1]?.phases[0]).toEqual({ phase: 'queue-wait', start: 100, end: 100 })
+    expect(body.steps[2]?.phases[0]).toEqual({ phase: 'queue-wait', start: 100, end: 100 })
     // No summary, subject, or other record text reaches the timing surface.
     expect(JSON.stringify(body)).not.toContain('step 3')
     expect(JSON.stringify(body)).not.toContain('measured')
@@ -843,6 +845,55 @@ describe('workflows read API', () => {
     expect(after).toBe(before)
     expect((await request(value, PHASES_ROUTE, {})).status).toBe(400)
     expect((await request(value, PHASES_ROUTE, { session: 's1', method: 'POST' })).status).toBe(405)
+  })
+
+  it('sanitizes phase fields and reads the journal in one pass', async () => {
+    const value = await setup()
+    const raw = {
+      ...input({
+        kind: 'agent/step-phases',
+        subject: 'complete',
+        summary: 'private prompt text',
+        turn: 1,
+        step: 7,
+        phases: [
+          { phase: 'queue-wait', start: 10, end: 10, text: 'secret' },
+          { phase: 'made-up-phase', start: 1, end: 2 },
+          { phase: 'recorder', start: 5, end: 4 },
+          { phase: 'shared-wait', start: -1, end: 2 },
+          { phase: 'listener:agent/pre-step:after', start: 20, end: 25 },
+        ] as never,
+      }),
+      v: 1,
+    }
+    // Bypass the producer's own record normalization to exercise the read boundary.
+    const file = join(value.workspaceOne, '.dsh', 'workflows', 'events', 's1.jsonl')
+    await mkdir(join(value.workspaceOne, '.dsh', 'workflows', 'events'), { recursive: true })
+    await writeFile(file, `${JSON.stringify(raw)}\n`, 'utf8')
+    const originalRead = value.journal.read.bind(value.journal)
+    let reads = 0
+    const readSpy = vi.spyOn(value.journal, 'read').mockImplementation(async (...args) => {
+      reads += 1
+      return originalRead(...args)
+    })
+    try {
+      const response = await request(value, PHASES_ROUTE, { session: 's1' })
+      expect(response.status).toBe(200)
+      expect(reads).toBe(1)
+      const body = response.body as {
+        steps: Array<{ step?: number; phases: Array<Record<string, unknown>> }>
+      }
+      expect(body.steps).toHaveLength(1)
+      expect(body.steps[0]?.step).toBe(7)
+      expect(body.steps[0]?.phases).toEqual([
+        { phase: 'queue-wait', start: 10, end: 10 },
+        { phase: 'listener:agent/pre-step:after', start: 20, end: 25 },
+      ])
+      expect(JSON.stringify(body)).not.toContain('secret')
+      expect(JSON.stringify(body)).not.toContain('private prompt text')
+    } finally {
+      readSpy.mockRestore()
+    }
   })
 
   it('rejects a non-GET and bounds an internal error body', async () => {
