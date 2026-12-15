@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -7,6 +7,8 @@ import {
   type ManagedCompletionInput,
   type ManagedCompletionObligation,
   managedCompletionRefusal,
+  recognizeFileWrite,
+  workspaceRelativePath,
 } from '../gates.js'
 import type { HostAuth } from '../host-auth.js'
 import { startTagsOf } from '../lanes.js'
@@ -29,8 +31,10 @@ import {
 } from '../subagent-adapter.js'
 import { assessBottlenecks, type BottleneckFinding } from './bottlenecks.js'
 import {
+  type AssessmentResult,
   type AssignmentAttempt,
   type AuthorizationRecord,
+  type CapacityWait,
   type ContinuousExecutionConfig,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutableUnit,
@@ -45,6 +49,12 @@ import type {
   RuntimeAssignmentObservation,
 } from './dispatch.js'
 import type { AssessmentMetricInput } from './metrics.js'
+import {
+  type AssessmentSchedule,
+  captureAssessmentInputs,
+  createAssessmentSchedule,
+  recordAssessmentTrigger,
+} from './planning.js'
 import {
   type AssessmentRouteObservation,
   type ExecutionObservations,
@@ -74,6 +84,9 @@ import {
   type InMemoryExecutionService,
   type OwnerEventInput,
   type OwnerIntakeResult,
+  type PendingIntakeObligation,
+  type ProcessedOwnerEvent,
+  type ScopeAuthorizationRecord,
   type ScopeResolver,
 } from './scope.js'
 import { prepareExecutionWorktree } from './worktrees.js'
@@ -92,8 +105,33 @@ interface StoredExecutionState {
   readonly signature?: string
 }
 
+export interface LeadReturnObligation {
+  readonly obligationId: string
+  readonly executionId: string
+  readonly rootSessionId: string
+  readonly workspace: string
+  readonly laneId?: string
+  readonly assignmentId?: string
+  readonly kind: 'worker_completion' | 'recovery'
+  readonly state: 'pending' | 'delivering' | 'delivered' | 'blocked'
+  readonly attempts: number
+  readonly maxAttempts: number
+  readonly generation: number
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly deliveredAt?: number
+  readonly messageId?: string
+  readonly reason?: string
+}
+
 type ManagerRegistryState = ExecutionRegistryState & {
   readonly observationSequences?: Readonly<Record<string, number>>
+  readonly processedOwnerEvents?: Readonly<Record<string, ProcessedOwnerEvent>>
+  readonly pendingIntakes?: Readonly<Record<string, PendingIntakeObligation>>
+  readonly eventSequence?: number
+  readonly assessmentSchedules?: Readonly<Record<string, AssessmentSchedule>>
+  readonly leadObligations?: Readonly<Record<string, LeadReturnObligation>>
+  readonly queuedLeadMessages?: Readonly<Record<string, readonly string[]>>
 }
 
 type ManagerAssignmentAttempt = AssignmentAttempt & {
@@ -213,6 +251,10 @@ export interface ContinuousExecutionManagerOptions {
   ) => Promise<ExecutionObservations | undefined> | ExecutionObservations | undefined
   readonly metrics?: MetricsObservationSource
   readonly assessmentRoute?: AssessmentRouteObservation
+  readonly continuationAllowed?: (
+    workspace: string,
+    rootSessionId: string,
+  ) => Promise<boolean> | boolean
 }
 
 class ManagerStateError extends Error {
@@ -318,6 +360,68 @@ function mergePreservingStops(
         ? ({ ...attempt, hostStartSequence: previousStart } as ManagerAssignmentAttempt)
         : attempt
   }
+  const previousManager = previous as ManagerRegistryState
+  const proposedManager = proposed as ManagerRegistryState
+  const processedOwnerEvents = {
+    ...(previousManager.processedOwnerEvents ?? {}),
+    ...(proposedManager.processedOwnerEvents ?? {}),
+  }
+  const pendingIntakes =
+    proposed.generation > previous.generation && proposedManager.pendingIntakes !== undefined
+      ? proposedManager.pendingIntakes
+      : previousManager.pendingIntakes
+  const eventSequence = Math.max(
+    previousManager.eventSequence ?? 0,
+    proposedManager.eventSequence ?? 0,
+  )
+  const assessmentSchedules: Record<string, AssessmentSchedule> = {
+    ...(previousManager.assessmentSchedules ?? {}),
+    ...(proposedManager.assessmentSchedules ?? {}),
+  }
+  for (const [id, previousSchedule] of Object.entries(previousManager.assessmentSchedules ?? {})) {
+    const proposedSchedule = proposedManager.assessmentSchedules?.[id]
+    if (proposedSchedule === undefined) continue
+    const rank = (schedule: AssessmentSchedule): readonly number[] => [
+      schedule.terminal === null ? 1 : 0,
+      schedule.lastValidatedAt ?? -1,
+      schedule.lastInitiatedAt ?? -1,
+      schedule.initiatedCount,
+      schedule.triggerOrdinal,
+    ]
+    const previousRank = rank(previousSchedule)
+    const proposedRank = rank(proposedSchedule)
+    let keepProposed = true
+    for (let index = 0; index < previousRank.length; index += 1) {
+      const left = previousRank[index] ?? 0
+      const right = proposedRank[index] ?? 0
+      if (left === right) continue
+      keepProposed = right > left
+      break
+    }
+    assessmentSchedules[id] = keepProposed ? proposedSchedule : previousSchedule
+  }
+  const leadObligations: Record<string, LeadReturnObligation> = {
+    ...(previousManager.leadObligations ?? {}),
+    ...(proposedManager.leadObligations ?? {}),
+  }
+  for (const [id, previousObligation] of Object.entries(previousManager.leadObligations ?? {})) {
+    const proposedObligation = proposedManager.leadObligations?.[id]
+    if (proposedObligation === undefined) continue
+    const rank = (obligation: LeadReturnObligation): number =>
+      obligation.state === 'delivered'
+        ? 4
+        : obligation.state === 'blocked'
+          ? 3
+          : obligation.state === 'delivering'
+            ? 2
+            : 1
+    leadObligations[id] =
+      rank(previousObligation) > rank(proposedObligation) ? previousObligation : proposedObligation
+  }
+  const queuedLeadMessages: Record<string, readonly string[]> = {
+    ...(previousManager.queuedLeadMessages ?? {}),
+    ...(proposedManager.queuedLeadMessages ?? {}),
+  }
   return {
     ...proposed,
     version: 1,
@@ -335,6 +439,12 @@ function mergePreservingStops(
       ...(previous as ManagerRegistryState).observationSequences,
       ...(proposed as ManagerRegistryState).observationSequences,
     },
+    ...(Object.keys(processedOwnerEvents).length === 0 ? {} : { processedOwnerEvents }),
+    ...(pendingIntakes === undefined ? {} : { pendingIntakes }),
+    ...(eventSequence === 0 ? {} : { eventSequence }),
+    ...(Object.keys(assessmentSchedules).length === 0 ? {} : { assessmentSchedules }),
+    ...(Object.keys(leadObligations).length === 0 ? {} : { leadObligations }),
+    ...(Object.keys(queuedLeadMessages).length === 0 ? {} : { queuedLeadMessages }),
   }
 }
 
@@ -655,20 +765,180 @@ export class ContinuousExecutionManager implements ExecutionService {
     return result
   }
 
-  private assessMilestones(
+  private runtimeAvailability():
+    | { readonly ok: true; readonly runtime: SubagentRuntime }
+    | { readonly ok: false; readonly reason: string } {
+    const adapter = this.options.runtime
+    if (adapter === undefined) {
+      return { ok: false, reason: 'the execution runtime adapter is unavailable' }
+    }
+    let runtime: SubagentRuntime | undefined
+    try {
+      runtime = adapter.runtime()
+    } catch {
+      runtime = undefined
+    }
+    if (runtime === undefined) {
+      return { ok: false, reason: 'the subagent runtime is unavailable' }
+    }
+    if (!subagentRuntimeObservable(runtime)) {
+      return { ok: false, reason: 'the subagent runtime capacity cannot be observed' }
+    }
+    return { ok: true, runtime }
+  }
+
+  /**
+   * Advance the durable assessment schedule from the persisted planning
+   * primitives. Coverage is never cleared without a validated semantic result.
+   */
+  private cycleAssessments(
     workspace: string,
     state: ExecutionRegistryState,
     executionIds: readonly string[],
     now: number,
-  ): ExecutionRegistryState {
-    let next = state
+  ): ManagerRegistryState {
+    void workspace
+    const managerState = state as ManagerRegistryState
     const route =
       this.options.assessmentRoute === undefined
         ? 'assessment-route-unavailable'
         : `${this.options.assessmentRoute.provider ?? 'unknown'}:${this.options.assessmentRoute.model ?? 'default'}`
+    let next: ManagerRegistryState = managerState
+    let changed = false
+    const schedules: Record<string, AssessmentSchedule> = {
+      ...(managerState.assessmentSchedules ?? {}),
+    }
     for (const executionId of executionIds) {
       const summary = next.executions[executionId]
       if (summary === undefined) continue
+      if (
+        next.stopped[executionId] !== undefined ||
+        summary.state === 'stopped' ||
+        summary.state === 'stopping' ||
+        summary.state === 'completed' ||
+        summary.state === 'failed'
+      ) {
+        continue
+      }
+      let schedule = schedules[executionId]
+      if (schedule === undefined || schedule.scopeRevision !== summary.scopeRevision) {
+        schedule = createAssessmentSchedule({
+          executionId,
+          scopeRevision: summary.scopeRevision,
+          intervalSeconds: summary.assessmentIntervalSeconds,
+        })
+        for (const trigger of summary.assessmentsDue) {
+          if (trigger.scopeRevision !== summary.scopeRevision) continue
+          const recorded = recordAssessmentTrigger(schedule, {
+            triggerId: trigger.triggerId,
+            kind: trigger.kind,
+            observedAt: trigger.observedAt,
+            scopeRevision: trigger.scopeRevision,
+          })
+          if (recorded.accepted) schedule = recorded.schedule
+        }
+        changed = true
+      } else {
+        const known = new Set(schedule.triggers.map((trigger) => trigger.triggerId))
+        let updated = schedule
+        for (const trigger of summary.assessmentsDue) {
+          if (trigger.scopeRevision !== summary.scopeRevision || known.has(trigger.triggerId)) {
+            continue
+          }
+          const recorded = recordAssessmentTrigger(updated, {
+            triggerId: trigger.triggerId,
+            kind: trigger.kind,
+            observedAt: trigger.observedAt,
+            scopeRevision: trigger.scopeRevision,
+          })
+          if (recorded.accepted) {
+            updated = recorded.schedule
+            known.add(trigger.triggerId)
+            changed = true
+          }
+        }
+        schedule = updated
+      }
+      const inputDigest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            executionId,
+            scopeRevision: summary.scopeRevision,
+            triggers: schedule.triggers.map((trigger) => [
+              trigger.triggerId,
+              trigger.kind,
+              trigger.observedAt,
+            ]),
+            lanes: summary.lanes.map((lane) => [lane.id, lane.state, lane.fingerprint]),
+            assignments: Object.values(next.assignments)
+              .filter((attempt) => attempt.executionId === executionId)
+              .map((attempt) => [attempt.assignmentId, attempt.attemptState]),
+          }),
+        )
+        .digest('hex')
+      const captured = captureAssessmentInputs(schedule, now, { inputDigest })
+      schedule = captured.schedule
+      if (captured.capture !== null) {
+        changed = true
+        const capture = captured.capture
+        const record: AssessmentResult = {
+          assessmentId: capture.captureId,
+          triggerIds: [...capture.triggerIds],
+          scopeRevision: summary.scopeRevision,
+          inputDigest,
+          coveredObligations: [],
+          proposedPartitions: [],
+          retainedConstraints: [
+            {
+              obligationId: `assessment:${capture.captureId}`,
+              reason: 'no validated semantic assessment result is available',
+              releaseCondition: 'a bounded read-only semantic assessment validates this capture',
+            },
+          ],
+          alternatives: [],
+          bottlenecks: next.bottlenecks[executionId] ?? [],
+          actions: [],
+          releaseConditions: ['a validated semantic assessment result for every captured trigger'],
+          uncovered: capture.triggerIds.map(
+            (triggerId) => `${triggerId}: semantic assessment has not validated coverage`,
+          ),
+          nextReviewAt: schedule.nextAssessmentAt,
+        }
+        const existingAssessments = next.assessments[executionId] ?? []
+        if (!existingAssessments.some((entry) => entry.assessmentId === record.assessmentId)) {
+          next = {
+            ...next,
+            assessments: {
+              ...next.assessments,
+              [executionId]: [...existingAssessments, record],
+            },
+          }
+        }
+        try {
+          this.options.metrics?.recordAssessment?.({
+            assessmentId: record.assessmentId,
+            triggers: schedule.triggers
+              .filter((trigger) => capture.triggerIds.includes(trigger.triggerId))
+              .map((trigger) => ({
+                triggerId: trigger.triggerId,
+                kind: trigger.kind,
+                observedAt: trigger.observedAt,
+              })),
+            validatedAt: now,
+            route,
+            cause: 'mandatory_milestone',
+            validated: false,
+            attempts: 1,
+            retries: 0,
+            usage: [{ inputTokens: null, outputTokens: null }],
+            examined: summary.lanes.length,
+            outstanding: record.uncovered.length,
+            splits: [],
+          })
+        } catch {
+          // Measurement failure never blocks the mandatory milestone.
+        }
+      }
       const findings: BottleneckFinding[] = []
       for (const lane of summary.lanes) {
         if (lane.state === 'completed' || lane.state === 'cancelled') continue
@@ -699,9 +969,8 @@ export class ContinuousExecutionManager implements ExecutionService {
           nextReviewAt: now + summary.assessmentIntervalSeconds * 1000,
         })
       }
-      const triggers = summary.assessmentsDue
       const assessmentId = `assessment:${executionId}:${String(
-        triggers.at(-1)?.triggerId ?? `generation:${String(next.generation)}`,
+        schedule.triggers.at(-1)?.triggerId ?? `generation:${String(next.generation)}`,
       )}`
       const assessment = assessBottlenecks({
         assessmentId,
@@ -712,47 +981,80 @@ export class ContinuousExecutionManager implements ExecutionService {
         previous: next.bottlenecks[executionId] ?? [],
       })
       const bottlenecks = assessment.bottlenecks
+      if (JSON.stringify(bottlenecks) !== JSON.stringify(next.bottlenecks[executionId] ?? [])) {
+        changed = true
+      }
+      const uncoveredTriggers = schedule.triggers.filter(
+        (trigger) => !schedule.coveredTriggerIds.includes(trigger.triggerId),
+      )
+      const nextSummary: ExecutionSummary = {
+        ...summary,
+        assessmentsDue: uncoveredTriggers.slice(-64),
+        ...(schedule.lastInitiatedAt === null
+          ? {}
+          : { lastAssessmentAt: schedule.lastInitiatedAt }),
+        nextAssessmentAt: schedule.nextAssessmentAt ?? summary.nextAssessmentAt ?? null,
+        bottleneckIds: bottlenecks.map((bottleneck) => bottleneck.id),
+      }
+      if (
+        JSON.stringify(nextSummary) !== JSON.stringify(summary) ||
+        JSON.stringify(bottlenecks) !== JSON.stringify(next.bottlenecks[executionId] ?? [])
+      ) {
+        changed = true
+      }
+      schedules[executionId] = schedule
       next = {
         ...next,
         bottlenecks: { ...next.bottlenecks, [executionId]: bottlenecks },
-        executions: {
-          ...next.executions,
-          [executionId]: {
-            ...summary,
-            bottleneckIds: bottlenecks.map((bottleneck) => bottleneck.id),
-          },
-        },
+        executions: { ...next.executions, [executionId]: nextSummary },
+        triggers: { ...next.triggers, [executionId]: schedule.triggers },
       }
-      try {
-        this.options.metrics?.recordAssessment?.({
-          assessmentId,
-          triggers: triggers.map((trigger) => ({
-            triggerId: trigger.triggerId,
-            kind: trigger.kind,
-            observedAt: trigger.observedAt,
-          })),
-          validatedAt: now,
-          route,
-          cause: 'mandatory_milestone',
-          validated: true,
-          attempts: 1,
-          retries: 0,
-          usage: [
-            {
-              inputTokens: null,
-              outputTokens: null,
-            },
-          ],
-          examined: summary.lanes.length,
-          outstanding: findings.length,
-          splits: [],
-        })
-      } catch {
-        // Measurement failure never blocks the mandatory milestone.
-      }
-      void workspace
     }
-    return next
+    if (!changed) return managerState
+    return {
+      ...next,
+      assessmentSchedules: schedules,
+    }
+  }
+
+  private async runAssessmentCycle(
+    workspace: string,
+    executionIds?: readonly string[],
+    now?: number,
+  ): Promise<void> {
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const ids =
+          executionIds ??
+          Object.values(base.executions)
+            .filter(
+              (summary) =>
+                summary.state !== 'stopped' &&
+                summary.state !== 'completed' &&
+                summary.state !== 'failed' &&
+                base.stopped[summary.executionId] === undefined,
+            )
+            .map((summary) => summary.executionId)
+        const at = now ?? this.now()
+        const next = this.cycleAssessments(workspace, base, ids, at)
+        return {
+          state: next,
+          changed: next !== base,
+          result: undefined,
+        }
+      })
+    } catch {
+      // Assessment bookkeeping is contained; the next milestone reconciles it.
+    }
+  }
+
+  private assessMilestones(
+    workspace: string,
+    state: ExecutionRegistryState,
+    executionIds: readonly string[],
+    now: number,
+  ): ExecutionRegistryState {
+    return this.cycleAssessments(workspace, state, executionIds, now)
   }
 
   async recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult> {
@@ -761,8 +1063,15 @@ export class ContinuousExecutionManager implements ExecutionService {
       return { status: 'ignored', reason: 'continuous execution is disabled' }
     }
     try {
-      const result = await this.runScope(event.workspaceId, (inner) =>
-        inner.recordOwnerEvent(event),
+      const result = await this.runScope(
+        event.workspaceId,
+        (inner) => inner.recordOwnerEvent(event),
+        {
+          afterPersist: (state, value) =>
+            value.status === 'authorized'
+              ? this.assessMilestones(event.workspaceId, state, [value.executionId], this.now())
+              : state,
+        },
       )
       if (result.status === 'authorized' && result.created) {
         await this.requestReconcile(event.workspaceId)
@@ -791,8 +1100,24 @@ export class ContinuousExecutionManager implements ExecutionService {
         'continuous execution is disabled by Host configuration',
       )
     }
+    const capability = this.runtimeAvailability()
     try {
-      const result = await this.runScope(caller.workspace, (inner) => inner.begin(caller, input))
+      const result = await this.runScope(caller.workspace, (inner) => inner.begin(caller, input), {
+        afterPersist: (state, value) =>
+          value.ok
+            ? this.assessMilestones(caller.workspace, state, [value.executionId], this.now())
+            : state,
+      })
+      if (!capability.ok) {
+        if (result.ok) {
+          return executionFailure(
+            'CAPABILITY_UNAVAILABLE',
+            `${capability.reason}; managed execution was not admitted`,
+            { retryable: true, executionId: result.executionId },
+          )
+        }
+        return result
+      }
       if (result.ok) {
         await this.requestReconcile(caller.workspace)
       }
@@ -807,7 +1132,6 @@ export class ContinuousExecutionManager implements ExecutionService {
     input: ExecutionStatusInput,
   ): Promise<ExecutionResponse<ExecutionStatusResult>> {
     const loaded = await this.readVerified(caller.workspace)
-    this.knownWorkspaces.add(caller.workspace)
     if (loaded.status === 'unavailable') {
       return executionFailure(
         'CAPABILITY_UNAVAILABLE',
@@ -820,19 +1144,564 @@ export class ContinuousExecutionManager implements ExecutionService {
       ...(this.options.now === undefined ? {} : { now: this.options.now }),
       state: loaded.state,
     })
-    return inner.status(caller, input)
+    const result = await inner.status(caller, input)
+    if (!result.ok) return result
+    const capability = this.runtimeAvailability()
+    if (capability.ok) return result
+    if (
+      result.state === 'stopped' ||
+      result.state === 'completed' ||
+      result.state === 'failed' ||
+      result.state === 'stopping'
+    ) {
+      return result
+    }
+    const at = this.now()
+    const blocker = {
+      id: `capability:runtime:${result.executionId}`,
+      cause: capability.reason,
+      executionId: result.executionId,
+      affectedLanes: result.lanes
+        .filter((lane) => lane.state !== 'completed' && lane.state !== 'cancelled')
+        .map((lane) => lane.id)
+        .slice(0, 16),
+      firstObservedAt: at,
+      owner: result.rootSessionId,
+      attemptedRemedies: [],
+      expectedReleaseCondition: 'the subagent runtime becomes available and observable',
+      nextReviewAt: at + result.assessmentIntervalSeconds * 1000,
+    }
+    return {
+      ...result,
+      blockers: [...result.blockers, blocker].slice(-16),
+      idleReasons: [...new Set([...result.idleReasons, capability.reason])],
+    }
   }
 
   async stop(
     caller: ExecutionCaller,
     input: ExecutionStopInput,
   ): Promise<ExecutionResponse<ExecutionStopResult>> {
+    let stoppedNow = false
     try {
-      const result = await this.runScope(caller.workspace, (inner) => inner.stop(caller, input))
-      if (result.ok) this.notifyScheduler(caller.workspace, 'stop', input.executionId)
+      const result = await this.runScope(caller.workspace, (inner) => inner.stop(caller, input), {
+        stop: () => {
+          stoppedNow = true
+        },
+      })
+      if (result.ok) {
+        if (stoppedNow) await this.applyStopEffects(caller.workspace, result.executionId)
+        this.notifyScheduler(caller.workspace, 'stop', result.executionId)
+      }
       return result
     } catch (error) {
       return this.stateFailure(error)
+    }
+  }
+
+  /**
+   * Pre-write enforcement for an active managed execution: direct writes must
+   * land inside the accepted write scope, and opaque or delegated mutation
+   * channels are refused because their destination cannot be verified.
+   */
+  async executionWriteDecision(
+    workspace: string,
+    sessionId: string,
+    exec: { readonly name: string; readonly arguments?: unknown },
+  ): Promise<{ readonly kind: 'deny'; readonly reason: string } | undefined> {
+    if (!this.enabled || this.disposed) return undefined
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return undefined
+    const state = loaded.state
+    const active = Object.values(state.executions).filter(
+      (summary) =>
+        summary.rootSessionId === sessionId &&
+        (summary.workspaceId === workspace || summary.repositoryId === workspace) &&
+        summary.state !== 'stopped' &&
+        summary.state !== 'stopping' &&
+        summary.state !== 'completed' &&
+        summary.state !== 'failed' &&
+        state.stopped[summary.executionId] === undefined,
+    )
+    if (active.length === 0) return undefined
+    const authorizations = active
+      .map((summary) => state.authorizations[summary.authorizationId])
+      .filter((entry): entry is AuthorizationRecord => entry !== undefined)
+    if (authorizations.length === 0) return undefined
+    const workerTools = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'])
+    if (workerTools.has(exec.name)) {
+      const fullBan = authorizations.some(
+        (authorization) =>
+          (authorization as ScopeAuthorizationRecord).childDelegation === 'forbidden',
+      )
+      const implementationBan = authorizations.some(
+        (authorization) => authorization.parallel === false,
+      )
+      return {
+        kind: 'deny',
+        reason: fullBan
+          ? `managed execution guard: the owner forbids child agents; "${exec.name}" was refused`
+          : implementationBan
+            ? `managed execution guard: the owner forbids implementation delegation; "${exec.name}" was refused`
+            : `managed execution guard: managed execution owns worker admission; direct "${exec.name}" was refused`,
+      }
+    }
+    const opaqueTools = new Set([
+      'run_code',
+      'pwsh',
+      'bash',
+      'shell',
+      'terminal_send',
+      'terminal_open',
+      'apply_patch',
+    ])
+    if (opaqueTools.has(exec.name)) {
+      return {
+        kind: 'deny',
+        reason: `managed execution guard: "${exec.name}" cannot be confined to the authorized execution write scope; the call was refused`,
+      }
+    }
+    const intent = recognizeFileWrite(exec)
+    if (intent === undefined) return undefined
+    if (intent.conflict) {
+      return {
+        kind: 'deny',
+        reason:
+          'managed execution guard: the write call names conflicting "path" and "file_path" targets; nothing was written',
+      }
+    }
+    const fold = (value: string): string =>
+      process.platform === 'win32' ? value.toLowerCase() : value
+    const allowed = authorizations.flatMap((authorization) =>
+      Object.values(authorization.allowedPaths).flatMap((paths) =>
+        paths
+          .map((path) =>
+            path.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, ''),
+          )
+          .filter((path) => path !== ''),
+      ),
+    )
+    for (const rawPath of intent.paths) {
+      const relative = workspaceRelativePath(workspace, rawPath)
+      if (
+        relative === undefined ||
+        relative === '' ||
+        relative.startsWith('/') ||
+        /^[A-Za-z]:\//u.test(relative) ||
+        relative === '..' ||
+        relative.startsWith('../') ||
+        relative.startsWith('..\\')
+      ) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: write target "${rawPath.slice(0, 120)}" escapes the workspace or the authorized execution scope; nothing was written`,
+        }
+      }
+      const foldedRelative = fold(relative)
+      const within = allowed.some((entry) => {
+        const foldedAllowed = fold(entry)
+        return foldedRelative === foldedAllowed || foldedRelative.startsWith(`${foldedAllowed}/`)
+      })
+      if (!within) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: write target "${relative.slice(0, 160)}" is outside the authorized execution write scope; nothing was written`,
+        }
+      }
+    }
+    return undefined
+  }
+
+  private async applyStopEffects(workspace: string, executionId: string): Promise<void> {
+    const adapter = this.options.runtime
+    let runtime: SubagentRuntime | undefined
+    try {
+      runtime = adapter?.runtime()
+    } catch {
+      runtime = undefined
+    }
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    const state = loaded.state as ManagerRegistryState
+    const rootSessionId = state.executions[executionId]?.rootSessionId
+    const rootAgent =
+      rootSessionId === undefined
+        ? undefined
+        : (adapter?.agent(rootSessionId) as unknown as
+            | {
+                readonly inbox?: { readonly remove?: (id: string) => unknown }
+              }
+            | undefined)
+    const queuedMessageIds = new Set(state.queuedLeadMessages?.[executionId] ?? [])
+    for (const obligation of Object.values(state.leadObligations ?? {})) {
+      if (obligation.executionId === executionId && obligation.messageId !== undefined) {
+        queuedMessageIds.add(obligation.messageId)
+      }
+    }
+    for (const messageId of queuedMessageIds) {
+      try {
+        rootAgent?.inbox?.remove?.(messageId)
+      } catch {
+        // The message was already claimed or its mailbox is gone.
+      }
+    }
+    for (const attempt of Object.values(state.assignments)) {
+      if (attempt.executionId !== executionId) continue
+      if (
+        attempt.attemptState !== 'intent' &&
+        attempt.attemptState !== 'submitted' &&
+        attempt.attemptState !== 'accepted' &&
+        attempt.attemptState !== 'confirmed'
+      ) {
+        continue
+      }
+      if (attempt.childId === undefined) continue
+      let requested = false
+      if (runtime !== undefined && typeof runtime.interrupt === 'function') {
+        try {
+          runtime.interrupt(attempt.childId as never, { kind: 'user' })
+          requested = true
+        } catch {
+          requested = false
+        }
+      }
+      if (!requested) {
+        const child = adapter?.agent(attempt.childId) as unknown as
+          | { cancel?: (cause: { readonly kind: 'user' }) => unknown }
+          | undefined
+        if (child !== undefined && typeof child.cancel === 'function') {
+          try {
+            child.cancel({ kind: 'user' })
+          } catch {
+            // The child already settled.
+          }
+        }
+      }
+    }
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const managerState = base as ManagerRegistryState
+        let changed = false
+        const waits: Record<string, CapacityWait> = { ...base.waits }
+        for (const [key, wait] of Object.entries(base.waits)) {
+          if (wait.executionId === executionId) {
+            delete waits[key]
+            changed = true
+          }
+        }
+        let leadObligations = managerState.leadObligations
+        if (leadObligations !== undefined) {
+          const next: Record<string, LeadReturnObligation> = {}
+          for (const [id, obligation] of Object.entries(leadObligations)) {
+            if (obligation.executionId === executionId && obligation.state !== 'delivered') {
+              next[id] = {
+                ...obligation,
+                state: 'blocked',
+                reason: 'the execution is stopped',
+                updatedAt: this.now(),
+              }
+              changed = true
+            } else {
+              next[id] = obligation
+            }
+          }
+          leadObligations = next
+        }
+        let queuedLeadMessages = managerState.queuedLeadMessages
+        if (queuedLeadMessages?.[executionId] !== undefined) {
+          const next = { ...queuedLeadMessages }
+          delete next[executionId]
+          queuedLeadMessages = next
+          changed = true
+        }
+        if (!changed) return { state: base, changed: false, result: undefined }
+        return {
+          state: {
+            ...base,
+            waits,
+            ...(leadObligations === undefined ? {} : { leadObligations }),
+            ...(queuedLeadMessages === undefined ? {} : { queuedLeadMessages }),
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      // A stop whose effects could not be persisted still admits no work.
+    }
+  }
+
+  /** Stop every active managed execution owned by a root session. */
+  async stopSession(workspace: string, sessionId: string, reason?: string): Promise<void> {
+    if (!this.enabled || this.disposed) return
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    const active = Object.values(loaded.state.executions).filter(
+      (summary) =>
+        summary.rootSessionId === sessionId &&
+        summary.state !== 'stopped' &&
+        summary.state !== 'stopping' &&
+        summary.state !== 'completed' &&
+        summary.state !== 'failed' &&
+        loaded.state.stopped[summary.executionId] === undefined,
+    )
+    for (const summary of active) {
+      await this.stop(
+        {
+          sessionId,
+          workspace,
+          repositoryId: summary.repositoryId,
+        },
+        { executionId: summary.executionId },
+      )
+    }
+    void reason
+  }
+
+  private async ensureLeadObligations(workspace: string): Promise<void> {
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const obligations: Record<string, LeadReturnObligation> = {
+          ...(state.leadObligations ?? {}),
+        }
+        let changed = false
+        const now = this.now()
+        for (const summary of Object.values(base.executions)) {
+          if (
+            summary.state === 'stopped' ||
+            summary.state === 'stopping' ||
+            summary.state === 'completed' ||
+            summary.state === 'failed' ||
+            base.stopped[summary.executionId] !== undefined
+          ) {
+            continue
+          }
+          const ended = Object.values(base.assignments).filter(
+            (attempt) =>
+              attempt.executionId === summary.executionId &&
+              (attempt.attemptState === 'exited' || attempt.attemptState === 'failed'),
+          )
+          for (const attempt of ended) {
+            const obligationId = `${summary.executionId}:worker_end:${attempt.assignmentId}`
+            const existing = obligations[obligationId]
+            if (existing !== undefined && existing.state !== 'pending') continue
+            if (existing !== undefined) continue
+            obligations[obligationId] = {
+              obligationId,
+              executionId: summary.executionId,
+              rootSessionId: summary.rootSessionId,
+              workspace,
+              laneId: attempt.laneId,
+              assignmentId: attempt.assignmentId,
+              kind: 'worker_completion',
+              state: 'pending',
+              attempts: 0,
+              maxAttempts: 3,
+              generation: summary.cancellationGeneration,
+              createdAt: attempt.endedAt ?? now,
+              updatedAt: now,
+            }
+            changed = true
+          }
+        }
+        if (!changed) return { state: base, changed: false, result: undefined }
+        return {
+          state: { ...base, leadObligations: obligations },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      // A missing lead obligation is re-derived on the next reconciliation.
+    }
+  }
+
+  /** Deliver at most one confirmed lead return per persisted obligation. */
+  async deliverLeadReturns(workspace: string): Promise<void> {
+    if (!this.enabled || this.disposed) return
+    await this.ensureLeadObligations(workspace)
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    const state = loaded.state as ManagerRegistryState
+    const pending = Object.values(state.leadObligations ?? {})
+      .filter((obligation) => obligation.workspace === workspace && obligation.state === 'pending')
+      .sort((left, right) => left.createdAt - right.createdAt)
+    if (pending.length === 0) return
+    const adapter = this.options.runtime
+    const now = this.now()
+    for (const obligation of pending) {
+      const fresh = await this.readVerified(workspace)
+      if (fresh.status !== 'ok') return
+      const freshState = fresh.state as ManagerRegistryState
+      const summary = freshState.executions[obligation.executionId]
+      if (
+        summary === undefined ||
+        summary.state === 'stopped' ||
+        summary.state === 'stopping' ||
+        summary.state === 'completed' ||
+        summary.state === 'failed' ||
+        freshState.stopped[obligation.executionId] !== undefined ||
+        summary.cancellationGeneration !== obligation.generation
+      ) {
+        await this.updateLeadObligation(workspace, obligation.obligationId, {
+          state: 'blocked',
+          reason: 'the execution is stopped or terminal',
+          updatedAt: now,
+        })
+        continue
+      }
+      if (obligation.attempts >= obligation.maxAttempts) {
+        await this.updateLeadObligation(workspace, obligation.obligationId, {
+          state: 'blocked',
+          reason: 'lead return attempts exhausted',
+          updatedAt: now,
+        })
+        continue
+      }
+      if (this.options.continuationAllowed !== undefined) {
+        let allowed = false
+        try {
+          allowed = await this.options.continuationAllowed(workspace, obligation.rootSessionId)
+        } catch {
+          allowed = false
+        }
+        if (!allowed) continue
+      }
+      const agent = adapter?.agent(obligation.rootSessionId) as unknown as
+        | {
+            readonly status?: string
+            steer?: (message: unknown) => void
+          }
+        | undefined
+      if (agent === undefined) continue
+      if (agent.status === 'running') continue
+      const claimed = await this.claimLeadObligation(workspace, obligation, now)
+      if (!claimed) continue
+      const message = {
+        id: randomUUID(),
+        role: 'user' as const,
+        content: [
+          {
+            type: 'text' as const,
+            text: `Continuous execution ${obligation.executionId} has a completed worker${obligation.laneId === undefined ? '' : ` for lane ${obligation.laneId}`}. Reconcile the remaining authorized work and continue.`,
+          },
+        ],
+        source: { kind: 'workflows-lead-return' },
+      }
+      try {
+        if (typeof agent.steer !== 'function') throw new Error('the lead cannot be steered')
+        agent.steer(message as never)
+        await this.mutateLocked(workspace, async (base) => {
+          const managerState = base as ManagerRegistryState
+          const current = managerState.leadObligations?.[obligation.obligationId]
+          if (current === undefined) return { state: base, changed: false, result: undefined }
+          const queued = managerState.queuedLeadMessages?.[obligation.executionId] ?? []
+          return {
+            state: {
+              ...base,
+              leadObligations: {
+                ...managerState.leadObligations,
+                [obligation.obligationId]: {
+                  ...current,
+                  state: 'delivered',
+                  messageId: message.id,
+                  deliveredAt: now,
+                  updatedAt: now,
+                },
+              },
+              queuedLeadMessages: {
+                ...(managerState.queuedLeadMessages ?? {}),
+                [obligation.executionId]: [...new Set([...queued, message.id])],
+              },
+            },
+            changed: true,
+            result: undefined,
+          }
+        })
+      } catch (error) {
+        await this.updateLeadObligation(workspace, obligation.obligationId, {
+          state: 'pending',
+          attempts: obligation.attempts + 1,
+          reason: error instanceof Error ? error.message.slice(0, 200) : 'lead delivery failed',
+          updatedAt: now,
+        })
+      }
+    }
+  }
+
+  private async claimLeadObligation(
+    workspace: string,
+    obligation: LeadReturnObligation,
+    now: number,
+  ): Promise<boolean> {
+    let claimed = false
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const current = state.leadObligations?.[obligation.obligationId]
+        if (current === undefined || current.state !== 'pending') {
+          return { state: base, changed: false, result: undefined }
+        }
+        const summary = base.executions[obligation.executionId]
+        if (
+          summary === undefined ||
+          summary.state === 'stopped' ||
+          summary.state === 'stopping' ||
+          summary.state === 'completed' ||
+          summary.state === 'failed' ||
+          base.stopped[obligation.executionId] !== undefined ||
+          summary.cancellationGeneration !== current.generation
+        ) {
+          return { state: base, changed: false, result: undefined }
+        }
+        claimed = true
+        return {
+          state: {
+            ...base,
+            leadObligations: {
+              ...state.leadObligations,
+              [obligation.obligationId]: {
+                ...current,
+                state: 'delivering',
+                updatedAt: now,
+              },
+            },
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      return false
+    }
+    return claimed
+  }
+
+  private async updateLeadObligation(
+    workspace: string,
+    obligationId: string,
+    patch: Partial<LeadReturnObligation>,
+  ): Promise<void> {
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const current = state.leadObligations?.[obligationId]
+        if (current === undefined) return { state: base, changed: false, result: undefined }
+        return {
+          state: {
+            ...base,
+            leadObligations: {
+              ...state.leadObligations,
+              [obligationId]: { ...current, ...patch },
+            },
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      // A failed observation write leaves the persisted obligation intact.
     }
   }
 
@@ -840,6 +1709,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     executionId: string,
     kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1],
     observedAt?: number,
+    attemptKey?: string,
   ): Promise<ExecutionResponse<ExecutionSummary>> {
     for (const workspace of this.knownWorkspaces) {
       const loaded = await this.readVerified(workspace)
@@ -851,7 +1721,7 @@ export class ContinuousExecutionManager implements ExecutionService {
             const method = inner.recordMilestone
             if (method === undefined)
               throw new Error('execution milestone recording is unavailable')
-            return method.call(inner, executionId, kind, observedAt)
+            return method.call(inner, executionId, kind, observedAt, attemptKey)
           },
           {
             afterPersist: (state) =>
@@ -883,6 +1753,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     sessionId: string,
     kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1],
     observedAt?: number,
+    attemptKey?: string,
   ): Promise<void> {
     if (!this.enabled || this.disposed) return
     const loaded = await this.readVerified(workspace)
@@ -903,7 +1774,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         async (inner) => {
           const method = inner.recordMilestone
           if (method === undefined) return
-          for (const id of ids) await method.call(inner, id, kind, observedAt)
+          for (const id of ids) await method.call(inner, id, kind, observedAt, attemptKey)
         },
         {
           afterPersist: (state) =>
@@ -914,6 +1785,75 @@ export class ContinuousExecutionManager implements ExecutionService {
     } catch {
       // A milestone observation never breaks the Host turn.
     }
+  }
+
+  /** Record one Host milestone for every active execution in a workspace. */
+  async recordWorkspaceMilestone(
+    workspace: string,
+    kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1],
+    observedAt?: number,
+    attemptKey?: string,
+    sessionId?: string,
+  ): Promise<void> {
+    if (!this.enabled || this.disposed) return
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    const ids = Object.values(loaded.state.executions)
+      .filter(
+        (summary) =>
+          (sessionId === undefined || summary.rootSessionId === sessionId) &&
+          summary.state !== 'stopped' &&
+          summary.state !== 'completed' &&
+          summary.state !== 'failed' &&
+          loaded.state.stopped[summary.executionId] === undefined,
+      )
+      .map((summary) => summary.executionId)
+    if (ids.length === 0) return
+    try {
+      await this.runScope(
+        workspace,
+        async (inner) => {
+          const method = inner.recordMilestone
+          if (method === undefined) return
+          for (const id of ids) await method.call(inner, id, kind, observedAt, attemptKey)
+        },
+        {
+          afterPersist: (state) =>
+            this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
+        },
+      )
+      this.notifyScheduler(workspace, schedulerEventKind(kind))
+    } catch {
+      // A milestone observation never breaks the Host turn.
+    }
+  }
+
+  /** Register a workspace for recovery only from a Host lifecycle event. */
+  registerWorkspace(workspace: string): void {
+    if (workspace !== '') this.knownWorkspaces.add(workspace)
+  }
+
+  /** Drive one reconciliation pass for a workspace (event or timer path). */
+  async reconcileNow(workspace: string): Promise<void> {
+    await this.requestReconcile(workspace)
+  }
+
+  /** Record a recovery milestone for restored active executions of a session. */
+  async recordRecovery(workspace: string, sessionId: string): Promise<void> {
+    if (!this.enabled || this.disposed) return
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    const active = Object.values(loaded.state.executions).some(
+      (summary) =>
+        summary.rootSessionId === sessionId &&
+        summary.state !== 'stopped' &&
+        summary.state !== 'completed' &&
+        summary.state !== 'failed' &&
+        loaded.state.stopped[summary.executionId] === undefined,
+    )
+    if (!active) return
+    this.knownWorkspaces.add(workspace)
+    await this.recordSessionMilestone(workspace, sessionId, 'recovery')
   }
 
   async dispose(): Promise<void> {
@@ -1118,6 +2058,11 @@ export class ContinuousExecutionManager implements ExecutionService {
       ) {
         continue
       }
+      const authorization = state.authorizations[summary.authorizationId] as
+        | ScopeAuthorizationRecord
+        | undefined
+      if ((authorization?.parallel ?? summary.parallel) === false) continue
+      if (authorization?.childDelegation === 'forbidden') continue
       for (const lane of summary.lanes) {
         if (lane.mode !== 'write' || lane.worktree !== undefined) continue
         if (lane.state !== 'planned' && lane.state !== 'ready') continue
@@ -1161,6 +2106,11 @@ export class ContinuousExecutionManager implements ExecutionService {
           const currentLane = summary?.lanes.find((lane) => lane.id === entry.laneId)
           if (
             summary === undefined ||
+            nextState.stopped[entry.executionId] !== undefined ||
+            summary.state === 'stopped' ||
+            summary.state === 'stopping' ||
+            summary.state === 'completed' ||
+            summary.state === 'failed' ||
             currentLane === undefined ||
             currentLane.worktree !== undefined
           ) {
@@ -1240,26 +2190,36 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (this.disposed || !this.enabled) return
     let loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
-    if (
-      Object.values(loaded.state.executions).every(
+    const active = (state: ExecutionRegistryState): boolean =>
+      Object.values(state.executions).some(
         (summary) =>
-          summary.state === 'stopped' ||
-          summary.state === 'completed' ||
-          summary.state === 'failed' ||
-          loaded.status !== 'ok' ||
-          loaded.state.stopped[summary.executionId] !== undefined,
+          summary.state !== 'stopped' &&
+          summary.state !== 'stopping' &&
+          summary.state !== 'completed' &&
+          summary.state !== 'failed' &&
+          state.stopped[summary.executionId] === undefined,
       )
-    ) {
-      return
-    }
+    if (!active(loaded.state)) return
+    await this.runAssessmentCycle(workspace)
+    await this.deliverLeadReturns(workspace)
+    loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok' || !active(loaded.state)) return
+    const capability = this.runtimeAvailability()
+    if (!capability.ok) return
     await this.prepareWorktrees(workspace, loaded.state)
     loaded = await this.readVerified(workspace)
-    if (loaded.status !== 'ok') return
+    if (loaded.status !== 'ok' || !active(loaded.state)) return
     const state = loaded.state
     const adapter = this.options.runtime
     if (adapter === undefined) return
     const adapterEnvironment = this.runtimeEnvironment(workspace, state)
     if (adapterEnvironment === undefined) return
+    const observedGenerations = new Map(
+      Object.values(state.executions).map((summary) => [
+        summary.executionId,
+        summary.cancellationGeneration,
+      ]),
+    )
     const pendingSubmits: Promise<unknown>[] = []
     const scheduler = new ExecutionScheduler({
       clock: createSystemSchedulerClock(),
@@ -1274,6 +2234,55 @@ export class ContinuousExecutionManager implements ExecutionService {
         return fresh
       },
       submit: async (submission: AssignmentSubmission): Promise<AssignmentSubmissionAck> => {
+        const fresh = await this.readVerified(workspace)
+        if (fresh.status !== 'ok') {
+          throw new SubagentAssignmentError(
+            'STATE_UNAVAILABLE',
+            'the execution state cannot be verified; no assignment was started',
+            true,
+          )
+        }
+        const freshSummary = fresh.state.executions[submission.executionId]
+        if (
+          freshSummary === undefined ||
+          freshSummary.state === 'stopped' ||
+          freshSummary.state === 'stopping' ||
+          freshSummary.state === 'completed' ||
+          freshSummary.state === 'failed' ||
+          fresh.state.stopped[submission.executionId] !== undefined
+        ) {
+          throw new SubagentAssignmentError(
+            'EXECUTION_STOPPED',
+            'the execution is stopped or terminal; no assignment was started',
+          )
+        }
+        if (
+          freshSummary.cancellationGeneration !==
+          (observedGenerations.get(submission.executionId) ?? freshSummary.cancellationGeneration)
+        ) {
+          throw new SubagentAssignmentError(
+            'CANCELLATION_GENERATION_STALE',
+            'the execution cancellation generation changed before dispatch; no assignment was started',
+          )
+        }
+        const authorization = fresh.state.authorizations[freshSummary.authorizationId] as
+          | ScopeAuthorizationRecord
+          | undefined
+        if (authorization?.childDelegation === 'forbidden') {
+          throw new SubagentAssignmentError(
+            'DELEGATION_FORBIDDEN',
+            'the owner forbids child agents; no assignment was started',
+          )
+        }
+        if (
+          (authorization?.parallel ?? freshSummary.parallel) === false &&
+          submission.mode === 'write'
+        ) {
+          throw new SubagentAssignmentError(
+            'DELEGATION_FORBIDDEN',
+            'the owner forbids implementation delegation; no worker was started',
+          )
+        }
         const runtime = adapter.runtime()
         if (runtime === undefined) {
           throw new SubagentAssignmentError(
@@ -1308,8 +2317,10 @@ export class ContinuousExecutionManager implements ExecutionService {
     try {
       const pass = await scheduler.reconcile()
       await Promise.allSettled(pendingSubmits)
-      await Promise.resolve()
-      await this.writeQueues.get(workspace)
+      for (let turn = 0; turn < 8; turn += 1) {
+        await Promise.resolve()
+        await this.writeQueues.get(workspace)
+      }
       if (pass !== undefined && pass.admissions.length > 0) {
         await this.recordSessionAdmissionMilestone(workspace, state)
       }
@@ -1324,7 +2335,7 @@ export class ContinuousExecutionManager implements ExecutionService {
   ): Promise<void> {
     // Admission changes are persisted by scheduler state writes; a scope change
     // is re-evaluated on the next reconciliation pass.
-    this.knownWorkspaces.add(workspace)
+    void workspace
   }
 
   private enqueueSchedulerStateWrite(
@@ -1937,7 +2948,6 @@ export class ContinuousExecutionManager implements ExecutionService {
     request: ManagedCheckpointPrepareInput,
   ): Promise<ManagedCheckpointHostBinding | undefined> {
     const loaded = await this.readVerified(request.workspace)
-    this.knownWorkspaces.add(request.workspace)
     if (loaded.status !== 'ok') return undefined
     const state = loaded.state
     const summary = this.summaryFor(state, request.workspace, request.sessionId)
@@ -2074,12 +3084,22 @@ export class ContinuousExecutionManager implements ExecutionService {
 
   async completionRefusal(request: ManagedCompletionGuardInput): Promise<string | undefined> {
     const loaded = await this.readVerified(request.workspace)
-    this.knownWorkspaces.add(request.workspace)
     if (loaded.status === 'missing') return undefined
     if (loaded.status === 'unavailable') {
       return `managed completion refused: ${loaded.reason}; the completion cannot be verified`
     }
     const state = loaded.state
+    const pendingIntake = Object.values((state as ManagerRegistryState).pendingIntakes ?? {}).find(
+      (entry) =>
+        entry.rootSessionId === request.sessionId &&
+        (entry.workspaceId === request.workspace || entry.repositoryId === request.workspace) &&
+        (request.goalEpoch === undefined ||
+          entry.goalEpoch === undefined ||
+          entry.goalEpoch.split(':')[0] === request.goalEpoch.split(':')[0]),
+    )
+    if (pendingIntake !== undefined) {
+      return `managed completion refused: an unresolved owner decision is pending (${pendingIntake.message.slice(0, 200)})`
+    }
     const summary = this.summaryFor(state, request.workspace, request.sessionId)
     const authorization =
       summary === undefined
@@ -2152,7 +3172,6 @@ export class ContinuousExecutionManager implements ExecutionService {
     request: ManagedLaneStartInput,
   ): Promise<ManagedLaneStartResolution | undefined> {
     const loaded = await this.readVerified(request.workspace)
-    this.knownWorkspaces.add(request.workspace)
     if (loaded.status !== 'ok') return undefined
     const state = loaded.state
     const summary = this.summaryFor(state, request.workspace, request.sessionId)
@@ -2267,7 +3286,6 @@ export class ContinuousExecutionManager implements ExecutionService {
     now?: number,
   ): Promise<ManagedCheckpointGateContext | undefined> {
     const loaded = await this.readVerified(workspace)
-    this.knownWorkspaces.add(workspace)
     if (loaded.status === 'unavailable') {
       return {
         state: 'unavailable',
