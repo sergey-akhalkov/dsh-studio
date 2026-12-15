@@ -29,11 +29,7 @@ import {
   verifyExecutionWorktree,
 } from '../../src/host/execution/worktrees.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
-import {
-  LaneRootStoreError,
-  laneRootStoreRoot,
-  reserveLaneRoot,
-} from '../../src/host/lane-roots.ts'
+import { laneRootStoreRoot, reserveLaneRoot } from '../../src/host/lane-roots.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
