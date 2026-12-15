@@ -276,12 +276,15 @@ async function writeReservations(
 /** The directory shared by every checkout of this repository that can target a root. */
 async function storeRoot(workspace: string): Promise<string> {
   const common = await git(workspace, ['rev-parse', '--git-common-dir'])
+  // Direct lane callers keep the local fallback; managed execution passes its
+  // already verified common directory as options.storeRoot and fails closed.
   if (common === undefined || common === '') {
-    throw new LaneRootStoreError(
-      'the lane root store could not be resolved: the git common directory is unavailable',
-    )
+    return await realpath(workspace).catch(() => resolve(workspace))
   }
-  return resolve(workspace, common)
+  const resolved = resolve(workspace, common)
+  // Git may return a Windows 8.3 short path; canonicalize it so both guards
+  // share one lock and reservation file for the same common directory.
+  return await realpath(resolved).catch(() => resolved)
 }
 
 /**

@@ -276,7 +276,11 @@ async function writeReservations(
 /** The directory shared by every checkout of this repository that can target a root. */
 async function storeRoot(workspace: string): Promise<string> {
   const common = await git(workspace, ['rev-parse', '--git-common-dir'])
-  return common === undefined ? resolve(workspace) : resolve(workspace, common)
+  if (common === undefined || common === '') {
+    return await realpath(workspace).catch(() => resolve(workspace))
+  }
+  const resolved = resolve(workspace, common)
+  return await realpath(resolved).catch(() => resolved)
 }
 
 /**

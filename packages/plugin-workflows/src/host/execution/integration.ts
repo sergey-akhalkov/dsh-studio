@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { acquireFileLock } from '../admission-lock.js'
@@ -33,7 +34,13 @@ import {
  */
 
 function foldPath(value: string): string {
-  const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '')
+  let canonical = value
+  try {
+    canonical = realpathSync(value)
+  } catch {
+    // New paths compare by their resolved spelling.
+  }
+  const unified = resolve(canonical).replaceAll('\\', '/').replace(/\/+$/u, '')
   return process.platform === 'win32' ? unified.toLowerCase() : unified
 }
 

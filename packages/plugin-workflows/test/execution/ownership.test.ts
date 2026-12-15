@@ -1630,20 +1630,19 @@ describe('sibling worktree preparation and lane-root reservation', () => {
     if (!verifiedFromMain.ok) expect(verifiedFromMain.code).toBe('BASE_REVISION_MISMATCH')
   })
 
-  it('fails closed when the lane-root store cannot be resolved and keeps the verified common store', async () => {
+  it('keeps the direct caller fallback while managed worktrees use the verified common store', async () => {
     const fixture = await repoFixture({ linked: false })
     const nonGit = join(fixture.parent, 'not-a-git-worktree')
     await mkdir(nonGit, { recursive: true })
-    await expect(laneRootStoreRoot(nonGit)).rejects.toBeInstanceOf(LaneRootStoreError)
-    await expect(
-      reserveLaneRoot(nonGit, {
-        root: folded(join(fixture.parent, 'wt-outside')),
-        callId: 'call-outside',
-        laneKey: 'lane-outside',
-        session: 'session-outside',
-      }),
-    ).rejects.toBeInstanceOf(LaneRootStoreError)
-    await expect(readFile(join(nonGit, '.dsh', 'lane-roots.json'), 'utf8')).rejects.toThrow()
+    await expect(laneRootStoreRoot(nonGit)).resolves.toBe(nonGit)
+    const direct = await reserveLaneRoot(nonGit, {
+      root: folded(join(fixture.parent, 'wt-outside')),
+      callId: 'call-outside',
+      laneKey: 'lane-outside',
+      session: 'session-outside',
+    })
+    expect(direct.ok).toBe(true)
+    expect(await readFile(join(nonGit, '.dsh', 'lane-roots.json'), 'utf8')).toContain('wt-outside')
     const root = folded(join(fixture.parent, 'wt-exec-common-lane-common'))
     const existing = await reserveLaneRoot(fixture.repo, {
       root,

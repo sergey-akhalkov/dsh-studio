@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { acquireFileLock } from '../admission-lock.js';
@@ -41,7 +42,14 @@ function hashParts(parts) {
     return hash.digest('hex');
 }
 function foldPath(value) {
-    const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '');
+    let canonical = value;
+    try {
+        canonical = realpathSync(value);
+    }
+    catch {
+        // New paths compare by their resolved spelling.
+    }
+    const unified = resolve(canonical).replaceAll('\\', '/').replace(/\/+$/u, '');
     return process.platform === 'win32' ? unified.toLowerCase() : unified;
 }
 const queues = new Map();
