@@ -1453,4 +1453,34 @@ describe('workflows execution tool actions', () => {
       }
     }
   })
+
+  it('turns execution selector parse errors into bounded ExecutionResponse failures', async () => {
+    const target = host([], [])
+    for (const invalid of [
+      {
+        action: 'execution_begin',
+        scope: { kind: 'changes', changes: [] },
+        completion: 'implement',
+      },
+      { action: 'execution_begin', scope: { kind: 'other' }, completion: 'implement' },
+      { action: 'execution_begin', completion: 'implement' },
+      { action: 'execution_status' },
+      { action: 'execution_stop', executionId: '   ' },
+      { action: 'execution_stop', executionId: '' },
+    ]) {
+      const text = await executeWorkflowsTool(invalid, target)
+      expect(text.length).toBeLessThanOrEqual(16_000)
+      const response = JSON.parse(text) as ExecutionResponse<unknown>
+      expect(response.ok).toBe(false)
+      if (response.ok) continue
+      expect(response.error.code).toBe('OWNER_DECISION_REQUIRED')
+      expect(typeof response.error.message).toBe('string')
+      expect(response.error.message.length).toBeLessThanOrEqual(500)
+      expect(response.error.executionId).toBeNull()
+      expect(response.error.laneId).toBeNull()
+      expect(typeof response.error.retryable).toBe('boolean')
+      expect(typeof response.error.requiresOwner).toBe('boolean')
+      expect(response.error.details).toEqual({ field: 'arguments' })
+    }
+  })
 })

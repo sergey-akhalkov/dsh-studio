@@ -813,3 +813,332 @@ describe('status, stop, persistence hooks and disabled configuration', () => {
     expect(JSON.stringify(foreign)).not.toContain(secret)
   })
 })
+
+describe('section 2 review regressions', () => {
+  function namedFixture() {
+    const changes = new Map<string, ChangePlanFact>([
+      ['add-alpha', plan(['Alpha one'], ['src/add-alpha/'])],
+      ['add-beta', plan(['Beta one'], ['src/add-beta/'])],
+      ['add-gamma', plan(['Gamma one'], ['src/add-gamma/'])],
+    ])
+    return {
+      changes,
+      resolver: {
+        activeChanges: () => [...changes.keys()],
+        readChange: (_workspace, change) => changes.get(change),
+      } satisfies ScopeResolver,
+    }
+  }
+
+  function saved(options: {
+    readonly config?: typeof ENABLED
+    readonly resolver: ScopeResolver
+    readonly state?: ExecutionRegistryState
+    readonly now?: () => number
+  }) {
+    let persisted: ExecutionRegistryState | undefined = options.state
+    let admits = 0
+    let stops = 0
+    const service = createInMemoryExecutionService({
+      config: options.config ?? ENABLED,
+      resolver: options.resolver,
+      ...(options.state === undefined ? {} : { state: options.state }),
+      hooks: {
+        now: options.now ?? (() => 1_000),
+        persist: (state) => {
+          persisted = state
+        },
+        admit: () => {
+          admits += 1
+        },
+        onStop: () => {
+          stops += 1
+        },
+      },
+    })
+    return {
+      service,
+      saved: () => persisted,
+      counts: () => ({ admits, stops }),
+    }
+  }
+
+  it('ignores research requests and explicit implementation prohibitions before intake', async () => {
+    const fx = namedFixture()
+    const { service, counts } = saved({ resolver: fx.resolver })
+    for (const [index, text] of [
+      'Explain how to implement add-alpha. Do not implement anything.',
+      'Explain how to implement add-alpha.',
+      'Do not implement add-alpha; only research the options.',
+      'How should add-alpha be implemented?',
+    ].entries()) {
+      const result = await service.recordOwnerEvent(
+        ownerEvent({ eventId: `research-${String(index)}`, text }),
+      )
+      expect(result.status, text).toBe('ignored')
+    }
+    const ambiguous = await service.recordOwnerEvent(
+      ownerEvent({ eventId: 'ambiguous-1', text: 'Implement the workflow somehow' }),
+    )
+    expect(ambiguous.status).toBe('unresolved')
+    if (ambiguous.status === 'unresolved') expect(ambiguous.code).toBe('OWNER_DECISION_REQUIRED')
+    const begin = await service.begin(OWNER, {
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+      completion: 'implement',
+    })
+    expect(begin.ok).toBe(false)
+    expect(counts().admits).toBe(0)
+  })
+
+  it('registers a standalone task scope from an explicit owner path', async () => {
+    const fx = namedFixture()
+    const { service } = saved({ resolver: fx.resolver })
+    const intake = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'standalone-1',
+        text: 'Implement the widget in src/widget.ts',
+      }),
+    )
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(intake.authorization.scopeKind).toBe('task')
+    expect(intake.authorization.units).toEqual([expect.stringMatching(/^task-/u)])
+    expect(Object.values(intake.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
+  })
+
+  it('retains previous obligations on a priority clarification', async () => {
+    const fx = namedFixture()
+    const { service } = saved({ resolver: fx.resolver })
+    const first = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'priority-1',
+        text: 'Implement add-alpha, add-beta and add-gamma',
+      }),
+    )
+    expect(first.status).toBe('authorized')
+    if (first.status !== 'authorized') return
+    const followUp = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'priority-2',
+        originTurn: 2,
+        text: 'Implement add-alpha first. Keep the remaining changes in scope.',
+      }),
+    )
+    expect(followUp.status).toBe('authorized')
+    if (followUp.status !== 'authorized') return
+    expect(followUp.scopeRevision).toBe(1)
+    expect(followUp.authorization.units).toEqual(['add-alpha', 'add-beta', 'add-gamma'])
+    const partial = await service.begin(OWNER, {
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+      completion: 'implement',
+    })
+    expect(partial.ok).toBe(false)
+    if (!partial.ok) {
+      expect(partial.error.code).toBe('SCOPE_INCOMPLETE')
+      expect(partial.error.details).toMatchObject({
+        gaps: [{ id: 'add-beta' }, { id: 'add-gamma' }],
+      })
+    }
+    const replay = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'priority-1',
+        text: 'Implement add-alpha, add-beta and add-gamma',
+      }),
+    )
+    expect(replay.status).toBe('authorized')
+    if (replay.status === 'authorized') expect(replay.authorization.units).toHaveLength(3)
+  })
+
+  it('does not expand a pinned active-change snapshot when replaying one owner event', async () => {
+    const fx = namedFixture()
+    fx.changes.delete('add-gamma')
+    const first = saved({ resolver: fx.resolver })
+    const initial = await first.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'active-1', text: 'Implement all active changes' }),
+    )
+    expect(initial.status).toBe('authorized')
+    if (initial.status !== 'authorized') return
+    expect(initial.authorization.units).toEqual(['add-alpha', 'add-beta'])
+    fx.changes.set('add-gamma', plan(['Gamma one'], ['src/add-gamma/']))
+    const restarted = saved({
+      resolver: fx.resolver,
+      state: first.saved() as ExecutionRegistryState,
+    })
+    const replay = await restarted.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'active-1', text: 'Implement all active changes' }),
+    )
+    expect(replay.status).toBe('authorized')
+    if (replay.status !== 'authorized') return
+    expect(replay.created).toBe(false)
+    expect(replay.scopeRevision).toBe(1)
+    expect(replay.authorization.units).toEqual(['add-alpha', 'add-beta'])
+    const status = await restarted.service.status(OWNER, {
+      executionId: initial.executionId,
+    })
+    expect(status.ok).toBe(true)
+    if (status.ok) {
+      expect(status.units.map((unit) => unit.id)).toEqual(['add-alpha', 'add-beta'])
+      expect(status.scopeRevision).toBe(1)
+    }
+    const revision = await restarted.service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'active-2',
+        originTurn: 2,
+        text: 'Implement all active changes',
+      }),
+    )
+    expect(revision.status).toBe('authorized')
+    if (revision.status === 'authorized') {
+      expect(revision.scopeRevision).toBe(2)
+      expect(revision.authorization.units).toEqual(['add-alpha', 'add-beta', 'add-gamma'])
+    }
+  })
+
+  it('persists an unresolved intake obligation until an authenticated clarification resolves it', async () => {
+    const fx = namedFixture()
+    const first = saved({ resolver: fx.resolver })
+    const unresolved = await first.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'pending-1', text: 'Implement the widget' }),
+    )
+    expect(unresolved.status).toBe('unresolved')
+    if (unresolved.status === 'unresolved') {
+      expect(unresolved.code).toBe('OWNER_DECISION_REQUIRED')
+    }
+    const persisted = first.saved() as
+      | (ExecutionRegistryState & {
+          readonly pendingIntakes?: Record<string, { readonly message: string }>
+        })
+      | undefined
+    expect(
+      persisted?.pendingIntakes?.['session-owner\u0000/workspace\u0000/workspace']?.message,
+    ).toContain('does not identify')
+    const restarted = saved({
+      resolver: fx.resolver,
+      state: first.saved() as ExecutionRegistryState,
+    })
+    const clarified = await restarted.service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'clarify-1',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 2,
+        text: 'src/widget.ts',
+      }),
+    )
+    expect(clarified.status).toBe('authorized')
+    if (clarified.status !== 'authorized') return
+    expect(clarified.authorization.scopeKind).toBe('task')
+    expect(Object.values(clarified.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
+    const resolvedState = restarted.saved() as
+      | (ExecutionRegistryState & { readonly pendingIntakes?: Record<string, unknown> })
+      | undefined
+    expect(resolvedState?.pendingIntakes ?? {}).toEqual({})
+  })
+
+  it('distinguishes implementation delegation from a full child ban and persists begin restrictions', async () => {
+    const fx = namedFixture()
+    const implementationOnly = saved({ resolver: fx.resolver })
+    const alone = await implementationOnly.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'alone-1', text: 'Implement add-alpha alone' }),
+    )
+    expect(alone.status).toBe('authorized')
+    if (alone.status === 'authorized') {
+      expect(alone.authorization.parallel).toBe(false)
+      expect((alone.authorization as { readonly childDelegation?: string }).childDelegation).toBe(
+        'allowed',
+      )
+    }
+    const fullBan = saved({ resolver: fx.resolver })
+    const noChildren = await fullBan.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'ban-1', text: 'Implement add-alpha and add-beta. No subagents.' }),
+    )
+    expect(noChildren.status).toBe('authorized')
+    if (noChildren.status === 'authorized') {
+      expect(noChildren.authorization.parallel).toBe(false)
+      expect(
+        (noChildren.authorization as { readonly childDelegation?: string }).childDelegation,
+      ).toBe('forbidden')
+    }
+    const restricted = saved({ resolver: fx.resolver })
+    const initial = await restricted.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'begin-1', text: 'Implement add-alpha' }),
+    )
+    expect(initial.status).toBe('authorized')
+    if (initial.status !== 'authorized') return
+    const begun = await restricted.service.begin(OWNER, {
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+      completion: 'implement',
+      parallel: false,
+    })
+    expect(begun.ok).toBe(true)
+    if (begun.ok) expect(begun.parallel).toBe(false)
+    const status = await restricted.service.status(OWNER, { executionId: initial.executionId })
+    expect(status.ok).toBe(true)
+    if (status.ok) expect(status.parallel).toBe(false)
+    const restored = saved({
+      resolver: fx.resolver,
+      state: restricted.saved() as ExecutionRegistryState,
+    })
+    const restoredStatus = await restored.service.status(OWNER, {
+      executionId: initial.executionId,
+    })
+    expect(restoredStatus.ok).toBe(true)
+    if (restoredStatus.ok) expect(restoredStatus.parallel).toBe(false)
+  })
+
+  it('allocates unique monotonic milestone ids from persisted state and keeps attempt replay stable', async () => {
+    const fx = namedFixture()
+    const first = saved({ resolver: fx.resolver })
+    const intake = await first.service.recordOwnerEvent(
+      ownerEvent({ eventId: 'ids-1', text: 'Implement add-alpha' }),
+    )
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const one = await first.service.recordMilestone(intake.executionId, 'turn_close', 2_000)
+    const two = await first.service.recordMilestone(intake.executionId, 'turn_close', 3_000)
+    expect(one.ok).toBe(true)
+    expect(two.ok).toBe(true)
+    if (!one.ok || !two.ok) return
+    const firstId = one.assessmentsDue.find((trigger) => trigger.kind === 'turn_close')?.triggerId
+    const secondId = two.assessmentsDue
+      .filter((trigger) => trigger.kind === 'turn_close')
+      .at(-1)?.triggerId
+    expect(firstId).toBeDefined()
+    expect(secondId).toBeDefined()
+    expect(secondId).not.toBe(firstId)
+    const restarted = saved({
+      resolver: fx.resolver,
+      state: first.saved() as ExecutionRegistryState,
+    })
+    const three = await restarted.service.recordMilestone(intake.executionId, 'turn_close', 4_000)
+    expect(three.ok).toBe(true)
+    if (!three.ok) return
+    const thirdId = three.assessmentsDue
+      .filter((trigger) => trigger.kind === 'turn_close')
+      .at(-1)?.triggerId
+    expect(thirdId).not.toBe(secondId)
+    const stable = await restarted.service.recordMilestone(
+      intake.executionId,
+      'checkpoint',
+      5_000,
+      'call-7',
+    )
+    const stableReplay = await restarted.service.recordMilestone(
+      intake.executionId,
+      'checkpoint',
+      6_000,
+      'call-7',
+    )
+    expect(stable.ok).toBe(true)
+    expect(stableReplay.ok).toBe(true)
+    if (stable.ok && stableReplay.ok) {
+      const stableIds = stable.assessmentsDue
+        .filter((trigger) => trigger.kind === 'checkpoint')
+        .map((trigger) => trigger.triggerId)
+      const replayIds = stableReplay.assessmentsDue
+        .filter((trigger) => trigger.kind === 'checkpoint')
+        .map((trigger) => trigger.triggerId)
+      expect(replayIds).toEqual(stableIds)
+      expect(stableIds).toHaveLength(1)
+    }
+  })
+})

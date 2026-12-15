@@ -549,7 +549,30 @@ export async function executeWorkflowsTool(
   value: unknown,
   host: WorkflowsToolHost,
 ): Promise<string> {
-  const request = parseWorkflowsToolArgs(value)
+  let request: WorkflowsToolRequest
+  try {
+    request = parseWorkflowsToolArgs(value)
+  } catch (error) {
+    const rawAction =
+      typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? (value as { readonly action?: unknown }).action
+        : undefined
+    if (
+      typeof rawAction === 'string' &&
+      (rawAction === 'execution_begin' ||
+        rawAction === 'execution_status' ||
+        rawAction === 'execution_stop')
+    ) {
+      return serializeExecutionResponse(
+        executionFailure(
+          'OWNER_DECISION_REQUIRED',
+          error instanceof Error ? error.message : String(error),
+          { details: { field: 'arguments' } },
+        ),
+      )
+    }
+    throw error
+  }
   const at = host.now?.() ?? Date.now()
   switch (request.action) {
     case 'list': {
