@@ -81,7 +81,7 @@ async function commit(root: string, message: string): Promise<string> {
 }
 
 async function repository(): Promise<{ root: string; container: string }> {
-  const container = await mkdtemp(join(tmpdir(), 'workflows-reviews-'))
+  const container = await realpath(await mkdtemp(join(tmpdir(), 'workflows-reviews-')))
   containers.push(container)
   const root = join(container, 'repo')
   await mkdir(root, { recursive: true })

@@ -504,7 +504,7 @@ export async function createIsolatedWorkspace(
     readonly tasks?: readonly { readonly title: string; readonly tasks: readonly string[] }[]
   } = {},
 ): Promise<IsolatedWorkspace> {
-  const root = await mkdtemp(join(tmpdir(), options.prefix ?? 'continuous-probe-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), options.prefix ?? 'continuous-probe-')))
   const parent = join(root, 'Work')
   const repo = join(parent, 'repo')
   const home = join(root, 'dsh-home')

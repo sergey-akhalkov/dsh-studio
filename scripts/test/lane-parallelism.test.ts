@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -373,7 +373,7 @@ describe('session-1950ab52 replay', () => {
   })
 
   it('arbitrates a concurrent reservation across both guards', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'lane-atomic-'))
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'lane-atomic-')))
     cleanups.push(async () => {
       await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
     })

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -65,7 +65,7 @@ interface RepoFixture {
 }
 
 async function repoFixture(options: { readonly linked?: boolean } = {}): Promise<RepoFixture> {
-  const parent = await mkdtemp(join(tmpdir(), 'execution-ownership-'))
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'execution-ownership-')))
   cleanups.push(async () => {
     await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
   })
