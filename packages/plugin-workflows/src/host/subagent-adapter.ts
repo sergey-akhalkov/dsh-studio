@@ -1,6 +1,19 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
+import type { AssignmentAttempt } from './execution/contracts.js'
+import type {
+  AssignmentMetadata,
+  AssignmentSubmission,
+  AssignmentSubmissionAck,
+} from './execution/dispatch.js'
+import type {
+  RuntimeOccupant,
+  RuntimeOccupantKind,
+  RuntimeOccupantPhase,
+  RuntimeOccupantRole,
+} from './execution/scheduler.js'
+import { exactStartTag } from './lanes.js'
 import { ConfigError, ProviderStartError, type ReviewSubagentRunner } from './review.js'
 import { buildReviewNotice, deliverReviewNotice } from './review-notice.js'
 import {
@@ -559,4 +572,408 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       }
     }
   }
+}
+
+/** A managed assignment submission failure with a stable classifier code. */
+export class SubagentAssignmentError extends Error {
+  override readonly name = 'SubagentAssignmentError'
+  readonly code: string
+  readonly retryable: boolean
+
+  constructor(code: string, message: string, retryable = false) {
+    super(message)
+    this.code = code
+    this.retryable = retryable
+  }
+}
+
+export interface CapturedAssignmentStart extends AssignmentMetadata {
+  readonly kind: AssignmentAttempt['kind']
+  readonly status: 'submitting' | 'accepted' | 'failed'
+  readonly label?: string
+  readonly parentAgentId: string
+  readonly messageId?: string
+  readonly deliveryId?: string
+  readonly acceptedAt?: number
+  readonly error?: string
+}
+
+const capturedAssignmentStarts = new WeakMap<object, Map<string, CapturedAssignmentStart>>()
+
+function capturedMap(runtime: SubagentRuntime): Map<string, CapturedAssignmentStart> {
+  let map = capturedAssignmentStarts.get(runtime)
+  if (map === undefined) {
+    map = new Map()
+    capturedAssignmentStarts.set(runtime, map)
+  }
+  return map
+}
+
+/** The exact assignment metadata captured before the runtime was called. */
+export function capturedAssignmentStart(
+  runtime: SubagentRuntime,
+  assignmentId: string,
+): CapturedAssignmentStart | undefined {
+  const value = capturedMap(runtime).get(assignmentId)
+  return value === undefined ? undefined : { ...value }
+}
+
+export interface SubmitAssignmentRequest {
+  readonly runtime: SubagentRuntime
+  readonly parent: Agent
+  readonly root?: Agent
+  readonly submission: AssignmentSubmission
+  readonly signal?: AbortSignal
+  readonly provider?: string
+  readonly label?: string
+  readonly delivery?: 'parent' | 'caller'
+  readonly agentOptions?: Readonly<Record<string, unknown>>
+  /** The caller's verified residency observation; a mismatch is refused, not recharged. */
+  readonly resident?: boolean
+  readonly now?: () => number
+}
+
+function assignmentError(error: unknown): { code?: string; message: string } {
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { code?: unknown; message?: unknown }
+    return {
+      ...(typeof record.code === 'string' ? { code: record.code } : {}),
+      message: typeof record.message === 'string' ? record.message : String(error),
+    }
+  }
+  return { message: String(error) }
+}
+
+/**
+ * Submit one persisted assignment through the DSH subagent runtime. Activation,
+ * resident continuation and cold resume keep distinct attempt kinds; the exact
+ * tag and assignment metadata are captured before the runtime is called.
+ */
+export async function submitAssignment(
+  request: SubmitAssignmentRequest,
+): Promise<AssignmentSubmissionAck> {
+  const { runtime, parent, submission } = request
+  const parsed = exactStartTag(submission.tag)
+  if (parsed === undefined || parsed.text !== submission.tag) {
+    throw new SubagentAssignmentError(
+      'INVALID_TAG',
+      `the managed tag "${submission.tag}" is not exactly one legal tag`,
+    )
+  }
+  if (
+    submission.binding.tag !== submission.tag ||
+    submission.metadata.tag !== submission.tag ||
+    submission.metadata.assignmentId !== submission.attempt.assignmentId ||
+    submission.metadata.root !== submission.root ||
+    submission.root === ''
+  ) {
+    throw new SubagentAssignmentError(
+      'INVALID_ASSIGNMENT',
+      'the assignment metadata does not match its binding',
+    )
+  }
+  if (
+    submission.attempt.attemptState !== 'intent' &&
+    submission.attempt.attemptState !== 'submitted'
+  ) {
+    throw new SubagentAssignmentError(
+      'INVALID_ATTEMPT_STATE',
+      `assignment ${submission.attempt.assignmentId} is not pending submission`,
+    )
+  }
+  const parentAgentId = String(parent.session.id)
+  if (parentAgentId !== submission.ownerSessionId) {
+    throw new SubagentAssignmentError(
+      'WRONG_PARENT',
+      'a managed assignment must be submitted by the authorized root session',
+    )
+  }
+  if (request.root !== undefined) {
+    const rootOf = (runtime as unknown as { rootOf?: (agent: Agent) => Agent }).rootOf
+    if (typeof rootOf === 'function') {
+      let actual: Agent
+      try {
+        actual = rootOf.call(runtime, parent)
+      } catch (error) {
+        throw new SubagentAssignmentError(
+          'WRONG_PARENT',
+          `the managed parent is not a live tree root: ${assignmentError(error).message}`,
+        )
+      }
+      if (
+        String((actual as { id?: unknown }).id ?? '') !==
+        String((request.root as { id?: unknown }).id ?? '')
+      ) {
+        throw new SubagentAssignmentError(
+          'WRONG_PARENT',
+          'the managed parent belongs to a different subagent tree',
+        )
+      }
+    }
+  }
+  const now = request.now ?? Date.now
+  const map = capturedMap(runtime)
+  const kind = submission.kind
+  const label = (request.label ?? submission.tag).slice(0, 120)
+  const initial: CapturedAssignmentStart = {
+    ...submission.metadata,
+    kind,
+    status: 'submitting',
+    label,
+    parentAgentId,
+    ...(submission.runId === undefined ? {} : { runId: submission.runId }),
+  }
+  const fail = (error: unknown): never => {
+    const detail = assignmentError(error)
+    map.set(submission.attempt.assignmentId, {
+      ...(map.get(submission.attempt.assignmentId) ?? initial),
+      status: 'failed',
+      error: detail.message,
+    })
+    throw error
+  }
+  if (kind === 'activation') {
+    const provider = request.provider ?? submission.provider ?? ''
+    if (provider === '') {
+      throw new SubagentAssignmentError(
+        'PROVIDER_REQUIRED',
+        'a fresh assignment needs a subagent provider',
+      )
+    }
+    if (typeof runtime.startActivation !== 'function') {
+      throw new SubagentAssignmentError(
+        'UNSUPPORTED_CAPABILITY',
+        'the runtime cannot start an activation',
+      )
+    }
+    if (typeof runtime.getProvider === 'function' && runtime.getProvider(provider) === undefined) {
+      throw new SubagentAssignmentError(
+        'PROVIDER_UNAVAILABLE',
+        `subagent provider "${provider}" is not registered`,
+      )
+    }
+    const signal = request.signal ?? new AbortController().signal
+    map.set(submission.attempt.assignmentId, initial)
+    let activation: Awaited<ReturnType<SubagentRuntime['startActivation']>>
+    try {
+      activation = await runtime.startActivation({
+        provider,
+        label,
+        parent,
+        prompt: [{ type: 'text', text: submission.prompt }],
+        cwd: submission.root,
+        signal,
+        delivery: request.delivery ?? 'parent',
+        ...(request.agentOptions === undefined || Object.keys(request.agentOptions).length === 0
+          ? {}
+          : { agentOptions: request.agentOptions as never }),
+      } as Parameters<SubagentRuntime['startActivation']>[0])
+    } catch (error) {
+      return fail(error)
+    }
+    const childId = String(activation.childId)
+    const messageId = activation.messageId === undefined ? undefined : String(activation.messageId)
+    // The submission owns the activation from publication; its result is observed by the Host.
+    try {
+      void Promise.resolve(activation.result).catch(() => undefined)
+    } catch {
+      // A non-promise result is not this adapter's observation channel.
+    }
+    map.set(submission.attempt.assignmentId, {
+      ...initial,
+      status: 'accepted',
+      childId,
+      ...(messageId === undefined ? {} : { messageId, deliveryId: messageId }),
+      acceptedAt: now(),
+    })
+    return {
+      assignmentId: submission.attempt.assignmentId,
+      kind,
+      childId,
+      accepted: true,
+      ...(messageId === undefined ? {} : { messageId, deliveryId: messageId }),
+    }
+  }
+  const childId = submission.childId ?? submission.metadata.existingChildId ?? ''
+  if (childId === '') {
+    throw new SubagentAssignmentError(
+      'CHILD_REQUIRED',
+      `a ${kind} assignment needs its existing child id`,
+    )
+  }
+  if (kind === 'continuation' && (submission.runId === undefined || submission.runId === '')) {
+    throw new SubagentAssignmentError(
+      'RUN_REQUIRED',
+      'a resident continuation must record the existing run id',
+    )
+  }
+  if (kind === 'continuation' && request.resident === false) {
+    throw new SubagentAssignmentError(
+      'NOT_RESIDENT',
+      'the target child is not resident; use a cold resume or fresh activation',
+    )
+  }
+  if (kind === 'cold_resume' && request.resident === true) {
+    throw new SubagentAssignmentError(
+      'ALREADY_RESIDENT',
+      'the target child is resident; reuse it as a continuation',
+    )
+  }
+  if (typeof runtime.sendMessage !== 'function') {
+    throw new SubagentAssignmentError(
+      'CONTINUATION_UNSUPPORTED',
+      'the runtime cannot continue an existing child',
+    )
+  }
+  const signal = request.signal ?? new AbortController().signal
+  map.set(submission.attempt.assignmentId, initial)
+  let messageId: string
+  try {
+    const delivered = await runtime.sendMessage(
+      parent,
+      childId as SessionId,
+      [{ type: 'text', text: submission.prompt }],
+      { signal },
+    )
+    messageId = String(delivered)
+  } catch (error) {
+    return fail(error)
+  }
+  const accepted: CapturedAssignmentStart = {
+    ...initial,
+    status: 'accepted',
+    childId,
+    messageId,
+    deliveryId: messageId,
+    acceptedAt: now(),
+  }
+  map.set(submission.attempt.assignmentId, accepted)
+  return {
+    assignmentId: submission.attempt.assignmentId,
+    kind,
+    childId,
+    accepted: true,
+    messageId,
+    deliveryId: messageId,
+    ...(submission.runId === undefined ? {} : { runId: submission.runId }),
+  }
+}
+
+interface ResidentEntryShape {
+  readonly childId?: unknown
+  readonly runId?: unknown
+  readonly provider?: unknown
+  readonly root?: { readonly id?: unknown }
+  readonly accepted?: unknown
+  readonly closing?: unknown
+  readonly kind?: unknown
+}
+
+interface RuntimeManagerShape {
+  readonly resident?: ReadonlyMap<string, ResidentEntryShape>
+  readonly materializations?: ReadonlySet<{ readonly root?: { readonly id?: unknown } }>
+}
+
+function runtimeManager(runtime: SubagentRuntime): RuntimeManagerShape | undefined {
+  const manager = (runtime as unknown as { manager?: RuntimeManagerShape }).manager
+  return manager !== null && typeof manager === 'object' ? manager : undefined
+}
+
+/** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
+export function subagentRuntimeObservable(runtime: SubagentRuntime): boolean {
+  return runtimeManager(runtime) !== undefined
+}
+
+function capturedAssignmentIdForChild(
+  runtime: SubagentRuntime,
+  childId: string,
+): string | undefined {
+  for (const [assignmentId, captured] of capturedMap(runtime)) {
+    if (captured.status !== 'accepted') continue
+    if (captured.childId === childId) return assignmentId
+  }
+  return undefined
+}
+
+/**
+ * Observe actual child occupancy from the DSH runtime's residency table. The
+ * adapter reads the private manager shape defensively; an unavailable runtime
+ * manager returns no occupants, so callers must check `subagentRuntimeObservable`
+ * and withhold new activations rather than treating an unreadable runtime as empty.
+ */
+export function observeSubagentRuntime(
+  runtime: SubagentRuntime,
+  treeId?: string,
+  roleOf?: (member: {
+    readonly childId?: string
+    readonly runId?: string
+    readonly assignmentId?: string
+  }) => RuntimeOccupantRole,
+): RuntimeOccupant[] {
+  const manager = runtimeManager(runtime)
+  if (manager === undefined) return []
+  const occupants: RuntimeOccupant[] = []
+  for (const [key, entry] of manager.resident ?? []) {
+    const childId = typeof entry.childId === 'string' ? entry.childId : key
+    const runId = entry.runId === undefined ? undefined : String(entry.runId)
+    const occupantTreeId = entry.root?.id === undefined ? '' : String(entry.root.id)
+    if (treeId !== undefined && occupantTreeId !== '' && occupantTreeId !== treeId) continue
+    const kind: RuntimeOccupantKind =
+      entry.kind === 'external' ? 'external' : entry.kind === 'local' ? 'local' : 'unknown'
+    const closing = entry.closing !== undefined && entry.closing !== null
+    const accepted = entry.accepted === true
+    const phase: RuntimeOccupantPhase = closing
+      ? accepted
+        ? 'cleanup'
+        : 'stopping'
+      : accepted
+        ? 'resident'
+        : 'pending'
+    const assignmentId = capturedAssignmentIdForChild(runtime, childId)
+    occupants.push({
+      occupantId: `subagent:${childId}:${runId ?? 'pending'}`,
+      treeId: occupantTreeId === '' ? (treeId ?? '') : occupantTreeId,
+      role:
+        roleOf?.({
+          childId,
+          ...(runId === undefined ? {} : { runId }),
+          ...(assignmentId === undefined ? {} : { assignmentId }),
+        }) ?? 'other',
+      kind,
+      phase,
+      ...(assignmentId === undefined ? {} : { assignmentId }),
+      childId,
+      ...(runId === undefined ? {} : { runId }),
+    })
+  }
+  let index = 0
+  for (const item of manager.materializations ?? []) {
+    ++index
+    const occupantTreeId = item.root?.id === undefined ? '' : String(item.root.id)
+    if (treeId !== undefined && occupantTreeId !== '' && occupantTreeId !== treeId) continue
+    occupants.push({
+      occupantId: `materializing:${occupantTreeId}:${index}`,
+      treeId: occupantTreeId === '' ? (treeId ?? '') : occupantTreeId,
+      role: roleOf?.({}) ?? 'other',
+      kind: 'unknown',
+      phase: 'materializing',
+    })
+  }
+  return occupants
+}
+
+/** Whether a continuable child is resident and available for a new assignment. */
+export function residentSubagent(
+  runtime: SubagentRuntime,
+  treeId: string,
+  childId: string,
+): boolean {
+  const manager = runtimeManager(runtime)
+  const entry = manager?.resident?.get(childId)
+  if (entry === undefined) return false
+  if (entry.kind !== 'local') return false
+  if (entry.accepted !== true) return false
+  if (entry.closing !== undefined && entry.closing !== null) return false
+  const occupantTreeId = entry.root?.id === undefined ? '' : String(entry.root.id)
+  return occupantTreeId === treeId
 }
