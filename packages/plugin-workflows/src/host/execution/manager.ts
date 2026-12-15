@@ -1,22 +1,22 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { HostAuth } from '../host-auth.js'
 import { managedCompletionRefusal } from '../gates.js'
+import type { HostAuth } from '../host-auth.js'
 import {
+  buildCheckpointCoverage,
   type ManagedCheckpointObligation,
   type ManagedCheckpointSnapshot,
   type ManagedLiveLane,
   type ManagedQueuedLane,
-  buildCheckpointCoverage,
 } from '../parity.js'
 import {
-  EMPTY_EXECUTION_REGISTRY,
   type ContinuousExecutionConfig,
+  EMPTY_EXECUTION_REGISTRY,
   type ExecutionRegistryState,
   type ExecutionResponse,
   type ExecutionSummary,
 } from './contracts.js'
-import { projectExecutionStatus, type ExecutionProjection } from './projection.js'
+import { type ExecutionProjection, projectExecutionStatus } from './projection.js'
 import { executionCoordinationPaths } from './registry.js'
 import {
   createInMemoryExecutionService,
@@ -188,7 +188,11 @@ export class ContinuousExecutionManager implements ExecutionService {
       const raw = JSON.parse(await readFile(file, 'utf8')) as unknown
       if (typeof raw !== 'object' || raw === null) return
       const stored = raw as Partial<StoredExecutionState>
-      if (stored.version !== STATE_VERSION || typeof stored.state !== 'object' || stored.state === null)
+      if (
+        stored.version !== STATE_VERSION ||
+        typeof stored.state !== 'object' ||
+        stored.state === null
+      )
         return
       const state = stored.state as ExecutionRegistryState
       if (state.version !== 1) return
@@ -327,10 +331,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     }
   }
 
-  private summaryFor(
-    runtime: WorkspaceRuntime,
-    sessionId: string,
-  ): ExecutionSummary | undefined {
+  private summaryFor(runtime: WorkspaceRuntime, sessionId: string): ExecutionSummary | undefined {
     const candidates = Object.values(runtime.latest.executions)
       .filter(
         (summary) =>
@@ -429,9 +430,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     const obligations = this.obligations(summary)
     const liveIds = new Set(live.map((lane) => lane.laneId))
     const queuedIds = new Set(queued.map((lane) => lane.laneId))
-    const remaining = obligations.filter(
-      (item) => !liveIds.has(item.id) && !queuedIds.has(item.id),
-    )
+    const remaining = obligations.filter((item) => !liveIds.has(item.id) && !queuedIds.has(item.id))
     return {
       executionId: summary.executionId,
       authorizationId: summary.authorizationId,
@@ -497,9 +496,9 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (summary === undefined) return undefined
     const identity =
       request.kind === 'plan'
-        ? (request.change === undefined
-            ? request.laneId
-            : `${request.change}#${String(request.n ?? '')}`)
+        ? request.change === undefined
+          ? request.laneId
+          : `${request.change}#${String(request.n ?? '')}`
         : request.laneId
     const lane = summary.lanes.find(
       (candidate) =>

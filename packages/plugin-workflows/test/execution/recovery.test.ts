@@ -43,7 +43,7 @@ const ROOT_SESSION = 'session-root'
 const GENERATION = 3
 const LANE_ID = 'auth#1'
 const ATTEMPT_ID = 'assign-1'
-const WORKTREE = 'D:/worktrees/wt-auth-1'
+const WORKTREE = '/worktrees/wt-auth-1'
 const BRANCH = 'lane/auth/1'
 const FINGERPRINT = 'fp-lane-1'
 const TAG = 'lane-tag: auth#1'
@@ -331,7 +331,7 @@ describe('conservative assignment recovery', () => {
       },
       {
         state: {},
-        runtime: [runningObservation({ root: 'D:/worktrees/wt-other' })],
+        runtime: [runningObservation({ root: '/worktrees/wt-other' })],
         label: 'wrong root observation',
       },
       {
@@ -1014,7 +1014,7 @@ describe('conservative assignment recovery', () => {
     const independentLane = laneFixture({
       id: 'auth#2',
       taskCoverage: ['t3'],
-      worktree: 'D:/worktrees/wt-auth-2',
+      worktree: '/worktrees/wt-auth-2',
       branch: 'lane/auth/2',
     })
     const state = makeState({
@@ -1028,7 +1028,7 @@ describe('conservative assignment recovery', () => {
           runId: 'run-independent',
           attemptState: 'exited',
           endedAt: 300,
-          root: 'D:/worktrees/wt-auth-2',
+          root: '/worktrees/wt-auth-2',
         }),
       ],
     })
@@ -1036,8 +1036,8 @@ describe('conservative assignment recovery', () => {
       recoverInput(state, {
         worktrees: {
           [WORKTREE]: verifiedWorktree(),
-          'D:/worktrees/wt-auth-2': verifiedWorktree({
-            root: 'D:/worktrees/wt-auth-2',
+          '/worktrees/wt-auth-2': verifiedWorktree({
+            root: '/worktrees/wt-auth-2',
             branch: 'lane/auth/2',
             head: 'head-3',
           }),
@@ -1201,7 +1201,7 @@ describe('conservative assignment recovery', () => {
     const idleLane = laneFixture({
       id: 'auth#2',
       state: 'ready',
-      worktree: 'D:/worktrees/wt-auth-2',
+      worktree: '/worktrees/wt-auth-2',
       branch: 'lane/auth/2',
     })
     const validFingerprint = FINGERPRINT

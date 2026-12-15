@@ -49,7 +49,7 @@ import {
 const EXECUTION_ID = 'exec-1'
 const CHECKPOINT_ID = 'checkpoint-1-abcdefgh'
 const SESSION_ID = 'session-1'
-const WORKSPACE = 'C:/workspace'
+const WORKSPACE = '/workspace'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -275,7 +275,8 @@ describe('bottleneck assessment', () => {
       findings: [progressFinding],
     })
     expect(first.bottlenecks).toHaveLength(1)
-    const productive = first.bottlenecks[0]!
+    const productive = first.bottlenecks[0]
+    if (productive === undefined) throw new Error('expected one productive bottleneck')
     expect(productive?.id).toBe(id)
     expect(productive?.status).toBe('productive')
     expect(productive?.progressConfirmed).toBe(true)
@@ -299,7 +300,8 @@ describe('bottleneck assessment', () => {
         },
       ],
     })
-    const stalled = second.bottlenecks[0]!
+    const stalled = second.bottlenecks[0]
+    if (stalled === undefined) throw new Error('expected one stalled bottleneck')
     expect(stalled?.status).toBe('stalled')
     expect(stalled?.stalled).toBe(true)
     expect(stalled?.progressConfirmed).toBe(false)
@@ -1011,7 +1013,7 @@ describe('managed checkpoint coverage and both gates', () => {
       mode: 'write',
       fingerprint: 'fp-a',
       assignmentId: 'assign-a',
-      root: 'C:/wt-a',
+      root: '/wt-a',
       generation: 2,
       planKey: 'chg#1',
       childId: 'child-a',
@@ -1037,7 +1039,7 @@ describe('managed checkpoint coverage and both gates', () => {
       laneKey: 'child-a',
       fingerprint: 'fp-a',
       mode: 'write',
-      root: 'C:/wt-a',
+      root: '/wt-a',
       assignmentId: 'assign-a',
     })
     expect(

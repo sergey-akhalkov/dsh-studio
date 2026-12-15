@@ -176,7 +176,7 @@ function ownFixture(
       taskCoverage: ['t1'],
       paths: ['packages/demo/a.ts', 'packages/demo/api_key=path-secret'],
       mode: 'write',
-      worktree: 'C:\\private\\owner\\wt-exec-own-lane-active',
+      worktree: '/private/owner\\wt-exec-own-lane-active',
       branch: 'lane/token=branch-secret',
       baseRevision: 'base-rev-1',
       child: childA,
@@ -214,14 +214,14 @@ function ownFixture(
     assignmentId: 'att-active',
     laneId: 'lane-active',
     kind: 'activation',
-    root: 'C:\\private\\owner\\wt-exec-own-lane-active',
+    root: '/private/owner\\wt-exec-own-lane-active',
   })
   const residentAttempt = attempt({
     assignmentId: 'att-resident',
     laneId: 'lane-resident',
     kind: 'continuation',
     attemptState: 'confirmed',
-    root: 'C:\\private\\owner\\wt-exec-own-lane-active',
+    root: '/private/owner\\wt-exec-own-lane-active',
   })
   const coldAttempt = attempt({
     assignmentId: 'att-cold',
@@ -287,7 +287,7 @@ function ownFixture(
     mode: 'write',
     taskCoverage: ['f1'],
     paths: ['foreign/private.ts'],
-    worktree: 'C:\\private\\foreign\\wt-foreign-private',
+    worktree: '/private/foreign\\wt-foreign-private',
     branch: 'lane/foreign-private',
   })
   const bottleneck: BottleneckRecord = {
@@ -363,7 +363,7 @@ function ownFixture(
         executionId: 'exec-foreign',
         laneId: 'lane-foreign',
         kind: 'activation',
-        root: 'C:\\private\\foreign\\wt-foreign-private',
+        root: '/private/foreign\\wt-foreign-private',
         tag: 'lane-tag: foreign#1',
       }),
     },
@@ -551,7 +551,7 @@ describe('execution projection visibility', () => {
         root: 'wt-exec-own-lane-active',
       },
     })
-    expect(JSON.stringify(view)).not.toContain('C:\\\\private')
+    expect(JSON.stringify(view)).not.toContain('/private/')
     expect(lanes.get('lane-resident')?.assignment).toMatchObject({
       method: 'resident_continuation',
       confirmed: true,
@@ -1052,7 +1052,7 @@ describe('execution client surface', () => {
     expect(content).toContain('ACTIVATION_LIMIT_REACHED')
     expect(content).toContain('Other workspaces (aggregate pressure)')
     expect(content).not.toContain('foreign-owner-private')
-    expect(content).not.toContain('C:\\\\private')
+    expect(content).not.toContain('/private/')
 
     // Accessible structure: labelled region, heading hierarchy, scoped tables.
     const sections = rendered.filter((element) => element.type === 'section')

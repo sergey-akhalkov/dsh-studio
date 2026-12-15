@@ -330,7 +330,9 @@ export interface ContinuousExecutionConfigIssue {
 /** Validate and resolve the continuousExecution config block; fail loud on bad values. */
 export function resolveContinuousExecutionConfig(
   value: unknown,
-): { readonly ok: true; readonly config: ContinuousExecutionConfig } | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
+):
+  | { readonly ok: true; readonly config: ContinuousExecutionConfig }
+  | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
   if (value === undefined) {
     return {
       ok: true,
@@ -394,7 +396,8 @@ export function resolveContinuousExecutionConfig(
       ok: false,
       issue: {
         field: 'continuousExecution.assessmentIntervalSeconds',
-        message: 'workflows continuousExecution.assessmentIntervalSeconds must be an integer from 1 through 900',
+        message:
+          'workflows continuousExecution.assessmentIntervalSeconds must be an integer from 1 through 900',
       },
     }
   }
@@ -405,6 +408,8 @@ export function resolveContinuousExecutionConfig(
 }
 
 /** Stable execution identity from the authorized record and root session. */
-export function executionIdFor(authorization: Pick<AuthorizationRecord, 'authorizationId'>): string {
+export function executionIdFor(
+  authorization: Pick<AuthorizationRecord, 'authorizationId'>,
+): string {
   return `exec-${authorization.authorizationId}`
 }

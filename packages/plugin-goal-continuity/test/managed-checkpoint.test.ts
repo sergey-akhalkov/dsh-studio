@@ -220,7 +220,7 @@ describe('managed checkpoint consumption', () => {
         laneKey: 'lane-adhoc',
         fingerprint: 'fp-adhoc',
         mode: 'write',
-        root: 'C:/missing-worktree',
+        root: '/missing-worktree',
         scope: ['src/a.ts'],
       }
       harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {

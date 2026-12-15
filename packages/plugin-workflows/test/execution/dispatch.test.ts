@@ -60,8 +60,7 @@ function lane(
   overrides: Partial<ExecutionLane> = {},
 ): ExecutionLane {
   const mode = overrides.mode ?? 'write'
-  const worktree =
-    overrides.worktree ?? (mode === 'write' ? `C:/work/wt-${sanitize(id)}` : undefined)
+  const worktree = overrides.worktree ?? (mode === 'write' ? `/work/wt-${sanitize(id)}` : undefined)
   const paths = overrides.paths ?? [`src/${sanitize(id)}/file.ts`]
   return {
     id,
@@ -741,7 +740,7 @@ describe('repository and runtime capacity accounting', () => {
       runId: 'run-existing',
       treeId: ROOT,
       parentSessionId: ROOT,
-      cwd: 'C:/work/wt-warm',
+      cwd: '/work/wt-warm',
       continuable: true,
       resident: true,
       available: true,
@@ -833,7 +832,7 @@ describe('repository and runtime capacity accounting', () => {
     const coldEnv: SchedulerEnvironment = {
       runtime: tree([], 8),
       workers: [
-        { ...residentWorker, resident: false, executionId: 'ex-cold', cwd: 'C:/work/wt-cold' },
+        { ...residentWorker, resident: false, executionId: 'ex-cold', cwd: '/work/wt-cold' },
       ],
     }
     const cold = harness(coldState, { env: coldEnv })
@@ -1059,7 +1058,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       scope: ['src/a.ts'],
       mode: 'write',
       fingerprint: 'fp-a',
-      root: 'C:/work/wt-a',
+      root: '/work/wt-a',
       generation: 1,
     })
     expect(binding.checkpointId).toBe(checkpointIdFor(ROOT, 3))
@@ -1078,7 +1077,7 @@ describe('assignment bindings and runtime identity evidence', () => {
         scope: ['src/other.ts'],
         mode: 'write',
         fingerprint: 'fp-a',
-        root: 'C:/work/wt-a',
+        root: '/work/wt-a',
         generation: 1,
       }),
     ).toThrow(AssignmentValidationError)
@@ -1094,7 +1093,7 @@ describe('assignment bindings and runtime identity evidence', () => {
         scope: ['src/a.ts'],
         mode: 'write',
         fingerprint: 'fp-a',
-        root: 'C:/work/wt-a',
+        root: '/work/wt-a',
         generation: 1,
       }),
     ).toThrow(AssignmentValidationError)
@@ -1191,7 +1190,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       h.scheduler.applyObservations([{ ...baseObservation, parentSessionId: 'other-parent' }])[0],
     ).toMatchObject({ action: 'rejected', reason: 'wrong_parent' })
     expect(
-      h.scheduler.applyObservations([{ ...baseObservation, cwd: 'C:/work/wt-other' }])[0],
+      h.scheduler.applyObservations([{ ...baseObservation, cwd: '/work/wt-other' }])[0],
     ).toMatchObject({ action: 'rejected', reason: 'wrong_root' })
     expect(
       h.scheduler.applyObservations([{ ...baseObservation, accepted: false }])[0],
@@ -1575,7 +1574,7 @@ describe('assignment bindings and runtime identity evidence', () => {
     const transferredLane: ExecutionLane = {
       ...laneBefore,
       owner: 'lead',
-      worktree: 'C:/work/wt-lead',
+      worktree: '/work/wt-lead',
       fingerprint: 'fp-lead',
     }
     const newBinding = createStandaloneBinding({
@@ -1589,7 +1588,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       scope: transferredLane.paths,
       mode: transferredLane.mode,
       fingerprint: transferredLane.fingerprint,
-      root: 'C:/work/wt-lead',
+      root: '/work/wt-lead',
       generation: workspace.summary.generation,
       attemptState: 'confirmed',
       runtimeChildId: 'child-lead',
@@ -1604,7 +1603,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       parentSessionId: ROOT,
       childId: 'child-lead',
       runId: 'run-lead',
-      root: 'C:/work/wt-lead',
+      root: '/work/wt-lead',
       fingerprint: transferredLane.fingerprint,
       tag: newBinding.tag,
       generation: workspace.summary.generation,
@@ -1652,7 +1651,7 @@ describe('assignment bindings and runtime identity evidence', () => {
     expect(resolved?.managed).toMatchObject({
       assignmentId: 'assignment-transfer-1',
       owner: 'lead',
-      root: 'C:/work/wt-lead',
+      root: '/work/wt-lead',
       runtimeChildId: 'child-lead',
       runId: 'run-lead',
     })
@@ -1964,7 +1963,7 @@ describe('assignment bindings and runtime identity evidence', () => {
         kind: 'activation',
         attemptState: 'intent',
         parentSessionId: ROOT,
-        root: 'C:/work/wt-parent-check',
+        root: '/work/wt-parent-check',
         fingerprint: workspace.binding.fingerprint,
         tag: workspace.binding.tag,
         generation: 1,
@@ -1976,7 +1975,7 @@ describe('assignment bindings and runtime identity evidence', () => {
         tag: workspace.binding.tag,
         fingerprint: workspace.binding.fingerprint,
         parentSessionId: ROOT,
-        root: 'C:/work/wt-parent-check',
+        root: '/work/wt-parent-check',
         generation: 1,
         owner: workspace.binding.owner,
         mode: 'write',
@@ -1993,7 +1992,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       kind: 'activation',
       tag: workspace.binding.tag,
       prompt: 'work',
-      root: 'C:/work/wt-parent-check',
+      root: '/work/wt-parent-check',
       mode: 'write',
       scope: workspace.binding.scope,
       fingerprint: workspace.binding.fingerprint,
@@ -2049,7 +2048,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       parentSessionId: ROOT,
       childId: 'child-p',
       runId: 'run-p',
-      root: 'C:/work/wt-p',
+      root: '/work/wt-p',
       fingerprint: 'fp-p',
       tag: 'checkpoint-lane: checkpoint-1-aaaaaaaa/lane-p',
       generation: 1,
@@ -2060,7 +2059,7 @@ describe('assignment bindings and runtime identity evidence', () => {
       childId: 'child-p',
       runId: 'run-p',
       parentSessionId: ROOT,
-      cwd: 'C:/work/wt-p',
+      cwd: '/work/wt-p',
       accepted: true,
     }
     expect(
@@ -2076,7 +2075,7 @@ describe('assignment bindings and runtime identity evidence', () => {
         .outcome,
     ).toMatchObject({ action: 'rejected', reason: 'stale_fingerprint' })
     expect(
-      applyRuntimeObservation(attempts, observation, { now: BASE, root: 'C:/work/wt-new' }).outcome,
+      applyRuntimeObservation(attempts, observation, { now: BASE, root: '/work/wt-new' }).outcome,
     ).toMatchObject({ action: 'rejected', reason: 'stale_root' })
     expect(
       applyRuntimeObservation(attempts, observation, { now: BASE, rootSessionId: 'other-root' })
