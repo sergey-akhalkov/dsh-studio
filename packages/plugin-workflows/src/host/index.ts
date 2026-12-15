@@ -6435,6 +6435,22 @@ export function apply(
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
         pendingCallSeq.delete(String(exec.callId))
+        if (
+          observation.ok &&
+          observation.seq !== undefined &&
+          (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name))
+        ) {
+          void executionService.recordHostObservation(
+            workspace,
+            sessionId,
+            observation.callId,
+            observation.seq,
+            {
+              kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+              arguments: args,
+            },
+          )
+        }
         const command = isShellTool ? shellCommandOf(exec) : undefined
         if (
           command !== undefined &&
@@ -11339,6 +11355,21 @@ export function apply(
         }
         const workspace = workspaceFor(services, agent.session)
         if (workspace === undefined) return await next()
+        if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+          const sequence = pendingCallSeq.get(String(exec.callId))
+          if (sequence !== undefined && isRecord(exec.arguments)) {
+            await executionService.recordHostObservation(
+              workspace,
+              sessionId,
+              String(exec.callId),
+              sequence,
+              {
+                kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                arguments: exec.arguments,
+              },
+            )
+          }
+        }
         let auth = storedAuth
         if (auth === undefined) {
           try {

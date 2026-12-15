@@ -451,6 +451,114 @@ describe('continuous execution manager adapter', () => {
     expect(stored.state.executions[intake.executionId]?.bottleneckIds.length).toBeGreaterThan(0)
   })
 
+  it('emits remedy lineage only from mapped Host observation sequences', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          { state: string; lanes: Array<{ id: string; fingerprint: string; state: string }> }
+        >
+        assignments: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const execution = envelope.state.executions[intake.executionId]
+    const lane = execution?.lanes.find((entry) => entry.id.startsWith('alpha'))
+    expect(execution).toBeDefined()
+    expect(lane).toBeDefined()
+    if (execution === undefined || lane === undefined) return
+    execution.state = 'running'
+    lane.state = 'running'
+    envelope.state.assignments['assignment-1'] = {
+      assignmentId: 'assignment-1',
+      executionId: intake.executionId,
+      laneId: lane.id,
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      root: dir,
+      fingerprint: lane.fingerprint,
+      tag: `lane-tag: ${lane.id}`,
+      generation: 1,
+      startedAt: 1_000,
+      confirmedAt: 1_001,
+      metadata: { checkpointId: 'checkpoint-1-abcdefgh', originTurn: 1 },
+    }
+    const writeEnvelope = async (): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    await writeEnvelope()
+    await manager.recordHostObservation(dir, 'session-owner', 'call-10', 10, {
+      kind: 'checkpoint',
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-11', 11, {
+      kind: 'worker_start',
+      arguments: { description: `lane-tag: ${lane.id}` },
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-12', 12, {
+      kind: 'checkpoint',
+    })
+    const prepared = await manager.prepareCheckpoint({
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-12',
+      outcome: 'continue',
+      arguments: {
+        bottleneck: {
+          id: 'bottleneck-1',
+          action: 'worker_start',
+          blockingLanes: [lane.id],
+        },
+      },
+      previousRecord: {
+        callId: 'call-10',
+        managedDigest: 'a'.repeat(64),
+        managedDeferral: {
+          version: 1,
+          checkpointId: 'checkpoint-1-abcdefgh',
+          callId: 'call-10',
+          bottleneckId: 'bottleneck-1',
+          action: 'worker_start',
+          laneId: lane.id,
+          targetFingerprint: lane.fingerprint,
+        },
+      },
+      legacyAutomation: false,
+      now: 5_000,
+    })
+    expect(prepared?.remedyLineage).toMatchObject({
+      originalCallId: 'call-10',
+      originalSequence: 10,
+      originalDigest: 'a'.repeat(64),
+      confirmedAttemptId: 'assignment-1',
+      confirmedStartSequence: 11,
+      laneId: lane.id,
+    })
+  })
+
   it('starts real scheduler assignments for registered work and records capacity waits', async () => {
     const dir = await gitWorkspace()
     const changes = Array.from({ length: 8 }, (_, index) => `change-${String(index + 1)}`)

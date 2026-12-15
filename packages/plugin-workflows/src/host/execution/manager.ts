@@ -9,6 +9,7 @@ import {
   managedCompletionRefusal,
 } from '../gates.js'
 import type { HostAuth } from '../host-auth.js'
+import { startTagsOf } from '../lanes.js'
 import {
   buildCheckpointCoverage,
   issueCapacityDeferral,
@@ -28,6 +29,7 @@ import {
 } from '../subagent-adapter.js'
 import { assessBottlenecks, type BottleneckFinding } from './bottlenecks.js'
 import {
+  type AssignmentAttempt,
   type AuthorizationRecord,
   type ContinuousExecutionConfig,
   EMPTY_EXECUTION_REGISTRY,
@@ -88,6 +90,14 @@ interface StoredExecutionState {
   readonly version: 1
   readonly state: ExecutionRegistryState
   readonly signature?: string
+}
+
+type ManagerRegistryState = ExecutionRegistryState & {
+  readonly observationSequences?: Readonly<Record<string, number>>
+}
+
+type ManagerAssignmentAttempt = AssignmentAttempt & {
+  readonly hostStartSequence?: number
 }
 
 export interface ManagedCheckpointHostBinding {
@@ -273,7 +283,7 @@ function cloneState(state: ExecutionRegistryState): ExecutionRegistryState {
 function mergePreservingStops(
   previous: ExecutionRegistryState,
   proposed: ExecutionRegistryState,
-): ExecutionRegistryState {
+): ManagerRegistryState {
   const stopped: Record<string, { readonly generation: number; readonly at: number }> = {
     ...previous.stopped,
   }
@@ -298,6 +308,16 @@ function mergePreservingStops(
       nextAssessmentAt: null,
     }
   }
+  const assignments: Record<string, AssignmentAttempt> = { ...previous.assignments }
+  for (const [id, attempt] of Object.entries(proposed.assignments)) {
+    const previousStart = (previous.assignments[id] as ManagerAssignmentAttempt | undefined)
+      ?.hostStartSequence
+    assignments[id] =
+      previousStart !== undefined &&
+      (attempt as ManagerAssignmentAttempt).hostStartSequence === undefined
+        ? ({ ...attempt, hostStartSequence: previousStart } as ManagerAssignmentAttempt)
+        : attempt
+  }
   return {
     ...proposed,
     version: 1,
@@ -306,11 +326,15 @@ function mergePreservingStops(
     executions,
     authorizations: { ...previous.authorizations, ...proposed.authorizations },
     lanes: { ...previous.lanes, ...proposed.lanes },
-    assignments: { ...previous.assignments, ...proposed.assignments },
+    assignments,
     triggers: { ...previous.triggers, ...proposed.triggers },
     assessments: { ...previous.assessments, ...proposed.assessments },
     bottlenecks: { ...previous.bottlenecks, ...proposed.bottlenecks },
     waits: { ...previous.waits, ...proposed.waits },
+    observationSequences: {
+      ...(previous as ManagerRegistryState).observationSequences,
+      ...(proposed as ManagerRegistryState).observationSequences,
+    },
   }
 }
 
@@ -1386,6 +1410,99 @@ export class ContinuousExecutionManager implements ExecutionService {
     await this.requestReconcile(workspace)
   }
 
+  /**
+   * Record the Host observation sequence of a checkpoint or worker-start tool
+   * call in the same sequence space the checkpoint gates compare. This is
+   * bookkeeping only: it never confirms an assignment or starts work.
+   */
+  async recordHostObservation(
+    workspace: string,
+    sessionId: string,
+    callId: string,
+    sequence: number,
+    input?: {
+      readonly kind?: 'checkpoint' | 'worker_start'
+      readonly arguments?: Readonly<Record<string, unknown>>
+    },
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !Number.isFinite(sequence) ||
+      callId === '' ||
+      sessionId === ''
+    )
+      return
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status !== 'ok') return
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const key = `${sessionId}\u0000${callId}`
+        const existingSequence = state.observationSequences?.[key]
+        let changed = existingSequence !== sequence
+        const observationSequences = {
+          ...(state.observationSequences ?? {}),
+          [key]: sequence,
+        }
+        let assignments = base.assignments
+        if (input?.kind === 'worker_start' && input.arguments !== undefined) {
+          const tags = startTagsOf(input.arguments)
+          if (tags.length === 1) {
+            const tag = tags[0] as (typeof tags)[number]
+            const candidates = (
+              Object.values(base.assignments) as Array<
+                ManagerAssignmentAttempt & {
+                  readonly metadata?: Record<string, unknown>
+                  readonly confirmedAt?: number
+                }
+              >
+            )
+              .filter((attempt) => {
+                if (attempt.attemptState !== 'confirmed' || attempt.hostStartSequence !== undefined)
+                  return false
+                const execution = base.executions[attempt.executionId]
+                if (execution === undefined || execution.rootSessionId !== sessionId) return false
+                if (attempt.tag !== tag.text) return false
+                const lane = execution.lanes.find((entry) => entry.id === attempt.laneId)
+                if (lane === undefined) return false
+                if (tag.kind === 'plan') {
+                  const planKey = `${tag.change ?? ''}#${String(tag.n ?? '')}`
+                  return (
+                    lane.id === planKey ||
+                    lane.child?.parentPlanKey === planKey ||
+                    attempt.metadata?.parentPlanKey === planKey
+                  )
+                }
+                return lane.id === tag.laneId || attempt.laneId === tag.laneId
+              })
+              .sort((left, right) => (right.confirmedAt ?? 0) - (left.confirmedAt ?? 0))
+            const matched = candidates[0]
+            if (matched !== undefined) {
+              assignments = {
+                ...base.assignments,
+                [matched.assignmentId]: {
+                  ...matched,
+                  hostStartSequence: sequence,
+                } as ManagerAssignmentAttempt,
+              }
+              changed = true
+            }
+          }
+        }
+        if (!changed) return { state: base, changed: false, result: undefined }
+        const next: ManagerRegistryState = {
+          ...base,
+          observationSequences,
+          assignments,
+        }
+        return { state: next, changed: true, result: undefined }
+      })
+    } catch {
+      // Observation bookkeeping is best-effort and never blocks the tool call.
+    }
+  }
+
   async notifyMilestone(
     kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1],
   ): Promise<void> {
@@ -1469,7 +1586,9 @@ export class ContinuousExecutionManager implements ExecutionService {
         startKind: attempt.kind,
         attemptState: attempt.attemptState,
         runtimeConfirmed: attempt.attemptState === 'confirmed',
-        ...(attempt.confirmedAt !== undefined ? { startSequence: attempt.confirmedAt } : {}),
+        ...(typeof (attempt as ManagerAssignmentAttempt).hostStartSequence === 'number'
+          ? { startSequence: (attempt as ManagerAssignmentAttempt).hostStartSequence }
+          : {}),
       })
     }
     return live
@@ -1758,7 +1877,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           attempt.executionId === summary.executionId && attempt.attemptState === 'confirmed',
       )
       .flatMap((attempt) => {
-        const sequence = attempt.confirmedAt ?? attempt.startedAt
+        const sequence = (attempt as ManagerAssignmentAttempt).hostStartSequence
         if (sequence === undefined) return []
         return [
           {
@@ -1864,6 +1983,12 @@ export class ContinuousExecutionManager implements ExecutionService {
         if (issued.ok) deferral = issued.deferral
       }
       const previous = request.previousRecord
+      const observationSequences = (state as ManagerRegistryState).observationSequences ?? {}
+      const observationSequenceFor = (callId: string | undefined): number | undefined => {
+        if (callId === undefined) return undefined
+        const value = observationSequences[`${request.sessionId}\u0000${callId}`]
+        return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+      }
       if (previous !== undefined && deferral === undefined) {
         const previousDeferral = isRecord(previous.managedDeferral)
           ? previous.managedDeferral
@@ -1874,57 +1999,67 @@ export class ContinuousExecutionManager implements ExecutionService {
             : typeof previousDeferral?.callId === 'string'
               ? previousDeferral.callId
               : undefined
-        const originalSequence =
-          typeof request.sequence === 'number' && request.sequence > 0 ? undefined : undefined
+        const originalSequence = observationSequenceFor(previousCallId)
+        const refreshSequence = observationSequenceFor(request.callId)
+        const expectedLaneId =
+          typeof previousDeferral?.laneId === 'string'
+            ? previousDeferral.laneId
+            : blocking.length === 1
+              ? blocking[0]
+              : undefined
+        const expectedFingerprint =
+          typeof previousDeferral?.targetFingerprint === 'string'
+            ? previousDeferral.targetFingerprint
+            : undefined
         const confirmed = (snapshot.confirmedStarts ?? []).find(
           (start) =>
             start.confirmed === true &&
             start.kind !== 'continuation' &&
             (blocking.length === 0 || blocking.includes(start.laneId)) &&
+            (expectedLaneId === undefined || start.laneId === expectedLaneId) &&
+            (expectedFingerprint === undefined || start.fingerprint === expectedFingerprint) &&
             (previousDeferral === undefined ||
-              previousDeferral.bottleneckId === bottleneck.id ||
-              previousDeferral.bottleneckId === undefined) &&
+              previousDeferral.bottleneckId === undefined ||
+              previousDeferral.bottleneckId === bottleneck.id) &&
+            (previousDeferral === undefined ||
+              previousDeferral.checkpointId === undefined ||
+              previousDeferral.checkpointId === request.checkpointId) &&
             start.startSequence !== undefined &&
             originalSequence !== undefined &&
-            start.startSequence > originalSequence,
+            refreshSequence !== undefined &&
+            start.startSequence > originalSequence &&
+            start.startSequence < refreshSequence,
         )
+        const originalDigest =
+          typeof previous.managedDigest === 'string'
+            ? previous.managedDigest
+            : typeof previousDeferral?.originalDigest === 'string'
+              ? previousDeferral.originalDigest
+              : undefined
         if (
           previousCallId !== undefined &&
           confirmed !== undefined &&
           confirmed.startSequence !== undefined &&
-          typeof request.sequence === 'number' &&
-          confirmed.startSequence < request.sequence
+          originalSequence !== undefined &&
+          refreshSequence !== undefined &&
+          originalDigest !== undefined &&
+          refreshSequence > confirmed.startSequence
         ) {
-          // The manager can only establish lineage when the original call sequence
-          // is present in the previous record; missing sequence stays unresolved.
-          const originalFromRecord =
-            typeof previous.originalSequence === 'number'
-              ? previous.originalSequence
-              : typeof previousDeferral?.originalSequence === 'number'
-                ? previousDeferral.originalSequence
-                : undefined
-          if (originalFromRecord !== undefined && confirmed.startSequence > originalFromRecord) {
-            remedyLineage = {
-              version: 1,
-              executionId: summary.executionId,
-              scopeRevision: summary.scopeRevision,
-              generation: summary.generation,
-              checkpointId: request.checkpointId,
-              bottleneckId: bottleneck.id.trim(),
-              action: 'worker_start',
-              laneId: confirmed.laneId,
-              targetFingerprint: confirmed.fingerprint,
-              originalCallId: previousCallId,
-              originalSequence: originalFromRecord,
-              originalDigest:
-                typeof previous.managedDigest === 'string'
-                  ? previous.managedDigest
-                  : typeof previousDeferral?.originalDigest === 'string'
-                    ? previousDeferral.originalDigest
-                    : '',
-              confirmedAttemptId: confirmed.assignmentId,
-              confirmedStartSequence: confirmed.startSequence,
-            }
+          remedyLineage = {
+            version: 1,
+            executionId: summary.executionId,
+            scopeRevision: summary.scopeRevision,
+            generation: summary.generation,
+            checkpointId: request.checkpointId,
+            bottleneckId: bottleneck.id.trim(),
+            action: 'worker_start',
+            laneId: confirmed.laneId,
+            targetFingerprint: confirmed.fingerprint,
+            originalCallId: previousCallId,
+            originalSequence,
+            originalDigest,
+            confirmedAttemptId: confirmed.assignmentId,
+            confirmedStartSequence: confirmed.startSequence,
           }
         }
       }
