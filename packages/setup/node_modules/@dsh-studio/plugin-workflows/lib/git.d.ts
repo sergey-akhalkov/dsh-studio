@@ -17,6 +17,8 @@ export declare function defaultGit(args: readonly string[], cwd: string, signal?
 /** Path entries and diff bytes, ignoring the engine's own state and scratch. */
 export declare function ignoredForDigest(path: string): boolean;
 export declare function repositoryRoot(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string>;
+/** The repository root, or undefined when Git cannot prove it. */
+export declare function repositoryRootStrict(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
 /**
  * The implementation-state fingerprint: every dirty implementation file's
  * status code and content plus HEAD's committed implementation tree. Unlike a

@@ -522,7 +522,27 @@ export async function executeWorkflowsTool(
           .map((step) => step.id),
       )
       const review =
-        run.steps.find((step) => reviewStepIds.has(step.id)) ??
+        (current !== undefined && reviewStepIds.has(current.id)
+          ? run.steps.find((step) => step.id === current.id)
+          : undefined) ??
+        run.steps.find(
+          (step) =>
+            reviewStepIds.has(step.id) && (step.state === 'open' || step.state === 'blocked'),
+        ) ??
+        [...run.steps].reverse().find((step) => reviewStepIds.has(step.id)) ??
+        run.steps.find(
+          (step) =>
+            step.id === current?.id &&
+            (step.reviewMode !== undefined ||
+              step.fallbackReason !== undefined ||
+              (step.phases !== undefined && Object.keys(step.phases).length > 0)),
+        ) ??
+        run.steps.find(
+          (step) =>
+            (step.state === 'open' || step.state === 'blocked') &&
+            (step.reviewMode !== undefined ||
+              (step.phases !== undefined && Object.keys(step.phases).length > 0)),
+        ) ??
         run.steps.find(
           (step) =>
             step.reviewMode !== undefined ||

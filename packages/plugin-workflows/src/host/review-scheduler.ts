@@ -397,6 +397,54 @@ export class ReviewScheduler {
   >()
   private readonly recordLocks = new Map<string, Promise<void>>()
   private readonly approvalLocks = new Map<string, Promise<void>>()
+  /** Approval publication/rollback transactions in flight per workspace. */
+  private readonly publicationTransactions = new Map<string, number>()
+  private readonly publicationWaiters = new Map<string, Array<() => void>>()
+
+  /** Whether an approval publication or its rollback is still in progress. */
+  publicationsBusy(workspace: string): boolean {
+    return (this.publicationTransactions.get(workspace) ?? 0) > 0
+  }
+
+  /** Whether a workspace still holds an approval awaiting rollback. */
+  hasPendingRollback(workspace: string): boolean {
+    for (const pending of this.pendingRestores.values()) {
+      if (pending.workspace === workspace) return true
+    }
+    return false
+  }
+
+  /** Resolve once every in-flight publication/rollback for a workspace ends. */
+  async whenPublicationsSettled(workspace: string): Promise<void> {
+    while (this.publicationsBusy(workspace) && !this.disposed) {
+      await new Promise<void>((resolve) => {
+        const waiters = this.publicationWaiters.get(workspace) ?? []
+        waiters.push(resolve)
+        this.publicationWaiters.set(workspace, waiters)
+      })
+    }
+  }
+
+  private beginPublication(workspace: string): () => void {
+    this.publicationTransactions.set(
+      workspace,
+      (this.publicationTransactions.get(workspace) ?? 0) + 1,
+    )
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      const next = (this.publicationTransactions.get(workspace) ?? 1) - 1
+      if (next > 0) {
+        this.publicationTransactions.set(workspace, next)
+        return
+      }
+      this.publicationTransactions.delete(workspace)
+      const waiters = this.publicationWaiters.get(workspace) ?? []
+      this.publicationWaiters.delete(workspace)
+      for (const resolve of waiters) resolve()
+    }
+  }
   /** Rollbacks held until the approval lock can confirm the destination. */
   private readonly pendingRestores = new Map<string, PendingRestore>()
   /** Workspaces whose persisted rollback registry was already reloaded. */
@@ -1879,37 +1927,41 @@ export class ReviewScheduler {
       }
     }
     const finalOutcome = teardownConfirmed ? outcome : withUnconfirmedTeardown(outcome)
-    // Sample the publication clock after the awaited checks so the record and
-    // the settlement callback share the time the verdict actually landed.
-    const publishedAt = Date.now()
-    const result = await this.withApprovalLock(entry.workspace, () =>
-      this.publish(entry, finalOutcome, publishedAt),
-    )
-    // A failed publication wrote no local record, or settled ERROR despite
-    // writing an approval: roll back the approvals it wrote so a failed review
-    // never satisfies the archive gate.
-    const failedPublication = result.recordPath === undefined || result.record?.verdict === 'ERROR'
-    if (failedPublication && (result.approvalPaths?.length ?? 0) > 0) {
-      await this.discardFencedRecord(
-        entry,
-        result.approvalPaths,
-        result.approvalTime,
-        result.record?.verdict === 'ERROR',
-        result.approvalRestores ?? [],
+    const endPublication = this.beginPublication(entry.workspace)
+    let result: ReviewRunResult
+    try {
+      result = await this.withApprovalLock(entry.workspace, () =>
+        this.publish(entry, finalOutcome, Date.now()),
       )
-    }
-    // The fence can land while the record is being verified/written; remove
-    // any surviving PASS for the settled run before reporting completion.
-    if (this.fenced.has(entry.run.id)) {
-      await this.discardFencedRecord(
-        entry,
-        result.approvalPaths,
-        result.approvalTime,
-        result.record?.verdict === 'ERROR',
-        result.approvalRestores ?? [],
-      )
-      await this.queue.complete(entry, 'discarded')
-      return
+      // A failed publication wrote no local record, or settled ERROR despite
+      // writing an approval: roll back the approvals it wrote so a failed review
+      // never satisfies the archive gate.
+      const failedPublication =
+        result.recordPath === undefined || result.record?.verdict === 'ERROR'
+      if (failedPublication && (result.approvalPaths?.length ?? 0) > 0) {
+        await this.discardFencedRecord(
+          entry,
+          result.approvalPaths,
+          result.approvalTime,
+          result.record?.verdict === 'ERROR',
+          result.approvalRestores ?? [],
+        )
+      }
+      // The fence can land while the record is being verified/written; remove
+      // any surviving PASS for the settled run before reporting completion.
+      if (this.fenced.has(entry.run.id)) {
+        await this.discardFencedRecord(
+          entry,
+          result.approvalPaths,
+          result.approvalTime,
+          result.record?.verdict === 'ERROR',
+          result.approvalRestores ?? [],
+        )
+        await this.queue.complete(entry, 'discarded')
+        return
+      }
+    } finally {
+      endPublication()
     }
     const state: SettledRunState =
       result.discarded === true
@@ -1951,9 +2003,13 @@ export class ReviewScheduler {
     outcome: ReviewAttemptOutcome,
     now: number,
   ): Promise<void> {
-    const result = await this.withApprovalLock(entry.workspace, () =>
-      this.publish(entry, outcome, now),
-    )
+    const endPublication = this.beginPublication(entry.workspace)
+    let result: ReviewRunResult
+    try {
+      result = await this.withApprovalLock(entry.workspace, () => this.publish(entry, outcome, now))
+    } finally {
+      endPublication()
+    }
     this.quarantine(
       entry,
       result.discarded === true
@@ -1998,13 +2054,18 @@ export class ReviewScheduler {
     // review with no later obligation in this run settles at the same boundary;
     // a pending completion step stamps its own settlement later.
     let publishedRun = result.run
-    if (result.record !== undefined) {
+    const confirmedAt = Date.now()
+    if (
+      result.record !== undefined &&
+      result.recordPath !== undefined &&
+      result.discarded !== true
+    ) {
       const stepId = entry.request.step.id
-      publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: now })
+      publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: confirmedAt })
       const index = publishedRun.steps.findIndex((step) => step.id === stepId)
       const later = index < 0 ? [] : publishedRun.steps.slice(index + 1)
       if (later.every((step) => step.state === 'done' || step.state === 'cancelled')) {
-        publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: now })
+        publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: confirmedAt })
       }
     }
     await this.host.persistRun(entry.workspace, publishedRun).catch(() => undefined)
@@ -2016,7 +2077,7 @@ export class ReviewScheduler {
         : result.record?.verdict === 'PASS'
           ? 'completed'
           : 'failed'
-    this.rememberSettled(entry, state, result, new Date(now).toISOString())
+    this.rememberSettled(entry, state, result, new Date(confirmedAt).toISOString())
     if (result.approvalPaths !== undefined) {
       // The saved bytes' producer is host-local rollback metadata: read it
       // before this run becomes the path's owner.
@@ -2163,6 +2224,10 @@ export class ReviewScheduler {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    for (const waiters of this.publicationWaiters.values()) {
+      for (const resolve of waiters) resolve()
+    }
+    this.publicationWaiters.clear()
     for (const pending of this.pendingRestores.values()) {
       if (pending.timer !== undefined) clearTimeout(pending.timer)
     }

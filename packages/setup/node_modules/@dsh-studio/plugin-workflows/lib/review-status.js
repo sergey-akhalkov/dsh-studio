@@ -521,7 +521,14 @@ async function verifiedDiagnostics(workspace, entry, definitions, authenticatedR
         run.id !== entry.runId ||
         run.definition.id !== definition.id ||
         run.context.name !== entry.change ||
-        (entry.session !== '' && run.session !== entry.session)) {
+        (entry.session !== '' && run.session !== entry.session) ||
+        (entry.unitKey !== undefined && entry.unitKey !== unitKeyOf(run.context)) ||
+        (entry.covered !== undefined &&
+            (() => {
+                const actual = new Set(coveredIdsOf(run.context));
+                const expected = new Set(entry.covered);
+                return actual.size !== expected.size || [...expected].some((id) => !actual.has(id));
+            })())) {
         return {};
     }
     const step = reviewStepFor(definition, entry.unit, run);

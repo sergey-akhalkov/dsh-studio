@@ -32,6 +32,44 @@ export function checkedTaskIdsOf(workspace, change) {
 export function isTaskChecked(workspace, change, taskId) {
     return checkedTaskIdsOf(workspace, change)?.includes(taskId) ?? false;
 }
+/**
+ * Whether the signed reviewed unit of a task-review run is still the current
+ * checked unit of its change. A section must retain exactly its reviewed
+ * checked-task set; an individual task must still exist and remain checked.
+ */
+export function reviewedUnitCurrent(workspace, change, context, markdown) {
+    let plan;
+    if (markdown !== undefined) {
+        plan = markdown;
+    }
+    else {
+        try {
+            plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+        }
+        catch {
+            return false;
+        }
+    }
+    const sectionKey = typeof context.section === 'string' && context.section !== '' ? context.section : undefined;
+    if (sectionKey !== undefined) {
+        const matches = taskSections(plan).filter((entry) => entry.key === sectionKey);
+        if (matches.length !== 1)
+            return false;
+        const section = matches[0];
+        const covered = new Set(section.covered.map((task) => task.id));
+        const reviewed = Array.isArray(context.taskIds)
+            ? context.taskIds.filter((id) => typeof id === 'string')
+            : [];
+        // A section with no checked tasks (or a replaced/deleted task) never
+        // satisfies the original reviewed set.
+        return (reviewed.length > 0 &&
+            new Set(reviewed).size === reviewed.length &&
+            covered.size === reviewed.length &&
+            reviewed.every((id) => covered.has(id)));
+    }
+    const taskId = typeof context.taskId === 'string' ? context.taskId : undefined;
+    return taskId !== undefined && checkedTaskIds(plan).includes(taskId);
+}
 /** One numbered task by its stable id, checked or not. */
 export function findTaskOf(markdown, taskId) {
     for (const match of markdown.matchAll(/^\s*-\s*\[[ xX]\]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/gmu)) {

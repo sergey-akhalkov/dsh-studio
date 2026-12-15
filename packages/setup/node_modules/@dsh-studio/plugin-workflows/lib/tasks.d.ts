@@ -12,6 +12,12 @@ export declare function checkedTaskIds(markdown: string): string[];
 export declare function checkedTaskIdsOf(workspace: string, change: string): string[] | undefined;
 /** True only while the task is checked in the live tasks.md. */
 export declare function isTaskChecked(workspace: string, change: string, taskId: string): boolean;
+/**
+ * Whether the signed reviewed unit of a task-review run is still the current
+ * checked unit of its change. A section must retain exactly its reviewed
+ * checked-task set; an individual task must still exist and remain checked.
+ */
+export declare function reviewedUnitCurrent(workspace: string, change: string, context: Readonly<Record<string, unknown>>, markdown?: string): boolean;
 export interface NumberedTask {
     readonly id: string;
     readonly number: string;

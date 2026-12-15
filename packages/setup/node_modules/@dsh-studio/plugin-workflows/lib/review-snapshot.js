@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { appendFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { specDigest } from './evidence.js';
-import { repositoryRoot } from './git.js';
+import { repositoryRoot, repositoryRootStrict } from './git.js';
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
  * review input set, its lease, and the stale-snapshot sweep.
@@ -807,7 +807,9 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
     };
     await sweepReviewSnapshots(cwd, runGit);
     const name = reviewSnapshotName(key);
-    const root = await repositoryRoot(cwd, runGit, signal);
+    const root = await repositoryRootStrict(cwd, runGit, signal);
+    if (root === undefined)
+        return unavailable('repo-root');
     let relChange;
     try {
         relChange = relative(await realpath(root), await realpath(change.dir))
