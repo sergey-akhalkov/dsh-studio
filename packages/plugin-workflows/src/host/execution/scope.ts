@@ -23,6 +23,7 @@ import {
   resolveContinuousExecutionConfig,
   type ScopeInput,
 } from './contracts.js'
+import { applyDurableStop } from './stop.js'
 
 /**
  * Scope intake, authorization reconciliation and the narrow execution facade
@@ -697,16 +698,6 @@ function rootKeyOf(values: {
   const session = values.rootSessionId ?? values.sessionId ?? ''
   const workspace = values.workspaceId ?? values.workspace ?? ''
   return `${session}\u0000${workspace}\u0000${values.repositoryId ?? workspace}`
-}
-
-function preservedWorktreesOf(summary: ExecutionSummary): readonly string[] {
-  return [
-    ...new Set(
-      summary.lanes
-        .map((lane) => lane.worktree)
-        .filter((worktree): worktree is string => typeof worktree === 'string' && worktree !== ''),
-    ),
-  ].sort()
 }
 
 export class InMemoryExecutionService implements ExecutionService {
@@ -1516,44 +1507,22 @@ export class InMemoryExecutionService implements ExecutionService {
         { requiresOwner: true },
       )
     }
-    const preservedWorktrees = preservedWorktreesOf(summary)
-    if (this.registry.stopped[executionId] !== undefined || summary.state === 'stopped') {
-      return {
-        ok: true,
-        executionId,
-        state: 'stopped',
-        admissionEnabled: false,
-        cancellationRequested: true,
-        preservedWorktrees,
-      }
-    }
     const at = this.now()
-    const cancellationGeneration = summary.cancellationGeneration + 1
-    const stoppedSummary: ExecutionSummary = {
-      ...summary,
-      state: 'stopped',
-      cancellationGeneration,
-      assessmentsDue: [],
-      nextAssessmentAt: null,
+    const transition = applyDurableStop(this.registry, executionId, at)
+    if (!transition.ok) {
+      return executionFailure('EXECUTION_NOT_FOUND', transition.message, {})
     }
     const result: ExecutionStopResult = {
       executionId,
       state: 'stopped',
       admissionEnabled: false,
       cancellationRequested: true,
-      preservedWorktrees,
+      preservedWorktrees: transition.preservedWorktrees,
     }
-    await this.commit({
-      ...this.registry,
-      generation: this.registry.generation + 1,
-      executions: { ...this.registry.executions, [executionId]: stoppedSummary },
-      triggers: { ...this.registry.triggers, [executionId]: [] },
-      stopped: {
-        ...this.registry.stopped,
-        [executionId]: { generation: cancellationGeneration, at },
-      },
-    })
-    await this.hooks.onStop?.(result)
+    if (!transition.repeated) {
+      await this.commit(transition.state)
+      await this.hooks.onStop?.(result)
+    }
     return { ok: true, ...result }
   }
 
