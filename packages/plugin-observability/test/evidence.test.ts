@@ -9,14 +9,18 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
 import {
   collectProjectEvidence,
+  collectProjectUsageEvidence,
   EVIDENCE_EPISODE_LIMIT,
+  evaluateHypotheses,
   evidenceDistribution,
   evidenceWindow,
   PROJECT_EVIDENCE_SERVICE,
   type ProjectEvidenceApi,
+  scorecards,
 } from '../src/host/evidence.ts'
 import { apply } from '../src/host/index.ts'
 import {
@@ -35,6 +39,7 @@ import {
   nestedToolSession,
   PROJECT,
   parallelChildren,
+  result,
   session,
   step,
   unlinkedChild,
@@ -510,5 +515,449 @@ describe('optional Cordis evidence service', () => {
     } finally {
       rmSync(temp, { recursive: true, force: true })
     }
+  })
+})
+
+let richSeq = 900_000
+function richEvent(type: string, data: Record<string, unknown>, time: number) {
+  richSeq += 1
+  return { type, seq: richSeq, time, data } as unknown as SessionEvent
+}
+function richMessage(
+  at: number,
+  input: number,
+  options: {
+    readonly output?: number
+    readonly cacheRead?: number
+    readonly cacheWrite?: number
+    readonly provider?: string
+    readonly model?: string
+    readonly attemptId?: string
+  } = {},
+) {
+  return richEvent(
+    'assistant/message',
+    {
+      turn: 1,
+      step: 1,
+      ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+      usage: {
+        inputTokens: input,
+        cacheReadTokens: options.cacheRead ?? 0,
+        cacheWriteTokens: options.cacheWrite ?? 0,
+        outputTokens: options.output ?? 0,
+        totalTokens:
+          input + (options.cacheRead ?? 0) + (options.cacheWrite ?? 0) + (options.output ?? 0),
+      },
+      message: {
+        role: 'assistant',
+        source: {
+          provider: options.provider ?? 'synthetic-provider',
+          model: options.model ?? 'model-a',
+        },
+      },
+    },
+    at,
+  )
+}
+function richAttempt(
+  at: number,
+  id: string,
+  input: number,
+  semantics: 'delta' | 'cumulative' | 'ambiguous' = 'delta',
+) {
+  return richEvent(
+    'assistant/attempt',
+    {
+      attemptId: id,
+      semantics,
+      content: 'PRIVATE-ATTEMPT-TEXT-NEVER-KEPT',
+      stream: [
+        { type: 'text', text: 'PRIVATE-ATTEMPT-TEXT-NEVER-KEPT' },
+        ...(semantics === 'cumulative'
+          ? [
+              {
+                type: 'usage',
+                usage: {
+                  inputTokens: 5,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: 5,
+                },
+              },
+              {
+                type: 'usage',
+                usage: {
+                  inputTokens: input,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: input,
+                },
+              },
+            ]
+          : [
+              {
+                type: 'usage',
+                usage: {
+                  inputTokens: input,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: input,
+                },
+              },
+            ]),
+      ],
+    },
+    at,
+  )
+}
+function richSession(id: string, at: number, options: Parameters<typeof session>[2] = {}) {
+  return session(
+    id,
+    [
+      human(at),
+      ...step(1, at, 10 * MINUTE),
+      richMessage(at + 2 * MINUTE, 100, { cacheRead: 20, output: 5, cacheWrite: 3 }),
+      closer('completed', at + 10 * MINUTE),
+    ],
+    options,
+  )
+}
+
+describe('presence-aware project usage source', () => {
+  it('gives identical measurements for identical authorized populations and bounds without reading another job', async () => {
+    const query = new FixtureQuery([richSession('one', INSTANT - 3 * HOUR)])
+    const first = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    const second = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(first.ok).toBe(true)
+    expect(second).toEqual(first)
+    if (!first.ok || !second.ok) return
+    expect(first.evidence.episodes).toEqual(second.evidence.episodes)
+    expect(first.evidence.coverage).toEqual(second.evidence.coverage)
+    expect(first.evidence.usage).toEqual(second.evidence.usage)
+    expect(first.evidence.usage.attributed).toMatchObject({
+      inputTokens: 100,
+      cacheReadTokens: 20,
+      cacheWriteTokens: 3,
+      outputTokens: 5,
+    })
+    expect(query.eventsReads).not.toContain('performance')
+    expect(query.eventsReads).not.toContain('tokenomics')
+  })
+
+  it('attributes inherited prefixes, parallel children, nested descendants, missing parents, non-overlapping parents, idle gaps, and unlinked work exactly once', async () => {
+    const base = INSTANT - 4 * HOUR
+    const parentEvents = [
+      human(base),
+      ...step(1, base, 20 * MINUTE),
+      richMessage(base + 2 * MINUTE, 100),
+      closer('completed', base + 20 * MINUTE),
+    ]
+    const parent = session('parent', parentEvents)
+    const parallelA = session(
+      'child-a',
+      [
+        ...parentEvents.slice(0, 3),
+        ...step(2, base + 5 * MINUTE, 3 * MINUTE),
+        richMessage(base + 6 * MINUTE, 40),
+        closer('completed', base + 8 * MINUTE),
+      ],
+      { parent: 'parent', inheritedEventCount: 3 },
+    )
+    const parallelB = session(
+      'child-b',
+      [
+        ...step(1, base + 7 * MINUTE, 3 * MINUTE),
+        richMessage(base + 8 * MINUTE, 30),
+        closer('completed', base + 10 * MINUTE),
+      ],
+      { parent: 'parent' },
+    )
+    const nested = session(
+      'grandchild',
+      [
+        ...step(1, base + 8 * MINUTE, MINUTE),
+        richMessage(base + 8 * MINUTE + 30_000, 10),
+        closer('completed', base + 9 * MINUTE),
+      ],
+      { parent: 'child-b' },
+    )
+    const missingParent = session(
+      'orphan',
+      [
+        ...step(1, base + 12 * MINUTE, 2 * MINUTE),
+        richMessage(base + 13 * MINUTE, 70),
+        closer('completed', base + 14 * MINUTE),
+      ],
+      { parent: 'absent-parent' },
+    )
+    const nonOverlapParent = session('late-parent', [
+      human(INSTANT - 10 * HOUR),
+      ...step(1, INSTANT - 10 * HOUR, MINUTE),
+      closer('completed', INSTANT - 10 * HOUR + 2 * MINUTE),
+    ])
+    const nonOverlapChild = session(
+      'late-child',
+      [
+        ...step(1, base + 30 * MINUTE, 2 * MINUTE),
+        richMessage(base + 31 * MINUTE, 25),
+        closer('completed', base + 32 * MINUTE),
+      ],
+      { parent: 'late-parent' },
+    )
+    const idle = session('idle', [
+      human(base),
+      ...step(1, base, 2 * MINUTE),
+      richMessage(base + MINUTE, 9),
+      closer('completed', base + 2 * MINUTE),
+      human(base + 90 * MINUTE),
+      ...step(2, base + 90 * MINUTE, 2 * MINUTE),
+      richMessage(base + 91 * MINUTE, 11),
+      closer('completed', base + 92 * MINUTE, 2),
+      richMessage(base + 150 * MINUTE, 5),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([
+        parent,
+        parallelA,
+        parallelB,
+        nested,
+        missingParent,
+        nonOverlapParent,
+        nonOverlapChild,
+        idle,
+      ]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const evidence = result.evidence
+    expect(evidence.episodes.map((episode) => episode.id).sort()).toEqual([
+      'idle#1',
+      'idle#2',
+      'late-parent#1',
+      'parent#1',
+    ])
+    const parentEpisode = evidence.episodes.find((episode) => episode.id === 'parent#1')
+    expect([...(parentEpisode?.children ?? [])].sort()).toEqual([
+      'child-a',
+      'child-b',
+      'grandchild',
+    ])
+    // Parent 100 + child A own 40 + child B 30 + grandchild 10; inherited prefix is not repeated.
+    expect(parentEpisode?.usage.inputTokens).toBe(180)
+    // Missing parent and a parent with no temporal overlap stay unlinked; outside-episode message is separate.
+    expect(evidence.unlinked.map((entry) => entry.sessionId).sort()).toEqual([
+      'late-child',
+      'orphan',
+    ])
+    expect(evidence.unlinked.map((entry) => entry.usage.inputTokens).sort((a, b) => a - b)).toEqual(
+      [25, 70],
+    )
+    expect(evidence.usage.unlinked.inputTokens).toBe(95)
+    expect(evidence.usage.outsideEpisodes.inputTokens).toBe(5)
+    expect(evidence.usage.attributed.inputTokens).toBe(180 + 9 + 11)
+    expect(JSON.stringify(evidence)).not.toContain('PRIVATE-ATTEMPT-TEXT')
+  })
+
+  it('clips half-open bounds, crossing activity, parent-before-window, and completion after cutoff without leaking later outcomes', async () => {
+    const from = CURRENT.from
+    const to = CURRENT.to
+    const boundary = session('boundaries', [
+      human(from - 5 * MINUTE),
+      ...step(1, from - 5 * MINUTE, 10 * MINUTE),
+      richMessage(from - MINUTE, 1000),
+      richMessage(from, 100),
+      richMessage(to, 999),
+      call('keepalive-call', 'read', to - 5 * MINUTE),
+      result('keepalive-call', to - MINUTE),
+      closer('completed', to + MINUTE),
+    ])
+    const parent = session('early-parent', [
+      human(from - 10 * MINUTE),
+      ...step(1, from - 10 * MINUTE, 15 * MINUTE),
+      richMessage(from - 7 * MINUTE, 1000),
+      closer('completed', from + 5 * MINUTE),
+    ])
+    const child = session(
+      'late-child',
+      [
+        ...step(1, from + 2 * MINUTE, 4 * MINUTE),
+        richMessage(from + 3 * MINUTE, 200),
+        closer('errored', from + 6 * MINUTE),
+      ],
+      { parent: 'early-parent' },
+    )
+    const query = new FixtureQuery([boundary, parent, child])
+    const current = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from,
+      to,
+      idleGapMinutes: 1500,
+    })
+    const previous = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: from - DAY,
+      to: from,
+      idleGapMinutes: 1500,
+    })
+    const whole = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: from - DAY,
+      to,
+      idleGapMinutes: 1500,
+    })
+    expect(current.ok && previous.ok && whole.ok).toBe(true)
+    if (!current.ok || !previous.ok || !whole.ok) return
+    expect(current.evidence.usage.attributed.inputTokens).toBe(300)
+    expect(previous.evidence.usage.attributed.inputTokens).toBe(2000)
+    // The completion after cutoff is open in the earlier observation, never completed.
+    const lateEpisode = current.evidence.episodes.find(
+      (episode) => episode.sessionId === 'boundaries',
+    )
+    expect(lateEpisode?.outcome).not.toBe('completed')
+    expect(lateEpisode?.finalOutcome).toBe('completed')
+    expect(lateEpisode?.verifiedResult).toBe(false)
+    expect(lateEpisode?.durationMs).toBe(to - from)
+    expect(
+      current.evidence.usage.attributed.inputTokens +
+        previous.evidence.usage.attributed.inputTokens,
+    ).toBe(whole.evidence.usage.attributed.inputTokens)
+  })
+
+  it('refuses unrelated or unresolved roots without event reads, narrows with exclusions, and isolates research from workload', async () => {
+    const research = richSession('research', INSTANT - 6 * HOUR)
+    const researchChild = session(
+      'research-child',
+      [
+        ...step(1, INSTANT - 6 * HOUR + 3 * MINUTE, 2 * MINUTE),
+        richMessage(INSTANT - 6 * HOUR + 4 * MINUTE, 77),
+        closer('completed', INSTANT - 6 * HOUR + 5 * MINUTE),
+      ],
+      { parent: 'research' },
+    )
+    const owner = richSession('owner', INSTANT - 4 * HOUR)
+    const query = new FixtureQuery([research, researchChild, owner])
+    const unrelated = await collectProjectUsageEvidence({
+      query,
+      root: '/elsewhere',
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(unrelated).toMatchObject({ ok: false, reason: 'unrelated root' })
+    expect(query.eventsReads).toEqual([])
+    const unresolved = new FixtureQuery([
+      session('no-cwd', [human(INSTANT - HOUR)], { cwd: undefined }),
+    ])
+    expect(
+      await collectProjectUsageEvidence({
+        query: unresolved,
+        root: PROJECT,
+        from: CURRENT.from,
+        to: CURRENT.to,
+      }),
+    ).toMatchObject({ ok: false, reason: 'unrelated root' })
+    expect(unresolved.eventsReads).toEqual([])
+    const narrowed = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+      exclude: ['research', 'not-a-session'],
+    })
+    expect(narrowed.ok).toBe(true)
+    if (!narrowed.ok) return
+    expect(narrowed.evidence.excluded).toBe(2)
+    expect(narrowed.evidence.episodes.map((episode) => episode.sessionId)).toEqual(['owner'])
+    expect(narrowed.evidence.usage.attributed.inputTokens).toBe(100)
+    const separate = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+      include: ['research'],
+      kind: 'research',
+    })
+    expect(separate.ok).toBe(true)
+    if (!separate.ok) return
+    expect(separate.evidence.episodes.map((episode) => episode.sessionId)).toEqual(['research'])
+    expect(separate.evidence.usage.attributed.inputTokens).toBe(177)
+    const invalidInclude = await collectProjectUsageEvidence({
+      query,
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+      include: ['foreign-or-unknown'],
+      kind: 'research',
+    })
+    expect(invalidInclude).toMatchObject({ ok: false, reason: 'invalid population' })
+  })
+
+  it('exposes scorecard, hypothesis, outcome, active-time, and coverage helpers without a new store or public config', async () => {
+    expect(typeof scorecards).toBe('function')
+    expect(typeof evaluateHypotheses).toBe('function')
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([richSession('helper', INSTANT - 2 * HOUR)]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result).toMatchObject({ ok: true })
+    if (!result.ok) return
+    expect(result.evidence.coverage).toMatchObject({
+      messages: 1,
+      messagesWithUsage: 1,
+      componentCoverage: 1,
+      routeCoverage: 1,
+      outcomeCoverage: 1,
+    })
+    expect(await scorecards([], [], 10)).toEqual([])
+    expect(await evaluateHypotheses([], { samples: 0 })).toEqual([])
+  })
+
+  it('keeps attempt usage observations in separate attributed and unresolved categories', async () => {
+    const at = INSTANT - 2 * HOUR
+    const fixture = session('attempts', [
+      human(at),
+      ...step(1, at, 5 * MINUTE),
+      richAttempt(at + MINUTE, 'a-delta', 12, 'delta'),
+      richAttempt(at + 2 * MINUTE, 'a-cum', 25, 'cumulative'),
+      richAttempt(at + 3 * MINUTE, 'a-amb', 9, 'ambiguous'),
+      closer('completed', at + 5 * MINUTE),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([fixture]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.evidence.usage.attempts).toMatchObject({
+      independentDeltas: 1,
+      cumulativeSnapshots: 1,
+      ambiguous: 1,
+    })
+    expect(result.evidence.usage.attempts.attributed.inputTokens).toBe(37)
+    expect(result.evidence.usage.attempts.unresolved.inputTokens).toBe(9)
+    expect(result.evidence.coverage.attemptCoverage).toBeCloseTo(2 / 3)
   })
 })

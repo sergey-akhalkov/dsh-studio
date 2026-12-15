@@ -8,9 +8,11 @@ import { SessionCache } from './cache.js'
 import { type PluginConfig, parseConfig } from './config.js'
 import {
   collectProjectEvidence,
+  collectProjectUsageEvidence,
   PROJECT_EVIDENCE_SERVICE,
   type ProjectEvidenceApi,
 } from './evidence.js'
+import type { ObservabilityEvidenceService, ProjectUsageQuery } from './evidence-types.js'
 import type { MetricValues } from './hypotheses.js'
 import { FULL_WINDOW } from './metrics.js'
 import { type InstalledPluginRead, installedPlugins } from './plugins.js'
@@ -296,7 +298,7 @@ export function apply(ctx: HostContext, rawConfig?: Config): void {
   const config = parseConfig(rawConfig)
   const cache = new SessionCache()
   const sessionQuery = (ctx as unknown as { sessionQuery: SessionQueryService }).sessionQuery
-  const evidenceApi: ProjectEvidenceApi = {
+  const evidenceApi: ProjectEvidenceApi & ObservabilityEvidenceService = {
     collectProjectEvidence: (query) =>
       collectProjectEvidence({
         query: sessionQuery,
@@ -304,6 +306,17 @@ export function apply(ctx: HostContext, rawConfig?: Config): void {
         from: query.from,
         to: query.to,
         ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+        idleGapMinutes: config.idleGapMinutes,
+      }),
+    collectProjectUsageEvidence: (query: ProjectUsageQuery) =>
+      collectProjectUsageEvidence({
+        query: sessionQuery,
+        root: query.root,
+        from: query.from,
+        to: query.to,
+        ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+        ...(query.include === undefined ? {} : { include: query.include }),
+        ...(query.kind === undefined ? {} : { kind: query.kind }),
         idleGapMinutes: config.idleGapMinutes,
       }),
   }

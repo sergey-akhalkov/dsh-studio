@@ -292,3 +292,84 @@ describe('backlog registry', () => {
     expect(readBacklogConfig(checkout).labels.approval).toBe(DEFAULT_LABELS.approval)
   })
 })
+
+describe('tokenomics registry defaults', () => {
+  it('registers the disabled tokenomics discovery job with the exact daily 04:00 UTC rule and cap 1', () => {
+    const resolved = config(undefined)
+    expect(resolved.jobs.filter((job) => job.id === 'tokenomics')).toEqual([
+      {
+        id: 'tokenomics',
+        kind: 'discovery',
+        skill: 'backlog-tokenomics',
+        enabled: false,
+        rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+      },
+    ])
+    expect(resolved.labels).toEqual(DEFAULT_LABELS)
+    expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+    // Existing kinds and defaults stay intact alongside concurrent additions.
+    expect(resolved.jobs.map((job) => job.id)).toEqual(
+      expect.arrayContaining([
+        'proposal',
+        'exploratory',
+        'refactoring',
+        'retro',
+        'performance-tuning',
+        'tokenomics',
+        'implementation',
+        'monitor',
+        'dependency-update',
+      ]),
+    )
+    expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
+      new Set(['proposal', 'discovery', 'implementation', 'dependency-update', 'monitor']),
+    )
+  })
+
+  it('supports partial overrides, preserves omitted defaults, and rejects invalid recurrence, cap, and tokenomics-specific keys', () => {
+    const enabled = config(JSON.stringify({ jobs: [{ id: 'tokenomics', enabled: true, cap: 2 }] }))
+    expect(enabled.jobs.find((job) => job.id === 'tokenomics')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-tokenomics',
+      enabled: true,
+      cap: 2,
+      rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+    })
+    expect(enabled.jobs.find((job) => job.id === 'performance-tuning')).toMatchObject({
+      enabled: false,
+      rrule: 'DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY',
+    })
+    expect(enabled.jobs.find((job) => job.id === 'monitor')).toMatchObject({
+      kind: 'monitor',
+      enabled: true,
+    })
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'tokenomics', rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=HOURLY' }],
+        }),
+      ),
+    ).toThrow(/"jobs\.tokenomics\.rrule"/u)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'tokenomics', rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY;COUNT=2' }],
+        }),
+      ),
+    ).toThrow(/"jobs\.tokenomics\.rrule"/u)
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'tokenomics', cap: 0 }] }))).toThrow(
+      /jobs\.tokenomics\.cap/u,
+    )
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'tokenomics', cap: 101 }] }))).toThrow(
+      /jobs\.tokenomics\.cap/u,
+    )
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'tokenomics', tariff: {} }] }))).toThrow(
+      /unknown key "jobs\[0\]\.tariff"/u,
+    )
+    expect(() => config(JSON.stringify({ labels: { tokenomics: 'tokenomics' } }))).toThrow(
+      /unknown key "labels\.tokenomics"/u,
+    )
+    expect(() => config(JSON.stringify({ tariffs: [] }))).toThrow(/unknown key "tariffs"/u)
+  })
+})

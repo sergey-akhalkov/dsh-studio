@@ -2243,6 +2243,37 @@ describe('issue publisher', () => {
   })
 })
 
+describe('publisher tokenomics durability checks', () => {
+  it('keeps a comment intent pending when the read-back shows its marker only under a mismatched author', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Synthetic tokenomics finding'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const issue = github.seed({
+      title,
+      body: `Synthetic public body.\n\n${issueMarker('exploratory', fingerprint)}`,
+    })
+    issue.comments.push({
+      author: { login: 'different-author', is_bot: false },
+      body: `Synthetic occurrence.\n\n${commentMarker('exploratory', fingerprint, 'window-2')}`,
+    })
+    github.hideAppComments = true
+    await expect(
+      publishDraft(
+        input(root, github, config, {
+          title,
+          occurrence: 'window-2',
+          body: 'Synthetic fresh occurrence.',
+        }),
+      ),
+    ).rejects.toThrow(/could not be read back/u)
+    expect(
+      (await readPublication(root, 'exploratory'))?.pendingEvents?.map((entry) => entry.occurrence),
+    ).toEqual(['window-2'])
+    // Replaying the same occurrence attempts reconciliation, never recording an unconfirmed publication.
+    expect((await readPublication(root, 'exploratory'))?.findings[fingerprint]).toBeUndefined()
+  })
+})
+
 describe('stage reports, routing marker, and label transitions', () => {
   it('writes the bounded Host sessionId marker preserving owner text and unrelated markers', async () => {
     const { root, github } = await setup()

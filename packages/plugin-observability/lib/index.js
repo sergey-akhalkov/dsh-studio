@@ -1,7 +1,7 @@
 import { isRange, RANGES, rangeWindow } from './aggregate.js';
 import { SessionCache } from './cache.js';
 import { parseConfig } from './config.js';
-import { collectProjectEvidence, PROJECT_EVIDENCE_SERVICE, } from './evidence.js';
+import { collectProjectEvidence, collectProjectUsageEvidence, PROJECT_EVIDENCE_SERVICE, } from './evidence.js';
 import { FULL_WINDOW } from './metrics.js';
 import { installedPlugins } from './plugins.js';
 import { readBaseline, readSessions, readSessionTitles, } from './reader.js';
@@ -228,6 +228,16 @@ export function apply(ctx, rawConfig) {
             from: query.from,
             to: query.to,
             ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+            idleGapMinutes: config.idleGapMinutes,
+        }),
+        collectProjectUsageEvidence: (query) => collectProjectUsageEvidence({
+            query: sessionQuery,
+            root: query.root,
+            from: query.from,
+            to: query.to,
+            ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+            ...(query.include === undefined ? {} : { include: query.include }),
+            ...(query.kind === undefined ? {} : { kind: query.kind }),
             idleGapMinutes: config.idleGapMinutes,
         }),
     };

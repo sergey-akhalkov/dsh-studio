@@ -1,8 +1,14 @@
 import type { SessionCache } from './cache.js';
 import type { EpisodeOutcome } from './episodes.js';
+import type { ProjectUsageResult } from './evidence-types.js';
 import type { UsageCoverage, Window } from './metrics.js';
 import { type SessionQueryService } from './reader.js';
 import { type ArgumentFieldMap } from './records.js';
+export { activeIntervals, checkpointEvidence, outcomeOf } from './episodes.js';
+export * from './evidence-types.js';
+export { evaluateHypotheses, metricValue, parseHypotheses } from './hypotheses.js';
+export { distribution, episodeWork, percentile, usageCoverage } from './metrics.js';
+export { scorecards, toolBin, weekStart } from './scorecards.js';
 /** The fixed observation windows of the performance investigation. */
 export declare const EVIDENCE_WINDOWS: readonly ["current", "previous", "recent", "historical"];
 /** One fixed observation window selector. */
@@ -114,3 +120,15 @@ export interface ProjectEvidenceOptions {
 }
 /** Collect one project window through the existing reader and episode calculations. */
 export declare function collectProjectEvidence(options: ProjectEvidenceOptions): Promise<ProjectEvidenceResult>;
+/** Options for the neutral presence-aware usage collector. */
+export interface ProjectUsageOptions extends Omit<ProjectEvidenceOptions, 'exclude'> {
+    readonly include?: readonly string[];
+    readonly exclude?: readonly string[];
+    readonly kind?: 'workload' | 'research';
+}
+/**
+ * Collect presence-aware usage, route, attempt, episode, and coverage evidence
+ * for one explicitly bounded project population. The reader, episode ownership,
+ * and metrics are shared with the public report; nothing is written.
+ */
+export declare function collectProjectUsageEvidence(options: ProjectUsageOptions): Promise<ProjectUsageResult>;

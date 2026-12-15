@@ -30,10 +30,12 @@ started with.
 | `backlog_publish`   | Sanitize and publish one finding as an app-authored issue, or comment on the canonical one.   |
 | `performance_evidence` | Read-only bounded evidence bundle for one derived performance observation window.          |
 | `performance_window` | `claim`, `freeze`, `complete`, `recover`, or `read` the private performance window journal.  |
+| `tokenomics_evidence` | Read-only bounded cost evidence bundle for one tokenomics observation window.                |
+| `tokenomics_window` | `claim`, `freeze`, `complete`, `recover`, or `read` the private tokenomics window journal.   |
 
 The job skills are `backlog-proposal`, `backlog-exploratory`, `backlog-refactoring`,
-`backlog-performance-tuning`, and `backlog-retro`; the implementation and monitor jobs ship their
-own skills.
+`backlog-performance-tuning`, `backlog-tokenomics`, and `backlog-retro`; the implementation and
+monitor jobs ship their own skills.
 
 ## Activation
 
@@ -81,6 +83,31 @@ variants with a rename, refuses case-insensitive conflicts with `labels.approval
 `labels.propose`, or `labels.apply`, and the publisher refuses drafts carrying owner labels before any
 token call. To stop safely, disable the job and run `sync`: its task is removed while existing issues,
 publication records, and window history are preserved.
+
+The `tokenomics` discovery job also ships **disabled by default** with skill `backlog-tokenomics`,
+the daily 04:00 UTC rule (`DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY`) and cap `1`. The
+`dsh-studio-backlog` row stays disabled while issue #55 remains in force; the job is independent of
+`performance-tuning`, and either job remains available when the other is disabled. Enabling
+`tokenomics` requires the owner-provisioned exact lower-case `tokenomics` label, the
+`backlog-tokenomics` and `openspec-explore` skills, the `tokenomics_evidence`, `tokenomics_window`,
+and `backlog_publish` tools, and the observability evidence service. The approval and other owner
+labels must not equal `tokenomics` case-insensitively; preflight stops with the registry
+configuration as the remedy, and the automation never creates the label automatically or
+substitutes the generic automation label. Missing `.dsh/tokenomics.json` is permitted and leaves
+resource analysis available. Bootstrap creates exactly one `Backlog: tokenomics` task with a
+fresh-session target in the automation checkout and the bound main-project context; repeated
+bootstrap is idempotent and sync updates or removes only its owned task while preserving unrelated
+schedules, persistent issue tasks, and publication records. Private state lives under
+`.dsh/backlog/tokenomics/` and `.dsh/backlog/publications/tokenomics.json` in the automation
+checkout, never in the main checkout. One finding is permitted per fixed UTC observation window,
+independently of a cap above one; a published, quiet, or withheld window is terminal. An uncertain
+GitHub result stays `pending` and replays the same frozen intent; a definitive pre-send sanitizer
+or commercial disclosure refusal becomes `withheld` and frees only the next daily occurrence.
+Recovery resumes a claimed or pending occurrence, treats multiple unmatched missed recurrences as
+ambiguous with a remedy, and never reconsiders a terminal occurrence. Rollback is to disable the
+job and run sync, preserving historical issues, private window records, unresolved publication
+intents, and owner-managed tariffs; package downgrade follows the setup rollback procedure and
+never modifies provider billing.
 
 ## The registry
 
@@ -172,3 +199,11 @@ label.
 
 The public write scope is the app-authored issues, comments, labels, and the automation pull
 requests; everything else stays private in the run report.
+
+For `tokenomics`, `backlog_publish` accepts only a title, body, label set, occurrence, run
+identity, and operation matching one pending frozen `tokenomics_window` intent; a quiet, published,
+or withheld window refuses further publication. The tokenomics commercial disclosure check runs
+before the publisher sanitizer: public findings use disclosure-safe resource or relative values and
+never expose tariffs, subscription amounts, billing records, private identifiers, absolute machine
+paths, session content, secrets, hidden markers, or reconstructible commercial combinations.
+Rejected drafts stay private and are never retried or replaced for that occurrence.

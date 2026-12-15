@@ -1,0 +1,1097 @@
+import { statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { samePath } from './checkout.js'
+import type { BacklogConfig } from './config.js'
+import {
+  derivePublicationWindow,
+  publicationRecurrenceOf,
+  publicationWindowBounds,
+} from './publication-window.js'
+import { backlogTaskMarker, registryIdOf } from './schedule.js'
+import { accountModes, type BilledCharge, estimateComponentCost } from './tokenomics-accounting.js'
+import {
+  type MeasurementGap,
+  TOKENOMICS_JOB,
+  TOKENOMICS_POLICY,
+  TOKENOMICS_WINDOW_LABELS,
+  type TokenomicsCandidate,
+  type TokenomicsWindowLabel,
+  type TokenomicsWindowRecord,
+  type UsageComponents,
+} from './tokenomics-contract.js'
+import {
+  loadTokenomicsConfig,
+  resolveTariff,
+  type TariffEntry,
+  type TokenomicsConfigParse,
+} from './tokenomics-tariffs.js'
+
+/**
+ * The bounded read-only tokenomics evidence boundary. Authorization, the bound
+ * main project, and the derived scheduled window are validated before any
+ * project or tariff read; the response contains aggregates only.
+ */
+
+type ObservedNumber =
+  | { readonly status: 'absent' }
+  | { readonly status: 'invalid'; readonly reason: string }
+  | { readonly status: 'value'; readonly value: number }
+
+export interface UsageTotalShape {
+  readonly inputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+  readonly messages: number
+  readonly messagesWithUsage: number
+  readonly completeMessages: number
+}
+
+export interface RouteUsageShape {
+  readonly provider?: string
+  readonly model?: string
+  readonly resolved: boolean
+  readonly usage: UsageTotalShape
+  readonly attempts: number
+}
+
+export interface EpisodeShape {
+  readonly id: string
+  readonly sessionId: string
+  readonly start: number
+  readonly end: number
+  readonly durationMs: number
+  readonly activeMs: number
+  readonly steps: number
+  readonly toolCalls: number
+  readonly outcome: string
+  readonly verified: boolean
+  readonly verifiedResult: boolean
+  readonly finalOutcome?: string
+  readonly finalVerifiedResult?: boolean
+  readonly checkpoints: readonly {
+    readonly at: number
+    readonly outcome: string
+    readonly verifiedCount: number
+  }[]
+  readonly humanMessages: number
+  readonly failures: number
+  readonly children: readonly string[]
+  readonly usage: UsageTotalShape
+}
+
+export interface ProjectUsageEvidenceShape {
+  readonly root: string
+  readonly window: { readonly from: number; readonly to: number }
+  readonly sessions: number
+  readonly excluded: number
+  readonly unlinkedChildren: number
+  readonly episodes: readonly EpisodeShape[]
+  readonly omittedEpisodes: number
+  readonly usage: {
+    readonly attributed: UsageTotalShape
+    readonly own: UsageTotalShape
+    readonly children: UsageTotalShape
+    readonly outsideEpisodes: UsageTotalShape
+    readonly unlinked: UsageTotalShape
+    readonly attempts: {
+      readonly attributed: UsageTotalShape
+      readonly unresolved: UsageTotalShape
+      readonly independentDeltas: number
+      readonly cumulativeSnapshots: number
+      readonly alreadyRepresented: number
+      readonly ambiguous: number
+    }
+  }
+  readonly routes: readonly RouteUsageShape[]
+  readonly attempts: readonly {
+    readonly id: string
+    readonly sessionId: string
+    readonly seq: number
+    readonly time: number
+    readonly kind: string
+    readonly usage?: unknown
+  }[]
+  readonly unlinked: readonly {
+    readonly sessionId: string
+    readonly parentSession: string
+    readonly usage: UsageTotalShape
+    readonly attempts: readonly unknown[]
+  }[]
+  readonly outsideEpisodes: readonly {
+    readonly sessionId: string
+    readonly usage: UsageTotalShape
+  }[]
+  readonly coverage: {
+    readonly steps: number
+    readonly stepsWithUsage: number
+    readonly messages: number
+    readonly messagesWithUsage: number
+    readonly stepCoverage: number
+    readonly messageCoverage: number
+    readonly componentCoverage: number
+    readonly routeCoverage: number
+    readonly attemptCoverage: number
+    readonly outcomeCoverage: number
+    readonly coverage: number
+  }
+}
+
+export interface ProjectUsageQueryShape {
+  readonly root: string
+  readonly from: number
+  readonly to: number
+  readonly exclude?: readonly string[]
+  readonly include?: readonly string[]
+  readonly kind?: 'workload' | 'research'
+}
+
+export type ProjectUsageResultShape =
+  | { readonly ok: true; readonly evidence: ProjectUsageEvidenceShape }
+  | {
+      readonly ok: false
+      readonly reason: string
+      readonly remedy: string
+    }
+
+export interface TokenomicsEvidenceSource {
+  collectProjectUsageEvidence(query: ProjectUsageQueryShape): Promise<ProjectUsageResultShape>
+}
+
+export interface TokenomicsEvidenceRequest {
+  readonly window?: string
+  readonly root?: string
+  readonly exclude?: readonly string[]
+}
+
+export interface TokenomicsEvidenceDeps {
+  readonly boundRoot: string
+  readonly automationCheckout: string
+  readonly config: BacklogConfig
+  readonly callerPrompt: string
+  readonly callerSessionId?: string
+  readonly now: number
+  readonly runStart?: number
+  readonly source?: TokenomicsEvidenceSource
+  readonly loadRecords?: () => Promise<readonly TokenomicsWindowRecord[]>
+  readonly records?: readonly TokenomicsWindowRecord[]
+  readonly loadTariffs?: (root: string) => Promise<TokenomicsConfigParse>
+  readonly researchSessions?: readonly string[]
+  readonly loadResearchSessions?: () => Promise<readonly string[]>
+  readonly billedCharges?: readonly BilledCharge[]
+  readonly candidates?: readonly TokenomicsCandidate[]
+  readonly maxBytes?: number
+  readonly isDirectory?: (path: string) => boolean
+}
+
+export type TokenomicsEvidenceFailure = {
+  readonly ok: false
+  readonly reason: string
+  readonly remedy: string
+}
+
+export type TokenomicsEvidenceResult =
+  | ({ readonly ok: true } & Record<string, unknown>)
+  | TokenomicsEvidenceFailure
+
+function failure(reason: string, remedy: string): TokenomicsEvidenceFailure {
+  return { ok: false, reason, remedy }
+}
+
+function isWindowLabel(value: string): value is TokenomicsWindowLabel {
+  return (TOKENOMICS_WINDOW_LABELS as readonly string[]).includes(value)
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function zeroUsage(): UsageTotalShape {
+  return {
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    messages: 0,
+    messagesWithUsage: 0,
+    completeMessages: 0,
+  }
+}
+
+export function renderTokenomicsEvidence(value: unknown): string {
+  return JSON.stringify(value)
+}
+
+function bytes(value: unknown): number {
+  return Buffer.byteLength(renderTokenomicsEvidence(value), 'utf8')
+}
+
+function emptyCounter() {
+  return {
+    completed: 0,
+    verified: 0,
+    verifiedResult: 0,
+    unverifiedCompleted: 0,
+    failed: 0,
+    cut: 0,
+    blocked: 0,
+    other: 0,
+    open: 0,
+    total: 0,
+  }
+}
+
+function outcomeSummary(evidence: ProjectUsageEvidenceShape) {
+  const counts = emptyCounter()
+  for (const episode of evidence.episodes) {
+    counts.total += 1
+    switch (episode.outcome) {
+      case 'completed':
+        counts.completed += 1
+        if (episode.verifiedResult) counts.verifiedResult += 1
+        else counts.unverifiedCompleted += 1
+        if (episode.verified) counts.verified += 1
+        break
+      case 'failed':
+        counts.failed += 1
+        break
+      case 'cut':
+        counts.cut += 1
+        break
+      case 'blocked':
+        counts.blocked += 1
+        break
+      case 'open':
+        counts.open += 1
+        break
+      default:
+        counts.other += 1
+        break
+    }
+  }
+  const metric = (values: readonly number[]) => {
+    if (values.length === 0) return { n: 0 }
+    const sorted = [...values].sort((left, right) => left - right)
+    const at = (fraction: number): number =>
+      sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1))] ?? 0
+    return { n: values.length, p50: at(0.5), p90: at(0.9), p95: at(0.95) }
+  }
+  return {
+    ...counts,
+    percentiles: {
+      activeMinutes: metric(evidence.episodes.map((episode) => episode.activeMs / 60_000)),
+      durationMinutes: metric(evidence.episodes.map((episode) => episode.durationMs / 60_000)),
+      tokensPerEpisode: metric(
+        evidence.episodes.map(
+          (episode) =>
+            episode.usage.inputTokens +
+            episode.usage.cacheReadTokens +
+            episode.usage.cacheWriteTokens +
+            episode.usage.outputTokens,
+        ),
+      ),
+    },
+  }
+}
+
+function usageComponentsFromTotals(usage: UsageTotalShape): UsageComponents {
+  const observed = (value: number): ObservedNumber =>
+    usage.completeMessages === usage.messages && usage.messages > 0
+      ? { status: 'value', value }
+      : { status: 'absent' }
+  return {
+    inputTokens: observed(usage.inputTokens),
+    cacheReadTokens: observed(usage.cacheReadTokens),
+    cacheWriteTokens: observed(usage.cacheWriteTokens),
+    outputTokens: observed(usage.outputTokens),
+  }
+}
+
+function costSummary(input: {
+  readonly evidence: ProjectUsageEvidenceShape
+  readonly entries: readonly TariffEntry[]
+  readonly at: number
+  readonly billed?: readonly BilledCharge[]
+}) {
+  const { evidence, entries, at } = input
+  const estimated: {
+    readonly amount?: number
+    readonly currency?: string
+    readonly population?: string
+    readonly complete?: boolean
+    readonly reason?: string
+  }[] = []
+  const resource = []
+  const routeCoverage: {
+    readonly provider?: string
+    readonly model?: string
+    readonly status: string
+    readonly coverage: number
+  }[] = []
+  for (const route of evidence.routes) {
+    const usage = route.usage
+    const components = usageComponentsFromTotals(usage)
+    const provider = route.provider
+    const model = route.model
+    if (provider === undefined || model === undefined) {
+      estimated.push({
+        population: `${provider ?? 'unknown'}/${model ?? 'unknown'}`,
+        complete: false,
+        reason: 'execution route is absent or unresolved',
+      })
+      routeCoverage.push({
+        ...(provider === undefined ? {} : { provider }),
+        ...(model === undefined ? {} : { model }),
+        status: 'unknown-route',
+        coverage: 0,
+      })
+      continue
+    }
+    const resolved = resolveTariff(entries, { provider, model }, at)
+    if (!resolved.ok) {
+      estimated.push({
+        population: `${provider}/${model}`,
+        complete: false,
+        reason:
+          resolved.reason === 'ambiguous'
+            ? 'overlapping or ambiguous tariff interval'
+            : resolved.reason === 'invalid'
+              ? 'invalid tariff interval'
+              : 'no applicable owner tariff',
+      })
+      routeCoverage.push({ provider, model, status: resolved.reason, coverage: 0 })
+      continue
+    }
+    const cost = estimateComponentCost(components, resolved.tariff)
+    if (!cost.ok) {
+      estimated.push({
+        population: `${provider}/${model}`,
+        complete: false,
+        reason: cost.reason,
+      })
+      routeCoverage.push({ provider, model, status: 'incomplete-usage-or-price', coverage: 0 })
+      continue
+    }
+    estimated.push({
+      amount: cost.cost,
+      currency: resolved.tariff.currency ?? '',
+      population: `${provider}/${model}`,
+      complete: true,
+    })
+    routeCoverage.push({
+      provider,
+      model,
+      status: 'estimated',
+      coverage: usage.completeMessages === usage.messages ? 1 : 0,
+    })
+  }
+  const resourceUnit = 'tokens'
+  resource.push({
+    amount:
+      evidence.usage.attributed.inputTokens +
+      evidence.usage.attributed.cacheReadTokens +
+      evidence.usage.attributed.cacheWriteTokens +
+      evidence.usage.attributed.outputTokens,
+    unit: resourceUnit,
+    population: 'workload',
+    kind: 'tokens' as const,
+  })
+  const accounted = accountModes({
+    ...(input.billed === undefined ? {} : { billed: input.billed }),
+    estimated,
+    resource,
+  })
+  const tariffCoverage =
+    evidence.routes.length === 0
+      ? 0
+      : routeCoverage.filter((entry) => entry.status === 'estimated').length /
+        evidence.routes.length
+  return {
+    summary: {
+      mode: accounted.mode,
+      totals: accounted.totals,
+      entries: accounted.entries,
+      unknown: accounted.unknown,
+      compatible: accounted.compatible,
+      tariffCoverage,
+      resource: {
+        unit: resourceUnit,
+        attributedTokens: resource[0]?.amount ?? 0,
+        components: evidence.usage.attributed,
+      },
+      billingCoverage: (input.billed ?? []).length > 0 ? 1 : 0,
+      routeCoverage,
+    },
+  }
+}
+
+function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsCandidate[] {
+  const candidates: TokenomicsCandidate[] = []
+  const unlinkedTokens =
+    evidence.usage.unlinked.inputTokens +
+    evidence.usage.unlinked.cacheReadTokens +
+    evidence.usage.unlinked.cacheWriteTokens +
+    evidence.usage.unlinked.outputTokens
+  if (evidence.unlinkedChildren > 0 && unlinkedTokens > 0) {
+    const gap: MeasurementGap = {
+      id: 'measurement:child-attribution',
+      component: 'Observability',
+      missingMeasurement: 'originating task ownership for unlinked child sessions',
+      blockedDecision:
+        'decide whether unlinked child consumption is recoverable without inventing ownership',
+      observedExposure: unlinkedTokens,
+      unit: 'tokens',
+      coverage: evidence.coverage.routeCoverage,
+      checkedSources: ['sessions', 'parent links', 'episode boundaries', 'workflow evidence'],
+      acceptance: [
+        'attribute child work across an idle gap and a resumed execution',
+        'attribute parallel children independently and exclude inherited prefixes',
+        'reconcile consumption across adjacent windows exactly once',
+        'report unresolved work without invented ownership',
+      ],
+      savings: 'unknown',
+    }
+    candidates.push({
+      id: 'measurement:child-attribution',
+      type: 'measurement-gap',
+      component: 'Observability',
+      mechanism: gap.missingMeasurement,
+      missingMeasurement: gap.missingMeasurement,
+      mode: 'resource',
+      unit: 'tokens',
+      claim: 'direct',
+      occurrences: evidence.unlinkedChildren,
+      independentSamples: evidence.unlinkedChildren,
+      currentExposure: unlinkedTokens,
+      observedCost: unlinkedTokens,
+      coverage: evidence.coverage.routeCoverage,
+      guardrails: [],
+      gap,
+      acceptance: gap.acceptance,
+      refs: ['sessions:unlinked'],
+    })
+  }
+  if (evidence.usage.attempts.ambiguous > 0) {
+    const unresolved = evidence.usage.attempts.unresolved
+    const tokens =
+      unresolved.inputTokens +
+      unresolved.cacheReadTokens +
+      unresolved.cacheWriteTokens +
+      unresolved.outputTokens
+    if (tokens > 0) {
+      const gap: MeasurementGap = {
+        id: 'measurement:attempt-attribution',
+        component: 'Observability',
+        missingMeasurement: 'producer semantics for assistant/attempt stream usage',
+        blockedDecision:
+          'decide whether ambiguous attempt usage is independent, cumulative, or already represented',
+        observedExposure: tokens,
+        unit: 'tokens',
+        coverage: evidence.coverage.attemptCoverage,
+        checkedSources: ['sessions', 'assistant/attempt', 'committed assistant messages'],
+        acceptance: [
+          'identify delta, cumulative, or represented ownership for each attempt usage chunk',
+          'count each independently attributable attempt once across adjacent windows',
+          'retain ambiguous consumption separately from authoritative totals',
+        ],
+        savings: 'unknown',
+      }
+      candidates.push({
+        id: 'measurement:attempt-attribution',
+        type: 'measurement-gap',
+        component: 'Observability',
+        mechanism: gap.missingMeasurement,
+        missingMeasurement: gap.missingMeasurement,
+        mode: 'resource',
+        unit: 'tokens',
+        claim: 'direct',
+        occurrences: evidence.usage.attempts.ambiguous,
+        independentSamples: evidence.usage.attempts.ambiguous,
+        currentExposure: tokens,
+        observedCost: tokens,
+        coverage: evidence.coverage.attemptCoverage,
+        guardrails: [],
+        gap,
+        acceptance: gap.acceptance,
+        refs: ['sessions:attempts'],
+      })
+    }
+  }
+  return candidates
+}
+
+/** Collect the bounded tokenomics evidence bundle for one authorized scheduled window. */
+export async function collectTokenomicsEvidence(
+  request: TokenomicsEvidenceRequest,
+  deps: TokenomicsEvidenceDeps,
+): Promise<TokenomicsEvidenceResult> {
+  const label = request.window ?? 'current'
+  if (!isWindowLabel(label)) {
+    return failure(
+      'unsupported-window',
+      `Use one of the window selectors: ${TOKENOMICS_WINDOW_LABELS.join(', ')}`,
+    )
+  }
+  const providedRoot = request.root
+  if (providedRoot !== undefined && !isAbsolute(providedRoot)) {
+    return failure('root', 'Pass the absolute path of the bound main project as "root"')
+  }
+  const root = providedRoot === undefined ? deps.boundRoot : providedRoot
+  if (!samePath(root, deps.boundRoot)) {
+    return failure(
+      'unrelated-root',
+      'Use the main project bound to the tokenomics job; another checkout is not its evidence source',
+    )
+  }
+  if (!(deps.isDirectory ?? isDirectory)(root)) {
+    return failure('unreadable-root', 'Restore the bound main project checkout and retry')
+  }
+  const expectedMarker = backlogTaskMarker(
+    TOKENOMICS_JOB,
+    deps.automationCheckout,
+    registryIdOf(deps.boundRoot),
+  )
+  if (!deps.callerPrompt.includes(expectedMarker)) {
+    return failure(
+      'caller',
+      'Run this tool from the scheduled tokenomics session in its automation checkout; an unbound session reads no project evidence',
+    )
+  }
+  const job = deps.config.jobs.find((entry) => entry.id === TOKENOMICS_JOB)
+  if (job === undefined || !job.enabled) {
+    return failure(
+      'disabled',
+      `Enable the "${TOKENOMICS_JOB}" job in .dsh/backlog.json and run backlog_admin action "bootstrap"`,
+    )
+  }
+  const recurrence = publicationRecurrenceOf(job.rrule)
+  if (recurrence === undefined) {
+    return failure('recurrence', 'Use a daily UTC recurrence rule for the tokenomics job')
+  }
+  if (deps.source === undefined) {
+    return failure(
+      'required-source',
+      'Enable the observability row so its read-only evidence service is mounted, then retry',
+    )
+  }
+  let records: readonly TokenomicsWindowRecord[]
+  try {
+    records = deps.loadRecords ? await deps.loadRecords() : (deps.records ?? [])
+  } catch {
+    return failure(
+      'window-journal',
+      'The tokenomics window journal could not be read; inspect .dsh/backlog/tokenomics/ and retry',
+    )
+  }
+  const derivation = derivePublicationWindow({
+    runStart: deps.runStart ?? deps.now,
+    recurrence,
+    records,
+    jobName: TOKENOMICS_JOB,
+  })
+  if (derivation.status === 'ambiguous' || derivation.status === 'not-due') {
+    return failure(
+      `window-${derivation.status}`,
+      derivation.remedy ?? 'Reconcile the tokenomics recurrence journal and retry',
+    )
+  }
+  const bounds = publicationWindowBounds(derivation.instant, label)
+  const windowDays = (bounds.to - bounds.from) / 24 / 60 / 60_000
+  let researchSessions: readonly string[]
+  try {
+    researchSessions = deps.loadResearchSessions
+      ? await deps.loadResearchSessions()
+      : (deps.researchSessions ??
+        records
+          .filter((record) => record.instant === derivation.instant)
+          .flatMap((record) => [
+            ...(record.researchSessions ?? []),
+            ...(record.owner?.sessionId === undefined ? [] : [record.owner.sessionId]),
+          ]))
+  } catch {
+    return failure(
+      'research-exclusions',
+      'The research session binding could not be read; restore the read-only window journal and retry',
+    )
+  }
+  const exclude = [
+    ...new Set([
+      ...(request.exclude ?? []),
+      ...researchSessions,
+      ...(deps.callerSessionId === undefined ? [] : [deps.callerSessionId]),
+    ]),
+  ]
+  let workload: ProjectUsageResultShape
+  try {
+    workload = await deps.source.collectProjectUsageEvidence({
+      root: deps.boundRoot,
+      from: bounds.from,
+      to: bounds.to,
+      exclude,
+      kind: 'workload',
+    })
+  } catch (error) {
+    return failure(
+      'required-source',
+      `The observability evidence source failed (${error instanceof Error ? error.message : String(error)}); restore it and retry`,
+    )
+  }
+  if (!workload.ok) {
+    return failure(
+      'required-source',
+      workload.remedy || 'Restore the required project-scoped evidence source and retry',
+    )
+  }
+  const evidence = workload.evidence
+  const researchIds = [
+    ...new Set([
+      ...researchSessions,
+      ...(deps.callerSessionId === undefined ? [] : [deps.callerSessionId]),
+    ]),
+  ]
+  let researchEvidence: ProjectUsageEvidenceShape | undefined
+  let researchFailure: string | undefined
+  if (researchIds.length > 0) {
+    try {
+      const result = await deps.source.collectProjectUsageEvidence({
+        root: deps.boundRoot,
+        from: bounds.from,
+        to: Math.max(deps.now, bounds.to),
+        include: researchIds,
+        kind: 'research',
+      })
+      if (result.ok) researchEvidence = result.evidence
+      else researchFailure = result.reason
+    } catch {
+      researchFailure = 'research evidence could not be collected'
+    }
+  }
+  let tariffs: TokenomicsConfigParse
+  try {
+    tariffs = deps.loadTariffs
+      ? await deps.loadTariffs(deps.boundRoot)
+      : await loadTokenomicsConfig(deps.boundRoot)
+  } catch {
+    tariffs = {
+      ok: false,
+      present: true,
+      entries: [],
+      diagnostics: [{ path: 'tariffs', message: 'tokenomics configuration could not be read' }],
+    }
+  }
+  const missing: { readonly area: string; readonly reason: string }[] = []
+  const sources = [
+    {
+      name: 'sessions',
+      status: 'read',
+      provenance: 'observabilityEvidence.collectProjectUsageEvidence',
+      observations: evidence.sessions,
+    },
+    {
+      name: 'tariffs',
+      status: !tariffs.present ? 'missing' : tariffs.ok ? 'read' : 'invalid',
+      provenance: '.dsh/tokenomics.json',
+      observations: tariffs.entries.length,
+    },
+  ]
+  for (const diagnostic of tariffs.diagnostics) {
+    missing.push({ area: `tariffs.${diagnostic.path}`, reason: diagnostic.message })
+  }
+  if (!tariffs.present)
+    missing.push({
+      area: 'tariffs',
+      reason:
+        'no owner tariff configuration; resource analysis remains available and monetary expenditure stays unknown',
+    })
+  if (evidence.coverage.componentCoverage < 1)
+    missing.push({
+      area: 'usage.components',
+      reason: 'one or more assistant messages lack complete component usage',
+    })
+  if (evidence.coverage.routeCoverage < 1)
+    missing.push({
+      area: 'usage.routes',
+      reason: 'one or more assistant messages lack a resolved execution route',
+    })
+  if (evidence.usage.attempts.ambiguous > 0)
+    missing.push({
+      area: 'usage.attempts',
+      reason: 'ambiguous attempt usage remains separate from authoritative totals',
+    })
+  if (evidence.unlinkedChildren > 0)
+    missing.push({
+      area: 'attribution.unlinked',
+      reason: 'unlinked child consumption remains separate from result cohorts',
+    })
+  if (deps.callerSessionId !== undefined && researchIds.length > 0) {
+    missing.push({
+      area: 'research',
+      reason:
+        'investigation activity is accounted separately with its own cutoff and partial coverage',
+    })
+  }
+  if (researchFailure !== undefined) missing.push({ area: 'research', reason: researchFailure })
+  const cost = costSummary({
+    evidence,
+    entries: tariffs.entries,
+    at: bounds.to - 1,
+    ...(deps.billedCharges === undefined ? {} : { billed: deps.billedCharges }),
+  }).summary
+  const outcomes = outcomeSummary(evidence)
+  const minimumVerified = TOKENOMICS_POLICY.directSamples
+  const horizonDays = windowDays
+  const effectivenessApplicable =
+    label === 'recent' || label === 'historical'
+      ? horizonDays >= TOKENOMICS_POLICY.horizonDaysMin &&
+        horizonDays <= TOKENOMICS_POLICY.horizonDaysMax
+      : false
+  const estimatedTotal = cost.totals.find((entry) => entry.mode === 'estimated')
+  const resourceTotal = cost.totals.find(
+    (entry) => entry.mode === 'resource' && entry.unit === 'tokens',
+  )
+  const effectivenessValue =
+    outcomes.verifiedResult >= minimumVerified && effectivenessApplicable
+      ? estimatedTotal !== undefined
+        ? estimatedTotal.amount / outcomes.verifiedResult
+        : resourceTotal !== undefined
+          ? resourceTotal.amount / outcomes.verifiedResult
+          : undefined
+      : undefined
+  const effectiveness = {
+    metric: 'CostPerVerifiedResult',
+    known: effectivenessValue !== undefined,
+    ...(effectivenessValue === undefined ? {} : { value: effectivenessValue }),
+    mode:
+      estimatedTotal !== undefined
+        ? 'estimated'
+        : resourceTotal !== undefined
+          ? 'resource'
+          : 'unknown',
+    unit: estimatedTotal !== undefined ? (estimatedTotal.currency ?? 'currency') : 'tokens',
+    verifiedResults: outcomes.verifiedResult,
+    minimumVerified,
+    horizonDays,
+    windowDays,
+    cutoff: bounds.to,
+    applicable: effectivenessApplicable,
+    reason:
+      effectivenessValue !== undefined
+        ? 'comparable cohort over seven to thirty days with supported verified outcomes'
+        : !effectivenessApplicable
+          ? 'current and previous daily windows are not an effectiveness horizon; use seven- to thirty-day observations'
+          : outcomes.verifiedResult === 0
+            ? 'zero verified results in the cohort; value is unknown without division by zero'
+            : outcomes.verifiedResult < minimumVerified
+              ? 'insufficient verified results for an effectiveness comparison'
+              : 'compatible priced or resource cohort is unavailable',
+  }
+  const guardrails = {
+    comparison: 'current-window-only',
+    checks: [
+      {
+        name: 'verified-completion',
+        status: 'unknown',
+        current:
+          outcomes.completed === 0 ? undefined : outcomes.verifiedResult / outcomes.completed,
+        detail: 'no comparable baseline window in this aggregate response',
+      },
+      {
+        name: 'overall-completion',
+        status: 'unknown',
+        detail: 'no comparable baseline window in this aggregate response',
+      },
+      {
+        name: 'failures-and-cuts',
+        status: outcomes.failed + outcomes.cut > 0 ? 'observed-nonzero' : 'unknown',
+        current: outcomes.failed + outcomes.cut,
+      },
+      {
+        name: 'active-time-p50',
+        status: 'unknown',
+        detail:
+          'active-time distributions are available from observability but no matched comparison is embedded',
+      },
+      { name: 'active-time-p90', status: 'unknown' },
+      {
+        name: 'verification',
+        status: 'unknown',
+        detail: 'checkpoints are verified at cutoff only for verifiedResult classification',
+      },
+      {
+        name: 'owner-autonomy',
+        status: 'unknown',
+        detail: 'no matched autonomy comparison in this bounded bundle',
+      },
+      {
+        name: 'process-effort',
+        status: 'unknown',
+        detail: 'no matched process-effort comparison in this bounded bundle',
+      },
+      {
+        name: 'cost-per-verified-result',
+        status: effectiveness.known ? 'available-current-window' : 'unknown',
+        current: effectivenessValue,
+      },
+    ],
+    outcome: outcomes,
+  }
+  const candidates = [...measurementCandidates(evidence), ...(deps.candidates ?? [])]
+  const researchCost =
+    researchEvidence === undefined
+      ? undefined
+      : costSummary({ evidence: researchEvidence, entries: tariffs.entries, at: deps.now - 1 })
+          .summary
+  const research = {
+    available: researchEvidence !== undefined,
+    usage: researchEvidence?.usage.attributed ?? zeroUsage(),
+    routes: researchEvidence?.routes ?? [],
+    coverage: researchEvidence?.coverage ?? {
+      coverage: 0,
+      routeCoverage: 0,
+      componentCoverage: 0,
+      attemptCoverage: 0,
+    },
+    cutoff: deps.now,
+    partial: true,
+    sessions: researchEvidence?.sessions ?? 0,
+    cost:
+      researchCost === undefined
+        ? undefined
+        : { mode: researchCost.mode, totals: researchCost.totals, unknown: researchCost.unknown },
+    ...(researchFailure === undefined ? {} : { limitation: researchFailure }),
+    netSaving: 'unknown',
+  }
+  const responseWithoutCandidates = {
+    ok: true as const,
+    window: { from: bounds.from, to: bounds.to, label },
+    occurrence: { instant: derivation.instant, status: derivation.status },
+    mode: cost.mode === 'unknown' ? 'resource' : cost.mode,
+    sources,
+    coverage: {
+      ...evidence.coverage,
+      tariffCoverage: cost.tariffCoverage,
+      attributionCoverage: evidence.unlinkedChildren === 0 ? 1 : 0,
+      outcomeCoverage: evidence.coverage.outcomeCoverage,
+      comparisonCoverage: effectivenessApplicable ? 1 : 0,
+    },
+    usage: {
+      components: evidence.usage.attributed,
+      attributed: evidence.usage.attributed,
+      own: evidence.usage.own,
+      children: evidence.usage.children,
+      outsideEpisodes: evidence.usage.outsideEpisodes,
+      unlinked: evidence.usage.unlinked,
+      attempts: evidence.usage.attempts,
+      byRoute: evidence.routes,
+      routes: evidence.routes,
+    },
+    cost,
+    outcomes,
+    effectiveness,
+    guardrails,
+    candidates: [] as readonly TokenomicsCandidate[],
+    research,
+    missing,
+    omitted: { candidates: 0, episodes: evidence.omittedEpisodes },
+  }
+  const maxBytes = deps.maxBytes ?? 64 * 1024
+  let kept: TokenomicsCandidate[] = []
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index]
+    if (candidate === undefined) continue
+    const trial = [...kept, candidate]
+    const trialResponse = {
+      ...responseWithoutCandidates,
+      candidates: trial,
+      omitted: { candidates: candidates.length - trial.length, episodes: evidence.omittedEpisodes },
+    }
+    if (bytes(trialResponse) <= maxBytes) kept = trial
+    else break
+  }
+  let result: TokenomicsEvidenceResult = {
+    ...responseWithoutCandidates,
+    candidates: kept,
+    omitted: { candidates: candidates.length - kept.length, episodes: evidence.omittedEpisodes },
+  }
+  if (bytes(result) > maxBytes) {
+    result = {
+      ...responseWithoutCandidates,
+      sources: sources.map((source) => ({ ...source, provenance: source.provenance.slice(0, 80) })),
+      usage: {
+        ...responseWithoutCandidates.usage,
+        routes: [],
+        byRoute: [],
+      },
+      cost: { ...cost, entries: [], routeCoverage: [] },
+      guardrails: { ...guardrails, checks: [] },
+      candidates: [],
+      research: { ...research, routes: [] },
+      missing: missing
+        .slice(0, 8)
+        .map((entry) => ({ area: entry.area.slice(0, 80), reason: entry.reason.slice(0, 160) })),
+      omitted: { candidates: candidates.length, episodes: evidence.omittedEpisodes },
+    }
+  }
+  if (bytes(result) > maxBytes) {
+    result = {
+      ...responseWithoutCandidates,
+      sources: sources.map((source) => ({ name: source.name, status: source.status })),
+      coverage: {
+        coverage: evidence.coverage.coverage,
+        componentCoverage: evidence.coverage.componentCoverage,
+        routeCoverage: evidence.coverage.routeCoverage,
+        attemptCoverage: evidence.coverage.attemptCoverage,
+        outcomeCoverage: evidence.coverage.outcomeCoverage,
+        tariffCoverage: cost.tariffCoverage,
+      },
+      usage: {
+        components: zeroUsage(),
+        byRoute: [],
+        routes: [],
+        attempts: evidence.usage.attempts,
+      },
+      cost: {
+        mode: cost.mode,
+        totals: [],
+        entries: [],
+        unknown: ['response size cap'],
+        compatible: cost.compatible,
+      },
+      guardrails: { comparison: 'current-window-only', checks: [] },
+      candidates: [],
+      research: {
+        available: false,
+        usage: zeroUsage(),
+        coverage: { coverage: 0 },
+        cutoff: deps.now,
+        partial: true,
+        sessions: 0,
+        netSaving: 'unknown',
+      },
+      missing: [
+        {
+          area: 'response-size',
+          reason: 'full aggregate exceeded the size cap; narrow the window or exclusions',
+        },
+      ],
+      omitted: { candidates: candidates.length, episodes: evidence.omittedEpisodes },
+    }
+  }
+  if (kept.length < candidates.length) {
+    const omittedCount = candidates.length - kept.length
+    result = {
+      ...result,
+      missing: [
+        ...((result.missing as readonly { area: string; reason: string }[]) ?? []),
+        {
+          area: 'candidate-bundle',
+          reason: `${String(omittedCount)} candidate(s) omitted at the response size cap`,
+        },
+      ],
+      coverage: {
+        ...(result.coverage as Record<string, unknown>),
+        candidateCoverage: candidates.length === 0 ? 1 : kept.length / candidates.length,
+      },
+    }
+  }
+  return result
+}
+
+export interface TokenomicsEvidenceSeams {
+  readonly resolveRoot: (exec: ToolRunContext) => string
+  readonly readConfig: (root: string) => BacklogConfig
+  readonly mainRoot: (exec: ToolRunContext) => string | undefined
+  readonly callerPrompt: (exec: ToolRunContext) => string | undefined
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
+  readonly now: () => number
+  readonly runStart?: (exec: ToolRunContext) => number
+  readonly evidenceService?: () => TokenomicsEvidenceSource | undefined
+  readonly readWindows?: (checkoutPath: string) => Promise<readonly TokenomicsWindowRecord[]>
+  readonly loadTariffs?: (root: string) => Promise<TokenomicsConfigParse>
+  readonly candidates?: readonly TokenomicsCandidate[]
+  readonly billedCharges?: readonly BilledCharge[]
+  readonly maxBytes?: number
+  readonly isDirectory?: (path: string) => boolean
+}
+
+const JSON_OUTPUT = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args: unknown, value: unknown) => [
+    { type: 'text' as const, text: renderTokenomicsEvidence(value) },
+  ],
+} satisfies ToolDefinition['output']
+
+export function buildTokenomicsEvidenceTool(seams: TokenomicsEvidenceSeams): ToolDefinition {
+  return {
+    name: 'tokenomics_evidence',
+    description:
+      'Collect the bounded, read-only tokenomics evidence bundle for one observation window of the bound main project. Returns window, mode, sources, coverage, component usage grouped by route, cost uncertainty, outcomes, effectiveness, guardrails, candidates, separate research accounting, missing dimensions, and omitted counts. Refuses callers not bound to the scheduled tokenomics job; never writes, reads no transcript, and exposes no private tariff table.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        window: { type: 'string', enum: [...TOKENOMICS_WINDOW_LABELS] },
+        root: { type: 'string' },
+        exclude: { type: 'array', items: { type: 'string' } },
+      },
+      required: [],
+    },
+    output: JSON_OUTPUT,
+    async execute(args, exec) {
+      const record =
+        typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : {}
+      try {
+        const callerRoot = seams.resolveRoot(exec)
+        const config = seams.readConfig(callerRoot)
+        const boundRoot = seams.mainRoot(exec)
+        if (boundRoot === undefined) {
+          return failure(
+            'unbound-project',
+            'Run backlog_admin action "bootstrap" so the tokenomics job has its bound main project',
+          )
+        }
+        const exclude = Array.isArray(record.exclude)
+          ? record.exclude.filter((value): value is string => typeof value === 'string')
+          : undefined
+        const callerSessionId = seams.callerSessionId?.(exec)
+        return await collectTokenomicsEvidence(
+          {
+            ...(typeof record.window === 'string' ? { window: record.window } : {}),
+            ...(typeof record.root === 'string' ? { root: record.root } : {}),
+            ...(exclude === undefined ? {} : { exclude }),
+          },
+          {
+            boundRoot,
+            automationCheckout: callerRoot,
+            config,
+            callerPrompt: seams.callerPrompt(exec) ?? '',
+            ...(callerSessionId === undefined ? {} : { callerSessionId }),
+            now: seams.now(),
+            ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
+            ...(seams.evidenceService === undefined ? {} : { source: seams.evidenceService() }),
+            ...(seams.readWindows === undefined
+              ? {}
+              : { loadRecords: () => seams.readWindows?.(callerRoot) ?? Promise.resolve([]) }),
+            ...(seams.loadTariffs === undefined ? {} : { loadTariffs: seams.loadTariffs }),
+            ...(seams.candidates === undefined ? {} : { candidates: seams.candidates }),
+            ...(seams.billedCharges === undefined ? {} : { billedCharges: seams.billedCharges }),
+            ...(seams.maxBytes === undefined ? {} : { maxBytes: seams.maxBytes }),
+            ...(seams.isDirectory === undefined ? {} : { isDirectory: seams.isDirectory }),
+          },
+        )
+      } catch {
+        return failure(
+          'host-input',
+          'The tokenomics evidence inputs could not be read; restore the Host configuration and retry',
+        )
+      }
+    },
+  }
+}

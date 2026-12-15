@@ -61,6 +61,9 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
     if (job.id === 'performance-tuning' && options.mainRoot !== undefined) {
         lines.push(`Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to performance_evidence; claim and freeze the derived scheduled window with performance_window only.`);
     }
+    if (job.id === 'tokenomics' && options.mainRoot !== undefined) {
+        lines.push(`Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to tokenomics_evidence; claim and freeze the derived scheduled window with tokenomics_window only.`);
+    }
     return lines.join(' ');
 }
 /** The one remedy for the retro job's migration gate. */
@@ -154,8 +157,9 @@ export async function applyBacklogTasks(input) {
         return Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0];
     };
     for (const job of enabledJobs.values()) {
-        if (job.id === 'performance-tuning' && recurrenceOf(job.rrule) === undefined) {
-            throw new Error('"jobs.performance-tuning.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the performance task');
+        if ((job.id === 'performance-tuning' || job.id === 'tokenomics') &&
+            recurrenceOf(job.rrule) === undefined) {
+            throw new Error(`"jobs.${job.id}.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the ${job.id} task`);
         }
     }
     const created = [];

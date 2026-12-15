@@ -873,3 +873,184 @@ describe('backlog preflight', () => {
     expect(result.remedy).toMatch(/installation token was refused/u)
   })
 })
+
+describe('tokenomics conditional preflight', () => {
+  const tokens = new Set(['tokenomics_evidence', 'tokenomics_window', 'backlog_publish'])
+  const skills = {
+    list: () => Promise.resolve([{ name: 'backlog-tokenomics' }, { name: 'openspec-explore' }]),
+  }
+  const tools = { get: (name: string) => (tokens.has(name) ? {} : undefined) }
+  function ghWithLabels(labels: readonly string[]): CommandRunner & { calls?: unknown } {
+    const base = JSON.parse(GH_COMMANDS['gh label list --limit 100 --json name'].stdout) as Array<{
+      name: string
+    }>
+    return fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([...base, ...labels.map((name) => ({ name }))]),
+      },
+    }).runner
+  }
+
+  it('accepts an enabled tokenomics job with exact label, skills, tools, and missing optional tariff configuration', async () => {
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'tokenomics', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh, calls } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          ...(JSON.parse(GH_COMMANDS['gh label list --limit 100 --json name'].stdout) as Array<{
+            name: string
+          }>),
+          { name: 'tokenomics' },
+        ]),
+      },
+    })
+    const result = await runPreflight({
+      ...input().value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools,
+      skills,
+    })
+    expect(result.ok).toBe(true)
+    expect(
+      calls.some((call) => call.args.some((arg) => /label.*create|create.*label/u.test(arg))),
+    ).toBe(false)
+  })
+
+  it('imposes no tokenomics prerequisites while the job is disabled and creates no label', async () => {
+    const config = parseBacklogConfig(
+      JSON.stringify({ app: { appId: '12345', installationId: '67890' } }),
+      'checkout',
+    )
+    const { runner: gh, calls } = fakeRunner(GH_COMMANDS)
+    const result = await runPreflight({
+      ...input().value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools: { get: () => undefined },
+      skills: { list: () => Promise.resolve([]) },
+    })
+    expect(result.ok).toBe(true)
+    expect(calls.some((call) => call.args.includes('create'))).toBe(false)
+  })
+
+  it('stops an enabled tokenomics job on a missing or case-variant label without creating it and on a case-insensitive owner-label collision before gh calls', async () => {
+    const enabled = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'tokenomics', enabled: true }],
+      }),
+      'checkout',
+    )
+    for (const [labels, expected] of [
+      [[], 'Create the missing label'],
+      [['Tokenomics'], 'Rename the label'],
+    ] as const) {
+      const { runner: gh, calls } = fakeRunner({
+        ...GH_COMMANDS,
+        'gh label list --limit 100 --json name': {
+          stdout: JSON.stringify([
+            ...(JSON.parse(GH_COMMANDS['gh label list --limit 100 --json name'].stdout) as Array<{
+              name: string
+            }>),
+            ...labels.map((name) => ({ name })),
+          ]),
+        },
+      })
+      const result = await runPreflight({
+        ...input().value,
+        config: enabled,
+        gh,
+        api: fakeApi().api,
+        tools,
+        skills,
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.remedy).toContain(expected)
+        expect(result.remedy).toContain('tokenomics')
+      }
+      expect(calls.some((call) => call.args.includes('create'))).toBe(false)
+    }
+    for (const key of ['approval', 'explore', 'propose', 'apply'] as const) {
+      const colliding = parseBacklogConfig(
+        JSON.stringify({
+          app: { appId: '12345', installationId: '67890' },
+          labels: { [key]: 'Tokenomics' },
+          jobs: [{ id: 'tokenomics', enabled: true }],
+        }),
+        'checkout',
+      )
+      const { runner: gh, calls } = fakeRunner({})
+      const result = await runPreflight({
+        ...input().value,
+        config: colliding,
+        gh,
+        api: fakeApi().api,
+        tools,
+        skills,
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.remedy).toContain('.dsh/backlog.json')
+        expect(result.remedy).toContain(`labels.${key}`)
+        expect(result.remedy).not.toContain('Create the missing label')
+      }
+      expect(calls).toEqual([])
+    }
+  })
+
+  it('stops an enabled tokenomics job when its skill, exploration method, evidence tool, window tool, or publisher is missing', async () => {
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'tokenomics', enabled: true }],
+      }),
+      'checkout',
+    )
+    const gh = ghWithLabels(['tokenomics'])
+    const missingTools = await runPreflight({
+      ...input().value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools: { get: () => undefined },
+      skills,
+    })
+    expect(missingTools.ok).toBe(false)
+    if (!missingTools.ok) {
+      expect(missingTools.remedy).toContain('tokenomics_evidence')
+      expect(missingTools.remedy).toContain('tokenomics_window')
+      expect(missingTools.remedy).toContain('backlog_publish')
+    }
+    const missingSkill = await runPreflight({
+      ...input().value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools,
+      skills: { list: () => Promise.resolve([{ name: 'backlog-tokenomics' }]) },
+    })
+    expect(missingSkill.ok).toBe(false)
+    if (!missingSkill.ok) expect(missingSkill.remedy).toContain('openspec-explore')
+    const missingExplore = await runPreflight({
+      ...input().value,
+      config,
+      gh,
+      api: fakeApi().api,
+      tools,
+      skills: { list: () => Promise.resolve([{ name: 'openspec-explore' }]) },
+    })
+    expect(missingExplore.ok).toBe(false)
+    if (!missingExplore.ok) expect(missingExplore.remedy).toContain('backlog-tokenomics')
+  })
+})

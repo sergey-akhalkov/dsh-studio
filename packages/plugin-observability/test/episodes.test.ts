@@ -407,3 +407,76 @@ describe('episode boundaries', () => {
     expect(index.unlinked).toEqual([])
   })
 })
+
+describe('tokenomics ownership in episodes', () => {
+  it('keeps inherited child usage out of the copied prefix and joins each child once', () => {
+    const parentEvents = [
+      human(BASE),
+      ...step(1, BASE),
+      event(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          usage: {
+            inputTokens: 100,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            totalTokens: 100,
+          },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'synthetic-model' },
+          },
+        },
+        BASE + 30_000,
+      ),
+    ]
+    const childOwn = [
+      event('step/start', { turn: 2, step: 1 }, BASE + 10_000),
+      event(
+        'assistant/message',
+        {
+          turn: 2,
+          step: 1,
+          usage: {
+            inputTokens: 25,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            totalTokens: 25,
+          },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'synthetic-model' },
+          },
+        },
+        BASE + 20_000,
+      ),
+      event('step/end', { turn: 2, step: 1 }, BASE + 50_000),
+    ]
+    const parentRecords = extractRecords('root', parentEvents)
+    const childRecords = extractRecords(
+      'child',
+      [...parentEvents, ...childOwn],
+      parentEvents.length,
+    )
+    expect(childRecords).toHaveLength(childOwn.length)
+    expect(childRecords[1]?.usageObservation).toMatchObject({
+      present: true,
+      inputTokens: { status: 'value', value: 25 },
+    })
+    const root: SessionInput = { id: 'root', records: parentRecords, meta: { id: 'root' } }
+    const child: SessionInput = {
+      id: 'child',
+      records: childRecords,
+      meta: { id: 'child', parentSession: 'root' },
+    }
+    const index = buildEpisodes([root, child], IDLE)
+    expect(index.episodes).toHaveLength(1)
+    expect(index.episodes[0]?.children).toHaveLength(1)
+    expect(index.episodes[0]?.usage.input).toBe(125)
+    expect(index.unlinked).toEqual([])
+  })
+})

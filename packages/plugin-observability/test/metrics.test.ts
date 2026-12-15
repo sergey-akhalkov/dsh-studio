@@ -1,6 +1,7 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
 import { buildEpisodes, type Episode, type SessionInput } from '../src/host/episodes.ts'
+import { collectProjectUsageEvidence } from '../src/host/evidence.ts'
 import {
   autonomySummary,
   costSummary,
@@ -18,6 +19,18 @@ import {
   windowUsage,
 } from '../src/host/metrics.ts'
 import { extractRecords } from '../src/host/records.ts'
+import {
+  DAY as FIXTURE_DAY,
+  INSTANT as FIXTURE_INSTANT,
+  MINUTE as FIXTURE_MINUTE,
+  PROJECT as FIXTURE_PROJECT,
+  FixtureQuery,
+  assistantMessage as fixtureAssistantMessage,
+  closer as fixtureCloser,
+  human as fixtureHuman,
+  session as fixtureSession,
+  step as fixtureStep,
+} from './fixtures/evidence.ts'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -1515,5 +1528,31 @@ describe('checkpoint plan metrics', () => {
     ])
     expect(JSON.stringify(records)).not.toContain(secret)
     expect(JSON.stringify(planSummary(records, FULL_WINDOW))).not.toContain(secret)
+  })
+})
+
+describe('tokenomics cutoff metrics', () => {
+  it('clips half-open usage at the cutoff and does not leak a completion after it into the earlier outcome', async () => {
+    const at = FIXTURE_INSTANT - 5 * FIXTURE_MINUTE
+    const fixture = fixtureSession('cutoff', [
+      fixtureHuman(at),
+      ...fixtureStep(1, at),
+      fixtureAssistantMessage(at + FIXTURE_MINUTE, 120, 1, 1),
+      fixtureCloser('completed', FIXTURE_INSTANT + 2 * FIXTURE_MINUTE),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([fixture]),
+      root: FIXTURE_PROJECT,
+      from: FIXTURE_INSTANT - FIXTURE_DAY,
+      to: FIXTURE_INSTANT,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const episode = result.evidence.episodes[0]
+    expect(episode?.outcome).toBe('open')
+    expect(episode?.verifiedResult).toBe(false)
+    expect(episode?.finalOutcome).toBe('completed')
+    expect(episode?.usage.inputTokens).toBe(120)
+    expect(result.evidence.coverage.outcomeCoverage).toBe(0)
   })
 })

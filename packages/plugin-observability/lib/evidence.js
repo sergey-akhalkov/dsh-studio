@@ -1,7 +1,12 @@
-import { buildEpisodes, clipIntervals, DEFAULT_IDLE_GAP_MINUTES, episodesOf, intervalLength, } from './episodes.js';
+import { buildEpisodes, checkpointEvidence, clipIntervals, DEFAULT_IDLE_GAP_MINUTES, episodesOf, intervalLength, outcomeOf, } from './episodes.js';
 import { distribution, episodeWork, percentile, usageCoverage } from './metrics.js';
 import { addDescendants, readSessions } from './reader.js';
 import { normalizedPath, pathIsWithin } from './records.js';
+export { activeIntervals, checkpointEvidence, outcomeOf } from './episodes.js';
+export * from './evidence-types.js';
+export { evaluateHypotheses, metricValue, parseHypotheses } from './hypotheses.js';
+export { distribution, episodeWork, percentile, usageCoverage } from './metrics.js';
+export { scorecards, toolBin, weekStart } from './scorecards.js';
 /**
  * A project-scoped, read-only evidence source for internal integration.
  *
@@ -172,6 +177,339 @@ export async function collectProjectEvidence(options) {
         tokensPerEpisode: evidenceDistribution(measuredUsage.map((entry) => entry.usage.total)),
         toolCallsPerEpisode: evidenceDistribution(work.map((entry) => entry.toolCalls)),
         coverage: usageCoverage(attributed, window),
+    };
+    return { ok: true, evidence };
+}
+function emptyTotals() {
+    return {
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        messages: 0,
+        messagesWithUsage: 0,
+        completeMessages: 0,
+    };
+}
+function observedNumber(observed) {
+    return observed.status === 'value' ? observed.value : 0;
+}
+function isCompleteUsage(usage) {
+    return [
+        usage.inputTokens,
+        usage.cacheReadTokens,
+        usage.cacheWriteTokens,
+        usage.outputTokens,
+    ].every((entry) => entry.status === 'value');
+}
+function addRecordedUsage(total, usage) {
+    if (usage === undefined)
+        return total;
+    return {
+        inputTokens: total.inputTokens + observedNumber(usage.inputTokens),
+        cacheReadTokens: total.cacheReadTokens + observedNumber(usage.cacheReadTokens),
+        cacheWriteTokens: total.cacheWriteTokens + observedNumber(usage.cacheWriteTokens),
+        outputTokens: total.outputTokens + observedNumber(usage.outputTokens),
+        totalTokens: total.totalTokens + observedNumber(usage.totalTokens),
+        messages: total.messages + 1,
+        messagesWithUsage: total.messagesWithUsage + (usage.present ? 1 : 0),
+        completeMessages: total.completeMessages + (isCompleteUsage(usage) ? 1 : 0),
+    };
+}
+function sumRecorded(records, select = (record) => record.usageObservation) {
+    let total = emptyTotals();
+    for (const record of records) {
+        const usage = select(record);
+        if (usage !== undefined)
+            total = addRecordedUsage(total, usage);
+    }
+    return total;
+}
+function attemptUsageOf(attempt) {
+    return attempt.usage;
+}
+function summarizeAttempts(records) {
+    let attributed = emptyTotals();
+    let unresolved = emptyTotals();
+    let independentDeltas = 0;
+    let cumulativeSnapshots = 0;
+    let alreadyRepresented = 0;
+    let ambiguous = 0;
+    for (const record of records) {
+        for (const attempt of record.attempts ?? []) {
+            if (attempt.kind === 'already-represented') {
+                alreadyRepresented += 1;
+                continue;
+            }
+            if (attempt.kind === 'ambiguous') {
+                ambiguous += 1;
+                unresolved = addRecordedUsage(unresolved, attemptUsageOf(attempt));
+                continue;
+            }
+            if (attempt.kind === 'cumulative')
+                cumulativeSnapshots += 1;
+            else
+                independentDeltas += 1;
+            attributed = addRecordedUsage(attributed, attemptUsageOf(attempt));
+        }
+    }
+    return {
+        attributed,
+        unresolved,
+        summary: {
+            attributed,
+            unresolved,
+            independentDeltas,
+            cumulativeSnapshots,
+            alreadyRepresented,
+            ambiguous,
+        },
+    };
+}
+function allAttempts(records) {
+    return records.flatMap((record) => record.attempts ?? []);
+}
+function routeKey(record) {
+    const provider = record.route?.provider.status === 'value' ? record.route.provider.value : '';
+    const model = record.route?.model.status === 'value' ? record.route.model.value : '';
+    return `${provider}\u0000${model}`;
+}
+function usageOfRoute(records, key) {
+    const matching = records.filter((record) => routeKey(record) === key);
+    const sample = matching[0];
+    const provider = sample?.route?.provider;
+    const model = sample?.route?.model;
+    return {
+        ...(provider?.status === 'value' ? { provider: provider.value } : {}),
+        ...(model?.status === 'value' ? { model: model.value } : {}),
+        resolved: sample?.route?.resolved === true,
+        usage: sumRecorded(matching),
+        attempts: matching.reduce((sum, record) => sum + (record.attempts?.length ?? 0), 0),
+    };
+}
+function hasInWindowWork(entry, window, boundaryClosers) {
+    if (clippedSpanMs(entry.episode, window) > 0)
+        return true;
+    if (entry.activeMs > 0 || entry.childRecords.length > 0 || entry.children.length > 0)
+        return true;
+    return entry.ownRecords.some((record) => record.time > window.from || !boundaryClosers.has(record.eventType));
+}
+function episodeOf(entry, window) {
+    const attributedRecords = [...entry.ownRecords, ...entry.childRecords];
+    const cutoffRecords = entry.episode.records.filter((record) => record.time < window.to);
+    const checkpoints = cutoffRecords
+        .filter((record) => record.checkpointOutcome !== undefined)
+        .map((record) => ({
+        at: record.time,
+        outcome: record.checkpointOutcome === 'done' ? 'done' : 'continue',
+        verifiedCount: record.checkpointVerifiedCount ?? 0,
+    }));
+    const final = outcomeOf(entry.episode.records);
+    const finalCheckpoints = checkpointEvidence(entry.episode.records);
+    const verified = entry.verified;
+    return {
+        id: entry.episode.id,
+        sessionId: entry.episode.sessionId,
+        start: entry.episode.start,
+        end: entry.episode.end,
+        durationMs: clippedSpanMs(entry.episode, window),
+        activeMs: entry.activeMs,
+        steps: entry.steps,
+        toolCalls: entry.toolCalls,
+        outcome: entry.outcome,
+        verified,
+        verifiedResult: entry.outcome === 'completed' && verified,
+        checkpoints,
+        humanMessages: entry.episode.humanMessages,
+        failures: entry.failures,
+        children: entry.children.map((child) => child.sessionId),
+        usage: sumRecorded(attributedRecords),
+        finalOutcome: final.outcome,
+        finalVerified: finalCheckpoints.verified > 0,
+        finalVerifiedResult: final.outcome === 'completed' && finalCheckpoints.verified > 0,
+    };
+}
+function inWindowRecord(record, window) {
+    return record.time >= window.from && record.time < window.to;
+}
+/**
+ * Collect presence-aware usage, route, attempt, episode, and coverage evidence
+ * for one explicitly bounded project population. The reader, episode ownership,
+ * and metrics are shared with the public report; nothing is written.
+ */
+export async function collectProjectUsageEvidence(options) {
+    const { root, from, to } = options;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) {
+        return {
+            ok: false,
+            reason: 'invalid window',
+            remedy: 'Pass finite half-open bounds with from before to.',
+        };
+    }
+    const listed = await options.query.listSessions();
+    const allScope = resolveProjectScope(listed, root, []);
+    if (!allScope.ok)
+        return allScope;
+    const authorized = allScope.scope;
+    const kind = options.kind ?? 'workload';
+    let selected = new Set(authorized.ids);
+    if (options.include !== undefined) {
+        if (kind !== 'research' || options.include.length === 0) {
+            return {
+                ok: false,
+                reason: 'invalid population',
+                remedy: 'Supply an include set only for a confirmed research binding.',
+            };
+        }
+        const include = new Set();
+        for (const id of options.include) {
+            if (!authorized.ids.has(id)) {
+                return {
+                    ok: false,
+                    reason: 'invalid population',
+                    remedy: 'The research binding includes a session outside the bound main project.',
+                };
+            }
+            include.add(id);
+        }
+        const includeIds = new Set([...include]);
+        addDescendants(listed, includeIds);
+        selected = new Set([...includeIds].filter((id) => authorized.ids.has(id)));
+        if (selected.size === 0) {
+            return {
+                ok: false,
+                reason: 'invalid population',
+                remedy: 'The confirmed research binding resolved no sessions in the bound project.',
+            };
+        }
+    }
+    const excludedSeeds = new Set([...(options.exclude ?? [])]);
+    addDescendants(listed, excludedSeeds);
+    let excluded = 0;
+    for (const id of excludedSeeds) {
+        if (selected.delete(id))
+            excluded += 1;
+    }
+    const read = await readSessions({
+        query: options.query,
+        range: 'day',
+        now: to,
+        window: { from, to },
+        scope: selected,
+        ...(options.cache === undefined ? {} : { cache: options.cache }),
+        ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
+        ...(options.argumentFields === undefined ? {} : { argumentFields: options.argumentFields }),
+    });
+    const index = buildEpisodes(episodesOf(read.records, read.sessions), (options.idleGapMinutes ?? DEFAULT_IDLE_GAP_MINUTES) * 60_000);
+    const window = { from, to };
+    const boundaryClosers = new Set([
+        'step/end',
+        'turn/end',
+        'tool/result',
+        'turn/start',
+    ]);
+    const allWork = index.episodes.map((episode) => episodeWork(episode, window));
+    const work = allWork.filter((entry) => hasInWindowWork(entry, window, boundaryClosers));
+    const attributedRecords = work.flatMap((entry) => [...entry.ownRecords, ...entry.childRecords]);
+    const attributedKeys = new Set(attributedRecords.map((record) => `${record.sessionId}\u0000${String(record.seq)}`));
+    const unlinkedIds = new Set(index.unlinked.map((entry) => entry.sessionId));
+    const unlinkedRecords = read.records.filter((record) => inWindowRecord(record, window) && unlinkedIds.has(record.sessionId));
+    const outsideRecords = read.records.filter((record) => inWindowRecord(record, window) &&
+        !attributedKeys.has(`${record.sessionId}\u0000${String(record.seq)}`) &&
+        !unlinkedIds.has(record.sessionId));
+    const attributedUsage = sumRecorded(attributedRecords);
+    const ownUsage = sumRecorded(work.flatMap((entry) => entry.ownRecords));
+    const childUsage = sumRecorded(work.flatMap((entry) => entry.childRecords));
+    const outsideBySession = new Map();
+    for (const record of outsideRecords) {
+        const list = outsideBySession.get(record.sessionId) ?? [];
+        list.push(record);
+        outsideBySession.set(record.sessionId, list);
+    }
+    const unlinkedBySession = new Map();
+    for (const record of unlinkedRecords) {
+        const list = unlinkedBySession.get(record.sessionId) ?? [];
+        list.push(record);
+        unlinkedBySession.set(record.sessionId, list);
+    }
+    const unlinked = index.unlinked
+        .filter((entry) => unlinkedBySession.has(entry.sessionId))
+        .map((entry) => {
+        const records = unlinkedBySession.get(entry.sessionId) ?? [];
+        return {
+            sessionId: entry.sessionId,
+            parentSession: entry.parentSession,
+            usage: sumRecorded(records),
+            attempts: allAttempts(records),
+        };
+    });
+    const attemptSummary = summarizeAttempts(attributedRecords);
+    const attributedAttempts = allAttempts(attributedRecords);
+    const unresolvedAttempts = attributedAttempts.filter((attempt) => attempt.kind === 'ambiguous');
+    const attributableAttempts = attributedAttempts.filter((attempt) => attempt.kind === 'independent-delta' || attempt.kind === 'cumulative');
+    const assistantRecords = attributedRecords.filter((record) => record.eventType === 'assistant/message');
+    const routeKeys = [...new Set(assistantRecords.map(routeKey))].sort();
+    const routes = routeKeys.map((key) => usageOfRoute(assistantRecords, key));
+    const coverageBase = usageCoverage(attributedRecords, window);
+    const messages = assistantRecords.length;
+    const complete = assistantRecords.filter((record) => record.usageObservation !== undefined && isCompleteUsage(record.usageObservation)).length;
+    const resolvedRoutes = assistantRecords.filter((record) => record.route?.resolved === true).length;
+    const attempted = attributableAttempts.length + unresolvedAttempts.length;
+    const episodes = work
+        .sort((left, right) => right.episode.start - left.episode.start)
+        .slice(0, EVIDENCE_EPISODE_LIMIT)
+        .map((entry) => episodeOf(entry, window));
+    const coverage = {
+        steps: coverageBase.steps,
+        stepsWithUsage: coverageBase.stepsWithUsage,
+        messages: coverageBase.messages,
+        messagesWithUsage: coverageBase.messagesWithUsage,
+        stepCoverage: coverageBase.stepCoverage,
+        messageCoverage: coverageBase.messageCoverage,
+        componentCoverage: messages === 0 ? 0 : complete / messages,
+        routeCoverage: messages === 0 ? 0 : resolvedRoutes / messages,
+        attemptCoverage: attempted === 0 ? 0 : attributableAttempts.length / attempted,
+        outcomeCoverage: episodes.length === 0
+            ? 0
+            : episodes.filter((episode) => episode.outcome !== 'open').length / episodes.length,
+        coverage: Math.min(coverageBase.coverage, messages === 0 ? 0 : complete / messages),
+    };
+    const sessions = new Set(read.records
+        .filter((record) => inWindowRecord(record, window))
+        .map((record) => record.sessionId));
+    const evidence = {
+        root: authorized.root,
+        window,
+        population: {
+            root: authorized.root,
+            from,
+            to,
+            ...(options.include === undefined ? {} : { include: [...options.include] }),
+            ...(options.exclude === undefined ? {} : { exclude: [...options.exclude] }),
+            kind,
+        },
+        sessions: sessions.size,
+        excluded,
+        unlinkedChildren: index.unlinked.length,
+        episodes,
+        omittedEpisodes: Math.max(0, work.length - EVIDENCE_EPISODE_LIMIT),
+        usage: {
+            attributed: attributedUsage,
+            own: ownUsage,
+            children: childUsage,
+            outsideEpisodes: sumRecorded(outsideRecords),
+            unlinked: sumRecorded(unlinkedRecords),
+            attempts: attemptSummary.summary,
+        },
+        routes,
+        attempts: attributableAttempts.concat(unresolvedAttempts),
+        unlinked,
+        outsideEpisodes: [...outsideBySession.entries()]
+            .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+            .map(([sessionId, records]) => ({ sessionId, usage: sumRecorded(records) })),
+        coverage,
+        sessionsWithUsage: sessions.size,
     };
     return { ok: true, evidence };
 }

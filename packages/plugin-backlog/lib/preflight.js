@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { commandInvocation } from './command.js';
 import { appAccountOf, appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { performanceLabelConflict } from './performance-publication.js';
+import { tokenomicsLabelConflict } from './tokenomics-window.js';
 function failure(remedy) {
     return { ok: false, remedy };
 }
@@ -33,6 +34,9 @@ export async function runPreflight(input) {
     const labelConflict = performanceLabelConflict(input.config);
     if (labelConflict !== undefined)
         return failure(labelConflict);
+    const tokenomicsConflict = tokenomicsLabelConflict(input.config);
+    if (tokenomicsConflict !== undefined)
+        return failure(tokenomicsConflict);
     const auth = await input.gh.run('gh', ['auth', 'status'], { signal });
     if (auth.exitCode !== 0) {
         return failure(`Run \`gh auth login\` as the repository owner; \`gh auth status\` failed: ${firstLine(auth.stderr)}`);
@@ -234,6 +238,36 @@ export async function runPreflight(input) {
         }
         if (missing.length > 0) {
             return failure(`Enable the dsh-studio-backlog row with the observability evidence service and the installed openspec-explore skill, then start a fresh session for the enabled performance-tuning job (missing: ${missing.join(', ')})`);
+        }
+    }
+    const tokenomics = input.config.jobs.find((job) => job.id === 'tokenomics');
+    if (tokenomics?.enabled === true) {
+        const requiredLabel = 'tokenomics';
+        if (!labelNames.includes(requiredLabel)) {
+            const renamed = labelNames.some((name) => name.toLowerCase() === requiredLabel);
+            return failure(renamed
+                ? `Rename the label "${requiredLabel}" to the exact lower-case "${requiredLabel}" used by the publisher`
+                : `Create the missing label "${requiredLabel}" with \`gh label create "${requiredLabel}"\`; the tokenomics automation never creates labels automatically`);
+        }
+        const missing = ['tokenomics_evidence', 'tokenomics_window', 'backlog_publish'].filter((name) => input.tools?.get(name) === undefined);
+        if (input.skills !== undefined) {
+            let names = [];
+            try {
+                names = (await input.skills.list({ cwd: input.root })).flatMap((entry) => isRecord(entry) && typeof entry.name === 'string' ? [entry.name] : []);
+            }
+            catch {
+                names = [];
+            }
+            for (const skill of ['backlog-tokenomics', 'openspec-explore']) {
+                if (!names.includes(skill))
+                    missing.push(skill);
+            }
+        }
+        else {
+            missing.push('backlog-tokenomics', 'openspec-explore');
+        }
+        if (missing.length > 0) {
+            return failure(`Enable the dsh-studio-backlog row with the observability evidence service and the installed openspec-explore skill, then start a fresh session for the enabled tokenomics job (missing: ${missing.join(', ')})`);
         }
     }
     return {

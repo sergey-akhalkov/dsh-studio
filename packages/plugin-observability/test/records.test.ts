@@ -997,6 +997,157 @@ describe('neutral record extraction', () => {
   })
 })
 
+describe('tokenomics presence-aware usage, routes, and attempts', () => {
+  const usage = {
+    inputTokens: 10,
+    cacheReadTokens: 20,
+    cacheWriteTokens: 0,
+    outputTokens: 5,
+    totalTokens: 35,
+  }
+  const message = (usageValue: unknown, source?: unknown) =>
+    event('assistant/message', {
+      turn: 1,
+      step: 1,
+      ...(usageValue === undefined ? {} : { usage: usageValue }),
+      message: { role: 'assistant', source },
+    })
+
+  it('preserves absent usage, absent fields, explicit zeros, invalid counts, missing/mismatched totals, and legacy normalization', () => {
+    const records = extractRecords('s1', [
+      message(undefined),
+      message({
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      }),
+      message({ inputTokens: 10 }),
+      message({ ...usage, outputTokens: -1 }),
+      message({ ...usage, totalTokens: 999 }),
+      message({ ...usage, totalTokens: undefined }),
+    ])
+    expect(records[0]?.usage).toBeUndefined()
+    expect(records[0]?.usageObservation).toMatchObject({
+      present: false,
+      inputTokens: { status: 'absent' },
+      totalTokens: { status: 'absent' },
+    })
+    expect(records[1]?.usageObservation).toMatchObject({
+      present: true,
+      inputTokens: { status: 'value', value: 0 },
+      cacheWriteTokens: { status: 'value', value: 0 },
+      totalConsistent: true,
+    })
+    expect(records[2]?.usageObservation).toMatchObject({
+      inputTokens: { status: 'value', value: 10 },
+      cacheReadTokens: { status: 'absent' },
+      totalTokens: { status: 'absent' },
+    })
+    expect(records[2]?.usage).toEqual({
+      input: 10,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0,
+    })
+    expect(records[3]?.usageObservation?.outputTokens).toEqual({
+      status: 'invalid',
+      reason: 'not a finite non-negative integer count',
+    })
+    expect(records[4]?.usageObservation?.totalConsistent).toBe(false)
+    expect(records[5]?.usageObservation?.totalTokens.status).toBe('absent')
+    expect(records[5]?.usageObservation?.totalConsistent).toBeUndefined()
+  })
+
+  it('stores the assistant message execution route, ignores a conflicting title route, and marks sentinels unresolved', () => {
+    const records = extractRecords('s1', [
+      event('session/title', {
+        provider: 'title-provider',
+        model: 'title-model',
+      }),
+      message(usage, { provider: 'actual-provider', model: 'actual-model' }),
+      message(usage, { provider: 'codex', model: 'codex-default' }),
+      message(usage, { provider: 'actual-provider' }),
+    ])
+    expect(records[1]?.route).toEqual({
+      provider: { status: 'value', value: 'actual-provider' },
+      model: { status: 'value', value: 'actual-model' },
+      sentinel: false,
+      resolved: true,
+    })
+    expect(records[2]?.route).toMatchObject({
+      model: { status: 'value', value: 'codex-default' },
+      sentinel: true,
+      resolved: false,
+    })
+    expect(records[3]?.route).toMatchObject({
+      provider: { status: 'value', value: 'actual-provider' },
+      model: { status: 'absent' },
+      resolved: false,
+    })
+  })
+
+  it('extracts independent deltas, cumulative snapshots, represented messages, equal independent attempts, and ambiguous ownership without content', () => {
+    const secret = 'ATTEMPT-CONTENT-DO-NOT-KEEP'
+    const delta = (id: string, count: number) =>
+      event('assistant/attempt', {
+        attemptId: id,
+        semantics: 'delta',
+        content: secret,
+        stream: [
+          { type: 'text', text: secret },
+          { type: 'usage', usage: { ...usage, inputTokens: count, totalTokens: 35 + count - 10 } },
+        ],
+      })
+    const cumulative = event('assistant/attempt', {
+      attemptId: 'cum',
+      semantics: 'cumulative',
+      stream: [
+        { type: 'usage', usage: { ...usage, inputTokens: 5, totalTokens: 30 } },
+        { type: 'usage', usage: { ...usage, inputTokens: 15, totalTokens: 40 } },
+      ],
+    })
+    const represented = event('assistant/attempt', {
+      attemptId: 'rep',
+      semantics: 'delta',
+      stream: [{ type: 'usage', usage }],
+    })
+    const ambiguous = event('assistant/attempt', {
+      attemptId: 'amb',
+      stream: [
+        { type: 'usage', usage },
+        { type: 'usage', usage: { ...usage, inputTokens: 40 } },
+      ],
+    })
+    const records = extractRecords('s1', [
+      delta('d1', 10),
+      delta('d2', 10),
+      cumulative,
+      represented,
+      event('assistant/message', { turn: 1, step: 1, attemptId: 'rep', usage }),
+      ambiguous,
+    ])
+    const attempts = records.flatMap((record) => record.attempts ?? [])
+    expect(attempts.map((entry) => entry.kind)).toEqual([
+      'independent-delta',
+      'independent-delta',
+      'cumulative',
+      'already-represented',
+      'ambiguous',
+    ])
+    expect(attempts.find((entry) => entry.attemptId === 'cum')?.usage?.inputTokens).toEqual({
+      status: 'value',
+      value: 15,
+    })
+    expect(attempts.find((entry) => entry.attemptId === 'rep')?.representedBySeq).toBeDefined()
+    expect(attempts.filter((entry) => entry.kind === 'independent-delta')).toHaveLength(2)
+    expect(attempts.find((entry) => entry.attemptId === 'amb')?.reason).toContain('ambiguous')
+    expect(JSON.stringify(records)).not.toContain(secret)
+  })
+})
+
 describe('failure detail extraction', () => {
   it('joins the result text blocks and redacts the message', () => {
     const records = extractRecords('s1', [

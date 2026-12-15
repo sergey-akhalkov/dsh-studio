@@ -85,6 +85,14 @@ export const DEFAULT_JOBS = [
         cap: 1,
     },
     {
+        id: 'tokenomics',
+        kind: 'discovery',
+        skill: 'backlog-tokenomics',
+        enabled: false,
+        rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
+    {
         id: 'implementation',
         kind: 'implementation',
         skill: 'backlog-implementation',
@@ -203,7 +211,7 @@ function validateJob(job) {
         fail(`"${key}.cap" must be an integer between 1 and 100`);
     }
     const rrule = validateRrule(job.rrule, `${key}.rrule`);
-    if (job.id === 'performance-tuning') {
+    if (job.id === 'performance-tuning' || job.id === 'tokenomics') {
         const lines = rrule.split('\n');
         const rule = lines[1] ?? '';
         const params = new Map();
