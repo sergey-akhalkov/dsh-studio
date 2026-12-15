@@ -4576,7 +4576,6 @@ describe('section1 fresh findings', () => {
     expect(progress.status).toBe(400)
     for (const query of [
       '?session=s2&name=add-auth&fast=1&artifact=proposal',
-      '?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1',
       '?session=s2&name=add-auth&part=bodies',
     ]) {
       const refused = await harness.request(CHANGE_DETAIL_ROUTE, query)
@@ -4584,6 +4583,20 @@ describe('section1 fresh findings', () => {
       await expect(refused.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
     }
     expect(children).toHaveLength(2)
+    // A forced fresh read invalidates first and checks the name against its own
+    // single new CLI result, which is still empty here.
+    const forced = harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    expect(children).toHaveLength(3)
+    complete(children[2] as FakeChild, 0, listOutput(cwd, []))
+    const refusedFresh = await forced
+    expect(refusedFresh.status).toBe(400)
+    await expect(refusedFresh.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+    })
+    expect(children).toHaveLength(3)
   })
 
   it('advances for a new file version in a batch token and ignores a later duplicate of it', async () => {
@@ -4637,5 +4650,129 @@ describe('section1 fresh findings', () => {
     expect(
       spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
     ).toHaveLength(2)
+  })
+})
+
+describe('section1 forced-read recovery', () => {
+  it('uses one CLI list for a cold forced detail read', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\n## Why\n\nCold forced text.\n',
+      tasks: '- [ ] one\n',
+    })
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      return undefined
+    })
+    const listJsonCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json').length
+    const fastHarness = routeHarness(new Map([['s1', cwd]]))
+    const fast = await fastHarness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    expect(fast.status).toBe(200)
+    expect(listJsonCalls()).toBe(1)
+    const bodiesAfter = await fastHarness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    expect(bodiesAfter.status).toBe(200)
+    const commitAfter = await fastHarness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=commit',
+    )
+    expect(commitAfter.status).toBe(200)
+    expect(listJsonCalls()).toBe(1)
+    spawnMock.mockClear()
+    const bodiesHarness = routeHarness(new Map([['s1', cwd]]))
+    const bodies = await bodiesHarness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies&fresh=1',
+    )
+    expect(bodies.status).toBe(200)
+    expect(listJsonCalls()).toBe(1)
+  })
+
+  it('recovers forced fast and bodies reads after a refused empty CLI result', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\n## Why\n\nRestored known text.\n',
+      tasks: '- [ ] one\n',
+    })
+    let active = false
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(
+            cwd,
+            active
+              ? [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }]
+              : [],
+          ),
+        }
+      }
+      return undefined
+    })
+    const listJsonCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json').length
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const refusedFast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    expect(refusedFast.status).toBe(400)
+    expect(listJsonCalls()).toBe(1)
+    active = true
+    const restoredFast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    expect(restoredFast.status).toBe(200)
+    const restoredFastBody = (await restoredFast.json()) as {
+      change: { artifacts: { proposal: string | null } }
+    }
+    expect(restoredFastBody.change.artifacts.proposal).toContain('Restored known text.')
+    expect(listJsonCalls()).toBe(2)
+
+    active = false
+    const refusedBodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies&fresh=1',
+    )
+    expect(refusedBodies.status).toBe(400)
+    expect(listJsonCalls()).toBe(3)
+    active = true
+    const restoredBodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies&fresh=1',
+    )
+    expect(restoredBodies.status).toBe(200)
+    const restoredBodiesBody = (await restoredBodies.json()) as {
+      bodies: { artifacts: { proposal: string | null } }
+    }
+    expect(restoredBodiesBody.bodies.artifacts.proposal).toContain('Restored known text.')
+    expect(listJsonCalls()).toBe(4)
+  })
+
+  it('treats separate disappearance versions as new observations and exact repeats as duplicates', () => {
+    const cwd = workspace()
+    const reads = new WorkspaceReads()
+    const afterV1 = 'openspec/changes/add-auth/tasks.md@absent:v1'
+    const presentV2 = 'openspec/changes/add-auth/tasks.md@v2'
+    const afterV2 = 'openspec/changes/add-auth/tasks.md@absent:v2'
+    expect(reads.applyObservation(cwd, afterV1)).toBe(true)
+    expect(reads.applyObservation(cwd, afterV1)).toBe(false)
+    expect(reads.applyObservation(cwd, presentV2)).toBe(true)
+    expect(reads.applyObservation(cwd, afterV2)).toBe(true)
+    expect(reads.applyObservation(cwd, afterV2)).toBe(false)
   })
 })

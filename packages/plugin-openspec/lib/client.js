@@ -1129,9 +1129,10 @@ window.__ModuleLoader__.load({
     }
     function observationFreshness(entries) {
       if (entries.length === 0) return true;
-      const parts = entries.map(([address, version]) => {
+      const parts = entries.map(([address, version, previousVersion]) => {
         const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
-        return `${match?.[1] ?? address}@${version ?? "absent"}`;
+        const observed = version ?? (previousVersion === void 0 ? "absent" : `absent:${previousVersion}`);
+        return `${match?.[1] ?? address}@${observed}`;
       }).sort();
       return { observe: parts.join("\n") };
     }
@@ -1243,7 +1244,9 @@ window.__ModuleLoader__.load({
       );
     }
     async function requestPickerChangeList(sessionId) {
-      return request(
+      const previousWorkspace = workspaceOf(sessionId);
+      const previousVersion = versionOf(sessionId);
+      const value = await request(
         sessionId,
         "changes",
         "",
@@ -1253,6 +1256,12 @@ window.__ModuleLoader__.load({
         "The OpenSpec change list response was not understood.",
         decodeChangeList
       );
+      const workspace = workspaceOf(sessionId);
+      const version = versionOf(sessionId);
+      if (workspace !== void 0 && workspace === previousWorkspace && version !== void 0 && (previousVersion === void 0 || version > previousVersion)) {
+        notifyBinding({ kind: "advanced", sessionId, workspace, version });
+      }
+      return value;
     }
     async function requestTotalSegment(sessionId, segment, fresh = false) {
       return request(
@@ -2219,8 +2228,9 @@ window.__ModuleLoader__.load({
         }
         if (current.live) {
           current.live = false;
+          const previous = current.baseline;
           forgetObservedVersion(props.address);
-          changed.current(void 0);
+          changed.current(void 0, previous);
         }
       }, [status, version]);
       return null;
@@ -2572,10 +2582,7 @@ window.__ModuleLoader__.load({
                 ...base.current,
                 ...next.specs.length === 0 ? {} : { specs: next.specs },
                 ...next.deltas === void 0 ? {} : { deltas: next.deltas },
-                ...next.modified === null ? {} : { modified: next.modified },
-                pending: (base.current.pending ?? []).filter(
-                  (part) => part !== "bodies" && part !== "deltas"
-                )
+                ...next.modified === null ? {} : { modified: next.modified }
               };
               failures.current.delete("artifact:specs");
               setFailure(
@@ -2661,7 +2668,7 @@ window.__ModuleLoader__.load({
             setFailure(void 0);
             publish();
             if (fast.parts === true) {
-              partFreshness.current = fresh;
+              partFreshness.current = typeof fresh === "object" ? fresh : false;
               setRefreshing(true);
               for (const part of changePartsFor(fast.change, void 0)) {
                 due.current.add(part);
@@ -2777,7 +2784,13 @@ window.__ModuleLoader__.load({
       const notify = useLiveReload(() => {
         const pending = batch.current;
         batch.current = { names: /* @__PURE__ */ new Set(), membership: false, versions: /* @__PURE__ */ new Map() };
-        const fresh = observationFreshness([...pending.versions.entries()]);
+        const fresh = observationFreshness(
+          [...pending.versions.entries()].map(([address, [version, previous]]) => [
+            address,
+            version,
+            previous
+          ])
+        );
         if (pending.membership) {
           latest.current.reconcile(fresh);
           return;
@@ -2792,13 +2805,13 @@ window.__ModuleLoader__.load({
       const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows);
       const addresses = [...fileAddresses, ...directoryAddresses];
       observation.add(addresses);
-      const changed = (address, version) => {
+      const changed = (address, version, previous) => {
         if (disposed.current) return;
         const target = observedChange(props.sessionId, address);
         if (target === void 0) return;
         const visible = typeof props.visible === "function" ? props.visible() : props.visible;
         if (version === void 0 && visible === false) return;
-        batch.current.versions.set(address, version);
+        batch.current.versions.set(address, [version, previous]);
         if ("membership" in target) batch.current.membership = true;
         else batch.current.names.add(target.name);
         notify();
@@ -2809,7 +2822,7 @@ window.__ModuleLoader__.load({
           address,
           useResource: props.useResource,
           settle: observation.settle,
-          change: (version) => changed(address, version)
+          change: (version, previous) => changed(address, version, previous)
         },
         address
       ));
@@ -2817,7 +2830,11 @@ window.__ModuleLoader__.load({
     function DirectoryObservation(props) {
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()];
+        const entries = [...dirty.current.entries()].map(([address2, [version, previous]]) => [
+          address2,
+          version,
+          previous
+        ]);
         dirty.current.clear();
         props.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
@@ -2830,10 +2847,10 @@ window.__ModuleLoader__.load({
           address,
           useResource: props.useResource,
           settle: observation.settle,
-          change: (version) => {
+          change: (version, previous) => {
             const visible = typeof props.visible === "function" ? props.visible() : props.visible;
             if (version === void 0 && visible === false) return;
-            dirty.current.set(address, version);
+            dirty.current.set(address, [version, previous]);
             observation.change();
           }
         }
@@ -3069,6 +3086,25 @@ window.__ModuleLoader__.load({
                 );
               }
             }
+            if (removedKnown) {
+              const workspace = response.workspace ?? previousList?.workspace;
+              const version = response.version ?? previousList?.version;
+              if (workspace !== void 0 && version !== void 0) {
+                const key = `${workspace}\0${String(version)}`;
+                totalsRequests.current.delete(`${key}\0archive`);
+                previewRequests.current.delete(key);
+                setPreview(void 0);
+                setPreviewFailure(void 0);
+                setTotals((previous) => {
+                  if (previous.workspace !== workspace || previous.version !== version || previous.counts.archived === void 0) {
+                    return previous;
+                  }
+                  const counts = { ...previous.counts };
+                  delete counts.archived;
+                  return { ...previous, counts };
+                });
+              }
+            }
           },
           () => {
             if (rowSequences.current.get(name) === current) changes.reload(true);
@@ -3079,7 +3115,7 @@ window.__ModuleLoader__.load({
       const settleReload = useLiveReload(() => {
         const names = [...settledNames.current];
         settledNames.current.clear();
-        for (const name of names) refreshRow(name, true);
+        for (const name of names) refreshRow(name, "verify");
       });
       const onSettled = (entries) => {
         for (const entry of entries) settledNames.current.add(entry.change);
@@ -3160,7 +3196,12 @@ window.__ModuleLoader__.load({
           }
           if (notice.kind === "row") {
             const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
-            if (mine) refreshRow(notice.name, notice.fresh === true);
+            if (mine) refreshRow(notice.name, notice.fresh === true ? "verify" : false);
+            return;
+          }
+          if (notice.kind === "advanced") {
+            if (notice.sessionId !== sessionId || notice.workspace !== workspaceOf(sessionId)) return;
+            reloadForNewerVersion({ workspace: notice.workspace, version: notice.version });
             return;
           }
           if (notice.kind === "confirmed") return;
@@ -3324,7 +3365,11 @@ window.__ModuleLoader__.load({
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()];
+        const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
+          address,
+          version,
+          previous
+        ]);
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
@@ -3386,9 +3431,9 @@ window.__ModuleLoader__.load({
             address,
             useResource,
             settle: observation.settle,
-            change: (version) => {
+            change: (version, previous) => {
               if (!tab.visible && version === void 0) return;
-              dirty.current.set(address, version);
+              dirty.current.set(address, [version, previous]);
               observation.change();
             }
           },
@@ -3474,7 +3519,11 @@ window.__ModuleLoader__.load({
       const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
       const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
       const notify = useLiveReload(() => {
-        const entries = [...dirty.current.entries()];
+        const entries = [...dirty.current.entries()].map(([address2, [version, previous]]) => [
+          address2,
+          version,
+          previous
+        ]);
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
@@ -3489,9 +3538,9 @@ window.__ModuleLoader__.load({
             address,
             useResource,
             settle: observation.settle,
-            change: (version) => {
+            change: (version, previous) => {
               if (!tab.visible && version === void 0) return;
-              dirty.current.set(address, version);
+              dirty.current.set(address, [version, previous]);
               observation.change();
             }
           }

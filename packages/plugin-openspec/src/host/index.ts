@@ -624,7 +624,6 @@ function routeRead<T>(
 ): Promise<VersionedRead<T>> {
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
-  const observed = params.get('version')
   const observe = params.get('observe')
   if (fresh && observe !== null) {
     if (reads.applyObservation(workspace, observe)) {
@@ -643,13 +642,24 @@ function routeRead<T>(
       retry: () => run(false),
     })
   }
-  const current = reads.versionOf(workspace)
-  const reconcile = fresh && (observed === null || observed === String(current))
+  const reconcile = forcedReadReconciles(reads, workspace, request)
   if (reconcile) reads.invalidate(workspace, keep)
   return reads.read(workspace, name, () => run(reconcile), {
     fresh: reconcile,
     retry: () => run(false),
   })
+}
+
+/**
+ * Whether a request forces the source check at the workspace's current version.
+ * A fresh request without a displayed version, or displaying the current one,
+ * reconciles once; a request displaying an older version joins current work.
+ */
+function forcedReadReconciles(reads: WorkspaceReads, workspace: string, request: Request): boolean {
+  const params = new URL(request.url).searchParams
+  if (params.get('fresh') !== '1') return false
+  const observed = params.get('version')
+  return observed === null || observed === String(reads.versionOf(workspace))
 }
 
 /**
@@ -1022,7 +1032,9 @@ function registerRoutes(ctx: Context): void {
                 ...(requestedArtifact === null ? {} : { parts: true }),
               }
             }
-            if (!saveUpdate) await requireCurrentMembership()
+            if (!saveUpdate && !forcedReadReconciles(reads, workspace, request)) {
+              await requireCurrentMembership()
+            }
             const result = saveUpdate
               ? await previewRead(reads, workspace, request, [], () => runFast(false))
               : await routeRead(
@@ -1109,7 +1121,9 @@ function registerRoutes(ctx: Context): void {
                   }
               }
             }
-            if (!saveUpdate) await requireCurrentMembership()
+            if (!saveUpdate && !forcedReadReconciles(reads, workspace, request)) {
+              await requireCurrentMembership()
+            }
             const result = saveUpdate
               ? await previewRead(reads, workspace, request, [], () => runPart(false))
               : await routeRead(

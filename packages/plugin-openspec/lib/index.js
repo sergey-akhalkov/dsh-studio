@@ -412,7 +412,6 @@ function workspaceProducers(reads, workspace, fresh = false) {
 function routeRead(reads, workspace, request, name, run, keep = []) {
     const params = new URL(request.url).searchParams;
     const fresh = params.get('fresh') === '1';
-    const observed = params.get('version');
     const observe = params.get('observe');
     if (fresh && observe !== null) {
         if (reads.applyObservation(workspace, observe)) {
@@ -431,14 +430,25 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
             retry: () => run(false),
         });
     }
-    const current = reads.versionOf(workspace);
-    const reconcile = fresh && (observed === null || observed === String(current));
+    const reconcile = forcedReadReconciles(reads, workspace, request);
     if (reconcile)
         reads.invalidate(workspace, keep);
     return reads.read(workspace, name, () => run(reconcile), {
         fresh: reconcile,
         retry: () => run(false),
     });
+}
+/**
+ * Whether a request forces the source check at the workspace's current version.
+ * A fresh request without a displayed version, or displaying the current one,
+ * reconciles once; a request displaying an older version joins current work.
+ */
+function forcedReadReconciles(reads, workspace, request) {
+    const params = new URL(request.url).searchParams;
+    if (params.get('fresh') !== '1')
+        return false;
+    const observed = params.get('version');
+    return observed === null || observed === String(reads.versionOf(workspace));
 }
 /**
  * Execute one save-triggered known-file preview without retaining its result in
@@ -768,8 +778,9 @@ function registerRoutes(ctx) {
                                 ...(requestedArtifact === null ? {} : { parts: true }),
                             };
                         };
-                        if (!saveUpdate)
+                        if (!saveUpdate && !forcedReadReconciles(reads, workspace, request)) {
                             await requireCurrentMembership();
+                        }
                         const result = saveUpdate
                             ? await previewRead(reads, workspace, request, [], () => runFast(false))
                             : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast);
@@ -842,8 +853,9 @@ function registerRoutes(ctx) {
                                     };
                             }
                         };
-                        if (!saveUpdate)
+                        if (!saveUpdate && !forcedReadReconciles(reads, workspace, request)) {
                             await requireCurrentMembership();
+                        }
                         const result = saveUpdate
                             ? await previewRead(reads, workspace, request, [], () => runPart(false))
                             : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart);
