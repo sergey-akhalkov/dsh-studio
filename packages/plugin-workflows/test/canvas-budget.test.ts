@@ -85,10 +85,11 @@ describe('React Flow dependency', () => {
     // Recorded with the resizable three-pane workbench, the card inspector, the
     // review and engine-gate contract cards, the session-row review mark, the
     // live-review header seat, the interactive review panel with its grouped
-    // feed, the settings page, and the step-preparation phase table with its
-    // documented boundaries: esbuild bundle 750,474 bytes, the shipped
-    // lib/client.js 819,421 bytes (the loader wrapper indents every line),
-    // minified 395,488 bytes, gzip 114,690 bytes. The workbench added React
+    // feed, the settings page, the step-preparation phase table, the review
+    // status and managed-merge wiring, and the session-responsiveness
+    // projection: esbuild bundle 759,194 bytes, the shipped lib/client.js
+    // 828,941 bytes (the loader wrapper indents every line), minified 400,380
+    // bytes, gzip 116,285 bytes. The workbench added React
     // Flow's Background/Controls, the shipped brick icons, the splitter and the
     // run menu to the one static client artifact; the review panel added the
     // retained rows, verdict/prompt detail, measured placement, dismissal store,
@@ -97,12 +98,12 @@ describe('React Flow dependency', () => {
     // estimate. Shortcut: revisit the 250 KB budget when scripts/build.ts
     // minifies clients or permits a canvas chunk; the ceilings below keep roughly
     // 4 KB of slack over the recorded values so a regression stays visible.
-    expect(record.minifiedBytes).toBeLessThan(399_500)
-    expect(record.bundleBytes).toBeLessThan(754_500)
-    expect(record.gzipBytes).toBeLessThan(118_700)
+    expect(record.minifiedBytes).toBeLessThan(404_500)
+    expect(record.bundleBytes).toBeLessThan(763_500)
+    expect(record.gzipBytes).toBeLessThan(120_500)
     expect(record.minifiedBytes).toBeGreaterThan(100 * 1024)
     if (record.artifactBytes !== undefined) {
-      expect(record.artifactBytes).toBeLessThan(823_500)
+      expect(record.artifactBytes).toBeLessThan(833_500)
     }
   })
 

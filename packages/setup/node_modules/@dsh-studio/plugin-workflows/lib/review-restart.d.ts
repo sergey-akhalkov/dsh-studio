@@ -1,6 +1,6 @@
 import type { Definition, Step } from './definitions.js';
-import { type WorkflowRun } from './runs.js';
 import type { MergeConflictIdentity } from './merge-authorization.js';
+import { type WorkflowRun } from './runs.js';
 /**
  * The restart cleanup: a fresh review round supersedes the interrupted runs of
  * its own unit. Recovery already marked them interrupted; this write settles
