@@ -251,6 +251,7 @@ export interface FlashAssessmentRoute {
   readonly provider: string
   readonly model?: string
   readonly reasoningEffort?: string
+  readonly agentOptions?: Readonly<Record<string, unknown>>
   readonly readOnly: true
   readonly reviewAuthority: false
   readonly bounds: typeof ASSESSMENT_BOUNDS
@@ -332,16 +333,23 @@ export function resolveAssessmentRoute(
       ),
     }
   }
+  const agentOptions = reviewer.agentOptions
+  const effectiveModel =
+    reviewer.model ?? (typeof agentOptions?.model === 'string' ? agentOptions.model : undefined)
+  const effectiveReasoningEffort =
+    reviewer.reasoningEffort ??
+    (typeof agentOptions?.reasoningEffort === 'string' ? agentOptions.reasoningEffort : undefined)
   return {
     ok: true,
     route: {
       kind: 'flash_subagent',
       targetId: ASSESSMENT_ROUTE_TARGET,
       provider: reviewer.provider,
-      ...(reviewer.model === undefined ? {} : { model: reviewer.model }),
-      ...(reviewer.reasoningEffort === undefined
+      ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
+      ...(effectiveReasoningEffort === undefined
         ? {}
-        : { reasoningEffort: reviewer.reasoningEffort }),
+        : { reasoningEffort: effectiveReasoningEffort }),
+      ...(agentOptions === undefined ? {} : { agentOptions: { ...agentOptions } }),
       readOnly: true,
       reviewAuthority: false,
       bounds: ASSESSMENT_BOUNDS,
@@ -535,6 +543,102 @@ export interface AssessmentRunFailure {
 
 export type AssessmentRunOutcome = AssessmentRunSuccess | AssessmentRunFailure
 
+/** Exact launch request handed to the real subagent adapter boundary. */
+export interface AssessmentRunnerRequest {
+  readonly provider: string
+  readonly prompt: string
+  readonly label: string
+  readonly delivery: 'caller'
+  readonly readOnly: true
+  readonly reviewAuthority: false
+  readonly bounds: typeof ASSESSMENT_BOUNDS
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly agentOptions?: Readonly<Record<string, unknown>>
+}
+
+export interface AssessmentRunnerResult {
+  readonly completed: boolean
+  readonly result?: unknown
+  readonly text?: string
+  readonly error?: string
+}
+
+export interface AssessmentRunner {
+  run(request: AssessmentRunnerRequest, signal?: AbortSignal): Promise<AssessmentRunnerResult>
+}
+
+/** Build the read-only launch request without dropping effective provider options. */
+export function buildAssessmentLaunch(request: AssessmentRequest): AssessmentRunnerRequest {
+  if (request.route.kind !== 'flash_subagent') {
+    throw new Error('bounded assessment launch requires a configured Flash subagent route')
+  }
+  const route = request.route
+  if (route.targetId !== ASSESSMENT_ROUTE_TARGET || route.provider.trim() === '') {
+    throw new Error('bounded assessment launch requires the configured reviewers.flash provider')
+  }
+  if (
+    request.readOnly !== true ||
+    request.reviewAuthority !== false ||
+    route.readOnly !== true ||
+    route.reviewAuthority !== false
+  ) {
+    throw new Error('bounded assessment launch must remain read-only with no review authority')
+  }
+  const agentOptions = route.agentOptions === undefined ? undefined : { ...route.agentOptions }
+  const effectiveModel =
+    route.model ?? (typeof agentOptions?.model === 'string' ? agentOptions.model : undefined)
+  const effectiveReasoningEffort =
+    route.reasoningEffort ??
+    (typeof agentOptions?.reasoningEffort === 'string' ? agentOptions.reasoningEffort : undefined)
+  return {
+    provider: route.provider,
+    prompt: request.prompt,
+    label: `workflows assessment ${request.assessmentId}`.slice(0, 120),
+    delivery: 'caller',
+    readOnly: true,
+    reviewAuthority: false,
+    bounds: request.bounds,
+    ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
+    ...(effectiveReasoningEffort === undefined
+      ? {}
+      : { reasoningEffort: effectiveReasoningEffort }),
+    ...(agentOptions === undefined ? {} : { agentOptions }),
+  }
+}
+
+function assessmentLaunchFailure(
+  request: AssessmentRequest,
+  message: string,
+  action: string,
+): AssessmentRunFailure {
+  const error = assessmentError('CAPABILITY_UNAVAILABLE', message, {
+    executionId: request.executionId,
+    retryable: true,
+    details: {
+      target: ASSESSMENT_ROUTE_TARGET,
+      recovery: {
+        action,
+        message,
+        maxAttempts: ASSESSMENT_BOUNDS.maxAttempts,
+        retryAfterMs: ASSESSMENT_RECONCILE_AFTER_MS,
+      },
+    },
+  })
+  return {
+    ok: false,
+    error,
+    attempts: 0,
+    elapsedMs: 0,
+    route: request.route,
+    boundedRecovery: {
+      action,
+      maxAttempts: ASSESSMENT_BOUNDS.maxAttempts,
+      retryAfterMs: ASSESSMENT_RECONCILE_AFTER_MS,
+    },
+  }
+}
+
 /**
  * Run one bounded planner with timeout, retry and output caps. A slow planner
  * returns a structured failure; it never delays other ready work.
@@ -637,11 +741,23 @@ export async function runBoundedAssessment(options: {
             retryable: true,
             details: { timeoutMs, route: options.request.route.targetId },
           })
-        : assessmentError('INVALID_RESULT', `assessment planner failed: ${String(error)}`, {
-            executionId: options.request.executionId,
-            retryable: true,
-            details: { route: options.request.route.targetId },
-          })
+        : typeof error === 'object' &&
+            error !== null &&
+            (error as { name?: unknown }).name === 'ConfigError'
+          ? assessmentError(
+              'CAPABILITY_UNAVAILABLE',
+              `assessment route is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+              {
+                executionId: options.request.executionId,
+                retryable: true,
+                details: { route: options.request.route.targetId },
+              },
+            )
+          : assessmentError('INVALID_RESULT', `assessment planner failed: ${String(error)}`, {
+              executionId: options.request.executionId,
+              retryable: true,
+              details: { route: options.request.route.targetId },
+            })
       if (attempts < options.request.bounds.maxAttempts && retryDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
       }
@@ -668,6 +784,53 @@ export async function runBoundedAssessment(options: {
   }
 }
 
+/**
+ * Run the bounded assessment through the real subagent adapter boundary,
+ * preserving the effective Flash provider/options and the read-only bounds.
+ */
+export async function runAssessmentWithRunner(options: {
+  readonly request: AssessmentRequest
+  readonly runner: AssessmentRunner
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly retryDelayMs?: number
+}): Promise<AssessmentRunOutcome> {
+  let launch: AssessmentRunnerRequest
+  try {
+    launch = buildAssessmentLaunch(options.request)
+  } catch (error) {
+    return assessmentLaunchFailure(
+      options.request,
+      error instanceof Error ? error.message : String(error),
+      'configure_reviewers_flash',
+    )
+  }
+  return runBoundedAssessment({
+    request: options.request,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.retryDelayMs === undefined ? {} : { retryDelayMs: options.retryDelayMs }),
+    run: async (request, signal) => {
+      const current = buildAssessmentLaunch(request)
+      if (
+        current.provider !== launch.provider ||
+        current.model !== launch.model ||
+        current.reasoningEffort !== launch.reasoningEffort ||
+        JSON.stringify(current.agentOptions ?? {}) !== JSON.stringify(launch.agentOptions ?? {})
+      ) {
+        throw new Error('assessment launch route changed after request construction')
+      }
+      const child = await options.runner.run(current, signal)
+      if (child.completed !== true) {
+        throw new Error(child.error ?? 'assessment worker stopped without completing')
+      }
+      if (child.result !== undefined) return child.result
+      if (child.text !== undefined) return child.text
+      return null
+    },
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Execution-child partition validation
 // ---------------------------------------------------------------------------
@@ -690,6 +853,11 @@ export interface VerifiedRelinquishment {
   readonly revision: string
   readonly releasedTaskIds: readonly string[]
   readonly releasedPaths: readonly string[]
+  readonly executionId?: string
+  readonly scopeRevision?: number
+  readonly attemptId?: string
+  readonly generation?: number
+  readonly fingerprint?: string
 }
 
 export interface PartitionIssue {
@@ -935,6 +1103,7 @@ function activeParentWriter(input: ExecutionPartitionInput, parentLaneId: string
   return (
     input.assignments?.some(
       (attempt) =>
+        attempt.executionId === input.executionId &&
         attempt.laneId === parentLaneId &&
         attempt.attemptState === 'confirmed' &&
         attempt.endedAt === undefined,
@@ -948,16 +1117,67 @@ function validRelinquishment(
   parent: PartitionParent,
 ): VerifiedRelinquishment | undefined {
   const releasedTaskIds = new Set(parent.unfinishedTaskIds)
-  return input.verifiedRelinquishments?.find(
-    (item) =>
-      item.laneId === parentLaneId &&
-      Number.isFinite(item.verifiedAt) &&
-      typeof item.revision === 'string' &&
-      item.revision.length > 0 &&
-      [...releasedTaskIds].every((taskId) => item.releasedTaskIds.includes(taskId)) &&
-      (parent.paths.length === 0 ||
-        parent.paths.every((path) => pathCoveredByAny(path, item.releasedPaths))),
+  const activeAttempts = (input.assignments ?? []).filter(
+    (attempt) =>
+      attempt.executionId === input.executionId &&
+      attempt.laneId === parentLaneId &&
+      attempt.endedAt === undefined &&
+      (attempt.attemptState === 'confirmed' ||
+        attempt.attemptState === 'intent' ||
+        attempt.attemptState === 'submitted' ||
+        attempt.attemptState === 'accepted'),
   )
+  const currentLane = input.existingLanes?.find((lane) => lane.id === parentLaneId)
+  return input.verifiedRelinquishments?.find((item) => {
+    if (
+      item.laneId !== parentLaneId ||
+      !Number.isFinite(item.verifiedAt) ||
+      typeof item.revision !== 'string' ||
+      item.revision.length === 0 ||
+      item.executionId !== input.executionId ||
+      item.scopeRevision !== input.scopeRevision ||
+      typeof item.attemptId !== 'string' ||
+      item.attemptId.length === 0 ||
+      typeof item.generation !== 'number' ||
+      !Number.isSafeInteger(item.generation) ||
+      typeof item.fingerprint !== 'string' ||
+      item.fingerprint.length === 0
+    ) {
+      return false
+    }
+    if (![...releasedTaskIds].every((taskId) => item.releasedTaskIds.includes(taskId))) {
+      return false
+    }
+    if (
+      parent.paths.length > 0 &&
+      !parent.paths.every((path) => pathCoveredByAny(path, item.releasedPaths))
+    ) {
+      return false
+    }
+    if (activeAttempts.length > 0) {
+      const current = activeAttempts.find(
+        (attempt) =>
+          attempt.assignmentId === item.attemptId &&
+          attempt.generation === item.generation &&
+          attempt.fingerprint === item.fingerprint,
+      )
+      if (current === undefined) return false
+      const startedAt = current.startedAt ?? current.confirmedAt
+      if (startedAt === undefined || item.verifiedAt < startedAt) return false
+      if (currentLane !== undefined && currentLane.fingerprint !== current.fingerprint) {
+        return false
+      }
+      return true
+    }
+    if (
+      currentLane !== undefined &&
+      currentLane.fingerprint !== undefined &&
+      item.fingerprint !== currentLane.fingerprint
+    ) {
+      return false
+    }
+    return true
+  })
 }
 
 /**
@@ -1144,22 +1364,6 @@ export function validateExecutionPartition(
       }
     }
   }
-  const missingDeliverables: string[] = []
-  if (parent.requiredDeliverables !== undefined) {
-    for (const deliverable of parent.requiredDeliverables) {
-      if (!deliverableOwners.has(deliverable)) missingDeliverables.push(deliverable)
-    }
-    if (missingDeliverables.length > 0) {
-      wholeIssues.push(
-        issue(
-          'INCOMPLETE_PARTITION',
-          `required deliverables are not covered: ${missingDeliverables.join(', ')}`,
-          { details: { missingDeliverables } },
-        ),
-      )
-    }
-  }
-
   // Conflicting write claims need an explicit ordering edge; shared outputs need an owner or serialization.
   const openChildren = (): ExecutionChild[] =>
     proposed.filter((child) => (issuesByChild.get(child.childId) ?? []).length === 0)
@@ -1266,6 +1470,19 @@ export function validateExecutionPartition(
   candidates = openChildren()
 
   const accepted = candidates
+  const acceptedDeliverables = new Set(accepted.flatMap((child) => child.deliverableSubsets ?? []))
+  const missingDeliverables = (parent.requiredDeliverables ?? []).filter(
+    (deliverable) => !acceptedDeliverables.has(deliverable),
+  )
+  if (missingDeliverables.length > 0) {
+    wholeIssues.push(
+      issue(
+        'INCOMPLETE_PARTITION',
+        `required deliverables are not covered by accepted children: ${missingDeliverables.join(', ')}`,
+        { details: { missingDeliverables } },
+      ),
+    )
+  }
   const acceptedIds = new Set(accepted.map((child) => child.childId))
   const ordering = conflictAnalysis.ordered.filter(
     (entry) => acceptedIds.has(entry.before) && acceptedIds.has(entry.after),
@@ -1317,6 +1534,12 @@ export interface ProposedPartitionsOutcome {
   readonly rejected: readonly RejectedPartition[]
   readonly ordering: readonly ConflictOrder[]
   readonly issues: readonly PartitionIssue[]
+  readonly missingDeliverables: readonly MissingDeliverable[]
+}
+
+export interface MissingDeliverable {
+  readonly parentPlanKey: string
+  readonly deliverable: string
 }
 
 function unitForPlanKey(
@@ -1325,32 +1548,6 @@ function unitForPlanKey(
 ): ExecutableUnit | undefined {
   const change = parentPlanKey.split('#')[0] ?? parentPlanKey
   return units.find((unit) => unit.change === change || unit.id === change)
-}
-
-function defaultParentForPlanKey(
-  context: ProposedPartitionContext,
-  parentPlanKey: string,
-  children: readonly ExecutionChild[],
-): PartitionParent | PartitionIssue {
-  const unit = unitForPlanKey(context.units, parentPlanKey)
-  if (unit === undefined) {
-    return issue('INVALID_PARTITION', `no accepted unit matches parent plan key ${parentPlanKey}`, {
-      details: { parentPlanKey },
-    })
-  }
-  const settled = new Set(context.settledObligations ?? [])
-  const unfinishedTaskIds = unit.tasks.filter(
-    (taskId) => !settled.has(taskObligationId(unit.id, taskId)),
-  )
-  return {
-    planKey: parentPlanKey,
-    parentLaneId: parentPlanKey,
-    headingFingerprint: children[0]?.parentHeadingFingerprint ?? '',
-    unfinishedTaskIds,
-    paths: [...unit.paths],
-    mode: 'write',
-    state: context.lanes?.find((lane) => lane.id === parentPlanKey)?.state,
-  }
 }
 
 /** Validate proposed partitions independently per parent plan lane. */
@@ -1366,19 +1563,56 @@ export function validateProposedPartitions(
     groups.set(key, list)
   }
   const accepted: ExecutionChild[] = []
-  const rejected: RejectedPartition[] = []
+  const rejectedById = new Map<string, PartitionIssue[]>()
   const issues: PartitionIssue[] = []
   const ordering: ConflictOrder[] = []
+  const missingDeliverables: MissingDeliverable[] = []
+  const relinquishedLaneIds = new Set<string>()
+  const allProposedIds = new Set(
+    context.proposed.map((child) =>
+      typeof child.childId === 'string' ? child.childId : String(child.childId),
+    ),
+  )
+  const knownTargets = [...new Set([...(context.knownTargets ?? []), ...allProposedIds])]
   for (const [parentPlanKey, children] of [...groups.entries()].sort(([left], [right]) =>
     left.localeCompare(right),
   )) {
-    const parent =
-      context.partitionParents?.[parentPlanKey] ??
-      defaultParentForPlanKey(context, parentPlanKey, children)
-    if ('code' in parent) {
-      issues.push(parent)
+    const parent = context.partitionParents?.[parentPlanKey]
+    if (parent === undefined) {
+      const unknown = issue(
+        'INVALID_PARTITION',
+        `no verified partition parent matches plan key ${parentPlanKey}`,
+        { details: { parentPlanKey } },
+      )
+      issues.push(unknown)
       for (const child of children) {
-        rejected.push({ childId: child.childId, issues: [parent] })
+        rejectedById.set(child.childId, [unknown])
+      }
+      continue
+    }
+    const existingParentLane = context.lanes?.find(
+      (lane) => lane.id === (parent.parentLaneId ?? parent.planKey),
+    )
+    const parentIssue =
+      parent.planKey !== parentPlanKey
+        ? issue(
+            'INVALID_PARTITION',
+            `partition parent key ${parent.planKey} does not match requested plan key ${parentPlanKey}`,
+            { details: { parentPlanKey, parentKey: parent.planKey } },
+          )
+        : parent.headingFingerprint.trim().length === 0 ||
+            (existingParentLane?.child !== undefined &&
+              existingParentLane.child.parentHeadingFingerprint !== parent.headingFingerprint)
+          ? issue(
+              'INVALID_FINGERPRINT',
+              `partition parent ${parentPlanKey} heading fingerprint is not current`,
+              { details: { parentPlanKey } },
+            )
+          : undefined
+    if (parentIssue !== undefined) {
+      issues.push(parentIssue)
+      for (const child of children) {
+        rejectedById.set(child.childId, [parentIssue])
       }
       continue
     }
@@ -1389,7 +1623,7 @@ export function validateProposedPartitions(
         : (context.authorization.allowedPaths[unit.id] ??
           context.authorization.allowedPaths[unit.change ?? unit.id] ??
           unit.paths)
-    const outcome = validateExecutionPartition({
+    const partitionInput: ExecutionPartitionInput = {
       executionId: context.executionId,
       scopeRevision: context.scopeRevision,
       parent,
@@ -1407,14 +1641,95 @@ export function validateProposedPartitions(
       ...(context.verifiedRelinquishments === undefined
         ? {}
         : { verifiedRelinquishments: context.verifiedRelinquishments }),
-      ...(context.knownTargets === undefined ? {} : { knownTargets: context.knownTargets }),
-    })
+      ...(knownTargets.length === 0 ? {} : { knownTargets }),
+    }
+    const parentLaneId = parent.parentLaneId ?? parent.planKey
+    if (
+      activeParentWriter(partitionInput, parentLaneId) &&
+      validRelinquishment(partitionInput, parentLaneId, parent) !== undefined
+    ) {
+      relinquishedLaneIds.add(parentLaneId)
+    }
+    const outcome = validateExecutionPartition(partitionInput)
     accepted.push(...outcome.accepted)
-    rejected.push(...outcome.rejected)
+    for (const rejected of outcome.rejected) {
+      rejectedById.set(rejected.childId, [...rejected.issues])
+    }
     issues.push(...outcome.issues)
     ordering.push(...outcome.ordering)
+    for (const deliverable of outcome.missingDeliverables) {
+      missingDeliverables.push({ parentPlanKey, deliverable })
+    }
   }
-  return { accepted, rejected, ordering, issues }
+
+  const acceptedById = new Map(accepted.map((child) => [child.childId, child]))
+  const deps: Record<string, readonly string[]> = { ...(context.partitionDependencies ?? {}) }
+  const externalClaims: PathClaim[] = []
+  for (const lane of context.lanes ?? []) {
+    if (lane.executionId !== context.executionId || lane.mode !== 'write') continue
+    if (!ACTIVE_WRITER_STATES.has(lane.state)) continue
+    if (relinquishedLaneIds.has(lane.id) || acceptedById.has(lane.id)) continue
+    externalClaims.push({ laneId: lane.id, paths: lane.paths, mode: lane.mode })
+    if (deps[lane.id] === undefined && lane.dependencies.length > 0) {
+      deps[lane.id] = lane.dependencies
+    }
+  }
+  const mergedClaims: PathClaim[] = [
+    ...accepted.map((child) => ({
+      laneId: child.childId,
+      paths: child.paths,
+      mode: child.mode,
+    })),
+    ...externalClaims,
+  ]
+  const crossAnalysis = analyzeWriteConflicts(mergedClaims, deps)
+  const crossRejected = new Set<string>()
+  for (const conflict of crossAnalysis.conflicts) {
+    for (const laneId of conflict.lanes) {
+      if (!acceptedById.has(laneId)) continue
+      crossRejected.add(laneId)
+      const list = rejectedById.get(laneId) ?? []
+      list.push(
+        issue(
+          'WRITE_CONFLICT',
+          `overlapping write path "${conflict.path}" with ${conflict.lanes.filter((id) => id !== laneId).join(', ')} requires dependency ordering or consolidation`,
+          { childId: laneId, details: { path: conflict.path, lanes: conflict.lanes } },
+        ),
+      )
+      rejectedById.set(laneId, list)
+    }
+  }
+  const finalAccepted = accepted.filter((child) => !crossRejected.has(child.childId))
+  const finalAcceptedIds = new Set(finalAccepted.map((child) => child.childId))
+  const externalIds = new Set(externalClaims.map((claim) => claim.laneId))
+  const orderingKeys = new Set(
+    ordering.map((entry) => `${entry.before}\0${entry.after}\0${entry.path}`),
+  )
+  for (const entry of crossAnalysis.ordered) {
+    const sides = [entry.before, entry.after]
+    if (!sides.some((id) => finalAcceptedIds.has(id))) continue
+    if (!sides.every((id) => finalAcceptedIds.has(id) || externalIds.has(id))) continue
+    const key = `${entry.before}\0${entry.after}\0${entry.path}`
+    if (orderingKeys.has(key)) continue
+    orderingKeys.add(key)
+    ordering.push(entry)
+  }
+  const rejected: RejectedPartition[] = []
+  for (const child of context.proposed) {
+    const childIssues = rejectedById.get(child.childId)
+    if (childIssues !== undefined && childIssues.length > 0) {
+      if (!rejected.some((item) => item.childId === child.childId)) {
+        rejected.push({ childId: child.childId, issues: childIssues })
+      }
+    }
+  }
+  return {
+    accepted: finalAccepted,
+    rejected,
+    ordering,
+    issues,
+    missingDeliverables,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,7 +1762,9 @@ export interface AssessmentContext {
 export interface AssessmentCoverageGap {
   readonly obligationId: string
   readonly reason: string
-  readonly source: 'uncovered' | 'rejected_partition'
+  readonly source: 'uncovered' | 'rejected_partition' | 'missing_deliverable'
+  readonly deliverable?: string
+  readonly parentPlanKey?: string
 }
 
 export interface AssessmentValidationSuccess {
@@ -1461,6 +1778,7 @@ export interface AssessmentValidationSuccess {
   readonly remainingObligationIds: readonly string[]
   readonly examinedObligationIds: readonly string[]
   readonly coverageRatio: number
+  readonly missingDeliverables: readonly string[]
 }
 
 export interface AssessmentValidationFailure {
@@ -1575,13 +1893,16 @@ function unsupportedSerialClaim(
     /\b(heading|existing plan|current plan|same plan|declared sequential|declared serial|as the plan says|plan declares|existing lane says)\b/u
   if (planReference.test(normalized)) return true
   const busyPool =
-    /\b(?:all|every)\s+(?:[\w-]+\s+)?(?:slots?|lanes?|workers?|children|capacity)\s+(?:are\s+|is\s+)?(?:busy|occupied|full|saturated|in use)\b|\b(?:no (?:free )?(?:slots?|capacity|headroom)|pool (?:is )?(?:full|busy|saturated)|capacity (?:is )?(?:exhausted|full|saturated)|all slots busy|busy pool)\b|\bresource (?:constraint|limit|unavailable)\b/u
+    /\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?(?:(?:[\w-]+|\d+)\s+){0,2}(?:slots?|lanes?|workers?|writers?|agents?|children|subagents?|capacity|headroom|resources?|pool)\s+(?:are|is|remain|remains|stay|stays)?\s*(?:(?:currently|now|already|all|fully|completely)\s*)*(?:busy|occupied|full|saturated|in use|exhausted|at capacity|unavailable)\b|\b(?:no|zero)\s+(?:free\s+|available\s+|idle\s+)?(?:slots?|capacity|headroom|workers?|writers?|agents?|children|subagents?|resources?)\b|\b(?:pool|capacity|slots?|workers?|writers?|agents?|children|subagents?|resources?)\s+(?:are|is|remain|remains)?\s*(?:(?:currently|now|already|all|fully|completely)\s*)*(?:full|busy|saturated|exhausted|occupied|unavailable)\b|\b(?:resource|capacity)\s+(?:constraint|limit|unavailable|exhausted|saturated)\b|\bwaiting\s+(?:for|on)\s+(?:a\s+|an\s+|the\s+|free\s+|available\s+)*(?:slots?|capacity|headroom|workers?|writers?|agents?|children|subagents?|resources?|pool)\b|\bbusy pool\b/u
   if (busyPool.test(normalized)) return true
   const genericRelease =
     /^(when free|when possible|later|none|n\/a|tbd|when slots free|when capacity available|when there is capacity)$/u
+  const genericCapacityRelease =
+    /^(?:when|once|after|if)\s+(?:(?:a|an|the|some|any)\s+)?(?:(?:free|available|idle)\s+)?(?:(?:slot|slots|capacity|headroom|worker|workers|writer|writers|agent|agents|child|children|subagent|subagents|resource|resources|pool)(?:\s+(?:is|are|becomes?|be|gets?|frees?|freed|released|available|free|open|up))*|there\s+is\s+(?:a\s+)?(?:free\s+)?(?:slot|capacity|headroom))(?:\s+(?:free|available|open|up))?$/u
   if (
     releaseCondition.trim().length === 0 ||
-    genericRelease.test(normalizeText(releaseCondition))
+    genericRelease.test(normalizeText(releaseCondition)) ||
+    genericCapacityRelease.test(normalizeText(releaseCondition))
   ) {
     return true
   }
@@ -1608,16 +1929,24 @@ function parseUncoveredObligation(
   return null
 }
 
-function confirmedLaneIds(context: AssessmentContext): ReadonlySet<string> {
-  const confirmed = new Set<string>()
+function confirmedAttemptForLane(
+  context: AssessmentContext,
+  lane: ExecutionLane,
+): AssignmentAttempt | undefined {
   for (const attempt of context.assignments ?? []) {
     if (attempt.executionId !== context.executionId) continue
+    if (attempt.laneId !== lane.id) continue
     if (attempt.generation !== context.authorization.generation) continue
     if (attempt.attemptState !== 'confirmed') continue
     if (attempt.endedAt !== undefined) continue
-    confirmed.add(attempt.laneId)
+    if (attempt.fingerprint !== lane.fingerprint) continue
+    if (typeof attempt.confirmedAt !== 'number' || !Number.isFinite(attempt.confirmedAt)) {
+      continue
+    }
+    if (attempt.startedAt !== undefined && attempt.confirmedAt < attempt.startedAt) continue
+    return attempt
   }
-  return confirmed
+  return undefined
 }
 
 function obligationCoveredByLane(
@@ -1711,14 +2040,57 @@ export function validateAssessmentResult(
       ),
     }
   }
+  if (result.assessmentId !== context.assessmentId) {
+    return {
+      ok: false,
+      error: assessmentError(
+        'STALE_INPUT',
+        `assessment ${result.assessmentId} does not match the current attempt ${context.assessmentId}`,
+        {
+          executionId,
+          retryable: true,
+          details: {
+            resultAssessmentId: result.assessmentId,
+            expectedAssessmentId: context.assessmentId,
+          },
+        },
+      ),
+    }
+  }
   const captured = new Map<string, AssessmentTrigger>()
   for (const trigger of context.capturedTriggers) {
+    if (trigger.executionId !== executionId) {
+      return {
+        ok: false,
+        error: assessmentError(
+          'STALE_INPUT',
+          `captured trigger ${trigger.triggerId} belongs to another execution`,
+          {
+            executionId,
+            details: {
+              triggerId: trigger.triggerId,
+              triggerExecutionId: trigger.executionId,
+            },
+          },
+        ),
+      }
+    }
     if (trigger.scopeRevision !== authorization.scopeRevision) {
       return {
         ok: false,
         error: assessmentError(
           'STALE_REVISION',
           `captured trigger ${trigger.triggerId} belongs to superseded scope revision ${String(trigger.scopeRevision)}`,
+          { executionId, details: { triggerId: trigger.triggerId } },
+        ),
+      }
+    }
+    if (captured.has(trigger.triggerId)) {
+      return {
+        ok: false,
+        error: assessmentError(
+          'INVALID_ASSESSMENT',
+          `captured triggers repeat identity ${trigger.triggerId}`,
           { executionId, details: { triggerId: trigger.triggerId } },
         ),
       }
@@ -1890,12 +2262,11 @@ export function validateAssessmentResult(
     }
   }
 
-  const confirmedLanes = confirmedLaneIds(context)
   for (const lane of context.lanes ?? []) {
     if (lane.executionId !== executionId) continue
     const isAssignableRoute = ASSIGNABLE_ROUTE_STATES.has(lane.state)
     const isExecuting = EXECUTING_STATES.has(lane.state)
-    const hasConfirmed = confirmedLanes.has(lane.id)
+    const hasConfirmed = confirmedAttemptForLane(context, lane) !== undefined
     if (!isAssignableRoute && !(isExecuting && hasConfirmed)) continue
     if (isAssignableRoute && isExecuting) continue
     for (const obligation of remaining) {
@@ -2028,12 +2399,52 @@ export function validateAssessmentResult(
     }
   }
 
+  const missingDeliverablesByKey = new Map<string, MissingDeliverable>()
+  for (const [planKey, parent] of Object.entries(context.partitionParents ?? {})) {
+    if (parent.planKey !== planKey || parent.requiredDeliverables === undefined) continue
+    const covered = new Set(
+      acceptedChildren
+        .filter((child) => child.parentPlanKey === planKey)
+        .flatMap((child) => child.deliverableSubsets),
+    )
+    for (const deliverable of parent.requiredDeliverables) {
+      if (covered.has(deliverable)) continue
+      missingDeliverablesByKey.set(`${planKey}\u0000${deliverable}`, {
+        parentPlanKey: planKey,
+        deliverable,
+      })
+    }
+  }
+  for (const missing of partitions.missingDeliverables) {
+    missingDeliverablesByKey.set(`${missing.parentPlanKey}\u0000${missing.deliverable}`, missing)
+  }
+  const missingDeliverableGaps: AssessmentCoverageGap[] = []
+  const missingDeliverables: string[] = []
+  for (const missing of missingDeliverablesByKey.values()) {
+    if (!missingDeliverables.includes(missing.deliverable)) {
+      missingDeliverables.push(missing.deliverable)
+    }
+    const outcomeId = [missing.deliverable, outcomeObligationId(missing.deliverable)].find(
+      (id) => inventoryById.get(id)?.kind === 'outcome',
+    )
+    missingDeliverableGaps.push({
+      obligationId: outcomeId ?? `deliverable:${missing.parentPlanKey}:${missing.deliverable}`,
+      reason: `required deliverable ${missing.deliverable} of partition parent ${missing.parentPlanKey} is not covered by an accepted child`,
+      source: 'missing_deliverable',
+      deliverable: missing.deliverable,
+      parentPlanKey: missing.parentPlanKey,
+    })
+  }
+
   const gapsById = new Map<string, AssessmentCoverageGap>()
-  for (const gap of [...explicitGaps, ...rejectedGaps]) {
-    if (coveredIds.has(gap.obligationId) && gap.source === 'rejected_partition') continue
+  for (const gap of [...explicitGaps, ...rejectedGaps, ...missingDeliverableGaps]) {
+    if (coveredIds.has(gap.obligationId) && gap.source === 'rejected_partition') {
+      continue
+    }
     if (!gapsById.has(gap.obligationId)) gapsById.set(gap.obligationId, gap)
   }
   for (const obligationId of [...gapsById.keys()]) {
+    if (gapsById.get(obligationId)?.source === 'missing_deliverable') continue
     const obligation = inventoryById.get(obligationId)
     if (obligation?.kind !== 'outcome') continue
     if (coveredIds.has(obligationId)) gapsById.delete(obligationId)
@@ -2052,6 +2463,7 @@ export function validateAssessmentResult(
     remainingObligationIds: remaining.map((item) => item.id),
     examinedObligationIds: [...inventoryIds],
     coverageRatio: inventory.length === 0 ? 1 : coveredSet.size / inventory.length,
+    missingDeliverables,
   }
 }
 
@@ -2108,18 +2520,42 @@ export function recordEmptyRemainderAssessment(
       ),
     }
   }
-  const staleTrigger = context.capturedTriggers.find(
-    (trigger) => trigger.scopeRevision !== authorization.scopeRevision,
-  )
-  if (staleTrigger !== undefined) {
-    return {
-      ok: false,
-      error: assessmentError(
-        'STALE_REVISION',
-        `captured trigger ${staleTrigger.triggerId} belongs to superseded scope revision`,
-        { executionId: context.executionId, details: { triggerId: staleTrigger.triggerId } },
-      ),
+  const seenTriggerIds = new Set<string>()
+  for (const trigger of context.capturedTriggers) {
+    if (trigger.executionId !== context.executionId) {
+      return {
+        ok: false,
+        error: assessmentError(
+          'STALE_INPUT',
+          `captured trigger ${trigger.triggerId} belongs to another execution`,
+          {
+            executionId: context.executionId,
+            details: { triggerId: trigger.triggerId, triggerExecutionId: trigger.executionId },
+          },
+        ),
+      }
     }
+    if (trigger.scopeRevision !== authorization.scopeRevision) {
+      return {
+        ok: false,
+        error: assessmentError(
+          'STALE_REVISION',
+          `captured trigger ${trigger.triggerId} belongs to superseded scope revision`,
+          { executionId: context.executionId, details: { triggerId: trigger.triggerId } },
+        ),
+      }
+    }
+    if (seenTriggerIds.has(trigger.triggerId)) {
+      return {
+        ok: false,
+        error: assessmentError(
+          'INVALID_ASSESSMENT',
+          `captured triggers repeat identity ${trigger.triggerId}`,
+          { executionId: context.executionId, details: { triggerId: trigger.triggerId } },
+        ),
+      }
+    }
+    seenTriggerIds.add(trigger.triggerId)
   }
   return {
     ok: true,
@@ -2369,10 +2805,10 @@ export function captureAssessmentInputs(
 export function completeAssessment(
   schedule: AssessmentSchedule,
   assessment: Pick<AssessmentResult, 'triggerIds'>,
-  validation: { readonly ok: boolean },
+  validation: { readonly ok: boolean; readonly complete: boolean },
   now: number,
 ): AssessmentSchedule {
-  if (schedule.terminal !== null || !validation.ok) return schedule
+  if (schedule.terminal !== null || !validation.ok || !validation.complete) return schedule
   const covered = new Set([...schedule.coveredTriggerIds, ...assessment.triggerIds])
   const pendingTriggerIds = schedule.pendingTriggerIds.filter((id) => !covered.has(id))
   const captured = schedule.captured.filter(
@@ -2488,16 +2924,28 @@ export function releaseAssessmentSuspension(
   const kind =
     input.kind ??
     (schedule.suspended.reason === 'owner_decision' ? 'goal_change' : 'resource_release')
-  const triggerId =
-    input.triggerId === undefined
-      ? uniqueTriggerId(
-          schedule,
-          `${schedule.executionId}:release:${String(schedule.triggerOrdinal + 1)}`,
-        )
-      : input.triggerId
   let next: AssessmentSchedule = { ...schedule, suspended: null }
-  next = appendTrigger(next, kind, input.now, triggerId)
-  const trigger = next.triggers.find((item) => item.triggerId === triggerId) ?? null
+  let trigger: AssessmentTrigger | null = null
+  const existing =
+    input.triggerId === undefined
+      ? undefined
+      : next.triggers.find((item) => item.triggerId === input.triggerId)
+  if (existing !== undefined && !next.coveredTriggerIds.includes(existing.triggerId)) {
+    // A release event already recorded during suspension is reused once.
+    trigger = existing
+    if (!next.pendingTriggerIds.includes(existing.triggerId)) {
+      next = { ...next, pendingTriggerIds: [...next.pendingTriggerIds, existing.triggerId] }
+    }
+  } else {
+    const triggerId =
+      input.triggerId === undefined
+        ? uniqueTriggerId(next, `${next.executionId}:release:${String(next.triggerOrdinal + 1)}`)
+        : existing === undefined
+          ? input.triggerId
+          : uniqueTriggerId(next, input.triggerId)
+    next = appendTrigger(next, kind, input.now, triggerId)
+    trigger = next.triggers.find((item) => item.triggerId === triggerId) ?? null
+  }
   const captured = captureAssessmentInputs(next, input.now, {
     inputDigest: input.inputDigest,
     ...(input.assessmentId === undefined ? {} : { assessmentId: input.assessmentId }),

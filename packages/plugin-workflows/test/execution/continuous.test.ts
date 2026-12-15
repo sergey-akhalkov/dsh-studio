@@ -7,6 +7,8 @@ import type {
   ExecutableUnit,
   ExecutionChild,
   ExecutionLane,
+  ExecutionRegistryState,
+  ExecutionSummary,
   LaneMode,
   LaneState,
 } from '../../src/host/execution/contracts.ts'
@@ -17,6 +19,10 @@ import {
   type LanePrerequisite,
   pathsOverlap,
 } from '../../src/host/execution/dependencies.ts'
+import type {
+  AssignmentSubmission,
+  AssignmentSubmissionAck,
+} from '../../src/host/execution/dispatch.ts'
 import {
   type AssessmentContext,
   type AssessmentSchedule,
@@ -36,6 +42,11 @@ import {
   type VerifiedRelinquishment,
   validateAssessmentResult,
 } from '../../src/host/execution/planning.ts'
+import {
+  ExecutionScheduler,
+  ManualSchedulerClock,
+  type SchedulerPassResult,
+} from '../../src/host/execution/scheduler.ts'
 
 const sec = (seconds: number): number => Math.round(seconds * 1_000)
 
@@ -45,8 +56,10 @@ const SECTION_KEY = 'add-feature#6'
 const SECTION_HEADING = '6. Integrate continuous runtime'
 const SECTION_HEADING_FP = 'section-6-heading-fp'
 const WRITER_CAPACITY = 6
+const RUNTIME_LIMIT = 8
 const ACTIVATION_DELAY_MS = sec(2)
 const END_AT = sec(2_200)
+const rootForLane = (laneId: string): string => `wt-demo/${laneId}`
 
 const BASE_COMMIT = 'commit-base'
 const CONTRACT_COMMIT = 'commit-contract'
@@ -133,6 +146,7 @@ type Mutation =
   | 'split_but_idle'
   | 'remove_original_outcome'
   | 'count_submitted_as_confirmed'
+  | 'suppress_lifecycle_triggers'
 
 interface HarnessLane {
   readonly id: string
@@ -160,6 +174,7 @@ interface ValidatedAssessmentRecord {
   readonly acceptedPartitions: readonly ExecutionChild[]
   readonly rejectedPartitions: readonly string[]
   readonly coverageGaps: readonly string[]
+  readonly complete: boolean
 }
 
 interface HandoffRecord {
@@ -193,6 +208,7 @@ const ORACLE: {
   readonly opportunities: readonly OracleOpportunity[]
   readonly reviewUnit: string
   readonly sectionTasks: readonly string[]
+  readonly firstCompatibleAt: Readonly<Record<string, number>>
 } = {
   inventory: [
     outcomeObligationId('add-feature'),
@@ -241,37 +257,42 @@ const ORACLE: {
   ],
   reviewUnit: SECTION_KEY,
   sectionTasks: SECTION_TASKS,
+  firstCompatibleAt: {
+    'add-feature#1': 0,
+    'add-feature#2': 0,
+    'add-feature#3': 0,
+    'add-feature#4': 0,
+    'add-feature#5': 0,
+    'add-docs#1': 0,
+    // Independently derived from the oracle schedule: first compatible slot
+    // frees when the preceding writer completes, or after the 5s handoff.
+    'add-feature-6-a': ACTIVATION_DELAY_MS + (WORKER_DURATION_MS['add-feature#2'] ?? 0),
+    'add-feature-6-b': ACTIVATION_DELAY_MS + (WORKER_DURATION_MS['add-feature#3'] ?? 0),
+    'add-feature-6-b1': sec(1_200) + sec(5),
+    'add-feature-6-b2': ACTIVATION_DELAY_MS + (WORKER_DURATION_MS['add-feature#1'] ?? 0),
+  },
 }
 
 function laneFingerprint(lane: Pick<HarnessLane, 'id' | 'tasks' | 'paths' | 'mode'>): string {
   return `${lane.id}:${lane.tasks.join(',')}:${lane.paths.join(',')}:${lane.mode}`
 }
 
-function toExecutionLane(lane: HarnessLane): ExecutionLane {
-  const base: ExecutionLane = {
-    id: lane.id,
-    executionId: EXECUTION_ID,
-    unitId: lane.unitId,
-    kind: lane.kind,
-    state: lane.state,
-    ...(lane.state === 'planned' ? {} : { owner: `worker-${lane.id}` }),
-    taskCoverage: lane.tasks,
-    paths: lane.paths,
-    mode: lane.mode,
-    dependencies: [],
-    fingerprint: laneFingerprint(lane),
-    ...(lane.child === undefined ? {} : { child: lane.child }),
-  }
-  return base
-}
-
 class ContinuousHarness {
-  readonly now = { value: 0 }
+  readonly clock = new ManualSchedulerClock(0)
+  private scheduler: ExecutionScheduler
   private schedule: AssessmentSchedule
   private readonly lanes = new Map<string, HarnessLane>()
-  private readonly attempts: AssignmentAttempt[] = []
-  private attemptOrdinal = 0
-  private readonly pendingConfirmations = new Map<string, number>()
+  private readonly pendingConfirmations = new Map<
+    string,
+    {
+      readonly at: number
+      readonly laneId: string
+      readonly assignmentId: string
+      readonly childId: string
+      readonly runId: string
+      readonly root: string
+    }
+  >()
   private readonly pendingCompletions = new Map<string, number>()
   private readonly scripted: { at: number; order: number; run: () => void }[] = []
   private scriptOrder = 0
@@ -287,8 +308,6 @@ class ContinuousHarness {
     state: AssignmentAttempt['attemptState']
   }[] = []
   readonly unconfirmedCredits: { laneId: string; state: string; at: number }[] = []
-  readonly missedCompatible: { laneId: string; at: number }[] = []
-  readonly firstCompatibleAt = new Map<string, number>()
   readonly capacityWaits: { laneId: string; at: number }[] = []
   readonly handoffs: HandoffRecord[] = []
   readonly relinquishments: VerifiedRelinquishment[] = []
@@ -331,6 +350,90 @@ class ContinuousHarness {
     this.seedInitialPlan()
     this.addScripted(sec(100), () => this.commitContract())
     this.addScripted(sec(320), () => this.commitWave2Evidence())
+    const lanes = [...this.lanes.values()].map((lane) => this.executionLaneFor(lane))
+    const execution: ExecutionSummary = {
+      executionId: EXECUTION_ID,
+      authorizationId: AUTHORIZATION.authorizationId,
+      rootSessionId: AUTHORIZATION.rootSessionId,
+      workspaceId: AUTHORIZATION.workspaceId,
+      repositoryId: AUTHORIZATION.repositoryId,
+      scopeRevision: WORKFLOW_SCOPE_REVISION,
+      state: 'running',
+      completion: AUTHORIZATION.completion,
+      parallel: true,
+      writingLimit: WRITER_CAPACITY,
+      maxWriteLanes: WRITER_CAPACITY,
+      assessmentIntervalSeconds: 900,
+      outcomes: AUTHORIZATION.outcomes,
+      units: AUTHORIZATION.units,
+      lanes,
+      assessmentsDue: [],
+      generation: AUTHORIZATION.generation,
+      cancellationGeneration: 1,
+    }
+    const initialState: ExecutionRegistryState = {
+      version: 1,
+      generation: 1,
+      executions: { [EXECUTION_ID]: execution },
+      authorizations: { [AUTHORIZATION.authorizationId]: AUTHORIZATION },
+      lanes: Object.fromEntries(lanes.map((lane) => [`${EXECUTION_ID}\u0000${lane.id}`, lane])),
+      assignments: {},
+      triggers: {},
+      assessments: {},
+      bottlenecks: {},
+      waits: {},
+      stopped: {},
+    }
+    this.scheduler = this.createScheduler(initialState)
+  }
+
+  private createScheduler(state: ExecutionRegistryState): ExecutionScheduler {
+    return new ExecutionScheduler({
+      clock: this.clock,
+      state,
+      observe: () => ({
+        runtime: [
+          {
+            treeId: AUTHORIZATION.rootSessionId,
+            limit: RUNTIME_LIMIT,
+            occupants: [],
+          },
+        ],
+      }),
+      submit: (submission) => this.handleSubmit(submission),
+    })
+  }
+
+  private handleSubmit(submission: AssignmentSubmission): AssignmentSubmissionAck {
+    const at = this.clock.now()
+    const childId = `child-${submission.laneId}-${submission.attempt.assignmentId}`
+    const runId = `run-${submission.laneId}-${submission.attempt.assignmentId}`
+    this.pendingConfirmations.set(submission.laneId, {
+      at: at + ACTIVATION_DELAY_MS,
+      laneId: submission.laneId,
+      assignmentId: submission.attempt.assignmentId,
+      childId,
+      runId,
+      root: submission.root,
+    })
+    if (this.mutation === 'count_submitted_as_confirmed') {
+      this.creditedStarts.push({
+        laneId: submission.laneId,
+        assignmentId: submission.attempt.assignmentId,
+        at,
+        state: 'submitted',
+      })
+      this.unconfirmedCredits.push({ laneId: submission.laneId, state: 'submitted', at })
+    }
+    return {
+      assignmentId: submission.attempt.assignmentId,
+      kind: submission.kind,
+      childId,
+      accepted: true,
+      runId,
+      messageId: `msg-${submission.attempt.assignmentId}`,
+      deliveryId: `msg-${submission.attempt.assignmentId}`,
+    }
   }
 
   private seedInitialPlan(): void {
@@ -384,51 +487,106 @@ class ContinuousHarness {
     return [...this.lanes.values()].filter((lane) => !lane.retired)
   }
 
-  private activeAttemptFor(laneId: string): AssignmentAttempt | undefined {
-    return this.attempts.find(
-      (attempt) =>
-        attempt.laneId === laneId &&
-        attempt.endedAt === undefined &&
-        (attempt.attemptState === 'intent' ||
-          attempt.attemptState === 'submitted' ||
-          attempt.attemptState === 'accepted' ||
-          attempt.attemptState === 'confirmed'),
+  private dependencyWorld(): DependencyWorld {
+    return {
+      facts: this.facts,
+      commitParents: COMMIT_PARENTS,
+      checkouts: Object.fromEntries(
+        [...this.lanes.values()]
+          .filter((lane) => !lane.retired)
+          .map((lane) => [lane.id, this.repoRevision]),
+      ),
+    }
+  }
+
+  private executionLaneFor(lane: HarnessLane): ExecutionLane {
+    const report = evaluateReadiness(
+      [{ laneId: lane.id, prerequisites: lane.prerequisites }],
+      this.dependencyWorld(),
     )
+    const dependencies =
+      report.lanes[0]?.blockers.map(
+        (blocker) => `prereq:${blocker.code}:${blocker.prerequisite?.targetId ?? blocker.message}`,
+      ) ?? []
+    return {
+      id: lane.id,
+      executionId: EXECUTION_ID,
+      unitId: lane.unitId,
+      kind: lane.kind,
+      state: lane.state,
+      ...(lane.state === 'planned' ? {} : { owner: `worker-${lane.id}` }),
+      taskCoverage: lane.tasks,
+      paths: lane.paths,
+      mode: lane.mode,
+      dependencies,
+      fingerprint: laneFingerprint(lane),
+      worktree: rootForLane(lane.id),
+      ...(lane.child === undefined ? {} : { child: lane.child }),
+    }
   }
 
-  private reservationCount(): number {
-    return this.attempts.filter(
-      (attempt) =>
-        attempt.endedAt === undefined &&
-        (attempt.attemptState === 'intent' ||
-          attempt.attemptState === 'submitted' ||
-          attempt.attemptState === 'accepted' ||
-          attempt.attemptState === 'confirmed'),
-    ).length
+  private syncLanesFromSnapshot(): void {
+    const execution = this.scheduler.snapshot().executions[EXECUTION_ID]
+    if (execution === undefined) return
+    for (const lane of execution.lanes) {
+      const meta = this.lanes.get(lane.id)
+      if (meta === undefined) continue
+      if (this.mutation === 'split_but_idle' && meta.fromSplit) continue
+      meta.state = lane.state
+    }
   }
 
-  private isConfirmed(attempt: AssignmentAttempt | undefined): boolean {
-    if (attempt?.attemptState === 'confirmed' && attempt.endedAt === undefined) return true
-    return (
-      this.mutation === 'count_submitted_as_confirmed' &&
-      (attempt?.attemptState === 'submitted' || attempt?.attemptState === 'accepted')
-    )
-  }
-
-  private creditStart(attempt: AssignmentAttempt, at: number): void {
-    this.creditedStarts.push({
-      laneId: attempt.laneId,
-      assignmentId: attempt.assignmentId,
-      at,
-      state: attempt.attemptState,
+  private rebuildScheduler(): void {
+    const current = this.scheduler.snapshot()
+    const execution = current.executions[EXECUTION_ID]
+    if (execution === undefined) throw new Error('execution state is missing')
+    const lanes = [...this.lanes.values()].map((lane) => {
+      const built = this.executionLaneFor(lane)
+      if (this.mutation === 'split_but_idle' && lane.fromSplit) {
+        return { ...built, state: 'blocked' as const }
+      }
+      return built
     })
-    if (attempt.attemptState !== 'confirmed' || attempt.confirmedAt === undefined) {
-      this.unconfirmedCredits.push({
-        laneId: attempt.laneId,
-        state: attempt.attemptState,
-        at,
+    const nextExecution: ExecutionSummary = { ...execution, lanes }
+    const lanesMap: Record<string, ExecutionLane> = {}
+    for (const lane of lanes) lanesMap[`${EXECUTION_ID}\u0000${lane.id}`] = lane
+    const nextState: ExecutionRegistryState = {
+      ...current,
+      executions: { ...current.executions, [EXECUTION_ID]: nextExecution },
+      lanes: lanesMap,
+    }
+    this.scheduler.dispose()
+    this.scheduler = this.createScheduler(nextState)
+  }
+
+  private activeConfirmedAttempt(laneId: string): AssignmentAttempt | undefined {
+    return (Object.values(this.scheduler.snapshot().assignments) as AssignmentAttempt[]).find(
+      (attempt) =>
+        attempt.executionId === EXECUTION_ID &&
+        attempt.laneId === laneId &&
+        attempt.attemptState === 'confirmed' &&
+        attempt.endedAt === undefined,
+    )
+  }
+
+  private recordPass(result: SchedulerPassResult): void {
+    if (result.admissions.length > 0) {
+      this.admissionBatches.push({
+        at: result.at,
+        laneIds: result.admissions.map((attempt) => attempt.laneId),
       })
     }
+    for (const wait of result.waits) {
+      if (!this.capacityWaits.some((item) => item.laneId === wait.laneId)) {
+        this.capacityWaits.push({ laneId: wait.laneId, at: result.at })
+      }
+    }
+  }
+
+  private async reconcileNow(): Promise<void> {
+    const result = await this.scheduler.reconcile()
+    if (result !== undefined) this.recordPass(result)
+    this.syncLanesFromSnapshot()
   }
 
   private recordTrigger(input: {
@@ -436,6 +594,12 @@ class ContinuousHarness {
     kind: AssessmentTrigger['kind']
     observedAt: number
   }): void {
+    if (
+      this.mutation === 'suppress_lifecycle_triggers' &&
+      (input.kind === 'worker_end' || input.kind === 'review_result')
+    ) {
+      return
+    }
     const recorded = recordAssessmentTrigger(this.schedule, {
       ...input,
       scopeRevision: WORKFLOW_SCOPE_REVISION,
@@ -476,7 +640,7 @@ class ContinuousHarness {
         ...(live
           ? {
               state: active.state,
-              hasActiveAssignment: this.isConfirmed(this.activeAttemptFor(active.id)),
+              hasActiveAssignment: this.activeConfirmedAttempt(active.id) !== undefined,
             }
           : {}),
       }
@@ -497,7 +661,9 @@ class ContinuousHarness {
     capture: { assessmentId: string; triggerIds: readonly string[]; inputDigest: string },
     triggers: readonly AssessmentTrigger[],
   ): AssessmentContext {
-    const assignments = this.attempts.map((attempt) =>
+    const assignments = (
+      Object.values(this.scheduler.snapshot().assignments) as AssignmentAttempt[]
+    ).map((attempt) =>
       this.mutation === 'count_submitted_as_confirmed' && attempt.attemptState === 'submitted'
         ? ({ ...attempt, attemptState: 'confirmed' } as AssignmentAttempt)
         : attempt,
@@ -512,7 +678,7 @@ class ContinuousHarness {
       capturedTriggers: triggers,
       derivedObligations: [REVIEW_OBLIGATION],
       settledObligations: [...this.settled],
-      lanes: this.activeLanes().map(toExecutionLane),
+      lanes: this.activeLanes().map((lane) => this.executionLaneFor(lane)),
       assignments,
       partitionParents: { [SECTION_KEY]: this.splitParentContext() },
       verifiedRelinquishments: [...this.relinquishments],
@@ -657,7 +823,12 @@ class ContinuousHarness {
       const empty = recordEmptyRemainderAssessment(context)
       if (empty.ok) {
         this.emptyRemainderAssessments.push(empty.assessment)
-        this.schedule = completeAssessment(this.schedule, empty.assessment, { ok: true }, at)
+        this.schedule = completeAssessment(
+          this.schedule,
+          empty.assessment,
+          { ok: true, complete: true },
+          at,
+        )
         this.schedule = disarmAssessmentSchedule(this.schedule, 'completed')
         this.completionRecorded = true
       }
@@ -675,12 +846,15 @@ class ContinuousHarness {
       })
       return
     }
-    this.schedule = completeAssessment(this.schedule, validation.assessment, { ok: true }, at)
+    this.schedule = completeAssessment(
+      this.schedule,
+      validation.assessment,
+      { ok: true, complete: validation.complete },
+      at,
+    )
     const parentLaneId = this.splitParentContext().parentLaneId ?? SECTION_KEY
     this.recordValidated(at, validation.assessment, validation)
-    for (const child of validation.acceptedPartitions) {
-      this.applyAcceptedChild(child, parentLaneId)
-    }
+    this.applyAcceptedChildren(validation.acceptedPartitions, parentLaneId)
     const needsHandoff = validation.rejectedPartitions.some((rejected) =>
       rejected.issues.some((item) => item.code === 'RELINQUISHMENT_REQUIRED'),
     )
@@ -710,31 +884,39 @@ class ContinuousHarness {
       acceptedPartitions: validation.acceptedPartitions,
       rejectedPartitions: validation.rejectedPartitions.map((item) => item.childId),
       coverageGaps: validation.coverageGaps.map((item) => item.obligationId),
+      complete: validation.complete,
     })
   }
 
-  private applyAcceptedChild(child: ExecutionChild, parentLaneId: string): void {
+  private applyAcceptedChildren(children: readonly ExecutionChild[], parentLaneId: string): void {
+    if (children.length === 0) return
+    let changed = false
     const parent = this.lanes.get(parentLaneId)
     if (parent !== undefined && !parent.retired) {
       parent.retired = true
       parent.state = 'awaiting_integration'
+      changed = true
     }
-    if (this.lanes.has(child.childId)) return
-    this.lanes.set(child.childId, {
-      id: child.childId,
-      unitId: 'add-feature',
-      kind: 'child',
-      parentPlanKey: child.parentPlanKey,
-      reviewUnit: child.parentPlanKey,
-      tasks: [...child.taskIds],
-      paths: [...child.paths],
-      mode: child.mode,
-      state: 'planned',
-      prerequisites: [],
-      child,
-      fromSplit: true,
-      retired: false,
-    })
+    for (const child of children) {
+      if (this.lanes.has(child.childId)) continue
+      this.lanes.set(child.childId, {
+        id: child.childId,
+        unitId: 'add-feature',
+        kind: 'child',
+        parentPlanKey: child.parentPlanKey,
+        reviewUnit: child.parentPlanKey,
+        tasks: [...child.taskIds],
+        paths: [...child.paths],
+        mode: child.mode,
+        state: 'planned',
+        prerequisites: [],
+        child,
+        fromSplit: true,
+        retired: false,
+      })
+      changed = true
+    }
+    if (changed) this.rebuildScheduler()
   }
 
   private performHandoff(): void {
@@ -742,15 +924,21 @@ class ContinuousHarness {
     if (pending === undefined) return
     const parent = this.lanes.get('add-feature-6-b')
     if (parent === undefined || parent.retired) return
-    const attempt = this.activeAttemptFor(parent.id)
-    if (!this.isConfirmed(attempt)) return
-    const at = this.now.value
-    const ended = this.attempts.map((item) =>
-      item.assignmentId === attempt?.assignmentId
-        ? ({ ...item, attemptState: 'exited', endedAt: at } as AssignmentAttempt)
-        : item,
-    )
-    this.attempts.splice(0, this.attempts.length, ...ended)
+    const attempt = this.activeConfirmedAttempt(parent.id)
+    if (attempt === undefined) return
+    const at = this.clock.now()
+    const outcomes = this.scheduler.applyObservations([
+      {
+        assignmentId: attempt.assignmentId,
+        childId: attempt.childId,
+        runId: attempt.runId,
+        parentSessionId: AUTHORIZATION.rootSessionId,
+        cwd: attempt.root ?? rootForLane(parent.id),
+        exited: true,
+        stopReason: 'relinquished',
+      },
+    ])
+    if (outcomes[0]?.action !== 'exited') return
     this.pendingCompletions.delete(parent.id)
     parent.retired = true
     parent.state = 'awaiting_integration'
@@ -760,6 +948,11 @@ class ContinuousHarness {
       revision: `${parent.id}-revision`,
       releasedTaskIds: [...parent.tasks],
       releasedPaths: [...parent.paths],
+      executionId: EXECUTION_ID,
+      scopeRevision: WORKFLOW_SCOPE_REVISION,
+      attemptId: attempt.assignmentId,
+      generation: attempt.generation,
+      fingerprint: attempt.fingerprint,
     }
     this.relinquishments.push(relinquishment)
     this.handoffs.push({
@@ -785,9 +978,14 @@ class ContinuousHarness {
       })
       return
     }
-    for (const child of validation.acceptedPartitions) {
-      this.applyAcceptedChild(child, 'add-feature-6-b')
-    }
+    this.schedule = completeAssessment(
+      this.schedule,
+      validation.assessment,
+      { ok: true, complete: validation.complete },
+      at,
+    )
+    this.recordValidated(at, validation.assessment, validation)
+    this.applyAcceptedChildren(validation.acceptedPartitions, parent.id)
     this.pendingHandoff = undefined
     this.recordTrigger({
       triggerId: `trigger-handoff-release-${String(at)}`,
@@ -806,7 +1004,10 @@ class ContinuousHarness {
     ) {
       return
     }
-    if (this.mutation === 'skip_when_saturated' && this.reservationCount() >= WRITER_CAPACITY) {
+    if (
+      this.mutation === 'skip_when_saturated' &&
+      this.activeWriteReservations() >= WRITER_CAPACITY
+    ) {
       return
     }
     const hasPending = this.schedule.pendingTriggerIds.length > 0
@@ -825,9 +1026,21 @@ class ContinuousHarness {
     this.handleCapture(captured.capture, captured.triggers, at)
   }
 
+  private activeWriteReservations(): number {
+    return Object.values(this.scheduler.snapshot().assignments).filter(
+      (attempt) =>
+        attempt.executionId === EXECUTION_ID &&
+        attempt.endedAt === undefined &&
+        (attempt.attemptState === 'intent' ||
+          attempt.attemptState === 'submitted' ||
+          attempt.attemptState === 'accepted' ||
+          attempt.attemptState === 'confirmed'),
+    ).length
+  }
+
   private commitContract(): void {
     if (this.contractCommitted) return
-    const at = this.now.value
+    const at = this.clock.now()
     const worker = this.lanes.get('add-feature#1')
     if (worker === undefined || worker.retired) return
     this.contractCommitted = true
@@ -838,6 +1051,7 @@ class ContinuousHarness {
       revision: CONTRACT_COMMIT,
       verifiedAt: at,
     })
+    this.rebuildScheduler()
     this.recordTrigger({
       triggerId: 'trigger-contract-committed',
       kind: 'dependency_change',
@@ -849,63 +1063,55 @@ class ContinuousHarness {
   private commitWave2Evidence(): void {
     const active = this.lanes.get('add-feature-6-b')
     if (active === undefined || active.retired) return
-    const attempt = this.activeAttemptFor(active.id)
-    if (!this.isConfirmed(attempt)) return
+    if (this.activeConfirmedAttempt(active.id) === undefined) return
     this.wave2ModuleBoundaries = true
     this.repoRevision = EVIDENCE_COMMIT
   }
 
   private confirmDue(at: number): void {
-    const due = [...this.pendingConfirmations.entries()]
-      .filter(([, time]) => time <= at)
-      .sort(([left], [right]) => left.localeCompare(right))
-    for (const [laneId, time] of due) {
-      this.pendingConfirmations.delete(laneId)
-      const lane = this.lanes.get(laneId)
-      if (lane === undefined || lane.retired) continue
-      const attempt = this.activeAttemptFor(laneId)
-      if (attempt === undefined || attempt.attemptState !== 'submitted') continue
-      const confirmed: AssignmentAttempt = {
-        ...attempt,
-        attemptState: 'confirmed',
-        startedAt: time,
-        confirmedAt: time,
+    const due = [...this.pendingConfirmations.values()]
+      .filter((pending) => pending.at <= at)
+      .sort((left, right) => left.at - right.at || left.laneId.localeCompare(right.laneId))
+    for (const pending of due) {
+      this.pendingConfirmations.delete(pending.laneId)
+      const attempt = this.scheduler.snapshot().assignments[pending.assignmentId]
+      if (
+        attempt === undefined ||
+        (attempt.attemptState !== 'accepted' && attempt.attemptState !== 'submitted')
+      ) {
+        continue
       }
-      this.replaceAttempt(confirmed)
-      if (this.mutation === 'count_submitted_as_confirmed') {
-        // Mutation submits already credit execution; runtime confirmation still records evidence.
+      const outcomes = this.scheduler.applyObservations([
+        {
+          assignmentId: pending.assignmentId,
+          childId: pending.childId,
+          runId: pending.runId,
+          parentSessionId: AUTHORIZATION.rootSessionId,
+          cwd: pending.root,
+          accepted: true,
+          active: true,
+        },
+      ])
+      const updated = this.scheduler.snapshot().assignments[pending.assignmentId]
+      if (outcomes[0]?.action === 'confirmed' && updated !== undefined) {
+        this.creditedStarts.push({
+          laneId: pending.laneId,
+          assignmentId: pending.assignmentId,
+          at,
+          state: updated.attemptState,
+        })
+        if (updated.attemptState !== 'confirmed' || updated.confirmedAt === undefined) {
+          this.unconfirmedCredits.push({
+            laneId: pending.laneId,
+            state: updated.attemptState,
+            at,
+          })
+        }
+        const duration = WORKER_DURATION_MS[pending.laneId] ?? sec(400)
+        this.pendingCompletions.set(pending.laneId, at + duration)
       }
-      this.creditStart(confirmed, time)
-      lane.state = 'running'
-      const duration = WORKER_DURATION_MS[laneId] ?? sec(400)
-      this.pendingCompletions.set(laneId, time + duration)
     }
-  }
-
-  private replaceAttempt(next: AssignmentAttempt): void {
-    const index = this.attempts.findIndex((item) => item.assignmentId === next.assignmentId)
-    if (index >= 0) this.attempts[index] = next
-  }
-
-  private submitAssignment(lane: HarnessLane, at: number): void {
-    this.attemptOrdinal += 1
-    const attempt: AssignmentAttempt = {
-      assignmentId: `attempt-${String(this.attemptOrdinal)}`,
-      executionId: EXECUTION_ID,
-      laneId: lane.id,
-      kind: 'activation',
-      attemptState: 'submitted',
-      parentSessionId: AUTHORIZATION.rootSessionId,
-      fingerprint: laneFingerprint(lane),
-      tag: `lane-tag: ${lane.parentPlanKey}`,
-      generation: AUTHORIZATION.generation,
-    }
-    this.attempts.push(attempt)
-    lane.state = 'starting'
-    this.pendingConfirmations.set(lane.id, at + ACTIVATION_DELAY_MS)
-    if (this.mutation === 'count_submitted_as_confirmed') {
-      this.creditStart(attempt, at)
-    }
+    this.syncLanesFromSnapshot()
   }
 
   private completeDue(at: number): void {
@@ -913,18 +1119,28 @@ class ContinuousHarness {
       .filter(([, time]) => time <= at)
       .sort(([left], [right]) => left.localeCompare(right))
     if (due.length === 0) return
-    let changed = false
     for (const [laneId, time] of due) {
       this.pendingCompletions.delete(laneId)
       const lane = this.lanes.get(laneId)
       if (lane === undefined || lane.retired) continue
-      const attempt = this.activeAttemptFor(laneId)
-      if (attempt === undefined || !this.isConfirmed(attempt)) continue
-      const exited: AssignmentAttempt = { ...attempt, attemptState: 'exited', endedAt: time }
-      this.replaceAttempt(exited)
+      const attempt = this.activeConfirmedAttempt(laneId)
+      if (attempt === undefined) continue
+      const outcomes = this.scheduler.applyObservations([
+        {
+          assignmentId: attempt.assignmentId,
+          childId: attempt.childId,
+          runId: attempt.runId,
+          parentSessionId: AUTHORIZATION.rootSessionId,
+          cwd: attempt.root ?? rootForLane(laneId),
+          exited: true,
+          stopReason: 'completed',
+        },
+      ])
+      if (outcomes[0]?.action !== 'exited') continue
       lane.state = 'completed'
       lane.completedAt = time
       for (const task of lane.tasks) this.deliveredTasks.add(task)
+      this.rebuildScheduler()
       this.recordTrigger({
         triggerId: `trigger-worker-end-${laneId}`,
         kind: 'worker_end',
@@ -935,11 +1151,8 @@ class ContinuousHarness {
         kind: 'resource_release',
         observedAt: time,
       })
-      changed = true
     }
-    if (!changed) return
     this.reconcileSettled(at)
-    this.maybeAssess(at)
   }
 
   private reconcileSettled(at: number): void {
@@ -971,59 +1184,6 @@ class ContinuousHarness {
     }
   }
 
-  private dispatch(at: number): void {
-    const batch: string[] = []
-    while (this.reservationCount() < WRITER_CAPACITY) {
-      const ready = this.readyPlannedLanes()
-      if (ready.length === 0) break
-      let picked = false
-      for (const lane of ready) {
-        if (this.mutation === 'split_but_idle' && lane.fromSplit) {
-          if (!this.firstCompatibleAt.has(lane.id)) this.firstCompatibleAt.set(lane.id, at)
-          this.missedCompatible.push({ laneId: lane.id, at })
-          continue
-        }
-        if (!this.firstCompatibleAt.has(lane.id)) this.firstCompatibleAt.set(lane.id, at)
-        this.submitAssignment(lane, at)
-        batch.push(lane.id)
-        picked = true
-        break
-      }
-      if (!picked) break
-    }
-    if (batch.length > 0) this.admissionBatches.push({ at, laneIds: batch })
-    if (this.reservationCount() >= WRITER_CAPACITY) {
-      for (const lane of this.readyPlannedLanes()) {
-        if (lane.state === 'capacity_wait') continue
-        lane.state = 'capacity_wait'
-        lane.capacityWaitAt = at
-        this.capacityWaits.push({ laneId: lane.id, at })
-      }
-    }
-  }
-
-  private readyPlannedLanes(): HarnessLane[] {
-    const candidates = [...this.lanes.values()].filter(
-      (lane) =>
-        !lane.retired &&
-        (lane.state === 'planned' || lane.state === 'ready' || lane.state === 'capacity_wait'),
-    )
-    if (candidates.length === 0) return []
-    const world: DependencyWorld = {
-      facts: this.facts,
-      commitParents: COMMIT_PARENTS,
-      checkouts: Object.fromEntries(
-        [...this.lanes.values()].map((lane) => [lane.id, this.repoRevision]),
-      ),
-    }
-    const report = evaluateReadiness(
-      candidates.map((lane) => ({ laneId: lane.id, prerequisites: lane.prerequisites })),
-      world,
-    )
-    const readyIds = new Set(report.readyLaneIds)
-    return candidates.filter((lane) => readyIds.has(lane.id))
-  }
-
   private runScripted(at: number): void {
     const due = this.scripted
       .filter((event) => event.at <= at)
@@ -1037,7 +1197,7 @@ class ContinuousHarness {
 
   private nextEventTime(): number | null {
     const times: number[] = [
-      ...this.pendingConfirmations.values(),
+      ...[...this.pendingConfirmations.values()].map((pending) => pending.at),
       ...this.pendingCompletions.values(),
       ...this.scripted.map((event) => event.at),
     ]
@@ -1048,34 +1208,36 @@ class ContinuousHarness {
     ) {
       times.push(this.schedule.nextAssessmentAt)
     }
+    const current = this.clock.now()
     const upcoming = times.filter(
-      (time) => Number.isFinite(time) && time > this.now.value && time <= END_AT,
+      (time) => Number.isFinite(time) && time > current && time <= END_AT,
     )
     return upcoming.length === 0 ? null : Math.min(...upcoming)
   }
 
-  run(): void {
-    this.now.value = 0
+  async run(): Promise<void> {
     this.recordTrigger({ triggerId: 'trigger-intake', kind: 'intake', observedAt: 0 })
-    this.maybeAssess(this.now.value)
-    this.dispatch(this.now.value)
+    this.maybeAssess(0)
+    await this.reconcileNow()
     let guard = 0
     while (guard < 5_000) {
       guard += 1
       const next = this.nextEventTime()
       if (next === null) break
-      this.now.value = next
+      const current = this.clock.now()
+      if (next > current) this.clock.advance(next - current)
       this.confirmDue(next)
       this.runScripted(next)
       this.completeDue(next)
       this.maybeAssess(next)
-      this.dispatch(next)
+      await this.reconcileNow()
     }
   }
 
   report(): AcceptanceReport {
+    const attempts = Object.values(this.scheduler.snapshot().assignments) as AssignmentAttempt[]
     const attemptsByLane = new Map<string, AssignmentAttempt[]>()
-    for (const attempt of this.attempts) {
+    for (const attempt of attempts) {
       const list = attemptsByLane.get(attempt.laneId) ?? []
       list.push(attempt)
       attemptsByLane.set(attempt.laneId, list)
@@ -1089,13 +1251,11 @@ class ContinuousHarness {
       finalPass: ORACLE.inventory.every((id) => this.settled.has(id)),
       tasksSettled: [...this.settled],
       deliveredTasks: [...this.deliveredTasks],
-      attempts: [...this.attempts],
+      attempts,
       attemptsByLane,
       admissionBatches: [...this.admissionBatches],
       creditedStarts: [...this.creditedStarts],
       unconfirmedCredits: [...this.unconfirmedCredits],
-      missedCompatible: [...this.missedCompatible],
-      firstCompatibleAt: new Map(this.firstCompatibleAt),
       capacityWaits: [...this.capacityWaits],
       handoffs: [...this.handoffs],
       relinquishments: [...this.relinquishments],
@@ -1130,8 +1290,6 @@ interface AcceptanceReport {
     state: AssignmentAttempt['attemptState']
   }[]
   readonly unconfirmedCredits: readonly { laneId: string; state: string; at: number }[]
-  readonly missedCompatible: readonly { laneId: string; at: number }[]
-  readonly firstCompatibleAt: ReadonlyMap<string, number>
   readonly capacityWaits: readonly { laneId: string; at: number }[]
   readonly handoffs: readonly HandoffRecord[]
   readonly relinquishments: readonly VerifiedRelinquishment[]
@@ -1168,6 +1326,69 @@ function intervalsOverlap(
   right: { start: number; end: number },
 ): boolean {
   return Math.max(left.start, right.start) < Math.min(left.end, right.end)
+}
+
+interface ExpectedTrigger {
+  readonly kind: AssessmentTrigger['kind']
+  readonly observedAt: number
+}
+
+/** Expected trigger identities from the independent schedule and observed lifecycle. */
+function expectedTriggers(report: AcceptanceReport): Map<string, ExpectedTrigger> {
+  const expected = new Map<string, ExpectedTrigger>()
+  const add = (triggerId: string, kind: AssessmentTrigger['kind'], observedAt: number): void => {
+    expected.set(triggerId, { kind, observedAt })
+  }
+  add('trigger-intake', 'intake', 0)
+  add('trigger-contract-committed', 'dependency_change', sec(100))
+  const relinquished = new Set(report.handoffs.map((handoff) => handoff.laneId))
+  const expectedLaneIds = [
+    ...ORACLE.initialFanOut,
+    ...ORACLE.opportunities.flatMap((opportunity) => Object.keys(opportunity.children)),
+  ]
+  for (const laneId of expectedLaneIds) {
+    const attempt = confirmedAttempt(report, laneId)
+    if (attempt?.confirmedAt === undefined) continue
+    if (relinquished.has(laneId)) continue
+    if (attempt.endedAt === undefined) continue
+    add(`trigger-worker-end-${laneId}`, 'worker_end', attempt.endedAt)
+    add(`trigger-worker-release-${laneId}`, 'resource_release', attempt.endedAt)
+  }
+  for (const handoff of report.handoffs) {
+    add(`trigger-handoff-release-${String(handoff.at)}`, 'resource_release', handoff.at)
+  }
+  const sectionLaneIds = new Set<string>()
+  for (const task of ORACLE.sectionTasks) {
+    for (const opportunity of ORACLE.opportunities) {
+      for (const [childId, tasks] of Object.entries(opportunity.children)) {
+        if (tasks.includes(task)) sectionLaneIds.add(childId)
+      }
+    }
+  }
+  const sectionEnds = [...sectionLaneIds].map((laneId) => confirmedAttempt(report, laneId)?.endedAt)
+  if (
+    sectionEnds.length > 0 &&
+    sectionEnds.every((endedAt): endedAt is number => endedAt !== undefined)
+  ) {
+    add('trigger-review-result-section-6', 'review_result', Math.max(...sectionEnds))
+  }
+  const externalTimes = [
+    ...new Set([...expected.values()].map((trigger) => trigger.observedAt)),
+  ].sort((left, right) => left - right)
+  const interval = 900_000
+  let deadline: number | null = null
+  let expiryOrdinal = 0
+  for (const time of externalTimes) {
+    if (deadline !== null) {
+      while (deadline <= time) {
+        expiryOrdinal += 1
+        add(`${EXECUTION_ID}:progress_expiry:${String(expiryOrdinal)}`, 'progress_expiry', deadline)
+        deadline += interval
+      }
+    }
+    deadline = time + interval
+  }
+  return expected
 }
 
 function evaluateOracle(report: AcceptanceReport): readonly Violation[] {
@@ -1219,19 +1440,79 @@ function evaluateOracle(report: AcceptanceReport): readonly Violation[] {
     }
   }
 
-  const coveredTriggers = new Set<string>()
-  for (const assessment of report.assessments) {
-    for (const id of assessment.triggerIds) coveredTriggers.add(id)
+  const expected = expectedTriggers(report)
+  const registryCounts = new Map<string, number>()
+  for (const trigger of report.triggers) {
+    registryCounts.set(trigger.triggerId, (registryCounts.get(trigger.triggerId) ?? 0) + 1)
+    const wanted = expected.get(trigger.triggerId)
+    if (
+      wanted !== undefined &&
+      (wanted.kind !== trigger.kind || wanted.observedAt !== trigger.observedAt)
+    ) {
+      add(
+        'TRIGGER_IDENTITY_MISMATCH',
+        `trigger ${trigger.triggerId} has an unexpected kind or observation time`,
+        { triggerId: trigger.triggerId, expected: wanted, actual: trigger },
+      )
+    }
+  }
+  const missingRegistry = [...expected.keys()].filter(
+    (triggerId) => (registryCounts.get(triggerId) ?? 0) !== 1,
+  )
+  if (missingRegistry.length > 0) {
+    add('MISSING_EXPECTED_TRIGGER', 'expected lifecycle triggers were not recorded exactly once', {
+      missingTriggers: missingRegistry,
+    })
+  }
+  const unexpectedRegistry = [...registryCounts.keys()].filter(
+    (triggerId) => !expected.has(triggerId),
+  )
+  if (unexpectedRegistry.length > 0) {
+    add('UNEXPECTED_TRIGGER', 'unexpected trigger identities were recorded', {
+      unexpectedTriggers: unexpectedRegistry,
+    })
+  }
+  const byAssessment = new Map<string, ValidatedAssessmentRecord>()
+  for (const record of report.assessments) {
+    const existing = byAssessment.get(record.assessmentId)
+    if (existing === undefined || (!existing.complete && record.complete)) {
+      byAssessment.set(record.assessmentId, record)
+    }
+  }
+  const coveredCounts = new Map<string, number>()
+  for (const record of byAssessment.values()) {
+    if (!record.complete) continue
+    for (const triggerId of record.triggerIds) {
+      coveredCounts.set(triggerId, (coveredCounts.get(triggerId) ?? 0) + 1)
+    }
   }
   for (const empty of report.emptyRemainderAssessments) {
-    for (const id of empty.triggerIds) coveredTriggers.add(id)
+    for (const triggerId of empty.triggerIds) {
+      coveredCounts.set(triggerId, (coveredCounts.get(triggerId) ?? 0) + 1)
+    }
   }
-  const uncoveredTriggers = report.triggers
-    .map((trigger) => trigger.triggerId)
-    .filter((id) => !coveredTriggers.has(id))
+  const uncoveredTriggers = [...expected.keys()].filter(
+    (triggerId) => (coveredCounts.get(triggerId) ?? 0) < 1,
+  )
   if (uncoveredTriggers.length > 0) {
     add('UNCOVERED_TRIGGERS', 'assessment triggers remain without validated coverage', {
       uncoveredTriggers,
+    })
+  }
+  const duplicateCoverage = [...expected.keys()].filter(
+    (triggerId) => (coveredCounts.get(triggerId) ?? 0) > 1,
+  )
+  if (duplicateCoverage.length > 0) {
+    add('DUPLICATE_TRIGGER_COVERAGE', 'assessment triggers were covered more than once', {
+      triggerIds: duplicateCoverage,
+    })
+  }
+  const unexpectedCovered = [...coveredCounts.keys()].filter(
+    (triggerId) => !expected.has(triggerId),
+  )
+  if (unexpectedCovered.length > 0) {
+    add('UNEXPECTED_TRIGGER_COVERAGE', 'coverage names triggers outside the expected schedule', {
+      triggerIds: unexpectedCovered,
     })
   }
 
@@ -1332,37 +1613,37 @@ function evaluateOracle(report: AcceptanceReport): readonly Violation[] {
           childId,
           opportunity: opportunity.id,
         })
-        continue
-      }
-      const firstCompatible = report.firstCompatibleAt.get(childId)
-      if (firstCompatible === undefined) {
-        add(
-          'MISSING_FIRST_OPPORTUNITY',
-          `child ${childId} never had a recorded compatible opportunity`,
-        )
-      } else if (confirmed.confirmedAt - firstCompatible > 5_000) {
-        add(
-          'MISSED_COMPATIBLE_ASSIGNMENT',
-          `child ${childId} confirmed ${String(confirmed.confirmedAt - firstCompatible)}ms after a compatible slot`,
-          { childId, firstCompatible, confirmedAt: confirmed.confirmedAt },
-        )
       }
     }
   }
-  if (report.missedCompatible.length > 0) {
-    add('MISSED_COMPATIBLE_ASSIGNMENT', 'a compatible ready child was left idle', {
-      missed: report.missedCompatible,
-    })
+  for (const [laneId, expectedFirst] of Object.entries(ORACLE.firstCompatibleAt)) {
+    const confirmed = confirmedAttempt(report, laneId)
+    if (confirmed?.confirmedAt === undefined) {
+      if (ORACLE.opportunities.some((opportunity) => Object.hasOwn(opportunity.children, laneId))) {
+        add(
+          'MISSED_COMPATIBLE_ASSIGNMENT',
+          `child ${laneId} was never confirmed after compatible slot ${String(expectedFirst)}`,
+          { childId: laneId, expectedFirst, confirmedAt: null },
+        )
+      }
+      continue
+    }
+    if (confirmed.confirmedAt - expectedFirst > 5_000) {
+      add(
+        'MISSED_COMPATIBLE_ASSIGNMENT',
+        `child ${laneId} confirmed ${String(confirmed.confirmedAt - expectedFirst)}ms after a compatible slot`,
+        { childId: laneId, expectedFirst, confirmedAt: confirmed.confirmedAt },
+      )
+    }
   }
   for (const opportunity of ORACLE.opportunities) {
     const childIds = Object.keys(opportunity.children)
     if (
       childIds.length > 1 &&
       childIds.some(
-        (id) => report.capacityWaits.filter((w) => w.laneId === id).length > 0 === false,
+        (id) => report.capacityWaits.filter((wait) => wait.laneId === id).length > 0 === false,
       )
     ) {
-      // One of the subsets should have been queued while capacity stayed occupied.
       const waits = report.capacityWaits.filter((wait) => childIds.includes(wait.laneId))
       if (waits.length === 0) {
         add('MISSING_CAPACITY_QUEUE', `split ${opportunity.id} queued no subset under saturation`)
@@ -1519,21 +1800,21 @@ function attemptSubmittedAt(
   return earlier?.at
 }
 
-function runAcceptance(mutation?: Mutation): {
+async function runAcceptance(mutation?: Mutation): Promise<{
   readonly report: AcceptanceReport
   readonly violations: readonly Violation[]
   readonly passed: boolean
-} {
+}> {
   const harness = new ContinuousHarness(mutation)
-  harness.run()
+  await harness.run()
   const report = harness.report()
   const violations = evaluateOracle(report)
   return { report, violations, passed: violations.length === 0 }
 }
 
 describe('mandatory continuous-concurrency acceptance', () => {
-  it('discovers hidden splits across three waves and keeps confirmed concurrent execution', () => {
-    const { report, violations, passed } = runAcceptance()
+  it('discovers hidden splits across three waves and keeps confirmed concurrent execution', async () => {
+    const { report, violations, passed } = await runAcceptance()
     expect(violations).toEqual([])
     expect(passed).toBe(true)
     expect(report.finalPass).toBe(true)
@@ -1607,7 +1888,7 @@ describe('mandatory continuous-concurrency acceptance', () => {
     expect(report.checkpointsUsed).toEqual([])
   })
 
-  it('fails independently on every specified D6 mutation', () => {
+  it('fails independently on every specified D6 mutation', async () => {
     const cases: readonly {
       readonly mutation: Mutation
       readonly expectedCodes: readonly string[]
@@ -1651,9 +1932,14 @@ describe('mandatory continuous-concurrency acceptance', () => {
         expectedCodes: ['UNCONFIRMED_EXECUTION_CREDITED'],
         finalPassMayStillHold: true,
       },
+      {
+        mutation: 'suppress_lifecycle_triggers',
+        expectedCodes: ['MISSING_EXPECTED_TRIGGER', 'UNCOVERED_TRIGGERS'],
+        finalPassMayStillHold: true,
+      },
     ]
     for (const testCase of cases) {
-      const { report, passed, violations } = runAcceptance(testCase.mutation)
+      const { report, passed, violations } = await runAcceptance(testCase.mutation)
       expect(passed, `${testCase.mutation} must fail acceptance`).toBe(false)
       expect(violations.length, `${testCase.mutation} must report violations`).toBeGreaterThan(0)
       expect(
