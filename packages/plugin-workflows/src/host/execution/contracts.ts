@@ -157,6 +157,193 @@ export interface CapacityWait {
   readonly releaseCondition: string
 }
 
+export type ExecutionReservationState =
+  | 'reserved'
+  | 'active'
+  | 'parked'
+  | 'relinquished'
+  | 'transferred'
+
+/** One durable repository reservation shared by the registry, scheduler and recovery. */
+export interface ExecutionReservation {
+  readonly id: string
+  readonly executionId: string
+  readonly laneId: string
+  readonly ownerSessionId: string
+  readonly workspaceId: string
+  readonly fingerprint: string
+  readonly mode: LaneMode
+  readonly paths: readonly string[]
+  readonly worktree?: string
+  readonly branch?: string
+  readonly baseRevision?: string
+  readonly scopeRevision: number
+  readonly generation: number
+  readonly writingLimit: number
+  readonly state: ExecutionReservationState
+  readonly parentReservationId?: string
+  readonly childReservationIds?: readonly string[]
+  readonly child?: ExecutionChild
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export type AssignmentKind = AssignmentAttempt['kind']
+
+export type ContinuationStatus =
+  | 'eligible'
+  | 'withheld'
+  | 'submitted'
+  | 'accepted'
+  | 'confirmed'
+  | 'exited'
+  | 'failed'
+
+/** A worker continuation request for resident reuse, cold resume or replacement. */
+export interface ContinuationRequest {
+  readonly continuationId: string
+  readonly executionId: string
+  readonly laneId: string
+  readonly kind: AssignmentKind
+  readonly parentSessionId: string
+  readonly rootSessionId: string
+  readonly childId?: string
+  readonly runId?: string
+  readonly worktree?: string
+  readonly provider?: string
+  readonly fingerprint: string
+  readonly generation: number
+  readonly scopeRevision: number
+  readonly requestedAt: number
+  readonly releaseCondition?: string
+}
+
+export interface ContinuationDecision {
+  readonly continuationId: string
+  readonly status: ContinuationStatus
+  readonly kind?: AssignmentKind
+  readonly reason?: string
+  readonly releaseRequired: boolean
+  readonly assignmentId?: string
+  readonly childId?: string
+  readonly runId?: string
+}
+
+/** A lead-return continuation: the only route that wakes lead-exclusive work. */
+export interface LeadContinuationRequest {
+  readonly obligationId: string
+  readonly executionId: string
+  readonly rootSessionId: string
+  readonly kind:
+    | 'semantic_decision'
+    | 'partition_acceptance'
+    | 'handoff_verification'
+    | 'task_tick'
+    | 'document_reconciliation'
+    | 'correction_decision'
+    | 'integration_decision'
+    | 'recovery'
+    | 'other'
+  readonly laneId?: string
+  readonly inputDigest?: string
+  readonly attempts: number
+  readonly maxAttempts: number
+  readonly generation: number
+  readonly requestedAt: number
+  readonly releaseCondition?: string
+}
+
+export interface LeadContinuationDecision {
+  readonly obligationId: string
+  readonly status: 'deliver' | 'restore' | 'withheld' | 'completed' | 'blocked'
+  readonly rootSessionId?: string
+  readonly reason?: string
+  readonly executionId: string
+}
+
+export interface HandoffCheck {
+  readonly command: string
+  readonly passed: boolean
+  readonly result?: string
+}
+
+/** A worker's verified report handed exclusively to its accountable lead. */
+export interface ExecutionHandoffReport {
+  readonly laneId: string
+  readonly planKey: string
+  readonly change: string
+  readonly childId?: string
+  readonly sectionKey?: string
+  readonly owner: string
+  readonly worktree: string
+  readonly branch: string
+  readonly baseRevision: string
+  readonly implementationRevision: string
+  readonly completedTaskIds: readonly string[]
+  readonly changedPaths: readonly string[]
+  readonly checks: readonly HandoffCheck[]
+  readonly planFingerprint?: string
+  readonly relinquished: boolean
+}
+
+export interface ExecutionHandoffRecord {
+  readonly handoffId: string
+  readonly change: string
+  readonly planKey: string
+  readonly laneId: string
+  readonly childId?: string
+  readonly laneKey: string
+  readonly sectionKey: string
+  readonly owner: string
+  readonly leadSessionId: string
+  readonly worktree: string
+  readonly canonicalRoot: string
+  readonly branch: string
+  readonly baseRevision: string
+  readonly implementationRevision: string
+  readonly tickRevision?: string
+  readonly completedTaskIds: readonly string[]
+  readonly checkedTaskIds?: readonly string[]
+  readonly planShapeDigest: string
+  readonly tickDigest: string
+  readonly changedPaths: readonly string[]
+  readonly checks: readonly HandoffCheck[]
+  readonly status: 'active' | 'released'
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly releasedAt?: number
+}
+
+export type ExecutionActionKind =
+  | 'admit_worker'
+  | 'continue_worker'
+  | 'replace_worker'
+  | 'defer_capacity'
+  | 'request_assessment'
+  | 'deliver_lead_obligation'
+  | 'request_review'
+  | 'route_findings'
+  | 'integrate'
+  | 'stop'
+  | 'none'
+
+/** One reviewed next action proposed by planning, scheduling, review or recovery. */
+export interface ExecutionAction {
+  readonly actionId: string
+  readonly executionId: string
+  readonly kind: ExecutionActionKind
+  readonly reason: string
+  readonly laneId?: string
+  readonly assignmentId?: string
+  readonly obligationId?: string
+  readonly reviewUnitId?: string
+  readonly generation: number
+  readonly scopeRevision: number
+  readonly createdAt: number
+  readonly releaseCondition?: string
+  readonly requiresOwner?: boolean
+}
+
 export type AssessmentTriggerKind =
   | 'intake'
   | 'turn_close'

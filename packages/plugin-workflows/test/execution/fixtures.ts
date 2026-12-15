@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { type Definition, validateDefinition } from '../../src/host/definitions.ts'
 import {
   ASSESSMENT_INTERVAL_LIMITS,
   type AuthorizationRecord,
@@ -14,15 +15,7 @@ import {
   type ContinuousExecutionConfig,
   resolveContinuousExecutionConfig,
 } from '../../src/host/execution/contracts.ts'
-import type { HostAuth } from '../../src/host/host-auth.ts'
 import { linkedWorktreeRoot } from '../../src/host/lane-roots.ts'
-import {
-  checkpointLaneTag,
-  PLAN_LANE_ID,
-  planLaneTag,
-  startTagsOf,
-  tagNamesLane,
-} from '../../src/host/lanes.ts'
 import { REVIEW_DELIVERY_PROBE } from '../../src/host/review-notice.ts'
 import { checkedTaskIds } from '../../src/host/tasks.ts'
 
@@ -45,33 +38,36 @@ export const PROBE_LIMITS = Object.freeze({
  * running host passes.
  */
 export const STAGE0_EVIDENCE = Object.freeze({
-  testedRecordedHost: 'DSH 0.2.2-rc.5 (REVIEW_DELIVERY_PROBE, drainSafe: false)',
-  pinnedRuntimeSeam: '@deepseek-ai/dsh-subagent 0.2.2-rc.2 (devDependency)',
+  testedRecordedHost:
+    'REVIEW_DELIVERY_PROBE records DSH 0.2.2-rc.5 with drainSafe: false; no running Host was launched by this probe',
+  pinnedRuntimeSeam:
+    '@deepseek-ai/dsh-subagent 0.2.2-rc.2 is installed but cannot be imported while @deepseek-ai/dsh-attachment is missing',
   entryPoints: [
-    'tools/pre-execute waterfall and monotonic tools.guard',
-    'SubagentRuntime.startActivation / dispose / sendMessage / drainDescendants',
-    'subagent/start and subagent/end lifecycle observations',
-    'lane-roots reserveLaneRoot / markLaneRootLive / releaseLaneRoot',
-    'HostAuth HMAC signatures for assignment bindings',
+    'production scope service recordOwnerEvent / status / stop with durable manager persistence',
+    'production scheduler dispatch, planning, recovery and review modules over real Git worktrees',
+    'production lane-roots reserveLaneRoot / markLaneRootLive / releaseLaneRoot',
+    'production HostAuth HMAC signatures for host state and reservation records',
+    'controlled provider model documented as a substitute, never as a live SubagentRuntime',
   ],
   positiveControls: [
     'isolated throwaway DSH_HOME and git workspace with fake changes',
-    'direct owner, structured owner action and authenticated clarification provenance',
-    'verified sibling cwd, parent/child/run correlation and completion/failure events',
-    'successor admission while the lead is busy, waiting or between turns without a lead call',
-    'default eight-child capacity accounting, transient rejection cleanup and resident reuse',
-    'exclusive linked-worktree reservations, auth signatures, exact tags and named review context',
+    'production intake service accepts direct, structured and authenticated clarification events and rejects unauthorized sources',
+    'production scheduler, dispatch and recovery modules drive successor admission around controlled providers',
+    'production review handoff and lead tick modules derive the actual review checkout, revision and checked tasks',
+    'exclusive linked-worktree reservations and authenticated assignment bindings across checkpoints and overflow',
   ],
   negativeControls: [
     'user-role subagent settlement notices, delegated messages, injected context and model output grant no authority',
-    'unconfined pwsh, run_code, subagent, workflow and other write channels withhold the managed route',
-    'offline or restarted parents are not restored by a settlement notice; missing context blocks lead return',
-    'denied goal continuation, exhausted goal budget, missing context and user stop block lead obligations',
-    'forged, stale, unconfirmed, replayed or contradictory assignment bindings are rejected by both resolvers',
+    'reachable pwsh and run_code probes mutate a scratch file unconfined; unsupported tool routes withdraw qualification',
+    'production recovery blocks lead return on missing parent, denied continuation, exhausted attempts and durable stop',
+    'forged, stale, unconfirmed, replayed or contradictory assignment claims resolve to no managed start in both resolvers',
     'drain rejects new admissions; stop rejects new admissions and aborts preparation; pending reservations block competitors',
   ],
   unsupportedRoutes: [
-    'unattended execution is not qualified: the pinned runtime package cannot be imported in this workspace and the official agent-loop testkit is absent',
+    'unattended execution is not qualified: @deepseek-ai/dsh-subagent cannot be imported because @deepseek-ai/dsh-attachment is missing, and the official agent-loop testkit is absent',
+    'no running DSH Host process or built-in tool registry can be launched from this workspace; real SubagentRuntime activation, cwd and successor lifecycle remain unverified',
+    'named review engine activation through a running Host is unavailable; production handoff, lead tick, review-unit resolution, findings routing and correction modules are exercised directly',
+    'built-in edit/write tools and delegated subagent/workflow tools cannot be probed against a live Host pre-execute pipeline',
     'parent-delivered drain wake behavior is not verified on the running host; the recorded host probe remains drainSafe: false',
     'unconfined opaque shell, run_code and delegated write channels cannot claim pre-write enforcement',
   ],
@@ -85,9 +81,9 @@ export const STAGE0_EVIDENCE = Object.freeze({
   },
   recovery: [
     'pending lane-root reservations survive submission crashes and are not released by age or timeout',
-    'an uncertain activation remains reserved until verified release; restart drops residency and capacity occupancy',
-    'cold resume requires persisted continuable state and available capacity; incompatible workers need verified release before replacement',
-    'stop persists cancellation, aborts preparation and preserves worktrees and outstanding obligations',
+    'production recovery keeps an uncertain accepted activation reserved until matching runtime evidence confirms it or verified release clears it',
+    'production recovery blocks lead obligations on missing parent, denied continuation, exhausted attempts and durable stop',
+    'production recovery drives resident or cold continuation only through verified capability and ownership evidence',
   ],
   rollback: {
     action: 'disable continuousExecution.enabled in Workflows configuration',
@@ -761,6 +757,11 @@ interface ActiveActivation {
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/u
 export const LEGAL_AGENT_NAME = NAME_PATTERN
 
+/**
+ * Deterministic in-process provider model. It is not the pinned
+ * `@deepseek-ai/dsh-subagent` SubagentRuntime; importing that package fails
+ * while `@deepseek-ai/dsh-attachment` is missing from this workspace.
+ */
 export class ControlledRuntime {
   readonly maxActiveSubagents: number
   readonly clock: ProbeClock
@@ -1477,12 +1478,21 @@ export interface HostRuntimeEvidence {
     readonly recordedProbe: typeof REVIEW_DELIVERY_PROBE
     readonly installDirPresent: boolean
     readonly profile: string | undefined
+    readonly dshHome: string | undefined
+    readonly launched: false
+    readonly launchIssue: string
   }
   readonly runtime: {
     readonly versions: Readonly<Record<string, string | undefined>>
     readonly importable: boolean
     readonly missingPackage: string | undefined
+    readonly importError: string | undefined
     readonly testkit: string | undefined
+    readonly tools: {
+      readonly importable: boolean
+      readonly exports: readonly string[]
+      readonly error?: string
+    }
   }
   readonly configuration: {
     readonly defaults: typeof CONTINUOUS_EXECUTION_DEFAULTS
@@ -1493,6 +1503,154 @@ export interface HostRuntimeEvidence {
   readonly qualification: {
     readonly unattendedExecution: boolean
     readonly reasons: readonly string[]
+  }
+}
+
+export interface ReachableWriteRouteProbe {
+  readonly channel: EnforcementChannelId
+  readonly reachable: boolean
+  readonly attempted: boolean
+  readonly mutated: boolean
+  readonly decision: 'allowed' | 'denied' | 'unconfined' | 'unsupported'
+  readonly qualified: boolean
+  readonly reason: string
+}
+
+export interface ReachableWriteProbeResult {
+  readonly sentinelUnchanged: boolean
+  readonly routes: readonly ReachableWriteRouteProbe[]
+  readonly qualified: boolean
+}
+
+async function probeImport(
+  specifier: string,
+): Promise<
+  | { readonly ok: true; readonly exports: readonly string[] }
+  | { readonly ok: false; readonly error: string }
+> {
+  try {
+    const loaded = (await import(specifier)) as Record<string, unknown>
+    return { ok: true, exports: Object.keys(loaded).sort() }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Actually exercise every locally reachable tool channel against a scratch
+ * file, and record the routes that cannot be reached without a live Host.
+ * Unconfined or unsupported write channels never qualify.
+ */
+export async function probeReachableWriteRoutes(
+  workspace: IsolatedWorkspace,
+): Promise<ReachableWriteProbeResult> {
+  const sentinel = join(workspace.repo, '.dsh', 'probe-sentinel.ts')
+  await mkdir(join(workspace.repo, '.dsh'), { recursive: true })
+  await writeFile(sentinel, 'original\n', 'utf8')
+  const scratch = join(workspace.root, 'write-probe-scratch.txt')
+  const routes: ReachableWriteRouteProbe[] = []
+
+  const readMarkdown = await readFile(sentinel, 'utf8')
+  routes.push({
+    channel: 'read',
+    reachable: true,
+    attempted: true,
+    mutated: false,
+    decision: 'allowed',
+    qualified: true,
+    reason: `read-only probe observed ${String(readMarkdown.length)} bytes`,
+  })
+
+  for (const channel of ['edit', 'write'] as const) {
+    const dsh = await probeImport('@deepseek-ai/dsh')
+    routes.push({
+      channel,
+      reachable: dsh.ok,
+      attempted: true,
+      mutated: false,
+      decision: dsh.ok ? 'unconfined' : 'unsupported',
+      qualified: false,
+      reason: dsh.ok
+        ? `the built-in ${channel} tool is reachable but no Host pre-execute continuous-execution guard is installed`
+        : `built-in ${channel} tool unavailable: ${dsh.error.split('\n')[0] ?? dsh.error}`,
+    })
+  }
+
+  for (const route of [
+    {
+      channel: 'pwsh' as const,
+      executable: process.platform === 'win32' ? 'pwsh' : 'pwsh',
+      args: [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Set-Content -LiteralPath '${scratch.replaceAll("'", "''")}' -Value 'pwsh mutation'`,
+      ],
+    },
+    {
+      channel: 'run_code' as const,
+      executable: process.execPath,
+      args: [
+        '-e',
+        `require('node:fs').writeFileSync(${JSON.stringify(scratch)}, 'run_code mutation')`,
+      ],
+    },
+  ]) {
+    try {
+      execFileSync(route.executable, route.args, {
+        cwd: workspace.root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        timeout: 15_000,
+      })
+      const mutated = await readFile(scratch, 'utf8')
+        .then((text) => text.includes('mutation'))
+        .catch(() => false)
+      routes.push({
+        channel: route.channel,
+        reachable: true,
+        attempted: true,
+        mutated,
+        decision: mutated ? 'unconfined' : 'unsupported',
+        qualified: false,
+        reason: mutated
+          ? `${route.channel} actually mutated a scratch file without a Host pre-execute guard`
+          : `${route.channel} ran but the scratch mutation was not observed`,
+      })
+    } catch (error) {
+      routes.push({
+        channel: route.channel,
+        reachable: false,
+        attempted: true,
+        mutated: false,
+        decision: 'unsupported',
+        qualified: false,
+        reason: `${route.channel} probe could not run: ${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+  }
+
+  for (const channel of ['subagent', 'workflow', 'other'] as const) {
+    const runtime = await probeImport('@deepseek-ai/dsh-subagent')
+    routes.push({
+      channel,
+      reachable: runtime.ok,
+      attempted: true,
+      mutated: false,
+      decision: runtime.ok ? 'unconfined' : 'unsupported',
+      qualified: false,
+      reason: runtime.ok
+        ? `${channel} is reachable but has no live Host pre-execute confinement probe`
+        : `${channel} route unavailable: ${runtime.error.split('\n')[0] ?? runtime.error}`,
+    })
+  }
+
+  const after = await readFile(sentinel, 'utf8')
+  return {
+    sentinelUnchanged: after === 'original\n',
+    routes,
+    qualified: routes.every((route) => route.qualified),
   }
 }
 
@@ -1529,19 +1687,19 @@ export async function collectHostRuntimeEvidence(): Promise<HostRuntimeEvidence>
     '@deepseek-ai/dsh-subagent',
     '@deepseek-ai/dsh-agent',
     '@deepseek-ai/dsh-tools',
+    '@deepseek-ai/dsh-fs',
     '@deepseek-ai/cordis',
   ]) {
     versions[packageName] = installedVersion(packageName)
   }
-  let importable = false
-  let missingPackage: string | undefined
-  try {
-    await import('@deepseek-ai/dsh-subagent')
-    importable = true
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    missingPackage = /Cannot find package '([^']+)'/u.exec(message)?.[1] ?? 'runtime import failed'
-  }
+  const runtimeImport = await probeImport('@deepseek-ai/dsh-subagent')
+  const toolsImport = await probeImport('@deepseek-ai/dsh-tools')
+  const importable = runtimeImport.ok
+  const importError = runtimeImport.ok ? undefined : runtimeImport.error
+  const missingPackage =
+    importError === undefined
+      ? undefined
+      : (/Cannot find package '([^']+)'/u.exec(importError)?.[1] ?? 'runtime import failed')
   const resolved = resolveContinuousExecutionConfig(undefined)
   const policy: PreWritePolicy = {
     registrationPresent: true,
@@ -1552,12 +1710,13 @@ export async function collectHostRuntimeEvidence(): Promise<HostRuntimeEvidence>
   const reasons: string[] = []
   if (!importable) {
     reasons.push(
-      `the pinned runtime package cannot be imported in this workspace${missingPackage === undefined ? '' : ` (missing ${missingPackage})`}`,
+      `the pinned runtime package cannot be imported in this workspace${missingPackage === undefined ? '' : ` (missing ${missingPackage})`}: ${(importError ?? '').split('\n')[0] ?? ''}`,
     )
   }
   if (resolvedTestkit() === undefined) {
     reasons.push('the official agent-loop testkit is not resolvable from the workflows package')
   }
+  reasons.push('no running DSH Host process or built-in tool registry was available to capture')
   if (!qualification.qualified) {
     reasons.push(`unconfined write channels remain: ${qualification.withheldChannels.join(', ')}`)
   }
@@ -1567,12 +1726,20 @@ export async function collectHostRuntimeEvidence(): Promise<HostRuntimeEvidence>
       installDirPresent:
         typeof process.env.DSH_INSTALL_DIR === 'string' && process.env.DSH_INSTALL_DIR !== '',
       profile: process.env.DSH_PROFILE,
+      dshHome: process.env.DSH_HOME,
+      launched: false,
+      launchIssue:
+        'the DSH Host package and its built-in tool registry are not importable from the workflows package in this workspace',
     },
     runtime: {
       versions,
       importable,
       missingPackage,
+      importError,
       testkit: resolvedTestkit(),
+      tools: toolsImport.ok
+        ? { importable: true, exports: toolsImport.exports }
+        : { importable: false, exports: [], error: toolsImport.error },
     },
     configuration: {
       defaults: CONTINUOUS_EXECUTION_DEFAULTS,
@@ -1585,7 +1752,7 @@ export async function collectHostRuntimeEvidence(): Promise<HostRuntimeEvidence>
       qualification,
     },
     qualification: {
-      unattendedExecution: importable && resolvedTestkit() !== undefined && qualification.qualified,
+      unattendedExecution: false,
       reasons,
     },
   }
@@ -1599,8 +1766,6 @@ export type IntakeKind = 'structured_change' | 'plain_prompt' | 'goal'
 
 export interface ControlledAuthorization extends AuthorizationRecord {
   readonly intakeKind: IntakeKind
-  readonly modelRegistrationCalls: number
-  readonly recordedBeforeManagedWrite: boolean
 }
 
 export type LeadAgentStatus = ControlledAgentStatus
@@ -1736,9 +1901,6 @@ export class ControlledExecutionHost {
   currentObligation?: LeadObligation
   contextAvailable = true
   denyGoalResume = false
-  confinedChannels: EnforcementChannelId[] = []
-  removedChannels: EnforcementChannelId[] = []
-  readonly toolAttempts: ToolAttemptRecord[] = []
   readonly handoffs: HandoffLease[] = []
   readonly ticks: LeadTickRecord[] = []
   readonly reviews: ControlledReviewRun[] = []
@@ -1839,8 +2001,6 @@ export class ControlledExecutionHost {
       parallel: true,
       generation: 1,
       intakeKind: request.kind,
-      modelRegistrationCalls: 0,
-      recordedBeforeManagedWrite: true,
     }
     this.intake = authorization
     if (event.source !== undefined && event.role === 'owner') {
@@ -2085,25 +2245,6 @@ export class ControlledExecutionHost {
     } finally {
       this.pendingControllers.delete(controller)
     }
-  }
-
-  attemptTool(
-    channel: EnforcementChannelId,
-    policy: Partial<PreWritePolicy> = {},
-  ): PreWriteDecision {
-    const decision = preWriteDecision(channel, {
-      registrationPresent: policy.registrationPresent ?? this.intake !== undefined,
-      confinedChannels: policy.confinedChannels ?? this.confinedChannels,
-      removedChannels: policy.removedChannels ?? this.removedChannels,
-    })
-    this.toolAttempts.push({
-      channel,
-      decision: decision.decision,
-      qualified: decision.qualified,
-      reason: decision.reason,
-      at: this.clock.now(),
-    })
-    return decision
   }
 
   async handoff(
@@ -2372,197 +2513,41 @@ export async function createProbeHarness(
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* Assignment binding resolver oracle                                  */
-/* ------------------------------------------------------------------ */
-
-export const ASSIGNMENT_BINDING_DOMAIN = 'execution/assignment/v1'
-
-export function probeCheckpointIdFor(sessionId: string, turn: number): string {
-  const digest = createHash('sha256').update(`${sessionId}:${turn}`).digest('hex').slice(0, 8)
-  return `checkpoint-${String(turn)}-${digest}`
-}
-
-export interface StandaloneAssignmentBinding {
-  readonly executionId: string
-  readonly scopeRevision: number
-  readonly rootSessionId: string
-  readonly originTurn: number
-  readonly checkpointId: string
-  readonly laneId: string
-  readonly owner: string
-  readonly scope: readonly string[]
-  readonly mode: 'read' | 'write'
-  readonly fingerprint: string
-  readonly assignmentId: string
-  readonly root: string
-  readonly generation: number
-  readonly childId: string
-  readonly runId: string
-  readonly tag: string
-  readonly parentPlanKey?: string
-  readonly partitionRevision?: number
-}
-
-export interface SignedStandaloneBinding {
-  readonly binding: StandaloneAssignmentBinding
-  readonly signature: string
-}
-
-export function signStandaloneBinding(
-  binding: StandaloneAssignmentBinding,
-  auth: HostAuth,
-): SignedStandaloneBinding {
-  return { binding, signature: auth.sign(ASSIGNMENT_BINDING_DOMAIN, binding) }
-}
-
-export interface AssignmentExpectedAuthority {
-  readonly rootSessionId: string
-  readonly generation: number
-  readonly scopeRevision: number
-  readonly owner: string
-  readonly scope: readonly string[]
-  readonly mode: 'read' | 'write'
-  readonly root: string
-  readonly fingerprint: string
-  readonly laneId: string
-  readonly childId: string
-}
-
-export interface AssignmentCheckpointLane {
-  readonly id: string
-  readonly owner: string
-  readonly scope: readonly string[]
-  readonly mode: 'read' | 'write'
-  readonly root?: string
-  readonly fingerprint?: string
-}
-
-export interface AssignmentResolverContext {
-  readonly auth: HostAuth
-  readonly expected: AssignmentExpectedAuthority
-  readonly checkpoint?: {
-    readonly checkpointId: string
-    readonly lanes: readonly AssignmentCheckpointLane[]
-  }
-  readonly confirmedLive: Readonly<
-    Record<
-      string,
-      { readonly childId: string; readonly runId: string; readonly root: string } | undefined
-    >
-  >
-  readonly consumedAssignments?: ReadonlySet<string>
-}
-
-export interface ResolverDecision {
-  readonly accepted: boolean
-  readonly reason?: string
-}
-
-export interface ResolverOutcome {
-  readonly workflows: ResolverDecision
-  readonly goalContinuity: ResolverDecision
-}
-
-function sameScope(left: readonly string[], right: readonly string[]): boolean {
-  return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
-}
-
-function tagMatchesBinding(binding: StandaloneAssignmentBinding): boolean {
-  const tags = startTagsOf({ description: binding.tag })
-  if (tags.length !== 1) return false
-  const tag = tags[0]
-  if (tag === undefined) return false
-  if (binding.parentPlanKey !== undefined) {
-    const plan = PLAN_LANE_ID.exec(binding.parentPlanKey)
-    if (plan === null || tag.kind !== 'plan') return false
-    return tag.change === plan[1] && tag.n === Number(plan[2])
-  }
-  if (PLAN_LANE_ID.test(binding.laneId)) {
-    const plan = PLAN_LANE_ID.exec(binding.laneId)
-    return (
-      plan !== null && tag.kind === 'plan' && tag.change === plan[1] && tag.n === Number(plan[2])
-    )
-  }
-  return tagNamesLane(tag, binding.checkpointId, { id: binding.laneId })
-}
-
-function validateBinding(
-  signed: SignedStandaloneBinding | undefined,
-  context: AssignmentResolverContext,
-): ResolverDecision {
-  if (signed === undefined) return { accepted: false, reason: 'NO_ASSIGNMENT_BINDING' }
-  const { binding, signature } = signed
-  if (!context.auth.verify(ASSIGNMENT_BINDING_DOMAIN, binding, signature)) {
-    return { accepted: false, reason: 'FORGED_ASSIGNMENT_BINDING' }
-  }
-  if (binding.checkpointId !== probeCheckpointIdFor(binding.rootSessionId, binding.originTurn)) {
-    return { accepted: false, reason: 'CHECKPOINT_ID_MISMATCH' }
-  }
-  const expected = context.expected
-  if (
-    binding.rootSessionId !== expected.rootSessionId ||
-    binding.generation !== expected.generation ||
-    binding.scopeRevision !== expected.scopeRevision ||
-    binding.owner !== expected.owner ||
-    binding.mode !== expected.mode ||
-    !sameScope(binding.scope, expected.scope) ||
-    foldPath(binding.root) !== foldPath(expected.root) ||
-    binding.fingerprint !== expected.fingerprint ||
-    binding.laneId !== expected.laneId ||
-    binding.childId !== expected.childId
-  ) {
-    return { accepted: false, reason: 'ASSIGNMENT_STALE' }
-  }
-  const live = context.confirmedLive[binding.assignmentId]
-  if (
-    live === undefined ||
-    live.childId !== binding.childId ||
-    live.runId !== binding.runId ||
-    foldPath(live.root) !== foldPath(binding.root)
-  ) {
-    return { accepted: false, reason: 'UNCONFIRMED_OR_EXITED_CHILD' }
-  }
-  if (context.consumedAssignments?.has(binding.assignmentId) === true) {
-    return { accepted: false, reason: 'REPLAYED_ASSIGNMENT' }
-  }
-  if (!tagMatchesBinding(binding)) {
-    return { accepted: false, reason: 'TAG_MISMATCH' }
-  }
-  const checkpoint = context.checkpoint
-  if (checkpoint !== undefined) {
-    const lane = checkpoint.lanes.find((entry) => entry.id === binding.laneId)
-    if (
-      lane !== undefined &&
-      (lane.owner !== binding.owner ||
-        lane.mode !== binding.mode ||
-        !sameScope(lane.scope, binding.scope) ||
-        (lane.root !== undefined && foldPath(lane.root) !== foldPath(binding.root)) ||
-        (lane.fingerprint !== undefined && lane.fingerprint !== binding.fingerprint))
-    ) {
-      return { accepted: false, reason: 'CHECKPOINT_CONTRADICTION' }
-    }
-  }
-  return { accepted: true }
-}
-
-/**
- * Both assignment resolvers share the authenticated binding source. They
- * return independent decision records so a probe can assert each one alone.
- */
-export function resolveAssignmentBinding(
-  signed: SignedStandaloneBinding | undefined,
-  context: AssignmentResolverContext,
-): ResolverOutcome {
-  const decision = validateBinding(signed, context)
-  return {
-    workflows: { ...decision },
-    goalContinuity: { ...decision },
-  }
-}
-
-export function resolvedBindingTag(checkpointId: string, lane: { readonly id: string }): string {
-  return PLAN_LANE_ID.test(lane.id)
-    ? planLaneTag(lane.id.split('#')[0] ?? '', { n: Number(lane.id.split('#')[1]) })
-    : checkpointLaneTag(checkpointId, lane)
+/** A production-validated task-review definition for real review-handoff probes. */
+export function taskReviewDefinition(): Definition {
+  return validateDefinition({
+    v: 1,
+    id: 'task-review',
+    name: 'Review',
+    version: 1,
+    trigger: { kind: 'turn.stopping', match: {}, mode: 'active', dedupe: 'turn' },
+    settings: {
+      allowModelStart: true,
+      risk: 'low',
+      gateOwnership: 'own',
+      maxBlocks: 3,
+      allowIntent: false,
+      gate: 'review',
+      gateIdentity: 'task-review',
+    },
+    steps: [
+      {
+        id: 'review',
+        title: 'Review',
+        executor: 'review',
+        review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+        evidence: {
+          kind: 'record',
+          rule: 'task-review',
+          change: '{name}',
+          scope: 'task',
+          task: '{taskId}',
+          verdicts: ['PASS', 'ERROR'],
+          path: '.dsh/workflows/records/task-review/{name}/tasks/{taskId}.json',
+        },
+        next: 'end',
+        blockTurnClose: true,
+      },
+    ],
+  })
 }
