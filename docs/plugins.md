@@ -1547,8 +1547,12 @@ Refresh, Retry, hidden-to-visible return and part reads without that save contex
 current family membership, and a negative check never serves cached parts. A new name always waits
 for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
 Save-triggered previews produced from last-confirmed membership are not retained in the shared route
-cache; ordinary fast and named-part requests validate current family membership before any retained
-part is returned, so a failed confirmation excludes those previews from later requests.
+cache. A forced fresh request invalidates first and checks the name against its single new CLI
+membership result; non-forced ordinary fast and named-part requests validate current family
+membership before any retained part is returned, so a failed confirmation excludes those previews
+from later cached requests while a restored name recovers on the next forced read.
+Manual Refresh verifies the header through its own forced read and then loads the selected parts on
+that confirmed version without forwarding `fresh=1` to every part.
 
 Reads are shared per canonical workspace inside the Host for its process lifetime: only successful
 values are retained, bounded per workspace and across workspaces, the workspace version advances on
@@ -1610,7 +1614,9 @@ name for the current workspace and family, so an unconfirmed or refused direct o
 confirmed schema task-file paths stay subscribed through a failed task refresh and recover on the
 next change. Observation loss while hidden waits for the visible-return verification instead of
 scheduling a second debounced check, and a remount whose first report is `failed` or absent drops
-the old remembered version so continuity is not claimed. A file save refreshes only its affected row through the Host,
+the old remembered version so continuity is not claimed. A disappearance token carries the last
+observed version before `absent`, so a later delete after restore/re-version is a distinct
+observation rather than a duplicate. A file save refreshes only its affected row through the Host,
 which confirms the name against CLI membership and re-reads that row's facts (falling back to the
 list when the row read fails); a saved known artifact in an open detail publishes its new text on
 the fast read before its separate progress part confirms counts. After a task save the detail and
@@ -1647,7 +1653,9 @@ the fresh selected artifact, and a later failed part keeps the painted content w
 Retry. A selected, confirmed Specs artifact that is still unloaded requests its own fast
 `artifact=specs` response when the shared bodies/deltas read is held or fails. A root-loss refusal
 on the archive POST uses the `root` code; the client clears the binding only for the current
-generation, so a late refusal cannot clear a reopened panel.
+generation, so a late refusal cannot clear a reopened panel. Loading Specs independently keeps the
+pending marker for the other deferred bodies, so a later Design selection still loads its own
+artifact.
 
 Measured on Windows with the supported Host `0.3.0-rc.1`, Node `24.18.1`, OpenSpec CLI `1.16.0`
 and a disposable git workspace of 5 active changes, 154 archived changes, 35 specs and 2,694 archive

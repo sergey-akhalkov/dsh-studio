@@ -1006,7 +1006,7 @@ export function FileWatch(props: {
   readonly address: string
   readonly useResource: UseResource
   settle(address: string, observable: boolean, continuous: boolean): void
-  change(version?: string): void
+  change(version?: string, previousVersion?: string): void
 }): null {
   const file = props.useResource(props.address)
   const state = useRef<WatchState>({ settled: false, live: false })
@@ -1050,8 +1050,9 @@ export function FileWatch(props: {
     }
     if (current.live) {
       current.live = false
+      const previous = current.baseline
       forgetObservedVersion(props.address)
-      changed.current(undefined)
+      changed.current(undefined, previous)
     }
   }, [status, version])
   return null
@@ -1533,9 +1534,6 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             ...(next.specs.length === 0 ? {} : { specs: next.specs }),
             ...(next.deltas === undefined ? {} : { deltas: next.deltas }),
             ...(next.modified === null ? {} : { modified: next.modified }),
-            pending: (base.current.pending ?? []).filter(
-              (part) => part !== 'bodies' && part !== 'deltas',
-            ),
           }
           failures.current.delete('artifact:specs')
           setFailure(
@@ -1645,7 +1643,9 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         setFailure(undefined)
         publish()
         if (fast.parts === true) {
-          partFreshness.current = fresh
+          // Parts carry only a save observation token; a manual Refresh has
+          // already confirmed its membership/version in the header read.
+          partFreshness.current = typeof fresh === 'object' ? fresh : false
           setRefreshing(true)
           for (const part of changePartsFor(fast.change, undefined)) {
             due.current.add(part)
@@ -1791,7 +1791,7 @@ export function ChangeListObservation(props: {
   const batch = useRef({
     names: new Set<string>(),
     membership: false,
-    versions: new Map<string, string | undefined>(),
+    versions: new Map<string, readonly [string | undefined, string | undefined]>(),
   })
   const latest = useRef(props)
   latest.current = props
@@ -1805,7 +1805,13 @@ export function ChangeListObservation(props: {
   const notify = useLiveReload(() => {
     const pending = batch.current
     batch.current = { names: new Set(), membership: false, versions: new Map() }
-    const fresh = observationFreshness([...pending.versions.entries()])
+    const fresh = observationFreshness(
+      [...pending.versions.entries()].map(([address, [version, previous]]) => [
+        address,
+        version,
+        previous,
+      ]),
+    )
     if (pending.membership) {
       latest.current.reconcile(fresh)
       return
@@ -1821,7 +1827,7 @@ export function ChangeListObservation(props: {
   const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
   const addresses = [...fileAddresses, ...directoryAddresses]
   observation.add(addresses)
-  const changed = (address: string, version?: string): void => {
+  const changed = (address: string, version?: string, previous?: string): void => {
     if (disposed.current) return
     const target = observedChange(props.sessionId, address)
     if (target === undefined) return
@@ -1829,7 +1835,7 @@ export function ChangeListObservation(props: {
     // scheduling the debounce too would run a second verification after it.
     const visible = typeof props.visible === 'function' ? props.visible() : props.visible
     if (version === undefined && visible === false) return
-    batch.current.versions.set(address, version)
+    batch.current.versions.set(address, [version, previous])
     if ('membership' in target) batch.current.membership = true
     else batch.current.names.add(target.name)
     notify()
@@ -1840,7 +1846,7 @@ export function ChangeListObservation(props: {
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={(version) => changed(address, version)}
+      change={(version, previous) => changed(address, version, previous)}
     />
   ))
 }
@@ -1853,9 +1859,13 @@ export function DirectoryObservation(props: {
   readonly visible?: boolean | (() => boolean)
   reload(fresh?: ReadFreshness): void
 }): ReactNode {
-  const dirty = useRef(new Map<string, string | undefined>())
+  const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()]
+    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
+      address,
+      version,
+      previous,
+    ])
     dirty.current.clear()
     props.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
@@ -1867,10 +1877,10 @@ export function DirectoryObservation(props: {
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={(version) => {
+      change={(version, previous) => {
         const visible = typeof props.visible === 'function' ? props.visible() : props.visible
         if (version === undefined && visible === false) return
-        dirty.current.set(address, version)
+        dirty.current.set(address, [version, previous])
         observation.change()
       }}
     />
@@ -2205,6 +2215,29 @@ export function RootBody(props: RootBodyProps): ReactNode {
             )
           }
         }
+        if (removedKnown) {
+          const workspace = response.workspace ?? previousList?.workspace
+          const version = response.version ?? previousList?.version
+          if (workspace !== undefined && version !== undefined) {
+            const key = `${workspace}\u0000${String(version)}`
+            totalsRequests.current.delete(`${key}\u0000archive`)
+            previewRequests.current.delete(key)
+            setPreview(undefined)
+            setPreviewFailure(undefined)
+            setTotals((previous) => {
+              if (
+                previous.workspace !== workspace ||
+                previous.version !== version ||
+                previous.counts.archived === undefined
+              ) {
+                return previous
+              }
+              const counts = { ...previous.counts }
+              delete counts.archived
+              return { ...previous, counts }
+            })
+          }
+        }
       },
       () => {
         if (rowSequences.current.get(name) === current) changes.reload(true)
@@ -2220,7 +2253,9 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const settleReload = useLiveReload(() => {
     const names = [...settledNames.current]
     settledNames.current.clear()
-    for (const name of names) refreshRow(name, true)
+    // A settled review forces fresh summaries regardless of the displayed
+    // version; sending an old version could join a cached verdict read.
+    for (const name of names) refreshRow(name, 'verify')
   })
   const onSettled = (entries: readonly ReviewLiveEntry[]): void => {
     for (const entry of entries) settledNames.current.add(entry.change)
@@ -2322,7 +2357,12 @@ export function RootBody(props: RootBodyProps): ReactNode {
             notice.workspace === undefined
               ? notice.sessionId === sessionId
               : notice.workspace === workspaceOf(sessionId)
-          if (mine) refreshRow(notice.name, notice.fresh === true)
+          if (mine) refreshRow(notice.name, notice.fresh === true ? 'verify' : false)
+          return
+        }
+        if (notice.kind === 'advanced') {
+          if (notice.sessionId !== sessionId || notice.workspace !== workspaceOf(sessionId)) return
+          reloadForNewerVersion({ workspace: notice.workspace, version: notice.version })
           return
         }
         if (notice.kind === 'confirmed') return
@@ -2526,9 +2566,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
       if (!observationContinuous(addresses)) read.reload('verify')
     },
   )
-  const dirty = useRef(new Map<string, string | undefined>())
+  const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()]
+    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
+      address,
+      version,
+      previous,
+    ])
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
@@ -2616,9 +2660,9 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           address={address}
           useResource={useResource}
           settle={observation.settle}
-          change={(version) => {
+          change={(version, previous) => {
             if (!tab.visible && version === undefined) return
-            dirty.current.set(address, version)
+            dirty.current.set(address, [version, previous])
             observation.change()
           }}
         />
@@ -2741,7 +2785,7 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
       }
     },
   )
-  const dirty = useRef(new Map<string, string | undefined>())
+  const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
   const confirmed =
     read.state.phase === 'ready' &&
     (read.state.value.workspace === undefined ||
@@ -2749,7 +2793,11 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
       read.state.value.workspace === workspaceOf(sessionId))
   const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : undefined
   const notify = useLiveReload(() => {
-    const entries = [...dirty.current.entries()]
+    const entries = [...dirty.current.entries()].map(([address, [version, previous]]) => [
+      address,
+      version,
+      previous,
+    ])
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
@@ -2764,9 +2812,9 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
           address={address}
           useResource={useResource}
           settle={observation.settle}
-          change={(version) => {
+          change={(version, previous) => {
             if (!tab.visible && version === undefined) return
-            dirty.current.set(address, version)
+            dirty.current.set(address, [version, previous])
             observation.change()
           }}
         />

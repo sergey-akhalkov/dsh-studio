@@ -379,3 +379,55 @@ files; generated changes limited to the OpenSpec plugin and its vendored copy);
 `pnpm gen:check` — exit 0 (1002 generated files match); `pnpm validate:repo` — exit
 0 (2414 files scanned, no problems); `pnpm exec biome check docs/plugins.md` — exit
 0. No full gate or workflows review was run; `2.8` and `3.7` remain with lead/owner.
+
+## Second fresh section1 follow-up (2026-12-15)
+
+Fixed the remaining seven P1s on top of merged `68fd6673a` (plus the already
+described forced-read preflight ordering):
+
+- **Forced/Retry ordering:** `forcedReadReconciles` now runs before the cached
+  membership preflight. A forced `fast` or named-part read invalidates first and
+  validates the name against its single new CLI result, so a previously refused
+  name recovers through `fresh=1`/Retry; a cold forced read uses one `list --json`,
+  and subsequent parts reuse that confirmed version without another CLI.
+- **Manual Refresh parts:** `useChangeRead` passes only an observed-save token to
+  parts; manual `verify` stays on the header, and parts load on the confirmed
+  version without extra CLI calls.
+- **Repeated disappearance:** disappearance tokens include the last observed
+  version (`@absent:<previous>`), so delete → restore → delete yields distinct
+  tokens and versions while exact repeats remain duplicates. FileWatch forwards
+  its previous baseline on loss.
+- **Review settlement:** settlement row refresh uses `verify` (`fresh=1`, no
+  displayed `version=`), forcing fresh summaries regardless of a stale displayed
+  version; two visible sessions with FINDINGS→PASS both pick up PASS.
+- **Picker version:** `requestPickerChangeList` emits an `advanced` binding notice
+  when its confirmed version increases for the same workspace; an open RootBody
+  reconciles its list once and adopts the newer counters.
+- **Same-version row removal:** `removedKnown` clears the confirmed Archive count,
+  its request mark and preview marks even when the removal response keeps the
+  current list version, so Archive and preview re-read correctly.
+- **Independent Specs:** loading Specs on its own no longer removes `bodies` from
+  `pending`; selecting Design afterward still requests and renders the Design
+  artifact even when bodies failed.
+
+Red evidence on pre-fix `src/` from `68fd6673a` with new regression tests kept:
+
+- Host `section1 forced-read recovery`: **2 of 3 failed** — cold forced read
+  spawned 2 CLI lists instead of 1, and restored-name forced read returned 400
+  instead of 200 (the direct disappearance-token unit passed old code as a token
+  guard; the client absence/FileWatch test went red).
+- Panel `section1 follow-up fixes` + strengthened existing review/Specs tests:
+  **7 of 8 failed** — review row URL carried `version=0`, second-session PASS was
+  not observed, independent Specs blocked Design, manual Refresh put `fresh=1` on
+  parts, disappearance token stayed plain `@absent`, picker left the open list at
+  v1, and same-version removal kept Archive 1. The client Retry test passed on old
+  client code (Host forced-read tests provide the red for that path).
+
+Post-fix checks: `pnpm exec vitest run packages/plugin-openspec/test` — 9 files,
+**459 tests passed**, exit 0; `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit`
+— exit 0; Biome check on touched source/test files — exit 0 (6 warnings); `pnpm build`
+— exit 0 (29 packages, 10 client bundles); `pnpm gen` — exit 0 (1032 files, 1000
+vendored files; generated changes limited to the OpenSpec plugin and its vendored
+copy); `pnpm gen:check` — exit 0 (`1032 generated files match`); `pnpm validate:repo`
+— exit 0 (2447 files scanned, no problems); `pnpm exec biome check docs/plugins.md`
+— exit 0. No full gate/workflows review; `2.8` and `3.7` remain lead/owner residual.

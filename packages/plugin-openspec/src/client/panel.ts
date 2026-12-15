@@ -1815,6 +1815,12 @@ export class SessionLostError extends Error {}
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
   | { readonly kind: 'rebound'; readonly sessionId: string }
+  | {
+      readonly kind: 'advanced'
+      readonly sessionId: string
+      readonly workspace: string
+      readonly version: number
+    }
   | { readonly kind: 'lost'; readonly sessionId: string; readonly message: string }
   /** A write this page saw: views of its workspace (or of one session) are stale. */
   | {
@@ -2038,13 +2044,15 @@ export interface ObservedFreshness {
  * save produce the same token.
  */
 export function observationFreshness(
-  entries: readonly (readonly [string, string | undefined])[],
+  entries: readonly (readonly [string, string | undefined, string?])[],
 ): ReadFreshness {
   if (entries.length === 0) return true
   const parts = entries
-    .map(([address, version]) => {
+    .map(([address, version, previousVersion]) => {
       const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
-      return `${match?.[1] ?? address}@${version ?? 'absent'}`
+      const observed =
+        version ?? (previousVersion === undefined ? 'absent' : `absent:${previousVersion}`)
+      return `${match?.[1] ?? address}@${observed}`
     })
     .sort()
   return { observe: parts.join('\n') }
@@ -2231,7 +2239,9 @@ export async function requestChangeList(
  * join that post-write read, which can answer a completed change from cache.
  */
 export async function requestPickerChangeList(sessionId: string): Promise<ChangeListResponse> {
-  return request(
+  const previousWorkspace = workspaceOf(sessionId)
+  const previousVersion = versionOf(sessionId)
+  const value = await request(
     sessionId,
     'changes',
     '',
@@ -2241,6 +2251,17 @@ export async function requestPickerChangeList(sessionId: string): Promise<Change
     'The OpenSpec change list response was not understood.',
     decodeChangeList,
   )
+  const workspace = workspaceOf(sessionId)
+  const version = versionOf(sessionId)
+  if (
+    workspace !== undefined &&
+    workspace === previousWorkspace &&
+    version !== undefined &&
+    (previousVersion === undefined || version > previousVersion)
+  ) {
+    notifyBinding({ kind: 'advanced', sessionId, workspace, version })
+  }
+  return value
 }
 
 /** Read one segment total; each family is counted and fails on its own. */
