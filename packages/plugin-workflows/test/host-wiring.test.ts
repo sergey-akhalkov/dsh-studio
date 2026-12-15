@@ -12097,7 +12097,7 @@ describe('session disposal', { timeout: 120_000 }, () => {
 })
 
 describe('workflows tool live wiring', () => {
-  it('registers the eight actions and verifies observed evidence through the real tool', async () => {
+  it('registers the eleven actions and verifies observed evidence through the real tool', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
@@ -12119,6 +12119,9 @@ describe('workflows tool live wiring', () => {
       'cancel',
       'adopt',
       'note',
+      'execution_begin',
+      'execution_status',
+      'execution_stop',
     ])
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
