@@ -2,6 +2,8 @@ import { adoptChange } from './adoption.js'
 import { CHANGE_NAME } from './command-parse.js'
 import type { Definition, Step } from './definitions.js'
 import { collectEvidencePaths, type EvidenceContext, verifyEvidence } from './evidence.js'
+import type { CompletionBoundary, ExecutionResponse, ScopeInput } from './execution/contracts.js'
+import { type ExecutionCaller, type ExecutionService, executionFailure } from './execution/scope.js'
 import type { HumanQuestionService } from './executors.js'
 import type { HostAuth } from './host-auth.js'
 import { type NoteInput, PROGRESS_STATUSES, type ProgressStatus } from './notes.js'
@@ -25,6 +27,9 @@ export const WORKFLOWS_TOOL_ACTIONS = [
   'cancel',
   'adopt',
   'note',
+  'execution_begin',
+  'execution_status',
+  'execution_stop',
 ] as const
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number]
 
@@ -45,6 +50,14 @@ export interface WorkflowsToolRequest {
   readonly section?: string
   readonly status?: ProgressStatus
   readonly reason?: string
+  /** execution_begin only: the scope proposed for reconciliation with owner intake. */
+  readonly scope?: ScopeInput
+  /** execution_begin only: the requested completion boundary. */
+  readonly completion?: CompletionBoundary
+  /** execution_begin only: a stricter delegation choice; never relaxes owner limits. */
+  readonly parallel?: boolean
+  /** execution_status and execution_stop only: the execution to inspect or stop. */
+  readonly executionId?: string
 }
 
 /** The read-time liveness of one review step: the executor, its unit, or nothing. */
@@ -124,6 +137,10 @@ export interface WorkflowsToolHost {
   evidenceContext?(run: WorkflowRun, step: Step): Partial<EvidenceContext>
   /** Write the owned progress note; absent means this host cannot record one. */
   note?(input: NoteInput): Promise<string>
+  /** The continuous execution facade; absent means the capability is unavailable. */
+  readonly execution?: ExecutionService
+  /** Host-verified caller identity for execution actions. */
+  readonly executionCaller?: ExecutionCaller
 }
 
 function fail(message: string): never {
@@ -152,6 +169,10 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     'section',
     'status',
     'reason',
+    'scope',
+    'completion',
+    'parallel',
+    'executionId',
   ])
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) {
@@ -205,8 +226,71 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const task = text('task')
   const section = text('section')
   const reason = text('reason')
+  const executionId = text('executionId')
   const all = args.all
   if (all !== undefined && typeof all !== 'boolean') fail('all must be a boolean')
+  let scope: ScopeInput | undefined
+  if (args.scope !== undefined) {
+    const raw = objectArgs(args.scope)
+    if (raw.kind === 'changes') {
+      if (Object.keys(raw).some((key) => key !== 'kind' && key !== 'changes')) {
+        fail('scope with kind changes accepts only kind and changes')
+      }
+      if (!Array.isArray(raw.changes) || raw.changes.length === 0) {
+        fail('scope.changes must be a non-empty array of change names')
+      }
+      const changes: string[] = []
+      for (const entry of raw.changes) {
+        if (typeof entry !== 'string' || !CHANGE_NAME.test(entry)) {
+          fail('scope.changes entries must be plain kebab-case change names')
+        }
+        if (!changes.includes(entry)) changes.push(entry)
+      }
+      scope = { kind: 'changes', changes }
+    } else if (raw.kind === 'active_changes') {
+      if (Object.keys(raw).some((key) => key !== 'kind')) {
+        fail('scope with kind active_changes accepts only kind')
+      }
+      scope = { kind: 'active_changes' }
+    } else if (raw.kind === 'task') {
+      if (
+        Object.keys(raw).some((key) => key !== 'kind' && key !== 'description' && key !== 'paths')
+      ) {
+        fail('scope with kind task accepts only kind, description, and paths')
+      }
+      if (typeof raw.description !== 'string' || raw.description.trim() === '') {
+        fail('scope.description must be a non-empty string')
+      }
+      if (!Array.isArray(raw.paths) || raw.paths.length === 0) {
+        fail('scope.paths must be a non-empty array of repository-relative paths')
+      }
+      const paths: string[] = []
+      for (const entry of raw.paths) {
+        if (typeof entry !== 'string' || entry.trim() === '') {
+          fail('scope.paths entries must be non-empty repository-relative paths')
+        }
+        paths.push(entry)
+      }
+      scope = { kind: 'task', description: raw.description, paths }
+    } else {
+      fail('scope.kind must be changes, active_changes, or task')
+    }
+  }
+  let completion: CompletionBoundary | undefined
+  if (args.completion !== undefined) {
+    if (
+      args.completion !== 'implement' &&
+      args.completion !== 'archive' &&
+      args.completion !== 'integrate'
+    ) {
+      fail('completion must be implement, archive, or integrate')
+    }
+    completion = args.completion
+  }
+  if (args.parallel !== undefined && typeof args.parallel !== 'boolean') {
+    fail('parallel must be a boolean')
+  }
+  const parallel = args.parallel as boolean | undefined
   // The batch form owns the selection, so a named definition or selector is
   // refused instead of being silently ignored.
   if (all === true) {
@@ -229,6 +313,24 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   if (section !== undefined && action !== 'start') {
     fail('a section selector is available only to the start action')
   }
+  if (action === 'execution_begin') {
+    if (scope === undefined) fail('execution_begin needs a scope')
+    if (completion === undefined) {
+      fail('execution_begin needs a completion boundary: implement, archive, or integrate')
+    }
+  }
+  if (action === 'execution_status' || action === 'execution_stop') {
+    if (executionId === undefined) fail(`${action} needs an executionId`)
+  }
+  if (
+    action !== 'execution_begin' &&
+    (scope !== undefined || completion !== undefined || parallel !== undefined)
+  ) {
+    fail('scope, completion, and parallel are available only to execution_begin')
+  }
+  if (action !== 'execution_status' && action !== 'execution_stop' && executionId !== undefined) {
+    fail('executionId is available only to execution_status and execution_stop')
+  }
   return {
     action: action as WorkflowsToolAction,
     ...(all === undefined ? {} : { all }),
@@ -241,6 +343,10 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     ...(section === undefined ? {} : { section }),
     ...(status === undefined ? {} : { status }),
     ...(reason === undefined ? {} : { reason }),
+    ...(scope === undefined ? {} : { scope }),
+    ...(completion === undefined ? {} : { completion }),
+    ...(parallel === undefined ? {} : { parallel }),
+    ...(executionId === undefined ? {} : { executionId }),
   }
 }
 
@@ -690,5 +796,58 @@ export async function executeWorkflowsTool(
       await host.cancelRun(request.runId, at)
       return `run ${request.runId} cancelled`
     }
+    case 'execution_begin':
+    case 'execution_status':
+    case 'execution_stop': {
+      const caller: ExecutionCaller = host.executionCaller ?? {
+        sessionId: host.session,
+        workspace: host.workspace,
+      }
+      const execution = host.execution
+      if (execution === undefined) {
+        return serializeExecutionResponse(
+          executionFailure(
+            'CAPABILITY_UNAVAILABLE',
+            'continuous execution is not available on this Host',
+          ),
+        )
+      }
+      if (request.action === 'execution_begin') {
+        if (request.scope === undefined || request.completion === undefined) {
+          fail('execution_begin needs a scope and a completion boundary')
+        }
+        return serializeExecutionResponse(
+          await execution.begin(caller, {
+            scope: request.scope,
+            completion: request.completion,
+            ...(request.parallel === undefined ? {} : { parallel: request.parallel }),
+          }),
+        )
+      }
+      if (request.executionId === undefined) fail(`${request.action} needs an executionId`)
+      if (request.action === 'execution_status') {
+        return serializeExecutionResponse(
+          await execution.status(caller, { executionId: request.executionId }),
+        )
+      }
+      return serializeExecutionResponse(
+        await execution.stop(caller, { executionId: request.executionId }),
+      )
+    }
   }
+}
+
+const MAX_EXECUTION_RESPONSE_CHARS = 16_000
+
+/** Serialize one bounded execution response for the existing text tool transport. */
+function serializeExecutionResponse(response: ExecutionResponse<unknown>): string {
+  const text = JSON.stringify(response)
+  if (text.length <= MAX_EXECUTION_RESPONSE_CHARS) return text
+  return JSON.stringify(
+    executionFailure(
+      'INTERNAL_ERROR',
+      'the execution response exceeded the bounded tool transport limit',
+      { retryable: true },
+    ),
+  )
 }

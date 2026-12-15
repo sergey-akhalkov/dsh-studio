@@ -95,6 +95,16 @@ import {
   workspaceFilePresence,
 } from './evidence.js'
 import {
+  ASSESSMENT_INTERVAL_LIMITS,
+  CONTINUOUS_EXECUTION_DEFAULTS,
+  type ContinuousExecutionConfig,
+} from './execution/contracts.js'
+import {
+  createInMemoryExecutionService,
+  resolveContinuousExecutionSettings,
+  type ScopeResolver,
+} from './execution/scope.js'
+import {
   adaptUserQuestions,
   type DshUserQuestions,
   OwnedCalls,
@@ -500,6 +510,21 @@ function lastUserText(messages: readonly unknown[]): string | undefined {
     return text === '' ? undefined : text.slice(0, 2000)
   }
   return undefined
+}
+
+/** The bounded text of one message content value. */
+function contentText(content: unknown): string | undefined {
+  if (typeof content === 'string') return content.slice(0, 2000)
+  if (!Array.isArray(content)) return undefined
+  const text = content
+    .map((part) => {
+      if (typeof part !== 'object' || part === null) return ''
+      const block = part as { readonly type?: unknown; readonly text?: unknown }
+      return block.type === 'text' && typeof block.text === 'string' ? block.text : ''
+    })
+    .filter((part) => part !== '')
+    .join('\n')
+  return text === '' ? undefined : text.slice(0, 2000)
 }
 
 /** The Agent registry as far as the recorder reads it. */
@@ -1774,6 +1799,8 @@ export interface WorkflowsConfig {
   readonly reviewDisplay?: unknown
   /** The review executor's timeout settings. */
   readonly timeouts?: Readonly<Record<string, unknown>>
+  /** Continuous execution settings; omitted fields take the documented defaults. */
+  readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>
 }
 
 /**
@@ -1848,6 +1875,15 @@ function configIssue(
   return undefined
 }
 
+/** Reject an invalid continuousExecution block with its full field name. */
+function continuousExecutionIssue(
+  raw: unknown,
+): { readonly message: string; readonly field: string } | undefined {
+  if (!isRecord(raw) || !Object.hasOwn(raw, 'continuousExecution')) return undefined
+  const resolved = resolveContinuousExecutionSettings(raw.continuousExecution)
+  return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field }
+}
+
 /** A schema integer bounded by the range the consumer enforces. */
 function boundedInteger(bounds: readonly [number, number]): ReturnType<typeof z.number> {
   return z.number().min(bounds[0]).max(bounds[1]).step(1)
@@ -1897,6 +1933,14 @@ const configSchema: ReturnType<typeof z.object> = z.object({
   timeouts: z.object({
     review: boundedInteger(REVIEW_TIMEOUT_LIMITS).default(DEFAULT_REVIEW_TIMEOUT_MS).volatile(),
   }),
+  continuousExecution: z.object({
+    enabled: z.boolean().default(CONTINUOUS_EXECUTION_DEFAULTS.enabled),
+    maxWriteLanes: z.number().min(1).step(1).default(CONTINUOUS_EXECUTION_DEFAULTS.maxWriteLanes),
+    assessmentIntervalSeconds: boundedInteger([
+      ASSESSMENT_INTERVAL_LIMITS.min,
+      ASSESSMENT_INTERVAL_LIMITS.max,
+    ]).default(CONTINUOUS_EXECUTION_DEFAULTS.assessmentIntervalSeconds),
+  }),
 })
 
 /**
@@ -1912,6 +1956,8 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
   apply(target, thisArg, args: [unknown, unknown?]) {
     const issue = configIssue(configSchema as unknown as RawSchemaNode, args[0])
     if (issue !== undefined) throw new Error(issue.message)
+    const continuous = continuousExecutionIssue(args[0])
+    if (continuous !== undefined) throw new Error(continuous.message)
     return Reflect.apply(target, thisArg, args)
   },
   get(target, key, receiver) {
@@ -1922,6 +1968,12 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
         validate(value: unknown) {
           const issue = configIssue(configSchema as unknown as RawSchemaNode, value)
           if (issue !== undefined) return { issues: [issue] }
+          const continuous = continuousExecutionIssue(value)
+          if (continuous !== undefined) {
+            return {
+              issues: [{ message: continuous.message, path: continuous.field.split('.') }],
+            }
+          }
           return (
             configSchema as unknown as {
               '~standard': { validate(value: unknown): unknown }
@@ -1948,6 +2000,9 @@ export function apply(
   if (config.reviewAutostart !== undefined && typeof config.reviewAutostart !== 'boolean') {
     throw new Error('workflows reviewAutostart must be a boolean')
   }
+  const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution)
+  if (!resolvedContinuousExecution.ok) throw new Error(resolvedContinuousExecution.issue.message)
+  const continuousExecutionConfig = resolvedContinuousExecution.config
   const engineAllowIntent = config.allowIntent === true
   const maxRuns = config.maxRuns ?? DEFAULT_MAX_RUNS
   const checkpointApplicability = resolveCheckpointApplicability(config.checkpointApplicability)
@@ -1984,6 +2039,39 @@ export function apply(
     console.error('workflows: required Host services are unavailable; the recorder is inert')
     return
   }
+  const executionScopeResolver: ScopeResolver = {
+    activeChanges: async (workspace) => [...(await activeChangeNames(workspace))].sort(),
+    readChange: async (workspace, change) => {
+      try {
+        const markdown = await readFile(
+          join(workspace, 'openspec', 'changes', change, 'tasks.md'),
+          'utf8',
+        )
+        const tasks = numberedTasks(markdown).map((task) => ({ id: task.id, text: task.text }))
+        const owned = reviewOwnedPaths(markdown)
+        return {
+          tasks,
+          paths: owned.length > 0 ? [...owned] : [`openspec/changes/${change}/`],
+        }
+      } catch {
+        return undefined
+      }
+    },
+  }
+  const executionService = createInMemoryExecutionService({
+    config: continuousExecutionConfig,
+    resolver: executionScopeResolver,
+  })
+  try {
+    ctx.provide('workflowsExecution', executionService)
+  } catch (error) {
+    console.error(
+      `workflows: the execution service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
+    )
+  }
+  ctx.effect(() => () => {
+    void executionService.dispose()
+  })
   // Feature plugins contribute their read-only definitions through this host
   // service; no package scan and no profile path list is consulted.
   try {
@@ -5512,6 +5600,58 @@ export function apply(
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
+          if (origin === 'root' && executionService.enabled) {
+            try {
+              let goalEpochValue: string | undefined
+              try {
+                const continuity = optionalService<{
+                  epochFor?: (agent: unknown) => unknown
+                }>('goalContinuityStatus')
+                const rawEpoch = continuity?.epochFor?.(payload.agent)
+                if (
+                  isRecord(rawEpoch) &&
+                  typeof rawEpoch.goalId === 'string' &&
+                  typeof rawEpoch.objectiveDigest === 'string' &&
+                  typeof rawEpoch.materialCounter === 'number'
+                ) {
+                  goalEpochValue = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
+                }
+              } catch {
+                goalEpochValue = undefined
+              }
+              const events = session.snapshotEvents() as unknown
+              if (Array.isArray(events)) {
+                let eventTurn = 0
+                for (const [index, event] of events.entries()) {
+                  if (!isRecord(event)) continue
+                  const data = isRecord(event.data) ? event.data : undefined
+                  if (event.type === 'turn/start') {
+                    if (typeof data?.turn === 'number') eventTurn = data.turn
+                    continue
+                  }
+                  if (event.type !== 'user/message' || data === undefined) continue
+                  const source = isRecord(data.source) ? data.source : undefined
+                  if (source?.kind !== 'user') continue
+                  const turn = typeof data.turn === 'number' ? data.turn : eventTurn
+                  if (turn !== payload.turn) continue
+                  const eventId = `user:${typeof event.seq === 'number' ? String(event.seq) : String(index)}`
+                  const text = typeof data.text === 'string' ? data.text : contentText(data.content)
+                  await executionService.recordOwnerEvent({
+                    eventId,
+                    sourceKind: 'direct_owner_event',
+                    rootSessionId: sessionId,
+                    originTurn: payload.turn,
+                    workspaceId: activeWorkspace,
+                    repositoryId: activeWorkspace,
+                    ...(text === undefined ? {} : { text }),
+                    ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
+                  })
+                }
+              }
+            } catch {
+              // Owner intake observation is contained; a failure never breaks the turn.
+            }
+          }
           // A new root turn starts against the implementation state it inherited:
           // comparing it at the close catches a shell edit no write was observed for.
           if (
@@ -14663,6 +14803,13 @@ export function apply(
       definitions,
       auth,
       maxRuns,
+      execution: executionService,
+      executionCaller: {
+        sessionId: String(agent.session.id),
+        workspace,
+        repositoryId: workspace,
+        ...(entryTurn === undefined ? {} : { originTurn: entryTurn }),
+      },
       ...(questions === undefined ? {} : { questions }),
       now: () => journal.time(),
       sessionExecuting: (session) => services.agents.get(session)?.status === 'running',
@@ -15193,13 +15340,25 @@ export function apply(
         toolsService.register({
           name: 'workflows',
           description:
-            'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, or request adoption of an existing change after a direct user confirmation. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
+            'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, request adoption of an existing change after a direct user confirmation, or begin, inspect, or stop a continuous execution. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
           parameters: {
             type: 'object',
             properties: {
               action: {
                 type: 'string',
-                enum: ['list', 'start', 'resume', 'status', 'evidence', 'cancel', 'adopt', 'note'],
+                enum: [
+                  'list',
+                  'start',
+                  'resume',
+                  'status',
+                  'evidence',
+                  'cancel',
+                  'adopt',
+                  'note',
+                  'execution_begin',
+                  'execution_status',
+                  'execution_stop',
+                ],
                 description: 'The bounded action to run.',
               },
               all: {
@@ -15234,6 +15393,33 @@ export function apply(
                 type: 'string',
                 description:
                   'The note action only: why the task spans turns or is blocked, recorded with the worktree digest.',
+              },
+              scope: {
+                type: 'object',
+                properties: {
+                  kind: { type: 'string', enum: ['changes', 'active_changes', 'task'] },
+                  changes: { type: 'array', items: { type: 'string' } },
+                  description: { type: 'string' },
+                  paths: { type: 'array', items: { type: 'string' } },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+                description:
+                  'execution_begin only: the scope to reconcile with the complete authenticated owner outcome.',
+              },
+              completion: {
+                type: 'string',
+                enum: ['implement', 'archive', 'integrate'],
+                description: 'execution_begin only: the requested completion boundary.',
+              },
+              parallel: {
+                type: 'boolean',
+                description:
+                  'execution_begin only: false restricts delegation further; true never relaxes an owner restriction.',
+              },
+              executionId: {
+                type: 'string',
+                description: 'execution_status and execution_stop only: the execution identity.',
               },
               evidence: {
                 type: 'object',
