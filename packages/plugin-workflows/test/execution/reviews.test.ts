@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -26,7 +35,10 @@ import {
   type WorkerHandoffReport,
 } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
+import { apply as applyHost } from '../../src/host/index.ts'
 import { readLaneHandoff } from '../../src/host/lane-handoff.ts'
+import { laneRootStoreRoot } from '../../src/host/lane-roots.ts'
+import { definitionsRegistry } from '../../src/host/registry.ts'
 import {
   DEFAULT_REVIEW_QUEUE,
   type ReviewRecord,
@@ -208,6 +220,8 @@ function settledEntryFor(input: {
   readonly covered: readonly string[]
   readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR'
   readonly runId?: string
+  readonly digest?: string
+  readonly failureClass?: string
 }): ReviewSettledEntry {
   return {
     session: 'session-1',
@@ -225,6 +239,8 @@ function settledEntryFor(input: {
     findings: input.verdict === 'FINDINGS' ? 1 : 0,
     classes: [],
     settledAt: '2026-01-01T00:00:00.000Z',
+    ...(input.digest === undefined ? {} : { digest: input.digest }),
+    ...(input.failureClass === undefined ? {} : { failureClass: input.failureClass }),
   }
 }
 
@@ -312,6 +328,10 @@ async function findingsScenario(): Promise<{
 ## 1. Alpha (owns \`src/**\`)
 
 - [x] 1.1 Fix the bug
+
+## 2. Beta (owns \`src/beta/**\`)
+
+- [x] 2.1 Already done
 `
   await write(root, 'src/app.ts', 'export const value = 1\n')
   await write(root, 'openspec/changes/auth/tasks.md', plan)
@@ -422,6 +442,103 @@ function reportFor(input: {
   }
 }
 
+interface EngineHostHandle {
+  readonly agent: Record<string, unknown>
+  readonly toolDefinitions: Array<Record<string, unknown>>
+  dispose(): void
+}
+
+function createEngineHost(
+  workspace: string,
+  startActivation: (input: {
+    readonly call: number
+    readonly instruction: string
+    readonly digest: string
+  }) => Promise<unknown>,
+): EngineHostHandle {
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const toolDefinitions: Array<Record<string, unknown>> = []
+  const cleanups: Array<() => void> = []
+  let calls = 0
+  const agent = {
+    id: 'session-1',
+    session: { id: 'session-1', header: { origin: 'root', cwd: workspace } },
+    ctx: { on: () => () => {} },
+    steer: () => {},
+    inbox: { remove: () => true },
+    inject: () => {},
+  }
+  const ctx = {
+    get(name: string): unknown {
+      if (name === 'agents') return { get: () => agent, list: () => [agent] }
+      if (name === 'workingDirectory') return { get: () => workspace }
+      if (name === 'fs') {
+        return {
+          resolve: async (path: string) => ({ targetKey: path }),
+          watch: async () => async () => {},
+        }
+      }
+      if (name === 'connection') {
+        return { fetch: { register: () => () => {} } }
+      }
+      if (name === 'subagents') {
+        return {
+          getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+          startActivation: async (spec: {
+            readonly prompt: ReadonlyArray<{ readonly text?: string }>
+          }) => {
+            calls += 1
+            const instruction = spec.prompt.map((block) => block.text ?? '').join('\n')
+            const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+            return startActivation({ call: calls, instruction, digest })
+          },
+        }
+      }
+      if (name === 'systemPrompt') return { context: () => () => {} }
+      if (name === 'tools') {
+        return {
+          get: () => undefined,
+          register: (definition: unknown) => {
+            toolDefinitions.push(definition as Record<string, unknown>)
+            return () => {}
+          },
+        }
+      }
+      return undefined
+    },
+    provide: () => {},
+    on(name: string, listener: (...args: unknown[]) => unknown): () => void {
+      const list = listeners.get(name) ?? []
+      list.push(listener)
+      listeners.set(name, list)
+      return () => {}
+    },
+    effect(callback: () => unknown): () => void {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') cleanups.push(cleanup as () => void)
+      return () => {}
+    },
+  }
+  applyHost(ctx as never, {
+    reviewers: { codex: { provider: 'codex-subagent' } },
+    reviewAutostart: false,
+    reviewQueue: { enabled: true, maxAttempts: 2, baseDelayMs: 40, maxDelayMs: 40 },
+  })
+  return {
+    agent,
+    toolDefinitions,
+    dispose: () => {
+      for (const cleanup of cleanups.splice(0).reverse()) {
+        try {
+          cleanup()
+        } catch {
+          // The test case is over; cleanup must not mask its assertions.
+        }
+      }
+    },
+  }
+}
+
 describe('managed review starts', () => {
   it('issues scoped named starts immediately with passive autostart off and leaves unrelated units untouched', async () => {
     const { root } = await repository()
@@ -481,6 +598,43 @@ describe('managed review starts', () => {
     const results = await pending
     expect(results.map((entry) => entry.status)).toEqual(['started', 'started'])
     expect(results.every((entry) => entry.target.change === 'auth')).toBe(true)
+  })
+
+  it('handles an immediate first rejection while still submitting every parallel start', async () => {
+    const { root } = await repository()
+    const plan = `# Tasks
+
+## 1. Alpha (owns \`src/alpha/**\`)
+
+- [x] 1.1 Alpha one
+
+## 2. Beta (owns \`src/beta/**\`)
+
+- [x] 2.1 Beta one
+`
+    await write(root, 'openspec/changes/auth/tasks.md', plan)
+    const calls: ManagedReviewStartRequest[] = []
+    const results = await submitManagedReviewStarts({
+      workspace: root,
+      targets: [
+        { definition: taskReviewDefinition(), change: 'auth', section: '1' },
+        { definition: taskReviewDefinition(), change: 'auth', section: '2' },
+      ],
+      start: (request) => {
+        calls.push(request)
+        if (request.section === sectionSelector('1')) {
+          return Promise.reject(new Error('the provider active child limit is reached'))
+        }
+        return Promise.resolve({ kind: 'started' as const, runId: 'run-second' })
+      },
+    })
+    expect(calls).toHaveLength(2)
+    expect(results[0]).toMatchObject({
+      status: 'failed',
+      failureClass: 'child-limit',
+      retryable: true,
+    })
+    expect(results[1]).toMatchObject({ status: 'started', runId: 'run-second' })
   })
 
   it('deduplicates live, settled, and manual starts without manufacturing approvals', async () => {
@@ -914,6 +1068,262 @@ describe('findings routing and code-only corrections', () => {
     expect(manualStarts).toHaveLength(0)
   })
 
+  it('accepts a manual settled PASS only at the matching corrected digest', async () => {
+    const scenario = await findingsScenario()
+    const handoff = correctionHandoff({
+      root: scenario.root,
+      record: scenario.record,
+      routeUnitKey: scenario.routeUnitKey,
+      findingsDigest: scenario.findingsDigest,
+      baseHead: scenario.baseHead,
+      correctedHead: scenario.fixHead,
+      changedPaths: ['src/app.ts'],
+    })
+    const verified = await verifyCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+    })
+    expect(verified.ok).toBe(true)
+    if (!verified.ok) throw new Error(verified.reason)
+    const correctedDigest = verified.correctedDigest
+    const statePath = join(scenario.root, '.dsh', 'workflows', 'execution-review-corrections.json')
+    const clearRounds = async (): Promise<void> => {
+      const state = JSON.parse(await readFile(statePath, 'utf8')) as {
+        rounds: Record<string, unknown>
+      }
+      state.rounds = {}
+      await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    }
+    const manualStart = (
+      status: 'settled' | 'interrupted',
+      digest?: string,
+    ): {
+      runId: string
+      change: string
+      definitionId: string
+      unitKey: string
+      status: 'settled' | 'interrupted'
+      verdict?: 'PASS'
+      digest?: string
+    } => ({
+      runId: 'run-old-manual',
+      change: 'auth',
+      definitionId: 'task-review',
+      unitKey: scenario.routeUnitKey,
+      status,
+      ...(status === 'settled' ? { verdict: 'PASS' as const } : {}),
+      ...(digest === undefined ? {} : { digest }),
+    })
+
+    let starts = 0
+    const noDigest = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      manualStarts: [manualStart('settled')],
+      start: async () => {
+        starts += 1
+        return { kind: 'started', runId: 'run-new-no-digest' }
+      },
+    })
+    expect(noDigest).toMatchObject({ status: 'started', runId: 'run-new-no-digest' })
+    expect(starts).toBe(1)
+    const replay = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      start: async () => {
+        starts += 1
+        return { kind: 'started' }
+      },
+    })
+    expect(replay).toMatchObject({ status: 'already_started', runId: 'run-new-no-digest' })
+    expect(starts).toBe(1)
+
+    await clearRounds()
+    const foreignSettled = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      manualStarts: [manualStart('settled', 'e'.repeat(64))],
+      start: async () => {
+        starts += 1
+        return { kind: 'started', runId: 'run-after-foreign-settled' }
+      },
+    })
+    expect(foreignSettled).toMatchObject({ status: 'started' })
+    expect(starts).toBe(2)
+
+    await clearRounds()
+    const foreignActive = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      manualStarts: [manualStart('interrupted', 'f'.repeat(64))],
+      start: async () => {
+        starts += 1
+        return { kind: 'started', runId: 'run-after-foreign-active' }
+      },
+    })
+    expect(foreignActive).toMatchObject({ status: 'started' })
+    expect(starts).toBe(3)
+
+    await clearRounds()
+    const matching = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      manualStarts: [manualStart('settled', correctedDigest)],
+      start: async () => {
+        starts += 1
+        return { kind: 'started' }
+      },
+    })
+    expect(matching).toMatchObject({
+      status: 'published',
+      verdict: 'PASS',
+      runId: 'run-old-manual',
+    })
+    expect(starts).toBe(3)
+    const publishedReplay = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      start: async () => {
+        starts += 1
+        return { kind: 'started' }
+      },
+    })
+    expect(publishedReplay).toMatchObject({ status: 'published', verdict: 'PASS' })
+    expect(starts).toBe(3)
+  })
+
+  it('reconciles a settled corrected round and distinguishes transport errors', async () => {
+    const scenario = await findingsScenario()
+    const handoff = correctionHandoff({
+      root: scenario.root,
+      record: scenario.record,
+      routeUnitKey: scenario.routeUnitKey,
+      findingsDigest: scenario.findingsDigest,
+      baseHead: scenario.baseHead,
+      correctedHead: scenario.fixHead,
+      changedPaths: ['src/app.ts'],
+    })
+    const verified = await verifyCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+    })
+    expect(verified.ok).toBe(true)
+    if (!verified.ok) throw new Error(verified.reason)
+    const correctedDigest = verified.correctedDigest
+    const statePath = join(scenario.root, '.dsh', 'workflows', 'execution-review-corrections.json')
+    const clearRounds = async (): Promise<void> => {
+      const state = JSON.parse(await readFile(statePath, 'utf8')) as {
+        rounds: Record<string, unknown>
+      }
+      state.rounds = {}
+      await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    }
+    let starts = 0
+    const settledFindings = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      settled: [
+        settledEntryFor({
+          change: 'auth',
+          definition: 'task-review',
+          unitKey: scenario.routeUnitKey,
+          covered: scenario.record.taskIds ?? [],
+          verdict: 'FINDINGS',
+          digest: correctedDigest,
+          runId: 'run-corrected-settled',
+        }),
+      ],
+      start: async () => {
+        starts += 1
+        return { kind: 'started' }
+      },
+    })
+    expect(settledFindings).toMatchObject({
+      status: 'published',
+      verdict: 'FINDINGS',
+      runId: 'run-corrected-settled',
+    })
+    expect(starts).toBe(0)
+    const replay = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      start: async () => {
+        starts += 1
+        return { kind: 'started' }
+      },
+    })
+    expect(replay).toMatchObject({ status: 'published', verdict: 'FINDINGS' })
+    expect(starts).toBe(0)
+
+    await clearRounds()
+    const transportError = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      settled: [
+        settledEntryFor({
+          change: 'auth',
+          definition: 'task-review',
+          unitKey: scenario.routeUnitKey,
+          covered: scenario.record.taskIds ?? [],
+          verdict: 'ERROR',
+          failureClass: 'timeout',
+          digest: correctedDigest,
+          runId: 'run-transport-error',
+        }),
+      ],
+      start: async () => {
+        starts += 1
+        return { kind: 'started', runId: 'run-after-transport-error' }
+      },
+    })
+    expect(transportError).toMatchObject({ status: 'started', runId: 'run-after-transport-error' })
+    expect(starts).toBe(1)
+  })
+
   it('rejects missing lead verification, failed checks, changed tasks and unrelated correction claims', async () => {
     const scenario = await findingsScenario()
     const handoff = correctionHandoff({
@@ -993,6 +1403,330 @@ describe('findings routing and code-only corrections', () => {
     expect(changedTasks).toMatchObject({ status: 'ineligible', code: 'tasks_changed' })
     expect(changedStarts).toHaveLength(0)
   })
+
+  it('drives one independent retried correction round through the Workflows engine and reopens the published state after restart', async () => {
+    const { root } = await repository()
+    const plan = `# Tasks
+
+## 1. Alpha (owns \`src/**\`)
+
+- [x] 1.1 Fix the bug
+`
+    await write(root, 'src/app.ts', 'export const value = 1\n')
+    await write(root, 'openspec/changes/auth/tasks.md', plan)
+    const baseHead = await commit(root, 'buggy baseline')
+    const definition = taskReviewDefinition({ id: 'managed-correction-review' })
+    const unregister = definitionsRegistry.register({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const previousKey = process.env.DSH_WORKFLOWS_HOST_KEY
+    process.env.DSH_WORKFLOWS_HOST_KEY = 'b'.repeat(64)
+    const section = resolveTaskSection(plan, '1', 'auth')
+    const specDigest = (await currentSpecDigest(root, 'auth')) as string
+    const reviewedTree = await reviewInputTree(
+      root,
+      { dir: join(root, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(60_000),
+    )
+    const baseRecord = sectionReviewRecord({
+      section,
+      tree: reviewedTree,
+      specDigest,
+      runId: 'run-engine-findings',
+      verdict: 'FINDINGS',
+    })
+    const record: ReviewRecord = { ...baseRecord, definition: definition.id, rule: definition.id }
+    expect((await writeLocalReviewRecord(root, record)).ok).toBe(true)
+    const routed = await routeManagedFindings({
+      workspace: root,
+      change: 'auth',
+      definition,
+      record,
+      accountableOwner: 'lead-1',
+    })
+    expect(routed.ok).toBe(true)
+    if (!routed.ok) throw new Error(routed.reason)
+    await write(root, 'src/app.ts', 'export const value = 2\n')
+    const fixHead = await commit(root, 'engine code-only fix')
+    const handoff = correctionHandoff({
+      root,
+      record,
+      routeUnitKey: routed.route.unitKey,
+      findingsDigest: routed.route.findingsDigest,
+      baseHead,
+      correctedHead: fixHead,
+      changedPaths: ['src/app.ts'],
+    })
+    const verified = await verifyCodeOnlyCorrection({
+      workspace: root,
+      change: 'auth',
+      definition,
+      record,
+      handoff,
+      leadSessionId: 'lead-1',
+    })
+    expect(verified.ok).toBe(true)
+    if (!verified.ok) throw new Error(verified.reason)
+    const correctedDigest = verified.correctedDigest
+    let firstHost: EngineHostHandle | undefined
+    let secondHost: EngineHostHandle | undefined
+    try {
+      const activations: Array<{
+        readonly call: number
+        readonly instruction: string
+        readonly digest: string
+      }> = []
+      let secondSeen: ((call: number) => void) | undefined
+      const secondCall = new Promise<number>((resolve) => {
+        secondSeen = resolve
+      })
+      let releaseReview: (() => void) | undefined
+      firstHost = createEngineHost(root, async (input) => {
+        activations.push(input)
+        if (input.call === 1) {
+          throw new Error('the provider active child limit is reached')
+        }
+        secondSeen?.(input.call)
+        await new Promise<void>((resolve) => {
+          releaseReview = resolve
+        })
+        const previous = [...input.instruction.matchAll(/^- (f\d+) \[/gmu)].map((match) => ({
+          id: match[1],
+          status: 'closed',
+        }))
+        return {
+          childId: `child-${String(input.call)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({ digest: input.digest, verdict: 'PASS', findings: [], previous })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => undefined,
+        }
+      })
+      const tool = firstHost.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      if (tool === undefined) throw new Error('the workflows tool is missing')
+      const requests: ManagedReviewStartRequest[] = []
+      const submitted = await submitCodeOnlyCorrection({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record,
+        handoff,
+        leadSessionId: 'lead-1',
+        start: async (request) => {
+          requests.push(request)
+          const args: Record<string, unknown> = {
+            action: 'start',
+            definitionId: request.definitionId,
+            change: request.change,
+          }
+          if (request.section !== undefined) args.section = request.section
+          if (request.task !== undefined) args.task = request.task
+          const result = await tool.execute(args, {
+            agent: firstHost?.agent,
+            signal: new AbortController().signal,
+          })
+          const text = result?.text ?? ''
+          const runId = /run (\S+) started/u.exec(text)?.[1]
+          if (text.includes('started')) {
+            return { kind: 'started', ...(runId === undefined ? {} : { runId }) }
+          }
+          if (/duplicate|already|live/iu.test(text)) {
+            return { kind: 'duplicate', ...(runId === undefined ? {} : { runId }) }
+          }
+          return { kind: 'rejected', reason: text }
+        },
+      })
+      expect(submitted.status).toBe('started')
+      expect(requests).toHaveLength(1)
+      const secondCallNumber = await Promise.race([
+        secondCall,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('the retried activation was not observed')), 30_000),
+        ),
+      ])
+      expect(secondCallNumber).toBe(2)
+      expect(activations).toHaveLength(2)
+      expect(activations[0]?.digest).toBe(correctedDigest)
+      expect(activations[1]?.digest).toBe(correctedDigest)
+      releaseReview?.()
+      const recordPath = join(
+        root,
+        '.dsh',
+        'workflows',
+        'records',
+        definition.id,
+        'auth',
+        'tasks',
+        `${sectionRecordId('1')}.json`,
+      )
+      const deadline = Date.now() + 30_000
+      let published: Record<string, unknown> | undefined
+      while (Date.now() < deadline) {
+        try {
+          const parsed = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+          if (parsed.verdict === 'PASS' && parsed.digest === correctedDigest) {
+            published = parsed
+            break
+          }
+        } catch {
+          // The record is written atomically; wait for it to land.
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 50))
+      }
+      if (published === undefined) {
+        const records = await readdir(join(root, '.dsh', 'workflows', 'records'), {
+          recursive: true,
+        }).catch(() => [])
+        const runs = await readdir(join(root, '.dsh', 'workflows', 'runs')).catch(() => [])
+        const recordText = await readFile(recordPath, 'utf8').catch(() => '')
+        const runText = await Promise.all(
+          runs.map((file) =>
+            readFile(join(root, '.dsh', 'workflows', 'runs', file), 'utf8').catch(() => ''),
+          ),
+        )
+        throw new Error(
+          `the engine did not publish the PASS record at ${recordPath}; expectedDigest=${correctedDigest}; record=${recordText}; runs=${JSON.stringify(runText)}; records=${JSON.stringify(records)}`,
+        )
+      }
+      expect(published.verdict).toBe('PASS')
+      expect(published.digest).toBe(correctedDigest)
+      expect(published.attempts).toBe(2)
+      // The engine's portable approval is separate committed evidence; remove
+      // the uncommitted file so the correction checkout is clean at its handed-off
+      // revision for the restart reconciliation.
+      await unlink(
+        join(root, 'openspec', 'changes', 'auth', 'reviews', `${taskIdOf('Fix the bug')}.json`),
+      ).catch(() => undefined)
+      await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      firstHost.dispose()
+      firstHost = undefined
+
+      let restartedActivations = 0
+      secondHost = createEngineHost(root, async () => {
+        restartedActivations += 1
+        throw new Error('a restart must reconcile the published verdict before starting a reviewer')
+      })
+      let restartedStarts = 0
+      const reopened = await submitCodeOnlyCorrection({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record,
+        handoff,
+        leadSessionId: 'lead-1',
+        start: async () => {
+          restartedStarts += 1
+          return { kind: 'started' }
+        },
+      })
+      if (reopened.status !== 'published') {
+        throw new Error(`reopened=${JSON.stringify(reopened)}`)
+      }
+      expect(reopened).toMatchObject({ status: 'published', verdict: 'PASS' })
+      expect(restartedStarts).toBe(0)
+      expect(restartedActivations).toBe(0)
+    } finally {
+      firstHost?.dispose()
+      secondHost?.dispose()
+      unregister()
+      if (previousKey === undefined) delete process.env.DSH_WORKFLOWS_HOST_KEY
+      else process.env.DSH_WORKFLOWS_HOST_KEY = previousKey
+    }
+  }, 120_000)
+
+  it('enforces the configured retry bound through the Workflows engine', async () => {
+    const { root } = await repository()
+    const plan = `# Tasks
+
+## 1. Alpha (owns \`src/**\`)
+
+- [x] 1.1 Retry task
+`
+    await write(root, 'src/app.ts', 'export const value = 1\n')
+    await write(root, 'openspec/changes/auth/tasks.md', plan)
+    await commit(root, 'retry baseline')
+    const definition = taskReviewDefinition({ id: 'managed-retry-limit-review' })
+    const unregister = definitionsRegistry.register({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const previousKey = process.env.DSH_WORKFLOWS_HOST_KEY
+    process.env.DSH_WORKFLOWS_HOST_KEY = 'c'.repeat(64)
+    let host: EngineHostHandle | undefined
+    try {
+      let calls = 0
+      host = createEngineHost(root, async () => {
+        calls += 1
+        throw new Error('the provider active child limit is reached')
+      })
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      if (tool === undefined) throw new Error('the workflows tool is missing')
+      const started = await tool.execute(
+        {
+          action: 'start',
+          definitionId: definition.id,
+          change: 'auth',
+          section: sectionSelector('1'),
+        },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(started?.text ?? '').toContain('started')
+      const recordPath = join(
+        root,
+        '.dsh',
+        'workflows',
+        'records',
+        definition.id,
+        'auth',
+        'tasks',
+        `${sectionRecordId('1')}.json`,
+      )
+      const deadline = Date.now() + 30_000
+      let record: Record<string, unknown> | undefined
+      while (Date.now() < deadline) {
+        try {
+          record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+          break
+        } catch {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50))
+        }
+      }
+      if (record === undefined) throw new Error('the engine did not settle the failed review')
+      expect(record.verdict).toBe('ERROR')
+      expect(record.failureClass).toBe('child-limit')
+      expect(record.attempts).toBe(2)
+      expect(calls).toBe(2)
+      await new Promise<void>((resolve) => setTimeout(resolve, 150))
+      expect(calls).toBe(2)
+    } finally {
+      host?.dispose()
+      unregister()
+      if (previousKey === undefined) delete process.env.DSH_WORKFLOWS_HOST_KEY
+      else process.env.DSH_WORKFLOWS_HOST_KEY = previousKey
+    }
+  }, 120_000)
 })
 
 describe('sibling handoffs, lead ticks, and section review units', () => {
@@ -1287,8 +2021,349 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
     )
   })
 
-  it('keeps two children of one section as stable handoff keys and resolves them as one current review unit', async () => {
+  it('requires passing Host-bound checks before the lead tick', async () => {
     const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const wt = await addWorktree(root, container, 'wt-checks', 'lane/checks')
+    await write(wt, 'src/alpha/a.ts', 'export const a = 1\n')
+    const head = await commit(wt, 'checks work')
+    const report = reportFor({
+      root,
+      planKey: 'auth#1',
+      laneId: 'auth#1',
+      owner: 'worker-checks',
+      baseHead,
+      implHead: head,
+      completedTaskIds: [alphaOne],
+      changedPaths: ['src/alpha/a.ts'],
+      branch: 'lane/checks',
+      worktree: wt,
+    })
+    expect(
+      await beginSiblingHandoff({
+        workspace: root,
+        report: { ...report, checks: [] },
+        leadSessionId: 'lead-1',
+      }),
+    ).toMatchObject({ ok: false, code: 'checks_missing' })
+    expect(
+      await beginSiblingHandoff({
+        workspace: root,
+        report: {
+          ...report,
+          checks: [{ command: 'node --check src/alpha/a.ts', passed: false }],
+        },
+        leadSessionId: 'lead-1',
+      }),
+    ).toMatchObject({ ok: false, code: 'checks_failed' })
+    const accepted = await beginSiblingHandoff({
+      workspace: root,
+      report,
+      leadSessionId: 'lead-1',
+    })
+    expect(accepted.ok).toBe(true)
+    if (!accepted.ok) throw new Error(accepted.reason)
+    const storePath = join(
+      await laneRootStoreRoot(root),
+      'dsh-studio',
+      'execution',
+      'review-handoffs.json',
+    )
+    type Check = { command: string; passed: boolean; result?: string; revision?: string }
+    type Store = {
+      handoffs: Record<string, { checks: Check[] }>
+    }
+    const readStore = async (): Promise<Store> =>
+      JSON.parse(await readFile(storePath, 'utf8')) as Store
+    const writeStore = async (store: Store): Promise<void> => {
+      await writeFile(storePath, `${JSON.stringify(store, null, 2)}\n`, 'utf8')
+    }
+    const original = await readStore()
+    const handoffId = accepted.handoff.handoffId
+    const originalChecks = original.handoffs[handoffId]?.checks ?? []
+    expect(originalChecks.length).toBe(1)
+    expect(originalChecks[0]?.revision).toBe(head)
+
+    const failedStore = await readStore()
+    const failedRecord = failedStore.handoffs[handoffId]
+    if (failedRecord === undefined) throw new Error('handoff record missing')
+    failedRecord.checks = [
+      { command: 'node --check src/alpha/a.ts', passed: false, revision: head },
+    ]
+    await writeStore(failedStore)
+    expect(
+      await applyLeadTick({ workspace: root, handoffId, leadSessionId: 'lead-1' }),
+    ).toMatchObject({ ok: false, code: 'checks_failed' })
+
+    const missingStore = await readStore()
+    const missingRecord = missingStore.handoffs[handoffId]
+    if (missingRecord === undefined) throw new Error('handoff record missing')
+    missingRecord.checks = []
+    await writeStore(missingStore)
+    expect(
+      await applyLeadTick({ workspace: root, handoffId, leadSessionId: 'lead-1' }),
+    ).toMatchObject({ ok: false, code: 'checks_missing' })
+
+    const wrongRevisionStore = await readStore()
+    const wrongRevisionRecord = wrongRevisionStore.handoffs[handoffId]
+    if (wrongRevisionRecord === undefined) throw new Error('handoff record missing')
+    wrongRevisionRecord.checks = originalChecks.map((check) => ({
+      ...check,
+      revision: 'f'.repeat(40),
+    }))
+    await writeStore(wrongRevisionStore)
+    expect(
+      await applyLeadTick({ workspace: root, handoffId, leadSessionId: 'lead-1' }),
+    ).toMatchObject({ ok: false, code: 'checks_failed' })
+
+    const restoredStore = await readStore()
+    const restoredRecord = restoredStore.handoffs[handoffId]
+    if (restoredRecord === undefined) throw new Error('handoff record missing')
+    restoredRecord.checks = originalChecks
+    await writeStore(restoredStore)
+    const tick = await applyLeadTick({
+      workspace: root,
+      handoffId,
+      leadSessionId: 'lead-1',
+    })
+    expect(tick.ok).toBe(true)
+  })
+
+  it('rejects worker-published approvals and writes outside the plan lane', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const approvalPath = 'openspec/changes/auth/reviews/4af123d55efc2742.json'
+    const approvalOnly = await addWorktree(root, container, 'wt-approval', 'lane/approval')
+    await write(approvalOnly, approvalPath, '{"verdict":"PASS"}\n')
+    const approvalHead = await commit(approvalOnly, 'worker approval')
+    const deniedApproval = await beginSiblingHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-approval',
+        baseHead,
+        implHead: approvalHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: [approvalPath],
+        branch: 'lane/approval',
+        worktree: approvalOnly,
+      }),
+      leadSessionId: 'lead-1',
+    })
+    expect(deniedApproval).toMatchObject({ ok: false, code: 'worker_published_approval' })
+
+    const mixed = await addWorktree(root, container, 'wt-mixed', 'lane/mixed')
+    await write(mixed, 'src/alpha/a.ts', 'export const a = 1\n')
+    await write(mixed, approvalPath, '{"verdict":"PASS"}\n')
+    const mixedHead = await commit(mixed, 'code and approval')
+    const deniedMixed = await beginSiblingHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-mixed',
+        baseHead,
+        implHead: mixedHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/alpha/a.ts', approvalPath],
+        branch: 'lane/mixed',
+        worktree: mixed,
+      }),
+      leadSessionId: 'lead-1',
+    })
+    expect(deniedMixed).toMatchObject({ ok: false, code: 'worker_published_approval' })
+
+    const outside = await addWorktree(root, container, 'wt-outside', 'lane/outside')
+    await write(outside, 'src/other/x.ts', 'export const x = 1\n')
+    const outsideHead = await commit(outside, 'outside owned paths')
+    const deniedOutside = await beginSiblingHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-outside',
+        baseHead,
+        implHead: outsideHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/other/x.ts'],
+        branch: 'lane/outside',
+        worktree: outside,
+      }),
+      leadSessionId: 'lead-1',
+    })
+    expect(deniedOutside).toMatchObject({ ok: false, code: 'unowned_path' })
+  })
+
+  it('serializes concurrent shared-store handoffs and releases without losing entries', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const betaOne = taskIdOf('Beta one')
+    const wtAlpha = await addWorktree(root, container, 'wt-race-alpha', 'lane/race-alpha')
+    await write(wtAlpha, 'src/alpha/a.ts', 'export const a = 1\n')
+    const alphaHead = await commit(wtAlpha, 'alpha race work')
+    const wtBeta = await addWorktree(root, container, 'wt-race-beta', 'lane/race-beta')
+    await write(wtBeta, 'src/beta/b.ts', 'export const b = 1\n')
+    const betaHead = await commit(wtBeta, 'beta race work')
+    const [alpha, beta] = await Promise.all([
+      beginSiblingHandoff({
+        workspace: root,
+        report: reportFor({
+          root,
+          planKey: 'auth#1',
+          laneId: 'auth#1',
+          owner: 'worker-alpha',
+          baseHead,
+          implHead: alphaHead,
+          completedTaskIds: [alphaOne],
+          changedPaths: ['src/alpha/a.ts'],
+          branch: 'lane/race-alpha',
+          worktree: wtAlpha,
+        }),
+        leadSessionId: 'lead-1',
+      }),
+      beginSiblingHandoff({
+        workspace: root,
+        report: reportFor({
+          root,
+          planKey: 'auth#2',
+          laneId: 'auth#2',
+          owner: 'worker-beta',
+          baseHead,
+          implHead: betaHead,
+          completedTaskIds: [betaOne],
+          changedPaths: ['src/beta/b.ts'],
+          branch: 'lane/race-beta',
+          worktree: wtBeta,
+        }),
+        leadSessionId: 'lead-1',
+      }),
+    ])
+    expect(alpha.ok && beta.ok).toBe(true)
+    if (!alpha.ok || !beta.ok) throw new Error('concurrent handoff was refused')
+    const persisted = await listSiblingHandoffs(root, 'auth')
+    expect(persisted).toHaveLength(2)
+    expect(persisted.map((entry) => entry.handoffId).sort()).toEqual(
+      [alpha.handoff.handoffId, beta.handoff.handoffId].sort(),
+    )
+    const [releasedAlpha, releasedBeta] = await Promise.all([
+      releaseSiblingHandoff({
+        workspace: root,
+        handoffId: alpha.handoff.handoffId,
+        leadSessionId: 'lead-1',
+      }),
+      releaseSiblingHandoff({
+        workspace: root,
+        handoffId: beta.handoff.handoffId,
+        leadSessionId: 'lead-1',
+      }),
+    ])
+    expect(releasedAlpha.ok && releasedBeta.ok).toBe(true)
+    const afterRelease = await listSiblingHandoffs(root, 'auth')
+    expect(afterRelease).toHaveLength(2)
+    expect(afterRelease.every((entry) => entry.status === 'released')).toBe(true)
+  })
+
+  it('rejects plan ticks that lack a confirmed lead tick revision', async () => {
+    const { root, container, plan } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const wt = await addWorktree(root, container, 'wt-manual-tick', 'lane/manual-tick')
+    await write(wt, 'src/alpha/a.ts', 'export const a = 1\n')
+    const implHead = await commit(wt, 'implementation before manual tick')
+    const handoff = await beginSiblingHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-manual',
+        baseHead,
+        implHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/alpha/a.ts'],
+        branch: 'lane/manual-tick',
+        worktree: wt,
+      }),
+      leadSessionId: 'lead-1',
+    })
+    expect(handoff.ok).toBe(true)
+    if (!handoff.ok) throw new Error(handoff.reason)
+    await write(
+      wt,
+      'openspec/changes/auth/tasks.md',
+      plan.replace('- [ ] 1.1 Alpha one', '- [x] 1.1 Alpha one'),
+    )
+    await commit(wt, 'manual unchecked-provenance tick')
+    const denied = await resolveHandoffReviewUnit({
+      workspace: root,
+      handoffIds: [handoff.handoff.handoffId],
+      leadSessionId: 'lead-1',
+      definition: taskReviewDefinition(),
+      change: 'auth',
+    })
+    expect(denied).toMatchObject({ ok: false, code: 'missing_lead_tick' })
+  })
+
+  it('rejects handed-off code removed after the lead tick', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const wt = await addWorktree(root, container, 'wt-cancel', 'lane/cancel')
+    await write(wt, 'src/alpha/a.ts', 'export const a = 1\n')
+    const implHead = await commit(wt, 'handoff implementation')
+    const handoff = await beginSiblingHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-cancel',
+        baseHead,
+        implHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/alpha/a.ts'],
+        branch: 'lane/cancel',
+        worktree: wt,
+      }),
+      leadSessionId: 'lead-1',
+    })
+    expect(handoff.ok).toBe(true)
+    if (!handoff.ok) throw new Error(handoff.reason)
+    const tick = await applyLeadTick({
+      workspace: root,
+      handoffId: handoff.handoff.handoffId,
+      leadSessionId: 'lead-1',
+    })
+    expect(tick.ok).toBe(true)
+    const beforeCancel = await resolveHandoffReviewUnit({
+      workspace: root,
+      handoffIds: [handoff.handoff.handoffId],
+      leadSessionId: 'lead-1',
+      definition: taskReviewDefinition(),
+      change: 'auth',
+    })
+    expect(beforeCancel.ok).toBe(true)
+    await unlink(join(wt, 'src', 'alpha', 'a.ts'))
+    await commit(wt, 'cancel handed-off code')
+    const afterCancel = await resolveHandoffReviewUnit({
+      workspace: root,
+      handoffIds: [handoff.handoff.handoffId],
+      leadSessionId: 'lead-1',
+      definition: taskReviewDefinition(),
+      change: 'auth',
+    })
+    expect(afterCancel).toMatchObject({ ok: false, code: 'revision_changed' })
+  })
+
+  it('keeps two children of one section as stable handoff keys and resolves them as one current review unit', async () => {
+    const { root, container, plan } = await alphaRepo()
     const baseHead = git(root, 'rev-parse', 'HEAD')
     const alphaOne = taskIdOf('Alpha one')
     const alphaTwo = taskIdOf('Alpha two')
@@ -1367,6 +2442,8 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
       }),
     ])
     expect(tickC.ok && tickD.ok).toBe(true)
+    const tickCRevision = tickC.ok ? tickC.revision : ''
+    const tickDRevision = tickD.ok ? tickD.revision : ''
     const persisted = await listSiblingHandoffs(root, 'auth')
     expect(
       persisted.find((entry) => entry.handoffId === handoffC.handoff.handoffId)?.tickRevision,
@@ -1400,7 +2477,18 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
     const wtR = await addWorktree(root, container, 'wt-reconcile', 'lane/reconcile')
     git(wtR, 'merge', '--no-ff', headC, '-m', 'merge child c')
     git(wtR, 'merge', '--no-ff', headD, '-m', 'merge child d')
-    const beforeTick = await resolveHandoffReviewUnit({
+    const implementationBase = git(wtR, 'rev-parse', 'HEAD')
+    // A hand-ticked combined plan without the lead tick revisions in its
+    // history is not proof that the lead applied the ticks.
+    await write(
+      wtR,
+      'openspec/changes/auth/tasks.md',
+      plan
+        .replace('- [ ] 1.1 Alpha one', '- [x] 1.1 Alpha one')
+        .replace('- [ ] 1.2 Alpha two', '- [x] 1.2 Alpha two'),
+    )
+    await commit(wtR, 'untracked manual tick')
+    const unreconciledTicks = await resolveHandoffReviewUnit({
       workspace: root,
       handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],
       leadSessionId: 'lead-1',
@@ -1408,18 +2496,27 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
       change: 'auth',
       reviewWorkspace: wtR,
     })
-    expect(beforeTick).toMatchObject({ ok: false, code: 'missing_local_tick' })
-    // The lead reconciles both ticks in the one verified checkout; the original
-    // checkout's own plan is still unticked.
-    const rPlan = await readFile(join(wtR, 'openspec/changes/auth/tasks.md'), 'utf8')
-    await write(
-      wtR,
-      'openspec/changes/auth/tasks.md',
-      rPlan
-        .replace('- [ ] 1.1 Alpha one', '- [x] 1.1 Alpha one')
-        .replace('- [ ] 1.2 Alpha two', '- [x] 1.2 Alpha two'),
-    )
-    await commit(wtR, 'lead reconciles both child ticks')
+    expect(unreconciledTicks).toMatchObject({ ok: false, code: 'reconciliation_required' })
+    git(wtR, 'reset', '--hard', implementationBase)
+    // The lead reconciles both child tick commits in the one verified checkout.
+    git(wtR, 'merge', '--no-ff', tickCRevision, '-m', 'merge child c tick')
+    let tickMergeConflict = false
+    try {
+      git(wtR, 'merge', '--no-ff', tickDRevision, '-m', 'merge child d tick')
+    } catch {
+      tickMergeConflict = true
+    }
+    if (tickMergeConflict) {
+      await write(
+        wtR,
+        'openspec/changes/auth/tasks.md',
+        plan
+          .replace('- [ ] 1.1 Alpha one', '- [x] 1.1 Alpha one')
+          .replace('- [ ] 1.2 Alpha two', '- [x] 1.2 Alpha two'),
+      )
+      git(wtR, 'add', 'openspec/changes/auth/tasks.md')
+      git(wtR, 'commit', '-m', 'lead reconciles both child tick revisions')
+    }
     const reconciled = await resolveHandoffReviewUnit({
       workspace: root,
       handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],
@@ -1436,8 +2533,19 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
       selector: sectionSelector('1'),
       covered: [alphaOne, alphaTwo],
       handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],
+      tickRevisions: [tickCRevision, tickDRevision],
     })
     expect(reconciled.unit.reviewWorkspace).toBe(await realpath(wtR))
     expect(reconciled.unit.command).toContain('section:')
+    const liveReconciled = await resolveHandoffReviewUnit({
+      workspace: root,
+      handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],
+      leadSessionId: 'lead-1',
+      definition,
+      change: 'auth',
+      reviewWorkspace: wtR,
+      liveOwners: [{ root: wtR, owner: 'worker-other' }],
+    })
+    expect(liveReconciled).toMatchObject({ ok: false, code: 'live_owner' })
   })
 })

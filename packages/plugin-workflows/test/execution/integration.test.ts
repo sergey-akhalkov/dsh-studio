@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Definition, validateDefinition } from '../../src/host/definitions.ts'
 import { currentSpecDigest, scopedCurrentWorktreeDigest } from '../../src/host/evidence.ts'
 import {
@@ -251,14 +251,22 @@ function portablePass(taskId: string, digest: string): ReviewRecord {
 }
 
 describe('integration target serialization', () => {
-  it('serializes one shared target while allowing another target to proceed', async () => {
+  it('serializes one shared target across linked worktrees and module instances while another target proceeds', async () => {
+    const { root, container } = await repository()
+    await write(root, 'base.txt', 'base\n')
+    await commit(root, 'base')
+    const linked = join(container, 'wt-second')
+    git(root, 'worktree', 'add', '-b', 'second', linked, 'main')
+    vi.resetModules()
+    const secondInstance = (await import('../../src/host/execution/integration.ts'))
+      .withSerializedIntegrationTarget
     let releaseFirst: (() => void) | undefined
     const firstGate = new Promise<void>((resolvePromise) => {
       releaseFirst = resolvePromise
     })
     const events: string[] = []
     const first = withSerializedIntegrationTarget(
-      { workspace: '/workspace/repo', target: 'auth:main' },
+      { workspace: root, target: 'auth:main' },
       async () => {
         events.push('A-start')
         await firstGate
@@ -266,31 +274,35 @@ describe('integration target serialization', () => {
         return 'A'
       },
     )
-    await new Promise<void>((resolvePromise) => setImmediate(resolvePromise))
-    const second = withSerializedIntegrationTarget(
-      { workspace: '/workspace/repo', target: 'auth:main' },
-      async () => {
-        events.push('B-start')
-        events.push('B-end')
-        return 'B'
-      },
-    )
+    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 50))
+    const second = secondInstance({ workspace: linked, target: 'auth:main' }, async () => {
+      events.push('B-start')
+      events.push('B-end')
+      return 'B'
+    })
     const other = withSerializedIntegrationTarget(
-      { workspace: '/workspace/repo', target: 'auth:other' },
+      { workspace: root, target: 'auth:other' },
       async () => {
         events.push('C-start')
         events.push('C-end')
         return 'C'
       },
     )
-    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 20))
-    expect(events).toEqual(['A-start', 'C-start', 'C-end'])
-    expect(await other).toBe('C')
+    const deadline = Date.now() + 5000
+    while (!events.includes('C-end') && Date.now() < deadline) {
+      await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 10))
+    }
+    expect(events).toContain('A-start')
+    expect(events).toContain('C-start')
+    expect(events).toContain('C-end')
     expect(events).not.toContain('B-start')
+    expect(await other).toBe('C')
     releaseFirst?.()
     expect(await first).toBe('A')
     expect(await second).toBe('B')
-    expect(events).toEqual(['A-start', 'C-start', 'C-end', 'A-end', 'B-start', 'B-end'])
+    expect(events.indexOf('C-end')).toBeLessThan(events.indexOf('A-end'))
+    expect(events.indexOf('A-end')).toBeLessThan(events.indexOf('B-start'))
+    expect(events.indexOf('B-start')).toBeLessThan(events.indexOf('B-end'))
   })
 })
 
@@ -547,9 +559,41 @@ describe('completion boundary evidence', () => {
       }),
     ).toMatchObject({ ok: false, code: 'ARCHIVE_DENIED' })
 
+    // Moving the pinned base invalidates its authority even when another ref
+    // still points at the old base commit.
+    const oldMain = git(root, 'rev-parse', 'main')
+    const currentWork = git(root, 'rev-parse', 'work')
+    git(root, 'branch', 'main-old', oldMain)
+    git(root, 'update-ref', 'refs/heads/main', currentWork)
+    expect(
+      await validatePinnedBoundaryEvidence({ workspace: root, pinned: integrate.pinned }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
+    expect(
+      await validatePinnedBoundaryEvidence({
+        workspace: root,
+        pinned: integrate.pinned,
+        base: 'main-old',
+      }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
+
     // A later code revision invalidates the pinned gate and the integration evidence.
     await write(root, 'src/engine.ts', 'export const engine = 2\n')
     await commit(root, 'later code revision')
+    git(root, 'branch', 'work-old', reviewedHead)
+    expect(
+      await validatePinnedBoundaryEvidence({
+        workspace: root,
+        pinned: archive.pinned,
+        branch: 'work-old',
+      }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
+    expect(
+      await validatePinnedBoundaryEvidence({
+        workspace: root,
+        pinned: integrate.pinned,
+        base: 'main-old',
+      }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
     expect(
       await validatePinnedBoundaryEvidence({ workspace: root, pinned: integrate.pinned }),
     ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
@@ -691,6 +735,23 @@ describe('completion boundary evidence', () => {
       archiveAuthorized: false,
       mergeAuthorized: false,
     })
+    // A later commit that removes handed-off code cancels the implementation
+    // even while the task tick and portable approval remain in place.
+    const integratedHead = git(root, 'rev-parse', 'HEAD')
+    await unlink(join(root, 'src', 'alpha', 'a.ts'))
+    await commit(root, 'cancel handed-off code')
+    expect(await verifyCombinedHandoffs({ workspace: root, change: 'auth' })).toMatchObject({
+      ok: false,
+      code: 'REVISION_CHANGED',
+    })
+    expect(
+      await verifyBoundaryEvidence({
+        workspace: root,
+        change: 'auth',
+        boundary: 'implement',
+      }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
+    git(root, 'reset', '--hard', integratedHead)
 
     // A plan changed after a child handoff conflicts with the combined evidence.
     const combinedPlan = tasks.replace(
