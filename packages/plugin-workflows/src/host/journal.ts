@@ -368,10 +368,11 @@ export class Journal {
       await this.rotateIfNeeded(file).catch(() => undefined)
       await this.prune(directory)
     })
-    this.queues.set(
-      directory,
-      write.catch(() => undefined),
-    )
+    const settled = write.catch(() => undefined)
+    this.queues.set(directory, settled)
+    void settled.then(() => {
+      if (this.queues.get(directory) === settled) this.queues.delete(directory)
+    })
     try {
       await write
       return { ok: true }

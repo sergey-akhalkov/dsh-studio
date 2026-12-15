@@ -489,6 +489,24 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     expect(records.map((record) => record.kind)).toEqual(['subagent/start'])
   })
 
+  it('releases per-agent lifecycle listeners on disposal and rebinds on creation', async () => {
+    const workspace = await tempWorkspace()
+    const host = createHost(workspace)
+    apply(host.ctx as never)
+    const starts = (): number => host.listeners.get('subagent/start')?.length ?? 0
+    const ends = (): number => host.listeners.get('subagent/end')?.length ?? 0
+    expect([starts(), ends()]).toEqual([1, 1])
+
+    host.emit('agent/disposed', { agent: host.agent })
+    expect([starts(), ends()]).toEqual([0, 0])
+
+    host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+    expect([starts(), ends()]).toEqual([1, 1])
+
+    host.dispose()
+    expect([starts(), ends()]).toEqual([0, 0])
+  })
+
   it('contains a listener that throws and keeps later events observable', async () => {
     const workspace = await tempWorkspace()
     const host = createHost(workspace)
@@ -643,6 +661,27 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     const { records } = await journal.read(workspace, 'session-1', 0, 10)
     expect(records.length).toBeGreaterThanOrEqual(2)
     expect(records.at(-1)?.summary).toContain('entry-2')
+  })
+
+  it('drops a settled per-workspace journal write queue', async () => {
+    const workspace = await tempWorkspace()
+    const journal = new Journal({
+      writeLine: async () => {},
+      statFile: async () => ({ size: 0, mtimeMs: 0 }),
+      listFiles: async () => [],
+    })
+    const { record } = journal.record({
+      at: 1,
+      session: 'session-queue',
+      kind: 'tools/result',
+      subject: 'read',
+      summary: 'ok',
+      bytes: 2,
+      truncated: false,
+    })
+    expect((await journal.append(workspace, record)).ok).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect((journal as unknown as { queues: Map<string, unknown> }).queues.size).toBe(0)
   })
 
   it('leaves previous records intact when a write fails', async () => {

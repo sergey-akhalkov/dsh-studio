@@ -5524,6 +5524,9 @@ export function apply(
       })
       .catch(() => undefined)
     recordQueues.set(input.session, chain)
+    void chain.then(() => {
+      if (recordQueues.get(input.session) === chain) recordQueues.delete(input.session)
+    })
     if (stop === undefined) return chain
     // Early completion for the stopped caller; the queue chain keeps waiting.
     return Promise.race([
@@ -6699,22 +6702,27 @@ export function apply(
       },
     ).catch((error: unknown) => publishListenerError(workspace, error))
   }
-  const bindings: Array<() => unknown> = []
-  const boundAgents = new WeakSet<Agent>()
-  ctx.effect(() => () => {
-    for (const dispose of bindings.splice(0)) {
+  const bindings = new Map<Agent, Array<() => unknown>>()
+  const unbindLifecycle = (agent: Agent): void => {
+    const owned = bindings.get(agent)
+    if (owned === undefined) return
+    bindings.delete(agent)
+    for (const dispose of owned) {
       try {
         dispose()
       } catch {
-        // A listener that cannot unbind cannot stop the recorder's disposal.
+        // A listener that cannot unbind cannot keep the disposed agent retained.
       }
     }
+  }
+  ctx.effect(() => () => {
+    for (const agent of [...bindings.keys()]) unbindLifecycle(agent)
   })
   const bindLifecycle = (agent: Agent): void => {
-    if (boundAgents.has(agent)) return
-    boundAgents.add(agent)
+    if (bindings.has(agent)) return
+    const owned: Array<() => unknown> = []
     try {
-      bindings.push(
+      owned.push(
         agent.ctx.on('subagent/start', (info) => {
           try {
             recordSubagent(agent, 'subagent/start', info)
@@ -6804,6 +6812,8 @@ export function apply(
             publishListenerError(workspaceFor(services, agent.session), error)
           }
         }),
+      )
+      owned.push(
         agent.ctx.on('subagent/end', (info) => {
           try {
             recordSubagent(agent, 'subagent/end', info)
@@ -6944,7 +6954,15 @@ export function apply(
           }
         }),
       )
+      bindings.set(agent, owned)
     } catch (error) {
+      for (const dispose of owned) {
+        try {
+          dispose()
+        } catch {
+          // A partially bound agent must not keep the successful listener alive.
+        }
+      }
       failScopedListener(error)
     }
   }
@@ -7012,6 +7030,7 @@ export function apply(
   }
   listen(() =>
     ctx.on('agent/disposed', ({ agent }) => {
+      unbindLifecycle(agent)
       // Fence the session synchronously; the store read below is asynchronous
       // and an in-flight advance must not win the race. The session generation
       // keeps the invalidation after a recreated agent clears the fence.
