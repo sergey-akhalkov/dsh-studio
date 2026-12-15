@@ -26,6 +26,7 @@ import {
   type AssessmentContext,
   acceptedObligations,
   assessmentSummaryFields,
+  buildAssessmentLaunch,
   buildAssessmentRequest,
   captureAssessmentInputs,
   completeAssessment,
@@ -41,6 +42,7 @@ import {
   resolveAssessmentRoute,
   resolveMandatoryReview,
   reviewObligationId,
+  runAssessmentWithRunner,
   runBoundedAssessment,
   suspendAssessment,
   taskObligationId,
@@ -49,6 +51,7 @@ import {
   validateExecutionPartition,
   validateProposedPartitions,
 } from '../../src/host/execution/planning.ts'
+import { hostSubagentRunner } from '../../src/host/subagent-adapter.ts'
 
 const shippedReviewers = {
   codex: {
@@ -357,6 +360,104 @@ describe('bounded assessment route', () => {
     expect(stopped.ok).toBe(false)
     if (!stopped.ok) expect(stopped.error.code).toBe('EXECUTION_STOPPED')
   })
+
+  it('preserves effective Flash options through the real adapter boundary without fallback', async () => {
+    const reviewers = {
+      ...shippedReviewers,
+      flash: {
+        provider: 'spawn',
+        model: 'deepseek-flash',
+        reasoningEffort: 'max',
+        agentOptions: { provider: 'spawn', maxTokens: 8192 },
+      },
+    }
+    const decision = resolveAssessmentRoute(reviewers, { childDelegation: 'allowed' })
+    expect(decision.ok).toBe(true)
+    if (!decision.ok) return
+    expect(decision.route).toMatchObject({
+      provider: 'spawn',
+      model: 'deepseek-flash',
+      reasoningEffort: 'max',
+      agentOptions: { provider: 'spawn', maxTokens: 8192 },
+    })
+    const built = buildAssessmentRequest(makeContext(), decision)
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    expect(buildAssessmentLaunch(built.request)).toMatchObject({
+      provider: 'spawn',
+      model: 'deepseek-flash',
+      reasoningEffort: 'max',
+      agentOptions: { provider: 'spawn', maxTokens: 8192 },
+      delivery: 'caller',
+      readOnly: true,
+      reviewAuthority: false,
+      bounds: ASSESSMENT_BOUNDS,
+    })
+
+    const activations: Array<Record<string, unknown>> = []
+    const requestedProviders: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => {
+        requestedProviders.push(provider)
+        return { id: 'spawn' }
+      },
+      startActivation: async (options: Record<string, unknown>) => {
+        activations.push(options)
+        return {
+          childId: 'child-assess-1',
+          name: 'assessment',
+          messageId: 'msg-1',
+          dispose: async () => undefined,
+          result: Promise.resolve({
+            output: [{ type: 'text', text: '{}' }],
+            stopReason: 'completed',
+            structured: { assessmentId: 'assessment-1' },
+          }),
+        }
+      },
+    }
+    const agent = { id: 'root', session: { id: 'root' }, ctx: { on: () => () => undefined } }
+    const ran = await runAssessmentWithRunner({
+      request: built.request,
+      runner: hostSubagentRunner(runtime as never, agent as never),
+      retryDelayMs: 0,
+    })
+    expect(ran.ok).toBe(true)
+    if (ran.ok) expect(ran.route.kind).toBe('flash_subagent')
+    expect(requestedProviders).toEqual(['spawn'])
+    expect(activations).toHaveLength(1)
+    expect(activations[0]).toMatchObject({
+      provider: 'spawn',
+      delivery: 'caller',
+      agentOptions: {
+        provider: 'spawn',
+        model: 'deepseek-flash',
+        reasoningEffort: 'max',
+        maxTokens: 8192,
+      },
+    })
+    const prompt = JSON.stringify(activations[0]?.prompt)
+    expect(prompt).toContain('Do not edit files')
+    expect(prompt).toContain('no review authority')
+
+    const missingRuntime = {
+      getProvider: () => undefined,
+      startActivation: async () => {
+        throw new Error('must not start a substitute route')
+      },
+    }
+    const missing = await runAssessmentWithRunner({
+      request: built.request,
+      runner: hostSubagentRunner(missingRuntime as never, agent as never),
+      retryDelayMs: 0,
+    })
+    expect(missing.ok).toBe(false)
+    if (!missing.ok) {
+      expect(missing.route.kind).toBe('flash_subagent')
+      expect(missing.route.reviewAuthority).toBe(false)
+      expect(missing.error.code).toBe('CAPABILITY_UNAVAILABLE')
+    }
+  })
 })
 
 describe('whole-scope assessment validation', () => {
@@ -453,6 +554,12 @@ describe('whole-scope assessment validation', () => {
       ),
       constraint(taskObligationId('B', '2.1'), 'Implement core engine.', 'next deadline'),
       constraint(taskObligationId('B', '2.1'), 'bare busy pool', 'when capacity is available'),
+      constraint(taskObligationId('B', '2.1'), 'All six writers are busy', 'when a slot is free'),
+      constraint(
+        taskObligationId('B', '2.1'),
+        'every writer is occupied',
+        'once capacity becomes available',
+      ),
     ]) {
       const outcome = validateAssessmentResult(
         context,
@@ -466,6 +573,244 @@ describe('whole-scope assessment validation', () => {
       makeResult({ retainedConstraints: [concreteBConstraint, reviewConstraint] }),
     )
     expect(supported.ok).toBe(true)
+  })
+
+  it('rejects stale attempts, foreign captured events and missing required deliverables', () => {
+    const context = makeContext()
+    const wrongAttempt = validateAssessmentResult(
+      context,
+      makeResult({ assessmentId: 'superseded' }),
+    )
+    expect(wrongAttempt.ok).toBe(false)
+    if (!wrongAttempt.ok) expect(wrongAttempt.error.code).toBe('STALE_INPUT')
+
+    const foreignTrigger = validateAssessmentResult(
+      makeContext({
+        capturedTriggers: [{ ...intakeTrigger, executionId: 'exec-other' }],
+      }),
+      makeResult(),
+    )
+    expect(foreignTrigger.ok).toBe(false)
+    if (!foreignTrigger.ok) expect(foreignTrigger.error.code).toBe('STALE_INPUT')
+
+    const duplicateTrigger = validateAssessmentResult(
+      makeContext({ capturedTriggers: [intakeTrigger, { ...intakeTrigger }] }),
+      makeResult(),
+    )
+    expect(duplicateTrigger.ok).toBe(false)
+    if (!duplicateTrigger.ok) expect(duplicateTrigger.error.code).toBe('INVALID_ASSESSMENT')
+
+    const parentWithDeliverables: PartitionParent = {
+      ...parentA,
+      requiredDeliverables: ['api', 'ui'],
+    }
+    const apiChild = createExecutionChild({
+      childId: 'a-api-child',
+      parentPlanKey: 'A#1',
+      parentHeadingFingerprint: 'headA',
+      partitionRevision: 1,
+      taskIds: ['1.1', '1.2'],
+      deliverableSubsets: ['api'],
+      paths: ['packages/a/src/'],
+      mode: 'write',
+    })
+    const missingDeliverable = validateAssessmentResult(
+      makeContext({
+        partitionParents: { 'A#1': parentWithDeliverables, 'B#1': parentB },
+      }),
+      makeResult({ proposedPartitions: [apiChild] }),
+    )
+    expect(missingDeliverable.ok).toBe(true)
+    if (missingDeliverable.ok) {
+      expect(missingDeliverable.complete).toBe(false)
+      expect(missingDeliverable.missingDeliverables).toEqual(['ui'])
+      expect(missingDeliverable.coverageGaps).toContainEqual(
+        expect.objectContaining({
+          deliverable: 'ui',
+          parentPlanKey: 'A#1',
+          source: 'missing_deliverable',
+        }),
+      )
+    }
+    const rejectedUi = createExecutionChild({
+      childId: 'a-ui-child',
+      parentPlanKey: 'A#1',
+      parentHeadingFingerprint: 'headA',
+      partitionRevision: 1,
+      taskIds: ['1.1', '1.2'],
+      deliverableSubsets: ['ui'],
+      paths: ['../escape/'],
+      mode: 'write',
+    })
+    const rejectedDeliverable = validateAssessmentResult(
+      makeContext({
+        partitionParents: { 'A#1': parentWithDeliverables, 'B#1': parentB },
+      }),
+      makeResult({ proposedPartitions: [apiChild, rejectedUi] }),
+    )
+    expect(rejectedDeliverable.ok).toBe(true)
+    if (rejectedDeliverable.ok) {
+      expect(rejectedDeliverable.complete).toBe(false)
+      expect(rejectedDeliverable.missingDeliverables).toEqual(['ui'])
+      expect(rejectedDeliverable.rejectedPartitions).toHaveLength(1)
+      expect(rejectedDeliverable.coverageGaps).toContainEqual(
+        expect.objectContaining({ deliverable: 'ui', source: 'missing_deliverable' }),
+      )
+    }
+  })
+
+  it('requires confirmed assignment evidence matching the current lane fingerprint', () => {
+    const lane: ExecutionLane = {
+      id: 'b-lane',
+      executionId: 'exec-1',
+      unitId: 'B',
+      kind: 'plan',
+      state: 'running',
+      owner: 'worker-b',
+      taskCoverage: ['2.1'],
+      paths: ['packages/b/'],
+      mode: 'write',
+      dependencies: [],
+      fingerprint: 'new',
+    }
+    const baseAttempt: AssignmentAttempt = {
+      assignmentId: 'attempt-1',
+      executionId: 'exec-1',
+      laneId: 'b-lane',
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'root-1',
+      fingerprint: 'new',
+      tag: 'lane-tag: B#1',
+      generation: 1,
+      confirmedAt: 5,
+    }
+    const staleFingerprint = validateAssessmentResult(
+      {
+        ...makeContext(),
+        lanes: [lane],
+        assignments: [{ ...baseAttempt, fingerprint: 'old' }],
+      },
+      makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
+    )
+    expect(staleFingerprint.ok).toBe(false)
+    if (!staleFingerprint.ok) {
+      expect(staleFingerprint.error.code).toBe('UNCOVERED_WORK')
+      expect(staleFingerprint.error.details.unaccountedObligations).toContain(
+        taskObligationId('B', '2.1'),
+      )
+    }
+    for (const stale of [
+      { ...baseAttempt, endedAt: 6 },
+      { ...baseAttempt, confirmedAt: undefined },
+    ]) {
+      const outcome = validateAssessmentResult(
+        {
+          ...makeContext(),
+          lanes: [lane],
+          assignments: [stale as AssignmentAttempt],
+        },
+        makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
+      )
+      expect(outcome.ok).toBe(false)
+      if (!outcome.ok) expect(outcome.error.code).toBe('UNCOVERED_WORK')
+    }
+  })
+
+  it('rejects proposals under an unknown parent key or forged heading fingerprint', () => {
+    const forged = createExecutionChild({
+      childId: 'a-forged-child',
+      parentPlanKey: 'A#2',
+      parentHeadingFingerprint: 'forged',
+      partitionRevision: 1,
+      taskIds: ['1.1', '1.2'],
+      deliverableSubsets: [],
+      paths: ['packages/a/src/'],
+      mode: 'write',
+    })
+    const unknownParent = validateAssessmentResult(
+      makeContext({ partitionParents: { 'A#1': parentA, 'B#1': parentB } }),
+      makeResult({ proposedPartitions: [forged] }),
+    )
+    expect(unknownParent.ok).toBe(true)
+    if (unknownParent.ok) {
+      expect(unknownParent.acceptedPartitions).toEqual([])
+      expect(unknownParent.complete).toBe(false)
+      expect(unknownParent.rejectedPartitions[0]?.issues.map((item) => item.code)).toContain(
+        'INVALID_PARTITION',
+      )
+      expect(unknownParent.coverageGaps.length).toBeGreaterThan(0)
+    }
+    const forgedFingerprint = validateAssessmentResult(
+      makeContext({
+        partitionParents: {
+          'A#1': { ...parentA, headingFingerprint: '' },
+          'B#1': parentB,
+        },
+      }),
+      makeResult({ proposedPartitions: [childA] }),
+    )
+    expect(forgedFingerprint.ok).toBe(true)
+    if (forgedFingerprint.ok) {
+      expect(forgedFingerprint.acceptedPartitions).toEqual([])
+      expect(forgedFingerprint.complete).toBe(false)
+      expect(forgedFingerprint.rejectedPartitions[0]?.issues.map((item) => item.code)).toContain(
+        'INVALID_FINGERPRINT',
+      )
+    }
+  })
+
+  it('holds cross-parent write conflicts unless dependency ordering is confirmed', () => {
+    const sharedAuth = makeAuthorization({
+      allowedPaths: { A: ['packages/demo/'], B: ['packages/demo/'] },
+    })
+    const sharedParentA: PartitionParent = { ...parentA, paths: ['packages/demo/'] }
+    const sharedParentB: PartitionParent = { ...parentB, paths: ['packages/demo/'] }
+    const sharedA = createExecutionChild({
+      childId: 'shared-a',
+      parentPlanKey: 'A#1',
+      parentHeadingFingerprint: 'headA',
+      partitionRevision: 1,
+      taskIds: ['1.1', '1.2'],
+      deliverableSubsets: [],
+      paths: ['packages/demo/shared/'],
+      mode: 'write',
+    })
+    const sharedB = createExecutionChild({
+      childId: 'shared-b',
+      parentPlanKey: 'B#1',
+      parentHeadingFingerprint: 'headB',
+      partitionRevision: 1,
+      taskIds: ['2.1'],
+      deliverableSubsets: [],
+      paths: ['packages/demo/shared/'],
+      mode: 'write',
+    })
+    const base = {
+      executionId: 'exec-1',
+      scopeRevision: 1,
+      authorization: sharedAuth,
+      units,
+      partitionParents: { 'A#1': sharedParentA, 'B#1': sharedParentB },
+      proposed: [sharedA, sharedB],
+    }
+    const conflict = validateProposedPartitions(base)
+    expect(conflict.accepted).toEqual([])
+    expect(conflict.rejected).toHaveLength(2)
+    expect(conflict.rejected.flatMap((item) => item.issues.map((x) => x.code))).toEqual([
+      'WRITE_CONFLICT',
+      'WRITE_CONFLICT',
+    ])
+    const ordered = validateProposedPartitions({
+      ...base,
+      partitionDependencies: { 'shared-b': ['shared-a'] },
+    })
+    expect(ordered.accepted.map((child) => child.childId)).toEqual(['shared-a', 'shared-b'])
+    expect(ordered.ordering).toContainEqual({
+      before: 'shared-a',
+      after: 'shared-b',
+      path: 'packages/demo/shared/',
+    })
   })
 
   it('returns structured errors for malformed partition payloads instead of throwing', () => {
@@ -1034,6 +1379,11 @@ describe('execution-child partitions', () => {
           revision: 'rev-b',
           releasedTaskIds: ['t8'],
           releasedPaths: ['packages/demo/b/'],
+          executionId: 'exec-1',
+          scopeRevision: 1,
+          attemptId: 'attempt-b',
+          generation: 1,
+          fingerprint: 'lane-b',
         },
       ],
     })
@@ -1052,11 +1402,64 @@ describe('execution-child partitions', () => {
           revision: 'rev-b',
           releasedTaskIds: ['t8', 't9'],
           releasedPaths: ['packages/demo/b/'],
+          executionId: 'exec-1',
+          scopeRevision: 1,
+          attemptId: 'attempt-b',
+          generation: 1,
+          fingerprint: 'lane-b',
         },
       ],
     })
     expect(released.ok).toBe(true)
     expect(released.accepted).toEqual([b1, b2])
+
+    const staleOldOwner = validateExecutionPartition({
+      executionId: 'exec-1',
+      scopeRevision: 1,
+      parent: activeParent,
+      proposed: [b1, b2],
+      existingLanes: [existingLane],
+      assignments: [{ ...confirmed, startedAt: 12, confirmedAt: 12 }],
+      verifiedRelinquishments: [
+        {
+          laneId: 'demo-7-b',
+          verifiedAt: 10,
+          revision: 'old',
+          releasedTaskIds: ['t8', 't9'],
+          releasedPaths: ['packages/demo/b/'],
+          executionId: 'exec-1',
+          scopeRevision: 1,
+          attemptId: 'attempt-b',
+          generation: 1,
+          fingerprint: 'lane-b',
+        },
+      ],
+    })
+    expect(staleOldOwner.ok).toBe(false)
+    expect(staleOldOwner.accepted).toEqual([])
+    for (const rejected of staleOldOwner.rejected) {
+      expect(rejected.issues.map((item) => item.code)).toContain('RELINQUISHMENT_REQUIRED')
+    }
+
+    const unbound = validateExecutionPartition({
+      executionId: 'exec-1',
+      scopeRevision: 1,
+      parent: activeParent,
+      proposed: [b1, b2],
+      existingLanes: [existingLane],
+      assignments: [confirmed],
+      verifiedRelinquishments: [
+        {
+          laneId: 'demo-7-b',
+          verifiedAt: 10,
+          revision: 'rev-b',
+          releasedTaskIds: ['t8', 't9'],
+          releasedPaths: ['packages/demo/b/'],
+        },
+      ],
+    })
+    expect(unbound.ok).toBe(false)
+    expect(unbound.accepted).toEqual([])
   })
 
   it('rejects unknown prerequisites and dependency cycles among children', () => {
@@ -1296,6 +1699,64 @@ describe('dependency release and conflict analysis', () => {
     expect(findDependencyCycles({ a: ['b'], b: ['a'], c: ['a'] })).toEqual([['a', 'b']])
   })
 
+  it('builds waiting cycles only from unsatisfied prerequisites after fact and revision checks', () => {
+    const lanes: readonly LaneDependencyInput[] = [
+      {
+        laneId: 'a',
+        prerequisites: [
+          { kind: 'implementation_ready', targetId: 'feature-b', requiredRevision: 'b-impl' },
+        ],
+      },
+      {
+        laneId: 'b',
+        prerequisites: [
+          { kind: 'contract_committed', targetId: 'interface-a', requiredRevision: 'contract' },
+        ],
+      },
+    ]
+    const interfaceFact: DependencyFact = {
+      kind: 'contract_committed',
+      targetId: 'interface-a',
+      revision: 'contract',
+      verifiedAt: 1,
+    }
+    const initially: DependencyWorld = {
+      facts: [interfaceFact],
+      checkouts: { a: 'b-impl', b: 'contract' },
+    }
+    const first = evaluateReadiness(lanes, initially)
+    expect(first.cycles).toEqual([])
+    expect(first.readyLaneIds).toEqual(['b'])
+    expect(first.lanes.find((item) => item.laneId === 'a')?.blockers[0]?.code).toBe(
+      'PREREQUISITE_UNSATISFIED',
+    )
+    const released = evaluateReadiness(lanes, {
+      ...initially,
+      facts: [
+        interfaceFact,
+        { kind: 'implementation_ready', targetId: 'feature-b', revision: 'b-impl', verifiedAt: 2 },
+      ],
+    })
+    expect(released.cycles).toEqual([])
+    expect(released.readyLaneIds).toEqual(['a', 'b'])
+
+    const stillCyclic = evaluateReadiness(
+      [
+        {
+          laneId: 'x',
+          prerequisites: [{ kind: 'implementation_ready', targetId: 'y' }],
+        },
+        {
+          laneId: 'y',
+          prerequisites: [{ kind: 'contract_committed', targetId: 'x' }],
+        },
+      ],
+      { facts: [] },
+    )
+    expect(stillCyclic.cycles).toEqual([['x', 'y']])
+    expect(stillCyclic.readyLaneIds).toEqual([])
+  })
+
   it('splits conflicting write claims by dependency ordering and ignores read lanes', () => {
     const claims = [
       { laneId: 'a', paths: ['packages/x/shared.ts'], mode: 'write' as const },
@@ -1338,7 +1799,7 @@ describe('assessment triggers, deadlines and suspension', () => {
       schedule: completeAssessment(
         capture.schedule,
         { triggerIds: capture.capture?.triggerIds ?? [] },
-        { ok: true },
+        { ok: true, complete: true },
         0,
       ),
       capture: capture.capture,
@@ -1359,7 +1820,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     schedule = completeAssessment(
       intake.schedule,
       { triggerIds: intake.capture?.triggerIds ?? [] },
-      { ok: true },
+      { ok: true, complete: true },
       0,
     )
     expect(schedule.nextAssessmentAt).toBe(900_000)
@@ -1379,7 +1840,7 @@ describe('assessment triggers, deadlines and suspension', () => {
       schedule = completeAssessment(
         capture.schedule,
         { triggerIds: capture.capture?.triggerIds ?? [] },
-        { ok: true },
+        { ok: true, complete: true },
         deadline,
       )
       expiries.push(...expiry.map((trigger) => trigger.observedAt))
@@ -1397,7 +1858,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     schedule = completeAssessment(
       capture.schedule,
       { triggerIds: capture.capture?.triggerIds ?? [] },
-      { ok: true },
+      { ok: true, complete: true },
       600_000,
     )
     capture = captureAssessmentInputs(schedule, 1_199_999, { inputDigest: 'd' })
@@ -1446,7 +1907,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     schedule = completeAssessment(
       coincident.schedule,
       { triggerIds: coincident.capture?.triggerIds ?? [] },
-      { ok: true },
+      { ok: true, complete: true },
       900_000,
     )
     const late = recordAssessmentTrigger(schedule, {
@@ -1479,7 +1940,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     const failed = completeAssessment(
       expiry.schedule,
       { triggerIds: expiry.capture?.triggerIds ?? [] },
-      { ok: false },
+      { ok: false, complete: false },
       900_000,
     )
     expect(failed.nextAssessmentAt).toBe(1_800_000)
@@ -1524,7 +1985,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     const retrySchedule = completeAssessment(
       schedule,
       { triggerIds: captured.capture?.triggerIds ?? [] },
-      { ok: false },
+      { ok: false, complete: false },
       60_000,
     )
     const restarted = JSON.parse(JSON.stringify(retrySchedule)) as typeof schedule
@@ -1546,7 +2007,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     const coveredLater = completeAssessment(
       laterCapture.schedule,
       { triggerIds: ['worker-late'] },
-      { ok: true },
+      { ok: true, complete: true },
       70_100,
     )
     const debt = evaluateAssessmentStatus(coveredLater, 70_100)
@@ -1557,7 +2018,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     const allCovered = completeAssessment(
       coveredLater,
       { triggerIds: ['intake-1'] },
-      { ok: true },
+      { ok: true, complete: true },
       70_200,
     )
     expect(evaluateAssessmentStatus(allCovered, 70_200)).toMatchObject({
@@ -1701,7 +2162,7 @@ describe('assessment triggers, deadlines and suspension', () => {
       const lateResult = completeAssessment(
         late.schedule,
         { triggerIds: ['intake-1'] },
-        { ok: true },
+        { ok: true, complete: true },
         10_000_001,
       )
       expect(lateResult.nextAssessmentAt).toBeNull()
@@ -1712,5 +2173,98 @@ describe('assessment triggers, deadlines and suspension', () => {
       })
       expect(assessmentSummaryFields(disarmed, 10_000_000).status.state).toBe('disarmed')
     }
+  })
+
+  it('keeps overdue debt and assessmentsDue when validation coverage is incomplete', () => {
+    let schedule = createAssessmentSchedule({ executionId: 'exec-1', scopeRevision: 1 })
+    schedule = recordAssessmentTrigger(schedule, {
+      triggerId: 'intake-1',
+      kind: 'intake',
+      observedAt: 0,
+      scopeRevision: 1,
+    }).schedule
+    const captured = captureAssessmentInputs(schedule, 0, { inputDigest: 'd0' })
+    schedule = captured.schedule
+    const partial = completeAssessment(
+      schedule,
+      { triggerIds: captured.capture?.triggerIds ?? [] },
+      { ok: true, complete: false },
+      ASSESSMENT_OVERDUE_AFTER_MS,
+    )
+    expect(partial).toBe(schedule)
+    expect(partial.nextAssessmentAt).toBe(900_000)
+    expect(evaluateAssessmentStatus(partial, ASSESSMENT_OVERDUE_AFTER_MS).state).toBe('overdue')
+    expect(assessmentSummaryFields(partial, ASSESSMENT_OVERDUE_AFTER_MS).assessmentsDue).toEqual([
+      expect.objectContaining({ triggerId: 'intake-1' }),
+    ])
+    const complete = completeAssessment(
+      schedule,
+      { triggerIds: captured.capture?.triggerIds ?? [] },
+      { ok: true, complete: true },
+      ASSESSMENT_OVERDUE_AFTER_MS,
+    )
+    expect(evaluateAssessmentStatus(complete, ASSESSMENT_OVERDUE_AFTER_MS).state).toBe('validated')
+    expect(assessmentSummaryFields(complete, ASSESSMENT_OVERDUE_AFTER_MS).assessmentsDue).toEqual(
+      [],
+    )
+  })
+
+  it('reuses a release event already captured during suspension without duplicate trigger ids', () => {
+    const { schedule } = armedSchedule()
+    const suspended = suspendAssessment(
+      schedule,
+      {
+        reason: 'external_wait',
+        remainingWork: ['external_wait'],
+        releaseCondition: 'verified external wait released',
+        verified: true,
+      },
+      20_000,
+    )
+    expect(suspended.suspended).toBe(true)
+    const held = recordAssessmentTrigger(suspended.schedule, {
+      triggerId: 'release-id',
+      kind: 'resource_release',
+      observedAt: 30_000,
+      scopeRevision: 1,
+    })
+    expect(held.accepted).toBe(true)
+    expect(held.shouldInitiate).toBe(false)
+    const released = releaseAssessmentSuspension(held.schedule, {
+      now: 40_000,
+      inputDigest: 'released',
+      triggerId: 'release-id',
+    })
+    expect(released.capture).not.toBeNull()
+    expect(released.capture?.triggerIds).toEqual(['release-id'])
+    expect(released.triggers.map((trigger) => trigger.triggerId)).toEqual(['release-id'])
+    expect(released.trigger?.triggerId).toBe('release-id')
+    expect(
+      released.schedule.triggers.filter((item) => item.triggerId === 'release-id'),
+    ).toHaveLength(1)
+    const covered = completeAssessment(
+      released.schedule,
+      { triggerIds: released.capture?.triggerIds ?? [] },
+      { ok: true, complete: true },
+      45_000,
+    )
+    const again = suspendAssessment(
+      covered,
+      {
+        reason: 'external_wait',
+        remainingWork: ['external_wait'],
+        releaseCondition: 'verified external wait released',
+        verified: true,
+      },
+      50_000,
+    )
+    const repeated = releaseAssessmentSuspension(again.schedule, {
+      now: 60_000,
+      inputDigest: 'repeated',
+      triggerId: 'release-id',
+    })
+    expect(repeated.capture).not.toBeNull()
+    expect(new Set(repeated.capture?.triggerIds).size).toBe(repeated.capture?.triggerIds.length)
+    expect(repeated.capture?.triggerIds).not.toContain('release-id')
   })
 })
