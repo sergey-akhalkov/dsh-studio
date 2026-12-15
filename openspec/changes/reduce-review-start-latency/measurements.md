@@ -106,3 +106,11 @@ separate from this representative acceptance workload.
 - Post-review hardening: the joint task 1.40 nine-file suite passed **9 files, 524 tests** (exit 0)
   after the fixes; build/gen/gen:check/validate:repo and strict OpenSpec validation are green on
   the same tree. Admission measurement repeat: small 1 record 60 ms, large 1,554 records 5,073 ms.
+- Hardening red evidence against `7b3477668~1` source (new tests left in place, then source
+  restored from HEAD): 5 failures — section task replacement/deletion (old code returned
+  `completed`), individual task identity change (old code returned `completed`), scheduler
+  transaction barrier (`scheduler.publicationsBusy is not a function`), unprovable Git root
+  (old code still produced a snapshot instead of `repo-root`), and multi-phase status reported the
+  first completed review step instead of the executing step. The hardening commit is
+  `7b3477668`; its new diagnostics/recovery watcher behavior is additionally covered by the
+  real-Host tests recorded above.
