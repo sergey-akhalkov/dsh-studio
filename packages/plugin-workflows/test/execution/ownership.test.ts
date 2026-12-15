@@ -522,7 +522,9 @@ describe('authenticated repository reservation registry', () => {
     const loadCopy = async (id: 'a' | 'b') => {
       // The Vite query loads an independent registry module instance.
       const path = `../../src/host/execution/registry.ts?copy=${id}`
-      return (await import(/* @vite-ignore */ path)) as typeof import('../../src/host/execution/registry.ts')
+      return (await import(
+        /* @vite-ignore */ path
+      )) as typeof import('../../src/host/execution/registry.ts')
     }
     const [firstRegistry, secondRegistry] = await Promise.all([loadCopy('a'), loadCopy('b')])
     expect(firstRegistry).not.toBe(secondRegistry)
