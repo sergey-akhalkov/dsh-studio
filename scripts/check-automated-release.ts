@@ -13,7 +13,7 @@ import { parseReleaseCommitMessage, validateAutomatedReleaseCommit } from './lib
  */
 
 const SHA = /^[0-9a-f]{40}$/u
-const VERSION = /^\d+\.\d+\.\d+$/u
+const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z-]+)*)?$/u
 
 export interface CommandResult {
   readonly status: number | null
@@ -177,7 +177,13 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       }
     }
     const changed = previousVersion === '' || previousVersion !== version
-    if (!changed) {
+    const tag = command('git', [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      `refs/tags/v${version}^{commit}`,
+    ])
+    if (!changed && tag.status === 0) {
       return {
         code: 0,
         outputs: {
@@ -191,12 +197,6 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         reason: 'the pushed commit does not change the shared version; validation only',
       }
     }
-    const tag = command('git', [
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      `refs/tags/v${version}^{commit}`,
-    ])
     if (tag.status === 0) {
       const target = tag.stdout.trim()
       if (target !== sha) {
@@ -227,7 +227,9 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         publish: 'true',
       },
       errors: [],
-      reason: 'the manual commit changes the shared version and its tag is new',
+      reason: changed
+        ? 'the manual commit changes the shared version and its tag is new'
+        : 'the manual push claims an untagged shared version',
     }
   } catch (error) {
     return fail(`the release commit check failed: ${messageOf(error)}`)
