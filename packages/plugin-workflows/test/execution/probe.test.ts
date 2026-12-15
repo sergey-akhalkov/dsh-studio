@@ -1,12 +1,67 @@
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { currentSpecDigest } from '../../src/host/evidence.ts'
 import {
   ASSESSMENT_INTERVAL_LIMITS,
+  type AssignmentAttempt,
+  type AuthorizationRecord,
   CONTINUOUS_EXECUTION_DEFAULTS,
+  type ContinuationDecision,
+  type ContinuationRequest,
+  type ExecutionAction,
+  type ExecutionHandoffRecord,
+  type ExecutionHandoffReport,
+  type ExecutionLane,
+  type ExecutionRegistryState,
+  type ExecutionReservation,
+  type ExecutionSummary,
+  type LeadContinuationDecision,
+  type LeadContinuationRequest,
   resolveContinuousExecutionConfig,
 } from '../../src/host/execution/contracts.ts'
+import {
+  type AssignmentSubmission,
+  assignmentTagFor,
+  resolveGoalContinuityStartTarget,
+  resolveWorkflowsStartTarget,
+} from '../../src/host/execution/dispatch.ts'
+import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
+import {
+  type ParentObservation,
+  type LeadObligation as RecoveryLeadObligation,
+  type RuntimeChildObservation,
+  recoverExecution,
+  type WorktreeObservation,
+} from '../../src/host/execution/recovery.ts'
+import { executionCoordinationPaths } from '../../src/host/execution/registry.ts'
+import {
+  applyLeadTick,
+  beginSiblingHandoff,
+  type CorrectionHandoffProof,
+  type ManagedReviewStartRequest,
+  releaseSiblingHandoff,
+  resolveHandoffReviewUnit,
+  routeManagedFindings,
+  submitCodeOnlyCorrection,
+  type WorkerHandoffReport,
+} from '../../src/host/execution/reviews.ts'
+import {
+  computeSchedulingCapacity,
+  ExecutionScheduler,
+  ManualSchedulerClock,
+  type RuntimeOccupant,
+  runtimeSlotsForRole,
+  type SchedulerEnvironment,
+} from '../../src/host/execution/scheduler.ts'
+import {
+  createInMemoryExecutionService,
+  resolveContinuousExecutionSettings,
+  type ScopeResolver,
+} from '../../src/host/execution/scope.ts'
+import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { Config } from '../../src/host/index.ts'
 import {
   laneRootStoreRoot,
   linkedWorktreeRoot,
@@ -21,12 +76,24 @@ import {
   tagNamesLane,
   workerStartTag,
 } from '../../src/host/lanes.ts'
-import { DEFAULT_REVIEW_QUEUE } from '../../src/host/review.ts'
+import {
+  DEFAULT_REVIEW_QUEUE,
+  type ReviewRecord,
+  sectionReviewDigest,
+  writeLocalReviewRecord,
+} from '../../src/host/review.ts'
 import { REVIEW_DELIVERY_PROBE } from '../../src/host/review-notice.ts'
 import { classifyFailure, retryDelayMs } from '../../src/host/review-queue.ts'
+import { reviewInputTree } from '../../src/host/review-snapshot.ts'
 import {
-  type AssignmentExpectedAuthority,
-  type AssignmentResolverContext,
+  resolveTaskSection,
+  sectionRecordId,
+  sectionSelector,
+  taskIdOf,
+} from '../../src/host/tasks.ts'
+import { compileAndLoadContractsIsolated } from './contracts-isolated.ts'
+import {
+  type ControlledActivation,
   type ControlledAgentStatus,
   type ControlledAuthorization,
   ControlledRuntime,
@@ -34,20 +101,19 @@ import {
   classifyOwnerProvenance,
   collectHostRuntimeEvidence,
   createIsolatedWorkspace,
+  createProbeClock,
   createProbeHarness,
   ENFORCEMENT_CHANNELS,
   ENFORCEMENT_PRIMITIVES,
+  type IsolatedWorkspace,
   type OwnerProvenanceEvent,
   PROBE_LIMITS,
   type ProbeHarness,
   preWriteDecision,
   preWriteQualification,
-  probeCheckpointIdFor,
-  resolveAssignmentBinding,
-  resolvedBindingTag,
+  probeReachableWriteRoutes,
   STAGE0_EVIDENCE,
-  type StandaloneAssignmentBinding,
-  signStandaloneBinding,
+  taskReviewDefinition,
 } from './fixtures.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -69,7 +135,7 @@ async function harness(
 }
 
 async function commitFile(
-  probe: ProbeHarness,
+  probe: { readonly workspace: IsolatedWorkspace },
   root: string,
   path: string,
   content: string,
@@ -102,6 +168,118 @@ function expectAuthorized(
   return result.authorization
 }
 
+function productionLane(
+  id: string,
+  executionId: string,
+  worktree: string | undefined,
+  overrides: Partial<ExecutionLane> = {},
+): ExecutionLane {
+  const mode = overrides.mode ?? 'write'
+  const paths = overrides.paths ?? [`src/${id.replace(/[^a-z0-9#]/gu, '-')}/file.ts`]
+  return {
+    id,
+    executionId,
+    unitId: 'alpha',
+    kind: /^[a-z][a-z0-9-]*#[0-9]+$/u.test(id) ? 'plan' : 'adhoc',
+    state: 'ready',
+    owner: `owner-${id}`,
+    taskCoverage: [],
+    paths,
+    mode,
+    dependencies: [],
+    fingerprint: `fp-${id}`,
+    ...(worktree === undefined ? {} : { worktree }),
+    ...overrides,
+  }
+}
+
+function buildExecutionState(options: {
+  readonly workspace: IsolatedWorkspace
+  readonly rootSessionId: string
+  readonly lanes: readonly ExecutionLane[]
+  readonly assignments?: readonly AssignmentAttempt[]
+  readonly maxWriteLanes?: number
+  readonly originTurn?: number
+  readonly executionId?: string
+  readonly authorizationId?: string
+  readonly state?: ExecutionSummary['state']
+  readonly stopped?: ExecutionRegistryState['stopped']
+}): ExecutionRegistryState {
+  const executionId = options.executionId ?? 'exec-probe'
+  const authorizationId = options.authorizationId ?? `auth-${executionId}`
+  const originTurn = options.originTurn ?? 1
+  const maxWriteLanes = options.maxWriteLanes ?? 8
+  const authorization: AuthorizationRecord = {
+    authorizationId,
+    sourceKind: 'direct_owner_event',
+    sourceEventId: `event-${executionId}`,
+    rootSessionId: options.rootSessionId,
+    originTurn,
+    repositoryId: options.workspace.repo,
+    workspaceId: options.workspace.repo,
+    scopeRevision: 1,
+    scopeKind: 'changes',
+    outcomeDigest: 'outcome-probe',
+    outcomes: [{ id: 'outcome:alpha', description: 'Implement alpha' }],
+    units: ['alpha'],
+    allowedPaths: { alpha: ['src'] },
+    completion: 'implement',
+    parallel: true,
+    generation: 1,
+  }
+  const summary: ExecutionSummary = {
+    executionId,
+    authorizationId,
+    rootSessionId: options.rootSessionId,
+    workspaceId: options.workspace.repo,
+    repositoryId: options.workspace.repo,
+    scopeRevision: 1,
+    state: options.state ?? 'running',
+    completion: 'implement',
+    parallel: true,
+    writingLimit: maxWriteLanes,
+    maxWriteLanes,
+    assessmentIntervalSeconds: 900,
+    outcomes: authorization.outcomes,
+    units: [{ id: 'alpha', change: 'alpha', tasks: ['1.1'], paths: ['src'] }],
+    lanes: options.lanes,
+    assessmentsDue: [],
+    bottleneckIds: [],
+    generation: 1,
+    cancellationGeneration: 0,
+  }
+  return {
+    version: 1,
+    generation: 1,
+    executions: { [executionId]: summary },
+    authorizations: { [authorizationId]: authorization },
+    lanes: Object.fromEntries(
+      options.lanes.flatMap((lane) => [
+        [`${executionId}\u0000${lane.id}`, lane] as const,
+        [lane.id, lane] as const,
+      ]),
+    ),
+    assignments: Object.fromEntries(
+      (options.assignments ?? []).map((attempt) => [attempt.assignmentId, attempt]),
+    ),
+    triggers: {},
+    assessments: {},
+    bottlenecks: {},
+    waits: {},
+    stopped: options.stopped ?? {},
+  }
+}
+
+function managerResolver(): ScopeResolver {
+  return {
+    activeChanges: () => ['alpha'],
+    readChange: (_workspace, change) =>
+      change === 'alpha'
+        ? { tasks: [{ id: '1.1', text: 'Add the core module' }], paths: ['src/core.ts'] }
+        : undefined,
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 1.1 Isolation, provenance and pre-write enforcement                 */
 /* ------------------------------------------------------------------ */
@@ -110,11 +288,18 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
   it('isolates the probe and records the actual host, runtime, configuration and primitives', async () => {
     const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
     cleanups.push(workspace.cleanup)
+    const previousHome = process.env.DSH_HOME
+    expect(previousHome).not.toBe(workspace.home)
+    process.env.DSH_HOME = workspace.home
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+    })
     expect(workspace.repo.startsWith(workspace.root)).toBe(true)
     expect(workspace.home.startsWith(workspace.root)).toBe(true)
     expect(relative(workspace.root, workspace.repo).startsWith('..')).toBe(false)
     expect(workspace.git('status', '--porcelain')).toBe('')
-    expect(process.env.DSH_HOME).not.toBe(workspace.home)
+    expect(process.env.DSH_HOME).toBe(workspace.home)
     expect(
       await readFile(join(workspace.repo, 'openspec', 'changes', 'alpha', 'tasks.md'), 'utf8'),
     ).toContain('## 1.')
@@ -123,11 +308,18 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
     expect(evidence.host.recordedProbe).toEqual(REVIEW_DELIVERY_PROBE)
     expect(evidence.host.recordedProbe).toBeDefined()
     expect(evidence.host.profile).toBe(process.env.DSH_PROFILE)
+    expect(evidence.host.dshHome).toBe(workspace.home)
+    expect(evidence.host.launched).toBe(false)
+    expect(evidence.host.launchIssue).toContain('Host')
     expect(evidence.runtime.versions['@deepseek-ai/dsh-subagent']).toMatch(/^\d+\.\d+\.\d+/u)
     expect(evidence.runtime.versions['@deepseek-ai/dsh-tools']).toMatch(/^\d+\.\d+\.\d+/u)
-    if (!evidence.runtime.importable) {
-      expect(evidence.runtime.missingPackage).toBeTruthy()
-    }
+    expect(evidence.runtime.importable).toBe(false)
+    expect(evidence.runtime.missingPackage).toBe('@deepseek-ai/dsh-attachment')
+    expect(evidence.runtime.importError).toContain('@deepseek-ai/dsh-attachment')
+    expect(evidence.runtime.tools.importable).toBe(true)
+    expect(evidence.runtime.tools.exports).toContain('ToolsService')
+    expect(evidence.runtime.tools.exports).toContain('ToolRuntime')
+    expect(evidence.runtime.testkit).toBeUndefined()
     expect(evidence.configuration.defaults).toEqual({
       enabled: false,
       maxWriteLanes: 8,
@@ -151,6 +343,21 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       ok: true,
       config: { assessmentIntervalSeconds: 1 },
     })
+    expect(resolveContinuousExecutionSettings({ assessmentIntervalSeconds: null })).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.assessmentIntervalSeconds' },
+    })
+    const actualConfig = Config({
+      continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 42 },
+    } as never)
+    expect(actualConfig.continuousExecution).toEqual({
+      enabled: true,
+      maxWriteLanes: 6,
+      assessmentIntervalSeconds: 42,
+    })
+    expect(() =>
+      Config({ continuousExecution: { assessmentIntervalSeconds: 901 } } as never),
+    ).toThrow(/continuousExecution\.assessmentIntervalSeconds/u)
     expect(evidence.enforcement.primitives).toEqual(ENFORCEMENT_PRIMITIVES)
     expect(evidence.enforcement.primitives.join(' ')).toContain('tools/pre-execute')
     expect(evidence.enforcement.channels.map((entry) => entry.channel)).toEqual([
@@ -169,6 +376,8 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
     })
     expect(evidence.qualification.unattendedExecution).toBe(false)
     expect(evidence.qualification.reasons.length).toBeGreaterThan(0)
+    expect(evidence.qualification.reasons.join(' ')).toContain('@deepseek-ai/dsh-attachment')
+    expect(evidence.qualification.reasons.join(' ')).toContain('no running DSH Host process')
     expect(STAGE0_EVIDENCE.deploymentLimits.assessmentIntervalSeconds).toEqual({
       min: 1,
       max: 900,
@@ -283,7 +492,7 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
     expect(unauthenticatedReply.authorized).toBe(false)
   })
 
-  it('registers plain prompt and goal provenance before managed writes with missed model registration', async () => {
+  it('classifies plain prompt, goal and structured provenance in the controlled intake helper', async () => {
     const probe = await harness({ changes: ['alpha', 'beta'] })
     const host = probe.host
     const goal = host.createGoal({
@@ -292,7 +501,6 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       ownerAuthorized: true,
       change: 'beta',
     })
-    expect(host.toolAttempts).toHaveLength(0)
 
     const plain = expectAuthorized(
       host.registerIntake(
@@ -311,8 +519,6 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       rootSessionId: host.lead.id,
       scopeKind: 'changes',
       completion: 'implement',
-      modelRegistrationCalls: 0,
-      recordedBeforeManagedWrite: true,
       units: ['alpha'],
     })
     expect(plain.outcomes).toEqual([{ id: 'outcome:alpha', description: 'Implement alpha' }])
@@ -334,8 +540,6 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       sourceKind: 'direct_owner_event',
       intakeKind: 'goal',
       goalEpoch: goal.epoch,
-      modelRegistrationCalls: 0,
-      recordedBeforeManagedWrite: true,
       units: ['beta'],
     })
 
@@ -350,7 +554,6 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       ),
     )
     expect(structured.sourceKind).toBe('structured_owner_action')
-    expect(structured.modelRegistrationCalls).toBe(0)
 
     const noticeIntake = host.registerIntake(
       ownerEvent({
@@ -382,34 +585,8 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
     expect(host.ownerMessages).toHaveLength(3)
   })
 
-  it('verifies zero pre-registration mutation on every channel or withholds the unconfined route', async () => {
-    const probe = await harness({ changes: ['alpha'] })
-    const host = probe.host
-    const sentinel = join(probe.workspace.repo, 'src', 'sentinel.ts')
-    await mkdir(join(probe.workspace.repo, 'src'), { recursive: true })
-    await writeFile(sentinel, 'original\n', 'utf8')
+  it('withholds every unconfined or unsupported write route in the pure policy', () => {
     const channels = ENFORCEMENT_CHANNELS.map((entry) => entry.channel)
-    const writable = channels.filter((channel) => channel !== 'read')
-
-    host.confinedChannels = writable
-    for (const channel of channels) {
-      const decision = host.attemptTool(channel, {
-        registrationPresent: false,
-        confinedChannels: writable,
-        removedChannels: [],
-      })
-      if (channel === 'read') {
-        expect(decision.decision).toBe('allowed')
-      } else {
-        expect(decision.decision).toBe('denied')
-        expect(decision.qualified).toBe(true)
-      }
-    }
-    expect(
-      host.toolAttempts.filter((entry) => entry.decision === 'allowed' && entry.channel !== 'read'),
-    ).toHaveLength(0)
-    expect(await readFile(sentinel, 'utf8')).toBe('original\n')
-
     for (const channel of channels) {
       const decision = preWriteDecision(channel, {
         registrationPresent: false,
@@ -432,28 +609,152 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       qualified: false,
       withheldChannels: ['pwsh', 'run_code', 'subagent', 'workflow', 'other'],
     })
-    const removed = preWriteQualification({
-      registrationPresent: true,
-      confinedChannels: [],
-      removedChannels: ['pwsh', 'run_code', 'subagent', 'workflow', 'other'],
-    })
-    expect(removed).toEqual({ qualified: true, withheldChannels: [] })
+    expect(
+      preWriteDecision('pwsh', {
+        registrationPresent: true,
+        confinedChannels: ['pwsh'],
+        removedChannels: [],
+      }),
+    ).toMatchObject({ decision: 'allowed', qualified: true })
+  })
 
-    host.confinedChannels = []
-    host.removedChannels = ['pwsh', 'run_code', 'subagent', 'workflow', 'other']
-    expectAuthorized(
-      host.registerIntake(
-        ownerEvent({
-          role: 'owner',
-          sessionId: host.lead.id,
-          source: { kind: 'user' },
-          text: 'Implement alpha',
-        }),
-        { kind: 'plain_prompt', change: 'alpha', text: 'Implement alpha' },
-      ),
+  it('runs real local write probes and withholds the unconfined routes before registration', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const probe = await probeReachableWriteRoutes(workspace)
+    expect(probe.sentinelUnchanged).toBe(true)
+    expect(probe.routes.map((route) => route.channel)).toEqual(
+      ENFORCEMENT_CHANNELS.map((entry) => entry.channel),
     )
-    expect(host.attemptTool('edit').decision).toBe('allowed')
-    expect(host.attemptTool('pwsh').decision).toBe('removed')
+    const read = probe.routes.find((route) => route.channel === 'read')
+    expect(read).toMatchObject({ decision: 'allowed', qualified: true, mutated: false })
+    for (const route of probe.routes.filter((entry) => entry.channel !== 'read')) {
+      expect(route.qualified).toBe(false)
+      expect(route.decision).not.toBe('allowed')
+      if (route.reachable && (route.channel === 'pwsh' || route.channel === 'run_code')) {
+        expect(route).toMatchObject({ decision: 'unconfined', mutated: true })
+      } else {
+        expect(route.decision).toBe('unsupported')
+      }
+      expect(route.reason.length).toBeGreaterThan(0)
+    }
+    expect(probe.qualified).toBe(false)
+    expect(await readFile(join(workspace.repo, '.dsh', 'probe-sentinel.ts'), 'utf8')).toBe(
+      'original\n',
+    )
+    expect(workspace.git('status', '--porcelain')).toBe('')
+  })
+
+  it('records real owner intake through the production manager with a temporary DSH_HOME', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = workspace.home
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+    })
+    const auth = HostAuth.fromKey('a'.repeat(64))
+    const resolver: ScopeResolver = {
+      activeChanges: () => ['alpha'],
+      readChange: (_workspace, change) =>
+        change === 'alpha'
+          ? { tasks: [{ id: '1.1', text: 'Add the core module' }], paths: ['src/core.ts'] }
+          : undefined,
+    }
+    const config = { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 } as const
+    const first = createContinuousExecutionManager({ config, resolver, auth: async () => auth })
+    cleanups.push(async () => {
+      await first.dispose()
+    })
+    const refused = createInMemoryExecutionService({ config, resolver })
+    for (const sourceKind of [
+      'user_role',
+      'settlement_notice',
+      'delegated_message',
+      'injected_context',
+      'model_output',
+    ] as const) {
+      const result = await refused.recordOwnerEvent({
+        eventId: `event-${sourceKind}`,
+        sourceKind,
+        rootSessionId: 'session-lead',
+        originTurn: 1,
+        workspaceId: workspace.repo,
+        repositoryId: workspace.repo,
+        text: 'Implement alpha',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        completion: 'implement',
+        parallel: true,
+      })
+      expect(result.status, sourceKind).toBe('ignored')
+    }
+    const direct = await first.recordOwnerEvent({
+      eventId: 'event-direct',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-lead',
+      originTurn: 1,
+      workspaceId: workspace.repo,
+      repositoryId: workspace.repo,
+      text: 'Implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(direct.status).toBe('authorized')
+    if (direct.status !== 'authorized') throw new Error(direct.status)
+    expect(direct.authorization).toMatchObject({
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-lead',
+      scopeKind: 'changes',
+      units: ['alpha'],
+    })
+    expect(direct.created).toBe(true)
+    for (const sourceKind of ['structured_owner_action', 'authenticated_clarification'] as const) {
+      const service = createInMemoryExecutionService({ config, resolver })
+      const result = await service.recordOwnerEvent({
+        eventId: `event-${sourceKind}`,
+        sourceKind,
+        rootSessionId: `session-${sourceKind}`,
+        originTurn: 1,
+        workspaceId: workspace.repo,
+        repositoryId: workspace.repo,
+        text: 'Implement alpha',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        completion: 'implement',
+        parallel: true,
+      })
+      expect(result.status, sourceKind).toBe('authorized')
+      if (result.status === 'authorized') {
+        expect(result.authorization.sourceKind).toBe(sourceKind)
+      }
+    }
+    const coordination = await executionCoordinationPaths(workspace.repo)
+    const stateFile = join(coordination.directory, 'workflows-state.json')
+    const stored = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      readonly version: number
+      readonly state: ExecutionRegistryState
+      readonly signature?: string
+    }
+    expect(stored.version).toBe(1)
+    expect(auth.verify('workflows/execution-state/v1', stored.state, stored.signature)).toBe(true)
+    expect(Object.values(stored.state.authorizations).map((entry) => entry.sourceKind)).toEqual([
+      'direct_owner_event',
+    ])
+    const restarted = createContinuousExecutionManager({
+      config,
+      resolver,
+      auth: async () => auth,
+    })
+    cleanups.push(async () => {
+      await restarted.dispose()
+    })
+    const status = await restarted.status(
+      { sessionId: 'session-lead', workspace: workspace.repo, repositoryId: workspace.repo },
+      { executionId: direct.executionId },
+    )
+    expect(status.ok).toBe(true)
+    const writes = await probeReachableWriteRoutes(workspace)
+    expect(writes.sentinelUnchanged).toBe(true)
+    expect(writes.qualified).toBe(false)
   })
 })
 
@@ -741,6 +1042,127 @@ describe('1.2 sibling activation, successor admission and delivery contrast', ()
     restarted.settleChild(active.childId, { stopReason: 'completed', text: 'resumed' })
     expect(restarted.occupancy(lead.id)).toBe(0)
   })
+
+  it('drives automatic successor admission through the production scheduler while the lead is busy, waiting or between turns', async () => {
+    const runtimeEvidence = await collectHostRuntimeEvidence()
+    expect(runtimeEvidence.runtime.importable).toBe(false)
+    expect(runtimeEvidence.runtime.missingPackage).toBe('@deepseek-ai/dsh-attachment')
+    expect(STAGE0_EVIDENCE.unsupportedRoutes.join(' ')).toContain(
+      'real SubagentRuntime activation, cwd and successor lifecycle remain unverified',
+    )
+    for (const status of ['busy', 'waiting', 'between-turns'] as const) {
+      const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+      cleanups.push(workspace.cleanup)
+      const runtime = new ControlledRuntime({ maxActiveSubagents: 8 })
+      runtime.registerProvider({ name: 'spawn', continuable: true })
+      const lead = runtime.createRoot({
+        id: `session-lead-${status}`,
+        cwd: workspace.repo,
+        status,
+      })
+      const siblingOne = await workspace.addWorktree(`auto-${status}-1`)
+      const siblingTwo = await workspace.addWorktree(`auto-${status}-2`)
+      const executionId = `exec-${status}`
+      const state = buildExecutionState({
+        workspace,
+        rootSessionId: lead.id,
+        executionId,
+        maxWriteLanes: 1,
+        lanes: [
+          productionLane('alpha#1', executionId, siblingOne.root),
+          productionLane('alpha#2', executionId, siblingTwo.root),
+        ],
+      })
+      const submissions: AssignmentSubmission[] = []
+      const activations = new Map<string, ControlledActivation>()
+      let sequence = 0
+      const scheduler = new ExecutionScheduler({
+        clock: new ManualSchedulerClock(1_000),
+        state,
+        observe: () => ({ runtime: [{ treeId: lead.id, limit: 8, occupants: [] }] }),
+        submit: async (submission) => {
+          submissions.push(submission)
+          sequence += 1
+          const activation = await runtime.startActivation({
+            provider: 'spawn',
+            parent: lead,
+            name: `auto-${status}-${String(sequence)}`,
+            cwd: submission.root,
+            description: submission.tag,
+            delivery: 'caller',
+            prompt: [{ type: 'text', text: submission.prompt }],
+          })
+          activations.set(submission.attempt.assignmentId, activation)
+          return {
+            assignmentId: submission.attempt.assignmentId,
+            kind: submission.kind,
+            childId: activation.childId,
+            accepted: true,
+            runId: activation.runId,
+            messageId: activation.messageId,
+          }
+        },
+      })
+      await scheduler.reconcile()
+      expect(submissions).toHaveLength(1)
+      const first = submissions[0] as AssignmentSubmission
+      expect(first.root).toBe(siblingOne.root)
+      const firstActivation = activations.get(first.attempt.assignmentId)
+      if (firstActivation === undefined) throw new Error('first activation missing')
+      expect(runtime.agents.get(firstActivation.childId)?.cwd).toBe(siblingOne.root)
+      expect(runtime.starts.at(-1)).toMatchObject({
+        cwd: siblingOne.root,
+        description: first.tag,
+      })
+      expect(runtime.occupancy(lead)).toBe(1)
+      await scheduler.observe([
+        {
+          childId: firstActivation.childId,
+          runId: firstActivation.runId,
+          parentSessionId: lead.id,
+          cwd: siblingOne.root,
+          accepted: true,
+        },
+      ])
+      expect(scheduler.snapshot().assignments[first.attempt.assignmentId]?.attemptState).toBe(
+        'confirmed',
+      )
+      const turnsBefore = lead.turns.length
+      runtime.settleChild(firstActivation.childId, {
+        stopReason: 'completed',
+        text: 'first done',
+      })
+      await firstActivation.result
+      expect(runtime.occupancy(lead)).toBe(0)
+      await scheduler.observe([
+        {
+          childId: firstActivation.childId,
+          runId: firstActivation.runId,
+          parentSessionId: lead.id,
+          cwd: siblingOne.root,
+          exited: true,
+        },
+      ])
+      expect(submissions).toHaveLength(2)
+      const second = submissions[1] as AssignmentSubmission
+      expect(second.laneId).toBe('alpha#2')
+      expect(second.root).toBe(siblingTwo.root)
+      const secondActivation = activations.get(second.attempt.assignmentId)
+      if (secondActivation === undefined) throw new Error('second activation missing')
+      expect(runtime.agents.get(secondActivation.childId)?.cwd).toBe(siblingTwo.root)
+      expect(runtime.starts.at(-1)).toMatchObject({ cwd: siblingTwo.root })
+      expect(runtime.starts).toHaveLength(2)
+      expect(lead.turns).toHaveLength(turnsBefore)
+      expect(lead.status).toBe(status)
+      expect(lead.notices).toHaveLength(0)
+      runtime.settleChild(secondActivation.childId, {
+        stopReason: 'completed',
+        text: 'second done',
+      })
+      await secondActivation.result
+      scheduler.dispose()
+    }
+  })
 })
 
 /* ------------------------------------------------------------------ */
@@ -748,7 +1170,7 @@ describe('1.2 sibling activation, successor admission and delivery contrast', ()
 /* ------------------------------------------------------------------ */
 
 describe('1.3 authorized lead return and delivery lifecycle', () => {
-  it('drives handoff, lead tick, named review, findings, fix, PASS and next wave without reminders', async () => {
+  it('models handoff, lead tick, named review, findings, fix, PASS and next wave in the controlled fixture', async () => {
     const probe = await harness({ changes: ['alpha'] })
     const host = probe.host
     const sibling = await probe.workspace.addWorktree('alpha')
@@ -1009,6 +1431,278 @@ describe('1.3 authorized lead return and delivery lifecycle', () => {
         prompt: [{ type: 'text', text: 'late worker' }],
       }),
     ).rejects.toMatchObject({ code: 'EXECUTION_STOPPED' })
+  })
+
+  it('restores authorized goal-less and goal requests through the production manager and delivers the lead tick action', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = workspace.home
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+    })
+    const auth = HostAuth.fromKey('c'.repeat(64))
+    const config = { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 } as const
+    for (const variant of [
+      { name: 'goal-less', goalEpoch: undefined },
+      { name: 'goal', goalEpoch: 'goal-alpha:e1' },
+    ] as const) {
+      const rootSessionId = `session-${variant.name}`
+      const manager = createContinuousExecutionManager({
+        config,
+        resolver: managerResolver(),
+        auth: async () => auth,
+      })
+      cleanups.push(async () => {
+        await manager.dispose()
+      })
+      const intake = await manager.recordOwnerEvent({
+        eventId: `event-${variant.name}`,
+        sourceKind: 'direct_owner_event',
+        rootSessionId,
+        originTurn: 1,
+        workspaceId: workspace.repo,
+        repositoryId: workspace.repo,
+        text: 'Implement alpha',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        completion: 'implement',
+        parallel: true,
+        ...(variant.goalEpoch === undefined ? {} : { goalEpoch: variant.goalEpoch }),
+      })
+      expect(intake.status, variant.name).toBe('authorized')
+      if (intake.status !== 'authorized') throw new Error(intake.status)
+      expect(intake.authorization.goalEpoch).toBe(variant.goalEpoch)
+      const coordination = await executionCoordinationPaths(workspace.repo)
+      const stored = JSON.parse(
+        await readFile(join(coordination.directory, 'workflows-state.json'), 'utf8'),
+      ) as { readonly state: ExecutionRegistryState; readonly signature?: string }
+      expect(auth.verify('workflows/execution-state/v1', stored.state, stored.signature)).toBe(true)
+      const restored = createContinuousExecutionManager({
+        config,
+        resolver: managerResolver(),
+        auth: async () => auth,
+      })
+      cleanups.push(async () => {
+        await restored.dispose()
+      })
+      const status = await restored.status(
+        { sessionId: rootSessionId, workspace: workspace.repo, repositoryId: workspace.repo },
+        { executionId: intake.executionId },
+      )
+      expect(status.ok, variant.name).toBe(true)
+      const pendingObligation: RecoveryLeadObligation = {
+        obligationId: `lead-tick-${variant.name}`,
+        executionId: intake.executionId,
+        kind: 'task_tick',
+        state: 'pending',
+      }
+      const authorization = {
+        valid: true,
+        authorizationId: intake.authorization.authorizationId,
+        rootSessionId,
+        repositoryId: workspace.repo,
+        workspaceId: workspace.repo,
+        scopeRevision: intake.authorization.scopeRevision,
+        generation: intake.authorization.generation,
+        completion: intake.authorization.completion,
+        parallel: intake.authorization.parallel,
+      }
+      const parent: ParentObservation = {
+        rootSessionId,
+        state: 'idle',
+        identityVerified: true,
+        continuationAllowed: true,
+      }
+      const recovered = recoverExecution({
+        registry: stored.state,
+        executionId: intake.executionId,
+        now: 1_000,
+        authorization,
+        runtime: [],
+        worktrees: {},
+        parent,
+        leadObligations: [pendingObligation],
+      })
+      const leadActions = recovered.report.actions.filter((action) => action.kind === 'lead')
+      expect(leadActions).toEqual([
+        {
+          kind: 'lead',
+          executionId: intake.executionId,
+          obligationId: pendingObligation.obligationId,
+          mode: 'deliver',
+          rootSessionId,
+          generation: intake.authorization.generation,
+        },
+      ])
+      const action = leadActions[0]
+      if (action === undefined || action.kind !== 'lead') throw new Error('lead action missing')
+      const sibling = await workspace.addWorktree(`lead-return-${variant.name}`)
+      const baseHead = workspace.git('rev-parse', 'HEAD')
+      const implementationRevision = await commitFile(
+        { workspace },
+        sibling.root,
+        'src/core.ts',
+        'export const core = 1\n',
+        `feat(alpha): implement ${variant.name}`,
+      )
+      const taskId = taskIdOf('Add the core module')
+      const report: WorkerHandoffReport = {
+        laneId: 'alpha#1',
+        planKey: 'alpha#1',
+        change: 'alpha',
+        owner: `worker-${variant.name}`,
+        worktree: sibling.root,
+        branch: sibling.branch,
+        baseRevision: baseHead,
+        implementationRevision,
+        completedTaskIds: [taskId],
+        changedPaths: ['src/core.ts'],
+        checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+        relinquished: true,
+      }
+      const handoff = await beginSiblingHandoff({
+        workspace: workspace.repo,
+        report,
+        leadSessionId: action.rootSessionId,
+      })
+      expect(handoff.ok, variant.name).toBe(true)
+      if (!handoff.ok) throw new Error(handoff.reason)
+      const tick = await applyLeadTick({
+        workspace: workspace.repo,
+        handoffId: handoff.handoff.handoffId,
+        leadSessionId: action.rootSessionId,
+        taskIds: [taskId],
+      })
+      expect(tick.ok, variant.name).toBe(true)
+      if (!tick.ok) throw new Error(tick.reason)
+      expect(
+        await readFile(join(sibling.root, 'openspec', 'changes', 'alpha', 'tasks.md'), 'utf8'),
+      ).toContain('- [x] 1.1 Add the core module')
+      const released = await releaseSiblingHandoff({
+        workspace: workspace.repo,
+        handoffId: handoff.handoff.handoffId,
+        leadSessionId: action.rootSessionId,
+      })
+      expect(released.ok, variant.name).toBe(true)
+    }
+    const workspaceState = JSON.parse(
+      await readFile(
+        join((await executionCoordinationPaths(workspace.repo)).directory, 'workflows-state.json'),
+        'utf8',
+      ),
+    ) as { readonly state: ExecutionRegistryState }
+    const executionId = Object.keys(workspaceState.state.executions)[0]
+    if (executionId === undefined) throw new Error('missing persisted execution')
+    const summary = workspaceState.state.executions[executionId] as ExecutionSummary
+    const authorization = {
+      valid: true,
+      authorizationId: summary.authorizationId,
+      rootSessionId: summary.rootSessionId,
+      repositoryId: workspace.repo,
+      workspaceId: workspace.repo,
+      scopeRevision: summary.scopeRevision,
+      generation: summary.generation,
+      completion: summary.completion,
+      parallel: summary.parallel,
+    }
+    const obligation: RecoveryLeadObligation = {
+      obligationId: 'lead-blocked',
+      executionId,
+      kind: 'task_tick',
+      state: 'pending',
+    }
+    const blocked = [
+      {
+        label: 'missing parent',
+        input: {
+          registry: workspaceState.state,
+          executionId,
+          now: 1_000,
+          authorization,
+          runtime: [],
+          worktrees: {},
+          leadObligations: [obligation],
+        },
+        code: 'parent_unavailable',
+      },
+      {
+        label: 'denied continuation',
+        input: {
+          registry: workspaceState.state,
+          executionId,
+          now: 1_000,
+          authorization,
+          runtime: [],
+          worktrees: {},
+          parent: {
+            rootSessionId: summary.rootSessionId,
+            state: 'idle' as const,
+            identityVerified: true,
+            continuationAllowed: false,
+            continuationReason: 'goal continuation denied',
+          },
+          leadObligations: [obligation],
+        },
+        code: 'continuation_withheld',
+      },
+      {
+        label: 'exhausted budget',
+        input: {
+          registry: workspaceState.state,
+          executionId,
+          now: 1_000,
+          authorization,
+          runtime: [],
+          worktrees: {},
+          parent: {
+            rootSessionId: summary.rootSessionId,
+            state: 'idle' as const,
+            identityVerified: true,
+            continuationAllowed: true,
+          },
+          leadObligations: [{ ...obligation, attempts: 3, maxAttempts: 3 }],
+        },
+        code: 'lead_retry_budget_exhausted',
+      },
+    ]
+    for (const testCase of blocked) {
+      const result = recoverExecution(testCase.input)
+      expect(
+        result.report.actions.filter((entry) => entry.kind === 'lead'),
+        testCase.label,
+      ).toEqual([])
+      expect(
+        result.report.blockers.map((entry) => entry.code),
+        testCase.label,
+      ).toContain(testCase.code)
+      expect(result.report.obligations[0]?.driven, testCase.label).toBe(false)
+    }
+    const stopped = recoverExecution({
+      registry: {
+        ...workspaceState.state,
+        stopped: { [executionId]: { generation: 1, at: 2_000 } },
+      },
+      executionId,
+      now: 2_000,
+      authorization,
+      runtime: [],
+      worktrees: {},
+      parent: {
+        rootSessionId: summary.rootSessionId,
+        state: 'idle',
+        identityVerified: true,
+        continuationAllowed: true,
+      },
+      leadObligations: [obligation],
+    })
+    expect(stopped.report.executionState).toBe('stopped')
+    expect(stopped.report.actions.filter((entry) => entry.kind === 'lead')).toEqual([])
+    expect(stopped.report.obligations[0]).toMatchObject({
+      obligationId: obligation.obligationId,
+      driven: false,
+      reason: 'execution_stopped',
+    })
   })
 })
 
@@ -1441,8 +2135,12 @@ describe('1.4 capacity, reuse, replacement, names, tags and lost delivery', () =
     ).toBeUndefined()
     expect(workerStartTag('subagent', true, { prompt: planTag })).toBeUndefined()
     expect(workerStartTag('edit', true, { description: planTag })).toBeUndefined()
-    expect(resolvedBindingTag('checkpoint-9-deadbeef', { id: 'alpha#1' })).toBe('lane-tag: alpha#1')
-    expect(resolvedBindingTag('checkpoint-9-deadbeef', { id: 'docs' })).toBe(adHocTag)
+    expect(assignmentTagFor({ laneId: 'alpha#1', checkpointId: 'checkpoint-9-deadbeef' }).tag).toBe(
+      'lane-tag: alpha#1',
+    )
+    expect(assignmentTagFor({ laneId: 'docs', checkpointId: 'checkpoint-9-deadbeef' }).tag).toBe(
+      adHocTag,
+    )
 
     const tagged = await runtime.startActivation({
       provider: 'spawn',
@@ -1463,6 +2161,312 @@ describe('1.4 capacity, reuse, replacement, names, tags and lost delivery', () =
     ).toHaveLength(0)
     expect(runtime.isResident(tagged.childId)).toBe(true)
     await tagged.dispose()
+  })
+
+  it('measures production capacity limits and refills through the scheduler with actual controlled-provider starts', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const runtime = new ControlledRuntime({ maxActiveSubagents: 8 })
+    runtime.registerProvider({ name: 'spawn', continuable: true })
+    const lead = runtime.createRoot({
+      id: 'session-capacity',
+      cwd: workspace.repo,
+      status: 'busy',
+    })
+    const occupant = (
+      occupantId: string,
+      role: 'writing' | 'assessment' | 'review',
+    ): RuntimeOccupant => ({
+      occupantId,
+      treeId: lead.id,
+      role,
+      kind: 'local',
+      phase: 'resident',
+    })
+    const writers = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'].map((id) => occupant(id, 'writing'))
+    const stateForCapacity = buildExecutionState({
+      workspace,
+      rootSessionId: lead.id,
+      executionId: 'exec-capacity',
+      lanes: [],
+      maxWriteLanes: 8,
+    })
+    const sixWriters = computeSchedulingCapacity(stateForCapacity, {
+      runtime: [{ treeId: lead.id, limit: 8, occupants: writers }],
+    })
+    expect(sixWriters.trees[lead.id]).toMatchObject({
+      limit: 8,
+      occupied: 6,
+      assessmentReserved: 1,
+      reviewReserved: 1,
+      newSlots: 0,
+    })
+    expect(runtimeSlotsForRole(sixWriters.trees[lead.id] as never, 'writing')).toBe(0)
+    expect(runtimeSlotsForRole(sixWriters.trees[lead.id] as never, 'assessment')).toBe(1)
+    const fullTree = computeSchedulingCapacity(stateForCapacity, {
+      runtime: [
+        {
+          treeId: lead.id,
+          limit: 8,
+          occupants: [
+            ...writers,
+            occupant('assessment', 'assessment'),
+            occupant('review', 'review'),
+          ],
+        },
+      ],
+    })
+    expect(fullTree.trees[lead.id]).toMatchObject({ limit: 8, occupied: 8, newSlots: 0 })
+    expect(runtimeSlotsForRole(fullTree.trees[lead.id] as never, 'review')).toBe(0)
+    const wideTree = computeSchedulingCapacity(stateForCapacity, {
+      runtime: [{ treeId: lead.id, limit: 12, occupants: writers }],
+    })
+    expect(wideTree.trees[lead.id]).toMatchObject({ limit: 12, occupied: 6, newSlots: 4 })
+    expect(runtimeSlotsForRole(wideTree.trees[lead.id] as never, 'writing')).toBe(4)
+
+    const siblings: Array<{
+      readonly root: string
+      readonly branch: string
+      readonly base: string
+    }> = []
+    for (const suffix of ['1', '2', '3']) {
+      siblings.push(await workspace.addWorktree(`capacity-${suffix}`))
+    }
+    const executionId = 'exec-capacity-run'
+    const lanes = siblings.map((sibling, index) =>
+      productionLane(`alpha#${String(index + 1)}`, executionId, sibling.root),
+    )
+    const state = buildExecutionState({
+      workspace,
+      rootSessionId: lead.id,
+      executionId,
+      lanes,
+      maxWriteLanes: 2,
+    })
+    const submissions: AssignmentSubmission[] = []
+    const activations = new Map<string, ControlledActivation>()
+    const scheduler = new ExecutionScheduler({
+      clock: new ManualSchedulerClock(1_000),
+      state,
+      observe: () => ({
+        runtime: [{ treeId: lead.id, limit: 8, occupants: [] }],
+        repositoryWritingLimit: 2,
+      }),
+      submit: async (submission) => {
+        submissions.push(submission)
+        const activation = await runtime.startActivation({
+          provider: 'spawn',
+          parent: lead,
+          name: `capacity-${String(submissions.length)}`,
+          cwd: submission.root,
+          description: submission.tag,
+          delivery: 'caller',
+          prompt: [{ type: 'text', text: submission.prompt }],
+        })
+        activations.set(submission.attempt.assignmentId, activation)
+        return {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId: activation.childId,
+          accepted: true,
+          runId: activation.runId,
+          messageId: activation.messageId,
+        }
+      },
+    })
+    await scheduler.reconcile()
+    expect(submissions).toHaveLength(2)
+    expect(runtime.occupancy(lead)).toBe(2)
+    expect(runtime.starts).toHaveLength(2)
+    const wait = Object.values(scheduler.snapshot().waits)[0]
+    expect(wait).toMatchObject({
+      laneId: 'alpha#3',
+      requiredResource: 'writing',
+      effectiveLimit: 2,
+    })
+    expect(
+      Object.values(scheduler.snapshot().assignments).every(
+        (attempt) => attempt.attemptState === 'submitted' || attempt.attemptState === 'accepted',
+      ),
+    ).toBe(true)
+    for (const submission of submissions) {
+      const activation = activations.get(submission.attempt.assignmentId)
+      if (activation === undefined) throw new Error('activation missing')
+      await scheduler.observe([
+        {
+          childId: activation.childId,
+          runId: activation.runId,
+          parentSessionId: lead.id,
+          cwd: submission.root,
+          accepted: true,
+        },
+      ])
+    }
+    expect(
+      Object.values(scheduler.snapshot().assignments).filter(
+        (attempt) => attempt.attemptState === 'confirmed',
+      ),
+    ).toHaveLength(2)
+    const first = submissions[0] as AssignmentSubmission
+    const firstActivation = activations.get(first.attempt.assignmentId)
+    if (firstActivation === undefined) throw new Error('first activation missing')
+    runtime.settleChild(firstActivation.childId, {
+      stopReason: 'completed',
+      text: 'release slot',
+    })
+    await firstActivation.result
+    await scheduler.observe([
+      {
+        childId: firstActivation.childId,
+        runId: firstActivation.runId,
+        parentSessionId: lead.id,
+        cwd: first.root,
+        exited: true,
+      },
+    ])
+    expect(submissions).toHaveLength(3)
+    expect(submissions[2]?.laneId).toBe('alpha#3')
+    expect(runtime.occupancy(lead)).toBe(2)
+    expect(runtime.starts).toHaveLength(3)
+    expect(runtime.peakOccupancyByRoot.get(lead.id)).toBe(2)
+    for (const activation of activations.values()) await activation.dispose()
+    expect(runtime.occupancy(lead)).toBe(0)
+    scheduler.dispose()
+
+    const transients = new ControlledRuntime({ maxActiveSubagents: 8 })
+    transients.registerProvider({ name: 'spawn', continuable: true, transientStartFailures: 1 })
+    const transientLead = transients.createRoot({
+      id: 'session-transient',
+      cwd: workspace.repo,
+      status: 'between-turns',
+    })
+    const transientClock = new ManualSchedulerClock(1_000)
+    const transientSibling = await workspace.addWorktree('transient-capacity')
+    const transientSubmissions: AssignmentSubmission[] = []
+    const transientScheduler = new ExecutionScheduler({
+      clock: transientClock,
+      state: buildExecutionState({
+        workspace,
+        rootSessionId: transientLead.id,
+        executionId: 'exec-transient',
+        lanes: [productionLane('alpha#1', 'exec-transient', transientSibling.root)],
+      }),
+      observe: () => ({ runtime: [{ treeId: transientLead.id, limit: 8, occupants: [] }] }),
+      submit: async (submission) => {
+        transientSubmissions.push(submission)
+        const activation = await transients.startActivation({
+          provider: 'spawn',
+          parent: transientLead,
+          name: `transient-${String(transientSubmissions.length)}`,
+          cwd: submission.root,
+          description: submission.tag,
+          delivery: 'caller',
+          prompt: [{ type: 'text', text: submission.prompt }],
+        })
+        return {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId: activation.childId,
+          accepted: true,
+          runId: activation.runId,
+          messageId: activation.messageId,
+        }
+      },
+    })
+    await transientScheduler.reconcile()
+    for (let index = 0; index < 10; index += 1) await Promise.resolve()
+    await transientScheduler.flush()
+    expect(transientSubmissions).toHaveLength(1)
+    expect(transients.occupancy(transientLead)).toBe(0)
+    expect(transients.starts).toHaveLength(0)
+    expect(Object.values(transientScheduler.snapshot().assignments)[0]?.attemptState).toBe('failed')
+    transientClock.advance(5_000)
+    await transientScheduler.reconcile()
+    expect(transientSubmissions).toHaveLength(2)
+    expect(transients.occupancy(transientLead)).toBe(1)
+    expect(transients.starts).toHaveLength(1)
+    transientScheduler.dispose()
+    await transients.drainDescendants([transientLead])
+
+    const residentRuntime = new ControlledRuntime({ maxActiveSubagents: 8 })
+    residentRuntime.registerProvider({ name: 'spawn', continuable: true })
+    const residentLead = residentRuntime.createRoot({
+      id: 'session-resident',
+      cwd: workspace.repo,
+      status: 'idle',
+    })
+    const residentSibling = await workspace.addWorktree('resident-capacity')
+    const residentActivation = await residentRuntime.startActivation({
+      provider: 'spawn',
+      parent: residentLead,
+      name: 'reusable-worker',
+      cwd: residentSibling.root,
+      delivery: 'caller',
+      prompt: [{ type: 'text', text: 'first resident assignment' }],
+    })
+    residentRuntime.settleChild(residentActivation.childId, {
+      stopReason: 'completed',
+      text: 'kept',
+      keepResident: true,
+    })
+    expect(residentRuntime.isResident(residentActivation.childId)).toBe(true)
+    expect(residentRuntime.occupancy(residentLead)).toBe(1)
+    const startsBeforeReuse = residentRuntime.starts.length
+    const residentSubmissions: AssignmentSubmission[] = []
+    const residentScheduler = new ExecutionScheduler({
+      clock: new ManualSchedulerClock(1_000),
+      state: buildExecutionState({
+        workspace,
+        rootSessionId: residentLead.id,
+        executionId: 'exec-resident',
+        lanes: [productionLane('alpha#1', 'exec-resident', residentSibling.root)],
+      }),
+      observe: () => ({
+        runtime: [{ treeId: residentLead.id, limit: 8, occupants: [] }],
+        workers: [
+          {
+            childId: residentActivation.childId,
+            runId: residentActivation.runId,
+            treeId: residentLead.id,
+            parentSessionId: residentLead.id,
+            cwd: residentSibling.root,
+            continuable: true,
+            resident: true,
+            available: true,
+            provider: 'spawn',
+            executionId: 'exec-resident',
+          },
+        ],
+      }),
+      submit: async (submission) => {
+        residentSubmissions.push(submission)
+        const childId = submission.childId ?? ''
+        const messageId = await residentRuntime.sendMessage(residentLead, childId, [
+          { type: 'text', text: submission.prompt },
+        ])
+        return {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId,
+          accepted: true,
+          runId: residentActivation.runId,
+          messageId,
+          deliveryId: messageId,
+        }
+      },
+    })
+    await residentScheduler.reconcile()
+    expect(residentSubmissions).toHaveLength(1)
+    expect(residentSubmissions[0]).toMatchObject({
+      kind: 'continuation',
+      childId: residentActivation.childId,
+    })
+    expect(residentRuntime.starts).toHaveLength(startsBeforeReuse)
+    expect(residentRuntime.occupancy(residentLead)).toBe(1)
+    expect(residentRuntime.isResident(residentActivation.childId)).toBe(true)
+    residentScheduler.dispose()
+    await residentRuntime.drainDescendants([residentLead])
+    expect(residentRuntime.occupancy(residentLead)).toBe(0)
   })
 })
 
@@ -1786,215 +2790,1070 @@ describe('1.5 reservations, races, handoff and assignment resolvers', () => {
     expect(reacquired.ok).toBe(true)
   })
 
-  it('resolves authenticated standalone assignments before and after checkpoints in both resolvers', () => {
-    const auth = HostAuth.fromKey('a'.repeat(64))
-    const forgedAuth = HostAuth.fromKey('b'.repeat(64))
-    const originTurn = 7
+  it('keeps exclusive ownership when the provider accepted a worker before the Host persisted confirmation', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const sibling = await workspace.addWorktree('accepted-crash')
     const rootSessionId = 'session-lead'
-    const checkpointId = probeCheckpointIdFor(rootSessionId, originTurn)
-    const binding: StandaloneAssignmentBinding = {
-      executionId: 'exec-1',
-      scopeRevision: 1,
-      rootSessionId,
-      originTurn,
-      checkpointId,
-      laneId: 'docs',
-      owner: 'worker-1',
-      scope: ['docs/'],
-      mode: 'write',
-      fingerprint: 'fp-docs',
-      assignmentId: 'assign-docs',
-      root: '../wt-docs',
-      generation: 1,
-      childId: 'child-docs',
-      runId: 'run-docs',
-      tag: `checkpoint-lane: ${checkpointId}/docs`,
-    }
-    const expectedFor = (value: StandaloneAssignmentBinding): AssignmentExpectedAuthority => ({
-      rootSessionId: value.rootSessionId,
-      generation: value.generation,
-      scopeRevision: value.scopeRevision,
-      owner: value.owner,
-      scope: value.scope,
-      mode: value.mode,
-      root: value.root,
-      fingerprint: value.fingerprint,
-      laneId: value.laneId,
-      childId: value.childId,
+    const runtime = new ControlledRuntime({ maxActiveSubagents: 8 })
+    runtime.registerProvider({ name: 'spawn', continuable: true })
+    const lead = runtime.createRoot({ id: rootSessionId, cwd: workspace.repo, status: 'busy' })
+    const reservation = await reserveLaneRoot(workspace.repo, {
+      root: sibling.root,
+      callId: 'call-accepted',
+      laneKey: 'alpha#1',
+      session: rootSessionId,
     })
-    const signed = signStandaloneBinding(binding, auth)
-    const live = {
-      'assign-docs': { childId: binding.childId, runId: binding.runId, root: binding.root },
-    }
-    const context = (
-      overrides: Partial<AssignmentResolverContext> = {},
-    ): AssignmentResolverContext => ({
-      auth,
-      expected: expectedFor(binding),
-      confirmedLive: live,
-      ...overrides,
+    expect(reservation.ok).toBe(true)
+    const activation = await runtime.startActivation({
+      provider: 'spawn',
+      parent: lead,
+      name: 'accepted-worker',
+      cwd: sibling.root,
+      description: 'lane-tag: alpha#1',
+      delivery: 'caller',
+      prompt: [{ type: 'text', text: 'work accepted before crash' }],
     })
-    const pre = resolveAssignmentBinding(signed, context())
-    expect(pre.workflows).toEqual({ accepted: true })
-    expect(pre.goalContinuity).toEqual({ accepted: true })
-
-    const afterOverflow = resolveAssignmentBinding(
-      signed,
-      context({ checkpoint: { checkpointId, lanes: [] } }),
-    )
-    expect(afterOverflow.workflows.accepted).toBe(true)
-    expect(afterOverflow.goalContinuity.accepted).toBe(true)
-    const matchingCheckpoint = resolveAssignmentBinding(
-      signed,
-      context({
-        checkpoint: {
-          checkpointId,
-          lanes: [
-            {
-              id: 'docs',
-              owner: 'worker-1',
-              scope: ['docs/'],
-              mode: 'write',
-              root: '../wt-docs',
-              fingerprint: 'fp-docs',
-            },
-          ],
-        },
-      }),
-    )
-    expect(matchingCheckpoint.workflows.accepted).toBe(true)
-    expect(matchingCheckpoint.goalContinuity.accepted).toBe(true)
-    const contradicting = resolveAssignmentBinding(
-      signed,
-      context({
-        checkpoint: {
-          checkpointId,
-          lanes: [{ id: 'docs', owner: 'another-owner', scope: ['docs/'], mode: 'write' }],
-        },
-      }),
-    )
-    expect(contradicting.workflows).toEqual({ accepted: false, reason: 'CHECKPOINT_CONTRADICTION' })
-    expect(contradicting.goalContinuity).toEqual({
-      accepted: false,
-      reason: 'CHECKPOINT_CONTRADICTION',
+    expect(runtime.isResident(activation.childId)).toBe(true)
+    expect(runtime.occupancy(lead)).toBe(1)
+    const restarted = ControlledRuntime.fromSnapshot(runtime.restartSnapshot())
+    expect(restarted.occupancy(rootSessionId)).toBe(0)
+    const lane = productionLane('alpha#1', 'exec-crash', sibling.root, {
+      state: 'starting',
+      taskCoverage: ['1.1'],
     })
-
-    const forged = signStandaloneBinding(binding, forgedAuth)
-    expect(resolveAssignmentBinding(forged, context()).workflows).toEqual({
-      accepted: false,
-      reason: 'FORGED_ASSIGNMENT_BINDING',
-    })
-    expect(resolveAssignmentBinding(forged, context()).goalContinuity).toEqual({
-      accepted: false,
-      reason: 'FORGED_ASSIGNMENT_BINDING',
-    })
-    expect(resolveAssignmentBinding(undefined, context()).workflows).toEqual({
-      accepted: false,
-      reason: 'NO_ASSIGNMENT_BINDING',
-    })
-
-    const staleBinding: StandaloneAssignmentBinding = { ...binding, owner: 'worker-2' }
-    expect(
-      resolveAssignmentBinding(signStandaloneBinding(staleBinding, auth), context()).workflows,
-    ).toEqual({ accepted: false, reason: 'ASSIGNMENT_STALE' })
-    for (const change of [
-      { scope: ['src/'] },
-      { mode: 'read' as const },
-      { root: '../wt-other' },
-      { fingerprint: 'fp-changed' },
-      { laneId: 'other' },
-      { childId: 'child-other' },
-      { generation: 2 },
-      { scopeRevision: 2 },
-    ]) {
-      const changed: StandaloneAssignmentBinding = { ...binding, ...change }
-      expect(
-        resolveAssignmentBinding(signStandaloneBinding(changed, auth), context()).workflows,
-      ).toEqual({ accepted: false, reason: 'ASSIGNMENT_STALE' })
-    }
-    expect(resolveAssignmentBinding(signed, context({ confirmedLive: {} })).workflows).toEqual({
-      accepted: false,
-      reason: 'UNCONFIRMED_OR_EXITED_CHILD',
-    })
-    expect(
-      resolveAssignmentBinding(
-        signed,
-        context({
-          confirmedLive: {
-            'assign-docs': { childId: 'child-docs', runId: 'run-other', root: '../wt-docs' },
-          },
-        }),
-      ).workflows,
-    ).toEqual({ accepted: false, reason: 'UNCONFIRMED_OR_EXITED_CHILD' })
-    expect(
-      resolveAssignmentBinding(signed, context({ consumedAssignments: new Set(['assign-docs']) }))
-        .workflows,
-    ).toEqual({ accepted: false, reason: 'REPLAYED_ASSIGNMENT' })
-    const badTag: StandaloneAssignmentBinding = {
-      ...binding,
-      tag: `checkpoint-lane: ${checkpointId}/docs checkpoint-lane: ${checkpointId}/docs`,
-    }
-    expect(
-      resolveAssignmentBinding(signStandaloneBinding(badTag, auth), context()).workflows,
-    ).toEqual({ accepted: false, reason: 'TAG_MISMATCH' })
-    const wrongTag: StandaloneAssignmentBinding = {
-      ...binding,
-      tag: `checkpoint-lane: ${checkpointId}/other`,
-    }
-    expect(
-      resolveAssignmentBinding(signStandaloneBinding(wrongTag, auth), context()).goalContinuity,
-    ).toEqual({ accepted: false, reason: 'TAG_MISMATCH' })
-    const wrongCheckpoint: StandaloneAssignmentBinding = {
-      ...binding,
-      checkpointId: 'checkpoint-7-00000000',
-    }
-    expect(
-      resolveAssignmentBinding(signStandaloneBinding(wrongCheckpoint, auth), context()).workflows,
-    ).toEqual({ accepted: false, reason: 'CHECKPOINT_ID_MISMATCH' })
-
-    const childA: StandaloneAssignmentBinding = {
-      ...binding,
-      laneId: 'alpha#1-c1',
-      parentPlanKey: 'alpha#1',
-      partitionRevision: 1,
+    const attempt: AssignmentAttempt = {
+      assignmentId: 'assignment-crash',
+      executionId: 'exec-crash',
+      laneId: 'alpha#1',
+      kind: 'activation',
+      attemptState: 'submitted',
+      parentSessionId: rootSessionId,
+      fingerprint: lane.fingerprint,
       tag: 'lane-tag: alpha#1',
-      childId: 'child-a',
-      runId: 'run-a',
-      assignmentId: 'assign-a',
-      fingerprint: 'fp-a',
+      generation: 1,
+      startedAt: 100,
     }
-    const childB: StandaloneAssignmentBinding = {
-      ...childA,
-      laneId: 'alpha#1-c2',
-      childId: 'child-b',
-      runId: 'run-b',
-      assignmentId: 'assign-b',
-      fingerprint: 'fp-b',
-    }
-    const bothLive = {
-      'assign-a': { childId: 'child-a', runId: 'run-a', root: childA.root },
-      'assign-b': { childId: 'child-b', runId: 'run-b', root: childB.root },
-    }
-    const contextA = context({
-      expected: expectedFor(childA),
-      confirmedLive: bothLive,
-      checkpoint: { checkpointId, lanes: [] },
+    const state = buildExecutionState({
+      workspace,
+      rootSessionId,
+      executionId: 'exec-crash',
+      lanes: [lane],
+      assignments: [attempt],
     })
-    expect(resolveAssignmentBinding(signStandaloneBinding(childA, auth), contextA)).toMatchObject({
-      workflows: { accepted: true },
-      goalContinuity: { accepted: true },
+    const head = await commitFile(
+      { workspace },
+      sibling.root,
+      'src/core.ts',
+      'export const core = 1\n',
+      'feat(alpha): accepted work',
+    )
+    const worktree: WorktreeObservation = {
+      root: sibling.root,
+      status: 'verified',
+      branch: sibling.branch,
+      head,
+      baseRevision: sibling.base,
+      dirtyPaths: [],
+    }
+    const authorization = {
+      valid: true,
+      authorizationId: 'auth-exec-crash',
+      rootSessionId,
+      repositoryId: workspace.repo,
+      workspaceId: workspace.repo,
+      scopeRevision: 1,
+      generation: 1,
+      completion: 'implement' as const,
+      parallel: true,
+    }
+    const observation: RuntimeChildObservation = {
+      childId: activation.childId,
+      parentSessionId: rootSessionId,
+      runId: activation.runId,
+      status: 'running',
+      root: sibling.root,
+      assignmentId: attempt.assignmentId,
+      tag: attempt.tag,
+      fingerprint: lane.fingerprint,
+      accepted: true,
+      acceptedAt: 120,
+      startedAt: 110,
+    }
+    const parent: ParentObservation = {
+      rootSessionId,
+      state: 'idle',
+      identityVerified: true,
+      continuationAllowed: true,
+    }
+    const uncertain = recoverExecution({
+      registry: state,
+      executionId: 'exec-crash',
+      now: 1_000,
+      authorization,
+      runtime: [],
+      worktrees: { [sibling.root]: worktree },
+      parent,
+    })
+    expect(uncertain.report.assignments[0]).toMatchObject({
+      status: 'uncertain',
+      released: false,
     })
     expect(
-      resolveAssignmentBinding(signStandaloneBinding(childB, auth), contextA).workflows,
-    ).toEqual({ accepted: false, reason: 'ASSIGNMENT_STALE' })
-    const contextB = context({
-      expected: expectedFor(childB),
-      confirmedLive: bothLive,
-      checkpoint: { checkpointId, lanes: [] },
+      uncertain.report.actions.filter(
+        (action) =>
+          action.kind === 'replace_worker' ||
+          action.kind === 'resume_worker' ||
+          action.kind === 'lead',
+      ),
+    ).toEqual([])
+    expect(uncertain.registry.assignments[attempt.assignmentId]?.attemptState).toBe('submitted')
+    const blocked = await reserveLaneRoot(workspace.repo, {
+      root: sibling.root,
+      callId: 'call-competitor',
+      laneKey: 'alpha#1',
+      session: 'session-other',
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.reason).toContain('pending')
+    const confirmed = recoverExecution({
+      registry: state,
+      executionId: 'exec-crash',
+      now: 1_000,
+      authorization,
+      runtime: [observation],
+      worktrees: { [sibling.root]: worktree },
+      parent,
+    })
+    expect(confirmed.registry.assignments[attempt.assignmentId]).toMatchObject({
+      attemptState: 'confirmed',
+      childId: activation.childId,
+      runId: activation.runId,
+    })
+    expect(confirmed.report.assignments[0]).toMatchObject({
+      status: 'live',
+      released: false,
     })
     expect(
-      resolveAssignmentBinding(signStandaloneBinding(childB, auth), contextB).goalContinuity,
-    ).toEqual({ accepted: true })
+      confirmed.report.actions.filter(
+        (action) => action.kind === 'replace_worker' || action.kind === 'resume_worker',
+      ),
+    ).toEqual([])
+    expect(confirmed.report.lanes[0]?.state).toBe('running')
+    const stillBlocked = await reserveLaneRoot(workspace.repo, {
+      root: sibling.root,
+      callId: 'call-competitor-2',
+      laneKey: 'alpha#1',
+      session: 'session-other',
+    })
+    expect(stillBlocked.ok).toBe(false)
+    await markLaneRootLive(workspace.repo, 'call-accepted', activation.childId, rootSessionId)
+    await releaseLaneRoot(workspace.repo, 'call-accepted', rootSessionId)
+    const reacquired = await reserveLaneRoot(workspace.repo, {
+      root: sibling.root,
+      callId: 'call-after-release',
+      laneKey: 'alpha#1',
+      session: 'session-other',
+    })
+    expect(reacquired.ok).toBe(true)
+    await activation.dispose()
+  })
+
+  it('derives the reviewer checkout through production handoff and tick modules and routes findings through a verified correction round', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const leadSessionId = 'session-lead'
+    const sibling = await workspace.addWorktree('alpha-review')
+    const baseHead = workspace.git('rev-parse', 'HEAD')
+    const implementationRevision = await commitFile(
+      { workspace },
+      sibling.root,
+      'src/core.ts',
+      'export const core = 1\n',
+      'feat(alpha): implement core',
+    )
+    const taskId = taskIdOf('Add the core module')
+    const definition = taskReviewDefinition()
+    const report: WorkerHandoffReport = {
+      laneId: 'alpha#1',
+      planKey: 'alpha#1',
+      change: 'alpha',
+      owner: 'worker-review',
+      worktree: sibling.root,
+      branch: sibling.branch,
+      baseRevision: baseHead,
+      implementationRevision,
+      completedTaskIds: [taskId],
+      changedPaths: ['src/core.ts'],
+      checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+      relinquished: true,
+    }
+    const liveDenied = await beginSiblingHandoff({
+      workspace: workspace.repo,
+      report,
+      leadSessionId,
+      liveOwners: [{ root: sibling.root, owner: report.owner }],
+    })
+    expect(liveDenied).toMatchObject({ ok: false, code: 'live_owner' })
+    const handoff = await beginSiblingHandoff({
+      workspace: workspace.repo,
+      report,
+      leadSessionId,
+    })
+    expect(handoff.ok).toBe(true)
+    if (!handoff.ok) throw new Error(handoff.reason)
+    const unticked = await resolveHandoffReviewUnit({
+      workspace: workspace.repo,
+      handoffIds: [handoff.handoff.handoffId],
+      leadSessionId,
+      definition,
+      change: 'alpha',
+    })
+    expect(unticked).toMatchObject({ ok: false, code: 'missing_local_tick' })
+    const tick = await applyLeadTick({
+      workspace: workspace.repo,
+      handoffId: handoff.handoff.handoffId,
+      leadSessionId,
+      taskIds: [taskId],
+    })
+    expect(tick.ok).toBe(true)
+    if (!tick.ok) throw new Error(tick.reason)
+    const unit = await resolveHandoffReviewUnit({
+      workspace: workspace.repo,
+      handoffIds: [handoff.handoff.handoffId],
+      leadSessionId,
+      definition,
+      change: 'alpha',
+    })
+    expect(unit.ok).toBe(true)
+    if (!unit.ok) throw new Error(unit.reason)
+    const reviewWorkspace = unit.unit.reviewWorkspace
+    expect(reviewWorkspace).toBe(await realpath(sibling.root))
+    expect(workspace.gitIn(reviewWorkspace, 'rev-parse', 'HEAD')).toBe(tick.revision)
+    expect(unit.unit.covered).toEqual([taskId])
+    expect(unit.unit.unitKey).toBe(`section:${sectionRecordId('1')}`)
+    expect(unit.unit.selector).toBe(sectionSelector('1'))
+    expect(unit.unit.tickRevisions).toEqual([tick.revision])
+    expect(unit.unit.command).toContain('definitionId: "task-review", change: "alpha"')
+    const markdown = await readFile(
+      join(reviewWorkspace, 'openspec', 'changes', 'alpha', 'tasks.md'),
+      'utf8',
+    )
+    const section = resolveTaskSection(markdown, '1', 'alpha')
+    const reviewSection = {
+      key: section.key,
+      title: section.title,
+      headingOrdinal: section.headingOrdinal,
+      recordId: sectionRecordId(section.key),
+      covered: section.covered.map((entry) => ({
+        id: entry.id,
+        number: entry.number,
+        text: entry.text,
+      })),
+      unchecked: section.unchecked.map((entry) => ({
+        id: entry.id,
+        number: entry.number,
+        text: entry.text,
+      })),
+    }
+    const specDigest = (await currentSpecDigest(reviewWorkspace, 'alpha')) as string
+    const changeDir = {
+      dir: join(reviewWorkspace, 'openspec', 'changes', 'alpha'),
+    }
+    const reviewedTree = await reviewInputTree(
+      reviewWorkspace,
+      changeDir,
+      defaultGit,
+      AbortSignal.timeout(60_000),
+    )
+    const record: ReviewRecord = {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'alpha',
+      phase: 'task',
+      scope: 'task',
+      taskId: reviewSection.recordId,
+      section: section.key,
+      sectionTitle: section.title,
+      taskIds: section.covered.map((entry) => entry.id),
+      reviewedTasks: section.covered.map((entry) => ({
+        id: entry.id,
+        number: entry.number,
+        text: entry.text,
+      })),
+      uncheckedTaskIds: section.unchecked.map((entry) => entry.id),
+      headingOrdinal: section.headingOrdinal,
+      workspace: workspace.repo,
+      reviewedWorktree: reviewWorkspace,
+      reviewedTree,
+      reviewedRevision: tick.revision,
+      digest: sectionReviewDigest(reviewSection, specDigest, reviewedTree),
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'other',
+          title: 'Fix core',
+          evidence: 'src/core.ts line 1',
+          fix: 'change the returned value',
+        },
+      ],
+      target: { provider: 'spawn' },
+      reviewer: 'codex',
+      session: leadSessionId,
+      runId: 'run-review-findings',
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    const written = await writeLocalReviewRecord(reviewWorkspace, record)
+    expect(written.ok).toBe(true)
+    const routed = await routeManagedFindings({
+      workspace: reviewWorkspace,
+      change: 'alpha',
+      definition,
+      record,
+      accountableOwner: leadSessionId,
+    })
+    expect(routed.ok).toBe(true)
+    if (!routed.ok) throw new Error(routed.reason)
+    await writeFile(join(reviewWorkspace, 'src', 'core.ts'), 'export const core = 2\n', 'utf8')
+    workspace.gitIn(reviewWorkspace, 'add', 'src/core.ts')
+    workspace.gitIn(reviewWorkspace, 'commit', '-m', 'fix(alpha): address findings')
+    const fixHead = workspace.gitIn(reviewWorkspace, 'rev-parse', 'HEAD')
+    expect(fixHead).not.toBe(tick.revision)
+    const proof: CorrectionHandoffProof = {
+      change: 'alpha',
+      unitKey: routed.route.unitKey,
+      settledRunId: record.runId as string,
+      findingsDigest: routed.route.findingsDigest,
+      worktree: reviewWorkspace,
+      branch: sibling.branch,
+      baseRevision: baseHead,
+      correctedRevision: fixHead,
+      changedPaths: ['src/core.ts'],
+      checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+      leadSessionId,
+      verifiedByLead: true,
+      workerExited: true,
+      writingOwnershipResolved: true,
+    }
+    const starts: ManagedReviewStartRequest[] = []
+    const started = await submitCodeOnlyCorrection({
+      workspace: reviewWorkspace,
+      change: 'alpha',
+      definition,
+      record,
+      handoff: proof,
+      leadSessionId,
+      start: async (request) => {
+        starts.push(request)
+        return { kind: 'started', runId: 'run-review-pass' }
+      },
+    })
+    expect(started.status).toBe('started')
+    if (started.status !== 'started') throw new Error(started.status)
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toMatchObject({
+      explicit: true,
+      definitionId: 'task-review',
+      change: 'alpha',
+      section: sectionSelector('1'),
+      unitKey: unit.unit.unitKey,
+      reviewWorkspace,
+    })
+    expect(starts[0]?.command).toContain('definitionId: "task-review", change: "alpha"')
+    expect(starts[0]?.digest).toMatch(/^[a-f0-9]{64}$/u)
+    const correctedTree = await reviewInputTree(
+      reviewWorkspace,
+      changeDir,
+      defaultGit,
+      AbortSignal.timeout(60_000),
+    )
+    const passRecord: ReviewRecord = {
+      ...record,
+      reviewedTree: correctedTree,
+      reviewedRevision: fixHead,
+      digest: started.correctedDigest,
+      verdict: 'PASS',
+      findings: [],
+      runId: 'run-review-pass',
+      time: '2026-01-01T00:01:00.000Z',
+    }
+    expect((await writeLocalReviewRecord(reviewWorkspace, passRecord)).ok).toBe(true)
+    const afterPassStarts: ManagedReviewStartRequest[] = []
+    const afterPass = await submitCodeOnlyCorrection({
+      workspace: reviewWorkspace,
+      change: 'alpha',
+      definition,
+      record,
+      handoff: proof,
+      leadSessionId,
+      start: async (request) => {
+        afterPassStarts.push(request)
+        return { kind: 'started' }
+      },
+    })
+    expect(afterPass).toMatchObject({ status: 'published', verdict: 'PASS' })
+    expect(afterPassStarts).toHaveLength(0)
+
+    const nextSibling = await workspace.addWorktree('alpha-next-wave')
+    const nextRuntime = new ControlledRuntime({ maxActiveSubagents: 8 })
+    nextRuntime.registerProvider({ name: 'spawn', continuable: true })
+    const nextLead = nextRuntime.createRoot({
+      id: 'session-next-wave',
+      cwd: workspace.repo,
+      status: 'busy',
+    })
+    const nextSubmissions: AssignmentSubmission[] = []
+    const nextScheduler = new ExecutionScheduler({
+      clock: new ManualSchedulerClock(1_000),
+      state: buildExecutionState({
+        workspace,
+        rootSessionId: nextLead.id,
+        executionId: 'exec-next-wave',
+        lanes: [productionLane('alpha#2', 'exec-next-wave', nextSibling.root)],
+      }),
+      observe: () => ({ runtime: [{ treeId: nextLead.id, limit: 8, occupants: [] }] }),
+      submit: async (submission) => {
+        nextSubmissions.push(submission)
+        const activation = await nextRuntime.startActivation({
+          provider: 'spawn',
+          parent: nextLead,
+          name: 'next-wave-worker',
+          cwd: submission.root,
+          description: submission.tag,
+          delivery: 'caller',
+          prompt: [{ type: 'text', text: submission.prompt }],
+        })
+        return {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId: activation.childId,
+          accepted: true,
+          runId: activation.runId,
+          messageId: activation.messageId,
+        }
+      },
+    })
+    await nextScheduler.reconcile()
+    expect(nextSubmissions).toHaveLength(1)
+    expect(nextSubmissions[0]).toMatchObject({
+      laneId: 'alpha#2',
+      root: nextSibling.root,
+      tag: 'lane-tag: alpha#2',
+    })
+    nextScheduler.dispose()
+    await nextRuntime.drainDescendants([nextLead])
+  })
+
+  it('resolves production scheduler bindings through the independent Workflows and goal-continuity handlers', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const rootSessionId = 'session-lead'
+    const siblingOne = await workspace.addWorktree('alpha-resolve-1')
+    const siblingTwo = await workspace.addWorktree('alpha-resolve-2')
+    const submitted: AssignmentSubmission[] = []
+    const acks = new Map<string, { readonly childId: string; readonly runId: string }>()
+    const makeScheduler = (state: ExecutionRegistryState, environment: SchedulerEnvironment) => {
+      const scheduler = new ExecutionScheduler({
+        clock: new ManualSchedulerClock(10_000),
+        state,
+        observe: () => environment,
+        submit: (submission) => {
+          submitted.push(submission)
+          const suffix = `${submission.laneId.replace(/[^a-z0-9-]/gu, '-')}-${String(submitted.length)}`
+          const ack = {
+            assignmentId: submission.attempt.assignmentId,
+            kind: submission.kind,
+            childId: `child-${suffix}`,
+            accepted: true,
+            runId: `run-${suffix}`,
+            messageId: `msg-${suffix}`,
+          }
+          acks.set(submission.attempt.assignmentId, ack)
+          return ack
+        },
+      })
+      return scheduler
+    }
+    const confirm = async (
+      scheduler: ExecutionScheduler,
+      submission: AssignmentSubmission,
+    ): Promise<void> => {
+      const ack = acks.get(submission.attempt.assignmentId)
+      if (ack === undefined) throw new Error('missing ack')
+      await scheduler.observe([
+        {
+          childId: ack.childId,
+          runId: ack.runId,
+          parentSessionId: rootSessionId,
+          cwd: submission.root,
+          accepted: true,
+        },
+      ])
+    }
+    const lanes = [
+      productionLane('alpha#1', 'exec-resolve', siblingOne.root),
+      productionLane('alpha#2', 'exec-resolve', siblingTwo.root),
+    ]
+    const state = buildExecutionState({
+      workspace,
+      rootSessionId,
+      lanes,
+      executionId: 'exec-resolve',
+      maxWriteLanes: 12,
+    })
+    const scheduler = makeScheduler(state, {
+      runtime: [{ treeId: rootSessionId, limit: 12, occupants: [] }],
+      repositoryWritingLimit: 12,
+    })
+    await scheduler.reconcile()
+    expect(submitted).toHaveLength(2)
+    for (const submission of submitted) await confirm(scheduler, submission)
+    const current = scheduler.snapshot()
+    const bindings = scheduler.bindingsSnapshot()
+    const first = submitted.find((entry) => entry.laneId === 'alpha#1')
+    const second = submitted.find((entry) => entry.laneId === 'alpha#2')
+    if (first === undefined || second === undefined) throw new Error('missing submissions')
+    const firstBinding = bindings.find((entry) => entry.assignmentId === first.attempt.assignmentId)
+    if (firstBinding === undefined) throw new Error('missing binding')
+    const args = { description: `${first.tag}. Take the verified lane.` }
+    const matching = {
+      owner: first.binding.owner,
+      fingerprint: first.binding.fingerprint,
+      mode: first.binding.mode,
+      scope: first.binding.scope,
+      root: first.binding.root,
+    }
+    const preWorkflows = resolveWorkflowsStartTarget({
+      args,
+      rootSessionId,
+      turn: 1,
+      state: current,
+      bindings,
+    })
+    const preGoal = resolveGoalContinuityStartTarget({
+      args,
+      rootSessionId,
+      turn: 1,
+      state: current,
+      bindings,
+    })
+    expect(preWorkflows?.managed.assignmentId).toBe(first.attempt.assignmentId)
+    expect(preWorkflows?.laneKey).toBe('alpha#1')
+    expect(preWorkflows?.planTag).toBe('alpha#1')
+    expect(preGoal?.managed.assignmentId).toBe(first.attempt.assignmentId)
+    expect(preGoal?.tag).toMatchObject({ kind: 'plan', change: 'alpha', n: 1 })
+    const afterWorkflows = resolveWorkflowsStartTarget({
+      args,
+      rootSessionId,
+      turn: 1,
+      state: current,
+      bindings,
+      checkpointId: firstBinding.checkpointId,
+      ordinaryLane: matching,
+    })
+    const afterGoal = resolveGoalContinuityStartTarget({
+      args,
+      rootSessionId,
+      turn: 1,
+      state: current,
+      bindings,
+      checkpointId: firstBinding.checkpointId,
+      ordinaryLane: matching,
+    })
+    expect(afterWorkflows?.managed.assignmentId).toBe(first.attempt.assignmentId)
+    expect(afterGoal?.managed.assignmentId).toBe(first.attempt.assignmentId)
+    for (const contradiction of [
+      { owner: 'other-owner' },
+      { fingerprint: 'other-fp' },
+      { mode: 'read' as const },
+      { scope: ['src/other.ts'] },
+      { root: '/work/wt-other' },
+    ]) {
+      expect(
+        resolveWorkflowsStartTarget({
+          args,
+          rootSessionId,
+          turn: 1,
+          state: current,
+          bindings,
+          checkpointId: firstBinding.checkpointId,
+          ordinaryLane: { ...matching, ...contradiction },
+        }),
+      ).toBeUndefined()
+      expect(
+        resolveGoalContinuityStartTarget({
+          args,
+          rootSessionId,
+          turn: 1,
+          state: current,
+          bindings,
+          checkpointId: firstBinding.checkpointId,
+          ordinaryLane: { ...matching, ...contradiction },
+        }),
+      ).toBeUndefined()
+    }
+    for (const query of [
+      { args, rootSessionId: 'other-root', turn: 1, state: current, bindings },
+      { args, rootSessionId, turn: 2, state: current, bindings },
+      {
+        args: { description: 'lane-tag: alpha#99. Forged lane claim.' },
+        rootSessionId,
+        turn: 1,
+        state: current,
+        bindings,
+      },
+      {
+        args: { description: `${first.tag} ${second.tag}. Duplicate tags.` },
+        rootSessionId,
+        turn: 1,
+        state: current,
+        bindings,
+      },
+    ]) {
+      expect(resolveWorkflowsStartTarget(query)).toBeUndefined()
+      expect(resolveGoalContinuityStartTarget(query)).toBeUndefined()
+    }
+    const staleSummary = current.executions['exec-resolve'] as ExecutionSummary
+    const staleState: ExecutionRegistryState = {
+      ...current,
+      executions: {
+        ...current.executions,
+        'exec-resolve': { ...staleSummary, generation: staleSummary.generation + 1 },
+      },
+    }
+    expect(
+      resolveWorkflowsStartTarget({
+        args,
+        rootSessionId,
+        turn: 1,
+        state: staleState,
+        bindings,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveGoalContinuityStartTarget({
+        args,
+        rootSessionId,
+        turn: 1,
+        state: staleState,
+        bindings,
+      }),
+    ).toBeUndefined()
+
+    // Overflow: the ninth lane is submitted after one verified exit and resolves
+    // from its own binding without an inline checkpoint record.
+    const overflowSubmitted: AssignmentSubmission[] = []
+    const overflowAcks = new Map<string, { readonly childId: string; readonly runId: string }>()
+    const overflowState = buildExecutionState({
+      workspace,
+      rootSessionId,
+      lanes: Array.from({ length: 9 }, (_, index) =>
+        productionLane(
+          `overflow-${String(index + 1)}`,
+          'exec-overflow',
+          `/work/wt-o${String(index + 1)}`,
+        ),
+      ),
+      executionId: 'exec-overflow',
+      maxWriteLanes: 8,
+    })
+    const overflowScheduler = new ExecutionScheduler({
+      clock: new ManualSchedulerClock(10_000),
+      state: overflowState,
+      observe: () => ({ runtime: [{ treeId: rootSessionId, limit: 12, occupants: [] }] }),
+      submit: (submission) => {
+        overflowSubmitted.push(submission)
+        const suffix = `${submission.laneId}-${String(overflowSubmitted.length)}`
+        const ack = {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId: `overflow-child-${suffix}`,
+          accepted: true,
+          runId: `overflow-run-${suffix}`,
+          messageId: `overflow-msg-${suffix}`,
+        }
+        overflowAcks.set(submission.attempt.assignmentId, ack)
+        return ack
+      },
+    })
+    await overflowScheduler.reconcile()
+    expect(overflowSubmitted).toHaveLength(8)
+    for (const submission of overflowSubmitted) {
+      const ack = overflowAcks.get(submission.attempt.assignmentId)
+      if (ack === undefined) throw new Error('missing overflow ack')
+      await overflowScheduler.observe([
+        {
+          childId: ack.childId,
+          runId: ack.runId,
+          parentSessionId: rootSessionId,
+          cwd: submission.root,
+          accepted: true,
+        },
+      ])
+    }
+    const firstOverflow = overflowSubmitted[0] as AssignmentSubmission
+    const firstOverflowAck = overflowAcks.get(firstOverflow.attempt.assignmentId)
+    if (firstOverflowAck === undefined) throw new Error('missing first overflow ack')
+    await overflowScheduler.observe([
+      {
+        childId: firstOverflowAck.childId,
+        runId: firstOverflowAck.runId,
+        parentSessionId: rootSessionId,
+        cwd: firstOverflow.root,
+        exited: true,
+      },
+    ])
+    expect(overflowSubmitted).toHaveLength(9)
+    const overflowSubmission = overflowSubmitted[8] as AssignmentSubmission
+    const overflowNow = overflowScheduler.snapshot()
+    const overflowBindings = overflowScheduler.bindingsSnapshot()
+    const overflowArgs = { description: `${overflowSubmission.tag}. Overflow lane.` }
+    expect(
+      resolveWorkflowsStartTarget({
+        args: overflowArgs,
+        rootSessionId,
+        turn: 1,
+        state: overflowNow,
+        bindings: overflowBindings,
+      })?.managed.assignmentId,
+    ).toBe(overflowSubmission.attempt.assignmentId)
+    expect(
+      resolveGoalContinuityStartTarget({
+        args: overflowArgs,
+        rootSessionId,
+        turn: 1,
+        state: overflowNow,
+        bindings: overflowBindings,
+      })?.managed.assignmentId,
+    ).toBe(overflowSubmission.attempt.assignmentId)
+
+    // Execution children share their parent plan tag and resolve only by their
+    // captured assignment identity; a mismatch cannot borrow the sibling identity.
+    const child = (suffix: string) => ({
+      childId: `alpha-2-${suffix}`,
+      parentPlanKey: 'alpha#2',
+      parentHeadingFingerprint: 'heading-2',
+      partitionRevision: 1,
+      taskIds: ['1.1'],
+      deliverableSubsets: [suffix],
+      paths: [`src/${suffix}/file.ts`],
+      mode: 'write' as const,
+      fingerprint: `child-fp-${suffix}`,
+    })
+    const childA = productionLane('alpha-2-a', 'exec-child', '/work/wt-child-a', {
+      kind: 'child',
+      child: child('a'),
+      paths: ['src/a/file.ts'],
+    })
+    const childB = productionLane('alpha-2-b', 'exec-child', '/work/wt-child-b', {
+      kind: 'child',
+      child: child('b'),
+      paths: ['src/b/file.ts'],
+    })
+    const childState = buildExecutionState({
+      workspace,
+      rootSessionId,
+      lanes: [childA, childB],
+      executionId: 'exec-child',
+      maxWriteLanes: 12,
+    })
+    const childSubmitted: AssignmentSubmission[] = []
+    const childAcks = new Map<string, { readonly childId: string; readonly runId: string }>()
+    const childScheduler = new ExecutionScheduler({
+      clock: new ManualSchedulerClock(10_000),
+      state: childState,
+      observe: () => ({ runtime: [{ treeId: rootSessionId, limit: 12, occupants: [] }] }),
+      submit: (submission) => {
+        childSubmitted.push(submission)
+        const suffix = `${submission.laneId}-${String(childSubmitted.length)}`
+        const ack = {
+          assignmentId: submission.attempt.assignmentId,
+          kind: submission.kind,
+          childId: `child-run-${suffix}`,
+          accepted: true,
+          runId: `child-run-id-${suffix}`,
+          messageId: `child-msg-${suffix}`,
+        }
+        childAcks.set(submission.attempt.assignmentId, ack)
+        return ack
+      },
+    })
+    await childScheduler.reconcile()
+    expect(childSubmitted).toHaveLength(2)
+    for (const submission of childSubmitted) {
+      const ack = childAcks.get(submission.attempt.assignmentId)
+      if (ack === undefined) throw new Error('missing child ack')
+      await childScheduler.observe([
+        {
+          childId: ack.childId,
+          runId: ack.runId,
+          parentSessionId: rootSessionId,
+          cwd: submission.root,
+          accepted: true,
+        },
+      ])
+    }
+    const childNow = childScheduler.snapshot()
+    const childBindings = childScheduler.bindingsSnapshot()
+    const childArgs = { description: 'lane-tag: alpha#2. Take one child partition.' }
+    expect(
+      resolveWorkflowsStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveGoalContinuityStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+      }),
+    ).toBeUndefined()
+    const submittedA = childSubmitted.find((entry) => entry.laneId === 'alpha-2-a')
+    const submittedB = childSubmitted.find((entry) => entry.laneId === 'alpha-2-b')
+    if (submittedA === undefined || submittedB === undefined) throw new Error('missing children')
+    expect(
+      resolveWorkflowsStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+        assignmentId: submittedA.attempt.assignmentId,
+      })?.managed,
+    ).toMatchObject({
+      assignmentId: submittedA.attempt.assignmentId,
+      child: { childId: 'alpha-2-a' },
+      tag: 'lane-tag: alpha#2',
+    })
+    expect(
+      resolveGoalContinuityStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+        assignmentId: submittedB.attempt.assignmentId,
+      })?.laneKey,
+    ).toBe('alpha-2-b')
+    expect(
+      resolveWorkflowsStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+        assignmentId: submittedA.attempt.assignmentId,
+        ordinaryLane: {
+          owner: submittedA.binding.owner,
+          fingerprint: 'contradicting-fp',
+          mode: 'write',
+          scope: submittedA.binding.scope,
+          root: submittedA.binding.root,
+        },
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveGoalContinuityStartTarget({
+        args: childArgs,
+        rootSessionId,
+        turn: 1,
+        state: childNow,
+        bindings: childBindings,
+        assignmentId: 'missing-assignment',
+      }),
+    ).toBeUndefined()
+  })
+
+  it('compiles and loads the Host import of ./execution/contracts.js in an isolated sibling fixture using the package tsconfig', async () => {
+    const isolated = await compileAndLoadContractsIsolated()
+    cleanups.push(isolated.cleanup)
+    expect(isolated.tsconfigUnchanged).toBe(true)
+    expect(isolated.emittedEntry).toBe(true)
+    expect(isolated.emittedDeclarations).toBe(true)
+    expect(isolated.loaded.defaults).toEqual(CONTINUOUS_EXECUTION_DEFAULTS)
+    expect(isolated.loaded.resolved).toEqual({
+      ok: true,
+      config: CONTINUOUS_EXECUTION_DEFAULTS,
+    })
+    expect(isolated.loaded.executionId).toBe('exec-auth-probe')
+  })
+
+  it('freezes reservation, continuation, handoff and action contracts with clock, Git, provider and hidden-opportunity fixtures', async () => {
+    const workspace = await createIsolatedWorkspace({ changes: ['alpha'] })
+    cleanups.push(workspace.cleanup)
+    const clock = createProbeClock(5_000)
+    const sibling = await workspace.addWorktree('contracts')
+    const revision = await commitFile(
+      { workspace },
+      sibling.root,
+      'src/core.ts',
+      'export const core = 1\n',
+      'feat(alpha): contract fixture',
+    )
+    const auth = HostAuth.fromKey('d'.repeat(64))
+    const reservation: ExecutionReservation = {
+      id: 'reservation-1',
+      executionId: 'exec-auth-probe',
+      laneId: 'alpha#1',
+      ownerSessionId: 'session-lead',
+      workspaceId: workspace.repo,
+      fingerprint: 'fp-alpha#1',
+      mode: 'write',
+      paths: ['src/core.ts'],
+      worktree: sibling.root,
+      branch: sibling.branch,
+      baseRevision: sibling.base,
+      scopeRevision: 1,
+      generation: 1,
+      writingLimit: 8,
+      state: 'reserved',
+      createdAt: clock.now(),
+      updatedAt: clock.now(),
+    }
+    const registryCompatible: import('../../src/host/execution/registry.ts').ExecutionReservation =
+      reservation
+    const reservationSignature = auth.sign('execution/reservation/v1', reservation)
+    expect(auth.verify('execution/reservation/v1', registryCompatible, reservationSignature)).toBe(
+      true,
+    )
+    const continuation: ContinuationRequest = {
+      continuationId: 'continuation-1',
+      executionId: reservation.executionId,
+      laneId: reservation.laneId,
+      kind: 'cold_resume',
+      parentSessionId: 'session-lead',
+      rootSessionId: 'session-lead',
+      childId: 'child-1',
+      runId: 'run-1',
+      worktree: sibling.root,
+      provider: 'spawn',
+      fingerprint: reservation.fingerprint,
+      generation: 1,
+      scopeRevision: 1,
+      requestedAt: clock.now(),
+      releaseCondition: 'verified worker release',
+    }
+    const continuationDecision: ContinuationDecision = {
+      continuationId: continuation.continuationId,
+      status: 'eligible',
+      kind: 'cold_resume',
+      releaseRequired: true,
+    }
+    const leadRequest: LeadContinuationRequest = {
+      obligationId: 'lead-tick-1',
+      executionId: reservation.executionId,
+      rootSessionId: 'session-lead',
+      kind: 'task_tick',
+      laneId: reservation.laneId,
+      inputDigest: 'digest-1',
+      attempts: 0,
+      maxAttempts: 3,
+      generation: 1,
+      requestedAt: clock.now(),
+    }
+    const leadDecision: LeadContinuationDecision = {
+      obligationId: leadRequest.obligationId,
+      status: 'deliver',
+      rootSessionId: leadRequest.rootSessionId,
+      executionId: leadRequest.executionId,
+    }
+    const handoffReport: ExecutionHandoffReport = {
+      laneId: reservation.laneId,
+      planKey: 'alpha#1',
+      change: 'alpha',
+      owner: 'worker-1',
+      worktree: sibling.root,
+      branch: sibling.branch,
+      baseRevision: sibling.base,
+      implementationRevision: revision,
+      completedTaskIds: ['1.1'],
+      changedPaths: ['src/core.ts'],
+      checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+      relinquished: true,
+    }
+    const workerCompatible: WorkerHandoffReport = handoffReport
+    const handoffRecord: ExecutionHandoffRecord = {
+      handoffId: 'handoff-1',
+      change: 'alpha',
+      planKey: 'alpha#1',
+      laneId: reservation.laneId,
+      laneKey: 'alpha#1',
+      sectionKey: '1',
+      owner: 'worker-1',
+      leadSessionId: 'session-lead',
+      worktree: sibling.root,
+      canonicalRoot: await realpath(sibling.root),
+      branch: sibling.branch,
+      baseRevision: sibling.base,
+      implementationRevision: revision,
+      completedTaskIds: ['1.1'],
+      planShapeDigest: 'plan-shape',
+      tickDigest: 'tick-digest',
+      changedPaths: ['src/core.ts'],
+      checks: handoffReport.checks,
+      status: 'active',
+      createdAt: clock.now(),
+      updatedAt: clock.now(),
+    }
+    const recordCompatible: import('../../src/host/execution/reviews.ts').SiblingHandoffRecord =
+      handoffRecord
+    const action: ExecutionAction = {
+      actionId: 'action-next',
+      executionId: reservation.executionId,
+      kind: 'request_assessment',
+      reason: 'hidden opportunity: new independent split found',
+      laneId: reservation.laneId,
+      generation: 1,
+      scopeRevision: 1,
+      createdAt: clock.advance(1_000),
+      releaseCondition: 'bounded assessment result',
+    }
+    const frozen = JSON.parse(
+      JSON.stringify({
+        reservation,
+        continuation,
+        continuationDecision,
+        leadRequest,
+        leadDecision,
+        handoffReport,
+        handoffRecord,
+        action,
+      }),
+    ) as {
+      readonly reservation: ExecutionReservation
+      readonly continuation: ContinuationRequest
+      readonly continuationDecision: ContinuationDecision
+      readonly leadRequest: LeadContinuationRequest
+      readonly leadDecision: LeadContinuationDecision
+      readonly handoffReport: ExecutionHandoffReport
+      readonly handoffRecord: ExecutionHandoffRecord
+      readonly action: ExecutionAction
+    }
+    expect(frozen).toEqual({
+      reservation,
+      continuation,
+      continuationDecision,
+      leadRequest,
+      leadDecision,
+      handoffReport,
+      handoffRecord,
+      action,
+    })
+    expect(workerCompatible.relinquished).toBe(true)
+    expect(recordCompatible.handoffId).toBe('handoff-1')
+    expect(clock.now()).toBe(6_000)
+    expect(continuation.kind).toBe('cold_resume')
+    expect(continuationDecision.releaseRequired).toBe(true)
+    expect(leadDecision.status).toBe('deliver')
+    expect(action.kind).toBe('request_assessment')
+    expect(action.reason).toContain('hidden opportunity')
   })
 
   it('records Stage 0 positive and negative evidence, unsupported routes, limits, recovery and rollback', async () => {
@@ -2015,9 +3874,7 @@ describe('1.5 reservations, races, handoff and assignment resolvers', () => {
     expect(STAGE0_EVIDENCE.recovery.join(' ')).toContain(
       'pending lane-root reservations survive submission crashes',
     )
-    expect(STAGE0_EVIDENCE.recovery.join(' ')).toContain(
-      'cold resume requires persisted continuable state',
-    )
+    expect(STAGE0_EVIDENCE.recovery.join(' ')).toContain('cold continuation')
     expect(STAGE0_EVIDENCE.rollback.action).toContain('disable continuousExecution.enabled')
     expect(STAGE0_EVIDENCE.rollback.prohibited).toContain('clearing Harness homes')
     expect(evidence.qualification.unattendedExecution).toBe(false)
