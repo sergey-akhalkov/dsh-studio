@@ -416,11 +416,21 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       const definition = url.searchParams.get('definition')
       const order = url.searchParams.get('order')
       const run = url.searchParams.get('run')
-      let runs: RunView[] = await sessionRuns(
-        resolved.workspace,
-        resolved.session,
-        services.readAuthenticatedRun,
-      )
+      const executionLookup =
+        services.executionStatusFor === undefined
+          ? undefined
+          : () => services.executionStatusFor?.(resolved.workspace)
+      let runs: RunView[] = await (
+        sessionRuns as unknown as (
+          workspace: string,
+          session: string,
+          authenticatedRun?: AuthenticatedRunLookup,
+          execution?: () =>
+            | Promise<ExecutionProjection | undefined>
+            | ExecutionProjection
+            | undefined,
+        ) => Promise<RunView[]>
+      )(resolved.workspace, resolved.session, services.readAuthenticatedRun, executionLookup)
       if (source !== null && source !== '') runs = runs.filter((entry) => entry.source === source)
       if (definition !== null && definition !== '') {
         runs = runs.filter((entry) => entry.definition?.id === definition)
