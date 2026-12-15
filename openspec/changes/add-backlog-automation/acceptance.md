@@ -57,18 +57,29 @@ the fake GitHub command/API/session boundaries. Observed exit codes:
 - owner main worktree hash before/after:
   `02dd701f0eecc2ada9fb1900af2ca85384fa109da2773193ef6dfee732a4afbb` unchanged, exit 0.
 
-Manual shipped retro harness `node scripts/manual/accept-session-retro.mjs` was also
-attempted: exit 1. Its public extraction/contamination checks shown at the end passed, but
-an earlier harness step failed; the throwaway root was not kept, so the exact failing check
-is not recorded here. The isolated suite above still passed
-`scripts/test/accept-retro-tool.test.ts` and all session-retro tests.
+Manual shipped retro harness first attempt with the installed CLI failed: exit 1. Root
+cause was environment-only: `dsh --version` reports `0.3.0-rc.1`, outside `dsh.json`
+`enginesDsh` (`>=0.2.2-rc.2 <0.3.0`); its fixture provider crashes in the 0.3
+`createStoredSession` API before the skill checks, and the dependent "another window
+positions file" check then saw only `progress.json`. No product defect was found in the
+retro publisher or positions store. The harness now has an explicit
+`DSH_ACCEPT_SKIP_LIVE_HOST=1` option that records the seven live-Host checks as skipped
+(never silently passed) and uses a sentinel sibling positions file to verify the untouched
+window behavior independently.
+
+Re-run command:
+`DSH_ACCEPT_SKIP_LIVE_HOST=1 node scripts/manual/accept-session-retro.mjs` — exit 0,
+result `PASS`, with the seven live Host checks marked `"skipped": true`; all nine weekly
+windows, contaminated-plan refusal, bundled-tool-only publisher, interrupted replays,
+quiet close/reopen and public capture checks passed.
 
 Honest boundary: this matrix runs the shipped suites under a throwaway repository and
 `DSH_HOME`; it does not yet drive one single-process scenario through every combined step
 of 10.3 (especially two proposal PRs plus full monitor/H1/H2/release closure in one
-fixture), 10.4's manual retro harness (exit 1 above), 10.5 concurrent monitor+nightly on one
-shared fixture, or 10.6's integrated #55/migration round in that one fixture. Those tasks
-remain unchecked for the lead.
+fixture), 10.4's live Host boot (requires a DSH CLI inside `enginesDsh`) and discovery in
+the same checkout, 10.5 concurrent monitor+nightly on one shared fixture, or 10.6's
+integrated #55/migration round in that one fixture. Those tasks remain unchecked for the
+lead.
 
 ## Remaining for lead before lifting the activation hold
 
