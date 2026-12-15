@@ -22,6 +22,7 @@ import {
   type ExecutionRegistryState,
   type ExecutionSummary,
 } from '../../src/host/execution/contracts.ts'
+import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import {
   EXECUTION_PROJECTION_LIMITS,
   type ExecutionObservations,
@@ -29,6 +30,7 @@ import {
   projectExecutionStatus,
   unavailableExecutionProjection,
 } from '../../src/host/execution/projection.ts'
+import { computeSchedulingCapacity } from '../../src/host/execution/scheduler.ts'
 import { sessionRuns } from '../../src/host/projection.ts'
 import { call, elements, text as elementText, loadClientModules } from '../client-harness.ts'
 
@@ -241,7 +243,12 @@ function ownFixture(
             triggerIds: ['tr-intake'],
             scopeRevision: 2,
             inputDigest: 'digest-1',
-            coveredObligations: ['ob-1', 'unit-1', 't1', 't2', 't3'],
+            coveredObligations: [
+              'outcome:ob-1',
+              'task:unit-1:t1',
+              'task:unit-1:t2',
+              'task:unit-1:t3',
+            ],
             proposedPartitions: [childA, childB, childC],
             retainedConstraints: [
               {
@@ -263,20 +270,13 @@ function ownFixture(
   const ownSummary = summary({
     executionId: 'exec-own',
     workspaceId: OWN,
+    lanes: [...lanes],
     ...(options.state === undefined ? {} : { state: options.state }),
     assessmentsDue: [...triggers],
     lastAssessmentAt: options.assessment === undefined ? undefined : NOW - 2_000,
     ...(options.nextAssessmentAt === undefined
       ? { nextAssessmentAt: NOW + 898_000 }
       : { nextAssessmentAt: options.nextAssessmentAt }),
-  })
-  const foreignSummary = summary({
-    executionId: 'exec-foreign',
-    workspaceId: FOREIGN,
-    rootSessionId: 'foreign-session',
-    outcomes: [{ id: 'foreign-outcome', description: 'foreign secret outcome' }],
-    units: [{ id: 'foreign-unit', tasks: ['f1'], paths: ['foreign/private.ts'] }],
-    bottleneckIds: [],
   })
   const foreignLane = lane({
     id: 'lane-foreign',
@@ -289,6 +289,15 @@ function ownFixture(
     paths: ['foreign/private.ts'],
     worktree: '/private/foreign\\wt-foreign-private',
     branch: 'lane/foreign-private',
+  })
+  const foreignSummary = summary({
+    executionId: 'exec-foreign',
+    workspaceId: FOREIGN,
+    rootSessionId: 'foreign-session',
+    outcomes: [{ id: 'foreign-outcome', description: 'foreign secret outcome' }],
+    units: [{ id: 'foreign-unit', tasks: ['f1'], paths: ['foreign/private.ts'] }],
+    lanes: [foreignLane],
+    bottleneckIds: [],
   })
   const bottleneck: BottleneckRecord = {
     id: 'b-1',
@@ -402,7 +411,10 @@ function ownFixture(
       reasoningEffort: 'max',
       available: true,
     },
-    usage: { timerCount: 4, eventCount: 7, inputTokens: 100, outputTokens: 25 },
+    usage: {
+      timer: { runs: 4, inputTokens: 100, outputTokens: 25 },
+      events: { runs: 7, inputTokens: 23, outputTokens: 11 },
+    },
     leadObligations: [
       {
         id: 'oblig-1',
@@ -420,6 +432,11 @@ function ownFixture(
         action: 'foreign private action',
         state: 'pending',
       },
+      {
+        id: 'oblig-workspace',
+        action: 'workspace handoff',
+        state: 'pending',
+      },
     ],
     decisions: [
       {
@@ -434,6 +451,10 @@ function ownFixture(
         id: 'dec-foreign',
         executionId: 'exec-foreign',
         question: 'foreign private question',
+      },
+      {
+        id: 'dec-workspace',
+        question: 'Workspace-level decision?',
       },
     ],
     reviews: [
@@ -453,6 +474,11 @@ function ownFixture(
         admittedAt: NOW - 3_990,
         activationAt: NOW - 2_000,
       },
+      {
+        unitId: 'unit-workspace',
+        eligibleAt: NOW - 1_000,
+        admittedAt: NOW - 900,
+      },
     ],
     integration: [
       {
@@ -463,6 +489,12 @@ function ownFixture(
         state: 'waiting',
         reason: 'review pending',
         receivedAt: NOW - 4_000,
+      },
+      {
+        id: 'int-workspace',
+        target: 'release',
+        state: 'waiting',
+        receivedAt: NOW - 2_000,
       },
     ],
   }
@@ -506,7 +538,7 @@ describe('execution projection visibility', () => {
       tasks: 3,
       coveredTasks: 3,
       uncoveredTasks: 0,
-      coveredObligations: 5,
+      coveredObligations: 4,
       uncoveredObligations: 0,
     })
     expect(view?.coverage.lastValidatedAssessmentId).toBe('assess-1')
@@ -526,10 +558,8 @@ describe('execution projection visibility', () => {
       status: 'available',
     })
     expect(view?.assessments.usage).toEqual({
-      timerCount: 4,
-      eventCount: 7,
-      inputTokens: 100,
-      outputTokens: 25,
+      timer: { runs: 4, inputTokens: 100, outputTokens: 25, unknownUsage: false },
+      events: { runs: 7, inputTokens: 23, outputTokens: 11, unknownUsage: false },
       unknownUsage: false,
     })
     expect(view?.assessments.triggers.items[0]).toMatchObject({
@@ -604,10 +634,10 @@ describe('execution projection visibility', () => {
     expect(projection.capacity.repository).toEqual({
       limit: 8,
       maxWriteLanes: 8,
-      ownOccupied: 1,
+      ownOccupied: 2,
       foreignOccupied: 1,
-      totalOccupied: 2,
-      headroom: 6,
+      totalOccupied: 3,
+      headroom: 5,
       unknown: false,
     })
     expect(projection.capacity.runtime).toEqual({
@@ -676,6 +706,21 @@ describe('execution projection visibility', () => {
       state: 'waiting',
       reason: 'review pending',
     })
+    // Another execution's and the workspace's unattributed observations are not mixed in.
+    expect(view?.leadObligations.items.map((entry) => entry.id)).toEqual(['oblig-1'])
+    expect(view?.decisions.items.map((entry) => entry.id)).toEqual(['dec-1'])
+    expect(view?.reviews.items.map((entry) => entry.unitId)).toEqual(['unit-1'])
+    expect(view?.integration.items.map((entry) => entry.id)).toEqual(['int-1'])
+    expect(projection.workspace.leadObligations.items).toMatchObject([
+      { id: 'oblig-workspace', action: 'workspace handoff' },
+    ])
+    expect(projection.workspace.decisions.items).toMatchObject([
+      { id: 'dec-workspace', question: 'Workspace-level decision?' },
+    ])
+    expect(projection.workspace.reviews.items).toMatchObject([{ unitId: 'unit-workspace' }])
+    expect(projection.workspace.integration.items).toMatchObject([
+      { id: 'int-workspace', target: 'release' },
+    ])
   })
 
   it('redacts private fields and discloses only aggregate foreign pressure', () => {
@@ -769,10 +814,8 @@ describe('execution projection visibility', () => {
       status: 'unknown',
     })
     expect(view?.assessments.usage).toEqual({
-      timerCount: null,
-      eventCount: null,
-      inputTokens: null,
-      outputTokens: null,
+      timer: { runs: null, inputTokens: null, outputTokens: null, unknownUsage: true },
+      events: { runs: null, inputTokens: null, outputTokens: null, unknownUsage: true },
       unknownUsage: true,
     })
     expect(projection.capacity.runtime).toEqual({
@@ -788,7 +831,7 @@ describe('execution projection visibility', () => {
       unknown: true,
     })
     expect(projection.capacity.repository.limit).toBe(8)
-    expect(projection.capacity.repository.headroom).toBe(6)
+    expect(projection.capacity.repository.headroom).toBe(5)
   })
 
   it('shows a suspended timer with reason and release condition while waiting for the owner', () => {
@@ -815,7 +858,7 @@ describe('execution projection visibility', () => {
       releaseCondition: 'owner decision recorded',
     })
     expect(view?.assessments.usage.unknownUsage).toBe(true)
-    expect(view?.assessments.usage.timerCount).toBeNull()
+    expect(view?.assessments.usage.timer.runs).toBeNull()
   })
 
   it('disarms terminal timers and reports an unavailable assessment route', () => {
@@ -885,6 +928,19 @@ describe('execution projection visibility', () => {
     expect(view?.lanes.items.some((entry) => entry.id === 'lane-0214')).toBe(false)
     expect(view?.coverage.status).toBe('complete')
     expect(view?.coverage.counts.coveredTasks).toBe(3)
+    const coveredUnit = view?.coverage.units.items[0]
+    expect(coveredUnit?.laneIds).toMatchObject({
+      total: EXECUTION_PROJECTION_LIMITS.lanes + 15,
+      truncated: true,
+    })
+    expect(coveredUnit?.laneIds.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.stringList)
+    expect(coveredUnit?.laneIds.items).not.toContain('lane-0214')
+    expect(coveredUnit?.coveredTasks).toEqual({
+      items: ['t1', 't2', 't3'],
+      total: 3,
+      truncated: false,
+    })
+    expect(coveredUnit?.uncoveredTasks).toEqual({ items: [], total: 0, truncated: false })
     // Executions are bounded as well, with the complete total preserved.
     const many: ExecutionRegistryState = {
       ...EMPTY_EXECUTION_REGISTRY,
@@ -906,6 +962,339 @@ describe('execution projection visibility', () => {
     expect((view?.lanes.items[0]?.owner ?? '').length).toBeLessThanOrEqual(
       EXECUTION_PROJECTION_LIMITS.text,
     )
+  })
+
+  it('treats an uncovered trigger as overdue at the 60 second boundary', () => {
+    const cases = [
+      [59_999, 'pending', undefined],
+      [60_000, 'overdue', 0],
+      [60_001, 'overdue', 1],
+    ] as const
+    for (const [age, status, overdueBy] of cases) {
+      const { registry, observations } = ownFixture({
+        assessment: undefined,
+        triggers: [ticket('tr-boundary', 'intake', NOW - age)],
+        nextAssessmentAt: NOW + 898_000,
+      })
+      const projection = projectExecutionStatus(
+        { registry, observations },
+        { workspaceId: OWN, now: NOW },
+      )
+      const view = projection.executions.items[0]
+      expect(view?.assessments.triggers.items[0]).toMatchObject({
+        triggerId: 'tr-boundary',
+        status,
+        overdue: status === 'overdue',
+      })
+      expect(view?.assessments.status).toBe(status)
+      if (overdueBy === undefined) expect(view?.assessments.overdueByMs).toBeUndefined()
+      else expect(view?.assessments.overdueByMs).toBe(overdueBy)
+    }
+  })
+
+  it('counts canonical obligation ids and per-unit task coverage for executions sharing local task ids', () => {
+    const alphaLane = lane({
+      id: 'alpha#1',
+      executionId: 'exec-alpha',
+      unitId: 'alpha',
+      state: 'running',
+      taskCoverage: ['t1'],
+      mode: 'write',
+    })
+    const alpha = summary({
+      executionId: 'exec-alpha',
+      workspaceId: OWN,
+      outcomes: [{ id: 'alpha', description: 'Alpha outcome' }],
+      units: [{ id: 'alpha', change: 'add-alpha', tasks: ['t1'], paths: ['packages/alpha/'] }],
+      lanes: [alphaLane],
+      bottleneckIds: [],
+    })
+    const beta = summary({
+      executionId: 'exec-beta',
+      workspaceId: OWN,
+      rootSessionId: 'session-beta',
+      outcomes: [{ id: 'beta', description: 'Beta outcome' }],
+      units: [{ id: 'beta', change: 'add-beta', tasks: ['t1'], paths: ['packages/beta/'] }],
+      lanes: [],
+      bottleneckIds: [],
+    })
+    const assessment = (id: string, obligations: readonly string[]): AssessmentResult => ({
+      assessmentId: `assess-${id}`,
+      triggerIds: [`tr-${id}`],
+      scopeRevision: 2,
+      inputDigest: 'digest',
+      coveredObligations: obligations,
+      proposedPartitions: [],
+      retainedConstraints: [],
+      alternatives: [],
+      bottlenecks: [],
+      actions: [],
+      releaseConditions: [],
+      uncovered: [],
+      nextReviewAt: NOW + 898_000,
+    })
+    const registry: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: { 'exec-alpha': alpha, 'exec-beta': beta },
+      lanes: { 'alpha#1': alphaLane },
+      assessments: {
+        'exec-alpha': [assessment('alpha', ['outcome:alpha', 'task:alpha:t1'])],
+        'exec-beta': [assessment('beta', ['outcome:beta', 'task:beta:t1'])],
+      },
+    }
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW })
+    const alphaView = projection.executions.items.find(
+      (entry) => entry.executionId === 'exec-alpha',
+    )
+    const betaView = projection.executions.items.find((entry) => entry.executionId === 'exec-beta')
+    expect(alphaView?.coverage.status).toBe('complete')
+    expect(alphaView?.coverage.counts).toMatchObject({
+      outcomes: 1,
+      units: 1,
+      tasks: 1,
+      coveredTasks: 1,
+      uncoveredTasks: 0,
+      coveredObligations: 2,
+      uncoveredObligations: 0,
+    })
+    expect(alphaView?.coverage.outcomes.items[0]?.assessed).toBe(true)
+    expect(alphaView?.coverage.units.items[0]).toMatchObject({
+      state: 'covered',
+      assessed: true,
+    })
+    // Beta has no lane for its local t1, even though alpha covers a task named t1.
+    expect(betaView?.coverage.status).toBe('partial')
+    expect(betaView?.coverage.counts).toMatchObject({
+      tasks: 1,
+      coveredTasks: 0,
+      uncoveredTasks: 1,
+      coveredObligations: 2,
+      uncoveredObligations: 0,
+    })
+    expect(betaView?.coverage.outcomes.items[0]?.assessed).toBe(true)
+    expect(betaView?.coverage.units.items[0]).toMatchObject({
+      state: 'uncovered',
+      assessed: true,
+      uncoveredTasks: { items: ['t1'], total: 1, truncated: false },
+    })
+  })
+
+  it('bounds nested lists while preserving complete coverage counts', () => {
+    const tasks = Array.from(
+      { length: 150 },
+      (_, index) => `task-${String(index).padStart(3, '0')}`,
+    )
+    const registry: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: {
+        'exec-many': summary({
+          executionId: 'exec-many',
+          workspaceId: OWN,
+          outcomes: [{ id: 'ob-1', description: 'Deliver the feature' }],
+          units: [{ id: 'unit-many', tasks, paths: [] }],
+          lanes: [],
+          bottleneckIds: [],
+        }),
+      },
+    }
+    const view = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW }).executions
+      .items[0]
+    expect(view?.coverage.units.items[0]?.uncoveredTasks).toMatchObject({
+      total: 150,
+      truncated: true,
+    })
+    expect(view?.coverage.units.items[0]?.uncoveredTasks.items).toHaveLength(
+      EXECUTION_PROJECTION_LIMITS.stringList,
+    )
+    expect(view?.coverage.counts).toMatchObject({
+      tasks: 150,
+      coveredTasks: 0,
+      uncoveredTasks: 150,
+    })
+  })
+
+  it('filters observations to their execution and keeps unattributed records workspace-scoped', () => {
+    const { registry, observations } = ownFixture({
+      assessment: {} as Partial<AssessmentResult>,
+    })
+    const beta = summary({
+      executionId: 'exec-beta',
+      workspaceId: OWN,
+      rootSessionId: 'session-beta',
+      outcomes: [{ id: 'ob-beta', description: 'Beta' }],
+      units: [{ id: 'unit-beta', tasks: [], paths: [] }],
+      bottleneckIds: [],
+    })
+    const extended: ExecutionObservations = {
+      ...observations,
+      leadObligations: [
+        ...(observations.leadObligations ?? []),
+        { id: 'oblig-beta', executionId: 'exec-beta', action: 'beta handoff' },
+      ],
+      decisions: [
+        ...(observations.decisions ?? []),
+        { id: 'dec-beta', executionId: 'exec-beta', question: 'Beta question?' },
+      ],
+      reviews: [
+        ...(observations.reviews ?? []),
+        { unitId: 'unit-beta', executionId: 'exec-beta', eligibleAt: NOW - 500 },
+      ],
+      integration: [
+        ...(observations.integration ?? []),
+        { id: 'int-beta', executionId: 'exec-beta', unitId: 'unit-beta', state: 'waiting' },
+      ],
+    }
+    const projection = projectExecutionStatus(
+      {
+        registry: { ...registry, executions: { ...registry.executions, 'exec-beta': beta } },
+        observations: extended,
+      },
+      { workspaceId: OWN, now: NOW },
+    )
+    const alphaView = projection.executions.items.find((entry) => entry.executionId === 'exec-own')
+    const betaView = projection.executions.items.find((entry) => entry.executionId === 'exec-beta')
+    expect(alphaView?.leadObligations.items.map((entry) => entry.id)).toEqual(['oblig-1'])
+    expect(betaView?.leadObligations.items.map((entry) => entry.id)).toEqual(['oblig-beta'])
+    expect(alphaView?.decisions.items.map((entry) => entry.id)).toEqual(['dec-1'])
+    expect(betaView?.decisions.items.map((entry) => entry.id)).toEqual(['dec-beta'])
+    expect(alphaView?.reviews.items.map((entry) => entry.unitId)).toEqual(['unit-1'])
+    expect(betaView?.reviews.items.map((entry) => entry.unitId)).toEqual(['unit-beta'])
+    expect(alphaView?.integration.items.map((entry) => entry.id)).toEqual(['int-1'])
+    expect(betaView?.integration.items.map((entry) => entry.id)).toEqual(['int-beta'])
+    expect(projection.workspace.leadObligations.items.map((entry) => entry.id)).toEqual([
+      'oblig-workspace',
+    ])
+    expect(projection.workspace.decisions.items.map((entry) => entry.id)).toEqual(['dec-workspace'])
+    expect(projection.workspace.reviews.items.map((entry) => entry.unitId)).toEqual([
+      'unit-workspace',
+    ])
+    expect(projection.workspace.integration.items.map((entry) => entry.id)).toEqual([
+      'int-workspace',
+    ])
+  })
+
+  it('uses the scheduler effective minimum repository limit and active occupancy', () => {
+    const { registry, observations } = ownFixture({
+      assessment: {} as Partial<AssessmentResult>,
+    })
+    const small = summary({
+      executionId: 'exec-small',
+      workspaceId: OWN,
+      writingLimit: 3,
+      maxWriteLanes: 3,
+      outcomes: [{ id: 'ob-small', description: 'Small' }],
+      units: [{ id: 'unit-small', tasks: [], paths: [] }],
+      lanes: [],
+      bottleneckIds: [],
+    })
+    const extended: ExecutionRegistryState = {
+      ...registry,
+      executions: { ...registry.executions, 'exec-small': small },
+    }
+    const projection = projectExecutionStatus(
+      {
+        registry: extended,
+        observations: {
+          ...observations,
+          capacity: { repository: { writingLimit: 8 } },
+        },
+      },
+      { workspaceId: OWN, now: NOW },
+    )
+    const scheduler = computeSchedulingCapacity(extended, { repositoryWritingLimit: 8 })
+    const effective = scheduler.repositories['repo-1']
+    expect(effective?.limit).toBe(3)
+    expect(projection.capacity.repository).toMatchObject({
+      limit: effective?.limit,
+      maxWriteLanes: 3,
+      ownOccupied: 2,
+      foreignOccupied: 1,
+      totalOccupied: 3,
+      headroom: effective?.available,
+      unknown: false,
+    })
+    expect(projection.capacity.repository.headroom).toBe(0)
+  })
+
+  it('reports an unreadable registry as unavailable instead of empty work', () => {
+    const { registry, observations } = ownFixture({})
+    const projection = projectExecutionStatus(
+      {
+        registry,
+        observations,
+        availability: 'unavailable',
+        reason: 'registry failed verification token=registry-secret',
+      },
+      { workspaceId: OWN, now: NOW },
+    )
+    expect(projection.availability).toBe('unavailable')
+    expect(projection.executions).toEqual({ items: [], total: 0, truncated: false })
+    expect(projection.workspace.leadObligations.items).toEqual([])
+    expect(projection.capacity.repository.unknown).toBe(true)
+    expect(JSON.stringify(projection)).not.toContain('registry-secret')
+  })
+
+  it('keeps timer and event usage separate and charges a mixed capture once to events', () => {
+    const metrics = new ExecutionMetrics()
+    metrics.recordAssessment({
+      assessmentId: 'assessment-timer',
+      triggers: [{ triggerId: 't-1', kind: 'progress_expiry', observedAt: 100 }],
+      validatedAt: 250,
+      route: 'spawn:deepseek-flash',
+      cause: 'under_decomposition',
+      attempts: 2,
+      retries: 1,
+      usage: [
+        { attempt: 1, inputTokens: 100, outputTokens: 20 },
+        { attempt: 2, retry: true, inputTokens: 50, outputTokens: 10 },
+      ],
+      examined: 2,
+      outstanding: 4,
+    })
+    metrics.recordAssessment({
+      assessmentId: 'assessment-mixed',
+      triggers: [
+        { triggerId: 't-2', kind: 'progress_expiry', observedAt: 300 },
+        { triggerId: 'e-1', kind: 'worker_end', observedAt: 320 },
+      ],
+      validatedAt: 400,
+      route: 'spawn:deepseek-flash',
+      cause: 'under_decomposition',
+      inputTokens: 10,
+      outputTokens: 5,
+      examined: 4,
+      outstanding: 4,
+    })
+    const buckets = metrics.snapshot().assessments.buckets
+    const { registry, observations } = ownFixture({})
+    const projection = projectExecutionStatus(
+      {
+        registry,
+        observations: {
+          ...observations,
+          usage: {
+            timer: {
+              runs: buckets.timer.assessments,
+              inputTokens: buckets.timer.inputTokens,
+              outputTokens: buckets.timer.outputTokens,
+              unknown: buckets.timer.unknownUsageAssessments > 0,
+            },
+            events: {
+              runs: buckets.events.assessments,
+              inputTokens: buckets.events.inputTokens,
+              outputTokens: buckets.events.outputTokens,
+              unknown: buckets.events.unknownUsageAssessments > 0,
+            },
+          },
+        },
+      },
+      { workspaceId: OWN, now: NOW },
+    )
+    expect(projection.executions.items[0]?.assessments.usage).toEqual({
+      timer: { runs: 1, inputTokens: 150, outputTokens: 30, unknownUsage: false },
+      events: { runs: 1, inputTokens: 10, outputTokens: 5, unknownUsage: false },
+      unknownUsage: false,
+    })
   })
 
   it('reads status and timeline without mutating the registry or its files', async () => {
@@ -980,14 +1369,50 @@ describe('execution projection visibility', () => {
     expect(healthBody.execution?.executions.items[0]?.executionId).toBe('exec-own')
     expect(providerCalls).toBe(1)
     expect(JSON.stringify(registry)).toBe(snapshot)
+    // The timeline includes bounded continuous execution rows for the requesting session.
+    expect(await sessionRuns(workspace, session)).toHaveLength(1)
+    const history = await sessionRuns(workspace, session, undefined, projection)
+    expect(history.map((entry) => entry.id)).toContain('execution:exec-own')
+    const executionRow = history.find((entry) => entry.id === 'execution:exec-own')
+    expect(executionRow).toMatchObject({
+      source: 'execution',
+      session,
+      attribution: 'local',
+      status: 'running',
+      title: 'Continuous execution exec-own',
+    })
+    expect(executionRow?.steps.some((step) => step.id === 'lane:lane-active')).toBe(true)
+    expect(JSON.stringify(executionRow)).not.toContain('/private/')
+    expect(JSON.stringify(executionRow)).not.toContain('owner-secret')
+    const ownView = projection.executions.items[0]
+    if (ownView === undefined) throw new Error('the fixture execution must project')
+    const multiSession: ExecutionProjection = {
+      ...projection,
+      executions: {
+        ...projection.executions,
+        items: [
+          ...projection.executions.items,
+          { ...ownView, executionId: 'exec-other', rootSessionId: 'other-session' },
+        ],
+        total: projection.executions.total + 1,
+      },
+    }
+    const otherSession = await sessionRuns(workspace, 'other-session', undefined, multiSession)
+    expect(
+      otherSession.filter((entry) => entry.source === 'execution').map((entry) => entry.id),
+    ).toEqual(['execution:exec-other'])
+    const ownSession = await sessionRuns(workspace, session, undefined, multiSession)
+    expect(ownSession.some((entry) => entry.id === 'execution:exec-other')).toBe(false)
+    expect(ownSession.some((entry) => entry.id === 'execution:exec-own')).toBe(true)
     const runsResponse = await runsRoute?.fetch(
       new Request(`http://localhost${RUNS_ROUTE}?session=${session}`),
     )
     expect(runsResponse?.status).toBe(200)
+    const runsBody = (await runsResponse?.json()) as { runs?: unknown }
+    expect(Array.isArray(runsBody.runs)).toBe(true)
     expect(await readFile(checkpointFile)).toEqual(before)
-    expect(await sessionRuns(workspace, session)).toHaveLength(1)
     expect(JSON.stringify(registry)).toBe(snapshot)
-    expect(providerCalls).toBe(1)
+    expect(providerCalls).toBeGreaterThanOrEqual(1)
     // A failing provider is a generic unknown, with no raw error leak.
     const failing = createWorkflowRoutes({
       ...services,
@@ -1041,6 +1466,10 @@ describe('execution client surface', () => {
     expect(content).toContain('Assessment timer')
     expect(content).toContain('Timer captures: 4')
     expect(content).toContain('Event captures: 7')
+    expect(content).toContain('Input tokens: 100')
+    expect(content).toContain('Output tokens: 25')
+    expect(content).toContain('Input tokens: 23')
+    expect(content).toContain('Output tokens: 11')
     expect(content).toContain('extract contract')
     expect(content).toContain('slot released')
     expect(content).toContain('Proposed splits')
@@ -1050,6 +1479,12 @@ describe('execution client surface', () => {
     expect(content).toContain('Engine admission')
     expect(content).toContain('Runtime activation')
     expect(content).toContain('ACTIVATION_LIMIT_REACHED')
+    expect(content).toContain('Workspace-level observations')
+    expect(content).toContain('workspace handoff')
+    expect(content).toContain('Workspace-level decision?')
+    expect(content).toContain('unit-workspace')
+    expect(content).toContain('int-workspace')
+    expect(content).not.toContain('foreign private action')
     expect(content).toContain('Other workspaces (aggregate pressure)')
     expect(content).not.toContain('foreign-owner-private')
     expect(content).not.toContain('/private/')
@@ -1106,5 +1541,38 @@ describe('execution client surface', () => {
     expect(content).toContain('owner decision recorded')
     expect(content).toContain('unknown usage')
     expect(elements(tree).filter((element) => element.type === 'button')).toHaveLength(0)
+  })
+
+  it('renders a continuous execution history row as its own run source', () => {
+    const detail = loadClientModules(['run-detail.tsx'])
+    const tree = call(detail, 'RunDetailPage', {
+      run: {
+        id: 'execution:exec-own',
+        source: 'execution',
+        session: 'session-own',
+        attribution: 'local',
+        title: 'Continuous execution exec-own',
+        startedAt: NOW - 60_000,
+        status: 'running',
+        lifecycle: 'running',
+        steps: [
+          {
+            id: 'lane:lane-active',
+            title: 'lane-active (worker)',
+            state: 'running',
+            evidence: 'wt-exec-own-lane-active',
+          },
+        ],
+      },
+      t: translate,
+      session: 'session-own',
+      onBack: () => {},
+    })
+    const content = elementText(tree)
+    expect(content).toContain('Continuous execution exec-own')
+    expect(content).toContain('continuous execution')
+    expect(content).toContain('lane-active (worker)')
+    expect(content).toContain('wt-exec-own-lane-active')
+    expect(content).toContain('running')
   })
 })

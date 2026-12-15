@@ -18,6 +18,7 @@ export interface ExecutionProjectionView {
   readonly reason?: string
   readonly generatedAt: number
   readonly executions: ExecutionList<ExecutionView>
+  readonly workspace?: WorkspaceObservationsView
   readonly capacity: {
     readonly repository: {
       readonly limit: number | null
@@ -48,6 +49,67 @@ export interface ExecutionProjectionView {
     readonly queued: number | null
     readonly blocked: number | null
   }
+}
+
+export interface WorkspaceObservationsView {
+  readonly leadObligations: ExecutionList<LeadObligationView>
+  readonly decisions: ExecutionList<PendingDecisionView>
+  readonly reviews: ExecutionList<ReviewStageView>
+  readonly integration: ExecutionList<IntegrationActivityView>
+}
+
+export interface LeadObligationView {
+  readonly id: string
+  readonly action: string
+  readonly state: string
+  readonly reason?: string
+  readonly dueAt?: number
+  readonly overdue: boolean
+  readonly recheckAt?: number
+  readonly recheckCondition?: string
+  readonly continuationAvailable: boolean | null
+  readonly continuationReason?: string
+}
+
+export interface PendingDecisionView {
+  readonly id: string
+  readonly question: string
+  readonly reason?: string
+  readonly requestedAt?: number
+  readonly ageMs: number | null
+  readonly releaseCondition?: string
+  readonly overdue: boolean
+}
+
+export interface ReviewStageView {
+  readonly unitId: string
+  readonly reviewId?: string
+  readonly stage: string
+  readonly admission: {
+    readonly status: 'waiting' | 'admitted' | 'unknown'
+    readonly at?: number
+    readonly latencyMs?: number
+  }
+  readonly runtimeActivation: {
+    readonly status: string
+    readonly at?: number
+    readonly latencyMs?: number
+    readonly reason?: string
+  }
+  readonly waitingForRuntime: boolean
+  readonly retries: number | null
+  readonly verdict?: string
+}
+
+export interface IntegrationActivityView {
+  readonly id: string
+  readonly unitId?: string
+  readonly target?: string
+  readonly state: string
+  readonly receivedAt?: number
+  readonly startedAt?: number
+  readonly completedAt?: number
+  readonly reason?: string
 }
 
 export interface ExecutionView {
@@ -139,10 +201,8 @@ export interface ExecutionView {
       readonly recovery?: string
     }
     readonly usage: {
-      readonly timerCount: number | null
-      readonly eventCount: number | null
-      readonly inputTokens: number | null
-      readonly outputTokens: number | null
+      readonly timer: UsageCauseView
+      readonly events: UsageCauseView
       readonly unknownUsage: boolean
     }
     readonly triggers: ExecutionList<{
@@ -168,56 +228,17 @@ export interface ExecutionView {
       readonly missing: readonly string[]
     }
   }
-  readonly leadObligations: ExecutionList<{
-    readonly id: string
-    readonly action: string
-    readonly state: string
-    readonly reason?: string
-    readonly dueAt?: number
-    readonly overdue: boolean
-    readonly recheckAt?: number
-    readonly recheckCondition?: string
-    readonly continuationAvailable: boolean | null
-    readonly continuationReason?: string
-  }>
-  readonly decisions: ExecutionList<{
-    readonly id: string
-    readonly question: string
-    readonly reason?: string
-    readonly requestedAt?: number
-    readonly ageMs: number | null
-    readonly releaseCondition?: string
-    readonly overdue: boolean
-  }>
-  readonly reviews: ExecutionList<{
-    readonly unitId: string
-    readonly reviewId?: string
-    readonly stage: string
-    readonly admission: {
-      readonly status: 'waiting' | 'admitted' | 'unknown'
-      readonly at?: number
-      readonly latencyMs?: number
-    }
-    readonly runtimeActivation: {
-      readonly status: string
-      readonly at?: number
-      readonly latencyMs?: number
-      readonly reason?: string
-    }
-    readonly waitingForRuntime: boolean
-    readonly retries: number | null
-    readonly verdict?: string
-  }>
-  readonly integration: ExecutionList<{
-    readonly id: string
-    readonly unitId?: string
-    readonly target?: string
-    readonly state: string
-    readonly receivedAt?: number
-    readonly startedAt?: number
-    readonly completedAt?: number
-    readonly reason?: string
-  }>
+  readonly leadObligations: ExecutionList<LeadObligationView>
+  readonly decisions: ExecutionList<PendingDecisionView>
+  readonly reviews: ExecutionList<ReviewStageView>
+  readonly integration: ExecutionList<IntegrationActivityView>
+}
+
+export interface UsageCauseView {
+  readonly runs: number | null
+  readonly inputTokens: number | null
+  readonly outputTokens: number | null
+  readonly unknownUsage: boolean
 }
 
 export interface LaneView {
@@ -297,6 +318,17 @@ function durationText(ms: number | null | undefined): string {
 
 function statusLabel(t: Translate, key: string, value: string): string {
   return t(`${key}.${value}`)
+}
+
+function usageText(label: string, cause: UsageCauseView, t: Translate): string {
+  return [
+    `${label}: ${valueText(cause.runs, t)}`,
+    `${t('execution.usage.input')}: ${valueText(cause.inputTokens, t)}`,
+    `${t('execution.usage.output')}: ${valueText(cause.outputTokens, t)}`,
+    cause.unknownUsage ? t('execution.usage.unknown') : undefined,
+  ]
+    .filter((entry): entry is string => entry !== undefined)
+    .join(' · ')
 }
 
 function ForeignPressure(props: {
@@ -784,11 +816,11 @@ function AssessmentsSection(props: {
         <dt>{t('execution.usage')}</dt>
         <dd>
           {[
-            `${t('execution.usage.timer')}: ${valueText(usage.timerCount, t)}`,
-            `${t('execution.usage.event')}: ${valueText(usage.eventCount, t)}`,
-            `${t('execution.usage.input')}: ${valueText(usage.inputTokens, t)}`,
-            `${t('execution.usage.output')}: ${valueText(usage.outputTokens, t)}`,
-            usage.unknownUsage ? t('execution.usage.unknown') : undefined,
+            usageText(t('execution.usage.timer'), usage.timer, t),
+            usageText(t('execution.usage.event'), usage.events, t),
+            usage.unknownUsage && !usage.timer.unknownUsage && !usage.events.unknownUsage
+              ? t('execution.usage.unknown')
+              : undefined,
           ]
             .filter((entry): entry is string => entry !== undefined)
             .join(' · ')}
@@ -901,19 +933,20 @@ function AssessmentsSection(props: {
 }
 
 function ObligationsAndDecisions(props: {
-  readonly execution: ExecutionView
+  readonly obligations: ExecutionList<LeadObligationView>
+  readonly decisions: ExecutionList<PendingDecisionView>
   readonly t: Translate
 }): ReactNode {
-  const { execution, t } = props
+  const { obligations, decisions, t } = props
   return (
     <>
       <div className="dsh-wf-group" data-section="execution-obligations">
         <h4 className="dsh-wf-group-title">{t('execution.obligations')}</h4>
-        {execution.leadObligations.items.length === 0 ? (
+        {obligations.items.length === 0 ? (
           <p className="dsh-wf-muted">{t('execution.obligations.empty')}</p>
         ) : (
           <ul className="dsh-wf-runs">
-            {execution.leadObligations.items.map((obligation, index) => (
+            {obligations.items.map((obligation, index) => (
               <li key={`${obligation.id}:${String(index)}`} data-obligation={obligation.id}>
                 <span className="dsh-wf-subject">{obligation.action}</span>
                 <span className="dsh-wf-chip">
@@ -949,11 +982,11 @@ function ObligationsAndDecisions(props: {
       </div>
       <div className="dsh-wf-group" data-section="execution-decisions">
         <h4 className="dsh-wf-group-title">{t('execution.decisions')}</h4>
-        {execution.decisions.items.length === 0 ? (
+        {decisions.items.length === 0 ? (
           <p className="dsh-wf-muted">{t('execution.decisions.empty')}</p>
         ) : (
           <ul className="dsh-wf-runs">
-            {execution.decisions.items.map((decision, index) => (
+            {decisions.items.map((decision, index) => (
               <li key={`${decision.id}:${String(index)}`}>
                 <span className="dsh-wf-subject">{decision.question}</span>
                 {decision.overdue ? (
@@ -978,11 +1011,11 @@ function ObligationsAndDecisions(props: {
 }
 
 function ReviewsSection(props: {
-  readonly execution: ExecutionView
+  readonly reviews: ExecutionList<ReviewStageView>
   readonly t: Translate
 }): ReactNode {
-  const { execution, t } = props
-  if (execution.reviews.items.length === 0) {
+  const { reviews, t } = props
+  if (reviews.items.length === 0) {
     return (
       <div className="dsh-wf-group" data-section="execution-reviews" data-state="empty">
         <h4 className="dsh-wf-group-title">{t('execution.reviews')}</h4>
@@ -1006,7 +1039,7 @@ function ReviewsSection(props: {
             </tr>
           </thead>
           <tbody>
-            {execution.reviews.items.map((review, index) => (
+            {reviews.items.map((review, index) => (
               <tr key={`${review.unitId}:${String(index)}`}>
                 <td>{review.unitId}</td>
                 <td>{review.stage}</td>
@@ -1048,16 +1081,16 @@ function ReviewsSection(props: {
 }
 
 function IntegrationSection(props: {
-  readonly execution: ExecutionView
+  readonly integration: ExecutionList<IntegrationActivityView>
   readonly t: Translate
 }): ReactNode {
-  const { execution, t } = props
-  if (execution.integration.items.length === 0) return null
+  const { integration, t } = props
+  if (integration.items.length === 0) return null
   return (
     <div className="dsh-wf-group" data-section="execution-integration">
       <h4 className="dsh-wf-group-title">{t('execution.integration')}</h4>
       <ul className="dsh-wf-runs">
-        {execution.integration.items.map((activity, index) => (
+        {integration.items.map((activity, index) => (
           <li key={`${activity.id}:${String(index)}`}>
             <span className="dsh-wf-subject">{activity.id}</span>
             <span className="dsh-wf-chip">{activity.state}</span>
@@ -1101,6 +1134,13 @@ export function ExecutionPanel(props: {
       </section>
     )
   }
+  const workspace = execution.workspace
+  const workspaceHasItems =
+    workspace !== undefined &&
+    (workspace.leadObligations.items.length > 0 ||
+      workspace.decisions.items.length > 0 ||
+      workspace.reviews.items.length > 0 ||
+      workspace.integration.items.length > 0)
   return (
     <section
       className="dsh-wf-section"
@@ -1147,12 +1187,28 @@ export function ExecutionPanel(props: {
             <DependenciesAndConstraints execution={view} t={t} />
             <AssessmentsSection execution={view} t={t} />
             <BottlenecksSection execution={view} t={t} />
-            <ObligationsAndDecisions execution={view} t={t} />
-            <ReviewsSection execution={view} t={t} />
-            <IntegrationSection execution={view} t={t} />
+            <ObligationsAndDecisions
+              obligations={view.leadObligations}
+              decisions={view.decisions}
+              t={t}
+            />
+            <ReviewsSection reviews={view.reviews} t={t} />
+            <IntegrationSection integration={view.integration} t={t} />
           </article>
         ))
       )}
+      {workspaceHasItems && workspace !== undefined ? (
+        <div className="dsh-wf-group" data-section="execution-workspace">
+          <h4 className="dsh-wf-group-title">{t('execution.workspaceObservations')}</h4>
+          <ObligationsAndDecisions
+            obligations={workspace.leadObligations}
+            decisions={workspace.decisions}
+            t={t}
+          />
+          <ReviewsSection reviews={workspace.reviews} t={t} />
+          <IntegrationSection integration={workspace.integration} t={t} />
+        </div>
+      ) : null}
       <ForeignPressure execution={execution} t={t} />
     </section>
   )

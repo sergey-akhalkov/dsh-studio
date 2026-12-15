@@ -13,6 +13,7 @@ import type {
   LaneMode,
   LaneState,
 } from './contracts.js'
+import { computeSchedulingCapacity, type SchedulerEnvironment } from './scheduler.js'
 
 /**
  * Read-only projection of the continuous execution registry. The projection
@@ -78,7 +79,7 @@ export interface ExecutionUnitView {
 export interface OutcomeCoverageView {
   readonly id: string
   readonly description: string
-  readonly laneIds: readonly string[]
+  readonly laneIds: ProjectedList<string>
   readonly assessed: boolean
 }
 
@@ -87,9 +88,9 @@ export interface UnitCoverageView {
   readonly change?: string
   readonly tasks: readonly string[]
   readonly paths: readonly string[]
-  readonly laneIds: readonly string[]
-  readonly coveredTasks: readonly string[]
-  readonly uncoveredTasks: readonly string[]
+  readonly laneIds: ProjectedList<string>
+  readonly coveredTasks: ProjectedList<string>
+  readonly uncoveredTasks: ProjectedList<string>
   readonly state: 'covered' | 'partial' | 'uncovered'
   readonly assessed: boolean
 }
@@ -242,11 +243,16 @@ export interface AssessmentRouteView {
   readonly recovery?: string
 }
 
-export interface AssessmentUsageView {
-  readonly timerCount: number | null
-  readonly eventCount: number | null
+export interface UsageCauseView {
+  readonly runs: number | null
   readonly inputTokens: number | null
   readonly outputTokens: number | null
+  readonly unknownUsage: boolean
+}
+
+export interface AssessmentUsageView {
+  readonly timer: UsageCauseView
+  readonly events: UsageCauseView
   readonly unknownUsage: boolean
 }
 
@@ -355,6 +361,9 @@ export interface IntegrationActivityView {
 
 export interface ExecutionView {
   readonly executionId: string
+  readonly rootSessionId: string
+  readonly startedAt?: number
+  readonly endedAt?: number
   readonly state: ExecutionState
   readonly completion: ExecutionSummary['completion']
   readonly parallel: boolean
@@ -419,8 +428,17 @@ export interface ExecutionProjection {
   readonly reason?: string
   readonly generatedAt: number
   readonly executions: ProjectedList<ExecutionView>
+  readonly workspace: WorkspaceObservationsView
   readonly capacity: ExecutionCapacityView
   readonly foreignPressure: ForeignPressureView
+}
+
+/** Observations with no confirmed execution attribution, kept workspace-scoped. */
+export interface WorkspaceObservationsView {
+  readonly leadObligations: ProjectedList<LeadObligationView>
+  readonly decisions: ProjectedList<PendingDecisionView>
+  readonly reviews: ProjectedList<ReviewStageView>
+  readonly integration: ProjectedList<IntegrationActivityView>
 }
 
 export interface AssessmentRouteObservation {
@@ -432,11 +450,16 @@ export interface AssessmentRouteObservation {
   readonly recovery?: string
 }
 
-export interface ExecutionUsageObservation {
-  readonly timerCount?: number
-  readonly eventCount?: number
+export interface UsageCauseObservation {
+  readonly runs?: number
   readonly inputTokens?: number
   readonly outputTokens?: number
+  readonly unknown?: boolean
+}
+
+export interface ExecutionUsageObservation {
+  readonly timer?: UsageCauseObservation
+  readonly events?: UsageCauseObservation
   readonly unknown?: boolean
 }
 
@@ -520,6 +543,9 @@ export interface ExecutionObservations {
 export interface ExecutionProjectionSource {
   readonly registry: ExecutionRegistryState
   readonly observations?: ExecutionObservations
+  /** Set when the persisted registry could not be read, parsed or verified. */
+  readonly availability?: 'available' | 'unavailable'
+  readonly reason?: string
 }
 
 export interface ExecutionProjectionScope {
@@ -579,6 +605,15 @@ function projectedList<T>(items: readonly T[], limit: number): ProjectedList<T> 
     total: items.length,
     truncated: items.length > limit,
   }
+}
+
+// Canonical obligation identities match planning.ts acceptedObligations.
+function outcomeObligationId(outcomeId: string): string {
+  return `outcome:${outcomeId}`
+}
+
+function taskObligationId(unitId: string, taskId: string): string {
+  return `task:${unitId}:${taskId}`
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -665,31 +700,26 @@ function projectRoute(route: AssessmentRouteObservation | undefined): Assessment
   }
 }
 
-function projectUsage(usage: ExecutionUsageObservation | undefined): AssessmentUsageView {
-  if (usage === undefined) {
-    return {
-      timerCount: null,
-      eventCount: null,
-      inputTokens: null,
-      outputTokens: null,
-      unknownUsage: true,
-    }
-  }
-  const timerCount = nonNegativeCount(usage.timerCount)
-  const eventCount = nonNegativeCount(usage.eventCount)
-  const inputTokens = nonNegativeCount(usage.inputTokens)
-  const outputTokens = nonNegativeCount(usage.outputTokens)
+function projectUsageCause(cause: UsageCauseObservation | undefined): UsageCauseView {
+  const runs = nonNegativeCount(cause?.runs)
+  const inputTokens = nonNegativeCount(cause?.inputTokens)
+  const outputTokens = nonNegativeCount(cause?.outputTokens)
   return {
-    timerCount,
-    eventCount,
+    runs,
     inputTokens,
     outputTokens,
     unknownUsage:
-      usage.unknown === true ||
-      timerCount === null ||
-      eventCount === null ||
-      inputTokens === null ||
-      outputTokens === null,
+      cause?.unknown === true || runs === null || inputTokens === null || outputTokens === null,
+  }
+}
+
+function projectUsage(usage: ExecutionUsageObservation | undefined): AssessmentUsageView {
+  const timer = projectUsageCause(usage?.timer)
+  const events = projectUsageCause(usage?.events)
+  return {
+    timer,
+    events,
+    unknownUsage: usage?.unknown === true || timer.unknownUsage || events.unknownUsage,
   }
 }
 
@@ -803,12 +833,12 @@ function projectBottleneck(record: BottleneckRecord, now: number): BottleneckVie
 
 function projectReviews(
   observations: readonly ReviewStageObservation[] | undefined,
-  ownExecutionIds: ReadonlySet<string>,
+  executionId: string | undefined,
 ): ReviewStageView[] {
   if (!Array.isArray(observations)) return []
   const views: Array<{ readonly view: ReviewStageView; readonly eligibleAt: number }> = []
   for (const review of observations) {
-    if (review.executionId !== undefined && !ownExecutionIds.has(review.executionId)) continue
+    if (review.executionId !== executionId) continue
     const eligibleAt = finiteNumber(review.eligibleAt)
     const admittedAt = finiteNumber(review.admittedAt)
     const providerAttemptAt = finiteNumber(review.providerAttemptAt)
@@ -893,14 +923,13 @@ function projectReviews(
 
 function projectLeadObligations(
   observations: readonly LeadObligationObservation[] | undefined,
-  ownExecutionIds: ReadonlySet<string>,
+  executionId: string | undefined,
   now: number,
 ): LeadObligationView[] {
   if (!Array.isArray(observations)) return []
   const views: LeadObligationView[] = []
   for (const obligation of observations) {
-    if (obligation.executionId !== undefined && !ownExecutionIds.has(obligation.executionId))
-      continue
+    if (obligation.executionId !== executionId) continue
     const action = safeText(obligation.action)
     if (action === undefined) continue
     const state =
@@ -946,13 +975,13 @@ function projectLeadObligations(
 
 function projectDecisions(
   observations: readonly PendingDecisionObservation[] | undefined,
-  ownExecutionIds: ReadonlySet<string>,
+  executionId: string | undefined,
   now: number,
 ): PendingDecisionView[] {
   if (!Array.isArray(observations)) return []
   const views: PendingDecisionView[] = []
   for (const decision of observations) {
-    if (decision.executionId !== undefined && !ownExecutionIds.has(decision.executionId)) continue
+    if (decision.executionId !== executionId) continue
     const question = safeText(decision.question)
     if (question === undefined) continue
     const requestedAt = finiteNumber(decision.requestedAt)
@@ -980,12 +1009,12 @@ function projectDecisions(
 
 function projectIntegration(
   observations: readonly IntegrationActivityObservation[] | undefined,
-  ownExecutionIds: ReadonlySet<string>,
+  executionId: string | undefined,
 ): IntegrationActivityView[] {
   if (!Array.isArray(observations)) return []
   const views: IntegrationActivityView[] = []
   for (const activity of observations) {
-    if (activity.executionId !== undefined && !ownExecutionIds.has(activity.executionId)) continue
+    if (activity.executionId !== executionId) continue
     const state =
       activity.state === 'waiting' ||
       activity.state === 'in_progress' ||
@@ -1041,7 +1070,6 @@ function projectExecution(
   registry: ExecutionRegistryState,
   observations: ExecutionObservations | undefined,
   laneIndex: WorkspaceLaneIndex,
-  ownExecutionIds: ReadonlySet<string>,
   ownIds: ReadonlySet<string>,
   now: number,
 ): ExecutionView {
@@ -1061,6 +1089,12 @@ function projectExecution(
     ...summary.assessmentsDue,
     ...(registry.triggers[executionId] ?? []),
   ])
+  const triggerTimes = [...rawTriggers.values()]
+    .map((trigger) => finiteNumber(trigger.observedAt))
+    .filter((value): value is number => value !== undefined)
+  const startedAt = triggerTimes.length === 0 ? undefined : Math.min(...triggerTimes)
+  const stoppedAt = finiteNumber(registry.stopped[executionId]?.at)
+  const endedAt = TERMINAL_DISARMED_STATES.has(summary.state) ? stoppedAt : undefined
   const assessments = [...(registry.assessments[executionId] ?? [])]
   const latestAssessment =
     assessments.length === 0 ? undefined : assessments[assessments.length - 1]
@@ -1081,7 +1115,7 @@ function projectExecution(
     const overdue =
       covering === undefined &&
       observedAt !== undefined &&
-      now - observedAt > TRIGGER_COVERAGE_WINDOW_MS
+      now - observedAt >= TRIGGER_COVERAGE_WINDOW_MS
     const view: TriggerFreshnessView = {
       triggerId: safeIdentity(trigger.triggerId) ?? 'unknown',
       kind: trigger.kind,
@@ -1117,7 +1151,7 @@ function projectExecution(
     oldestUncoveredTrigger === undefined ? undefined : oldestUncoveredObservedAt
   const oldestUncoveredAgeMs = ageMs(now, oldestUncoveredAt)
   const overdueByMs =
-    oldestUncoveredAgeMs !== null && oldestUncoveredAgeMs > TRIGGER_COVERAGE_WINDOW_MS
+    oldestUncoveredAgeMs !== null && oldestUncoveredAgeMs >= TRIGGER_COVERAGE_WINDOW_MS
       ? oldestUncoveredAgeMs - TRIGGER_COVERAGE_WINDOW_MS
       : undefined
 
@@ -1276,24 +1310,28 @@ function projectExecution(
     })
 
   const unitLaneIds = new Map<string, string[]>()
-  for (const lane of lanes) {
+  const coveredTasksByUnit = new Map<string, Set<string>>()
+  for (const lane of [...lanes].sort((left, right) => compareText(left.id, right.id))) {
     const list = unitLaneIds.get(lane.unitId) ?? []
     list.push(safeIdentity(lane.id) ?? 'unknown')
     unitLaneIds.set(lane.unitId, list)
-  }
-  const coveredTaskIds = new Set<string>()
-  for (const lane of lanes) {
-    for (const task of lane.taskCoverage) coveredTaskIds.add(task)
+    const covered = coveredTasksByUnit.get(lane.unitId) ?? new Set<string>()
+    for (const task of lane.taskCoverage) covered.add(task)
+    coveredTasksByUnit.set(lane.unitId, covered)
   }
   const latestCovered = new Set(latestValidated?.coveredObligations ?? [])
   const outcomeViews: OutcomeCoverageView[] = summary.outcomes.map((outcome) => ({
     id: safeIdentity(outcome.id) ?? 'unknown',
     description: safeText(outcome.description) ?? 'unknown',
-    laneIds: unitLaneIds.get(outcome.id) ?? [],
-    assessed: latestCovered.has(outcome.id),
+    laneIds: projectedList(
+      unitLaneIds.get(outcome.id) ?? [],
+      EXECUTION_PROJECTION_LIMITS.stringList,
+    ),
+    assessed: latestCovered.has(outcomeObligationId(outcome.id)),
   }))
   const unitViews: UnitCoverageView[] = summary.units
     .map((unit): UnitCoverageView => {
+      const coveredTaskIds = coveredTasksByUnit.get(unit.id) ?? new Set<string>()
       const unitTaskIds = unit.tasks.filter((task) => coveredTaskIds.has(task))
       const uncovered = unit.tasks.filter((task) => !coveredTaskIds.has(task))
       const laneIds = unitLaneIds.get(unit.id) ?? []
@@ -1312,11 +1350,19 @@ function projectExecution(
         ...(safeText(unit.change) === undefined ? {} : { change: safeText(unit.change) }),
         tasks: safeList(unit.tasks, 60, EXECUTION_PROJECTION_LIMITS.identity),
         paths: safeList(unit.paths, 40),
-        laneIds,
-        coveredTasks: unitTaskIds.map((task) => safeIdentity(task) ?? 'unknown'),
-        uncoveredTasks: uncovered.map((task) => safeIdentity(task) ?? 'unknown'),
+        laneIds: projectedList(laneIds, EXECUTION_PROJECTION_LIMITS.stringList),
+        coveredTasks: projectedList(
+          unitTaskIds.map((task) => safeIdentity(task) ?? 'unknown'),
+          EXECUTION_PROJECTION_LIMITS.stringList,
+        ),
+        uncoveredTasks: projectedList(
+          uncovered.map((task) => safeIdentity(task) ?? 'unknown'),
+          EXECUTION_PROJECTION_LIMITS.stringList,
+        ),
         state,
-        assessed: latestCovered.has(unit.id),
+        assessed:
+          latestValidated !== undefined &&
+          unit.tasks.every((task) => latestCovered.has(taskObligationId(unit.id, task))),
       }
     })
     .sort((left, right) => compareText(left.id, right.id))
@@ -1342,11 +1388,16 @@ function projectExecution(
       units: summary.units.length,
       tasks: summary.units.reduce((sum, unit) => sum + unit.tasks.length, 0),
       coveredTasks: summary.units.reduce(
-        (sum, unit) => sum + unit.tasks.filter((task) => coveredTaskIds.has(task)).length,
+        (sum, unit) =>
+          sum +
+          unit.tasks.filter((task) => coveredTasksByUnit.get(unit.id)?.has(task) ?? false).length,
         0,
       ),
       uncoveredTasks: summary.units.reduce(
-        (sum, unit) => sum + unit.tasks.filter((task) => !coveredTaskIds.has(task)).length,
+        (sum, unit) =>
+          sum +
+          unit.tasks.filter((task) => !(coveredTasksByUnit.get(unit.id)?.has(task) ?? false))
+            .length,
         0,
       ),
       coveredObligations: latestValidated?.coveredObligations.length ?? 0,
@@ -1404,17 +1455,16 @@ function projectExecution(
     )
     .map((record) => projectBottleneck(record, now))
 
-  const leadObligations = projectLeadObligations(
-    observations?.leadObligations,
-    ownExecutionIds,
-    now,
-  )
-  const decisions = projectDecisions(observations?.decisions, ownExecutionIds, now)
-  const reviews = projectReviews(observations?.reviews, ownExecutionIds)
-  const integration = projectIntegration(observations?.integration, ownExecutionIds)
+  const leadObligations = projectLeadObligations(observations?.leadObligations, executionId, now)
+  const decisions = projectDecisions(observations?.decisions, executionId, now)
+  const reviews = projectReviews(observations?.reviews, executionId)
+  const integration = projectIntegration(observations?.integration, executionId)
 
   return {
     executionId: safeIdentity(executionId) ?? 'unknown',
+    rootSessionId: safeIdentity(summary.rootSessionId) ?? 'unknown',
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(endedAt === undefined ? {} : { endedAt }),
     state: summary.state,
     completion: summary.completion,
     parallel: summary.parallel,
@@ -1502,6 +1552,16 @@ function emptyForeignPressure(): ForeignPressureView {
   }
 }
 
+function emptyWorkspaceObservations(): WorkspaceObservationsView {
+  const empty = <T>(): ProjectedList<T> => ({ items: [], total: 0, truncated: false })
+  return {
+    leadObligations: empty(),
+    decisions: empty(),
+    reviews: empty(),
+    integration: empty(),
+  }
+}
+
 export function unavailableExecutionProjection(
   generatedAt = Date.now(),
   reason = 'execution observations are unavailable',
@@ -1511,6 +1571,7 @@ export function unavailableExecutionProjection(
     reason: safeText(reason) ?? 'execution observations are unavailable',
     generatedAt: finiteNumber(generatedAt) ?? 0,
     executions: { items: [], total: 0, truncated: false },
+    workspace: emptyWorkspaceObservations(),
     capacity: {
       repository: {
         limit: null,
@@ -1548,9 +1609,15 @@ export function projectExecutionStatus(
   scope: ExecutionProjectionScope,
 ): ExecutionProjection {
   if (source === undefined) return unavailableExecutionProjection(scope.now)
+  const now = finiteNumber(scope.now) ?? 0
+  if ('registry' in source && source.availability === 'unavailable') {
+    return unavailableExecutionProjection(
+      now,
+      source.reason ?? 'the execution registry is unreadable or unverified',
+    )
+  }
   const registry = 'registry' in source ? source.registry : source
   const observations = 'registry' in source ? source.observations : undefined
-  const now = finiteNumber(scope.now) ?? 0
   const workspaceId = scope.workspaceId
   const allSummaries = Object.values(registry.executions)
   const ownSummaries = allSummaries
@@ -1610,20 +1677,61 @@ export function projectExecutionStatus(
   const foreignWritingOccupied =
     observedForeignWriting === null ? foreignWritingDerived : observedForeignWriting
   const observedLimit = nonNegativeCount(repositoryObservation?.writingLimit)
-  const summaryLimits = ownSummaries
-    .map((summary) => finiteNumber(summary.writingLimit))
-    .filter((value): value is number => value !== undefined && value >= 0)
   const summaryCeilings = ownSummaries
     .map((summary) => finiteNumber(summary.maxWriteLanes))
-    .filter((value): value is number => value !== undefined && value >= 0)
-  const repositoryLimit =
-    observedLimit !== null
-      ? observedLimit
-      : summaryLimits.length > 0
-        ? Math.max(...summaryLimits)
-        : null
-  const maxWriteLanes = summaryCeilings.length > 0 ? Math.max(...summaryCeilings) : null
-  const totalWritingOccupied = ownWritingOccupied + foreignWritingOccupied
+    .filter((value): value is number => value !== undefined && value > 0)
+  const maxWriteLanes = summaryCeilings.length > 0 ? Math.min(...summaryCeilings) : null
+  // Match the scheduler's effective repository limit and active occupancy using
+  // the same merged lane view the projection displays.
+  const capacityRegistry: ExecutionRegistryState = {
+    ...registry,
+    executions: Object.fromEntries(
+      Object.entries(registry.executions).map(([id, entry]) => [
+        id,
+        { ...entry, lanes: lanesForExecution(entry, laneIndex.byExecution) },
+      ]),
+    ),
+  }
+  const schedulerEnvironment: SchedulerEnvironment =
+    observedLimit === null ? {} : { repositoryWritingLimit: observedLimit }
+  const schedulingCapacity = computeSchedulingCapacity(capacityRegistry, schedulerEnvironment)
+  const ownAttemptIds = new Set(
+    Object.values(registry.assignments)
+      .filter((attempt) => ownExecutionIds.has(attempt.executionId))
+      .map((attempt) => attempt.assignmentId),
+  )
+  let selectedRepository: (typeof schedulingCapacity.repositories)[string] | undefined
+  for (const repositoryId of [...new Set(ownSummaries.map((entry) => entry.repositoryId))].sort(
+    compareText,
+  )) {
+    const candidate = schedulingCapacity.repositories[repositoryId]
+    if (candidate === undefined) continue
+    if (
+      selectedRepository === undefined ||
+      candidate.available < selectedRepository.available ||
+      (candidate.available === selectedRepository.available &&
+        candidate.limit < selectedRepository.limit) ||
+      (candidate.available === selectedRepository.available &&
+        candidate.limit === selectedRepository.limit &&
+        compareText(candidate.repositoryId, selectedRepository.repositoryId) < 0)
+    )
+      selectedRepository = candidate
+  }
+  let repositoryLimit: number | null
+  let ownCapacityOccupied = ownWritingOccupied
+  let repositoryForeignOccupied = foreignWritingOccupied
+  let totalWritingOccupied = ownWritingOccupied + foreignWritingOccupied
+  if (selectedRepository !== undefined) {
+    repositoryLimit = selectedRepository.limit
+    ownCapacityOccupied = selectedRepository.occupyingIds.filter((id) =>
+      ownAttemptIds.has(id),
+    ).length
+    repositoryForeignOccupied =
+      observedForeignWriting ?? Math.max(0, selectedRepository.occupied - ownCapacityOccupied)
+    totalWritingOccupied = ownCapacityOccupied + repositoryForeignOccupied
+  } else {
+    repositoryLimit = observedLimit
+  }
   const runtimeObservation = observations?.capacity?.runtime
   const runtimeLimit = nonNegativeCount(runtimeObservation?.limit)
   const runtimeOccupied = nonNegativeCount(runtimeObservation?.occupied)
@@ -1644,18 +1752,37 @@ export function projectExecutionStatus(
       : null
   const foreignExecutions = foreignSummaries.length
   const executionViews = ownSummaries.map((summary) =>
-    projectExecution(summary, registry, observations, laneIndex, ownExecutionIds, ownIds, now),
+    projectExecution(summary, registry, observations, laneIndex, ownIds, now),
   )
+  const workspace: WorkspaceObservationsView = {
+    leadObligations: projectedList(
+      projectLeadObligations(observations?.leadObligations, undefined, now),
+      EXECUTION_PROJECTION_LIMITS.obligations,
+    ),
+    decisions: projectedList(
+      projectDecisions(observations?.decisions, undefined, now),
+      EXECUTION_PROJECTION_LIMITS.decisions,
+    ),
+    reviews: projectedList(
+      projectReviews(observations?.reviews, undefined),
+      EXECUTION_PROJECTION_LIMITS.reviews,
+    ),
+    integration: projectedList(
+      projectIntegration(observations?.integration, undefined),
+      EXECUTION_PROJECTION_LIMITS.integration,
+    ),
+  }
   return {
     availability: 'available',
     generatedAt: now,
     executions: projectedList(executionViews, EXECUTION_PROJECTION_LIMITS.executions),
+    workspace,
     capacity: {
       repository: {
         limit: repositoryLimit,
         maxWriteLanes,
-        ownOccupied: ownWritingOccupied,
-        foreignOccupied: foreignWritingOccupied,
+        ownOccupied: ownCapacityOccupied,
+        foreignOccupied: repositoryForeignOccupied,
         totalOccupied: totalWritingOccupied,
         headroom:
           repositoryLimit === null ? null : Math.max(0, repositoryLimit - totalWritingOccupied),
