@@ -956,6 +956,7 @@ describe('dependency check', () => {
         },
       ],
     })
+    const fixedNow = Date.now() + 300
     const holder = await acquireCheckoutLock({
       root,
       job: 'proposal',
@@ -963,7 +964,7 @@ describe('dependency check', () => {
       git: harnessed.seams.git,
       ttlMs: 100,
       waitMs: 0,
-      now: () => Date.now(),
+      now: () => fixedNow,
     })
     expect(holder).toMatchObject({ acquired: true })
 

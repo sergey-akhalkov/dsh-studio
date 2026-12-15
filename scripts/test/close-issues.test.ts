@@ -314,4 +314,37 @@ describe('close-issues apply', () => {
       expect(issue.state).toBe('CLOSED')
     },
   )
+
+  it.each([
+    ['missing labels', '{"state":"OPEN","comments":[],"url":"https://github.com/o/r/issues/7"}'],
+    ['missing comments', '{"state":"OPEN","labels":[],"url":"https://github.com/o/r/issues/7"}'],
+    ['missing state', '{"labels":[],"comments":[],"url":"https://github.com/o/r/issues/7"}'],
+    ['missing url', '{"state":"OPEN","labels":[],"comments":[]}'],
+    [
+      'malformed labels',
+      '{"state":"OPEN","labels":[{"name":7}],"comments":[],"url":"https://github.com/o/r/issues/7"}',
+    ],
+    [
+      'malformed comments',
+      '{"state":"OPEN","labels":[],"comments":[{"body":7}],"url":"https://github.com/o/r/issues/7"}',
+    ],
+    ['unreadable JSON', 'not-json'],
+  ])('fails closed on %s without commenting or closing the issue', (_label, snapshot) => {
+    const plan = planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (args[1] === 'view') return ok(snapshot)
+      return ok('')
+    }
+    expect(() => applyPlan(plan, 'v1.0.0', command, () => undefined)).toThrow(/issue 7/u)
+    expect(calls.filter((call) => call[2] === 'comment' || call[2] === 'close')).toEqual([])
+  })
 })

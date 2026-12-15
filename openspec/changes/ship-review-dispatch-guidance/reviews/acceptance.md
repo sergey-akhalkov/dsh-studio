@@ -6,6 +6,11 @@ Isolated acceptance of the packaged setup for `ship-review-dispatch-guidance` ta
 repositories and a throwaway package copy under `.tmp/review-dispatch-accept/`; the live harness home
 and Desktop profile were not used.
 
+The lane merged `main` fast-forward to `cb9326672c1452c8ddbb866eaf4223ac2a19a112` on 2026-12-14.
+The packaged `contract.md` and `task-lanes.md` assets, their source copies, and the shipped
+`reviewAutostart`/`reviewers` defaults remained unchanged at that revision; the narrow checks below
+were re-run on the merged checkout.
+
 ## Reproduction and harness
 
 - CLI: `pnpm dlx @deepseek-ai/dsh@0.2.2-rc.2 --version` printed `0.2.2-rc.2` with exit code 0.
@@ -149,18 +154,23 @@ the `accept-red` profile linked that copy. The same driver, fixture, workspace s
 
 ## Narrow checks
 
-Run in the lane worktree on the evidence change (no full gate, build, or live review):
+Run in the lane worktree on the merged evidence revision `cb9326672c1452c8ddbb866eaf4223ac2a19a112`
+(no full gate, build, or live review):
 
 | Command | Result |
 | --- | --- |
-| `pnpm gen:check` | exit 0; `962 generated files match (30 plugin(s))` |
-| `pnpm validate:repo` | exit 0; `2264 file(s) scanned, 30 plugin package(s), AGENTS.md 15994 bytes (budget 16000), no problems` |
+| `pnpm gen:check` | exit 0; `964 generated files match (29 plugin(s))` |
+| `pnpm validate:repo` | exit 0; `2289 file(s) scanned, 29 plugin package(s), AGENTS.md 16000 bytes (budget 16000), no problems` |
 | `pnpm exec openspec validate ship-review-dispatch-guidance --strict` | exit 0; `Change 'ship-review-dispatch-guidance' is valid` |
+| `git diff --check` | exit 0; no whitespace errors |
 | Biome | not applicable: `openspec/` is excluded by `biome.json` (`!openspec`); no non-openspec file changed |
 
 ## Scope limits and task 3.4 remainder
 
 Task 3.3 is satisfied by the isolated packaged-setup acceptance above. Task 3.4 is not claimed
 here: the lead's single integration batch must run `pnpm validate:repo` and `pnpm check` on the
-pinned combined revision, then verify `git diff --exit-code` and `pnpm gen:check`. No `pnpm check`,
-`pnpm validate`, or `pnpm build` was run in this lane so that batch remains the lead's gate.
+pinned combined revision (currently `cb9326672c1452c8ddbb866eaf4223ac2a19a112`, or the lead's
+pinned integration revision), then verify `git diff --exit-code` after the build and
+`pnpm gen:check`. Record the tested revision and results here, then tick 3.4. No `pnpm check`,
+`pnpm validate`, or `pnpm build` was run in this lane so that batch remains the lead's gate. The
+task-review wave for 3.4, delta sync into the main specs, and archive remain with the lead.

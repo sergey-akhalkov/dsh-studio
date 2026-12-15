@@ -121,19 +121,57 @@ function readIssue(issue: number, command: Command): IssueSnapshot {
     'state,labels,comments,url',
   ])
   if (result.status !== 0) {
-    throw new Error(`gh issue view ${issue} failed: ${detailOf(result)}`)
+    throw new Error(`issue ${issue}: gh issue view failed: ${detailOf(result)}`)
   }
-  const parsed = JSON.parse(result.stdout) as {
-    state?: string
-    labels?: Array<{ name?: string }>
-    comments?: Array<{ body?: string }>
-    url?: string
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    throw new Error(`issue ${issue}: gh issue view returned unreadable JSON; nothing was changed`)
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`issue ${issue}: gh issue view returned no issue object; nothing was changed`)
+  }
+  const record = parsed as Record<string, unknown>
+  if (record.state !== 'OPEN' && record.state !== 'CLOSED') {
+    throw new Error(`issue ${issue}: gh issue view returned no readable state; nothing was changed`)
+  }
+  if (
+    !Array.isArray(record.labels) ||
+    record.labels.some(
+      (label) =>
+        typeof label !== 'object' ||
+        label === null ||
+        Array.isArray(label) ||
+        typeof (label as { name?: unknown }).name !== 'string',
+    )
+  ) {
+    throw new Error(
+      `issue ${issue}: gh issue view returned no readable labels; nothing was changed`,
+    )
+  }
+  if (
+    !Array.isArray(record.comments) ||
+    record.comments.some(
+      (comment) =>
+        typeof comment !== 'object' ||
+        comment === null ||
+        Array.isArray(comment) ||
+        typeof (comment as { body?: unknown }).body !== 'string',
+    )
+  ) {
+    throw new Error(
+      `issue ${issue}: gh issue view returned no readable comments; nothing was changed`,
+    )
+  }
+  if (typeof record.url !== 'string' || record.url.trim() === '') {
+    throw new Error(`issue ${issue}: gh issue view returned no readable url; nothing was changed`)
   }
   return {
-    state: parsed.state ?? '',
-    labels: (parsed.labels ?? []).map((label) => label.name ?? ''),
-    url: parsed.url ?? '',
-    comments: (parsed.comments ?? []).map((comment) => comment.body ?? ''),
+    state: record.state,
+    labels: (record.labels as Array<{ name: string }>).map((label) => label.name),
+    url: record.url,
+    comments: (record.comments as Array<{ body: string }>).map((comment) => comment.body),
   }
 }
 

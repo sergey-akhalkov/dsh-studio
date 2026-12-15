@@ -41,6 +41,9 @@ function sameEntry(entry: ReviewEntry, other: ReviewEntry | undefined): boolean 
     entry.attempt === other.attempt &&
     entry.since === other.since &&
     entry.title === other.title &&
+    entry.ageMs === other.ageMs &&
+    entry.expired === other.expired &&
+    entry.expiryReason === other.expiryReason &&
     leftPrompt === rightPrompt &&
     (entry.state !== 'settled' ||
       (other.state === 'settled' &&
@@ -81,7 +84,8 @@ export function sessionEntries(
 export function openReviewEntries(entries: readonly ReviewEntry[]): readonly LiveReviewEntry[] {
   return entries.filter(
     (entry): entry is LiveReviewEntry =>
-      entry.state === 'starting' || entry.state === 'live' || entry.state === 'waiting',
+      (entry.state === 'starting' || entry.state === 'live' || entry.state === 'waiting') &&
+      entry.expired !== true,
   )
 }
 
@@ -90,7 +94,7 @@ export function openReviewEntries(entries: readonly ReviewEntry[]): readonly Liv
  * A waiting review has no work in this session, so an idle row shows no mark.
  */
 export function markEntry(entries: readonly LiveReviewEntry[]): LiveReviewEntry | undefined {
-  return entries.find((entry) => entry.state !== 'waiting')
+  return entries.find((entry) => entry.state !== 'waiting' && entry.expired !== true)
 }
 
 export interface ReviewMarkView {

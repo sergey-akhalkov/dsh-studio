@@ -119,7 +119,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the twelve Host tools without spawning or using the network', async () => {
+  it('registers the thirteen Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -134,6 +134,7 @@ describe('backlog plugin', () => {
       'backlog_monitor',
       'backlog_proposal',
       'backlog_publish',
+      'backlog_release',
       'performance_evidence',
       'performance_window',
     ])
@@ -157,7 +158,7 @@ describe('backlog plugin', () => {
     const provider = providers[0]
     expect(provider?.name).toBe('dsh-studio-backlog')
     const candidates = (await provider?.list()) ?? []
-    expect(candidates).toHaveLength(9)
+    expect(candidates).toHaveLength(10)
     const candidate = candidates[0]
     expect(candidate).toMatchObject({
       name: 'backlog',
@@ -184,6 +185,7 @@ describe('backlog plugin', () => {
       'backlog-implementation',
       'backlog-monitor',
       'backlog-dependency-update',
+      'backlog-release',
     ])
     for (const candidate of candidates) {
       const asset = readFileSync(join(packageDir, 'assets', candidate.name, 'SKILL.md'), 'utf8')
@@ -195,6 +197,26 @@ describe('backlog plugin', () => {
         new RegExp(`assets/${candidate.name}/SKILL\\.md$`, 'u'),
       )
     }
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      files?: string[]
+    }
+    expect(manifest.files).toContain('assets/backlog-release/SKILL.md')
+    expect(manifest.files).toContain('assets/backlog-dependency-update/SKILL.md')
+    expect(
+      existsSync(
+        join(
+          packageDir,
+          '..',
+          'setup',
+          'node_modules',
+          '@dsh-studio',
+          'plugin-backlog',
+          'assets',
+          'backlog-release',
+          'SKILL.md',
+        ),
+      ),
+    ).toBe(true)
   })
 
   it('keeps the catalog description identical to the asset frontmatter', async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { BacklogConfig, JobConfig } from './config.js'
-import { recurrenceOf } from './performance-evidence.js'
+import { parsePerformanceRrule } from './config.js'
 import { readTaskBinding, writeTaskBinding } from './state.js'
 
 /**
@@ -146,7 +146,9 @@ export function jobPrompt(
   const kindNote =
     job.kind === 'monitor'
       ? 'Process every open automation pull request through the monitor protocol.'
-      : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`
+      : job.kind === 'release'
+        ? 'Run its scheduled release protocol through backlog_release only: plan, then prepare, publish, and status under the Host guards; stop without initiating a release when the registry disables the release job at task entry.'
+        : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`
   const lines = [
     `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
     kindNote,
@@ -161,6 +163,11 @@ export function jobPrompt(
   if (job.id === 'performance-tuning' && options.mainRoot !== undefined) {
     lines.push(
       `Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to performance_evidence; claim and freeze the derived scheduled window with performance_window only.`,
+    )
+  }
+  if (job.kind === 'release') {
+    lines.push(
+      'Never create tags or GitHub Releases, never push outside backlog_release, never override the Host version or the validated notes, and stop with the reported reason on a deferred, blocked, or breaking decision.',
     )
   }
   return lines.join(' ')
@@ -285,7 +292,7 @@ export async function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>
   }
 
   for (const job of enabledJobs.values()) {
-    if (job.id === 'performance-tuning' && recurrenceOf(job.rrule) === undefined) {
+    if (job.id === 'performance-tuning' && parsePerformanceRrule(job.rrule) === undefined) {
       throw new Error(
         '"jobs.performance-tuning.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the performance task',
       )

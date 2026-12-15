@@ -159,4 +159,51 @@ describe('backlog job skills', () => {
     expect(text).toContain('backlog_publish')
     expect(text).toContain('README.md')
   })
+
+  it('release: Host decisions, read-only planning, enabled gate, prohibited mutations, and notes rules', () => {
+    const text = prose(skill('backlog-release'))
+    for (const phrase of [
+      'Host owns every release decision',
+      'plan, prepare, publish, and status',
+      'read-only planning',
+      'When it is disabled, stop without initiating a release',
+      'backlog_release',
+      'docs/release-notes/v<V>.md',
+      'English summary',
+      'comparison link',
+      'complete local release gate',
+      'Never run `gh release create`',
+      'Never override the Host version decision',
+      'never edit the tracked notes file directly',
+      'never pushes tags',
+      'two-hour pending threshold',
+      'issue #55',
+    ]) {
+      expect(text).toContain(phrase)
+    }
+  })
+
+  it('implementation: shared planner, version policy, and open-release refusal while daily is enabled', () => {
+    const text = prose(skill('backlog-implementation'))
+    expect(text).toContain('shared daily release planner')
+    expect(text).toContain('planReleaseWindow')
+    expect(text).toContain('direct commits')
+    expect(text).toContain('removed capability or requirement')
+    expect(text).toContain('asks the owner for the major version')
+    expect(text).toContain('While the daily `release` job is enabled')
+    expect(text).toContain('`action: "open-release"` is rejected')
+    expect(text).toContain('owner-controlled release pull request path remains usable')
+  })
+
+  it('monitor: read-only unfinished release observation, status reconciliation, two hours, and one escalation', () => {
+    const text = prose(skill('backlog-monitor'))
+    expect(text).toContain('Daily release observation is read-only')
+    expect(text).toContain('backlog_release(action: "status")')
+    expect(text).toContain(
+      'without preparing, building, pushing, initiating a release, or merging a release pull request',
+    )
+    expect(text).toContain('two hours')
+    expect(text).toContain('at most one escalation')
+    expect(text).toContain('Disabling the release job stops new initiation')
+  })
 })

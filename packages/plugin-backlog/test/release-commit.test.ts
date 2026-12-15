@@ -1,0 +1,244 @@
+import { describe, expect, it } from 'vitest'
+import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import {
+  compareCloseoutPreview,
+  parseCloseoutPreview,
+  releaseCommitMessage,
+  stageAndCommitRelease,
+} from '../src/host/release-commit.ts'
+
+const HEAD = 'a1'.repeat(20)
+const COMMIT = 'b2'.repeat(20)
+const TREE = 'c3'.repeat(20)
+const NOTES = 'docs/release-notes/v1.2.4.md'
+
+interface Call {
+  readonly command: string
+  readonly args: readonly string[]
+}
+
+class Stub implements CommandRunner {
+  readonly calls: Call[] = []
+  constructor(private readonly handle: (args: readonly string[]) => CommandResult) {}
+  run(command: string, args: readonly string[]): Promise<CommandResult> {
+    this.calls.push({ command, args: [...args] })
+    return Promise.resolve(this.handle(args))
+  }
+}
+
+function ok(stdout = ''): CommandResult {
+  return { exitCode: 0, stdout, stderr: '' }
+}
+
+function failed(stderr = 'failed'): CommandResult {
+  return { exitCode: 1, stdout: '', stderr }
+}
+
+function statusOf(entries: ReadonlyArray<readonly [string, string]>): string {
+  return entries.map(([status, path]) => `${status} ${path}\u0000`).join('')
+}
+
+const PREPARED: ReadonlyArray<readonly [string, string]> = [
+  [' M', 'package.json'],
+  [' M', 'packages/plugin-x/package.json'],
+  [' M', 'packages/setup/package.json'],
+  ['??', NOTES],
+]
+
+const STAGED: ReadonlyArray<readonly [string, string]> = [
+  ['M ', 'package.json'],
+  ['M ', 'packages/plugin-x/package.json'],
+  ['M ', 'packages/setup/package.json'],
+  ['A ', NOTES],
+]
+
+interface CommitScenario {
+  readonly prepared?: string
+  readonly staged?: string
+  readonly drift?: CommandResult
+  readonly check?: CommandResult
+  readonly parent?: string
+  readonly tree?: string
+  readonly commitResult?: CommandResult
+  readonly checkoutHead?: string
+}
+
+async function stageFixture(input: CommitScenario = {}) {
+  let headReads = 0
+  const recorded: Call[] = []
+  const stub = new Stub((args) => {
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+      recorded.push({ command: 'git', args: [...args] })
+      headReads += 1
+      if (headReads === 1) return ok(`${input.checkoutHead ?? HEAD}\n`)
+      return ok(`${COMMIT}\n`)
+    }
+    if (args[0] === 'status') {
+      recorded.push({ command: 'git', args: [...args] })
+      return ok(
+        recorded.filter((call) => call.args[0] === 'status').length === 1
+          ? (input.prepared ?? statusOf(PREPARED))
+          : (input.staged ?? statusOf(STAGED)),
+      )
+    }
+    recorded.push({ command: 'git', args: [...args] })
+    if (args[0] === 'add') return ok()
+    if (args[0] === 'diff' && args[1] === '--exit-code') return input.drift ?? ok()
+    if (args[0] === 'diff' && args[1] === '--cached') return input.check ?? ok()
+    if (args[0] === 'commit') return input.commitResult ?? ok()
+    if (args[0] === 'rev-list') return ok(input.parent ?? `${COMMIT} ${HEAD}\n`)
+    if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`)
+      return ok(`${input.tree ?? TREE}\n`)
+    return failed(`unexpected git ${args.join(' ')}`)
+  })
+  return { git: stub, calls: recorded }
+}
+
+describe('release commit message and closeout preview', () => {
+  it('creates the exact three trailers', () => {
+    expect(releaseCommitMessage({ version: '1.2.4', baselineTag: 'v1.2.3', head: HEAD })).toBe(
+      `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\n`,
+    )
+  })
+
+  it('parses and compares the issue-close dry-run JSON with the canonical set', () => {
+    expect(parseCloseoutPreview('[{"issue":8},{"issue":7}]')).toEqual({ ok: true, issues: [7, 8] })
+    expect(parseCloseoutPreview('not json')).toMatchObject({ ok: false })
+    expect(parseCloseoutPreview('{}')).toMatchObject({ ok: false })
+    expect(parseCloseoutPreview('[{"issue":0}]')).toMatchObject({ ok: false })
+    expect(compareCloseoutPreview('[{"issue":7}]', [7])).toEqual({ ok: true, issues: [7] })
+    const mismatch = compareCloseoutPreview('[{"issue":7}]', [7, 8])
+    expect(mismatch.ok).toBe(false)
+    expect(mismatch.reason).toContain('[7, 8]')
+  })
+})
+
+describe('guarded release commit', () => {
+  it('stages only the approved outputs by path and binds sole parent and tree', async () => {
+    const { git, calls } = await stageFixture()
+    const result = await stageAndCommitRelease({
+      root: '/automation',
+      git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(result).toEqual({ ok: true, commit: COMMIT, tree: TREE })
+    const add = calls.find((call) => call.args[0] === 'add')
+    expect(add?.args.slice(0, 2)).toEqual(['add', '--'])
+    expect(add?.args).not.toContain('-A')
+    expect(add?.args).toEqual([
+      'add',
+      '--',
+      NOTES,
+      'package.json',
+      'packages/plugin-x/package.json',
+      'packages/setup/package.json',
+    ])
+    const commit = calls.find((call) => call.args[0] === 'commit')
+    expect(commit?.args).toEqual([
+      'commit',
+      '-m',
+      releaseCommitMessage({ version: '1.2.4', baselineTag: 'v1.2.3', head: HEAD }),
+    ])
+  })
+
+  it('refuses an unexpected staged, unstaged, or untracked file without committing', async () => {
+    const { git, calls } = await stageFixture({
+      staged: statusOf([...STAGED, ['??', '.dsh/backlog.json']]),
+    })
+    const result = await stageAndCommitRelease({
+      root: '/automation',
+      git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.reason).toMatch(/unexpected or unstaged/u)
+    expect(calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('refuses remaining tracked drift and whitespace errors before commit', async () => {
+    const drift = await stageFixture({ drift: failed() })
+    const drifted = await stageAndCommitRelease({
+      root: '/automation',
+      git: drift.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(drifted.ok).toBe(false)
+    expect(drifted.ok ? '' : drifted.reason).toMatch(/differs from the staged release tree/u)
+    expect(drift.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    const check = await stageFixture({ check: failed() })
+    const bad = await stageAndCommitRelease({
+      root: '/automation',
+      git: check.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(bad.ok).toBe(false)
+    expect(bad.ok ? '' : bad.reason).toMatch(/whitespace/u)
+    expect(check.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('rejects an output outside the approved set, a checkout at another head, and a bad parent/tree', async () => {
+    const unexpected = await stageFixture({
+      prepared: statusOf([...PREPARED, [' M', 'docs/releasing.md']]),
+    })
+    const outside = await stageAndCommitRelease({
+      root: '/automation',
+      git: unexpected.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(outside.ok).toBe(false)
+    expect(outside.ok ? '' : outside.reason).toContain('outside the approved release output set')
+    const moved = await stageFixture({ checkoutHead: COMMIT })
+    const wrongHead = await stageAndCommitRelease({
+      root: '/automation',
+      git: moved.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(wrongHead.ok).toBe(false)
+    expect(wrongHead.ok ? '' : wrongHead.reason).toContain('planned release head')
+    const badParent = await stageFixture({ parent: `${COMMIT} ${COMMIT}\n` })
+    const parent = await stageAndCommitRelease({
+      root: '/automation',
+      git: badParent.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(parent.ok).toBe(false)
+    expect(parent.ok ? '' : parent.reason).toContain('sole child')
+    const otherTree = 'd4'.repeat(20)
+    const badTree = await stageFixture({ tree: otherTree })
+    const tree = await stageAndCommitRelease({
+      root: '/automation',
+      git: badTree.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(tree).toEqual({ ok: true, commit: COMMIT, tree: otherTree })
+  })
+
+  it('creates no commit when git commit fails', async () => {
+    const failedCommit = await stageFixture({ commitResult: failed('nothing staged') })
+    const result = await stageAndCommitRelease({
+      root: '/automation',
+      git: failedCommit.git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.reason).toContain('could not be created')
+  })
+})

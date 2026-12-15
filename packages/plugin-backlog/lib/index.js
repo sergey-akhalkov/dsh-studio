@@ -12,11 +12,12 @@ import { buildImplementationTool } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
 import { buildPerformanceEvidenceTool } from './performance-evidence.js';
-import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js';
+import { performanceFrozenLabels, performanceOperationGuard, performancePublishGuard, } from './performance-publication.js';
 import { createPerformanceSources, readProjectReviewEvidence, readVitestMeasurements, readWorkflowPhaseEvidence, } from './performance-sources.js';
 import { buildPerformanceWindowTool, readPerformanceWindowRecords, recordPerformanceRejection, } from './performance-window.js';
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
+import { buildReleaseTool } from './release-tool.js';
 import { taskBindingFile } from './state.js';
 import { buildAdminTool, buildClaimTool, buildConfigTool, buildLockTool, } from './tools.js';
 /**
@@ -81,6 +82,11 @@ const SKILLS = [
         name: 'backlog-dependency-update',
         directory: 'backlog-dependency-update',
         description: 'Backlog dependency update job: run the daily read-only inventory check, research every selected upstream change against the fetched setup, record source references and retire/retain/no-overlap decisions, apply the Host-owned row procedures and the ordered publication gate, and open one app-authored aggregated pull request the owner approves for the monitor to merge.',
+    },
+    {
+        name: 'backlog-release',
+        directory: 'backlog-release',
+        description: 'Backlog daily release job: plan, prepare, publish, and reconcile a release of all published changes on main. Use for the read-only planning, the Host-owned version and notes decisions, the complete local release gate, the guarded GitHub App fast-forward push, CI publication and issue closure recovery, and the two-hour escalation; it never overrides Host decisions, pushes tags, or initiates a release while the release job is disabled.',
     },
 ];
 const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url));
@@ -253,6 +259,18 @@ export function apply(ctx) {
             return undefined;
         }
     };
+    const releaseReviews = () => {
+        try {
+            const service = ctx.get('workflowsReviewStatus');
+            if (service === undefined || typeof service.live !== 'function')
+                return undefined;
+            const live = service.live.bind(service);
+            return { live: (workspace) => live(workspace) };
+        }
+        catch {
+            return undefined;
+        }
+    };
     const evidenceService = () => {
         try {
             return ctx.get(PROJECT_EVIDENCE_SERVICE);
@@ -371,6 +389,7 @@ export function apply(ctx) {
                 }
                 return performanceOperationGuard(input);
             },
+            draftLabels: async (input) => performanceFrozenLabels(input),
             onRejected: async (rejected) => {
                 if (rejected.jobId !== PERFORMANCE_JOB)
                     return;
@@ -471,6 +490,15 @@ export function apply(ctx) {
             readConfig,
             token,
             check: (input) => checkCheckout(input),
+            now: () => Date.now(),
+        }),
+        buildReleaseTool({
+            resolveRoot: workspaceOf,
+            gh: defaultCommandRunner,
+            git: defaultCommandRunner,
+            token,
+            readConfig,
+            reviews: releaseReviews,
             now: () => Date.now(),
         }),
     ];

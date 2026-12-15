@@ -26,7 +26,7 @@ import {
   publicationBodyDigest,
   publicationMetadataDigest,
 } from './performance-publication.js'
-import { fingerprintOf } from './publisher.js'
+import { fingerprintOf, reservedPublisherMarkerConflict } from './publisher.js'
 import { backlogTaskMarker, registryIdOf } from './schedule.js'
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js'
 
@@ -314,7 +314,8 @@ function sameIntent(left: FrozenPublicationIntent, right: FrozenPublicationInten
     left.bodyDigest === right.bodyDigest &&
     left.metadataDigest === right.metadataDigest &&
     left.body === right.body &&
-    JSON.stringify(left.labels) === JSON.stringify(right.labels)
+    JSON.stringify([...new Set(left.labels)].sort()) ===
+      JSON.stringify([...new Set(right.labels)].sort())
   )
 }
 
@@ -326,6 +327,12 @@ function okRecords(
 
 function isUnfinished(record: PerformanceWindowRecord): boolean {
   return record.state === 'claimed' || record.state === 'pending'
+}
+
+/** A live attempt belongs to the session that claimed it, not merely to a shared run id. */
+function ownsSession(record: PerformanceWindowRecord, context: WindowContext): boolean {
+  const expected = record.owner?.sessionId
+  return expected === undefined || context.callerSessionId === expected
 }
 
 function isCursor(record: PerformanceWindowRecord): boolean {
@@ -411,10 +418,10 @@ async function claimWindow(
     }
     const live = (existing.leaseExpiresAt ?? 0) > context.now
     if (live) {
-      if (owner.runId !== runId) {
+      if (owner.runId !== runId || !ownsSession(existing, context)) {
         return failure(
           'window-claimed',
-          `The window ${performanceWindowKey(instant)} is claimed by another run; resume it from that run or wait for its lease to expire`,
+          `The window ${performanceWindowKey(instant)} is claimed by another run/session; resume it from the owning session or wait for its lease to expire`,
         )
       }
       if (request.attempt !== undefined && request.attempt !== owner.attempt) {
@@ -532,6 +539,13 @@ async function freezeWindow(
       `The frozen publication intent has unpublishable labels: ${labelRefusal}; the window stays claimed`,
     )
   }
+  const markerRefusal = reservedPublisherMarkerConflict(intent.title, intent.body)
+  if (markerRefusal !== undefined) {
+    return failure(
+      'intent',
+      `The frozen publication intent is not publishable: ${markerRefusal}; the window stays claimed`,
+    )
+  }
   const instant = intent.window.instant
   const record = records.find((entry) => entry.instant === instant)
   if (record === undefined) {
@@ -551,10 +565,14 @@ async function freezeWindow(
       `The window ${performanceWindowKey(instant)} is already ${record.state}; it cannot be frozen`,
     )
   }
-  if (record.owner?.runId !== request.runId || record.owner?.attempt !== request.attempt) {
+  if (
+    record.owner?.runId !== request.runId ||
+    record.owner?.attempt !== request.attempt ||
+    !ownsSession(record, context)
+  ) {
     return failure(
       'owner',
-      'Only the current claim holder attempt may freeze this window; reclaim it after the lease expires',
+      'Only the current claim holder attempt and session may freeze this window; reclaim it after the lease expires',
     )
   }
   if ((record.leaseExpiresAt ?? 0) <= context.now) {
@@ -619,8 +637,15 @@ async function completeWindow(
       'There is no matching window to complete; claim the derived window first',
     )
   }
-  if (record.owner?.runId !== request.runId || record.owner?.attempt !== request.attempt) {
-    return failure('owner', 'Only the current claim holder attempt may complete this window')
+  if (
+    record.owner?.runId !== request.runId ||
+    record.owner?.attempt !== request.attempt ||
+    !ownsSession(record, context)
+  ) {
+    return failure(
+      'owner',
+      'Only the current claim holder attempt and session may complete this window',
+    )
   }
   if ((record.leaseExpiresAt ?? 0) <= context.now) {
     return failure(
@@ -724,7 +749,8 @@ async function recoverWindows(
     )
   }
   const step = auth.recurrence.intervalMs
-  const days = Math.floor((context.now - auth.recurrence.first) / step)
+  const recoveryStart = context.runStart ?? context.now
+  const days = Math.floor((recoveryStart - auth.recurrence.first) / step)
   if (days < 0) {
     return failure(
       'window-not-due',
@@ -757,7 +783,8 @@ async function recoverWindows(
       ? auth.recurrence.first
       : auth.recurrence.first +
         (Math.floor((legacyLatest - auth.recurrence.first) / step) + 1) * step
-  const start = last === undefined ? legacyStart : last.instant + step
+  const activeStart = last === undefined ? legacyStart : last.instant + step
+  const start = Math.max(activeStart, legacyStart)
   for (let instant = start; instant < latest; instant += step) {
     if (records.some((record) => record.instant === instant)) {
       return failure(
@@ -859,14 +886,16 @@ export async function recordPerformanceRejection(input: {
           'A terminal rejection must identify the frozen occurrence or logical run identity',
         )
       }
+      // A unique frozen occurrence is authoritative; a session-id fallback can
+      // never veto it when the caller did not pass the logical run id.
       const candidates = records.filter(
         (record) =>
           record.state === 'pending' &&
           record.selection !== undefined &&
-          (occurrence === undefined || record.selection.occurrence === occurrence) &&
-          (logicalRunId === undefined ||
-            record.selection.runId === logicalRunId ||
-            record.owner?.runId === logicalRunId),
+          (occurrence !== undefined
+            ? record.selection.occurrence === occurrence
+            : logicalRunId !== undefined &&
+              (record.selection.runId === logicalRunId || record.owner?.runId === logicalRunId)),
       )
       const record = candidates.length === 1 ? candidates[0] : undefined
       if (record === undefined) {
