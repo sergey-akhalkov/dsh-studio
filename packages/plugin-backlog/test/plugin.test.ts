@@ -160,7 +160,7 @@ describe('backlog plugin', () => {
     const provider = providers[0]
     expect(provider?.name).toBe('dsh-studio-backlog')
     const candidates = (await provider?.list()) ?? []
-    expect(candidates).toHaveLength(10)
+    expect(candidates).toHaveLength(11)
     const candidate = candidates[0]
     expect(candidate).toMatchObject({
       name: 'backlog',

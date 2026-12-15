@@ -1,7 +1,7 @@
+import type { MergeConflictIdentity } from './merge-authorization.js';
 import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult } from './review.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';
 import { type ReviewPhases, type WorkflowRun } from './runs.js';
-import type { MergeConflictIdentity } from './merge-authorization.js';
 /**
  * The engine-side review scheduler: it admits one prepared review immediately
  * (only a shared unit key waits), runs the review executor in the background,

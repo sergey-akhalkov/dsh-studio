@@ -8,8 +8,8 @@ import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './def
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, worktreeDigest } from './git.js';
-import { localRecordError } from './projection.js';
 import { reconcileConflictObligation } from './merge-authorization.js';
+import { localRecordError } from './projection.js';
 import { classifyFailure } from './review-queue.js';
 import { reviewInputTree } from './review-snapshot.js';
 import { setRunStatus, settleStep } from './runs.js';
@@ -1848,9 +1848,7 @@ function priorFindingsOf(value, acceptPass) {
         ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
         ...(() => {
             const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined;
-            const conflict = revision !== undefined && isRecord(revision.conflictAt)
-                ? revision.conflictAt
-                : undefined;
+            const conflict = revision !== undefined && isRecord(revision.conflictAt) ? revision.conflictAt : undefined;
             return conflict !== undefined &&
                 typeof conflict.baseHead === 'string' &&
                 typeof conflict.branchHead === 'string'
@@ -2041,7 +2039,9 @@ async function focusedAttempt(input, record) {
                         conflict: {
                             baseHead: requiredConflict.baseHead,
                             branchHead: requiredConflict.branchHead,
-                            ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+                            ...(input.prepared.baseRef === undefined
+                                ? {}
+                                : { baseRef: input.prepared.baseRef }),
                             ...(input.prepared.reviewedHead === undefined
                                 ? {}
                                 : { reviewedHead: input.prepared.reviewedHead }),

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { writeAtomic } from './approval-store.js'
 import { reviewStoreOf } from './definitions.js'
 import { reviewDigest } from './evidence.js'
+import type { MergeConflictIdentity } from './merge-authorization.js'
 import {
   beginReviewAttempt,
   type ConcentratedFindingClass,
@@ -51,7 +52,6 @@ import {
   stampReviewPhase,
   type WorkflowRun,
 } from './runs.js'
-import type { MergeConflictIdentity } from './merge-authorization.js'
 
 /**
  * The engine-side review scheduler: it admits one prepared review immediately

@@ -1,11 +1,11 @@
 import type { Definition, Step } from './definitions.js'
 import { reviewIdentityOf, reviewStoreOf } from './definitions.js'
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, workspaceFilePresence } from './evidence.js'
+import type { MergeConflictIdentity } from './merge-authorization.js'
 import { localRecordError } from './projection.js'
 import { pendingStep } from './resume.js'
 import { localReviewRecordPath, reviewPhase, reviewUnitKey } from './review.js'
 import { setRunStatus, settleStep, type WorkflowRun } from './runs.js'
-import type { MergeConflictIdentity } from './merge-authorization.js'
 
 /**
  * The restart cleanup: a fresh review round supersedes the interrupted runs of

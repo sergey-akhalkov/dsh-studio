@@ -1,4 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { loadShippedDefinitions } from '../src/host/definitions.ts'
+import { readSettledReviewRound } from '../src/host/review.ts'
 import {
   liveReviewCovers,
   type ReviewDueEntry,
@@ -6,11 +11,6 @@ import {
   type ReviewSettledEntry,
   settledReviewCovers,
 } from '../src/host/review-status.ts'
-import { readSettledReviewRound } from '../src/host/review.ts'
-import { loadShippedDefinitions } from '../src/host/definitions.ts'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
 const conflict = { baseHead: 'a'.repeat(40), branchHead: 'b'.repeat(40) }
 const other = { baseHead: 'c'.repeat(40), branchHead: 'd'.repeat(40) }

@@ -1,8 +1,8 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
-import type { IntegrationLaneDelivery } from './integration-readiness.js'
 import { workspaceFilePresence } from './evidence.js'
+import type { IntegrationLaneDelivery } from './integration-readiness.js'
 
 /**
  * The durable lane handoff beside the review store. A dispatched worker lane is
@@ -71,7 +71,10 @@ export async function readLaneHandoff(workspace: string, change: string): Promis
     !Array.isArray(raw.lanes) ||
     !raw.lanes.every(validEntry)
   ) {
-    return { ok: false, reason: `the lane handoff "${path}" is malformed or belongs to another change` }
+    return {
+      ok: false,
+      reason: `the lane handoff "${path}" is malformed or belongs to another change`,
+    }
   }
   return {
     ok: true,
@@ -110,7 +113,10 @@ async function writeHandoff(
         }))
       : []
     // An unreadable handoff is never silently replaced by a clean dispatch.
-    if (!read.ok && (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent') {
+    if (
+      !read.ok &&
+      (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent'
+    ) {
       return
     }
     const next = update(current)

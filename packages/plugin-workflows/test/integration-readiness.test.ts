@@ -6,8 +6,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { evaluateIntegrationReadiness } from '../src/host/integration-readiness.ts'
+import {
+  readLaneHandoff,
+  recordLaneDelivery,
+  recordLaneDispatch,
+} from '../src/host/lane-handoff.ts'
 import { writeMergeState } from '../src/host/merge-authorization.ts'
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from '../src/host/lane-handoff.ts'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../src/host/review-status.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 

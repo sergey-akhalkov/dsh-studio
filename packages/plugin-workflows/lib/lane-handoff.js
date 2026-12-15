@@ -51,7 +51,10 @@ export async function readLaneHandoff(workspace, change) {
         raw.change !== change ||
         !Array.isArray(raw.lanes) ||
         !raw.lanes.every(validEntry)) {
-        return { ok: false, reason: `the lane handoff "${path}" is malformed or belongs to another change` };
+        return {
+            ok: false,
+            reason: `the lane handoff "${path}" is malformed or belongs to another change`,
+        };
     }
     return {
         ok: true,
@@ -81,7 +84,8 @@ async function writeHandoff(workspace, change, update) {
             }))
             : [];
         // An unreadable handoff is never silently replaced by a clean dispatch.
-        if (!read.ok && (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent') {
+        if (!read.ok &&
+            (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent') {
             return;
         }
         const next = update(current);

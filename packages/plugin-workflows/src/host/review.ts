@@ -24,8 +24,8 @@ import {
 import type { SubagentRunner, SubagentRunResult } from './executors.js'
 import { isInside } from './fs-change.js'
 import { defaultGit, type GitRunner, repositoryRoot, worktreeDigest } from './git.js'
-import { localRecordError } from './projection.js'
 import { reconcileConflictObligation } from './merge-authorization.js'
+import { localRecordError } from './projection.js'
 import { classifyFailure, type FailureClass } from './review-queue.js'
 import { reviewInputTree } from './review-snapshot.js'
 import { type StepSettlement, setRunStatus, settleStep, type WorkflowRun } from './runs.js'
@@ -1165,7 +1165,8 @@ export function renderReviewPrompt(input: ReviewPromptInput): string {
         'This integration round is required because a managed merge conflict was recorded.',
         `The attempted base commit is \`${conflict.baseHead}\`; the attempted branch commit is \`${conflict.branchHead}\`.`,
       )
-      if (conflict.baseRef !== undefined) lines.push(`- Attempted base reference: ${conflict.baseRef}`)
+      if (conflict.baseRef !== undefined)
+        lines.push(`- Attempted base reference: ${conflict.baseRef}`)
       if (conflict.reviewedHead !== undefined) {
         lines.push(`- Resolved reviewed commit: \`${conflict.reviewedHead}\``)
       }
@@ -2545,9 +2546,8 @@ function priorFindingsOf(value: unknown, acceptPass: boolean): PriorFindings | u
     ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
     ...(() => {
       const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined
-      const conflict = revision !== undefined && isRecord(revision.conflictAt)
-        ? revision.conflictAt
-        : undefined
+      const conflict =
+        revision !== undefined && isRecord(revision.conflictAt) ? revision.conflictAt : undefined
       return conflict !== undefined &&
         typeof conflict.baseHead === 'string' &&
         typeof conflict.branchHead === 'string'
@@ -2767,7 +2767,9 @@ async function focusedAttempt(
               conflict: {
                 baseHead: requiredConflict.baseHead,
                 branchHead: requiredConflict.branchHead,
-                ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+                ...(input.prepared.baseRef === undefined
+                  ? {}
+                  : { baseRef: input.prepared.baseRef }),
                 ...(input.prepared.reviewedHead === undefined
                   ? {}
                   : { reviewedHead: input.prepared.reviewedHead }),
