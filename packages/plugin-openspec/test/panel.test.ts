@@ -145,6 +145,7 @@ import {
   fileAddress,
   type HistoryEntry,
   hasArtifact,
+  holdSessionBinding,
   initialArtifact,
   initialRootSegment,
   invalidateWorkspaceReads,
@@ -154,6 +155,7 @@ import {
   matchesQuery,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observationContinuous,
   observationFreshness,
   openSpecTarget,
   openSpecTitle,
@@ -169,6 +171,7 @@ import {
   readSegment,
   relativeLabel,
   repairDraft,
+  requestArchive,
   requestCapabilities,
   requestCapability,
   requestChange,
@@ -176,8 +179,10 @@ import {
   requestPickerChangeList,
   reviewUnits,
   type SegmentStorage,
+  SessionLostError,
   SPECS_ADDRESS,
   SPECS_PATH,
+  StaleBindingError,
   segmentStorageKey,
   settledReviews,
   sortArchived,
@@ -9027,7 +9032,7 @@ describe('OpenSpec live observation', () => {
       detail.render()
       root.render()
       expect(rowCalls).toBe(1)
-      expect(rowUrl).not.toContain('fresh=1')
+      expect(rowUrl).toContain('fresh=1')
       expect(listCalls()).toBe(1)
 
       // With both views visible the session hub still runs one poll, not two.
@@ -9108,6 +9113,10 @@ describe('OpenSpec live observation', () => {
       body.render()
       expect(fetchMock.mock.calls.length).toBe(4)
       expect(String(fetchMock.mock.calls[3]?.[0])).toContain('fresh=1')
+      // The pending loss debounce was superseded by the visible-return check.
+      vi.advanceTimersByTime(300)
+      await settle()
+      expect(fetchMock.mock.calls.length).toBe(4)
       destroyWatches(watches)
       obs.destroy()
       body.destroy()
@@ -10598,5 +10607,647 @@ describe('OpenSpec review state', () => {
     expect(settledReviews([spec, tasks], [])).toEqual([spec, tasks])
     expect(settledReviews([], [spec])).toEqual([])
     expect(settledReviews([spec], [{ ...spec, attempt: 2 }])).toEqual([])
+  })
+})
+
+describe('spec-review regression fixes', () => {
+  it('waits for CLI-confirmed detail names before creating file subscriptions', async () => {
+    const pending = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => pending.promise),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)
+    pending.resolve(response({ error: 'not reported' }, false, 400))
+    await settle()
+    body.render()
+    expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)
+    expect(textOf(body.tree)).toContain('not reported')
+    body.destroy()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        response({
+          change: {
+            ...FULL,
+            workspace: 'w',
+            version: 0,
+          },
+          pending: [],
+          parts: false,
+          workspace: 'w',
+          version: 0,
+        }),
+      ),
+    )
+    const confirmed = mount(
+      ChangeBody as never,
+      changeProps({ tab: fakeTab(changeAddress('add-auth')).tab }) as never,
+    )
+    confirmed.render()
+    await settle()
+    confirmed.render()
+    expect(nodes(confirmed.tree).filter((node) => node.type === FileWatch).length).toBeGreaterThan(
+      0,
+    )
+    confirmed.destroy()
+  })
+
+  it('does not subscribe an unconfirmed capability after a refused direct open', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response({ error: 'capability not reported' }, false, 400)),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)
+    expect(textOf(body.tree)).toContain('capability not reported')
+    body.destroy()
+  })
+
+  it('keeps a schema task-file subscription through a failed task refresh and recovers', async () => {
+    vi.useFakeTimers()
+    try {
+      const planPath = 'openspec/changes/add-auth/plan.md'
+      const planAddress = fileAddress('s1', planPath)
+      let version = 0
+      let tasksCall = 0
+      let failTasks = false
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('fast=1')) {
+          if (target.includes('observe=')) version += 1
+          return Promise.resolve(
+            response({
+              change: {
+                ...FULL,
+                artifacts: { proposal: '# Why', design: null, tasks: null },
+                taskFiles: undefined,
+                modified: '2026-11-05T14:03:00',
+                presence: { proposal: true, design: false, tasks: false, specs: 0 },
+                initial: 'tasks',
+              },
+              pending: ['bodies', 'deltas', 'tasks', 'commit'],
+              parts: true,
+              workspace: 'w',
+              version,
+            }),
+          )
+        }
+        if (target.includes('part=tasks')) {
+          tasksCall += 1
+          if (failTasks) {
+            failTasks = false
+            return Promise.resolve(response({ error: 'task refresh failed' }, false))
+          }
+          return Promise.resolve(
+            response({
+              taskFiles: [
+                {
+                  path: planPath,
+                  body: tasksCall === 1 ? '- [ ] before\n' : '- [x] after recovery\n',
+                  modified: '2026-11-05T15:20:00',
+                },
+              ],
+              workspace: 'w',
+              version,
+            }),
+          )
+        }
+        if (target.includes('part=bodies')) {
+          return Promise.resolve(
+            response({
+              bodies: { artifacts: { proposal: '# Why', design: null, tasks: null }, specs: [] },
+              workspace: 'w',
+              version,
+            }),
+          )
+        }
+        if (target.includes('part=deltas'))
+          return Promise.resolve(response({ deltas: [], workspace: 'w', version }))
+        if (target.includes('part=commit'))
+          return Promise.resolve(response({ commit: null, workspace: 'w', version }))
+        return Promise.resolve(response({ error: `unexpected ${target}` }, false))
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const tab = fakeTab(changeAddress('add-auth'))
+      const body = mount(
+        ChangeBody as never,
+        changeProps({ tab: tab.tab, initialArtifact: 'tasks' }) as never,
+      )
+      body.render()
+      await settle()
+      body.render()
+      const findPlanWatch = (): Found | undefined =>
+        nodes(body.tree).find(
+          (node) => node.type === FileWatch && node.props.address === planAddress,
+        )
+      expect(findPlanWatch()).toBeDefined()
+      failTasks = true
+      const firstWatch = findPlanWatch()
+      if (firstWatch === undefined) throw new Error('plan watch missing')
+      ;(firstWatch.props.change as (version?: string) => void)('v2')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(textOf(body.tree)).toContain('task refresh failed')
+      expect(findPlanWatch()).toBeDefined()
+      const secondWatch = findPlanWatch()
+      if (secondWatch === undefined) throw new Error('plan watch missing')
+      ;(secondWatch.props.change as (version?: string) => void)('v3')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(textOf(ChangeView(viewProps(body.tree, ChangeView) as never))).toContain(
+        'after recovery',
+      )
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('returns a root refusal from archive only for the current binding generation', async () => {
+    const release = holdSessionBinding('s1')
+    try {
+      const archiveResponse = deferred<Response>()
+      const fetchMock = vi.fn((url: string) => {
+        if (String(url).includes(ARCHIVE_PATH)) return archiveResponse.promise
+        return Promise.resolve(
+          response({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: 0, capabilities: 0 },
+            pending: [],
+            workspace: 'w',
+            version: 0,
+          }),
+        )
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      await requestChangeList('s1')
+      archiveResponse.resolve(response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500))
+      await expect(requestArchive('s1', 'add-auth', 'w')).rejects.toBeInstanceOf(SessionLostError)
+      expect(workspaceOf('s1')).toBeUndefined()
+    } finally {
+      release()
+    }
+
+    const first = holdSessionBinding('s1')
+    const second = deferred<Response>()
+    let listWorkspace = 'w1'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (String(url).includes(ARCHIVE_PATH)) return second.promise
+        return Promise.resolve(
+          response({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: 0, capabilities: 0 },
+            pending: [],
+            workspace: listWorkspace,
+            version: 0,
+          }),
+        )
+      }),
+    )
+    await requestChangeList('s1')
+    const pendingArchive = requestArchive('s1', 'add-auth', 'w1')
+    first()
+    const next = holdSessionBinding('s1')
+    listWorkspace = 'w2'
+    await requestChangeList('s1')
+    second.resolve(response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500))
+    await expect(pendingArchive).rejects.toBeInstanceOf(StaleBindingError)
+    expect(workspaceOf('s1')).toBe('w2')
+    next()
+  })
+
+  it('forgets continuity when a remounted FileWatch first reports failed', () => {
+    const address = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
+    const first = mount(
+      FileWatch as never,
+      {
+        address,
+        useResource: () => ({ status: 'live', value: { version: 'v1' } }),
+        settle: () => {},
+        change: () => {},
+      } as never,
+    )
+    first.render()
+    expect(observationContinuous([address])).toBe(true)
+    first.destroy()
+    const failed = mount(
+      FileWatch as never,
+      {
+        address,
+        useResource: () => ({ status: 'failed' }),
+        settle: () => {},
+        change: () => {},
+      } as never,
+    )
+    failed.render()
+    expect(observationContinuous([address])).toBe(false)
+    failed.destroy()
+  })
+
+  it('starts live reviews for a direct change detail with engine availability', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveCalls: string[] = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          const target = String(url)
+          if (target.includes('reviews/live')) {
+            liveCalls.push(target)
+            return response({ live: [] })
+          }
+          return response({
+            change: FULL,
+            pending: [],
+            parts: false,
+            reviewAvailable: true,
+            workspace: 'w',
+            version: 0,
+          })
+        }),
+      )
+      const tab = fakeTab(changeAddress('add-auth'))
+      const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+      body.render()
+      await settle()
+      body.render()
+      await settle()
+      expect(liveCalls).toHaveLength(1)
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-reads a settled review row with fresh summaries and shows the new verdict', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveEntry = {
+        session: 's1',
+        runId: 'run-review-verdict',
+        change: 'add-auth',
+        definition: 'spec-review',
+        unit: 'spec',
+        state: 'live',
+        attempt: 1,
+        since: '2026-11-19T10:00:00.000Z',
+      }
+      const findingsReview = {
+        spec: {
+          verdict: 'FINDINGS',
+          current: true,
+          at: '2026-11-19T10:00:00.000Z',
+          findings: 2,
+          reviewer: 'codex',
+        },
+        tasks: { checked: 0, passed: 0, missing: [] },
+      }
+      const passReview = {
+        spec: {
+          verdict: 'PASS',
+          current: true,
+          at: '2026-11-19T10:05:00.000Z',
+          findings: 0,
+          reviewer: 'codex',
+        },
+        tasks: { checked: 0, passed: 0, missing: [] },
+      }
+      let live: unknown[] = [liveEntry]
+      let rowUrl = ''
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          rowUrl = target
+          return response({
+            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { review: passReview }),
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        return response({
+          changes: [
+            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { review: findingsReview }),
+          ],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          reviewAvailable: true,
+          workspace: 'w',
+          version: 0,
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      live = []
+      vi.advanceTimersByTime(4000)
+      await settle()
+      body.render()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(rowUrl).toContain('fresh=1')
+      const view = viewProps(body.tree, RootView) as {
+        changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
+      }
+      expect(view.changes.value.changes[0]?.review?.spec?.verdict).toBe('PASS')
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps confirmed totals through a row save and refreshes Archive after a removed row', async () => {
+    let rowResponse: unknown = null
+    let archiveCalls = 0
+    let specsCalls = 0
+    let removed = false
+    const archivedTotal = (): number => (removed ? 2 : 1)
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('row=add-auth')) return response(rowResponse)
+      if (target.includes('totals=1') && target.includes('segment=archive')) {
+        archiveCalls += 1
+        return response({
+          counts: { archived: archivedTotal() },
+          pending: [],
+          workspace: 'w',
+          version: versionOfList,
+        })
+      }
+      if (target.includes('totals=1') && target.includes('segment=specs')) {
+        specsCalls += 1
+        return response({
+          counts: { capabilities: 3 },
+          pending: [],
+          workspace: 'w',
+          version: versionOfList,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return response({
+          changes: [],
+          archived: [],
+          counts: { archived: 2 },
+          pending: [],
+          preview: true,
+          workspace: 'w',
+          version: versionOfList,
+        })
+      }
+      return response({
+        changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: archiveCalls === 0 ? ['archive', 'specs'] : [],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    let versionOfList = 0
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const labels = (): string[] =>
+      (
+        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 1'])
+    const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+    if (observation === undefined) throw new Error('observation missing')
+    versionOfList = 1
+    rowResponse = {
+      row: row('add-auth', 'in-progress', 2, 2, EMPTY_PRESENCE),
+      workspace: 'w',
+      version: 1,
+    }
+    ;(observation.props.refreshRow as (name: string) => void)('add-auth')
+    await settle()
+    body.render()
+    await settle()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 1'])
+    const archivesAfterSave = archiveCalls
+    const specsAfterSave = specsCalls
+    expect(archivesAfterSave).toBe(1)
+    expect(specsAfterSave).toBe(1)
+
+    removed = true
+    versionOfList = 2
+    rowResponse = { row: null, workspace: 'w', version: 2 }
+    const again = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+    if (again === undefined) throw new Error('observation missing')
+    ;(again.props.refreshRow as (name: string) => void)('add-auth')
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(archiveCalls).toBeGreaterThan(archivesAfterSave)
+    expect(specsCalls).toBe(specsAfterSave)
+    expect(labels()).toEqual(['Changes 0', 'Specs 3', 'Archive 2'])
+    body.destroy()
+  })
+
+  it('reconciles a newer counter version after Retry instead of keeping the counter pending', async () => {
+    let archiveCalls = 0
+    let failed = true
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1') && target.includes('segment=archive')) {
+        archiveCalls += 1
+        if (failed) return response({ error: 'archive count failed' }, false)
+        return response({ counts: { archived: 4 }, pending: [], workspace: 'w', version: 1 })
+      }
+      if (target.includes('totals=1') && target.includes('segment=specs')) {
+        return response({ counts: { capabilities: 0 }, pending: [], workspace: 'w', version: 0 })
+      }
+      return response({
+        changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+        archived: [],
+        counts: { active: 1, archived: archiveCalls === 0 ? 0 : 4, capabilities: 0 },
+        pending: archiveCalls === 0 ? ['archive'] : [],
+        workspace: 'w',
+        version: archiveCalls === 0 ? 0 : 1,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const labelText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labelText()).toContain('archive count failed')
+    failed = false
+    ;(viewProps(body.tree, RootView).onRetryBackground as () => void)()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    const labels = (
+      segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+        label: string
+      }>
+    ).map((option) => option.label)
+    expect(labels).toEqual(['Changes 1', 'Specs 0', 'Archive 4'])
+    expect(labelText()).not.toContain('archive count failed')
+    body.destroy()
+  })
+
+  it('loads an independently confirmed Specs artifact when the shared bodies read fails', async () => {
+    let specText = ''
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) return response({ error: 'bodies failed' }, false)
+      if (target.includes('part=deltas')) return response({ error: 'deltas failed' }, false)
+      if (target.includes('part=commit'))
+        return response({ commit: null, workspace: 'w', version: 0 })
+      if (target.includes('fast=1') && target.includes('artifact=specs')) {
+        specText = '# Delta specs'
+        return response({
+          change: {
+            ...FULL,
+            artifacts: { proposal: null, design: null, tasks: null },
+            specs: [{ capability: 'auth', body: '# Delta specs' }],
+            deltas: [],
+            initial: 'specs',
+            presence: { proposal: false, design: false, tasks: false, specs: 1 },
+          },
+          pending: ['bodies', 'deltas', 'tasks', 'commit'],
+          parts: true,
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      return response({
+        change: {
+          ...FULL,
+          artifacts: { proposal: null, design: null, tasks: null },
+          specs: [],
+          deltas: [],
+          initial: 'proposal',
+          presence: { proposal: false, design: false, tasks: false, specs: 1 },
+        },
+        pending: ['bodies', 'deltas', 'tasks', 'commit'],
+        parts: true,
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(
+      ChangeBody as never,
+      changeProps({ tab: tab.tab, initialArtifact: undefined }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    ;(tabControl(view()).props.onChange as (value: string) => void)('specs')
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url).includes('fast=1') && String(url).includes('artifact=specs'),
+      ),
+    ).toBe(true)
+    expect(specText).toBe('# Delta specs')
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).specs[0]?.body).toBe(
+      '# Delta specs',
+    )
+    body.destroy()
+  })
+
+  it('reconciles the list and re-runs the preview when Retry returns a newer version', async () => {
+    let listCalls = 0
+    let previewCalls = 0
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('preview=1')) {
+        previewCalls += 1
+        if (previewCalls === 1) return response({ error: 'preview failed' }, false)
+        return response({
+          changes: [],
+          archived: [ARCHIVED_ROW],
+          counts: { active: 0, archived: 1, capabilities: 0 },
+          pending: [],
+          preview: true,
+          workspace: 'w',
+          version: 1,
+        })
+      }
+      listCalls += 1
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: listCalls === 1 ? 0 : 1, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: listCalls === 1 ? 0 : 1,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('preview failed')
+    ;(viewProps(body.tree, RootView).onRetryBackground as () => void)()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    const rendered = textOf(RootView(viewProps(body.tree, RootView) as never))
+    expect(previewCalls).toBeGreaterThan(1)
+    expect(rendered).not.toContain('preview failed')
+    expect(rendered).toContain(ARCHIVED_ROW.name)
+    body.destroy()
   })
 })

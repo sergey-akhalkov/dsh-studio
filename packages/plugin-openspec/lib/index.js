@@ -419,17 +419,26 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
             // A newly observed save advances the version even while an earlier read
             // is still running, so that obsolete completion cannot publish.
             reads.invalidate(workspace, keep);
-            return reads.read(workspace, name, () => run(true), { fresh: true });
+            return reads.read(workspace, name, () => run(true), {
+                fresh: true,
+                retry: () => run(false),
+            });
         }
         // Another session's notification of the same save joins the current
         // post-write read instead of advancing the version a second time.
-        return reads.read(workspace, name, () => run(false), { fresh: false });
+        return reads.read(workspace, name, () => run(false), {
+            fresh: false,
+            retry: () => run(false),
+        });
     }
     const current = reads.versionOf(workspace);
     const reconcile = fresh && (observed === null || observed === String(current));
     if (reconcile)
         reads.invalidate(workspace, keep);
-    return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile });
+    return reads.read(workspace, name, () => run(reconcile), {
+        fresh: reconcile,
+        retry: () => run(false),
+    });
 }
 /** The additive response fields every read route carries. */
 function readResponse(workspace, version) {
@@ -517,9 +526,9 @@ function registerRoutes(ctx) {
                                 ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
                             };
                         }, 
-                        // One active row's files changed; the archive tree did not, so its
-                        // producer index stays valid across this version advance.
-                        ['producers']);
+                        // One active row's files changed; the archive tree and accepted
+                        // capabilities did not, so those retained reads stay valid.
+                        ['producers', 'capabilities']);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -665,6 +674,11 @@ function registerRoutes(ctx) {
                 }
                 const archived = params.get('archived') === '1';
                 const family = archived ? 'archived' : 'active';
+                // Only a confirmed save refresh may read known text against the last
+                // confirmed membership while its replacement CLI list is still running.
+                // Manual Refresh, Retry, visibility returns and part reads must check
+                // the current family membership before any file access.
+                const saveUpdate = params.get('fresh') === '1' && params.get('observe') !== null;
                 const requestedArtifact = params.get('artifact');
                 const artifact = requestedArtifact === 'auto' || requestedArtifact === null
                     ? undefined
@@ -701,10 +715,7 @@ function registerRoutes(ctx) {
                 try {
                     if (params.get('fast') === '1') {
                         const result = await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, async (fresh) => {
-                            // Only a forced source refresh may reuse the last confirmed
-                            // membership for known text; a plain join still waits for the
-                            // family membership read so a removed name is refused.
-                            const membership = await rowsFor(fresh, fresh);
+                            const membership = await rowsFor(fresh, saveUpdate);
                             const rows = membership.value;
                             const progressPending = membership.known;
                             const pending = requestedArtifact === null
@@ -726,6 +737,7 @@ function registerRoutes(ctx) {
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
+                            ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
                         });
                     }
                     if (params.get('rest') === '1') {
@@ -770,7 +782,7 @@ function registerRoutes(ctx) {
                                     },
                                 };
                             }
-                            const rows = await rowsFor(fresh, true);
+                            const rows = await rowsFor(fresh, saveUpdate);
                             const options = { rows: rows.value };
                             switch (part) {
                                 case 'bodies':
@@ -807,6 +819,7 @@ function registerRoutes(ctx) {
                     return jsonResponse(200, {
                         ...result.value,
                         ...readResponse(workspace, result.version),
+                        ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
                     });
                 }
                 catch (error) {
@@ -937,6 +950,9 @@ function registerRoutes(ctx) {
                     listed = await readWorkspaceChangeRows(workspace);
                 }
                 catch (error) {
+                    if (error instanceof Error && error.message === NO_LOCAL_ROOT_MESSAGE) {
+                        return jsonResponse(500, { error: error.message, code: 'root' });
+                    }
                     return errorResponse(error, 'The change list could not be read.');
                 }
                 const change = listed.changes.find((row) => row.name === name);

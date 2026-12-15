@@ -1024,6 +1024,7 @@ export function FileWatch(props: {
       current.baseline = version
       current.live = status === 'live'
       if (status !== 'live' || version === undefined) {
+        forgetObservedVersion(props.address)
         settled.current(props.address, status === 'live', false)
         return
       }
@@ -1140,7 +1141,7 @@ function useObservation(reconcile: () => void): {
 }
 
 /** Schedule one debounced route re-read; later calls reset the 300 ms window. */
-function useLiveReload(reload: () => void): () => void {
+function useLiveReload(reload: () => void): (() => void) & { cancel(): void } {
   const latest = useRef(reload)
   latest.current = reload
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -1151,13 +1152,18 @@ function useLiveReload(reload: () => void): () => void {
     },
     [],
   )
-  return () => {
+  const schedule = (() => {
     if (timer.current !== undefined) clearTimeout(timer.current)
     timer.current = setTimeout(() => {
       timer.current = undefined
       latest.current()
     }, LIVE_DEBOUNCE_MS)
+  }) as (() => void) & { cancel(): void }
+  schedule.cancel = () => {
+    if (timer.current !== undefined) clearTimeout(timer.current)
+    timer.current = undefined
   }
+  return schedule
 }
 
 /** Live-review poll cadence; a review runs for tens of seconds at minimum. */
@@ -1316,11 +1322,11 @@ interface ChangeReadOptions {
   readonly fast: (fresh: ReadFreshness, artifact?: ArtifactKind) => Promise<ChangeHeaderResponse>
   /** The older single extra read, used when the Host does not serve parts. */
   readonly rest: () => Promise<ChangeExtraResponse>
-  readonly bodies: () => Promise<PartRead<ChangeBodies>>
-  readonly deltas: () => Promise<PartRead<readonly Delta[]>>
-  readonly tasks: () => Promise<PartRead<readonly TaskFile[]>>
-  readonly commit: () => Promise<PartRead<CommitFact | null>>
-  readonly progress: () => Promise<PartRead<ChangeCliProgress>>
+  readonly bodies: (fresh: ReadFreshness) => Promise<PartRead<ChangeBodies>>
+  readonly deltas: (fresh: ReadFreshness) => Promise<PartRead<readonly Delta[]>>
+  readonly tasks: (fresh: ReadFreshness) => Promise<PartRead<readonly TaskFile[]>>
+  readonly commit: (fresh: ReadFreshness) => Promise<PartRead<CommitFact | null>>
+  readonly progress: (fresh: ReadFreshness) => Promise<PartRead<ChangeCliProgress>>
   readonly onProgress?: (workspace?: string) => void
 }
 
@@ -1328,12 +1334,11 @@ interface ChangeReadOptions {
 function changePartsFor(
   detail: ChangeDetail,
   artifact: ArtifactKind | undefined,
-  archived: boolean,
 ): readonly ChangePart[] {
   const kind = artifact ?? detail.initial ?? initialArtifact(detail)
   const parts: ChangePart[] = ['bodies', 'commit']
   if ((detail.pending ?? []).includes('progress')) parts.push('progress')
-  if (kind === 'specs' && !archived) parts.push('deltas')
+  if (kind === 'specs') parts.push('deltas')
   if (kind === 'tasks') parts.push('tasks')
   return parts
 }
@@ -1360,6 +1365,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   const parts = useRef<ChangeParts>({})
   const requested = useRef(new Set<ChangePart>())
   const artifactRequests = useRef(new Set<ArtifactKind>())
+  const partFreshness = useRef<ReadFreshness>(false)
   const due = useRef(new Set<ChangePart>())
   const failures = useRef(new Map<string, string>())
   // Only a Host that advertised parts is asked for them; an older one uses rest.
@@ -1417,14 +1423,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     const current = sequence.current
     const read: Promise<PartRead<unknown>> =
       part === 'bodies'
-        ? options.bodies()
+        ? options.bodies(partFreshness.current)
         : part === 'deltas'
-          ? options.deltas()
+          ? options.deltas(partFreshness.current)
           : part === 'tasks'
-            ? options.tasks()
+            ? options.tasks(partFreshness.current)
             : part === 'progress'
-              ? options.progress()
-              : options.commit()
+              ? options.progress(partFreshness.current)
+              : options.commit(partFreshness.current)
     void read.then(
       (value) => {
         if (sequence.current !== current) return
@@ -1487,11 +1493,70 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   }
   const ensure = (artifact?: ArtifactKind): void => {
     if (base.current === undefined || !servesParts.current) return
-    for (const part of changePartsFor(base.current, artifact, base.current.archived === true)) {
+    for (const part of changePartsFor(base.current, artifact)) {
       requestPart(part)
     }
-    if (artifact === undefined || artifact === 'specs') return
+    if (artifact === undefined) return
     const effective = mergeChangeParts(base.current, parts.current)
+    if (artifact === 'specs') {
+      const loaded = effective.specs.length > 0 || (effective.deltas?.length ?? 0) > 0
+      if (
+        loaded ||
+        !hasArtifact(effective, 'specs') ||
+        !(effective.pending ?? []).some((part) => part === 'bodies' || part === 'deltas') ||
+        artifactRequests.current.has('specs')
+      ) {
+        return
+      }
+      // The selected Specs artifact is confirmed present but its bodies may be
+      // held or failed: read it independently so the tab can paint its text.
+      artifactRequests.current.add('specs')
+      const current = sequence.current
+      void options.fast(false, 'specs').then(
+        (response) => {
+          if (sequence.current !== current) return
+          const next = response.change
+          const bound = binding.current
+          if (
+            (next.workspace !== undefined &&
+              bound.workspace !== undefined &&
+              next.workspace !== bound.workspace) ||
+            (next.version !== undefined &&
+              bound.version !== undefined &&
+              next.version < bound.version)
+          ) {
+            return
+          }
+          if (next.specs.length === 0 && next.deltas === undefined) return
+          base.current = {
+            ...base.current,
+            ...(next.specs.length === 0 ? {} : { specs: next.specs }),
+            ...(next.deltas === undefined ? {} : { deltas: next.deltas }),
+            ...(next.modified === null ? {} : { modified: next.modified }),
+            pending: (base.current.pending ?? []).filter(
+              (part) => part !== 'bodies' && part !== 'deltas',
+            ),
+          }
+          failures.current.delete('artifact:specs')
+          setFailure(
+            failures.current.size === 0 ? undefined : [...failures.current.values()].join(' '),
+          )
+          publish()
+        },
+        (error: unknown) => {
+          if (sequence.current !== current) return
+          if (error instanceof StaleBindingError) return
+          if (error instanceof SessionLostError) {
+            fail(error)
+            return
+          }
+          const message = error instanceof Error ? error.message : String(error)
+          failures.current.set('artifact:specs', message)
+          setFailure([...failures.current.values()].join(' '))
+        },
+      )
+      return
+    }
     if (
       effective.artifacts[artifact] !== null ||
       !hasArtifact(effective, artifact) ||
@@ -1580,15 +1645,13 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         setFailure(undefined)
         publish()
         if (fast.parts === true) {
+          partFreshness.current = fresh
           setRefreshing(true)
-          for (const part of changePartsFor(
-            fast.change,
-            undefined,
-            fast.change.archived === true,
-          )) {
+          for (const part of changePartsFor(fast.change, undefined)) {
             due.current.add(part)
           }
           ensure()
+          partFreshness.current = false
           if (due.current.size === 0) {
             busy.current = false
             setRefreshing(false)
@@ -1718,6 +1781,8 @@ export function ChangeListObservation(props: {
   readonly sessionId: string
   readonly rows: readonly ChangeRow[]
   readonly useResource: UseResource
+  /** Whether the owning tab is visible; hidden loss waits for the return check. */
+  readonly visible?: boolean | (() => boolean)
   /** One affected active row after its files changed. */
   refreshRow(name: string, fresh?: ReadFreshness): void
   /** Reconcile active CLI membership after a directory membership event. */
@@ -1760,6 +1825,10 @@ export function ChangeListObservation(props: {
     if (disposed.current) return
     const target = observedChange(props.sessionId, address)
     if (target === undefined) return
+    // Observation loss while hidden is handled by the visible-return check;
+    // scheduling the debounce too would run a second verification after it.
+    const visible = typeof props.visible === 'function' ? props.visible() : props.visible
+    if (version === undefined && visible === false) return
     batch.current.versions.set(address, version)
     if ('membership' in target) batch.current.membership = true
     else batch.current.names.add(target.name)
@@ -1781,6 +1850,7 @@ export function DirectoryObservation(props: {
   readonly sessionId: string
   readonly path: string
   readonly useResource: UseResource
+  readonly visible?: boolean | (() => boolean)
   reload(fresh?: ReadFreshness): void
 }): ReactNode {
   const dirty = useRef(new Map<string, string | undefined>())
@@ -1798,6 +1868,8 @@ export function DirectoryObservation(props: {
       useResource={props.useResource}
       settle={observation.settle}
       change={(version) => {
+        const visible = typeof props.visible === 'function' ? props.visible() : props.visible
+        if (version === undefined && visible === false) return
         dirty.current.set(address, version)
         observation.change()
       }}
@@ -1846,6 +1918,41 @@ export function RootBody(props: RootBodyProps): ReactNode {
     list === undefined ? undefined : `${list.workspace ?? ''}\u0000${String(list.version ?? '')}`
   const listRef = useRef<ChangeListResponse | undefined>(undefined)
   listRef.current = list
+  // A failed Retry asks the source again instead of joining a snapshot that may
+  // be from before the cause was fixed.
+  const forced = useRef<{ segments: Set<TotalsSegment>; preview: boolean }>({
+    segments: new Set(),
+    preview: false,
+  })
+  const versionReload = useRef<string | undefined>(undefined)
+  // A derived read that confirms a newer Host version than the displayed list
+  // reconciles the list once instead of being discarded against the old version.
+  const reloadForNewerVersion = (response: {
+    readonly workspace?: string
+    readonly version?: number
+  }): boolean => {
+    const current = listRef.current
+    if (
+      current === undefined ||
+      response.workspace === undefined ||
+      response.version === undefined ||
+      current.workspace === undefined ||
+      current.version === undefined
+    ) {
+      return false
+    }
+    if (response.workspace !== current.workspace || response.version <= current.version) {
+      return false
+    }
+    const key = `${response.workspace}\u0000${String(response.version)}`
+    if (versionReload.current !== key) {
+      versionReload.current = key
+      forced.current.segments.clear()
+      forced.current.preview = false
+      changes.reload(false)
+    }
+    return true
+  }
   // The list version a derived state belongs to. A new version or workspace
   // starts the totals from an empty set, so a reply can never carry the previous
   // version's counts or causes into the current one.
@@ -1860,6 +1967,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const mergeTotals = (response: CountsResponse): void => {
     const current = listRef.current
     if (current === undefined) return
+    if (reloadForNewerVersion(response)) return
     if (response.workspace !== current.workspace || response.version !== current.version) return
     setTotals((previous) => {
       const sameVersion =
@@ -1876,12 +1984,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
       }
     })
   }
-  // A failed Retry asks the source again instead of joining a snapshot that may
-  // be from before the cause was fixed.
-  const forced = useRef<{ segments: Set<TotalsSegment>; preview: boolean }>({
-    segments: new Set(),
-    preview: false,
-  })
   useEffect(() => {
     if (list === undefined || listKey === undefined) return
     // Forget the previous list version's request marks so a new version may ask
@@ -1890,6 +1992,13 @@ export function RootBody(props: RootBodyProps): ReactNode {
       if (!key.startsWith(`${listKey}\u0000`)) totalsRequests.current.delete(key)
     }
     for (const segment of pending) {
+      const confirmedForVersion =
+        totals.workspace === list.workspace &&
+        totals.version === list.version &&
+        (segment === 'archive'
+          ? totals.counts.archived !== undefined
+          : totals.counts.capabilities !== undefined)
+      if (confirmedForVersion) continue
       const requestKey = `${listKey}\u0000${segment}`
       if (totalsRequests.current.has(requestKey)) continue
       totalsRequests.current.add(requestKey)
@@ -1938,6 +2047,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
         forced.current.preview = false
         const current = listRef.current
         if (current === undefined) return
+        if (reloadForNewerVersion(response)) return
         if (response.workspace !== current.workspace || response.version !== current.version) return
         setPreview({ key: listKey, cards: response.archived })
         setPreviewFailure(undefined)
@@ -2032,6 +2142,9 @@ export function RootBody(props: RootBodyProps): ReactNode {
       (response) => {
         // A newer write's read owns this row; an obsolete reply changes nothing.
         if (rowSequences.current.get(name) !== current) return
+        const previousList = listRef.current
+        const rowWasPresent = previousList?.changes.some((entry) => entry.name === name) === true
+        const removedKnown = (response.row === null || response.row === undefined) && rowWasPresent
         changes.apply((value) => {
           const row = response.row
           const next =
@@ -2042,12 +2155,56 @@ export function RootBody(props: RootBodyProps): ReactNode {
             ...value,
             changes: next,
             counts: { ...value.counts, active: next.length },
+            ...(removedKnown
+              ? {
+                  pending: [...new Set([...(value.pending ?? []), 'archive'])] as (
+                    | 'archive'
+                    | 'specs'
+                  )[],
+                }
+              : {}),
             // A forced row check advances the shared version: adopt it so the
             // new version's totals are requested and old replies cannot win.
             ...(response.workspace === undefined ? {} : { workspace: response.workspace }),
             ...(response.version === undefined ? {} : { version: response.version }),
           }
         })
+        if (
+          previousList !== undefined &&
+          response.workspace !== undefined &&
+          response.version !== undefined &&
+          previousList.workspace === response.workspace &&
+          previousList.version !== undefined &&
+          response.version !== previousList.version
+        ) {
+          const oldKey = `${previousList.workspace}\u0000${String(previousList.version)}`
+          const newKey = `${response.workspace}\u0000${String(response.version)}`
+          totalsKey.current = newKey
+          if (removedKnown) {
+            setTotals((previous) => ({
+              workspace: response.workspace,
+              version: response.version,
+              counts:
+                previous.workspace === previousList.workspace &&
+                previous.counts.capabilities !== undefined
+                  ? { capabilities: previous.counts.capabilities }
+                  : {},
+              failures: {},
+            }))
+            setPreview(undefined)
+            setPreviewFailure(undefined)
+            previewRequests.current.clear()
+          } else {
+            setTotals((previous) =>
+              previous.workspace === previousList.workspace
+                ? { ...previous, workspace: response.workspace, version: response.version }
+                : previous,
+            )
+            setPreview((previous) =>
+              previous?.key === oldKey ? { ...previous, key: newKey } : previous,
+            )
+          }
+        }
       },
       () => {
         if (rowSequences.current.get(name) === current) changes.reload(true)
@@ -2063,7 +2220,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const settleReload = useLiveReload(() => {
     const names = [...settledNames.current]
     settledNames.current.clear()
-    for (const name of names) refreshRow(name)
+    for (const name of names) refreshRow(name, true)
   })
   const onSettled = (entries: readonly ReviewLiveEntry[]): void => {
     for (const entry of entries) settledNames.current.add(entry.change)
@@ -2086,6 +2243,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const knownRows = useRef<readonly ChangeRow[]>([])
   if (changes.state.phase === 'ready') knownRows.current = changes.state.value.changes
   const useResource = props.useResource ?? noResource
+  const visibleRef = useRef(tab.visible)
+  visibleRef.current = tab.visible
   const started = useRef({ specs: false, archive: false })
   const loadSpecs = (fresh: ReadFreshness = false): void => {
     started.current.specs = true
@@ -2163,7 +2322,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
             notice.workspace === undefined
               ? notice.sessionId === sessionId
               : notice.workspace === workspaceOf(sessionId)
-          if (mine) refreshRow(notice.name, false)
+          if (mine) refreshRow(notice.name, notice.fresh === true)
           return
         }
         if (notice.kind === 'confirmed') return
@@ -2226,6 +2385,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           rows={knownRows.current}
           useResource={useResource}
+          visible={() => visibleRef.current}
           refreshRow={refreshRow}
           reconcile={(fresh) => changes.reload(fresh ?? true)}
         />
@@ -2235,6 +2395,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           path="openspec/specs"
           useResource={useResource}
+          visible={() => visibleRef.current}
           reload={(fresh) => capabilities.reload(fresh ?? true)}
         />
       ) : null}
@@ -2313,11 +2474,11 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     fast: (fresh, requested) =>
       requestChangeFast(sessionId, name, archived, fresh, requested ?? selected.current ?? 'auto'),
     rest: () => requestChangeRest(sessionId, name, archived),
-    bodies: () => requestChangeBodies(sessionId, name, archived),
-    deltas: () => requestChangeDeltas(sessionId, name, archived),
-    tasks: () => requestChangeTasks(sessionId, name, archived),
-    commit: () => requestChangeCommit(sessionId, name, archived),
-    progress: () => requestChangeProgress(sessionId, name, archived),
+    bodies: (fresh) => requestChangeBodies(sessionId, name, archived, fresh),
+    deltas: (fresh) => requestChangeDeltas(sessionId, name, archived, fresh),
+    tasks: (fresh) => requestChangeTasks(sessionId, name, archived, fresh),
+    commit: (fresh) => requestChangeCommit(sessionId, name, archived, fresh),
+    progress: (fresh) => requestChangeProgress(sessionId, name, archived, fresh),
     ...(archived
       ? {}
       : { onProgress: (workspace?: string) => notifyRowChanged(sessionId, workspace, name) }),
@@ -2378,6 +2539,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
       ? undefined
       : lastReadForWorkspace<ChangeListResponse>(changeWorkspace, 'changes')
   const enginePresent =
+    (read.state.phase === 'ready' && read.state.value.reviewAvailable === true) ||
     listSnapshot?.reviewAvailable === true ||
     listSnapshot?.changes.some((row) => row.archived !== true && row.review !== undefined) === true
   const settledNames = useRef(new Set<string>())
@@ -2385,7 +2547,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     const names = [...settledNames.current]
     settledNames.current.clear()
     for (const settledName of names) {
-      notifyRowChanged(sessionId, workspaceOf(sessionId), settledName)
+      notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true)
     }
   })
   useLiveReviews(
@@ -2406,28 +2568,44 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   // Keep every delta ever reported for this body's lifetime: a response that
   // omits a deleted file must not unmount its watch, or recreation is missed.
   const knownDeltas = useRef<Set<string>>(new Set())
+  const knownTaskFiles = useRef<Set<string>>(new Set())
+  const knownPathsWorkspace = useRef<string | undefined>(undefined)
+  const confirmedWorkspace =
+    read.state.phase === 'ready' && read.state.value.workspace !== undefined
+      ? read.state.value.workspace
+      : undefined
+  if (
+    confirmedWorkspace !== undefined &&
+    knownPathsWorkspace.current !== undefined &&
+    knownPathsWorkspace.current !== confirmedWorkspace
+  ) {
+    knownDeltas.current.clear()
+    knownTaskFiles.current.clear()
+  }
+  if (confirmedWorkspace !== undefined) knownPathsWorkspace.current = confirmedWorkspace
   if (read.state.phase === 'ready') {
     for (const spec of read.state.value.specs) knownDeltas.current.add(spec.capability)
     for (const entry of read.state.value.deltas ?? []) knownDeltas.current.add(entry.capability)
+    for (const path of read.state.value.taskFilePaths ?? []) knownTaskFiles.current.add(path)
+    for (const file of read.state.value.taskFiles ?? []) knownTaskFiles.current.add(file.path)
   }
+  const confirmed =
+    read.state.phase === 'ready' &&
+    (read.state.value.workspace === undefined ||
+      workspaceOf(sessionId) === undefined ||
+      read.state.value.workspace === workspaceOf(sessionId))
   // Archived views are immutable by convention: no file observation (D12).
   // The delta directory is observed too, so a nested delta added or removed
   // while the view is open is discovered and the detail read again.
-  const addresses = archived
-    ? []
-    : [
-        ...changeWatchPaths(
-          name,
-          [...knownDeltas.current],
-          [
-            ...(read.state.phase === 'ready' ? (read.state.value.taskFilePaths ?? []) : []),
-            ...(read.state.phase === 'ready'
-              ? (read.state.value.taskFiles ?? []).map((file) => file.path)
-              : []),
-          ],
-        ).map((path) => fileAddress(sessionId, path)),
-        fileAddress(sessionId, `openspec/changes/${name}/specs`),
-      ]
+  const addresses =
+    archived || !confirmed
+      ? []
+      : [
+          ...changeWatchPaths(name, [...knownDeltas.current], [...knownTaskFiles.current]).map(
+            (path) => fileAddress(sessionId, path),
+          ),
+          fileAddress(sessionId, `openspec/changes/${name}/specs`),
+        ]
   observation.add(addresses)
   const useResource = props.useResource ?? noResource
   return (
@@ -2439,6 +2617,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           useResource={useResource}
           settle={observation.settle}
           change={(version) => {
+            if (!tab.visible && version === undefined) return
             dirty.current.set(address, version)
             observation.change()
           }}
@@ -2563,7 +2742,12 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     },
   )
   const dirty = useRef(new Map<string, string | undefined>())
-  const address = fileAddress(sessionId, capabilitySpecPath(id))
+  const confirmed =
+    read.state.phase === 'ready' &&
+    (read.state.value.workspace === undefined ||
+      workspaceOf(sessionId) === undefined ||
+      read.state.value.workspace === workspaceOf(sessionId))
+  const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : undefined
   const notify = useLiveReload(() => {
     const entries = [...dirty.current.entries()]
     dirty.current.clear()
@@ -2571,19 +2755,22 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
   })
   const observation = useObservation(() => notify())
   const labels = useMarkdownLabels(t)
-  observation.add([address])
+  observation.add(address === undefined ? [] : [address])
   const useResource = props.useResource ?? noResource
   return (
     <>
-      <FileWatch
-        address={address}
-        useResource={useResource}
-        settle={observation.settle}
-        change={(version) => {
-          dirty.current.set(address, version)
-          observation.change()
-        }}
-      />
+      {address === undefined ? null : (
+        <FileWatch
+          address={address}
+          useResource={useResource}
+          settle={observation.settle}
+          change={(version) => {
+            if (!tab.visible && version === undefined) return
+            dirty.current.set(address, version)
+            observation.change()
+          }}
+        />
+      )}
       {readContent(
         read.state,
         t,

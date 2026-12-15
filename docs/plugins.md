@@ -1272,7 +1272,11 @@ spinner (`AI spec review running · N`, `AI task review · <unit>`, `AI code rev
 for the AI reviewer`), truncated to one line with the full label in its tooltip. The panel reads the
 engine's live route every four seconds while `Changes` is visible, stops when that route is absent,
 and performs one debounced change-list re-read when a previously live review settles so the new
-verdict replaces the spinner without a manual refresh. The change list itself is never polled. An empty change list repeats both actions, shows the
+verdict replaces the spinner without a manual refresh; that settlement forces fresh review summaries
+for the affected row rather than joining a cached verdict. A visible change detail shares the same
+four-second session poll when no visible list is polling, and its fast response reports engine
+availability so a directly opened card can start the poll without a prior list load. The change
+list itself is never polled. An empty change list repeats both actions, shows the
 workspace totals, and lists the three most recently archived changes with a link to the full archive.
 The `Specs` segment (`dsh-resource://openspec/specs`, the address that opens the same root on that
 segment) lists the accepted capabilities with their purpose, requirement count and provenance — the
@@ -1356,21 +1360,30 @@ before containment checks and file reads: the active family comes from `list --j
 family from `list --all --json`, and a name reported only in the other family, an unreported name, a
 shared membership result expired by a write it missed, or a directory linking outside the `openspec/`
 root is refused with its existing error rather than read from a retained snapshot. A previously
-confirmed membership may authorize known text for that already-reported name only during a forced
-save refresh (containment checks still run); a new name always waits for CLI membership confirmation,
-and a removed or archived name re-reads membership and is refused.
+confirmed membership may authorize known text for that already-reported name only during a
+save-triggered refresh carrying an observation token (containment checks still run); manual
+Refresh, Retry, hidden-to-visible return and part reads without that save context validate the
+current family membership, and a negative check never serves cached parts. A new name always waits
+for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
 
 Reads are shared per canonical workspace inside the Host for its process lifetime: only successful
 values are retained, bounded per workspace and across workspaces, the workspace version advances on
-a write or forced check, and a completion that no longer describes the current version re-reads or
-joins the current version instead of publishing. A successful active membership read
+a write or forced check, and a completion that no longer describes the current version (including
+an obsolete error) re-reads or joins the current version instead of publishing or rejecting with a
+stale cause. Only membership results (`rows`, `activeRows`) retain a last-confirmed copy for known
+file reads; that copy is bounded to those keys and never holds arbitrary artifact bodies. A
+successful active membership read
 (`openspec list --json`) is reused from `Changes` by a change detail opened for the same workspace,
 and simultaneous list/detail readers of the same version join one in-flight read; a detail's own
 artifact, delta, task-file, commit and progress reads still run only when requested. Aliases of one
 directory canonicalize to the same shared workspace, while a lost session, a different workspace or
-a missing local `openspec/` root is never answered from another workspace's retained data. A
-successful save batch advances the version once through its observation token; the same save
-reported by another session joins that post-write read instead of advancing it again.
+a missing local `openspec/` root is never answered from another workspace's retained data,
+including when an old workspace state was evicted while a read was in flight. A successful save
+batch advances the version once; the Host retains a bounded set of recently applied observation
+tokens and file versions, so the same save reported by another session, a reordered duplicate and
+a super-set reported by another view join the same post-write work instead of advancing again or
+starting another CLI read. A stale retry reads the current version normally rather than forcing a
+new CLI run.
 
 Page memory is keyed by the Host-issued workspace identity and is painted only after the current
 connection confirms that identity. A picker read started while the panel was closed grants no paint
@@ -1391,7 +1404,12 @@ returns. A second confirmed tab of the same session paints the shared page snaps
 verification runs, and a reset page memory shows only the loading line until the Host response
 arrives; content from another workspace is never painted. Totals belong to one list version: a new
 version starts with empty counts, each segment publishes when it answers, a failed total is retried
-independently without discarding the rows, and a late older-version reply is ignored.
+independently without discarding the rows, and a late older-version reply is ignored. A normal
+active-row file save keeps confirmed Archive and Specs counters and Host capability data across the
+row version; removing a row reopens the Archive total and the empty-Changes preview. A counter or
+preview reply that confirms a newer Host version than the displayed list, including after Retry or
+a picker check, reconciles the list once and re-requests only the still-missing reads instead of
+leaving a counter pending.
 
 Native observation uses the shipped file provider over the Host's `workspaceFiles.changes` feed.
 The `Changes` segment subscribes to the regular files of its active rows (proposal, design, tasks
@@ -1401,7 +1419,12 @@ archived rows and the archive tree are never observed. An open change detail obs
 `specs/<capability>/spec.md` files and its delta directory; an accepted capability observes
 `openspec/specs/<id>/spec.md`. Version bumps, appearances and disappearances are batched per view
 with a 300 ms debounce and no timer runs while nothing changes; leaving a view disposes its
-subscriptions and pending debounce. A file save refreshes only its affected row through the Host,
+subscriptions and pending debounce. Detail subscriptions are created only after the CLI-confirmed
+name for the current workspace and family, so an unconfirmed or refused direct open has no watch;
+confirmed schema task-file paths stay subscribed through a failed task refresh and recover on the
+next change. Observation loss while hidden waits for the visible-return verification instead of
+scheduling a second debounced check, and a remount whose first report is `failed` or absent drops
+the old remembered version so continuity is not claimed. A file save refreshes only its affected row through the Host,
 which confirms the name against CLI membership and re-reads that row's facts (falling back to the
 list when the row read fails); a saved known artifact in an open detail publishes its new text on
 the fast read before its separate progress part confirms counts. After a task save the detail and
@@ -1435,7 +1458,10 @@ completes. An accepted spec body renders before its history; a spec without `## 
 cached `show --type spec` overview fallback keyed by that spec file's version, with bounded
 simultaneous fallback calls. A late part for another workspace or an older version never replaces
 the fresh selected artifact, and a later failed part keeps the painted content with its cause and
-Retry.
+Retry. A selected, confirmed Specs artifact that is still unloaded requests its own fast
+`artifact=specs` response when the shared bodies/deltas read is held or fails. A root-loss refusal
+on the archive POST uses the `root` code; the client clears the binding only for the current
+generation, so a late refusal cannot clear a reopened panel.
 
 Measured on Windows with the supported Host `0.3.0-rc.1`, Node `24.18.1`, OpenSpec CLI `1.16.0`
 and a disposable git workspace of 5 active changes, 154 archived changes, 35 specs and 2,694 archive
