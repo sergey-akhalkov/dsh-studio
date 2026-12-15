@@ -1,0 +1,125 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
+import { resolveContinuousExecutionConfig } from '../../src/host/execution/contracts.ts'
+
+interface DefaultsRow {
+  id?: string
+  config?: Record<string, unknown>
+}
+
+const repo = join(import.meta.dirname, '..', '..', '..', '..')
+const defaults = parseYaml(
+  readFileSync(join(repo, 'packages', 'setup', 'defaults.yml'), 'utf8'),
+) as DefaultsRow[]
+
+function row(id: string): Record<string, unknown> {
+  const entry = defaults.find((candidate) => candidate.id === id)
+  if (entry?.config === undefined) throw new Error(`defaults.yml has no config for ${id}`)
+  return entry.config
+}
+
+const EXPECTED_WORKFLOWS_CONFIG = {
+  checkpointApplicability: {
+    minToolCalls: 4,
+    requireWrite: true,
+    bottleneckAge: 2,
+    stepInterval: 40,
+    enforceParallel: true,
+  },
+  verify: { commands: [], maxBlocks: 8 },
+  reviewers: {
+    codex: {
+      provider: 'spawn',
+      agentOptions: { provider: 'codex-cli' },
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      fallback: 'flash',
+    },
+    flash: { provider: 'spawn', model: 'deepseek-flash', reasoningEffort: 'max' },
+  },
+  reviewAutostart: false,
+  reviewQueue: { enabled: true, maxAttempts: 3, baseDelayMs: 5000, maxDelayMs: 60000 },
+  timeouts: { review: 1800000 },
+  continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+}
+
+const EXPECTED_GOAL_CONTINUITY_CONFIG = {
+  enabled: true,
+  resumeAfterRestart: 'unattended',
+  resumeAfterUserStop: 'never',
+  autoGoal: 'substantial',
+  autoGoalMinToolCalls: 20,
+  watchdogSeconds: 30,
+  watchdogGraceSeconds: 60,
+  defaultOnPending: true,
+  assumptionPolicy: 'reversible',
+  recovery: { enabled: true, maxContinuityStops: 3 },
+  maxSessionResumes: 20,
+  roundExtension: 1000,
+  maxRoundExtensions: 2,
+  hardMaxGoalRounds: 5000,
+  blockReview: {
+    enabled: true,
+    reviewQuestions: true,
+    provider: 'spawn',
+    model: 'deepseek-flash',
+    reasoningEffort: 'max',
+    reviewerPreset: 'goal-reviewer',
+    blockedAfterConsecutiveRounds: 3,
+    timeoutMs: 300000,
+    maxReviewsPerGoal: 3,
+    onReviewError: 'deny',
+    onUnavailable: 'allow',
+    onExhausted: 'deny',
+  },
+  checkpoint: {
+    enabled: true,
+    minToolCalls: 4,
+    requireWrite: true,
+    maxBlocks: 3,
+    enforceParallel: true,
+    maxMessageChars: 1200,
+    stepInterval: 40,
+    bottleneckAge: 2,
+    laneStaleCheckpoints: 2,
+    automation: false,
+    periodic: true,
+  },
+}
+
+describe('continuous execution setup defaults', () => {
+  it('stages the verified ceiling and interval with admission inactive pending rollout evidence', () => {
+    const workflows = row('dsh-studio-workflows')
+    const resolved = resolveContinuousExecutionConfig(workflows.continuousExecution)
+    expect(resolved).toEqual({
+      ok: true,
+      config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+  })
+
+  it('preserves every unrelated Workflows, reviewer, checkpoint and continuity setting', () => {
+    expect(row('dsh-studio-workflows')).toEqual(EXPECTED_WORKFLOWS_CONFIG)
+    expect(row('dsh-studio-goal-continuity')).toEqual(EXPECTED_GOAL_CONTINUITY_CONFIG)
+    // The setup adds no shared child-pool override; the existing runtime and Team policy stay as shipped.
+    expect(row('agent-team')).toEqual({ defaultEnabled: true, maxTasks: 256 })
+  })
+
+  it('defaults only an omitted interval to 900 and accepts shorter configured intervals', () => {
+    expect(resolveContinuousExecutionConfig({ enabled: true, maxWriteLanes: 2 })).toEqual({
+      ok: true,
+      config: { enabled: true, maxWriteLanes: 2, assessmentIntervalSeconds: 900 },
+    })
+    expect(
+      resolveContinuousExecutionConfig({
+        enabled: true,
+        maxWriteLanes: 8,
+        assessmentIntervalSeconds: 600,
+      }),
+    ).toEqual({
+      ok: true,
+      config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 600 },
+    })
+  })
+})
