@@ -51,6 +51,7 @@ export const EN: Record<string, string> = {
   'runs.source.checkpoint': 'checkpoint',
   'runs.source.review': 'review',
   'runs.source.workflow': 'workflow',
+  'runs.source.execution': 'continuous execution',
   'events.empty': 'No process event is recorded in this session yet.',
   'events.truncated': 'payload truncated',
   'events.evaluations': 'Trigger evaluations',
@@ -589,6 +590,7 @@ export const EN: Record<string, string> = {
   'execution.foreign.runtime': 'runtime children',
   'execution.foreign.queued': 'queued lanes',
   'execution.foreign.blocked': 'blocked lanes',
+  'execution.workspaceObservations': 'Workspace-level observations',
 }
 
 /** The English fallback for a surface rendered without the locale service. */
