@@ -163,12 +163,14 @@ export declare class ExecutionMetrics {
     private readonly seenAssessments;
     private readonly seenTriggerIds;
     private readonly seenIdleIds;
+    private readonly seenSplits;
     private readonly seenDriftRuns;
     private readonly buckets;
     private readonly byCause;
     private readonly routes;
     private readonly usefulSplitsByCause;
     private readonly tokensByCause;
+    private readonly unknownUsageByCause;
     private triggerCounts;
     private mixedCaptures;
     private assessmentLatencies;

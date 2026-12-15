@@ -1121,6 +1121,8 @@ export function evaluateProgressParity(input: ProgressParityInput): ParityGateDe
 /** Parity-facing lane decision shared with the engine-owned gate. */
 export interface LaneParityInput {
   readonly plan: string
+  /** The change whose plan is evaluated; managed plan identities bind change#n. */
+  readonly change?: string
   /** The lead worktree root the mixed path forms resolve against. */
   readonly workspace?: string
   readonly ticked: readonly string[]
@@ -1270,15 +1272,25 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
   const managedDeferred = new Set<number>()
   const managedBlocked = new Set<number>()
   const missingChildren = new Map<number, string[]>()
-  if (managedActive && managedSnapshot !== undefined) {
-    const childrenByN = new Map<number, ExecutionChild[]>()
+  if (managedActive && managedSnapshot !== undefined && input.change !== undefined) {
+    const managedChange = input.change
+    const planKeyMatches = (value: string | undefined, n: number | string): boolean => {
+      const plan = PLAN_LANE_ID.exec(value ?? '')
+      return plan !== null && plan[1] === managedChange && plan[2] === String(n)
+    }
+    const changeMatches = (value: string | undefined): boolean => {
+      const plan = PLAN_LANE_ID.exec(value ?? '')
+      return plan !== null && plan[1] === managedChange
+    }
+    const childrenByKey = new Map<string, ExecutionChild[]>()
     const addChild = (child: ExecutionChild): void => {
       const plan = PLAN_LANE_ID.exec(child.parentPlanKey)
       if (plan === null) return
-      const n = Number(plan[2])
-      const list = childrenByN.get(n) ?? []
+      if (plan[1] !== managedChange) return
+      const key = `${plan[1]}#${plan[2]}`
+      const list = childrenByKey.get(key) ?? []
       if (!list.some((entry) => entry.childId === child.childId)) list.push(child)
-      childrenByN.set(n, list)
+      childrenByKey.set(key, list)
     }
     for (const child of managed?.children ?? []) addChild(child)
     for (const lane of managed?.lanes ?? []) if (lane.child !== undefined) addChild(lane.child)
@@ -1309,13 +1321,35 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
       fingerprint?: string,
       exact = false,
     ) => {
-      const direct = liveLanes.find((lane) => lane.laneId === laneId || lane.childId === laneId)
+      const direct = liveLanes.find(
+        (lane) =>
+          (lane.laneId === laneId || lane.childId === laneId) &&
+          (lane.planKey === undefined
+            ? PLAN_LANE_ID.test(lane.laneId)
+              ? changeMatches(lane.laneId)
+              : true
+            : changeMatches(lane.planKey)),
+      )
       const byPlan =
         direct ??
         (exact || planKey === undefined
           ? undefined
-          : liveLanes.find((lane) => lane.planKey === planKey || lane.laneId === planKey))
+          : liveLanes.find(
+              (lane) =>
+                (lane.planKey !== undefined &&
+                  planKeyMatches(lane.planKey, planKey.split('#')[1] ?? '')) ||
+                (lane.planKey === undefined &&
+                  planKeyMatches(lane.laneId, planKey.split('#')[1] ?? '')) ||
+                lane.laneId === planKey,
+            ))
       if (byPlan === undefined) return false
+      if (
+        byPlan.planKey !== undefined
+          ? !changeMatches(byPlan.planKey)
+          : PLAN_LANE_ID.test(byPlan.laneId) && !changeMatches(byPlan.laneId)
+      ) {
+        return false
+      }
       if (fingerprint !== undefined && byPlan.fingerprint !== fingerprint) return false
       const current =
         managed?.currentFingerprints?.[laneId] ??
@@ -1329,14 +1363,30 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
       fingerprint?: string,
       exact = false,
     ) => {
+      const directQueued = queuedByLane.get(laneId)
       const queued =
-        queuedByLane.get(laneId) ??
-        (exact || planKey === undefined
-          ? undefined
-          : managedSnapshot.queued.find(
-              (lane) => lane.planKey === planKey || lane.laneId === planKey,
-            ))
+        directQueued !== undefined &&
+        (directQueued.planKey === undefined
+          ? !PLAN_LANE_ID.test(directQueued.laneId) || changeMatches(directQueued.laneId)
+          : changeMatches(directQueued.planKey))
+          ? directQueued
+          : exact || planKey === undefined
+            ? undefined
+            : managedSnapshot.queued.find(
+                (lane) =>
+                  (lane.planKey !== undefined
+                    ? planKeyMatches(lane.planKey, planKey.split('#')[1] ?? '')
+                    : planKeyMatches(lane.laneId, planKey.split('#')[1] ?? '')) ||
+                  changeMatches(lane.laneId),
+              )
       if (queued === undefined) return false
+      if (
+        queued.planKey !== undefined
+          ? !changeMatches(queued.planKey)
+          : PLAN_LANE_ID.test(queued.laneId) && !changeMatches(queued.laneId)
+      ) {
+        return false
+      }
       if (fingerprint !== undefined && queued.fingerprint !== fingerprint) return false
       const current =
         managed?.currentFingerprints?.[laneId] ??
@@ -1351,7 +1401,7 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
       state === 'awaiting_integration' ||
       state === 'cancelled'
     for (const lane of lanes) {
-      const children = childrenByN.get(lane.n) ?? []
+      const children = childrenByKey.get(`${managedChange}#${String(lane.n)}`) ?? []
       if (children.length > 0) {
         const missing: string[] = []
         for (const child of children) {
@@ -1375,9 +1425,11 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
         continue
       }
       const liveMatches = liveLanes.filter((entry) => {
-        if (entry.planKey !== undefined && PLAN_LANE_ID.exec(entry.planKey)?.[2] === String(lane.n))
-          return true
-        return PLAN_LANE_ID.exec(entry.laneId)?.[2] === String(lane.n)
+        return (
+          planKeyMatches(entry.planKey, lane.n) ||
+          planKeyMatches(entry.laneId, lane.n) ||
+          planKeyMatches(entry.tag, lane.n)
+        )
       })
       if (
         liveMatches.some((entry) => {
@@ -1390,8 +1442,7 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
       }
       const waitMatches = managedSnapshot.queued.some((entry) => {
         const matchesKey =
-          (entry.laneId !== '' && PLAN_LANE_ID.exec(entry.laneId)?.[2] === String(lane.n)) ||
-          (entry.planKey !== undefined && PLAN_LANE_ID.exec(entry.planKey)?.[2] === String(lane.n))
+          planKeyMatches(entry.laneId, lane.n) || planKeyMatches(entry.planKey, lane.n)
         if (!matchesKey || !verifyCapacityWait(entry.wait, managedSnapshot).ok) return false
         const current =
           managed?.currentFingerprints?.[entry.laneId] ??
@@ -1400,7 +1451,7 @@ export function evaluateLaneParity(input: LaneParityInput): ParityGateDecision &
       })
       if (waitMatches) managedDeferred.add(lane.n)
       const blockedMatches = [...blockedIds].some(
-        (id) => PLAN_LANE_ID.exec(id)?.[2] === String(lane.n) || id === lane.title,
+        (id) => planKeyMatches(id, lane.n) || id === lane.title,
       )
       if (blockedMatches) managedBlocked.add(lane.n)
     }
@@ -1592,14 +1643,17 @@ export function evaluateManagedCompletion(
   } else {
     if (input.authorization.current !== true)
       gaps.push('current owner authorization is not current')
-    if (input.authorization.ownerAuthorized === false) {
+    if (input.authorization.ownerAuthorized !== true) {
       gaps.push('the requesting owner is not authorized for this execution')
     }
     if (
-      input.authorization.generation !== undefined &&
-      input.authorization.expectedGeneration !== undefined &&
-      input.authorization.generation !== input.authorization.expectedGeneration
+      typeof input.authorization.generation !== 'number' ||
+      !Number.isFinite(input.authorization.generation) ||
+      typeof input.authorization.expectedGeneration !== 'number' ||
+      !Number.isFinite(input.authorization.expectedGeneration)
     ) {
+      gaps.push('the authorization generation cannot be verified')
+    } else if (input.authorization.generation !== input.authorization.expectedGeneration) {
       gaps.push('the authorization generation changed')
     }
   }
@@ -1608,20 +1662,29 @@ export function evaluateManagedCompletion(
       gaps.push('the goal identity does not match the linked execution')
     if (input.goal.epochCurrent === false) gaps.push('the linked goal epoch changed')
   }
-  if (input.execution !== undefined) {
-    if (
-      input.execution.state === 'stopped' ||
-      input.execution.state === 'stopping' ||
-      input.execution.state === 'failed'
-    ) {
+  if (input.execution === undefined) {
+    gaps.push('the linked execution cannot be verified')
+  } else {
+    if (input.execution.state === undefined) {
+      gaps.push('the execution state cannot be verified')
+    } else if (input.execution.state !== 'running' && input.execution.state !== 'completed') {
       gaps.push(`the execution is ${input.execution.state}`)
     }
-    if (input.execution.canceled === true) gaps.push('the execution was stopped or cancelled')
+    if (input.execution.canceled !== false) {
+      gaps.push(
+        input.execution.canceled === true
+          ? 'the execution was stopped or cancelled'
+          : 'the execution cancellation state cannot be verified',
+      )
+    }
     if (
-      input.execution.scopeRevision !== undefined &&
-      input.execution.scopeRevisionCurrent !== undefined &&
-      input.execution.scopeRevision !== input.execution.scopeRevisionCurrent
+      typeof input.execution.scopeRevision !== 'number' ||
+      !Number.isFinite(input.execution.scopeRevision) ||
+      typeof input.execution.scopeRevisionCurrent !== 'number' ||
+      !Number.isFinite(input.execution.scopeRevisionCurrent)
     ) {
+      gaps.push('the execution scope revision cannot be verified')
+    } else if (input.execution.scopeRevision !== input.execution.scopeRevisionCurrent) {
       gaps.push('the execution scope revision changed')
     }
   }
@@ -1642,18 +1705,20 @@ export function evaluateManagedCompletion(
       gaps.push(`${obligation.kind} "${obligation.id}" is ${state}`)
       continue
     }
+    const evidenceRequired =
+      obligation.kind === 'task' ||
+      obligation.kind === 'outcome' ||
+      obligation.kind === 'review' ||
+      obligation.kind === 'verification' ||
+      obligation.kind === 'integration'
     if (
-      (obligation.kind === 'task' ||
-        obligation.kind === 'outcome' ||
-        obligation.kind === 'review' ||
-        obligation.kind === 'verification' ||
-        obligation.kind === 'integration') &&
-      (obligation.evidence === undefined || obligation.evidence.trim() === '') &&
-      (obligation.kind === 'review' ||
-        obligation.kind === 'verification' ||
-        obligation.kind === 'integration')
+      evidenceRequired &&
+      (obligation.evidence === undefined || obligation.evidence.trim() === '')
     ) {
       gaps.push(`${obligation.kind} "${obligation.id}" has no verification evidence`)
+    }
+    if (evidenceRequired && obligation.verified !== true) {
+      gaps.push(`${obligation.kind} "${obligation.id}" is not verified`)
     }
   }
   if (applicable === 0 && input.emptyRemainderVerified !== true) {

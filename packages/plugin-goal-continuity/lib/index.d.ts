@@ -23,6 +23,15 @@ export interface ManagedCheckpointHostBinding {
     readonly coverage?: unknown;
     readonly deferral?: unknown;
     readonly remedyLineage?: unknown;
+    /** Verified non-inline pending identities, deduplicated into derivedRemaining. */
+    readonly pending?: {
+        readonly queuedLaneIds?: readonly string[];
+        readonly overflowLaneIds?: readonly string[];
+        readonly obligationIds?: readonly string[];
+        readonly queuedCount?: number;
+        readonly overflowCount?: number;
+        readonly obligationCount?: number;
+    };
 }
 export interface ManagedCheckpointPrepareRequest {
     readonly workspace: string;
@@ -70,6 +79,16 @@ export interface ManagedLaneStartResolution {
     readonly cwd?: string;
     readonly owner?: string;
     readonly assignmentId?: string;
+    readonly checkpointId?: string;
+    readonly confirmed?: boolean;
+    readonly exited?: boolean;
+    readonly childId?: string;
+    readonly planKey?: string;
+    readonly rootSessionId?: string;
+    readonly executionId?: string;
+    readonly scopeRevision?: number;
+    readonly generation?: number;
+    readonly originTurn?: number;
 }
 export interface ManagedCheckpointHost {
     prepareCheckpoint?(request: ManagedCheckpointPrepareRequest): Promise<ManagedCheckpointHostBinding | undefined> | ManagedCheckpointHostBinding | undefined;

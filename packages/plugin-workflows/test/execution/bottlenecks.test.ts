@@ -44,6 +44,7 @@ import {
   validateManagedCheckpointCoverage,
   validateManagedRemedyLineage,
   verifyCapacityDeferral,
+  verifyCapacityWait,
 } from '../../src/host/parity.ts'
 
 const EXECUTION_ID = 'exec-1'
@@ -202,11 +203,12 @@ function startObservation(
   sequence: number,
   checkpointId: string,
   bottleneckId: string,
+  laneId = 'lane-7',
 ): CheckpointObservation {
   return {
     toolName: 'subagent',
     arguments: {
-      description: `run checkpoint-lane: ${checkpointId}/lane-7 for bottleneck ${bottleneckId}`,
+      description: `run checkpoint-lane: ${checkpointId}/${laneId} for bottleneck ${bottleneckId}`,
     },
     ok: true,
     seq: sequence,
@@ -340,8 +342,82 @@ describe('bottleneck assessment', () => {
       previous: [prior],
       findings: [],
     })
-    expect(resolved.resolved).toHaveLength(1)
-    expect(resolved.bottlenecks).toHaveLength(0)
+    // A missing cause is not a confirmed release: it stays open with its age.
+    expect(resolved.resolved).toHaveLength(0)
+    expect(resolved.bottlenecks).toHaveLength(1)
+    expect(resolved.bottlenecks[0]).toMatchObject({
+      id,
+      owner: 'lane-1',
+      firstObservedAt: 100,
+      ageMs: 700,
+      status: 'open',
+      expectedReleaseCondition: 'commit observed',
+    })
+  })
+
+  it('keeps an omitted owner decision or unfinished contract open with its owner and age', () => {
+    const pending = assessBottlenecks({
+      assessmentId: 'owner-1',
+      executionId: EXECUTION_ID,
+      now: 100,
+      findings: [
+        {
+          cause: 'owner:billing-boundary',
+          kind: 'owner_decision',
+          affectedLanes: ['lane-4'],
+          owner: 'lead',
+          expectedReleaseCondition: 'authenticated owner answer recorded',
+          requiresOwnerDecision: true,
+        },
+      ],
+    })
+    const omitted = assessBottlenecks({
+      assessmentId: 'owner-2',
+      executionId: EXECUTION_ID,
+      now: 400,
+      previous: pending.bottlenecks,
+      findings: [],
+    })
+    expect(omitted.resolved).toHaveLength(0)
+    expect(omitted.bottlenecks).toHaveLength(1)
+    expect(omitted.bottlenecks[0]).toMatchObject({
+      cause: 'owner:billing-boundary',
+      owner: 'lead',
+      firstObservedAt: 100,
+      ageMs: 300,
+      status: 'owner_decision',
+      ownerDecision: true,
+    })
+
+    const contract = assessBottlenecks({
+      assessmentId: 'contract-1',
+      executionId: EXECUTION_ID,
+      now: 200,
+      findings: [
+        {
+          cause: 'dependency:contract-a',
+          kind: 'unnecessary_dependency',
+          affectedLanes: ['lane-1', 'lane-2'],
+          owner: 'lead',
+          expectedReleaseCondition: 'consumers see contract commit',
+        },
+      ],
+    })
+    const contractOmitted = assessBottlenecks({
+      assessmentId: 'contract-2',
+      executionId: EXECUTION_ID,
+      now: 500,
+      previous: contract.bottlenecks,
+      findings: [],
+    })
+    expect(contractOmitted.resolved).toHaveLength(0)
+    expect(contractOmitted.bottlenecks[0]).toMatchObject({
+      cause: 'dependency:contract-a',
+      owner: 'lead',
+      firstObservedAt: 200,
+      ageMs: 300,
+      expectedReleaseCondition: 'consumers see contract commit',
+    })
   })
 
   it('retains cause age and requests another route after an ineffective remedy', () => {
@@ -661,10 +737,60 @@ describe('execution metrics', () => {
     expect(result.latency.count).toBe(4)
     expect(result.proposedSplits).toBe(2)
     expect(result.usefulSplits).toBe(1)
-    expect(result.yieldPer1000Tokens).toBeCloseTo(1000 / 197)
+    // One assessment has missing usage, so the global denominator is incomplete.
+    expect(result.yieldPer1000Tokens).toBeNull()
+    // The known cause's denominator is complete and remains measurable.
     expect(result.yieldByCause.under_decomposition).toBeCloseTo(1000 / 195)
     expect(result.byCause.delayed_review?.unknownUsageAssessments).toBe(1)
     expect(result.routes['spawn:deepseek-flash']).toBe(4)
+  })
+
+  it('deduplicates identified attempts and splits and marks partial usage unknown', () => {
+    const metrics = new ExecutionMetrics()
+    metrics.recordAssessment({
+      assessmentId: 'assessment-duplicate',
+      triggers: [{ triggerId: 'dup-1', kind: 'progress_expiry', observedAt: 100 }],
+      validatedAt: 200,
+      route: 'spawn:deepseek-flash',
+      cause: 'under_decomposition',
+      usage: [
+        { attempt: 1, inputTokens: 100, outputTokens: 0 },
+        { attempt: 1, inputTokens: 100, outputTokens: 0 },
+      ],
+      examined: 1,
+      outstanding: 1,
+      splits: [
+        { id: 'split-dup', validated: true, reachedOverlappingExecution: true },
+        { id: 'split-dup', validated: true, reachedOverlappingExecution: true },
+      ],
+    })
+    let snapshot = metrics.snapshot().assessments
+    expect(snapshot.attempts).toBe(1)
+    expect(snapshot.totalTokens).toBe(100)
+    expect(snapshot.proposedSplits).toBe(1)
+    expect(snapshot.usefulSplits).toBe(1)
+    expect(snapshot.unknownUsageAssessments).toBe(0)
+    expect(snapshot.yieldPer1000Tokens).toBeCloseTo(10)
+
+    metrics.recordAssessment({
+      assessmentId: 'assessment-partial',
+      triggers: [{ triggerId: 'partial-1', kind: 'worker_end', observedAt: 300 }],
+      validatedAt: 400,
+      route: 'spawn:deepseek-flash',
+      cause: 'delayed_review',
+      attempts: 2,
+      retries: 1,
+      usage: [{ attempt: 1, inputTokens: 100, outputTokens: 0 }],
+      examined: 1,
+      outstanding: 1,
+    })
+    snapshot = metrics.snapshot().assessments
+    expect(snapshot.attempts).toBe(3)
+    expect(snapshot.retries).toBe(1)
+    expect(snapshot.totalTokens).toBe(200)
+    expect(snapshot.unknownUsageAssessments).toBe(1)
+    expect(snapshot.byCause.delayed_review?.unknownUsageAssessments).toBe(1)
+    expect(snapshot.yieldPer1000Tokens).toBeNull()
   })
 
   it('measures drift and reports never-drifted runs separately', () => {
@@ -853,6 +979,107 @@ describe('managed checkpoint coverage and both gates', () => {
     ).toContain('fingerprint')
   })
 
+  it('validates the current fingerprint of every overflow live lane beyond eight rows', () => {
+    const live = Array.from({ length: 9 }, (_, index) =>
+      liveLane(`lane-${String(index + 1)}`, `fp-lane-${String(index + 1)}`),
+    )
+    const base = snapshot({ live, writingLimit: 12, runtimeLimit: 12 })
+    const projection = buildCheckpointCoverage(base)
+    expect(projection.inlineLiveLaneIds).toHaveLength(8)
+    expect(projection.overflowLiveLaneIds).toEqual(['lane-9'])
+    const inline = projection.inlineLiveLaneIds.map((id) => live.find((lane) => lane.laneId === id))
+    const lanes = inline.map((lane) => {
+      if (lane === undefined) throw new Error('missing inline lane')
+      return laneRecord(lane.laneId, lane.fingerprint)
+    })
+    const record = signedRecord({
+      version: 2,
+      checkpoint: CHECKPOINT_ID,
+      callId: 'call-cp',
+      revision: 1,
+      outcome: 'continue',
+      decisions: [],
+      lanes,
+      laneFingerprints: fingerprintMap(
+        inline.map((lane) => [lane?.laneId as string, lane?.fingerprint as string]),
+      ),
+      managedCoverage: projection.coverage,
+      next: 'continue',
+    })
+    const fingerprints: Record<string, string> = {}
+    for (const lane of live) fingerprints[lane.laneId] = lane.fingerprint
+    const context = { snapshot: base, currentFingerprints: fingerprints }
+    expect(checkpointLaneIssue(record, WORKSPACE, [], record, 400, context)).toBeUndefined()
+
+    // The ninth (overflow) lane still binds its live assignment fingerprint.
+    const staleOverflow = {
+      ...context,
+      currentFingerprints: { ...fingerprints, 'lane-9': 'stale-fp' },
+    }
+    expect(checkpointLaneIssue(record, WORKSPACE, [], record, 400, staleOverflow)).toContain(
+      'lane-9',
+    )
+    const closeBottleneck = {
+      id: 'bn-overflow',
+      owner: 'lead',
+      action: 'lead_action',
+      blockingLanes: [],
+      targets: ['src/a.ts'],
+    }
+    const closeArgs = {
+      outcome: 'continue',
+      lanes,
+      bottleneck: closeBottleneck,
+      next: 'continue',
+    }
+    const closeRecord = signedRecord({
+      ...record,
+      callId: 'call-close',
+      bottleneck: closeBottleneck,
+      next: 'continue',
+    })
+    expect(
+      checkpointCloseIssue({
+        record: closeRecord,
+        checkpointId: CHECKPOINT_ID,
+        observations: [
+          workCheckpointObservation(closeRecord, 10, 'call-close', closeArgs),
+          {
+            toolName: 'edit',
+            arguments: { path: 'src/a.ts' },
+            ok: true,
+            seq: 11,
+          },
+        ],
+        bottleneckAge: 2,
+        workspace: WORKSPACE,
+        checkpointArguments: closeArgs,
+        checkpointSeq: 10,
+        managed: context,
+      }),
+    ).toBeUndefined()
+    expect(
+      checkpointCloseIssue({
+        record: closeRecord,
+        checkpointId: CHECKPOINT_ID,
+        observations: [
+          workCheckpointObservation(closeRecord, 10, 'call-close', closeArgs),
+          {
+            toolName: 'edit',
+            arguments: { path: 'src/a.ts' },
+            ok: true,
+            seq: 11,
+          },
+        ],
+        bottleneckAge: 2,
+        workspace: WORKSPACE,
+        checkpointArguments: closeArgs,
+        checkpointSeq: 10,
+        managed: staleOverflow,
+      }),
+    ).toContain('lane-9')
+  })
+
   it('rejects stale coverage, membership races and blocked/non-capacity evidence changes', () => {
     const live = [liveLane('lane-1', 'fp-1'), liveLane('lane-2', 'fp-2')]
     const base = snapshot({
@@ -937,6 +1164,7 @@ describe('managed checkpoint coverage and both gates', () => {
     const lanes = [managedLane('child-a'), managedLane('child-b')]
     const input = {
       plan,
+      change: 'chg',
       ticked: [],
       assigned: [],
       implementationChanged: true,
@@ -999,6 +1227,93 @@ describe('managed checkpoint coverage and both gates', () => {
     expect(stale.reason).toContain('Parent')
   })
 
+  it('does not let an executor of another change satisfy the same section number', () => {
+    const plan = [
+      '# Tasks',
+      '',
+      '## 1. Alpha (owns `src/a/**`)',
+      '',
+      '- [ ] 1.1 Alpha task',
+      '',
+    ].join('\n')
+    const managedBase = {
+      snapshot: snapshot({ live: [] }),
+      children: [],
+      lanes: [],
+      currentFingerprints: {},
+    }
+    const refused = evaluateLaneParity({
+      plan,
+      change: 'alpha',
+      workspace: WORKSPACE,
+      ticked: [],
+      assigned: [],
+      implementationChanged: true,
+      managed: managedBase,
+    })
+    expect(refused.decision).toBe('refuse')
+
+    // Beta#1 has a current fingerprint and confirmed runtime evidence, but it
+    // belongs to another change and must not cover alpha#1.
+    const betaLive = liveLane('beta#1', 'fp-beta', {
+      owner: 'beta-owner',
+      planKey: 'beta#1',
+      startKind: 'activation',
+      attemptState: 'confirmed',
+      runtimeConfirmed: true,
+    })
+    const betaSnapshot = snapshot({ live: [betaLive], snapshotGeneration: 8 })
+    const betaManaged = {
+      snapshot: betaSnapshot,
+      children: [child('beta-child', 'beta#1', 'fp-beta-child')],
+      lanes: [],
+      currentFingerprints: { 'beta#1': 'fp-beta' },
+    }
+    const allowedByBeta = evaluateLaneParity({
+      plan,
+      change: 'alpha',
+      workspace: WORKSPACE,
+      ticked: [],
+      assigned: [],
+      implementationChanged: true,
+      managed: betaManaged,
+    })
+    expect(allowedByBeta.decision).toBe('refuse')
+    expect(allowedByBeta.reason).toContain('Alpha')
+
+    // A beta child whose parent plan key has the same section number also
+    // cannot satisfy alpha's section.
+    const betaChildManaged = {
+      snapshot: snapshot({
+        live: [
+          liveLane('beta-child', 'fp-beta-child', {
+            owner: 'beta-owner',
+            planKey: 'beta#1',
+            childId: 'beta-child',
+            startKind: 'activation',
+            attemptState: 'confirmed',
+            runtimeConfirmed: true,
+          }),
+        ],
+        snapshotGeneration: 9,
+      }),
+      children: [child('beta-child', 'beta#1', 'fp-beta-child')],
+      lanes: [],
+      currentFingerprints: { 'beta-child': 'fp-beta-child' },
+    }
+    expect(
+      evaluateLaneParity({
+        plan,
+        change: 'alpha',
+        workspace: WORKSPACE,
+        ticked: [],
+        assigned: [],
+        implementationChanged: true,
+        managed: betaChildManaged,
+      }).decision,
+    ).toBe('refuse')
+  })
+
   it('resolves authenticated standalone bindings and rejects stale or foreign tags', () => {
     const tag = { kind: 'plan' as const, change: 'chg', n: 1 }
     const binding: ManagedStandaloneAssignmentBinding = {
@@ -1057,6 +1372,41 @@ describe('managed checkpoint coverage and both gates', () => {
         binding: { ...binding, exited: true },
         tag,
         context,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveManagedStandaloneLane({
+        binding: { ...binding, checkpointId: 'checkpoint-other-12345678' },
+        tag,
+        context,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveManagedStandaloneLane({
+        binding: { ...binding, assignmentId: '' },
+        tag,
+        context,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveManagedStandaloneLane({
+        binding: { ...binding, confirmed: false },
+        tag,
+        context,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveManagedStandaloneLane({
+        binding: { ...binding, root: '/other-root' },
+        tag,
+        context: { ...context, expectedRoot: '/wt-a' },
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveManagedStandaloneLane({
+        binding: { ...binding, childId: 'other-child' },
+        tag,
+        context: { ...context, expectedChildId: 'child-a' },
       }),
     ).toMatchObject({ ok: false })
     expect(
@@ -1223,6 +1573,119 @@ describe('managed capacity deferral and membership refresh', () => {
     ).toMatchObject({ ok: false })
   })
 
+  it('invalidates a capacity deferral when current limits or occupancy release capacity', () => {
+    const live = Array.from({ length: 6 }, (_, index) =>
+      liveLane(`lane-${String(index + 1)}`, `fp-lane-${String(index + 1)}`),
+    )
+    const occupants = live.map((lane) => lane.assignmentId)
+    const saturatedWait = queuedLane('lane-7', 'fp-lane-7', {
+      requiredResource: 'writing',
+      effectiveLimit: 6,
+      occupyingReservationIds: occupants,
+    })
+    const saturated = snapshot({
+      live,
+      queued: [saturatedWait],
+      writingLimit: 6,
+      occupiedReservationIds: occupants,
+    })
+    const issued = issueCapacityDeferral({
+      snapshot: saturated,
+      checkpointId: CHECKPOINT_ID,
+      callId: 'call-10',
+      bottleneckId: 'bn-slot',
+      laneId: 'lane-7',
+      now: 1000,
+    })
+    expect(issued.ok).toBe(true)
+    if (!issued.ok) return
+    expect(verifyCapacityWait(saturatedWait.wait, saturated)).toMatchObject({ ok: true })
+
+    // The repository limit grows from 6 to 8 while only six slots are occupied:
+    // two compatible slots are now free and the old wait is invalid.
+    const released = snapshot({
+      live,
+      queued: [saturatedWait],
+      writingLimit: 8,
+      occupiedReservationIds: occupants,
+    })
+    expect(verifyCapacityWait(saturatedWait.wait, released)).toMatchObject({
+      ok: false,
+      released: true,
+    })
+    expect(
+      issueCapacityDeferral({
+        snapshot: released,
+        checkpointId: CHECKPOINT_ID,
+        callId: 'call-11',
+        bottleneckId: 'bn-slot',
+        laneId: 'lane-7',
+        now: 1000,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      verifyCapacityDeferral({ snapshot: released, deferral: issued.deferral, now: 1000 }),
+    ).toMatchObject({ ok: false })
+
+    // Missing current occupancy is not verifiable evidence of saturation.
+    const unverifiable = snapshot({
+      live,
+      queued: [saturatedWait],
+      writingLimit: 6,
+      occupiedReservationIds: undefined,
+    })
+    expect(verifyCapacityWait(saturatedWait.wait, unverifiable)).toMatchObject({ ok: false })
+    expect(
+      issueCapacityDeferral({
+        snapshot: unverifiable,
+        checkpointId: CHECKPOINT_ID,
+        callId: 'call-11',
+        bottleneckId: 'bn-slot',
+        laneId: 'lane-7',
+        now: 1000,
+      }),
+    ).toMatchObject({ ok: false })
+
+    // Close with the old signed record and the released snapshot gets no credit.
+    const coverage = buildCheckpointCoverage(released)
+    const lanes = live.map((lane) => laneRecord(lane.laneId, lane.fingerprint))
+    const bottleneck = {
+      id: 'bn-slot',
+      owner: 'lead',
+      action: 'worker_start',
+      blockingLanes: ['lane-7'],
+      targets: [],
+    }
+    const args = { outcome: 'continue', lanes, bottleneck, next: 'wait for a slot' }
+    const record = signedRecord({
+      version: 2,
+      checkpoint: CHECKPOINT_ID,
+      callId: 'call-10',
+      revision: 1,
+      outcome: 'continue',
+      decisions: [],
+      lanes,
+      laneFingerprints: fingerprintMap(live.map((lane) => [lane.laneId, lane.fingerprint])),
+      managedCoverage: coverage.coverage,
+      managedDeferral: issued.deferral,
+      bottleneck,
+      bottleneckAge: 2,
+      next: 'wait for a slot',
+    })
+    expect(
+      checkpointCloseIssue({
+        record,
+        checkpointId: CHECKPOINT_ID,
+        observations: [workCheckpointObservation(record, 10, 'call-10', args)],
+        bottleneckAge: 2,
+        workspace: WORKSPACE,
+        checkpointArguments: args,
+        checkpointSeq: 10,
+        managed: { snapshot: released, now: 1000 },
+      }),
+    ).toContain('execute the bottleneck remedy')
+  })
+
   it('accepts a membership refresh after a confirmed start with immutable remedy lineage and rejects forgery', () => {
     const { live, base, bottleneck } = sixLiveAndWait()
     const originalCoverage = buildCheckpointCoverage(base)
@@ -1376,6 +1839,29 @@ describe('managed capacity deferral and membership refresh', () => {
       }),
     ).toContain('execute the bottleneck remedy')
 
+    // Removing the host-confirmed digest of the refreshed call gets no credit
+    // even when the stored record digest still matches its contents.
+    const missingRefreshDigest = observations.map((entry) => {
+      if (entry.callId !== 'call-12') return entry
+      const { detail: _detail, ...rest } = entry
+      return rest
+    })
+    expect(
+      validateManagedRemedyLineage({
+        record: refreshed,
+        checkpointId: CHECKPOINT_ID,
+        observations: missingRefreshDigest,
+        snapshot: startedSnapshot,
+        bottleneck,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      checkpointCloseIssue({
+        ...refreshInput,
+        observations: missingRefreshDigest,
+      }),
+    ).toContain('stale checkpoint decision')
+
     // Replayed ordering (start before original declaration or after refresh) is rejected.
     expect(
       validateManagedRemedyLineage({
@@ -1428,7 +1914,7 @@ describe('managed capacity deferral and membership refresh', () => {
         checkpointArguments: changedArgs,
         observations: changedObservations,
       }),
-    ).toContain('execute the bottleneck remedy')
+    ).toContain('changed bottleneck or action')
 
     // A forged record digest is rejected before any lineage check.
     const tampered = {
@@ -1441,6 +1927,140 @@ describe('managed capacity deferral and membership refresh', () => {
         record: tampered,
       }),
     ).toContain('write-time digest')
+  })
+
+  it('does not credit a start of another lane for the declared worker_start remedy', () => {
+    const { live, base, bottleneck } = sixLiveAndWait()
+    const originalCoverage = buildCheckpointCoverage(base)
+    const originalLanes = live.map((lane) => laneRecord(lane.laneId, lane.fingerprint))
+    const args = {
+      outcome: 'continue',
+      lanes: originalLanes,
+      bottleneck,
+      next: 'continue execution',
+    }
+    const original = signedRecord({
+      version: 2,
+      checkpoint: CHECKPOINT_ID,
+      callId: 'call-10',
+      revision: 1,
+      outcome: 'continue',
+      decisions: [],
+      lanes: originalLanes,
+      laneFingerprints: fingerprintMap(live.map((lane) => [lane.laneId, lane.fingerprint])),
+      managedCoverage: originalCoverage.coverage,
+      bottleneck,
+      bottleneckAge: 1,
+      next: 'continue execution',
+    })
+    const startedSnapshot = snapshot({
+      live: [...live, liveLane('lane-8', 'fp-lane-8')],
+      queued: [queuedLane('lane-7', 'fp-lane-7')],
+      snapshotGeneration: 8,
+      confirmedStarts: [
+        {
+          assignmentId: 'assign-lane-8',
+          laneId: 'lane-8',
+          fingerprint: 'fp-lane-8',
+          kind: 'activation',
+          confirmed: true,
+          startSequence: 11,
+          checkpointId: CHECKPOINT_ID,
+          bottleneckId: 'bn-slot',
+        },
+      ],
+    })
+    const refreshedCoverage = buildCheckpointCoverage(startedSnapshot)
+    const refreshedLanes = startedSnapshot.live.map((lane) =>
+      laneRecord(lane.laneId, lane.fingerprint),
+    )
+    const refreshArgs = { ...args, lanes: refreshedLanes }
+    const observations = [
+      workCheckpointObservation(original, 10, 'call-10', args),
+      startObservation(11, CHECKPOINT_ID, 'bn-slot', 'lane-8'),
+    ]
+    const record = signedRecord({
+      version: 2,
+      checkpoint: CHECKPOINT_ID,
+      callId: 'call-12',
+      revision: 2,
+      outcome: 'continue',
+      decisions: [],
+      lanes: refreshedLanes,
+      laneFingerprints: fingerprintMap(
+        startedSnapshot.live.map((lane) => [lane.laneId, lane.fingerprint]),
+      ),
+      managedCoverage: refreshedCoverage.coverage,
+      bottleneck,
+      bottleneckAge: 1,
+      next: 'continue execution',
+    })
+    observations.push(workCheckpointObservation(record, 12, 'call-12', refreshArgs))
+    const context: ManagedCheckpointGateContext = { snapshot: startedSnapshot, now: 1100 }
+    expect(checkpointLaneIssue(record, WORKSPACE, [], record, 400, context)).toBeUndefined()
+    expect(
+      checkpointCloseIssue({
+        record,
+        checkpointId: CHECKPOINT_ID,
+        observations,
+        bottleneckAge: 2,
+        workspace: WORKSPACE,
+        checkpointArguments: refreshArgs,
+        checkpointSeq: 12,
+        managed: context,
+      }),
+    ).toContain('execute the bottleneck remedy')
+
+    // A signed lineage claim pointing at lane-8 also fails the waiting-lane binding.
+    const lineage: ManagedRemedyLineage = {
+      version: 1,
+      executionId: EXECUTION_ID,
+      scopeRevision: 1,
+      generation: 2,
+      checkpointId: CHECKPOINT_ID,
+      bottleneckId: 'bn-slot',
+      action: 'worker_start',
+      laneId: 'lane-8',
+      targetFingerprint: 'fp-lane-8',
+      originalCallId: 'call-10',
+      originalSequence: 10,
+      originalDigest: String(original.digest),
+      confirmedAttemptId: 'assign-lane-8',
+      confirmedStartSequence: 11,
+    }
+    const claimed = signedRecord({ ...record, managedRemedyLineage: lineage })
+    const claimedObservations = observations.map((entry) =>
+      entry.callId === 'call-12'
+        ? {
+            ...entry,
+            detail: `Decision digest ${String(claimed.digest)}; call call-12. Format 2.`,
+          }
+        : entry,
+    )
+    expect(
+      validateManagedRemedyLineage({
+        record: claimed,
+        checkpointId: CHECKPOINT_ID,
+        observations: claimedObservations,
+        snapshot: startedSnapshot,
+        bottleneck,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(checkpointLaneIssue(claimed, WORKSPACE, [], claimed, 400, context)).toContain(
+      'remedy lineage',
+    )
+    expect(
+      checkpointCloseIssue({
+        record: claimed,
+        checkpointId: CHECKPOINT_ID,
+        observations: claimedObservations,
+        bottleneckAge: 2,
+        workspace: WORKSPACE,
+        checkpointArguments: refreshArgs,
+        checkpointSeq: 12,
+        managed: context,
+      }),
+    ).toContain('remedy lineage')
   })
 
   it('does not credit a resident continuation or an earlier start as a worker_start remedy', () => {
@@ -1701,6 +2321,20 @@ describe('managed completion guard', () => {
     expect(stale.gaps.join('\n')).toContain('generation')
     expect(stale.gaps.join('\n')).toContain('stopped')
     expect(stale.gaps.join('\n')).toContain('scope revision')
+
+    // Missing execution identity or verification evidence refuses completion.
+    const { execution: _execution, ...withoutExecution } = completeInput()
+    const noExecution = evaluateManagedCompletion(withoutExecution)
+    expect(noExecution.ok).toBe(false)
+    expect(noExecution.gaps.join('\n')).toContain('linked execution')
+    const noOutcomeEvidence = evaluateManagedCompletion({
+      ...completeInput(),
+      obligations: completeInput().obligations.map((obligation) =>
+        obligation.kind === 'outcome' ? { ...obligation, evidence: '' } : obligation,
+      ),
+    })
+    expect(noOutcomeEvidence.ok).toBe(false)
+    expect(noOutcomeEvidence.gaps.join('\n')).toContain('verification evidence')
   })
 
   it('bounds archive and integration obligations by the declared completion boundary', () => {

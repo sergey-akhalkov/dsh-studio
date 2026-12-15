@@ -1353,10 +1353,10 @@ export function validateManagedCheckpointCoverage(input) {
         return `the checkpoint omits live worker lane(s) ${missing.map((id) => `"${id}"`).join(', ')}; include every confirmed live worker in lanes or call work_checkpoint again with the current membership`;
     }
     const inlineById = new Map((input.inlineLanes ?? []).map((lane) => [lane.id, lane]));
-    for (const id of required) {
-        const live = liveById.get(id);
-        if (live === undefined)
-            continue;
+    // Current fingerprints bind every confirmed live assignment, including the
+    // overflow beyond the eight inline checkpoint rows.
+    for (const live of input.snapshot.live) {
+        const id = live.laneId;
         if (input.currentFingerprints !== undefined &&
             input.currentFingerprints[id] !== undefined &&
             input.currentFingerprints[id] !== live.fingerprint) {
@@ -1367,6 +1367,11 @@ export function validateManagedCheckpointCoverage(input) {
             input.savedFingerprints[id] !== live.fingerprint) {
             return `the checkpoint lane "${id}" does not match the live assignment fingerprint; call work_checkpoint again before the close`;
         }
+    }
+    for (const id of required) {
+        const live = liveById.get(id);
+        if (live === undefined)
+            continue;
         const inlineLane = inlineById.get(id);
         if (inlineLane !== undefined &&
             inlineLane.owner === 'lead' &&
@@ -1420,21 +1425,38 @@ function waitCompatible(wait, snapshot, queued) {
     if (queued.prerequisitesSatisfied === false) {
         return { ok: false, reason: 'the queued lane has unmet work prerequisites', released: false };
     }
-    if (wait.occupyingReservationIds.length < wait.effectiveLimit) {
-        return { ok: false, reason: 'compatible capacity is not exhausted', released: true };
+    const currentLimit = wait.requiredResource === 'writing'
+        ? snapshot.writingLimit
+        : wait.requiredResource === 'runtime_child'
+            ? snapshot.runtimeLimit
+            : snapshot.resourceLimit;
+    if (typeof currentLimit !== 'number' || !Number.isFinite(currentLimit) || currentLimit <= 0) {
+        return {
+            ok: false,
+            reason: 'the current compatible capacity limit cannot be verified',
+            released: true,
+        };
     }
-    if (snapshot.occupiedReservationIds !== undefined) {
-        const occupied = new Set(snapshot.occupiedReservationIds);
-        if (!wait.occupyingReservationIds.every((id) => occupied.has(id))) {
-            return {
-                ok: false,
-                reason: 'the occupying reservations changed; capacity evidence is stale',
-                released: true,
-            };
-        }
-        if (snapshot.occupiedReservationIds.length < wait.effectiveLimit) {
-            return { ok: false, reason: 'compatible capacity is no longer exhausted', released: true };
-        }
+    if (wait.effectiveLimit !== currentLimit) {
+        return { ok: false, reason: 'the current compatible capacity limit changed', released: true };
+    }
+    if (snapshot.occupiedReservationIds === undefined) {
+        return {
+            ok: false,
+            reason: 'the occupied compatible capacity cannot be verified',
+            released: true,
+        };
+    }
+    const occupied = new Set(snapshot.occupiedReservationIds);
+    if (!wait.occupyingReservationIds.every((id) => occupied.has(id))) {
+        return {
+            ok: false,
+            reason: 'the occupying reservations changed; capacity evidence is stale',
+            released: true,
+        };
+    }
+    if (occupied.size < currentLimit) {
+        return { ok: false, reason: 'compatible capacity is no longer exhausted', released: true };
     }
     return { ok: true };
 }
@@ -1678,14 +1700,55 @@ function actualStart(entry) {
         return false;
     return entry.startSequence !== undefined;
 }
-function workerStartObservation(observations, sequence, checkpointId, bottleneckId) {
+function workerStartObservation(observations, sequence, checkpointId, bottleneckId, laneId) {
     return observations.some((entry) => entry.ok &&
         entry.seq === sequence &&
         isWorkerStart(entry) &&
         exactIdMention(entry.arguments, checkpointId) &&
-        exactIdMention(entry.arguments, bottleneckId));
+        exactIdMention(entry.arguments, bottleneckId) &&
+        exactIdMention(entry.arguments, laneId));
 }
-function managedStartAfter(snapshot, observations, declaredSequence, checkpointId, bottleneckId) {
+/**
+ * Resolve the single waiting or live lane a worker_start remedy must start:
+ * the declared blocking lane together with its current fingerprint.
+ */
+export function managedWorkerStartTarget(snapshot, bottleneck, deferral) {
+    const declared = stringList(bottleneck?.blockingLanes)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+    const targets = new Map();
+    const consider = (laneId, targetFingerprint) => {
+        if (laneId === '' || targetFingerprint === '')
+            return;
+        targets.set(`${laneId}\u0000${targetFingerprint}`, { laneId, targetFingerprint });
+    };
+    for (const id of declared) {
+        for (const queued of snapshot.queued) {
+            if (queued.laneId === id || queued.planKey === id)
+                consider(queued.laneId, queued.fingerprint);
+        }
+        for (const live of snapshot.live) {
+            if (live.laneId === id || live.planKey === id || live.childId === id) {
+                consider(live.laneId, live.fingerprint);
+            }
+        }
+        for (const obligation of snapshot.remaining) {
+            if (obligation.id === id && obligation.fingerprint !== undefined) {
+                consider(obligation.id, obligation.fingerprint);
+            }
+        }
+    }
+    const parsedDeferral = deferral === undefined ? undefined : parseDeferral(deferral);
+    if (parsedDeferral !== undefined) {
+        consider(parsedDeferral.laneId, parsedDeferral.targetFingerprint);
+    }
+    if (targets.size !== 1)
+        return undefined;
+    return [...targets.values()][0];
+}
+function managedStartAfter(snapshot, observations, declaredSequence, checkpointId, bottleneckId, target) {
+    if (target === undefined)
+        return false;
     return confirmedStartsOf(snapshot).some((entry) => {
         if (!actualStart(entry))
             return false;
@@ -1696,7 +1759,9 @@ function managedStartAfter(snapshot, observations, declaredSequence, checkpointI
             return false;
         if (entry.bottleneckId !== undefined && entry.bottleneckId !== bottleneckId)
             return false;
-        return workerStartObservation(observations, sequence, checkpointId, bottleneckId);
+        if (entry.laneId !== target.laneId || entry.fingerprint !== target.targetFingerprint)
+            return false;
+        return workerStartObservation(observations, sequence, checkpointId, bottleneckId, target.laneId);
     });
 }
 function normalizeLineageBottleneck(value) {
@@ -1803,6 +1868,15 @@ export function validateManagedRemedyLineage(input) {
             reason: 'the action, owner, targets or blocking lanes changed since the original declaration',
         };
     }
+    const target = managedWorkerStartTarget(snapshot, bottleneck, input.record.managedDeferral);
+    if (target === undefined ||
+        lineage.laneId !== target.laneId ||
+        lineage.targetFingerprint !== target.targetFingerprint) {
+        return {
+            ok: false,
+            reason: 'the remedy lineage does not bind the exact waiting lane identity and fingerprint',
+        };
+    }
     const recordCallId = typeof input.record.callId === 'string' ? input.record.callId : undefined;
     if (recordCallId === undefined) {
         return { ok: false, reason: 'the refreshed checkpoint call cannot be verified' };
@@ -1810,6 +1884,27 @@ export function validateManagedRemedyLineage(input) {
     const refresh = input.observations.find((entry) => entry.ok && entry.toolName === 'work_checkpoint' && entry.callId === recordCallId);
     if (refresh === undefined || refresh.seq === undefined) {
         return { ok: false, reason: 'the refreshed checkpoint call cannot be verified' };
+    }
+    const refreshDigest = typeof refresh.detail === 'string'
+        ? /Decision digest ([a-f0-9]{64})/u.exec(refresh.detail)?.[1]
+        : undefined;
+    const recomputedDigest = checkpointRecordDigest(input.record);
+    const recordedDigest = typeof input.record.digest === 'string' ? input.record.digest : undefined;
+    if (refreshDigest === undefined ||
+        recomputedDigest === undefined ||
+        recordedDigest === undefined ||
+        recordedDigest !== recomputedDigest ||
+        refreshDigest !== recomputedDigest) {
+        return {
+            ok: false,
+            reason: 'the refreshed checkpoint digest cannot be verified against its record and host confirmation',
+        };
+    }
+    const latestWrite = input.observations
+        .filter((entry) => entry.ok && entry.toolName === 'work_checkpoint')
+        .reduce((last, entry) => (last === undefined || (entry.seq ?? 0) >= (last.seq ?? 0) ? entry : last), undefined);
+    if (latestWrite === undefined || latestWrite.callId !== refresh.callId) {
+        return { ok: false, reason: 'the refreshed checkpoint call is not the latest observed write' };
     }
     if (!(lineage.originalSequence < lineage.confirmedStartSequence) ||
         !(lineage.confirmedStartSequence < refresh.seq)) {
@@ -1825,6 +1920,9 @@ export function validateManagedRemedyLineage(input) {
     if (start === undefined || !actualStart(start)) {
         return { ok: false, reason: 'no actual confirmed start matches the remedy lineage' };
     }
+    if (start.laneId !== target.laneId || start.fingerprint !== target.targetFingerprint) {
+        return { ok: false, reason: 'the confirmed start belongs to a different lane or fingerprint' };
+    }
     if ((start.checkpointId !== undefined && start.checkpointId !== input.checkpointId) ||
         (start.bottleneckId !== undefined && start.bottleneckId !== lineage.bottleneckId)) {
         return {
@@ -1832,8 +1930,11 @@ export function validateManagedRemedyLineage(input) {
             reason: 'the confirmed start carries a different checkpoint or bottleneck identity',
         };
     }
-    if (!workerStartObservation(input.observations, lineage.confirmedStartSequence, input.checkpointId, lineage.bottleneckId)) {
-        return { ok: false, reason: 'the confirmed start observation does not carry both IDs' };
+    if (!workerStartObservation(input.observations, lineage.confirmedStartSequence, input.checkpointId, lineage.bottleneckId, lineage.laneId)) {
+        return {
+            ok: false,
+            reason: 'the confirmed start observation does not carry both IDs and the target lane',
+        };
     }
     const liveTarget = snapshot.live.find((lane) => lane.laneId === lineage.laneId);
     if (liveTarget !== undefined && liveTarget.fingerprint !== lineage.targetFingerprint) {
@@ -1846,6 +1947,9 @@ export function resolveManagedStandaloneLane(input) {
     if (binding.exited === true || (binding.confirmed !== undefined && binding.confirmed !== true)) {
         return { ok: false, reason: 'the binding assignment is not confirmed and live' };
     }
+    if (binding.confirmed !== true) {
+        return { ok: false, reason: 'the binding does not confirm the live assignment' };
+    }
     if (context.exitedAssignments?.includes(binding.assignmentId) === true) {
         return { ok: false, reason: 'the bound assignment exited' };
     }
@@ -1855,6 +1959,17 @@ export function resolveManagedStandaloneLane(input) {
         binding.rootSessionId !== context.rootSessionId ||
         binding.checkpointId !== context.checkpointId) {
         return { ok: false, reason: 'the binding belongs to another execution, generation or parent' };
+    }
+    if (!Number.isInteger(binding.originTurn) || binding.originTurn < 0) {
+        return { ok: false, reason: 'the binding origin turn is invalid' };
+    }
+    if (context.expectedRoot !== undefined && binding.root !== context.expectedRoot) {
+        return { ok: false, reason: 'the binding root changed' };
+    }
+    if (binding.childId !== undefined &&
+        context.expectedChildId !== undefined &&
+        binding.childId !== context.expectedChildId) {
+        return { ok: false, reason: 'the binding child identity changed' };
     }
     if (binding.originTurn > context.turn) {
         return { ok: false, reason: 'the binding belongs to a later turn' };
@@ -1873,11 +1988,6 @@ export function resolveManagedStandaloneLane(input) {
         }
         if (context.expectedPlanKey !== undefined && planKey !== context.expectedPlanKey) {
             return { ok: false, reason: 'the plan tag does not name the current parent' };
-        }
-        if (binding.childId !== undefined &&
-            binding.laneId !== binding.childId &&
-            binding.childId !== binding.laneId) {
-            return { ok: false, reason: 'the binding child identity is inconsistent' };
         }
     }
     if (context.expectedLaneId !== undefined && binding.laneId !== context.expectedLaneId) {
@@ -1958,6 +2068,34 @@ export function checkpointLaneIssue(record, workspace, assignments, stored, maxM
         });
         if (coverageIssue !== undefined)
             return coverageIssue;
+        if (record.managedRemedyLineage !== undefined) {
+            const lineage = parseLineage(record.managedRemedyLineage);
+            if (lineage === undefined)
+                return 'the remedy lineage evidence is malformed';
+            if (lineage.executionId !== managedSnapshot.executionId ||
+                lineage.scopeRevision !== managedSnapshot.scopeRevision ||
+                lineage.generation !== managedSnapshot.generation ||
+                lineage.checkpointId !== record.checkpoint) {
+                return 'the remedy lineage belongs to changed authority, scope or checkpoint identity';
+            }
+            const bottleneck = isRecord(record.bottleneck) ? record.bottleneck : undefined;
+            if (bottleneck === undefined ||
+                typeof bottleneck.id !== 'string' ||
+                bottleneck.id.trim() !== lineage.bottleneckId ||
+                bottleneck.action !== lineage.action) {
+                return 'the remedy lineage names a changed bottleneck or action';
+            }
+            const target = managedWorkerStartTarget(managedSnapshot, bottleneck, record.managedDeferral);
+            if (target === undefined ||
+                lineage.laneId !== target.laneId ||
+                lineage.targetFingerprint !== target.targetFingerprint) {
+                return 'the remedy lineage does not bind the exact waiting lane identity and fingerprint';
+            }
+            const recomputed = checkpointRecordDigest(record);
+            if (recomputed === undefined || record.digest !== recomputed) {
+                return 'the checkpoint remedy lineage does not match its write-time digest; call work_checkpoint again before the close';
+            }
+        }
         const synthetic = [];
         for (const live of managedSnapshot.live) {
             const lane = lanes.find((entry) => entry.id === live.laneId);
@@ -2346,12 +2484,19 @@ export function checkpointCloseIssue(input) {
         const observedDigest = typeof latestObserved.detail === 'string'
             ? /Decision digest ([a-f0-9]{64})/u.exec(latestObserved.detail)?.[1]
             : undefined;
+        const managedRecord = record.managedCoverage !== undefined ||
+            record.managedDeferral !== undefined ||
+            record.managedRemedyLineage !== undefined;
         if (latestObserved.callId !== undefined &&
             (record.callId === undefined
                 ? // A decision-bearing record must prove which call wrote it.
                     persistedDecisions(record).length > 0
                 : record.callId !== latestObserved.callId ||
-                    (observedDigest !== undefined && record.digest !== observedDigest))) {
+                    (managedRecord
+                        ? observedDigest === undefined ||
+                            record.digest !== observedDigest ||
+                            recomputedDigest !== observedDigest
+                        : observedDigest !== undefined && record.digest !== observedDigest))) {
             return 'the checkpoint records a stale checkpoint decision; the latest host-observed work_checkpoint does not match it, so call work_checkpoint again before the close';
         }
     }
@@ -2414,8 +2559,11 @@ export function checkpointCloseIssue(input) {
             .reduce((last, entry) => (last === undefined || (entry.seq ?? 0) >= (last.seq ?? 0) ? entry : last), undefined);
         const declarationSequence = input.checkpointSeq ?? declarationObservation?.seq;
         const ordinaryStart = taggedWorkerStart(later, input.checkpointId, id);
+        const target = hasManagedEvidence && managedSnapshot !== undefined
+            ? managedWorkerStartTarget(managedSnapshot, (rawBottleneck ?? record.bottleneck), record.managedDeferral)
+            : undefined;
         const managedStart = hasManagedEvidence && managedSnapshot !== undefined && declarationSequence !== undefined
-            ? managedStartAfter(managedSnapshot, input.observations, declarationSequence, input.checkpointId, id)
+            ? managedStartAfter(managedSnapshot, input.observations, declarationSequence, input.checkpointId, id, target)
             : false;
         const lineageCheck = hasManagedEvidence &&
             managedSnapshot !== undefined &&

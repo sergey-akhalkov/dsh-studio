@@ -314,12 +314,14 @@ export class ExecutionMetrics {
   private readonly seenAssessments = new Set<string>()
   private readonly seenTriggerIds = new Set<string>()
   private readonly seenIdleIds = new Set<string>()
+  private readonly seenSplits = new Set<string>()
   private readonly seenDriftRuns = new Map<string, DriftMeasurement & { readonly runId: string }>()
   private readonly buckets = { timer: emptyBucket(), events: emptyBucket() }
   private readonly byCause = new Map<string, BucketCost & { routes: Record<string, number> }>()
   private readonly routes: Record<string, number> = {}
   private readonly usefulSplitsByCause = new Map<string, number>()
   private readonly tokensByCause = new Map<string, number>()
+  private readonly unknownUsageByCause = new Set<string>()
   private triggerCounts = { timer: 0, event: 0 }
   private mixedCaptures = 0
   private assessmentLatencies: number[] = []
@@ -388,8 +390,8 @@ export class ExecutionMetrics {
     const causeBucket = this.byCause.get(causeName) ?? emptyBucket()
     this.byCause.set(causeName, causeBucket)
 
-    const attempts = Math.max(1, input.attempts ?? input.usage?.length ?? 1)
-    const retryCount =
+    let attempts = Math.max(1, input.attempts ?? input.usage?.length ?? 1)
+    let retryCount =
       input.retries ??
       input.usage?.filter((attempt) => attempt.retry === true).length ??
       Math.max(0, attempts - 1)
@@ -397,7 +399,17 @@ export class ExecutionMetrics {
     let attemptOutput = 0
     let unknown = false
     if (input.usage !== undefined) {
-      for (const attempt of input.usage) {
+      const seenAttempts = new Set<number>()
+      const usage = input.usage.filter((attempt) => {
+        if (typeof attempt.attempt !== 'number' || !Number.isFinite(attempt.attempt)) return true
+        if (seenAttempts.has(attempt.attempt)) return false
+        seenAttempts.add(attempt.attempt)
+        return true
+      })
+      attempts = Math.max(1, input.attempts ?? usage.length)
+      retryCount = input.retries ?? usage.filter((attempt) => attempt.retry === true).length
+      if (usage.length < attempts) unknown = true
+      for (const attempt of usage) {
         const inputTokens = finiteToken(attempt.inputTokens)
         const outputTokens = finiteToken(attempt.outputTokens)
         if (inputTokens === undefined || outputTokens === undefined) {
@@ -408,6 +420,8 @@ export class ExecutionMetrics {
         attemptOutput += outputTokens
       }
     } else {
+      attempts = Math.max(1, input.attempts ?? 1)
+      retryCount = input.retries ?? Math.max(0, attempts - 1)
       const inputValue = finiteToken(input.inputTokens)
       const outputValue = finiteToken(input.outputTokens)
       if (inputValue === undefined || outputValue === undefined) unknown = true
@@ -447,6 +461,7 @@ export class ExecutionMetrics {
     this.outputTokens += outputTokens
     if (unknown) this.unknownUsageAssessments += 1
     this.tokensByCause.set(causeName, (this.tokensByCause.get(causeName) ?? 0) + totalTokens)
+    if (unknown) this.unknownUsageByCause.add(causeName)
 
     if (input.validated !== false) {
       this.examined += Math.max(0, input.examined)
@@ -458,6 +473,10 @@ export class ExecutionMetrics {
       }
     }
     for (const split of input.splits ?? []) {
+      if (split.id !== '') {
+        if (this.seenSplits.has(split.id)) continue
+        this.seenSplits.add(split.id)
+      }
       this.proposedSplits += 1
       if (!split.validated || !split.reachedOverlappingExecution) continue
       this.usefulSplits += 1
@@ -510,7 +529,9 @@ export class ExecutionMetrics {
     for (const cause of this.usefulSplitsByCause.keys()) {
       const tokens = this.tokensByCause.get(cause) ?? 0
       yieldByCause[cause] =
-        tokens > 0 ? ((this.usefulSplitsByCause.get(cause) ?? 0) * 1000) / tokens : null
+        tokens > 0 && !this.unknownUsageByCause.has(cause)
+          ? ((this.usefulSplitsByCause.get(cause) ?? 0) * 1000) / tokens
+          : null
     }
     const driftMeasurements = [...this.seenDriftRuns.values()]
     const drifted = driftMeasurements.filter((measurement) => measurement.driftDetected)
@@ -536,7 +557,10 @@ export class ExecutionMetrics {
         unknownUsageAssessments: this.unknownUsageAssessments,
         proposedSplits: this.proposedSplits,
         usefulSplits: this.usefulSplits,
-        yieldPer1000Tokens: totalTokens > 0 ? (this.usefulSplits * 1000) / totalTokens : null,
+        yieldPer1000Tokens:
+          totalTokens > 0 && this.unknownUsageAssessments === 0
+            ? (this.usefulSplits * 1000) / totalTokens
+            : null,
         yieldByCause,
       },
       idle: {
