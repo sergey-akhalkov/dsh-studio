@@ -404,4 +404,29 @@ describe('managed checkpoint consumption', () => {
       await cleanup()
     }
   })
+
+  it('forwards the previous checkpoint digest to Host preparation for remedy lineage', async () => {
+    const { harness, cleanup } = await create({
+      config: { checkpoint: { automation: false } },
+    })
+    try {
+      harness.turnStart()
+      const requests: Array<Record<string, unknown>> = []
+      harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {
+        prepareCheckpoint: async (request: Record<string, unknown>) => {
+          requests.push(request)
+          return { coverage: COVERAGE }
+        },
+      } as never)
+      await harness.checkpoint(CONTINUE_ARGS)
+      const first = await harness.readRecord()
+      await harness.checkpoint(CONTINUE_ARGS)
+      expect(requests).toHaveLength(2)
+      const previous = requests[1]?.previousRecord as Record<string, unknown> | undefined
+      expect(previous?.callId).toBe(first.callId)
+      expect(previous?.managedDigest).toBe(first.digest)
+    } finally {
+      await cleanup()
+    }
+  })
 })

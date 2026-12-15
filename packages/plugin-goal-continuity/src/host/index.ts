@@ -10129,7 +10129,16 @@ function installCheckpointTool(
             ...(sequence === undefined ? {} : { sequence }),
             outcome: input.outcome,
             arguments: isRecord(args) ? args : {},
-            ...(previous === undefined ? {} : { previousRecord: previous }),
+            ...(previous === undefined
+              ? {}
+              : {
+                  previousRecord: {
+                    ...previous,
+                    ...(typeof previous.digest === 'string'
+                      ? { managedDigest: previous.digest }
+                      : {}),
+                  },
+                }),
             legacyAutomation: config.checkpoint.automation,
             now: Date.now(),
           })
