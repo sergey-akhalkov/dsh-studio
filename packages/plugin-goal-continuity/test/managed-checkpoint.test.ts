@@ -222,6 +222,9 @@ describe('managed checkpoint consumption', () => {
         mode: 'write',
         root: '/missing-worktree',
         scope: ['src/a.ts'],
+        assignmentId: 'assign-adhoc',
+        checkpointId: CHECKPOINT_ID,
+        confirmed: true,
       }
       harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {
         resolveLaneStart: async (request: Record<string, unknown>) => {
@@ -249,6 +252,9 @@ describe('managed checkpoint consumption', () => {
         fingerprint: 'fp-read',
         mode: 'read',
         scope: ['src/a.ts'],
+        assignmentId: 'assign-read',
+        checkpointId: CHECKPOINT_ID,
+        confirmed: true,
       }
       const admitted = await harness.preExecute(
         'subagent',
@@ -278,6 +284,51 @@ describe('managed checkpoint consumption', () => {
     }
   })
 
+  it('rejects an unbound or foreign-checkpoint managed lane resolution before any record exists', async () => {
+    const { harness, cleanup } = await create({
+      config: { checkpoint: { automation: false } },
+    })
+    try {
+      harness.turnStart()
+      let resolution: Record<string, unknown> = {
+        laneKey: 'lane-adhoc',
+        fingerprint: 'fp-adhoc',
+        mode: 'write',
+        root: '/missing-worktree',
+        scope: ['src/a.ts'],
+      }
+      harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {
+        resolveLaneStart: async () => resolution,
+      } as never)
+      const unbound = await harness.preExecute(
+        'subagent',
+        { description: `checkpoint-lane: ${CHECKPOINT_ID}/lane-adhoc` },
+        'call-unbound',
+      )
+      // Without a confirmed checkpoint-bound assignment the resolution grants nothing.
+      expect(unbound).toMatchObject({ kind: 'continue' })
+
+      resolution = {
+        laneKey: 'lane-adhoc',
+        fingerprint: 'fp-adhoc',
+        mode: 'write',
+        root: '/missing-worktree',
+        scope: ['src/a.ts'],
+        assignmentId: 'assign-adhoc',
+        checkpointId: 'checkpoint-other-12345678',
+        confirmed: true,
+      }
+      const foreign = await harness.preExecute(
+        'subagent',
+        { description: `checkpoint-lane: ${CHECKPOINT_ID}/lane-adhoc` },
+        'call-foreign',
+      )
+      expect(foreign).toMatchObject({ kind: 'continue' })
+    } finally {
+      await cleanup()
+    }
+  })
+
   it('writes a done record once the managed completion guard returns no refusal', async () => {
     const { harness, cleanup } = await create()
     try {
@@ -295,6 +346,60 @@ describe('managed checkpoint consumption', () => {
       const record = await harness.readRecord()
       expect(record.outcome).toBe('done')
       expect(harness.steers).toHaveLength(0)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('merges verified queue, overflow and other pending identities into the bounded remaining summary', async () => {
+    const { harness, cleanup } = await create({
+      config: { checkpoint: { automation: false } },
+    })
+    try {
+      harness.turnStart()
+      harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {
+        prepareCheckpoint: async () => ({
+          coverage: {
+            ...COVERAGE,
+            queuedCount: 2,
+            liveOverflowCount: 1,
+            remainingCount: 1,
+          },
+          pending: {
+            queuedLaneIds: ['lane-7', 'lane-8'],
+            overflowLaneIds: ['lane-9'],
+            obligationIds: ['outcome-2', 'lane-7'],
+          },
+        }),
+      } as never)
+      const result = await harness.checkpoint({
+        ...CONTINUE_ARGS,
+        lanes: [{ id: 'edit', owner: 'lead', scope: ['src/a.ts'], state: 'done' }],
+      })
+      const record = await harness.readRecord()
+      expect(record.derivedRemaining).toEqual(['lane-7', 'lane-8', 'lane-9', 'outcome-2'])
+      expect(result.text).toContain('1 lanes, 4 remaining (queue 2, overflow 1, other 1)')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('adds a waiting queue to unfinished inline lanes without double counting', async () => {
+    const { harness, cleanup } = await create({
+      config: { checkpoint: { automation: false } },
+    })
+    try {
+      harness.turnStart()
+      harness.ctx.provide(MANAGED_EXECUTION_SERVICE, {
+        prepareCheckpoint: async () => ({
+          coverage: { ...COVERAGE, queuedCount: 1, liveOverflowCount: 0, remainingCount: 0 },
+          pending: { queuedLaneIds: ['lane-9'], overflowLaneIds: [], obligationIds: [] },
+        }),
+      } as never)
+      const result = await harness.checkpoint(CONTINUE_ARGS)
+      const record = await harness.readRecord()
+      expect(record.derivedRemaining).toEqual(['edit', 'lane-9'])
+      expect(result.text).toContain('1 lanes, 2 remaining (queue 1, overflow 0, other 0)')
     } finally {
       await cleanup()
     }

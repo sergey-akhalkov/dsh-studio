@@ -78,6 +78,15 @@ export interface ManagedCheckpointHostBinding {
   readonly coverage?: unknown
   readonly deferral?: unknown
   readonly remedyLineage?: unknown
+  /** Verified non-inline pending identities, deduplicated into derivedRemaining. */
+  readonly pending?: {
+    readonly queuedLaneIds?: readonly string[]
+    readonly overflowLaneIds?: readonly string[]
+    readonly obligationIds?: readonly string[]
+    readonly queuedCount?: number
+    readonly overflowCount?: number
+    readonly obligationCount?: number
+  }
 }
 
 export interface ManagedCheckpointPrepareRequest {
@@ -129,6 +138,16 @@ export interface ManagedLaneStartResolution {
   readonly cwd?: string
   readonly owner?: string
   readonly assignmentId?: string
+  readonly checkpointId?: string
+  readonly confirmed?: boolean
+  readonly exited?: boolean
+  readonly childId?: string
+  readonly planKey?: string
+  readonly rootSessionId?: string
+  readonly executionId?: string
+  readonly scopeRevision?: number
+  readonly generation?: number
+  readonly originTurn?: number
 }
 
 export interface ManagedCheckpointHost {
@@ -10092,7 +10111,7 @@ function installCheckpointTool(
       }
       const storedPlan = storedLanes(lanes, workspace)
       assertStoredIdsUnique(storedPlan)
-      const remaining = derivedRemaining(storedPlan)
+      const storedRemaining = derivedRemaining(storedPlan)
       const parallelComputed = computesParallel(lanes, workspace)
       // The record for this turn holds the previous checkpoint while it exists,
       // so a periodic checkpoint inside one turn counts toward the age too.
@@ -10134,6 +10153,52 @@ function installCheckpointTool(
           ? {}
           : { managedRemedyLineage: managedBinding.remedyLineage }),
       }
+      const remaining = storedRemaining
+      let pendingCounts: { queued: number; overflow: number; other: number } | undefined
+      const pending = isRecord(managedBinding?.pending) ? managedBinding.pending : undefined
+      const coverage = isRecord(managedBinding?.coverage) ? managedBinding.coverage : undefined
+      const countOf = (value: unknown): number =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
+      const stringIds = (value: unknown): string[] =>
+        Array.isArray(value)
+          ? value.filter(
+              (entry): entry is string => typeof entry === 'string' && entry.trim() !== '',
+            )
+          : []
+      if (pending !== undefined) {
+        const seen = new Set(storedRemaining)
+        const addIds = (value: unknown): number => {
+          let added = 0
+          for (const id of stringIds(value)) {
+            if (seen.has(id)) continue
+            seen.add(id)
+            remaining.push(id)
+            added += 1
+          }
+          return added
+        }
+        const queuedLaneIds = stringIds(pending.queuedLaneIds)
+        const overflowLaneIds = stringIds(pending.overflowLaneIds)
+        const obligationIds = stringIds(pending.obligationIds)
+        const queuedAdded = addIds(queuedLaneIds)
+        const overflowAdded = addIds(overflowLaneIds)
+        const otherAdded = addIds(obligationIds)
+        pendingCounts = {
+          queued: queuedLaneIds.length > 0 ? queuedAdded : countOf(pending.queuedCount),
+          overflow: overflowLaneIds.length > 0 ? overflowAdded : countOf(pending.overflowCount),
+          other: obligationIds.length > 0 ? otherAdded : countOf(pending.obligationCount),
+        }
+      } else if (coverage !== undefined) {
+        pendingCounts = {
+          queued: countOf(coverage.queuedCount),
+          overflow: countOf(coverage.liveOverflowCount),
+          other: countOf(coverage.remainingCount),
+        }
+      }
+      const extraPendingCount =
+        pending === undefined && pendingCounts !== undefined
+          ? pendingCounts.queued + pendingCounts.overflow + pendingCounts.other
+          : 0
       const bottleneckAge = bottleneckAgeOf(
         previous,
         input.bottleneck,
@@ -10441,7 +10506,11 @@ function installCheckpointTool(
         input.bottleneck === undefined
           ? 'none'
           : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`
-      const decision = `${input.outcome}; ${storedPlan.length} lanes, ${remaining.length} remaining; ${parallelComputed ? 'parallel' : 'serial'}; bottleneck: ${bottleneck}; decisions: ${decisionRecord.length}; next: ${storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)}${blockedLanes.size === 0 ? '' : `; marked blocked: ${[...blockedLanes].join(', ')}`}`
+      const remainingSummary =
+        pendingCounts === undefined
+          ? ''
+          : ` (queue ${String(pendingCounts.queued)}, overflow ${String(pendingCounts.overflow)}, other ${String(pendingCounts.other)})`
+      const decision = `${input.outcome}; ${storedPlan.length} lanes, ${String(remaining.length + extraPendingCount)} remaining${remainingSummary}; ${parallelComputed ? 'parallel' : 'serial'}; bottleneck: ${bottleneck}; decisions: ${decisionRecord.length}; next: ${storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)}${blockedLanes.size === 0 ? '' : `; marked blocked: ${[...blockedLanes].join(', ')}`}`
       const identity = published
         ? `Decision digest ${digest}; call ${callId}. Format 2.`
         : 'No decision digest: the record did not land.'
@@ -10554,32 +10623,51 @@ async function laneStartOf(
   if (managedHost?.resolveLaneStart !== undefined) {
     try {
       const turn = openTurnNumber(agent)
+      const requestedCheckpointId =
+        tag.kind === 'checkpoint'
+          ? (tag.checkpointId ?? '')
+          : turn === undefined
+            ? ''
+            : checkpointIdFor(agent.session.id, turn)
+      const requestedLaneId =
+        tag.kind === 'checkpoint'
+          ? (tag.laneId ?? '')
+          : `${tag.change ?? ''}#${String(tag.n ?? '')}`
       const resolved = await managedHost.resolveLaneStart({
         workspace,
         sessionId: String(agent.session.id),
         ...(turn === undefined ? {} : { turn }),
-        checkpointId:
-          tag.kind === 'checkpoint'
-            ? (tag.checkpointId ?? '')
-            : turn === undefined
-              ? ''
-              : checkpointIdFor(agent.session.id, turn),
-        laneId:
-          tag.kind === 'checkpoint'
-            ? (tag.laneId ?? '')
-            : `${tag.change ?? ''}#${String(tag.n ?? '')}`,
+        checkpointId: requestedCheckpointId,
+        laneId: requestedLaneId,
         kind: tag.kind,
         ...(tag.kind === 'plan' ? { change: tag.change, n: tag.n } : {}),
         arguments: args,
         ...(cwd === undefined ? {} : { cwd }),
       })
+      const tagBound =
+        tag.kind === 'checkpoint'
+          ? resolved?.laneKey === requestedLaneId
+          : resolved?.planKey === requestedLaneId || resolved?.laneKey === requestedLaneId
       if (
         resolved !== undefined &&
+        tagBound &&
         typeof resolved.laneKey === 'string' &&
         resolved.laneKey !== '' &&
         typeof resolved.fingerprint === 'string' &&
         resolved.fingerprint !== '' &&
-        (resolved.mode === 'read' || resolved.mode === 'write')
+        (resolved.mode === 'read' || resolved.mode === 'write') &&
+        typeof resolved.assignmentId === 'string' &&
+        resolved.assignmentId !== '' &&
+        resolved.confirmed === true &&
+        resolved.exited !== true &&
+        typeof resolved.checkpointId === 'string' &&
+        resolved.checkpointId !== '' &&
+        resolved.checkpointId === requestedCheckpointId &&
+        (resolved.rootSessionId === undefined ||
+          resolved.rootSessionId === String(agent.session.id)) &&
+        (resolved.originTurn === undefined ||
+          (Number.isInteger(resolved.originTurn) &&
+            (turn === undefined || resolved.originTurn <= turn)))
       ) {
         return {
           callId: '',

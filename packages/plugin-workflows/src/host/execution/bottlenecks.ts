@@ -267,11 +267,55 @@ export function assessBottlenecks(input: BottleneckAssessmentInput): BottleneckA
     })
   }
 
-  // A previously known cause absent from a validated assessment's findings is
-  // no longer observed and is retained in the resolved list for audit.
+  // An unclosed cause stays open until its release condition is confirmed;
+  // absence from one assessment's findings is not evidence of release.
   for (const prior of previous.values()) {
     if (seenCauses.has(prior.cause)) continue
-    resolved.push(prior)
+    const priorAssessed = prior as Partial<AssessedBottleneck>
+    const kind: BottleneckKind = priorAssessed.kind ?? 'other'
+    const ownerDecision = kind === 'owner_decision' || priorAssessed.ownerDecision === true
+    const outcomes = outcomesByBottleneck.get(prior.id) ?? []
+    const ineffective = outcomes.filter((outcome) => outcome.outcome === 'ineffective')
+    const effective = outcomes.filter((outcome) => outcome.outcome === 'effective')
+    const attemptedRemedies = [...prior.attemptedRemedies]
+    for (const outcome of outcomes) {
+      if (outcome.remedy.trim() !== '' && !attemptedRemedies.includes(outcome.remedy)) {
+        attemptedRemedies.push(outcome.remedy)
+      }
+    }
+    const observedOutcome =
+      outcomes.length > 0
+        ? outcomes
+            .slice()
+            .sort((left, right) => left.observedAt - right.observedAt)
+            .map((outcome) =>
+              outcome.evidence === undefined
+                ? `${outcome.remedy}: ${outcome.outcome}`
+                : `${outcome.remedy}: ${outcome.outcome} (${outcome.evidence})`,
+            )
+            .join('; ')
+        : prior.observedOutcome
+    const stalled =
+      !ownerDecision &&
+      (priorAssessed.stalled === true ||
+        priorAssessed.status === 'stalled' ||
+        kind === 'stalled_assignment')
+    const status: BottleneckStatus = ownerDecision ? 'owner_decision' : stalled ? 'stalled' : 'open'
+    const routeChangeRequired = !ownerDecision && ineffective.length > 0 && effective.length === 0
+    bottlenecks.push({
+      ...prior,
+      attemptedRemedies,
+      ...(observedOutcome === undefined ? {} : { observedOutcome }),
+      nextReviewAt: input.now + interval,
+      kind,
+      status,
+      ageMs: Math.max(0, input.now - prior.firstObservedAt),
+      progressConfirmed: false,
+      stalled,
+      ownerDecision,
+      routeChangeRequired,
+      remedyOutcomes: outcomes,
+    })
   }
 
   const seenInvestigations = new Set<string>()
