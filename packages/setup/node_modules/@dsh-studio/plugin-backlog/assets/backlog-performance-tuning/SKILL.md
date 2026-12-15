@@ -259,3 +259,10 @@ and rejection reasons, coverage limitations and unavailable sources, experiment 
 reason, the frozen selection and its publication result (or quiet outcome), retry/pending status,
 and the owner gate that remains. The report stays private in the automation checkout's state or the
 session; no other write is made.
+
+## Round-four/five hardening
+- performance_evidence accepts confirmations (evidence fragments keyed by measured candidate id: baseline, ownerWaits, taskGraphs, factors, verification, coverage, interval/acceptance, resources, explicit D8 gap). The Host recomputes impacts/gates; never pass a prebuilt candidate. Raw durations without explicit D8 justification stay private; gap exposure is the measured duration sum; ready gaps require non-blank fields and at least 300000ms.
+- Research exclusions fail closed on session hierarchy errors; Vitest reports without verifiable session origin are skipped when exclusions exist (otherwise carry a coverage limitation); repeat reviews match their runId and leave missing final phase durations unknown.
+- Freeze accepts only canonical structured titles and canonical label sets, stores label order, and every publisher external write rechecks owner/lease/session/logical runId. Accepted creates without markers keep every ambiguous pending entry and its cap slot; lost-reply comments with incomplete authors keep pendingEvents and send no duplicate.
+- Reconciliation checks full coverage from all work types before partial remainders, re-reconciles remainders, requires equal distinguishing mechanism tokens and token-boundary numeric criteria, and suppresses PR criteria conflicts. Follow-up minima in sentences accept numerals one..ten and take the maximum of all occurrences.
+

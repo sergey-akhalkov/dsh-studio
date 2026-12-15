@@ -79,6 +79,9 @@ export interface WorkflowsToolHost {
     /** The due review units of the calling workspace; absent means no batch form. */
     dueReviewStarts?(): Promise<readonly DueReviewStart[]>;
     /** The host-owned starter; it persists the run before returning. */
+    /** The durable integration merge state for an integration-review run. */
+    integrationState?(run: WorkflowRun): Promise<'ready' | 'review-required' | undefined>;
+    /** The host-owned starter; it persists the run before returning. */
     startRun(definition: Definition, at: number, selection?: {
         readonly change?: string;
         readonly task?: string;

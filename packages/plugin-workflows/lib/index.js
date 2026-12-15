@@ -9,7 +9,7 @@ import { installDefinition, loadApprovedDefinitions } from './approval-store.js'
 import { authorizeUserArchive, decideArchiveAuthorization, } from './archive-authorization.js';
 import { createAutomationReceiptService, } from './automation-receipt.js';
 import { createBatchClaims } from './batch-claims.js';
-import { CHANGE_NAME, isNonArchiveOpenSpecCommand, parseArchiveCommand } from './command-parse.js';
+import { CHANGE_NAME, isNonArchiveOpenSpecCommand, parseArchiveCommand, parseMergeCommand, } from './command-parse.js';
 import { runWorkflowCommand } from './commands.js';
 import { buildConditionContext, conditionNeedsIntegration, conditionNeedsWorktree, evaluateConditions, } from './condition.js';
 import { KNOWN_LEGACY_SOURCES, resolveOwnership, retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, workspaceDefinitionsDirectory, } from './definitions.js';
@@ -20,14 +20,16 @@ import { commandMatches, currentSpecDigest, ignoredWrite, lastCodeWriteAt, readW
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, reviewDeliveryFor, runReplaceable, } from './gates.js';
-import { defaultGit, implementationFingerprint, worktreeDigest } from './git.js';
+import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
 import { evaluateIntegrationReadiness } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
+import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { authorizeMerge, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, } from './merge-authorization.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
@@ -44,7 +46,7 @@ import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeRe
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
-import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
+import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntents, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
 import { attributedChangeNames } from './write-attribution.js';
@@ -805,7 +807,33 @@ async function settledWholeScopeOf(workspace, definition, step, change, timeoutM
         const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs);
         return digest === undefined ? [] : [digest];
     };
-    return readSettledReviewRound({ workspace, definition, step, change, digests, scopeDigests });
+    const conflictAt = step.review?.phase === 'integration'
+        ? await currentConflictAt(workspace, change).catch(() => undefined)
+        : undefined;
+    return readSettledReviewRound({
+        workspace,
+        definition,
+        step,
+        change,
+        digests,
+        scopeDigests,
+        ...(conflictAt === undefined ? {} : { conflictAt }),
+    });
+}
+/** The outstanding conflict identity for an integration obligation, if one is recorded. */
+async function currentConflictAt(workspace, change) {
+    const read = await readMergeState(workspace, change);
+    return read.ok && read.state?.state === 'review-required' ? read.state.conflictAt : undefined;
+}
+/** The conflict identity an integration run recorded in its signed context, if any. */
+function reviewConflictOfRun(run) {
+    const raw = run.context.resolutionConflict;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return undefined;
+    const record = raw;
+    return typeof record.baseHead === 'string' && typeof record.branchHead === 'string'
+        ? { baseHead: record.baseHead, branchHead: record.branchHead }
+        : undefined;
 }
 /**
  * The reviewed-inputs digest a whole-scope unit binds now, with the same rule the
@@ -1345,6 +1373,21 @@ export function apply(ctx, config = {}, observers) {
             // archive path enforces; a refusal means the current PASS is missing.
             integrationPass: async (workspace, change) => (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
                 undefined,
+            integrationStatus: async (workspace, change) => {
+                const readiness = await integrationReadinessOf(workspace, change);
+                const merge = await readMergeState(workspace, change).catch(() => undefined);
+                const state = merge?.ok === true && merge.state?.state !== 'review-required'
+                    ? 'ready'
+                    : 'review-required';
+                const conflictAt = merge?.ok === true && merge.state?.state === 'review-required'
+                    ? merge.state.conflictAt
+                    : undefined;
+                return {
+                    readiness,
+                    state,
+                    ...(conflictAt === undefined ? {} : { conflictAt }),
+                };
+            },
             // The automation lane wait reads the settled verdicts of the lane's own
             // worktree: a unit that never settled reports no verdict, never a pass.
             sectionVerdicts: async (workspace, change, sections) => {
@@ -1360,6 +1403,42 @@ export function apply(ctx, config = {}, observers) {
     }
     catch (error) {
         console.error(`workflows: the review status service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
+    }
+    let workflowsMergeGateService;
+    try {
+        const mergeGateService = {
+            authorize: async (input) => {
+                const { live, settled } = await reviewFeedFacts(input.workspace);
+                const newest = new Map();
+                for (const entry of settled) {
+                    const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`;
+                    const prior = newest.get(key);
+                    if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
+                        newest.set(key, entry);
+                    }
+                }
+                const handoff = await readLaneHandoff(input.workspace, input.change);
+                if (!handoff.ok) {
+                    return {
+                        ok: false,
+                        reason: `the managed merge is refused: ${handoff.reason}`,
+                    };
+                }
+                return await authorizeMerge({
+                    ...input,
+                    lanes: input.lanes ?? handoff.deliveries,
+                    live: input.live ?? live,
+                    settled: input.settled ?? [...newest.values()],
+                    runGit: input.runGit ?? defaultGit,
+                });
+            },
+            baseUpdate: async (input) => runManagedBaseUpdate({ ...input, runGit: input.runGit ?? defaultGit }),
+        };
+        workflowsMergeGateService = mergeGateService;
+        ctx.provide('workflowsMergeGate', mergeGateService);
+    }
+    catch (error) {
+        console.error(`workflows: the merge gate service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
     }
     // The backlog monitor signs the standard adoption receipt for the owner's
     // GitHub review; the implementation job verifies the same receipt without
@@ -1446,6 +1525,12 @@ export function apply(ctx, config = {}, observers) {
         const optionalString = (input) => input === undefined || typeof input === 'string';
         const stringList = (input) => input === undefined ||
             (Array.isArray(input) && input.every((entry) => typeof entry === 'string'));
+        const conflictAt = (input) => input === undefined ||
+            (typeof input === 'object' &&
+                input !== null &&
+                !Array.isArray(input) &&
+                typeof input.baseHead === 'string' &&
+                typeof input.branchHead === 'string');
         return (typeof row.session === 'string' &&
             typeof row.change === 'string' &&
             typeof row.definition === 'string' &&
@@ -1457,7 +1542,8 @@ export function apply(ctx, config = {}, observers) {
             optionalString(row.digest) &&
             optionalString(row.since) &&
             stringList(row.sessions) &&
-            stringList(row.covered));
+            stringList(row.covered) &&
+            conflictAt(row.conflictAt));
     };
     const persistDueReviews = (workspace) => {
         const rows = dueReviewsByWorkspace.get(workspace) ?? [];
@@ -1926,11 +2012,18 @@ export function apply(ctx, config = {}, observers) {
     const coverageStepOf = (definition) => definition.steps.find((step) => step.id === 'complete-review' &&
         step.evidence?.kind === 'check' &&
         step.evidence.source === 'task-review-coverage');
-    /**
-     * Record the completion obligation's observed coverage and settlement once.
-     * A review without that obligation settles at its own terminal boundary.
-     */
-    const stampReviewCompletion = (run, definition, at) => {
+    /** Automatic completion runs only an effectively owned completion step. */
+    const completionOwnedByEngine = (definition) => {
+        const step = coverageStepOf(definition);
+        if (step === undefined)
+            return false;
+        const legacy = legacySignalState();
+        const resolved = resolveOwnership(definition, legacy.installed, legacy.enabled);
+        const ownership = resolved.steps.find((entry) => entry.id === step.id)?.ownership ?? resolved.ownership;
+        return ownership === 'own';
+    };
+    /** Record the observed coverage boundary; settlement is stamped after the write. */
+    const stampReviewCoverage = (run, definition, at) => {
         const reviewStep = definition.steps.find((step) => step.executor === 'review');
         if (reviewStep === undefined)
             return run;
@@ -1940,7 +2033,24 @@ export function apply(ctx, config = {}, observers) {
             if (coverage?.state === 'done' &&
                 coverage.evidence?.kind === 'check' &&
                 coverage.evidence.callId === 'task-review-coverage') {
-                return stampReviewPhase(run, reviewStep.id, { coverageAt: at, settledAt: at });
+                return stampReviewPhase(run, reviewStep.id, { coverageAt: at });
+            }
+            return run;
+        }
+        return run;
+    };
+    /** Record the persisted terminal settlement once. */
+    const stampReviewSettlement = (run, definition, at) => {
+        const reviewStep = definition.steps.find((step) => step.executor === 'review');
+        if (reviewStep === undefined)
+            return run;
+        const coverageStep = coverageStepOf(definition);
+        if (coverageStep !== undefined) {
+            const coverage = run.steps.find((step) => step.id === coverageStep.id);
+            if (coverage?.state === 'done' &&
+                coverage.evidence?.kind === 'check' &&
+                coverage.evidence.callId === 'task-review-coverage') {
+                return stampReviewPhase(run, reviewStep.id, { settledAt: at });
             }
             return run;
         }
@@ -1982,8 +2092,14 @@ export function apply(ctx, config = {}, observers) {
             const coverageStep = coverageStepOf(definition);
             if (coverageStep === undefined || coverageStep.evidence === undefined)
                 return current;
+            if (!completionOwnedByEngine(definition))
+                return current;
             const stored = current.steps.find((entry) => entry.id === coverageStep.id);
             if (stored === undefined || (stored.state !== 'open' && stored.state !== 'blocked')) {
+                return current;
+            }
+            const change = typeof current.context.name === 'string' ? current.context.name : undefined;
+            if (change === undefined || !reviewedUnitCurrent(workspace, change, current.context)) {
                 return current;
             }
             const check = await verifyEvidence(coverageStep.evidence, {
@@ -2003,8 +2119,9 @@ export function apply(ctx, config = {}, observers) {
                 at: now,
                 evidence: check.evidence,
             });
-            const pendingAfter = definition.steps.some((step) => settled.steps.find((entry) => entry.id === step.id)?.state !== 'done');
-            return stampReviewCompletion(setRunStatus(settled, pendingAfter ? 'running' : 'completed', now), definition, now);
+            // Coverage and final settlement are distinct boundaries: the settlement
+            // timestamp is stamped only after the completion write is persisted.
+            return stampReviewCoverage(setRunStatus(settled, 'running', now), definition, now);
         };
         if (pending === reviewStep.id) {
             const change = typeof run.context.name === 'string' ? run.context.name : undefined;
@@ -2142,19 +2259,25 @@ export function apply(ctx, config = {}, observers) {
                         // running run for the next restart to interrupt.
                         if (definition.settings.gate !== 'review') {
                             const incomplete = definition.steps.some((step) => reviewedRun.steps.find((entry) => entry.id === step.id)?.state !== 'done');
+                            const gatedAt = journal.time();
                             return incomplete
-                                ? stampReviewCompletion(reviewedRun, definition, journal.time())
-                                : stampReviewCompletion(setRunStatus(reviewedRun, 'completed', journal.time()), definition, journal.time());
+                                ? stampReviewSettlement(reviewedRun, definition, gatedAt)
+                                : stampReviewSettlement(setRunStatus(reviewedRun, 'completed', gatedAt), definition, gatedAt);
                         }
                         const reviewed = await settleRemaining(reviewedRun);
                         if (reviewed === undefined)
                             return undefined;
+                        // Coverage completion is finalised after the completion write is
+                        // persisted so coverageAt and settledAt remain distinct events.
+                        if (coverageStepOf(definition) !== undefined)
+                            return reviewed;
                         const stillPending = definition.steps.some((step) => reviewed.steps.find((entry) => entry.id === step.id)?.state !== 'done');
                         // A single-step review has no remaining required step: the accepted
                         // PASS finishes it instead of leaving a running run behind.
+                        const reviewedAt = journal.time();
                         return stillPending
-                            ? stampReviewCompletion(reviewed, definition, journal.time())
-                            : stampReviewCompletion(setRunStatus(reviewed, 'completed', journal.time()), definition, journal.time());
+                            ? stampReviewSettlement(reviewed, definition, reviewedAt)
+                            : stampReviewSettlement(setRunStatus(reviewed, 'completed', reviewedAt), definition, reviewedAt);
                     }
                     const reason = `the stored PASS at ${recordPath} does not satisfy the step: ${check.ok ? 'the verified evidence is not this record' : check.failure.detail}`;
                     if (!namesRun)
@@ -2226,10 +2349,13 @@ export function apply(ctx, config = {}, observers) {
                 }), 'running', journal.time()));
                 if (reviewed === undefined)
                     return undefined;
+                if (coverageStepOf(definition) !== undefined)
+                    return reviewed;
                 const stillPending = definition.steps.some((step) => reviewed.steps.find((entry) => entry.id === step.id)?.state !== 'done');
+                const recoveredAt = journal.time();
                 return stillPending
-                    ? stampReviewCompletion(reviewed, definition, journal.time())
-                    : stampReviewCompletion(setRunStatus(reviewed, 'completed', journal.time()), definition, journal.time());
+                    ? stampReviewSettlement(reviewed, definition, recoveredAt)
+                    : stampReviewSettlement(setRunStatus(reviewed, 'completed', recoveredAt), definition, recoveredAt);
             }
             return undefined;
         }
@@ -2303,6 +2429,29 @@ export function apply(ctx, config = {}, observers) {
                         runGeneration(candidate.id) !== generation) {
                         return;
                     }
+                    const reclaimDefinition = definitions.find((entry) => entry.id === current.definition.id);
+                    const reclaimChange = typeof current.context.name === 'string' ? current.context.name : undefined;
+                    if (reclaimDefinition !== undefined && coverageStepOf(reclaimDefinition) !== undefined) {
+                        const finalized = await finalizeCoverageSettlement(workspace, settled, reclaimDefinition, auth, {
+                            expectedUpdatedAt: current.updatedAt,
+                            guard: () => endedRunIds.has(current.id) ||
+                                disposalFenced.has(current.id) ||
+                                endedSessionIds.has(current.session) ||
+                                pluginDisposed ||
+                                runGeneration(candidate.id) !== generation ||
+                                reviewScheduler.publicationsBusy(workspace) ||
+                                reviewScheduler.hasPendingRollback(workspace),
+                            checkActive: async () => {
+                                if (reclaimChange === undefined)
+                                    return false;
+                                const names = await activeChangeNames(workspace).catch(() => undefined);
+                                return names !== undefined && names.has(reclaimChange);
+                            },
+                        }).catch(() => undefined);
+                        if (finalized !== undefined)
+                            settledById.set(current.id, finalized);
+                        return;
+                    }
                     const published = await writeCommit(workspace, settled, auth, () => endedRunIds.has(current.id) ||
                         disposalFenced.has(current.id) ||
                         endedSessionIds.has(current.session) ||
@@ -2320,6 +2469,71 @@ export function apply(ctx, config = {}, observers) {
         return settledById;
     };
     /**
+     * Persist an eligible coverage completion in two observed steps: the verified
+     * coverage boundary first, then the settlement boundary after the first write
+     * is durable. Any failed guard or write leaves settlement unknown.
+     */
+    const finalizeCoverageSettlement = async (workspace, candidate, definition, auth, options) => {
+        const reviewStep = definition.steps.find((step) => step.executor === 'review');
+        const coverageStep = coverageStepOf(definition);
+        if (reviewStep === undefined ||
+            coverageStep === undefined ||
+            !completionOwnedByEngine(definition)) {
+            return undefined;
+        }
+        const review = candidate.steps.find((step) => step.id === reviewStep.id);
+        const coverage = candidate.steps.find((step) => step.id === coverageStep.id);
+        if (review?.state !== 'done' ||
+            coverage?.state !== 'done' ||
+            coverage.evidence?.kind !== 'check' ||
+            coverage.evidence.callId !== 'task-review-coverage') {
+            return undefined;
+        }
+        if (options.guard())
+            return undefined;
+        const stored = await readAuthenticatedRun(workspace, candidate.id, auth).catch(() => undefined);
+        if (stored === undefined ||
+            stored.updatedAt !== options.expectedUpdatedAt ||
+            options.guard() ||
+            !(await options.checkActive()) ||
+            options.guard()) {
+            return undefined;
+        }
+        if (review.phases?.settledAt !== undefined) {
+            const done = definition.steps.every((step) => candidate.steps.find((entry) => entry.id === step.id)?.state === 'done');
+            if (done && candidate.status !== 'completed') {
+                const completed = setRunStatus(candidate, 'completed', journal.time());
+                const published = await writeCommit(workspace, completed, auth, options.guard).catch(() => false);
+                return published ? completed : undefined;
+            }
+            return candidate;
+        }
+        const coverageAt = review.phases?.coverageAt ?? journal.time();
+        const firstAt = journal.time();
+        let first = stampReviewPhase(candidate, reviewStep.id, { coverageAt });
+        first = setRunStatus(first, 'running', firstAt);
+        const wroteFirst = await writeCommit(workspace, first, auth, options.guard).catch(() => false);
+        if (!wroteFirst || options.guard())
+            return undefined;
+        const settledAt = journal.time();
+        const pendingAfter = definition.steps.some((step) => first.steps.find((entry) => entry.id === step.id)?.state !== 'done');
+        let finalRun = stampReviewPhase(first, reviewStep.id, { settledAt });
+        if (!pendingAfter)
+            finalRun = setRunStatus(finalRun, 'completed', settledAt);
+        if (options.guard() || !(await options.checkActive()) || options.guard())
+            return undefined;
+        const fresh = await readAuthenticatedRun(workspace, candidate.id, auth).catch(() => undefined);
+        if (fresh === undefined ||
+            fresh.updatedAt !== first.updatedAt ||
+            options.guard() ||
+            reviewScheduler.publicationsBusy(workspace) ||
+            reviewScheduler.hasPendingRollback(workspace)) {
+            return undefined;
+        }
+        const wroteFinal = await writeCommit(workspace, finalRun, auth, options.guard).catch(() => false);
+        return wroteFinal ? finalRun : undefined;
+    };
+    /**
      * Deterministic task-review completion: an authoritative PASS publication or
      * a reused accepted PASS lets the engine settle the owned coverage step from
      * current portable evidence, without another model turn. The run lock makes a
@@ -2328,6 +2542,11 @@ export function apply(ctx, config = {}, observers) {
     const advanceEligibleCompletion = async (workspace, change) => {
         const auth = storedAuth;
         if (auth === undefined || pluginDisposed)
+            return;
+        // Wait for an in-flight publication/rollback transaction to finish before
+        // reading approvals: temporary approvals must never satisfy coverage.
+        await reviewScheduler.whenPublicationsSettled(workspace);
+        if (pluginDisposed || reviewScheduler.hasPendingRollback(workspace))
             return;
         // An archived change cannot advance or be recreated by a completion check.
         const activeAtRequest = await activeChangeNames(workspace).catch(() => undefined);
@@ -2364,48 +2583,42 @@ export function apply(ctx, config = {}, observers) {
                 const current = await readAuthenticatedRun(workspace, run.id, auth);
                 if (current === undefined)
                     return;
+                const sessionGenerationAtStart = sessionGeneration(current.session);
                 if (current.status !== 'running' &&
                     current.status !== 'blocked' &&
                     current.status !== 'interrupted') {
                     return;
                 }
+                const sessionStopped = () => {
+                    const turn = turns.get(current.session) ?? recoveredTurns.get(current.session);
+                    return turn !== undefined && turnCancelled(current.session, turn);
+                };
                 const fenced = () => pluginDisposed ||
                     runGeneration(run.id) !== generation ||
+                    sessionGeneration(current.session) !== sessionGenerationAtStart ||
                     endedRunIds.has(current.id) ||
                     disposalFenced.has(current.id) ||
-                    endedSessionIds.has(current.session);
+                    endedSessionIds.has(current.session) ||
+                    sessionStopped() ||
+                    reviewScheduler.publicationsBusy(workspace) ||
+                    reviewScheduler.hasPendingRollback(workspace);
+                const checkActive = async () => {
+                    const names = await activeChangeNames(workspace).catch(() => undefined);
+                    return names !== undefined && names.has(change);
+                };
                 if (fenced())
                     return;
-                const active = await activeChangeNames(workspace).catch(() => undefined);
-                if (active === undefined || !active.has(change) || fenced())
+                if (!(await checkActive()) || fenced())
                     return;
                 const settled = await reconcileRecoveredRun(workspace, current);
                 const base = settled ?? current;
                 if (fenced())
                     return;
-                const stamped = stampReviewCompletion(base, definition, journal.time());
-                // Only current verified coverage settles: a missing, stale, or
-                // mismatched approval leaves the obligation open with its refusal.
-                const review = stamped.steps.find((step) => step.id === reviewStep.id);
-                const coverageStep = stamped.steps.find((step) => step.id === coverage.id);
-                if (review?.state !== 'done' || coverageStep?.state !== 'done')
-                    return;
-                if (coverageStep.evidence?.kind !== 'check' ||
-                    coverageStep.evidence.callId !== 'task-review-coverage') {
-                    return;
-                }
-                if (settled === undefined && stamped === current)
-                    return;
-                if (!fenced()) {
-                    // Expected stored revision immediately before publication.
-                    const fresh = await readAuthenticatedRun(workspace, run.id, auth);
-                    if (fresh !== undefined &&
-                        fresh.updatedAt === current.updatedAt &&
-                        fresh.status === current.status &&
-                        !fenced()) {
-                        await writeCommit(workspace, stamped, auth, fenced).catch(() => false);
-                    }
-                }
+                await finalizeCoverageSettlement(workspace, base, definition, auth, {
+                    expectedUpdatedAt: current.updatedAt,
+                    guard: fenced,
+                    checkActive,
+                });
             }).catch(() => undefined);
         }
     };
@@ -2444,6 +2657,35 @@ export function apply(ctx, config = {}, observers) {
                 }
                 else {
                     failedRecoveries.delete(workspace);
+                }
+                if (!pluginDisposed && result.reconciled.length > 0) {
+                    const definitions = await definitionsFor(workspace).catch(() => []);
+                    for (const id of result.reconciled) {
+                        const run = await readAuthenticatedRun(workspace, id, auth).catch(() => undefined);
+                        if (run === undefined || run.status === 'completed')
+                            continue;
+                        const definition = definitions.find((entry) => entry.id === run.definition.id);
+                        if (definition === undefined || coverageStepOf(definition) === undefined)
+                            continue;
+                        const generation = runGeneration(id);
+                        const sessionGen = sessionGeneration(run.session);
+                        const change = typeof run.context.name === 'string' ? run.context.name : undefined;
+                        await finalizeCoverageSettlement(workspace, run, definition, auth, {
+                            expectedUpdatedAt: run.updatedAt,
+                            guard: () => pluginDisposed ||
+                                runGeneration(id) !== generation ||
+                                sessionGeneration(run.session) !== sessionGen ||
+                                endedRunIds.has(id) ||
+                                disposalFenced.has(id) ||
+                                endedSessionIds.has(run.session),
+                            checkActive: async () => {
+                                if (change === undefined)
+                                    return false;
+                                const names = await activeChangeNames(workspace).catch(() => undefined);
+                                return names !== undefined && names.has(change);
+                            },
+                        }).catch(() => undefined);
+                    }
                 }
                 if (!pluginDisposed) {
                     // Retention runs at boot, before the next session adds history.
@@ -2577,6 +2819,9 @@ export function apply(ctx, config = {}, observers) {
         });
         if (pending.mode === 'write') {
             void markLaneRootLive(workspace, pending.callId, handle, session, pending.store).catch(() => undefined);
+            if (pending.change !== '') {
+                void recordLaneDispatch(workspace, pending.change, pending.planTag ?? pending.laneKey).catch(() => undefined);
+            }
         }
     };
     /** Join a stored result text and a start event for one call. */
@@ -2971,6 +3216,7 @@ export function apply(ctx, config = {}, observers) {
         // A stopped turn starts no review: every asynchronous step below re-checks
         // the caller's signal before a trigger may create or persist a run.
         const stopped = () => cancelled?.() === true;
+        const eventRequestedAt = journal.time();
         const explicitTargets = new Map();
         const health = healthFor(workspace);
         activeSession.set(workspace, input.session);
@@ -3203,6 +3449,12 @@ export function apply(ctx, config = {}, observers) {
                                     step: suppressedStep,
                                     reviewKey,
                                     ...(published === undefined ? {} : { publishedRunId: published }),
+                                    ...(suppressedStep.review?.phase === 'integration'
+                                        ? {
+                                            enforceConflict: true,
+                                            ...(await currentConflictAt(workspace, suppressedChange).then((conflictAt) => (conflictAt === undefined ? {} : { conflictAt }))),
+                                        }
+                                        : {}),
                                 });
                             if (explicitRetry !== undefined) {
                                 explicitTargets.set(`${definition.id}\0${suppressedChange}`, explicitRetry.id);
@@ -3363,6 +3615,7 @@ export function apply(ctx, config = {}, observers) {
                                         activationStep: definition.steps[0],
                                         context,
                                         explicit: false,
+                                        requestedAt: eventRequestedAt,
                                         cancelled,
                                         ...(deferReviewDispatch ? { deferred: REVIEW_START_DEFERRED_REASON } : {}),
                                         dedupeKey: effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, typeof context.name === 'string' ? context.name : undefined)),
@@ -3571,6 +3824,7 @@ export function apply(ctx, config = {}, observers) {
                                 activationStep: definition.steps[0],
                                 context,
                                 explicit: false,
+                                requestedAt: eventRequestedAt,
                                 ...(() => {
                                     const target = explicitTargets.get(`${definition.id}\0${String(context.name ?? '')}`);
                                     return target === undefined ? {} : { targetId: target };
@@ -3596,6 +3850,9 @@ export function apply(ctx, config = {}, observers) {
                                 // The gate's phase-specific reviewed-inputs digest is the whole-
                                 // scope obligation identity a settlement must match to cover it.
                                 const scopeDigest = await currentWholeScopeDigest(workspace, dueStep, contextName, reviewTimeoutMs()).catch(() => undefined);
+                                const conflictAt = dueStep.review?.phase === 'integration'
+                                    ? await currentConflictAt(workspace, contextName).catch(() => undefined)
+                                    : undefined;
                                 recordDueReview(workspace, {
                                     session: input.session,
                                     change: contextName,
@@ -3603,6 +3860,7 @@ export function apply(ctx, config = {}, observers) {
                                     unit: dueStep.review?.phase === 'integration' ? 'integration' : 'spec',
                                     title: definition.name,
                                     ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
+                                    ...(conflictAt === undefined ? {} : { conflictAt }),
                                     command: reviewStartCommand(contextName, definition.id),
                                 });
                             }
@@ -3873,14 +4131,15 @@ export function apply(ctx, config = {}, observers) {
                 // before settle; the per-workspace epoch is its cheap proof.
                 // An approval is a review output, not a reviewed input; it must not
                 // invalidate the live review that published it.
-                if (!/^openspec\/changes\/[^/]+\/reviews\//u.test(event.path.replaceAll('\\\\', '/'))) {
+                const changedPath = event.path.replaceAll('\\\\', '/');
+                const approvalChange = /^openspec\/changes\/([^/]+)\/reviews\//u.exec(changedPath)?.[1];
+                if (approvalChange === undefined) {
                     mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
                 }
                 // A portable approval publication can supply the last required current
                 // evidence for another session's waiting task review.
-                if (/^openspec\/changes\/[^/]+\/reviews\//u.test(event.path.replaceAll('\\\\', '/'))) {
-                    void advanceEligibleCompletion(workspace, event.change);
-                }
+                if (approvalChange !== undefined)
+                    void advanceEligibleCompletion(workspace, approvalChange);
                 const session = activeSession.get(workspace);
                 if (session === undefined)
                     return;
@@ -4809,6 +5068,31 @@ export function apply(ctx, config = {}, observers) {
                     if (reserved !== undefined)
                         laneRootChildren.delete(laneChildKey(session, handle));
                     if (workspace !== undefined) {
+                        for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
+                            for (const assignment of lanes.values()) {
+                                if (assignment.handle !== handle || assignment.mode !== 'write')
+                                    continue;
+                                const root = assignment.root ?? reserved?.root;
+                                if (root === undefined)
+                                    continue;
+                                const lane = assignment.planTag ?? assignment.laneKey;
+                                void (async () => {
+                                    try {
+                                        const head = (await defaultGit(['rev-parse', 'HEAD'], root))
+                                            .toString('utf8')
+                                            .trim();
+                                        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                                            await recordLaneDelivery(workspace, change, lane, head);
+                                        }
+                                    }
+                                    catch {
+                                        // A lane whose head cannot be read stays unresolved in the handoff.
+                                    }
+                                })();
+                            }
+                        }
+                    }
+                    if (workspace !== undefined) {
                         // A host reload empties the in-memory map: recover the root and the
                         // reservation from the durable store so exit still releases it.
                         void (async () => {
@@ -5074,6 +5358,8 @@ export function apply(ctx, config = {}, observers) {
         let current;
         return {
             run: (request, signal) => {
+                // A new attempt must never report the previous runner's activation.
+                current = undefined;
                 const runtime = optionalService('subagents');
                 if (runtime === undefined) {
                     throw new ProviderStartError(`review target "${request.reviewer ?? request.provider}" (provider "${request.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`, 'the host subagent service is unavailable');
@@ -5143,6 +5429,135 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
+    const managedChangeNames = async (workspace) => {
+        const names = new Set();
+        const active = await readdir(join(workspace, 'openspec', 'changes'), {
+            withFileTypes: true,
+        }).catch(() => []);
+        for (const entry of active) {
+            if (entry.isDirectory() && CHANGE_NAME.test(entry.name))
+                names.add(entry.name);
+        }
+        const archived = await readdir(join(workspace, 'openspec', 'changes', 'archive'), {
+            withFileTypes: true,
+        }).catch(() => []);
+        for (const entry of archived) {
+            if (!entry.isDirectory())
+                continue;
+            const name = entry.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '');
+            if (CHANGE_NAME.test(name))
+                names.add(name);
+        }
+        return [...names];
+    };
+    const changeFromBranch = (branch, changes) => {
+        const bare = branch.replace(/^refs\/heads\//u, '');
+        for (const prefix of ['automation/impl/', 'automation/change/', 'change/', 'chg/', 'lane/']) {
+            if (bare.startsWith(prefix)) {
+                const name = bare.slice(prefix.length);
+                if (changes.includes(name))
+                    return name;
+            }
+        }
+        return changes.includes(bare) ? bare : undefined;
+    };
+    const worktreeForBranch = async (workspace, branch) => {
+        try {
+            const raw = (await defaultGit(['worktree', 'list', '--porcelain'], workspace)).toString('utf8');
+            const wanted = branch.replace(/^refs\/heads\//u, '');
+            for (const block of raw.split(/\r?\n\r?\n/u)) {
+                const lines = block.split(/\r?\n/u);
+                const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length);
+                const ref = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length);
+                if (path !== undefined && ref === `refs/heads/${wanted}`)
+                    return path.trim();
+            }
+        }
+        catch {
+            // No worktree mapping: authorization falls back to the session workspace.
+        }
+        return undefined;
+    };
+    const managedMergeDecision = async (workspace, command) => {
+        let current;
+        try {
+            const branch = (await defaultGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspace))
+                .toString('utf8')
+                .trim();
+            current = branch !== '' && branch !== 'HEAD' ? branch : undefined;
+        }
+        catch {
+            current = undefined;
+        }
+        const baseline = parseMergeCommand(command, {
+            ...(current === undefined ? {} : { branch: current }),
+            base: 'main',
+        });
+        if (baseline === undefined)
+            return { kind: 'ignore' };
+        if (baseline.kind === 'merge-control')
+            return { kind: 'ignore' };
+        if (baseline.kind === 'merge-unsafe' && !baseline.detail.startsWith('the merge source')) {
+            return { kind: 'deny', reason: `the managed merge command is unsafe: ${baseline.detail}` };
+        }
+        const changes = await managedChangeNames(workspace);
+        if (baseline.kind === 'managed-merge') {
+            if (baseline.merge === 'lane-assembly')
+                return { kind: 'lane-assembly' };
+            if (baseline.merge === 'base-update') {
+                if (current === undefined || current === 'main' || current === 'master') {
+                    return { kind: 'deny', reason: 'the managed base update runs on the change branch' };
+                }
+                const change = changeFromBranch(current, changes) ?? (changes.length === 1 ? changes[0] : undefined);
+                if (change === undefined) {
+                    return {
+                        kind: 'deny',
+                        reason: 'the managed base update does not identify one change branch in this workspace',
+                    };
+                }
+                return { kind: 'base-update', change, branch: current, base: baseline.source };
+            }
+        }
+        for (const change of changes) {
+            for (const candidate of [
+                `automation/impl/${change}`,
+                `chg/${change}`,
+                `change/${change}`,
+                change,
+                `lane/${change}`,
+            ]) {
+                const parsed = parseMergeCommand(command, { branch: candidate, base: 'main' });
+                if (parsed?.kind !== 'managed-merge' || parsed.merge !== 'change-merge')
+                    continue;
+                const base = current !== undefined && current !== candidate && current !== 'main' ? current : 'main';
+                const changeWorkspace = (await worktreeForBranch(workspace, parsed.source)) ?? workspace;
+                if (current === undefined || current === parsed.source) {
+                    return {
+                        kind: 'deny',
+                        reason: 'the managed change merge runs in the target checkout with the change branch as its source',
+                    };
+                }
+                return {
+                    kind: 'change-merge',
+                    change,
+                    branch: parsed.source,
+                    base,
+                    changeWorkspace,
+                };
+            }
+        }
+        return {
+            kind: 'deny',
+            reason: baseline.kind === 'merge-unsafe'
+                ? `the managed merge command cannot be classified safely: ${baseline.detail}`
+                : 'the managed merge command names no known change branch',
+        };
+    };
+    const managedMergeFailure = (reason) => ({
+        isError: true,
+        error: { message: reason },
+        content: [{ type: 'text', text: reason }],
+    });
     /** Whether a tool call is the observational `workflows status` read. */
     const isWorkflowsStatusCall = (name, args) => name === 'workflows' &&
         typeof args === 'object' &&
@@ -5731,6 +6146,7 @@ export function apply(ctx, config = {}, observers) {
             stepId: status.stepId,
             ...(status.digest === undefined ? {} : { digest: status.digest }),
             ...(status.scopeDigest === undefined ? {} : { scopeDigest: status.scopeDigest }),
+            ...(status.conflictAt === undefined ? {} : { conflictAt: status.conflictAt }),
         });
     };
     /**
@@ -5764,6 +6180,9 @@ export function apply(ctx, config = {}, observers) {
             // is the unit digest and its coverage carries the identity instead.
             ...(record.scope === 'task' || record.digest === '' ? {} : { digest: record.digest }),
             ...(record.scopeDigest === undefined ? {} : { scopeDigest: record.scopeDigest }),
+            ...(record.resolutionRevision === undefined
+                ? {}
+                : { conflictAt: record.resolutionRevision.conflictAt }),
             ...(record.failureClass === undefined ? {} : { failureClass: record.failureClass }),
             // The published record's own time keeps memory and disk on one order.
             settledAt: record.settledAt !== undefined && Number.isFinite(Date.parse(record.settledAt))
@@ -5912,6 +6331,7 @@ export function apply(ctx, config = {}, observers) {
         const aborted = () => signal?.aborted === true;
         if (aborted())
             return;
+        const requestedAt = journal.time();
         const scanKey = `${workspace}\u0000${sessionId}`;
         if (adoptionScannedSessions.has(scanKey))
             return;
@@ -6021,6 +6441,7 @@ export function apply(ctx, config = {}, observers) {
                     step,
                     context: run.context,
                     explicit,
+                    requestedAt,
                     ...(signal === undefined ? {} : { signal }),
                     cancelled: () => signal?.aborted === true,
                     targetId: run.id,
@@ -6237,6 +6658,9 @@ export function apply(ctx, config = {}, observers) {
                         if (settled?.verdict === 'PASS')
                             continue;
                         const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs).catch(() => undefined);
+                        const conflictAt = integration
+                            ? await currentConflictAt(workspace, change).catch(() => undefined)
+                            : undefined;
                         recordDueReview(workspace, {
                             session,
                             change,
@@ -6244,6 +6668,7 @@ export function apply(ctx, config = {}, observers) {
                             unit: integration ? 'integration' : 'spec',
                             title: definition.name,
                             ...(digest === undefined ? {} : { digest }),
+                            ...(conflictAt === undefined ? {} : { conflictAt }),
                             command: reviewStartCommand(change, definition.id),
                         }, false);
                     }
@@ -6284,6 +6709,7 @@ export function apply(ctx, config = {}, observers) {
             previewFor: (runId) => reviewScheduler.previewFor(runId),
             digestFor: (runId) => reviewScheduler.digestFor(runId),
             scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
+            conflictAtFor: (runId) => reviewScheduler.conflictAtFor(runId),
             now: journal.time(),
             ...(options.includeExpired === true ? { includeExpired: true } : {}),
         });
@@ -6294,7 +6720,16 @@ export function apply(ctx, config = {}, observers) {
         return { live, settled };
     };
     /** The one shared integration-readiness decision for the current live facts. */
-    const integrationReadinessOf = async (workspace, change) => {
+    const integrationReadinessOf = async (workspace, change, branch) => {
+        const handoff = await readLaneHandoff(workspace, change);
+        if (!handoff.ok) {
+            return {
+                ready: false,
+                state: 'unverifiable',
+                detail: handoff.reason,
+                remedy: 'repair the persisted lane handoff and retry',
+            };
+        }
         const { live, settled } = await reviewFeedFacts(workspace);
         // Only the newest settlement of one unit decides its current outcome: an
         // earlier FINDINGS is history once a later PASS covers the same unit.
@@ -6306,7 +6741,17 @@ export function apply(ctx, config = {}, observers) {
                 newest.set(key, entry);
             }
         }
-        return evaluateIntegrationReadiness({ workspace, change, live, settled: [...newest.values()] });
+        const reconciled = await reconcileConflictObligation({ workspace, change }).catch(() => undefined);
+        void reconciled;
+        return evaluateIntegrationReadiness({
+            workspace,
+            change,
+            ...(branch === undefined ? {} : { branch }),
+            lanes: handoff.deliveries,
+            live,
+            settled: [...newest.values()],
+            runGit: defaultGit,
+        });
     };
     async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup, options = {}) {
         await loadDefinitions(workspace);
@@ -6579,7 +7024,13 @@ export function apply(ctx, config = {}, observers) {
                             settlingRunId: reviewRun.id,
                             ...(recordedRoundDigest === undefined ? {} : { roundDigest: recordedRoundDigest }),
                         }
-                        : { digests: wholeDigests, scopeDigests: wholeScopeDigests }),
+                        : {
+                            digests: wholeDigests,
+                            scopeDigests: wholeScopeDigests,
+                            ...(spec.phase === 'integration'
+                                ? await currentConflictAt(workspace, change).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })
+                                : {}),
+                        }),
                     ...(sectionValue === undefined
                         ? {}
                         : { covered: sectionValue.covered.map((entry) => entry.id) }),
@@ -6903,6 +7354,34 @@ export function apply(ctx, config = {}, observers) {
                     let fallbackCategory;
                     const prepareInputs = async (signature) => {
                         fallbackCategory = undefined;
+                        let integrationEvidence = {};
+                        if (bindsWorktree && spec.phase === 'integration') {
+                            const unmerged = await unmergedPaths(workspace, defaultGit, AbortSignal.timeout(reviewTimeoutMs()));
+                            if (unmerged === undefined) {
+                                throw new InputMutationError('the Git index state of the change worktree cannot be read; repair the repository and retry');
+                            }
+                            if (unmerged.length > 0) {
+                                throw new InputMutationError(`the Git index has unresolved entries (${unmerged.slice(0, 5).join(', ')}); complete or abort the merge before the integration review`);
+                            }
+                            const merge = await readMergeState(workspace, change);
+                            if (!merge.ok) {
+                                throw new InputMutationError(`the merge state cannot be read: ${merge.reason}`);
+                            }
+                            const reviewedHead = await resolveCommit(workspace, 'HEAD', defaultGit, AbortSignal.timeout(reviewTimeoutMs()));
+                            if (reviewedHead === undefined) {
+                                throw new InputMutationError('the change branch head cannot be read');
+                            }
+                            const state = merge.state;
+                            const conflict = state?.state === 'review-required' ? state.conflictAt : undefined;
+                            integrationEvidence = {
+                                reviewedHead,
+                                ...(state?.baseRef === undefined ? {} : { baseRef: state.baseRef }),
+                                ...(state?.baseHead === undefined ? {} : { baseHead: state.baseHead }),
+                                ...(conflict === undefined
+                                    ? {}
+                                    : { resolutionRevision: { head: reviewedHead, conflictAt: conflict } }),
+                            };
+                        }
                         // The change's plan headings declare the code paths the change owns;
                         // the scoped digest binds only those, so an unrelated commit does not
                         // make a settled unit due again. A plan with no owned paths keeps the
@@ -6957,6 +7436,7 @@ export function apply(ctx, config = {}, observers) {
                                         reviewCwd: snapshot.worktree,
                                         threadSequence: snapshot.threadSequence,
                                         ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                        ...integrationEvidence,
                                     },
                                     digest: reviewDigest({
                                         scope: spec.scope,
@@ -7005,6 +7485,7 @@ export function apply(ctx, config = {}, observers) {
                                     liveCwd: liveAttemptCwd,
                                     ...(await reviewThreadBaselineOption()),
                                     ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                    ...integrationEvidence,
                                 },
                                 digest: reviewDigest({
                                     scope: spec.scope,
@@ -7364,7 +7845,29 @@ export function apply(ctx, config = {}, observers) {
                 step.evidence.exitCode !== 0);
         });
         if (result.run !== run && (!aborted() || confirmedDispatchFailure)) {
-            const stampedResult = stampReviewCompletion(result.run, definition, journal.time());
+            const coverageStep = coverageStepOf(definition);
+            const reviewStep = definition.steps.find((step) => step.executor === 'review');
+            const coverageRun = result.run.steps.find((step) => step.id === coverageStep?.id);
+            if (coverageStep !== undefined &&
+                reviewStep !== undefined &&
+                coverageRun?.state === 'done' &&
+                coverageRun.evidence?.kind === 'check' &&
+                coverageRun.evidence.callId === 'task-review-coverage') {
+                const coverageAt = journal.time();
+                const pendingAfter = definition.steps.some((step) => result.run.steps.find((entry) => entry.id === step.id)?.state !== 'done');
+                let first = stampReviewPhase(result.run, reviewStep.id, { coverageAt });
+                first = setRunStatus(first, 'running', coverageAt);
+                const firstPersisted = await persistRun(workspace, first, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);
+                if (firstPersisted.status === 'interrupted' || firstPersisted.status === 'cancelled') {
+                    return firstPersisted;
+                }
+                const settledAt = journal.time();
+                let finalRun = stampReviewPhase(firstPersisted, reviewStep.id, { settledAt });
+                if (!pendingAfter)
+                    finalRun = setRunStatus(finalRun, 'completed', settledAt);
+                return await persistRun(workspace, finalRun, auth, generation, sessionGenerationAtStart, firstPersisted.updatedAt, confirmedDispatchFailure ? undefined : aborted);
+            }
+            const stampedResult = stampReviewSettlement(result.run, definition, journal.time());
             return await persistRun(workspace, stampedResult, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);
         }
         return result.run;
@@ -7384,13 +7887,22 @@ export function apply(ctx, config = {}, observers) {
         reserveStart(workspace);
         try {
             const reviewStep = definition.steps.find((step) => step.executor === 'review');
-            const capturedReviewKey = reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, context);
+            let startContext = context;
+            if (reviewStep?.review?.phase === 'integration' &&
+                typeof context.name === 'string' &&
+                CHANGE_NAME.test(context.name)) {
+                const conflictAt = await currentConflictAt(workspace, context.name).catch(() => undefined);
+                if (conflictAt !== undefined) {
+                    startContext = { ...context, resolutionConflict: { ...conflictAt } };
+                }
+            }
+            const capturedReviewKey = reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, startContext);
             const run = createRun({
                 definition: { id: definition.id, name: definition.name, version: definition.version },
                 trigger: definition.trigger.kind,
                 session: sessionId,
                 workspace,
-                context,
+                context: startContext,
                 steps: definition.steps.map((step) => step.id),
                 now: journal.time(),
                 ...(dedupeKey === undefined ? {} : { dedupeKey }),
@@ -7547,6 +8059,27 @@ export function apply(ctx, config = {}, observers) {
             // A whole-scope admission reuses a live run only when it is bound to the
             // digest the current inputs produce; an older-digest run is not coverage.
             const requestedDigest = await currentWholeScopeDigest(input.workspace, input.step, input.change, reviewTimeoutMs()).catch(() => undefined);
+            const enforceConflict = input.step.review?.phase === 'integration';
+            const requestedConflict = enforceConflict
+                ? await currentConflictAt(input.workspace, input.change).catch(() => undefined)
+                : undefined;
+            const conflictCovers = (run) => {
+                if (!enforceConflict)
+                    return true;
+                const raw = run.context.resolutionConflict;
+                const conflict = typeof raw === 'object' &&
+                    raw !== null &&
+                    !Array.isArray(raw) &&
+                    typeof raw.baseHead === 'string' &&
+                    typeof raw.branchHead === 'string'
+                    ? {
+                        baseHead: raw.baseHead,
+                        branchHead: raw.branchHead,
+                    }
+                    : undefined;
+                return (conflict?.baseHead === requestedConflict?.baseHead &&
+                    conflict?.branchHead === requestedConflict?.branchHead);
+            };
             const digestCovers = (run) => {
                 if (requestedDigest === undefined)
                     return true;
@@ -7556,7 +8089,7 @@ export function apply(ctx, config = {}, observers) {
                     ordinary === requestedDigest ||
                     scoped === requestedDigest);
             };
-            const complete = live.find((run) => sameUnit(run) && digestCovers(run));
+            const complete = live.find((run) => sameUnit(run) && digestCovers(run) && conflictCovers(run));
             return complete === undefined ? {} : { complete };
         }
         const wanted = [...input.ids];
@@ -7643,6 +8176,18 @@ export function apply(ctx, config = {}, observers) {
         }
         if (!reviewAdmissionAllows(activated, admittedExplicit, config.reviewAutostart)) {
             return { kind: 'skipped' };
+        }
+        if (input.step?.executor === 'review' &&
+            input.step.review?.phase === 'integration' &&
+            typeof input.context.name === 'string' &&
+            CHANGE_NAME.test(input.context.name)) {
+            const readiness = await integrationReadinessOf(input.workspace, input.context.name);
+            if (!readiness.ready) {
+                return {
+                    kind: 'refused',
+                    reason: `integration review for "${input.context.name}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+                };
+            }
         }
         const entryGeneration = sessionGeneration(input.sessionId);
         const stoppedNow = () => input.signal?.aborted === true ||
@@ -7828,13 +8373,24 @@ export function apply(ctx, config = {}, observers) {
         const reviewKey = reviewKeyOfContext(step, input.context);
         if (reviewKey === undefined)
             return createFresh(input.context);
+        const enforceConflict = step.review?.phase === 'integration';
+        const conflictAt = enforceConflict
+            ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+            : undefined;
         const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined;
         let runs;
-        try {
-            runs = await listAuthenticatedRuns(input.workspace, input.auth);
+        if (input.runs !== undefined) {
+            // The caller proved this listing at the store revision under admission;
+            // candidate selection and live coverage must use that same snapshot.
+            runs = [...input.runs];
         }
-        catch {
-            return createFresh(input.context);
+        else {
+            try {
+                runs = await listAuthenticatedRuns(input.workspace, input.auth);
+            }
+            catch {
+                return createFresh(input.context);
+            }
         }
         const publication = await publishedReviewState(input.workspace, input.definition, step, change, recordId);
         // A record that cannot be read now is not proof of an absent publisher:
@@ -7852,6 +8408,8 @@ export function apply(ctx, config = {}, observers) {
             reviewKey,
             ...(publishedRunId === undefined ? {} : { publishedRunId }),
             ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+            ...(enforceConflict ? { enforceConflict: true } : {}),
+            ...(conflictAt === undefined ? {} : { conflictAt }),
         });
         /** No candidate under admission: a live run created while we waited is the winner. */
         const createReviewed = async (context, ids) => {
@@ -8019,6 +8577,8 @@ export function apply(ctx, config = {}, observers) {
                 step,
                 reviewKey,
                 ...(stillPublished === undefined ? {} : { publishedRunId: stillPublished }),
+                ...(enforceConflict ? { enforceConflict: true } : {}),
+                ...(conflictAt === undefined ? {} : { conflictAt }),
             });
             if (!resumable)
                 return;
@@ -8093,6 +8653,9 @@ export function apply(ctx, config = {}, observers) {
                         step,
                         change,
                         settlingRunId: current.id,
+                        ...(step.review?.phase === 'integration'
+                            ? await currentConflictAt(input.workspace, change).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })
+                            : {}),
                         digests: async () => {
                             const specDigest = await currentSpecDigest(input.workspace, change);
                             if (specDigest === undefined)
@@ -8326,10 +8889,26 @@ export function apply(ctx, config = {}, observers) {
             return undefined;
         const { verdict: _verdict, verdicts: _verdicts, ...rest } = step.evidence;
         const check = await verifyEvidence({ ...rest, verdict: 'PASS' }, { workspace, values: { name: change }, runGit: defaultGit });
-        if (check.ok)
-            return undefined;
-        const state = check.failure.reason === 'missing-file' ? 'missing' : 'stale or invalid';
-        return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${check.failure.detail.slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`;
+        if (!check.ok) {
+            const state = check.failure.reason === 'missing-file' ? 'missing' : 'stale or invalid';
+            return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${check.failure.detail.slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`;
+        }
+        const merge = await readMergeState(workspace, change);
+        if (!merge.ok) {
+            return `the archive of "${change}" is refused: ${merge.reason}`;
+        }
+        if (merge.state?.state === 'review-required') {
+            await reconcileConflictObligation({ workspace, change }).catch(() => undefined);
+            const latest = await readMergeState(workspace, change);
+            if (!latest.ok || latest.state?.state === 'review-required') {
+                return `the archive of "${change}" is refused: the recorded merge conflict still has no current integration-review PASS covering its resolved revision; resolve the conflict and run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`;
+            }
+        }
+        const readiness = await integrationReadinessOf(workspace, change);
+        if (!readiness.ready) {
+            return `the archive of "${change}" is refused: ${readiness.detail}; ${readiness.remedy}`;
+        }
+        return undefined;
     };
     // Tools pre-execute: intake, archive, and the authorization write guard.
     listenEngine(() => ctx.on('tools/pre-execute', async (exec, next) => {
@@ -8341,6 +8920,7 @@ export function apply(ctx, config = {}, observers) {
             // receipt/change reads must invalidate this call's gate.
             const sessionId = String(agent.session.id);
             const sessionGenerationAtEntry = sessionGeneration(sessionId);
+            const eventRequestedAt = journal.time();
             // Capture the originating turn before any await: a later turn's
             // cancellation state must not decide this start. A reload clears the
             // maps, so a signal-less call binds the journaled open turn below.
@@ -8419,11 +8999,16 @@ export function apply(ctx, config = {}, observers) {
             let preparedRevision = runStoreRevision(workspace);
             const couldAct = definitions.some((definition) => evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched);
             if (couldAct) {
+                const revisionBefore = runStoreRevision(workspace);
                 preparedHistory =
                     trace === undefined
                         ? await prepareHistory()
                         : await trace.measure('history-verification', prepareHistory);
-                preparedRevision = runStoreRevision(workspace);
+                const revisionAfter = runStoreRevision(workspace);
+                // A read that crossed a store write cannot prove one revision.
+                preparedRevision = revisionAfter;
+                if (revisionBefore !== revisionAfter)
+                    preparedHistory = undefined;
             }
             if (cancelled()) {
                 // The turn stopped during preparation: no run is started for it, and
@@ -8444,8 +9029,12 @@ export function apply(ctx, config = {}, observers) {
                 if (runStoreRevision(workspace) === preparedRevision)
                     break;
                 releaseAdmission();
+                const revisionBefore = runStoreRevision(workspace);
                 preparedHistory = await prepareHistory();
-                preparedRevision = runStoreRevision(workspace);
+                const revisionAfter = runStoreRevision(workspace);
+                preparedRevision = revisionAfter;
+                if (revisionBefore !== revisionAfter)
+                    preparedHistory = undefined;
                 trace?.begin('shared-wait');
                 releaseAdmission = await acquireAdmission(workspace, {
                     session: sessionId,
@@ -8710,7 +9299,9 @@ export function apply(ctx, config = {}, observers) {
                                 activationStep: definition.steps[0],
                                 context,
                                 explicit: false,
+                                requestedAt: eventRequestedAt,
                                 cancelled,
+                                runs: (await knownRuns()).runs,
                                 ...(reviewStartPending !== undefined &&
                                     definition.steps.some((step) => step.executor === 'review')
                                     ? { deferred: reviewStartPending }
@@ -8866,6 +9457,34 @@ export function apply(ctx, config = {}, observers) {
                         return { kind: 'deny', reason: integrationRefusal };
                     }
                 }
+                const managedMerge = await managedMergeDecision(workspace, command);
+                if (managedMerge.kind === 'deny') {
+                    return { kind: 'deny', reason: managedMerge.reason };
+                }
+                if (managedMerge.kind === 'base-update' || managedMerge.kind === 'change-merge') {
+                    if (!inside) {
+                        return {
+                            kind: 'deny',
+                            reason: `the managed merge command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"`,
+                        };
+                    }
+                    if (workflowsMergeGateService === undefined) {
+                        return {
+                            kind: 'deny',
+                            reason: 'the managed merge gate service is unavailable; no merge was executed',
+                        };
+                    }
+                    if (managedMerge.kind === 'change-merge') {
+                        const authorized = await workflowsMergeGateService.authorize({
+                            workspace: managedMerge.changeWorkspace,
+                            change: managedMerge.change,
+                            branch: managedMerge.branch,
+                            base: managedMerge.base,
+                        });
+                        if (!authorized.ok)
+                            return { kind: 'deny', reason: authorized.reason };
+                    }
+                }
             }
             // The goal must not complete while an involved change's checked task
             // has no portable PASS; another session's change never decides this goal.
@@ -8898,6 +9517,109 @@ export function apply(ctx, config = {}, observers) {
                 kind: 'deny',
                 reason: `workflows: the pre-execute gate failed internally (${boundedError(error)}); the call was not run`,
             };
+        }
+    }));
+    // Managed merge execution: the around-dispatch wrapper performs only the exact
+    // pinned merge the pre-execute gate authorized; every other call passes through.
+    listenEngine(() => ctx.on('tools/execute', async (exec, next) => {
+        try {
+            const agent = exec.agent;
+            if (agent === undefined)
+                return await next();
+            const workspace = workspaceFor(services, agent.session);
+            if (workspace === undefined)
+                return await next();
+            const command = shellCommandOf(exec);
+            if (command === undefined)
+                return await next();
+            const declaredWorkdir = shellWorkdirOf(exec);
+            const workdir = declaredWorkdir === undefined
+                ? normalize(workspace)
+                : normalize(isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir));
+            const relWorkdir = relative(normalize(workspace), workdir);
+            const inside = relWorkdir === '' ||
+                (!isAbsolute(relWorkdir) &&
+                    relWorkdir !== '..' &&
+                    !relWorkdir.startsWith(`..${sep}`) &&
+                    !relWorkdir.startsWith('../') &&
+                    !relWorkdir.startsWith('..\\'));
+            const managed = await managedMergeDecision(workspace, command);
+            if (managed.kind === 'ignore' ||
+                managed.kind === 'lane-assembly' ||
+                managed.kind === 'deny') {
+                return await next();
+            }
+            if (!inside) {
+                return managedMergeFailure(`the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`);
+            }
+            if (workflowsMergeGateService === undefined) {
+                return managedMergeFailure('the managed merge gate service is unavailable; no merge was executed');
+            }
+            if (managed.kind === 'base-update') {
+                const branchHead = await resolveCommit(workspace, managed.branch, defaultGit);
+                const head = await resolveCommit(workspace, 'HEAD', defaultGit);
+                if (branchHead === undefined || head !== branchHead) {
+                    return managedMergeFailure(`the checkout is not at the change branch "${managed.branch}"; the managed base update runs nothing`);
+                }
+                const result = await workflowsMergeGateService.baseUpdate({
+                    workspace,
+                    change: managed.change,
+                    branch: managed.branch,
+                    base: managed.base,
+                    signal: exec.signal,
+                });
+                if (!result.ok) {
+                    return managedMergeFailure(`the managed base update is refused: ${result.reason}`);
+                }
+                const text = result.transition === 'no-op'
+                    ? `managed base update: no-op at ${result.head}`
+                    : `managed base update: merged at ${result.head}`;
+                return {
+                    isError: false,
+                    value: { text },
+                    content: [{ type: 'text', text }],
+                };
+            }
+            const pinnedBranch = await resolveCommit(workspace, managed.branch, defaultGit);
+            const pinnedBase = await resolveCommit(workdir, managed.base, defaultGit);
+            if (pinnedBranch === undefined || pinnedBase === undefined) {
+                return managedMergeFailure('the source branch or target base cannot be resolved; the managed merge runs nothing');
+            }
+            const currentBase = await resolveCommit(workdir, 'HEAD', defaultGit);
+            if (currentBase !== pinnedBase) {
+                return managedMergeFailure('the target checkout head does not match the checked base pair; recheck the live pair and retry');
+            }
+            const authorized = await workflowsMergeGateService.authorize({
+                workspace: managed.changeWorkspace,
+                change: managed.change,
+                branch: managed.branch,
+                base: managed.base,
+            });
+            if (!authorized.ok)
+                return managedMergeFailure(authorized.reason);
+            const [finalBranch, finalBase] = await Promise.all([
+                resolveCommit(workspace, managed.branch, defaultGit),
+                resolveCommit(workdir, managed.base, defaultGit),
+            ]);
+            if (finalBranch !== pinnedBranch || finalBase !== pinnedBase) {
+                return managedMergeFailure('the branch or base moved during authorization; recheck the live pair and retry');
+            }
+            try {
+                await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal);
+            }
+            catch (error) {
+                return managedMergeFailure(`the managed merge failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit);
+            const text = `managed merge: ${managed.branch} (${pinnedBranch}) into ${managed.base} at ${mergedHead ?? 'unknown'}`;
+            return {
+                isError: false,
+                value: { text },
+                content: [{ type: 'text', text }],
+            };
+        }
+        catch (error) {
+            return managedMergeFailure(`workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`);
         }
     }));
     // The lane write-root guard: a tagged write lane must name its own sibling
@@ -9259,6 +9981,7 @@ export function apply(ctx, config = {}, observers) {
             // Capture the session lifecycle before any await: a disposal and
             // recreation during the queue/auth/store waits must abandon this close.
             const sessionGenerationAtEntry = sessionGeneration(String(payload.agent.session.id));
+            const turnRequestedAt = journal.time();
             const workspace = workspaceFor(services, payload.agent.session);
             if (workspace === undefined)
                 return;
@@ -10077,10 +10800,12 @@ export function apply(ctx, config = {}, observers) {
                                 if (settled?.verdict === 'PASS')
                                     continue;
                                 const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs()).catch(() => undefined);
+                                const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined);
                                 completionDue.push({
                                     change,
                                     definition,
                                     ...(digest === undefined ? {} : { digest }),
+                                    ...(conflictAt === undefined ? {} : { conflictAt }),
                                 });
                             }
                         }
@@ -10096,6 +10821,7 @@ export function apply(ctx, config = {}, observers) {
                                 unit: 'integration',
                                 title: row.definition.name,
                                 ...(row.digest === undefined ? {} : { digest: row.digest }),
+                                ...(row.conflictAt === undefined ? {} : { conflictAt: row.conflictAt }),
                                 command: reviewStartCommand(row.change, row.definition.id),
                             });
                         }
@@ -10287,6 +11013,12 @@ export function apply(ctx, config = {}, observers) {
                                     reviewKey: key,
                                     ...(publishedRunId === undefined ? {} : { publishedRunId }),
                                     targetId: explicit.id,
+                                    ...(reviewStep.review?.phase === 'integration'
+                                        ? {
+                                            enforceConflict: true,
+                                            ...(await currentConflictAt(workspace, change).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })),
+                                        }
+                                        : {}),
                                 });
                                 if (matched === undefined)
                                     continue;
@@ -10299,6 +11031,7 @@ export function apply(ctx, config = {}, observers) {
                                     step: reviewStep,
                                     context: explicit.context,
                                     explicit: true,
+                                    requestedAt: turnRequestedAt,
                                     targetId: explicit.id,
                                     signal: stopSignal,
                                     create: createRunFor(definition),
@@ -10380,6 +11113,7 @@ export function apply(ctx, config = {}, observers) {
                                         step: taskReviewStep,
                                         context,
                                         explicit: false,
+                                        requestedAt: turnRequestedAt,
                                         signal: stopSignal,
                                         create: createRunFor(taskReview),
                                     });
@@ -10412,6 +11146,7 @@ export function apply(ctx, config = {}, observers) {
                                                 step: taskReviewStep,
                                                 context: { name: change, taskId: task.id },
                                                 explicit: false,
+                                                requestedAt: turnRequestedAt,
                                                 signal: stopSignal,
                                                 create: createRunFor(taskReview),
                                             });
@@ -10701,6 +11436,9 @@ export function apply(ctx, config = {}, observers) {
                     typeof current.context.name === 'string') {
                     const dueChange = current.context.name;
                     const scopeDigest = await currentWholeScopeDigest(workspace, reviewStep, dueChange, reviewTimeoutMs()).catch(() => undefined);
+                    const conflictAt = reviewStep.review?.phase === 'integration'
+                        ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
+                        : undefined;
                     recordDueReview(workspace, {
                         session: current.session,
                         change: dueChange,
@@ -10710,6 +11448,7 @@ export function apply(ctx, config = {}, observers) {
                         title: definitions.find((entry) => entry.id === retryReviewDefinitionId(definition))
                             ?.name ?? definition.name,
                         ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
+                        ...(conflictAt === undefined ? {} : { conflictAt }),
                         command: reviewStartCommand(dueChange, retryReviewDefinitionId(definition)),
                     });
                 }
@@ -10858,9 +11597,19 @@ export function apply(ctx, config = {}, observers) {
                                 (liveDigest === undefined && liveScopeDigest === undefined) ||
                                 liveDigest === currentDigest ||
                                 liveScopeDigest === currentDigest);
+                        const requiredConflict = settledStep.review?.phase === 'integration'
+                            ? await currentConflictAt(workspace, name).catch(() => undefined)
+                            : undefined;
+                        const liveCoversConflict = settledStep.review?.phase !== 'integration' || liveUnit === undefined
+                            ? true
+                            : (() => {
+                                const conflict = reviewConflictOfRun(liveUnit);
+                                return (conflict?.baseHead === requiredConflict?.baseHead &&
+                                    conflict?.branchHead === requiredConflict?.branchHead);
+                            })();
                         // An explicit retry preparing its snapshot is a live admission
                         // even before the scheduler holds it: the close waits, not refuses.
-                        if (liveCoversDigest ||
+                        if ((liveCoversDigest && liveCoversConflict) ||
                             startingReviewUnitId(workspace, definition, settledStep, name, definitions) !==
                                 undefined) {
                             continue;
@@ -11184,6 +11933,18 @@ export function apply(ctx, config = {}, observers) {
             },
             // The observational status read: no recovery, no advancement, no write.
             readRunForStatus: async (runId) => readAuthenticatedRun(workspace, runId, auth),
+            integrationState: async (run) => {
+                if (run.definition.id !== 'integration-review')
+                    return undefined;
+                const change = typeof run.context.name === 'string' ? run.context.name : undefined;
+                if (change === undefined || !CHANGE_NAME.test(change))
+                    return undefined;
+                const merge = await readMergeState(workspace, change).catch(() => undefined);
+                if (merge?.ok === true && merge.state?.state === 'review-required') {
+                    return 'review-required';
+                }
+                return 'ready';
+            },
             dueReviewStarts: async () => {
                 const sessionId = String(agent.session.id);
                 // The feed read seeds this session's due rows from its persisted
@@ -11196,6 +11957,11 @@ export function apply(ctx, config = {}, observers) {
                     // be reported, never to start a second reviewer.
                     if (uncoveredDueReviews([row], [], feed.settled).length === 0)
                         continue;
+                    if (row.unit === 'integration') {
+                        const readiness = await integrationReadinessOf(workspace, row.change);
+                        if (!readiness.ready)
+                            continue;
+                    }
                     let selector = {};
                     if (row.unit === 'tasks') {
                         const key = row.unitKey ?? '';
@@ -11317,8 +12083,19 @@ export function apply(ctx, config = {}, observers) {
                         ...(entrySignal === undefined ? {} : { signal: entrySignal }),
                     };
                 if (reviewStep !== undefined) {
-                    preparedHistory = await listAuthenticatedRuns(workspace, auth);
-                    preparedRevision = runStoreRevision(workspace);
+                    let observedRevision = runStoreRevision(workspace);
+                    let pinned;
+                    for (let attempt = 0; attempt < 3; attempt += 1) {
+                        const revisionBefore = observedRevision;
+                        const list = await listAuthenticatedRuns(workspace, auth);
+                        observedRevision = runStoreRevision(workspace);
+                        if (revisionBefore === observedRevision) {
+                            pinned = list;
+                            break;
+                        }
+                    }
+                    preparedHistory = pinned;
+                    preparedRevision = observedRevision;
                     if (cancelled())
                         throw stoppedReview();
                 }
@@ -11329,11 +12106,24 @@ export function apply(ctx, config = {}, observers) {
                     throw stoppedReview();
                 }
                 for (let attempt = 0; attempt < 2 && reviewStep !== undefined; attempt += 1) {
-                    if (runStoreRevision(workspace) === preparedRevision)
+                    if (runStoreRevision(workspace) === preparedRevision &&
+                        (preparedHistory !== undefined || attempt > 0)) {
                         break;
+                    }
                     release();
-                    preparedHistory = await listAuthenticatedRuns(workspace, auth);
-                    preparedRevision = runStoreRevision(workspace);
+                    let observedRevision = runStoreRevision(workspace);
+                    let pinned;
+                    for (let readAttempt = 0; readAttempt < 3; readAttempt += 1) {
+                        const revisionBefore = observedRevision;
+                        const list = await listAuthenticatedRuns(workspace, auth);
+                        observedRevision = runStoreRevision(workspace);
+                        if (revisionBefore === observedRevision) {
+                            pinned = list;
+                            break;
+                        }
+                    }
+                    preparedHistory = pinned;
+                    preparedRevision = observedRevision;
                     if (cancelled())
                         throw stoppedReview();
                     release = await acquireAdmission(workspace, reviewWait);
@@ -11342,7 +12132,9 @@ export function apply(ctx, config = {}, observers) {
                         throw stoppedReview();
                     }
                 }
-                if (reviewStep !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+                if (reviewStep !== undefined &&
+                    preparedHistory !== undefined &&
+                    runStoreRevision(workspace) !== preparedRevision) {
                     // The store kept moving: read under the hold rather than decide coverage
                     // from a listing another writer already superseded.
                     preparedHistory = undefined;
@@ -11817,9 +12609,22 @@ export function apply(ctx, config = {}, observers) {
                             const runs = await listAuthenticatedRuns(workspace, auth);
                             const open = runs.filter((run) => run.status === 'running' || run.status === 'blocked');
                             const units = await reviewUnitLines(workspace, runs, definitions, String(invocation.agent.session.id));
+                            const integrationLines = [];
+                            if (definitions.some((entry) => entry.id === 'integration-review')) {
+                                const statusService = ctx.get('workflowsReviewStatus');
+                                for (const name of [...(await activeChangeNames(workspace))].sort()) {
+                                    if (statusService === undefined)
+                                        break;
+                                    const status = await statusService.integrationStatus(workspace, name);
+                                    integrationLines.push(`- ${name}: ${status.state}${status.readiness.ready ? '' : ` (${status.readiness.state}: ${status.readiness.detail})`}`);
+                                }
+                            }
                             return [
                                 `definitions: ${String(definitions.length)}; open runs: ${String(open.length)}; receipts: ${String((await listReceipts(workspace, auth)).length)}`,
                                 ...(units.length === 0 ? [] : ['review units:', ...units]),
+                                ...(integrationLines.length === 0
+                                    ? []
+                                    : ['integration merge state:', ...integrationLines]),
                             ].join('\n');
                         },
                     };

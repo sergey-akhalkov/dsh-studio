@@ -22,6 +22,7 @@ import {
   windowBounds,
 } from './performance-evidence.js'
 import {
+  collapseWhitespace,
   performanceDraftLabelsConflict,
   publicationBodyDigest,
   publicationMetadataDigest,
@@ -257,6 +258,22 @@ function isValidIntent(value: unknown): value is FrozenPublicationIntent {
   const metadataDigest = value.metadataDigest
   if (typeof title !== 'string' || !title.startsWith(expectedPrefix)) return false
   if (title !== title.trim()) return false
+  const rest = title.slice(expectedPrefix.length)
+  const separator = rest.indexOf(' - ')
+  if (separator <= 0) return false
+  const titleComponent = rest.slice(0, separator)
+  const titleMechanism = rest.slice(separator + 3)
+  if (
+    titleComponent === '' ||
+    titleMechanism === '' ||
+    titleComponent !== collapseWhitespace(titleComponent) ||
+    titleMechanism !== collapseWhitespace(titleMechanism) ||
+    rest.indexOf(' - ', separator + 3) !== -1 ||
+    !/[a-z]/iu.test(titleComponent) ||
+    !/[a-z]/iu.test(titleMechanism)
+  ) {
+    return false
+  }
   if (occurrence !== performanceWindowKey(window.instant)) return false
   if (typeof fingerprint !== 'string' || !/^[0-9a-f]{16}$/u.test(fingerprint)) return false
   if (fingerprint !== fingerprintOf(PERFORMANCE_JOB, title)) return false

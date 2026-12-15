@@ -78,10 +78,14 @@ run each planned action once.
    receipt does not match the current
    whole-spec `PASS`, the monitor re-presents the plan B head; the owner approves it, `approve` signs
    the B receipt, and the archive resumes.
-2. After H1 is recorded, `action: "review"` returns the explicit `workflows` start for
-   `integration-review` on the final branch. Check out `automation/impl/<name>` under the checkout lock,
-   run that start, and wait for a current integration `PASS`; the monitor keeps refusing the archive
-   until it exists. Then `archive-prepare` checks H1 against the presented head, the live GitHub
+2. After H1 is recorded, the monitor consults the shared workflows readiness and merge state. It
+   returns the explicit `workflows` start for `integration-review` only when the change is eligible
+   (all tasks checked with committed approvals, task reviews settled, whole-spec PASS current,
+   dispatched lanes merged, no conflict obligation) and no current PASS covers it; otherwise it waits
+   and names the outstanding remedy, starting no premature review. When the readiness service is
+   unavailable it waits instead of guessing. Run that start in the change worktree (resolve the
+   dedicated implementation worktree from the git worktree mapping) and wait for a current integration
+   `PASS`; the monitor keeps refusing the archive until it exists. Then `archive-prepare` checks H1 against the presented head, the live GitHub
    pull-request head, and the live `APPROVED` owner review on H1, plus the local branch head and the
    archive-time receipt digest. The agent session then runs the standard shell
    `openspec archive <name> --yes`; the workflows gate enforces the current integration `PASS`, all
@@ -96,24 +100,39 @@ run each planned action once.
    second approval. If the H1 approval is revoked or superseded before merge, the merge is cancelled.
    After a confirmed merge it confirms the target plan and adds/removes the owner stage labels on
    every covered issue. Repository protection that would dismiss H1 is reported, never bypassed.
-4. A remark after the archive commit but before the merge: `action: "unarchive"` restores the change
+4. A remark after the archive commit but before the merge, or a post-archive conflict or implementation
+   edit that requires renewed review, makes `action: "unarchive"` restore the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
-   applies to nothing. A remark the owner approved afterwards still restores first: the order is the
+   applies to nothing and a fresh integration `PASS` is required before a new archive. Restoration
+   reverses only the archive commit's own spec sync, preserves intervening base changes and the
+   durable conflict evidence, and needs applicable new approvals, checks, archive, and approval of
+   the resulting head. A remark the owner approved afterwards still restores first: the order is the
    restore, the re-run reviews, and a new approval cycle.
 
 ## Remarks, conflicts, and escalation
 
 - A remark updates the branch under the checkout lock: checkout the pull-request branch, **fetch the
-  live base**, and merge it into the branch with a merge commit, then push an ordinary update. Re-run
-  the affected validation and reviews; the new head is presented for a new approval. Never amend or
-  force-push. When the update answers a remark, apply the change the remark asks for on the branch,
-  commit and push it, and re-run the checks and reviews; a returned `fixRequired` names the remark
-  content and is never ignored. An update that changes no head pushes nothing and re-runs nothing.
-- A conflicting branch takes the same base merge. If the merge conflicts, abort it, leave the branch
-  unchanged, and escalate instead of forcing anything. An archived branch that gains a new head records
-  it as the head awaiting the owner's approval beside the immutable archive commit, and then needs its
-  own approval. A later unarchive reverses only the archive commit's spec sync, never the base merge's
-  changes.
+  live base**, and call `workflowsMergeGate.baseUpdate` for the exact workspace, change, branch, and
+  base; it is the verified transition that records any conflict and aborts a failed attempt without
+  moving the branch, then push an ordinary update. A clean update or no-op preserves the integration
+  `PASS` and returns no integration re-review; a changed head still needs any applicable owner
+  approval and green checks, and a remark that changes implementation invalidates the review
+  evidence. Never amend or force-push. When the update answers a remark, apply the change the remark
+  asks for on the branch, commit and push it, and re-run the checks and reviews; a returned
+  `fixRequired` names the remark content and is never ignored. An update that changes no head pushes
+  nothing and re-runs nothing.
+- A conflicting branch takes the same service update. The service persists `review-required` with
+  the attempted heads before aborting; the branch head is preserved, nothing is pushed, and the
+  obligation survives restart and clean retries. Escalate instead of forcing anything; after a
+  resolved branch update, resume the ordinary push flow and require a fresh integration `PASS`
+  covering the recorded resolution even when the content digest is unchanged. An archived branch that
+  gains a clean verified successor records it beside the immutable archive commit and needs its own
+  approval; a later unarchive reverses only the archive commit's spec sync, never the base merge's
+  changes or conflict evidence.
+- Immediately before `gh pr merge` for an implementation pull request, re-read the live PR source and
+  base heads and call `workflowsMergeGate.authorize` with the exact change workspace, change, branch,
+  and base (and retain `--match-head-commit`). A denial, unavailable service, or moved head issues zero
+  merge calls. Proposal and release pull-request behavior is unchanged.
 - Escalate a stall (no owner activity inside the configured window) or a repeated check failure once
   per pull request. A second scan reports the same condition without a second escalation.
 

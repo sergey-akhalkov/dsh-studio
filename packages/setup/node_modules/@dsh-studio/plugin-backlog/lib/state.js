@@ -640,7 +640,7 @@ export async function verifyCheckoutLock(request) {
         return { owned: true, lock };
     }
     const head = await readCheckoutHead({
-        root: request.root,
+        root: request.checkout ?? request.root,
         git: request.git,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
     });

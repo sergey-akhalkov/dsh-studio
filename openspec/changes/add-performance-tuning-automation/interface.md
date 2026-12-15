@@ -149,6 +149,29 @@ work (issues and active changes).
 A recurrence comment carries the previous and current metrics, the delta, and the affected-task change,
 in the same section order.
 
+## Round-four/five interface additions
+
+- `performance_evidence` input adds optional `confirmations: InvestigationConfirmation[]`, keyed by measured
+  `candidateId`; fields `baseline`, `baselineSamples`, `claim`, `ownerWaits`, `taskGraphs`, `factors`,
+  `verification`, `coverage`, `tasks`, `interval`, `acceptance`, `resources`, `gap`. Evidence factors and
+  observations are merged before `candidateOf`; unknown ids produce a private missing diagnostic. Optional
+  `D8` gap confirmation requires explicit `blockedDecision`, `missingMeasurement`, non-blank
+  `checkedSources`/`acceptance`; exposure is derived from measured duration sum. Shared export
+  `SUBSTANTIVE_GAP_MS = 300000` is the single floor for raw and ready gaps.
+- `performance_evidence` evidence sources: review records resolve runs by runId; Vitest reports expose
+  optional `sessionId`/`dshSessionId`/`session` and `runId`; session hierarchy errors mark workflow/review
+  sources unavailable with no observations, never silently unexcluded.
+- `performance_window` freeze: canonical title structure validation (letter-bearing component and mechanism,
+  no date-only parts, canonical spacing); label set equality for idempotent freeze, stored label order for
+  publication; each external publisher write rechecks owner/lease/caller session/logical runId through
+  `performancePublishGuard`/`performanceOperationGuard`. `PublishToolDeps`/`PublishInput` optionally accept
+  a deterministic `now` clock seam; `draftLabels` restores frozen labels.
+- Reconciliation/publication: full coverage from PRs/private/active changes precedes partial remainders and
+  remainders re-reconcile against existing issues/work; PR same-fingerprint criteria conflicts covered/none;
+  numeric/token boundaries; equal significant mechanism tokens; app login forms via `isAppLogin`; pending
+  create notes are retained per entry when app title matches without marker; publisher preserves pending
+  comments with incomplete author data.
+
 ## Checks
 
 - `openspec validate add-performance-tuning-automation --strict`

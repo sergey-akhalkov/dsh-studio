@@ -3991,6 +3991,26 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
   it('measures at least 20 durable completions from the final approval publication', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()
+    const taskA = taskIdOf('Task A')
+    const taskB = taskIdOf('Task B')
+    const changes = Array.from({ length: 20 }, (_, index) => `accept-${String(index)}`)
+    for (const change of changes) {
+      const dir = join(workspace, 'openspec', 'changes', change)
+      await mkdir(join(dir, 'specs', 'auth'), { recursive: true })
+      await mkdir(join(dir, 'reviews'), { recursive: true })
+      await writeFile(join(dir, 'proposal.md'), '# Proposal\n', 'utf8')
+      await writeFile(
+        join(dir, 'tasks.md'),
+        '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Task A\n- [x] 1.2 Task B\n',
+        'utf8',
+      )
+      await writeFile(join(dir, 'specs', 'auth', 'spec.md'), '# Spec\n', 'utf8')
+    }
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-qm', 'acceptance changes'], {
+      cwd: workspace,
+      stdio: 'ignore',
+    })
     const definition = completionDefinition()
     const unregister = registerTestDefinition({
       source: 'workflows-test',
@@ -4000,6 +4020,7 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
     try {
       const expected = new Set<string>()
       const settledAtById = new Map<string, number>()
+      const settledWaiters = new Map<string, (at: number) => void>()
       const observers = host.signals.observers
       apply(
         host.ctx as never,
@@ -4009,7 +4030,10 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
           runPersisted: (target: string, run: WorkflowRun) => {
             observers.runPersisted?.(target, run)
             if (run.status === 'completed' && expected.has(run.id) && !settledAtById.has(run.id)) {
-              settledAtById.set(run.id, Date.now())
+              const at = Date.now()
+              settledAtById.set(run.id, at)
+              settledWaiters.get(run.id)?.(at)
+              settledWaiters.delete(run.id)
             }
           },
         },
@@ -4021,55 +4045,96 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
           context: { agent: unknown; signal?: AbortSignal },
         ) => Promise<{ text?: string }>
       }
-      const started = await tool.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      const started = await Promise.all(
+        changes.map(async (change) => {
+          const result = await tool.execute(
+            { action: 'start', definitionId: definition.id, change, task: taskA },
+            { agent: host.agent, signal: new AbortController().signal },
+          )
+          const runId = /run (\S+) started/u.exec(result.text ?? '')?.[1]
+          if (runId === undefined) throw new Error(`the acceptance run for ${change} did not start`)
+          return { change, runId }
+        }),
       )
-      const realRunId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
-      if (realRunId === undefined) throw new Error('the acceptance run did not start')
-      // Nineteen additional eligible runs wait on the same final portable
-      // approval, giving at least 20 completion settlements in one Host.
-      const seededIds: string[] = []
-      for (let index = 0; index < 19; index += 1) {
-        const base = createRun({
-          definition: definition.id,
-          trigger: 'turn.stopping',
-          session: 'session-1',
-          workspace,
-          context: { name: 'auth', taskId: TASK_ID },
-          steps: ['review', 'complete-review'],
-          now: 1_000 + index,
-          id: `run-accept-${String(index)}`,
-        })
-        const seeded = settleStep(base, 'review', 'done', {
-          at: 1_100 + index,
-          evidence: { kind: 'check', callId: 'task-review-intermediate', at: 1_100 + index },
-        })
-        await writeRun(workspace, seeded, auth)
-        seededIds.push(base.id)
+      for (const { runId } of started) {
+        expected.add(runId)
       }
-      expected.add(realRunId)
-      for (const id of seededIds) expected.add(id)
-      const startedAt = Date.now()
-      const settlement = host.signals.waitForRun(
-        (event) => event.run.status === 'completed' && expected.has(event.run.id),
+      await host.waitForActivation(changes.length)
+      const reviewSettled = host.signals.waitForRun(
+        (event) =>
+          expected.has(event.run.id) &&
+          event.run.steps.find((step) => step.id === 'review')?.state === 'done' &&
+          event.run.steps.find((step) => step.id === 'complete-review')?.state === 'open',
         expected.size,
       )
-      // Every eligible coverage step must settle; a missing settlement fails
-      // the bounded wait instead of passing a partial distribution.
-      host.releases[0]?.()
-      await settlement
-      for (const id of expected) {
-        const run = await readAuthenticatedRun(workspace, id, auth)
+      for (const release of host.releases) release()
+      await reviewSettled
+      // Every run has a genuinely accepted reviewer PASS and awaits the final
+      // approval supplied externally below.
+      const approvalByChange = new Map<string, Record<string, unknown>>()
+      for (const { change } of started) {
+        const raw = await readFile(
+          join(workspace, 'openspec', 'changes', change, 'reviews', `${taskA}.json`),
+          'utf8',
+        )
+        const approval = JSON.parse(raw) as Record<string, unknown>
+        expect(approval.verdict).toBe('PASS')
+        expect(approval.taskId).toBe(taskA)
+        approvalByChange.set(change, approval)
+      }
+      const samples: number[] = []
+      for (const [index, { change, runId }] of started.entries()) {
+        const template = approvalByChange.get(change)
+        if (template === undefined) throw new Error(`the approval for ${change} is missing`)
+        const finalApproval = {
+          ...template,
+          taskId: taskB,
+          time: new Date(Date.UTC(2026, 11, 14, 12, 0, index)).toISOString(),
+        }
+        const finalPath = join(workspace, 'openspec', 'changes', change, 'reviews', `${taskB}.json`)
+        const temporary = `${finalPath}.${String(index)}.tmp`
+        await writeFile(temporary, `${JSON.stringify(finalApproval, null, 2)}\n`, 'utf8')
+        await rename(temporary, finalPath)
+        // The publication boundary is the atomic rename; a controlled delay
+        // before verification must be included in the measured interval.
+        const publishedAt = Date.now()
+        const settled = new Promise<number>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            settledWaiters.delete(runId)
+            reject(new Error(`missing durable settlement for ${runId}`))
+          }, 10_000)
+          settledWaiters.set(runId, (at) => {
+            clearTimeout(timer)
+            resolve(at)
+          })
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        for (const trigger of host.watchTriggers) trigger.changed()
+        const settledAt = await settled
+        samples.push(settledAt - publishedAt)
+      }
+      const modes: Record<string, number> = {}
+      const fallbackCategories: Record<string, number> = {}
+      for (const { change, runId } of started) {
+        const run = await readAuthenticatedRun(workspace, runId, auth)
         expect(run?.status).toBe('completed')
+        expect(run?.session).toBe('session-1')
+        expect(run?.context.name).toBe(change)
         expect(run?.steps.find((step) => step.id === 'complete-review')?.state).toBe('done')
+        const review = run?.steps.find((step) => step.id === 'review')
+        const mode = review?.reviewMode ?? 'unknown'
+        modes[mode] = (modes[mode] ?? 0) + 1
+        if (review?.fallbackReason !== undefined) {
+          fallbackCategories[review.fallbackReason] =
+            (fallbackCategories[review.fallbackReason] ?? 0) + 1
+        }
+        expect(review?.phases?.coverageAt).toBeTypeOf('number')
+        expect(review?.phases?.settledAt).toBeTypeOf('number')
+        expect(review?.phases?.settledAt).toBeGreaterThanOrEqual(review?.phases?.coverageAt ?? 0)
       }
       expect(expected.size).toBeGreaterThanOrEqual(20)
-      const samples = [...expected].map((id) => {
-        const at = settledAtById.get(id)
-        if (at === undefined) throw new Error(`missing durable settlement for ${id}`)
-        return at - startedAt
-      })
+      expect(samples).toHaveLength(expected.size)
+      expect(samples.every((value) => value >= 0)).toBe(true)
       const ordered = [...samples].sort((left, right) => left - right)
       const p95 = ordered[Math.ceil(ordered.length * 0.95) - 1]!
       const median =
@@ -4077,7 +4142,6 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
           ? ordered[Math.floor(ordered.length / 2)]!
           : Math.round((ordered[ordered.length / 2 - 1]! + ordered[ordered.length / 2]!) / 2)
       expect(ordered).toHaveLength(20)
-      expect(samples.every((value) => value >= 0)).toBe(true)
       expect(p95).toBeLessThanOrEqual(5_000)
       console.info(
         `review-completion-acceptance ${JSON.stringify({
@@ -4086,12 +4150,254 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
           p95,
           max: ordered.at(-1),
           missing: expected.size - ordered.length,
+          modes,
+          fallbackCategories,
         })}`,
       )
-      expect(host.digests).toHaveLength(1)
+      expect(host.digests).toHaveLength(20)
     } finally {
       for (const release of host.releases) release()
       unregister()
     }
   }, 300_000)
+})
+
+describe('real review diagnostic paths and recovery completion', { timeout: 300_000 }, () => {
+  it('records snapshot mode before verdict and rejects a tampered live feed and status', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const started = await tool.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the diagnostic run did not start')
+      await host.waitForActivation(1)
+      const run = await readAuthenticatedRun(workspace, runId, auth)
+      const step = run?.steps.find((candidate) => candidate.id === 'review')
+      expect(step?.reviewMode).toBe('snapshot')
+      expect(step?.fallbackReason).toBeUndefined()
+      const route = host.routes.find((candidate) => candidate.path === LIVE_REVIEWS_ROUTE)
+      if (route === undefined) throw new Error('the live review route is missing')
+      const readFeed = async (): Promise<Record<string, unknown> | undefined> => {
+        const response = await route.fetch(
+          new Request(`http://localhost${LIVE_REVIEWS_ROUTE}?sessions=session-1`),
+        )
+        const body = (await response.json()) as {
+          readonly live: ReadonlyArray<Record<string, unknown>>
+        }
+        return body.live.find((entry) => entry.runId === runId)
+      }
+      const liveEntry = await readFeed()
+      expect(liveEntry?.reviewMode).toBe('snapshot')
+      expect(liveEntry?.durations).toBeTypeOf('object')
+      const status = await tool.execute(
+        { action: 'status', runId },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(status.text).toContain('mode snapshot')
+      expect(status.text).toContain(
+        `admission=${String(
+          (liveEntry?.durations as Record<string, number | string> | undefined)?.admission ??
+            'missing',
+        )}ms`,
+      )
+      const file = join(workspace, '.dsh', 'workflows', 'runs', `${runId}.json`)
+      const raw = await readFile(file, 'utf8')
+      const requestedAt = step?.phases?.requestedAt ?? 0
+      await writeFile(
+        file,
+        raw.replace(
+          `"requestedAt": ${String(requestedAt)}`,
+          `"requestedAt": ${String(requestedAt + 1)}`,
+        ),
+        'utf8',
+      )
+      const tamperedEntry = await readFeed()
+      expect(tamperedEntry).toBeDefined()
+      expect(tamperedEntry).not.toHaveProperty('reviewMode')
+      expect(tamperedEntry).not.toHaveProperty('durations')
+      await expect(
+        tool.execute(
+          { action: 'status', runId },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
+      ).rejects.toThrow(/not authenticated/u)
+      host.releases[0]?.()
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  })
+
+  it('records the forced live fallback category from a real start through settlement', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    await writeFile(join(workspace, 'conflict.txt'), 'base\n', 'utf8')
+    execFileSync('git', ['add', 'conflict.txt'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-qm', 'conflict base'], { cwd: workspace, stdio: 'ignore' })
+    const baseBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    execFileSync('git', ['checkout', '-qb', 'side'], { cwd: workspace, stdio: 'ignore' })
+    await writeFile(join(workspace, 'conflict.txt'), 'side\n', 'utf8')
+    execFileSync('git', ['commit', '-qam', 'side'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['checkout', '-q', baseBranch], { cwd: workspace, stdio: 'ignore' })
+    await writeFile(join(workspace, 'conflict.txt'), 'main\n', 'utf8')
+    execFileSync('git', ['commit', '-qam', 'main'], { cwd: workspace, stdio: 'ignore' })
+    try {
+      execFileSync('git', ['merge', 'side'], { cwd: workspace, stdio: 'ignore' })
+    } catch {
+      // Expected: unresolved merge entries force guarded live mode.
+    }
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const started = await tool.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the live fallback run did not start')
+      await host.waitForActivation(1)
+      const liveStep = (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (candidate) => candidate.id === 'review',
+      )
+      expect(liveStep?.reviewMode).toBe('live')
+      expect(liveStep?.fallbackReason).toBe('unmerged-index')
+      host.releases[0]?.()
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === runId &&
+          event.run.steps.find((step) => step.id === 'review')?.state === 'done',
+      )
+      const settled = await readAuthenticatedRun(workspace, runId, auth)
+      const settledStep = settled?.steps.find((candidate) => candidate.id === 'review')
+      expect(settledStep?.reviewMode).toBe('live')
+      expect(settledStep?.fallbackReason).toBe('unmerged-index')
+      expect(settledStep?.phases?.settledAt).toBeTypeOf('number')
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  })
+
+  it('settles recovered coverage when the final approval arrives without a turn close', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const taskA = taskIdOf('Task A')
+    const taskB = taskIdOf('Task B')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Task A\n- [x] 1.2 Task B\n',
+      'utf8',
+    )
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${taskA}.json`),
+      `${JSON.stringify(
+        {
+          rule: 'task-review',
+          change: 'auth',
+          scope: 'task',
+          taskId: taskA,
+          digest: 'a'.repeat(64),
+          verdict: 'PASS',
+          findings: [],
+          target: { provider: 'codex-subagent' },
+          time: '2026-12-14T10:00:00.000Z',
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    const base = createRun({
+      definition: definition.id,
+      trigger: 'turn.stopping',
+      session: 'session-crashed',
+      workspace,
+      context: { name: 'auth', section: '1', sectionTitle: '1. Engine', taskIds: [taskA, taskB] },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    const crashed = settleStep(base, 'review', 'done', { at: 1_100 })
+    await writeRun(workspace, crashed, auth)
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await waitForFileContent(
+        join(workspace, '.dsh', 'workflows', 'runs', `${crashed.id}.json`),
+        (text) => text !== undefined && (JSON.parse(text) as WorkflowRun).status === 'interrupted',
+      )
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${taskB}.json`),
+        `${JSON.stringify(
+          {
+            rule: 'task-review',
+            change: 'auth',
+            scope: 'task',
+            taskId: taskB,
+            digest: 'a'.repeat(64),
+            verdict: 'PASS',
+            findings: [],
+            target: { provider: 'codex-subagent' },
+            time: '2026-12-14T10:00:01.000Z',
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      )
+      for (const trigger of host.watchTriggers) trigger.changed()
+      await host.signals.waitForRun(
+        (event) => event.run.id === crashed.id && event.run.status === 'completed',
+      )
+      const settled = await readAuthenticatedRun(workspace, crashed.id, auth)
+      expect(settled?.status).toBe('completed')
+      expect(settled?.session).toBe('session-crashed')
+      expect(host.digests).toEqual([])
+      expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('done')
+      const review = settled?.steps.find((step) => step.id === 'review')
+      expect(review?.phases?.coverageAt).toBeTypeOf('number')
+      expect(review?.phases?.settledAt).toBeTypeOf('number')
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  })
 })

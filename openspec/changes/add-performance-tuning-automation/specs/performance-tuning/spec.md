@@ -146,6 +146,16 @@ The Host SHALL provide `recover` on `performance_window` for a bound caller with
 - **WHEN** a daily window completed before sync and the owner changes only `INTERVAL` to 2 with the same DTSTART
 - **THEN** the old record stays valid history, missed new-grid instants are discarded, and the next claim resolves on the new grid
 
+#### Scenario: Far DTSTART shift and schedule boundary use the first allowed recurrence
+
+- **WHEN** DTSTART moves more than one period after the previous schedule or returns DAILY after INTERVAL=2 with no new missed periods
+- **THEN** claim and recover share the first allowed active-grid instant after the newest boundary/new DTSTART; recovery may be empty yet the first window is claimable, while missed active periods are discarded before the next claim
+
+#### Scenario: Recovery uses the run start of the attempt
+
+- **WHEN** recovery runs after the current occurrence boundary has passed but the attempt started before it
+- **THEN** the current occurrence is not discarded; only periods strictly before the attempt's latest reached occurrence are recovered
+
 #### Scenario: An unbound caller requests recovery
 
 - **WHEN** a caller not bound to the enabled performance job requests `recover`
@@ -182,6 +192,16 @@ require a caller bound to the scheduled performance job and SHALL refuse an unbo
 
 - **WHEN** the bound project root is valid but no session ran under it
 - **THEN** the full tool remedy names the bound project without exposing an absolute machine path
+
+#### Scenario: Research hierarchy failure fails evidence closed
+
+- **WHEN** session hierarchy listing fails while expanding research exclusions
+- **THEN** workflows/review sources become unavailable with zero observations and a path-free diagnostic instead of returning measurements without descendant exclusions
+
+#### Scenario: Vitest reports carry verifiable origin or explicit coverage limits
+
+- **WHEN** a Vitest report has sessionId/dshSessionId equal to an excluded session or descendant
+- **THEN** its timings are skipped; a report without verifiable session origin is skipped when exclusions exist and otherwise carries an explicit coverage limitation
 
 #### Scenario: Research sessions are retained across lease handoff
 
@@ -239,8 +259,28 @@ Before ranking, the Host SHALL assess raw production observations. Repeated raw 
 
 #### Scenario: A substantial unbounded cost may justify a measurement gap
 
-- **WHEN** observed exposure is material, the missing measurement blocks a concrete decision, existing sources do not supply it, and bounded acceptance criteria exist
+- **WHEN** observed exposure is material, the investigation supplies explicit D8 evidence that the missing measurement blocks a concrete decision, existing sources do not supply it, and bounded acceptance criteria exist
 - **THEN** the registered tool may return a qualifying measurement gap with bounded acceptance criteria rather than a fabricated optimization
+
+#### Scenario: A five-minute duration alone never creates a gap
+
+- **WHEN** one raw 300000ms phase has no explicit blocked decision, missing-measurement evidence, checked sources, or bounded acceptance
+- **THEN** the candidate stays a private measured signal and the selection is quiet
+
+#### Scenario: Investigation evidence confirms production observations
+
+- **WHEN** the caller passes `confirmations` for measured candidate ids with baseline, owner waits, dependency graphs, evidence-backed factors, verification, coverage, and criteria
+- **THEN** the Host recomputes the candidate and can return a verified optimization in confirmed or estimated mode through the registered `performance_evidence` tool without accepting a prebuilt candidate
+
+#### Scenario: Exposure sums measured durations
+
+- **WHEN** raw observations measure 1000ms, 120000ms, and 121000ms and a confirmation supplies D8 gap justification
+- **THEN** the gap exposure is the measured sum 242000ms, below the 300000ms materiality floor, so it stays private; percentile-only data is not misreported as a measured sum
+
+#### Scenario: Ready gaps obey the same materiality and field checks
+
+- **WHEN** a ready measurement gap has exposure 1ms or 299999ms, or blank checkedSources/acceptance entries
+- **THEN** ranking rejects it; only a gap with non-blank required fields and exposure at least 300000ms can qualify
 
 #### Scenario: A required source fails
 
@@ -613,6 +653,36 @@ The job SHALL reconcile candidates against issues, active changes, PRs, and priv
 - **WHEN** a private record partially covers a measurement gap and proves an uncovered remainder
 - **THEN** selection uses the remainder as the missing measurement, with the remainder's title, fingerprint, and acceptance criteria
 
+#### Scenario: Full coverage from every source precedes partial remainders
+
+- **WHEN** a partial active change matches and a full PR or full private record also matches, in either order
+- **THEN** reconciliation returns covered/full with no public action; full coverage is checked across all sources before any remainder
+
+#### Scenario: An uncovered remainder already has a foreign issue
+
+- **WHEN** a partial change leaves a remainder and an existing foreign-authored issue matches the remainder mechanism and criteria
+- **THEN** reconciliation suppresses the duplicate as foreign-equivalent/full rather than creating it
+
+#### Scenario: Mechanism words must be distinguishing
+
+- **WHEN** a candidate says `review latency` and an existing issue says `review admission latency`
+- **THEN** the two significant mechanism token sets are not equal and do not suppress each other; generic `latency` is ignored while `review admission` matches `review admission`
+
+#### Scenario: Numeric criteria use token boundaries
+
+- **WHEN** an existing issue or PR body says `samples>=50` and the candidate criterion is `samples>=5`
+- **THEN** the criteria conflict and the fingerprint is suppressed, not published or commented
+
+#### Scenario: Canonical PR criteria conflict suppresses creation
+
+- **WHEN** a canonical PR has the same fingerprint as the candidate but its body/fields state different interval or acceptance
+- **THEN** reconciliation returns covered/none and no create action
+
+#### Scenario: Empty criteria fields are not wildcards
+
+- **WHEN** an issue or PR carries an empty acceptance list or its interval appears only as a numeric substring (17d vs 7d)
+- **THEN** missing fields are confirmed only from complete body tokens; an empty list does not match arbitrary acceptance
+
 #### Scenario: Conflicting criteria appear only in issue or PR body text
 
 - **WHEN** a same-fingerprint canonical issue or related PR has no structured interval/acceptance fields but its body states a different interval or target
@@ -708,7 +778,27 @@ The Host SHALL atomically freeze window bounds, mode, type, candidate id, canoni
 #### Scenario: A fresh session replays the frozen draft
 
 - **WHEN** a new session claims a pending window after the original session stopped following freeze
-- **THEN** the stored frozen body, labels, title, occurrence, and digests reproduce the exact publisher input without reformatting
+- **THEN** the stored frozen body, canonical label order, title, occurrence, and digests reproduce the exact publisher input without reformatting
+
+#### Scenario: Label permutations replay one frozen intent
+
+- **WHEN** freeze stores one label order and a retry submits the same unique labels in another order
+- **THEN** the digest and same-intent check are order-insensitive, the existing record is returned unchanged, and publication uses the stored order
+
+#### Scenario: Publication ownership is rechecked before every external write
+
+- **WHEN** another session takes over the expired lease after reopen but before a label edit or comment
+- **THEN** the next guard reads the current owner and refuses the former session's operation before that write; a lease handoff preserves the original frozen logical run id
+
+#### Scenario: Accepted create without a marker keeps every ambiguous pending entry
+
+- **WHEN** publication of finding B searches unlabelled issues while pending finding A's app-authored title matches an issue that lost its marker (or the read lacks body/title data)
+- **THEN** pending A is preserved, its run slot remains occupied, B may proceed only within its own limit, and retrying A with the stored title stops without creating a duplicate; the same rule is applied to each pending entry being cleared
+
+#### Scenario: Lost comment reply with incomplete author stays pending
+
+- **WHEN** an occurrence comment was sent or may have been sent, a matching marker comment exists, and its author is missing/incomplete
+- **THEN** the publisher preserves pendingEvents and sends no duplicate until authorship can be verified
 
 #### Scenario: Publication bypasses the frozen intent
 
@@ -868,6 +958,11 @@ The job SHALL compare subsequent supported measurements with the recorded baseli
 
 - **WHEN** comparable follow-up evidence meets the recorded target without an observed guardrail regression
 - **THEN** the private report records the measured improvement and stops routine recurrence comments
+
+#### Scenario: Sentence word minima restrict the numeral vocabulary
+
+- **WHEN** acceptance says `Collect five samples or more`, `Confirm five independent observations or more`, or `minimum 3 observations and 5 runs or more`
+- **THEN** the effective minimum is the maximum of all parsed occurrences (five), and four samples remain pending while five can improve
 
 #### Scenario: Equivalent numeric minima use the largest requirement
 

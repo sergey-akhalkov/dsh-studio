@@ -463,7 +463,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       of H1, integration review, a separate archive-only H2, green H2 checks, automatic merge without
       another approval, confirmed issue labels, and release-only issue closure. Verify the board throughout
       and confirm that the owner's main working tree and index remain unchanged.
-- [ ] 10.4 Exercise `packages/plugin-session-retro/` and the discovery jobs in `packages/plugin-backlog/`
+- [x] 10.4 Exercise `packages/plugin-session-retro/` and the discovery jobs in `packages/plugin-backlog/`
       against the isolated checkout. Verify the bundled publisher works without a repository-local script,
       the checkout determines the target repository, the old weekly task is disabled, completed and pending
       windows resume from the main checkout's `.dsh/session-retro`, and discovery still enforces its

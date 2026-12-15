@@ -61,6 +61,22 @@ export declare function writeMergeState(workspace: string, change: string, state
  * Returning undefined writes nothing.
  */
 export declare function updateMergeState(workspace: string, change: string, update: (current: MergeState | undefined) => MergeState | undefined): Promise<MergeStateUpdate>;
+/**
+ * Reconcile an outstanding conflict obligation against the authoritative
+ * integration PASS. The state is cleared only when the PASS binds the exact
+ * recorded conflict and resolved revision, covers the attempted pair, and the
+ * reviewed inputs are still current; the check and write are serialized with
+ * competing merge-state updates. Never clear on restart alone.
+ */
+export declare function reconcileConflictObligation(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly cleared: boolean;
+    readonly reason?: string;
+}>;
 export interface ChangeDirectory {
     /** The workspace-relative active change directory, when it exists. */
     readonly active?: string;
@@ -139,6 +155,18 @@ export declare function runManagedBaseUpdate(input: {
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }): Promise<ManagedUpdateResult>;
+/** The narrow service backlog automation consumes for managed integration. */
+export interface WorkflowsMergeGateService {
+    authorize(input: MergeAuthorizationInput): Promise<MergeAuthorization>;
+    baseUpdate(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly branch: string;
+        readonly base: string;
+        readonly runGit?: GitRunner;
+        readonly signal?: AbortSignal;
+    }): Promise<ManagedUpdateResult>;
+}
 export interface MergeAuthorizationInput {
     /** The canonical change worktree. */
     readonly workspace: string;

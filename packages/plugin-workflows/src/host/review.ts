@@ -25,6 +25,7 @@ import type { SubagentRunner, SubagentRunResult } from './executors.js'
 import { isInside } from './fs-change.js'
 import { defaultGit, type GitRunner, repositoryRoot, worktreeDigest } from './git.js'
 import { localRecordError } from './projection.js'
+import { reconcileConflictObligation } from './merge-authorization.js'
 import { classifyFailure, type FailureClass } from './review-queue.js'
 import { reviewInputTree } from './review-snapshot.js'
 import { type StepSettlement, setRunStatus, settleStep, type WorkflowRun } from './runs.js'
@@ -606,6 +607,17 @@ export interface ReviewRecord {
   readonly worktreeDigest?: string
   /** The snapshot tree the verdict was rendered from; a focused re-review diffs from it. */
   readonly reviewedTree?: string
+  /** The branch commit captured with the frozen reviewed inputs, never a later head. */
+  readonly reviewedHead?: string
+  /** The target reference associated with the integration attempt, when known. */
+  readonly baseRef?: string
+  /** The resolved target commit associated with the integration attempt, when known. */
+  readonly baseHead?: string
+  /** The completed resolution revision covered by a post-conflict integration verdict. */
+  readonly resolutionRevision?: {
+    readonly head: string
+    readonly conflictAt: { readonly baseHead: string; readonly branchHead: string }
+  }
   /**
    * Trusted attempt thread evidence. `resumed` and `created` are written only
    * from attempt-specific provider metadata; a best-effort map comparison is
@@ -981,6 +993,13 @@ export interface FocusedReviewContext {
   readonly diffUnavailable?: string
   /** A whole-scope integration round: its PASS contract is stricter than the shared one. */
   readonly integration?: boolean
+  /** The outstanding conflict resolution this round exists to review. */
+  readonly conflict?: {
+    readonly baseHead: string
+    readonly branchHead: string
+    readonly baseRef?: string
+    readonly reviewedHead?: string
+  }
 }
 
 export interface ReviewPromptInput {
@@ -1139,6 +1158,21 @@ export function renderReviewPrompt(input: ReviewPromptInput): string {
     .filter((value) => value !== '')
   if (contextParts.length > 0) lines.push('', '## Context', '', contextParts.join('\n\n'))
   if (input.focused !== undefined) {
+    if (input.focused.conflict !== undefined) {
+      const conflict = input.focused.conflict
+      lines.push('', '## Conflict resolution', '')
+      lines.push(
+        'This integration round is required because a managed merge conflict was recorded.',
+        `The attempted base commit is \`${conflict.baseHead}\`; the attempted branch commit is \`${conflict.branchHead}\`.`,
+      )
+      if (conflict.baseRef !== undefined) lines.push(`- Attempted base reference: ${conflict.baseRef}`)
+      if (conflict.reviewedHead !== undefined) {
+        lines.push(`- Resolved reviewed commit: \`${conflict.reviewedHead}\``)
+      }
+      lines.push(
+        'Confirm that the resolved change incorporates the attempted base and accounts for the conflict resolution; a previous verdict for the unresolved revision does not cover it.',
+      )
+    }
     lines.push('', previousFindingsBlock(input.focused.previous))
     lines.push(
       '',
@@ -1461,6 +1495,16 @@ export interface ReviewRunInput {
     readonly artifactDigest?: string
     /** The digest of the change's owned surface, used for due-ness checks. */
     readonly scopeDigest?: string
+    /** The branch commit captured with this integration snapshot. */
+    readonly reviewedHead?: string
+    /** The applicable base reference and commit captured with the integration attempt. */
+    readonly baseRef?: string
+    readonly baseHead?: string
+    /** The conflict revision this integration attempt covers, when one is outstanding. */
+    readonly resolutionRevision?: {
+      readonly head: string
+      readonly conflictAt: { readonly baseHead: string; readonly branchHead: string }
+    }
     /** The frozen checkout to run in; absent means the live worktree. */
     readonly reviewCwd?: string
     /**
@@ -1771,6 +1815,14 @@ function baseRecord(
     ...(input.prepared.scopeDigest === undefined
       ? {}
       : { scopeDigest: input.prepared.scopeDigest }),
+    ...(input.prepared.reviewedHead === undefined
+      ? {}
+      : { reviewedHead: input.prepared.reviewedHead }),
+    ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+    ...(input.prepared.baseHead === undefined ? {} : { baseHead: input.prepared.baseHead }),
+    ...(input.prepared.resolutionRevision === undefined
+      ? {}
+      : { resolutionRevision: input.prepared.resolutionRevision }),
     ...(input.prepared.tree === undefined
       ? {}
       : {
@@ -2109,6 +2161,8 @@ export async function readSettledReviewRound(input: {
   readonly roundDigest?: string
   /** The checked-task set the unit covers; a task or section record must match it. */
   readonly covered?: readonly string[]
+  /** The outstanding conflict resolution an integration verdict must cover. */
+  readonly conflictAt?: { readonly baseHead: string; readonly branchHead: string }
 }): Promise<SettledReviewRound | undefined> {
   const spec = input.step.review
   if (spec === undefined) return undefined
@@ -2172,6 +2226,16 @@ export async function readSettledReviewRound(input: {
       if (covered !== [...input.covered].sort().join('\u0000')) return undefined
     }
   } else {
+    if (input.conflictAt !== undefined) {
+      const revision = record.resolutionRevision
+      if (
+        revision === undefined ||
+        revision.conflictAt.baseHead !== input.conflictAt.baseHead ||
+        revision.conflictAt.branchHead !== input.conflictAt.branchHead
+      ) {
+        return undefined
+      }
+    }
     if (input.digests === undefined) return undefined
     const digests = typeof input.digests === 'function' ? await input.digests() : input.digests
     const scopeDigests =
@@ -2441,6 +2505,8 @@ interface PriorFindings {
   readonly digest: string
   readonly findings: readonly ReviewFinding[]
   readonly reviewedTree?: string
+  /** The conflict resolution bound by the prior integration verdict, when any. */
+  readonly resolutionConflict?: { readonly baseHead: string; readonly branchHead: string }
   /** The checked tasks the prior review covered, for a section unit. */
   readonly taskIds?: readonly string[]
 }
@@ -2477,6 +2543,17 @@ function priorFindingsOf(value: unknown, acceptPass: boolean): PriorFindings | u
     digest: value.digest,
     findings,
     ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
+    ...(() => {
+      const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined
+      const conflict = revision !== undefined && isRecord(revision.conflictAt)
+        ? revision.conflictAt
+        : undefined
+      return conflict !== undefined &&
+        typeof conflict.baseHead === 'string' &&
+        typeof conflict.branchHead === 'string'
+        ? { resolutionConflict: { baseHead: conflict.baseHead, branchHead: conflict.branchHead } }
+        : {}
+    })(),
     ...(Array.isArray(value.taskIds)
       ? {
           taskIds: value.taskIds.filter(
@@ -2642,7 +2719,14 @@ async function focusedAttempt(
   // Whole-spec reviews have no stored tree to diff, so they stay full reviews.
   if (spec.scope !== 'task' && !integration) return undefined
   const prior = await priorFindingsFor(input, integration)
-  if (prior === undefined || prior.digest === record.digest) return undefined
+  if (prior === undefined) return undefined
+  const requiredConflict = integration ? input.prepared.resolutionRevision?.conflictAt : undefined
+  const conflictUncovered =
+    requiredConflict !== undefined &&
+    (prior.resolutionConflict === undefined ||
+      prior.resolutionConflict.baseHead !== requiredConflict.baseHead ||
+      prior.resolutionConflict.branchHead !== requiredConflict.branchHead)
+  if (prior.digest === record.digest && !conflictUncovered) return undefined
   if (integration) {
     // A live-worktree fallback reviews inputs that can move during the round,
     // and a pruned or missing frozen tree cannot prove the comparison.
@@ -2673,7 +2757,23 @@ async function focusedAttempt(
     }))
     return {
       ids: previous.map((entry) => entry.id),
-      context: { previous, changes: built.changes, integration: true },
+      context: {
+        previous,
+        changes: built.changes,
+        integration: true,
+        ...(requiredConflict === undefined
+          ? {}
+          : {
+              conflict: {
+                baseHead: requiredConflict.baseHead,
+                branchHead: requiredConflict.branchHead,
+                ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+                ...(input.prepared.reviewedHead === undefined
+                  ? {}
+                  : { reviewedHead: input.prepared.reviewedHead }),
+              },
+            }),
+      },
     }
   }
   // A section whose covered set changed is a different review scope: a newly
@@ -3362,6 +3462,17 @@ export async function publishReviewOutcome(
   }
   const settled = await settleFromRecord(input, published, local.path, now)
   const run = consumeReviewRequest(settled.run)
+  const authoritative = settled.settled?.record ?? published
+  if (
+    authoritative.verdict === 'PASS' &&
+    authoritative.scope === 'whole' &&
+    authoritative.phase === 'integration'
+  ) {
+    await reconcileConflictObligation({
+      workspace: input.context.workspace,
+      change: authoritative.change,
+    }).catch(() => undefined)
+  }
   // The verified publication the step settled from — candidate or replacement.
   // An unsettled attempt returns none, so completion and notifications never
   // read the original candidate.

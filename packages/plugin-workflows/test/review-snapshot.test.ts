@@ -519,6 +519,16 @@ describe('review snapshot', () => {
 })
 
 describe('snapshot fallback classification', () => {
+  it('classifies an unprovable Git root as repo-root before touching scratch rules', async () => {
+    const categories = await failedPreparation(async () => ({
+      runGit: (args, cwd, signal, env, stdin) =>
+        args[0] === 'rev-parse' && args[1] === '--show-toplevel'
+          ? Promise.reject(new Error('injected unresolvable repository root'))
+          : defaultGit(args, cwd, signal, env, stdin),
+    }))
+    expect(categories).toEqual(['repo-root'])
+  })
+
   it('classifies an unresolvable repository or change path as repo-root', async () => {
     const categories = await failedPreparation(async (dir) => ({
       // A missing change directory cannot be resolved canonically.

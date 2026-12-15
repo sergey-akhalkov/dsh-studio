@@ -829,6 +829,8 @@ export type LockOwnership =
 
 export interface LockVerifyRequest {
   readonly root: string
+  /** The checkout whose branch and revision are checked; defaults to the root. */
+  readonly checkout?: string
   readonly runId: string
   /** The job that acquired the lock; omitted, the run id alone names the owner. */
   readonly job?: string
@@ -861,7 +863,7 @@ export async function verifyCheckoutLock(request: LockVerifyRequest): Promise<Lo
     return { owned: true, lock }
   }
   const head = await readCheckoutHead({
-    root: request.root,
+    root: request.checkout ?? request.root,
     git: request.git,
     ...(request.signal === undefined ? {} : { signal: request.signal }),
   })

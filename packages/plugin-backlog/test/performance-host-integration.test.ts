@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertObjectJsonSchema, projectToolSchema } from '@deepseek-ai/dsh-tools'
@@ -24,6 +24,7 @@ interface ToolShape {
   execute: (args: unknown, exec: unknown) => Promise<unknown>
 }
 
+const BODY_FOR_TEST = '## 1. Expected daily impact\n\nSafe body.'
 const cleanups: Array<() => void> = []
 
 afterEach(() => {
@@ -81,6 +82,7 @@ function evidenceMeasurement(root: string): ProjectEvidenceMeasurement {
 function makeHarness(
   projectEvidence?: ProjectEvidenceApi,
   credentialRecord?: unknown,
+  services: Readonly<Record<string, unknown>> = {},
 ): {
   tools: Map<string, ToolShape>
   credentials: { calls: number }
@@ -106,7 +108,7 @@ function makeHarness(
     get: (service: string) => {
       if (service === 'credentials') return credentials
       if (service === 'observabilityEvidence') return projectEvidence
-      return undefined
+      return services[service]
     },
   }
   apply(ctx as never)
@@ -346,6 +348,7 @@ describe('performance host integration review regressions', () => {
     writeFileSync(
       join(project, '.vitest', 'json', 'output.json'),
       JSON.stringify({
+        sessionId: 'runner-session',
         startTime: T - 10 * MINUTE,
         testResults: [
           { name: 'packages/a.test.ts', startTime: T - 10 * MINUTE, endTime: T - 5 * MINUTE },
@@ -378,6 +381,285 @@ describe('performance host integration review regressions', () => {
         ),
       ).toBe(true)
     }
+  })
+
+  it('produces registered verified optimizations and a D8 measurement gap from investigation confirmations', async () => {
+    const project = tempDir('performance-host-project-')
+    mkdirSync(join(project, '.dsh', 'workflows', 'events'), { recursive: true })
+    const lines = [10, 11, 12].map((minutes, index) =>
+      JSON.stringify({
+        v: 1,
+        session: `run-${String(index)}`,
+        kind: 'agent/step-phases',
+        phases: [
+          {
+            phase: 'tool:read',
+            start: T - 40 * MINUTE + index * MINUTE,
+            end: T - 40 * MINUTE + index * MINUTE + minutes * MINUTE,
+          },
+        ],
+      }),
+    )
+    writeFileSync(
+      join(project, '.dsh', 'workflows', 'events', 'runs.jsonl'),
+      `${lines.join('\n')}\n`,
+    )
+    const root = workspace(project)
+    const evidence: ProjectEvidenceApi = {
+      collectProjectEvidence: () =>
+        Promise.resolve({ ok: true, evidence: evidenceMeasurement(project) }),
+    }
+    const { tools } = makeHarness(evidence)
+    const exec = typedFreshSessionExec({
+      prompt: markerFor(root, project),
+      createdAt: T + 17 * MINUTE,
+      cwd: root,
+      sessionId: 'session-1',
+    })
+    const confirmation = (basis: 'confirmed' | 'estimated') => ({
+      candidateId: 'workflows:phase:tool:read',
+      baseline: { durationMs: 6 * MINUTE, source: 'controlled', attainable: true, samples: 3 },
+      ownerWaits: [{ from: T - 12 * MINUTE, to: T, recoverableMs: 4 * MINUTE, basis }],
+      taskGraphs: [
+        {
+          id: 'task-1',
+          operations: [
+            {
+              id: 'review',
+              durationMs: 12 * MINUTE,
+              dependsOn: [],
+              candidateId: 'workflows:phase:tool:read',
+              baselineMs: 6 * MINUTE,
+            },
+          ],
+        },
+      ],
+      factors: {
+        Q: { score: 2, evidence: 'controlled coverage 1 with 3 independent runs' },
+        A: { score: 2, evidence: 'isolated mechanism evidence ref:a' },
+      },
+      verification: 'compare review duration in the next comparable window',
+      coverage: 1,
+      tasks: ['task-1'],
+    })
+    for (const basis of ['confirmed', 'estimated'] as const) {
+      const result = await tools
+        .get('performance_evidence')
+        ?.execute({ window: 'current', confirmations: [confirmation(basis)] }, exec)
+      expect(result).toMatchObject({ ok: true, mode: basis })
+      const candidate = (result as { candidates: Array<Record<string, unknown>> }).candidates.find(
+        (entry) => entry.id === 'workflows:phase:tool:read',
+      )
+      expect(candidate).toMatchObject({ level: 'verified', gate: [] })
+    }
+    const gap = await tools.get('performance_evidence')?.execute(
+      {
+        window: 'current',
+        confirmations: [
+          {
+            candidateId: 'workflows:phase:tool:read',
+            gap: {
+              id: 'gap',
+              exposureMs: 0,
+              blockedDecision: 'decide whether review latency has a recoverable baseline',
+              missingMeasurement: 'confirm review admission latency baseline',
+              checkedSources: ['workflows'],
+              acceptance: ['record three comparable runs in the next window'],
+            },
+          },
+        ],
+      },
+      exec,
+    )
+    expect(gap).toMatchObject({ ok: true })
+    const gapCandidate = (
+      gap as { candidates: Array<{ id: string; type: string; gap?: { exposureMs: number } }> }
+    ).candidates.find((entry) => entry.id === 'workflows:phase:tool:read')
+    expect(gapCandidate).toMatchObject({
+      type: 'measurement-gap',
+      gap: { exposureMs: (10 + 11 + 12) * MINUTE },
+    })
+  })
+
+  it('fails workflow and review evidence closed when session hierarchy exclusion cannot be computed', async () => {
+    const project = tempDir('performance-host-project-')
+    mkdirSync(join(project, '.dsh', 'workflows', 'events'), { recursive: true })
+    writeFileSync(
+      join(project, '.dsh', 'workflows', 'events', 'research.jsonl'),
+      `${JSON.stringify({
+        v: 1,
+        session: 'research-1',
+        kind: 'agent/step-phases',
+        phases: [{ phase: 'tool:read', start: T - 20 * MINUTE, end: T - 10 * MINUTE }],
+      })}\n`,
+    )
+    const root = workspace(project)
+    const evidence: ProjectEvidenceApi = {
+      collectProjectEvidence: () =>
+        Promise.resolve({ ok: true, evidence: evidenceMeasurement(project) }),
+    }
+    const { tools } = makeHarness(evidence, undefined, {
+      sessionQuery: { listSessions: () => Promise.reject(new Error('session query down')) },
+    })
+    const result = await tools.get('performance_evidence')?.execute(
+      { window: 'current' },
+      typedFreshSessionExec({
+        prompt: markerFor(root, project),
+        createdAt: T + 17 * MINUTE,
+        cwd: root,
+        sessionId: 'session-1',
+      }),
+    )
+    expect(result).toMatchObject({
+      ok: true,
+      sources: expect.arrayContaining([
+        expect.objectContaining({ source: 'workflows', status: 'unavailable', observations: 0 }),
+        expect.objectContaining({ source: 'reviews', status: 'unavailable', observations: 0 }),
+      ]),
+    })
+    expect(
+      (result as { candidates: Array<{ id: string }> }).candidates.some((entry) =>
+        entry.id.startsWith('workflows:'),
+      ),
+    ).toBe(false)
+  })
+
+  it('rejects invalid RRULE through backlog_admin sync without changing the existing automation registry', async () => {
+    const main = tempDir('performance-main-')
+    const automation = tempDir('performance-automation-')
+    mkdirSync(join(main, '.dsh'), { recursive: true })
+    mkdirSync(join(automation, '.dsh'), { recursive: true })
+    writeFileSync(
+      join(main, '.dsh', 'backlog.json'),
+      JSON.stringify({
+        checkout: automation,
+        repository: 'owner/name',
+        jobs: [
+          {
+            id: 'performance-tuning',
+            enabled: true,
+            rrule: 'DTSTART:20261214T030000\nRRULE:FREQ=DAILY;INTERVAL=2;INTERVAL=3',
+          },
+        ],
+      }),
+    )
+    const previous = JSON.stringify({
+      checkout: automation,
+      repository: 'owner/name',
+      jobs: [
+        {
+          id: 'performance-tuning',
+          enabled: false,
+          rrule: 'DTSTART:20261214T030000Z\nRRULE:FREQ=DAILY',
+        },
+      ],
+    })
+    writeFileSync(join(automation, '.dsh', 'backlog.json'), previous)
+    const { tools } = makeHarness()
+    await expect(
+      tools
+        .get('backlog_admin')
+        ?.execute(
+          { action: 'sync' },
+          typedFreshSessionExec({ prompt: 'admin sync', createdAt: T, cwd: main }),
+        ),
+    ).rejects.toThrow(/UTC DTSTART|supports only/u)
+    expect(readFileSync(join(automation, '.dsh', 'backlog.json'), 'utf8')).toBe(previous)
+  })
+
+  it('rejects a publication operation when ownership transfers after the first guard check', async () => {
+    const project = tempDir('performance-host-project-')
+    const root = workspace(project)
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    writeFileSync(
+      join(root, '.dsh', 'backlog.json'),
+      JSON.stringify({
+        app: { appId: '123', installationId: '456', privateKeySecret: 'dsh-studio/secret' },
+        checkout: root,
+        repository: 'owner/name',
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+    )
+    const harness = makeHarness(undefined, { kind: 'grant', payload: { privateKey } })
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              token: 'ghs_test',
+              expires_at: new Date(Date.now() + HOUR).toISOString(),
+              permissions: {},
+              repository_selection: 'all',
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    )
+    const title = '[Performance][Optimize] Workflows - review admission'
+    const occurrence = performanceWindowKey(T)
+    const intent = frozenIntent({
+      title,
+      occurrence,
+      runId: 'run-1',
+      body: BODY_FOR_TEST,
+      labels: ['performance-optimization'],
+      intent: 'comment',
+    })
+    const firstExec = typedFreshSessionExec({
+      prompt: markerFor(root, project),
+      createdAt: T + 17 * MINUTE,
+      cwd: root,
+      sessionId: 'session-1',
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-1', attempt: 'a1', leaseTtlMs: 2_000 }, firstExec),
+    ).toMatchObject({ ok: true })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'freeze', runId: 'run-1', attempt: 'a1', intent }, firstExec),
+    ).toMatchObject({ ok: true })
+    await new Promise((resolve) => setTimeout(resolve, 2_100))
+    const secondExec = typedFreshSessionExec({
+      prompt: markerFor(root, project),
+      createdAt: T + 17 * MINUTE,
+      cwd: root,
+      sessionId: 'session-2',
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute(
+          { action: 'claim', runId: 'run-1', attempt: 'a2', leaseTtlMs: 60_000 },
+          secondExec,
+        ),
+    ).toMatchObject({ ok: true, record: { owner: { sessionId: 'session-2' } } })
+    // The former owner is now rejected before any comment/reopen write.
+    await expect(
+      harness.tools.get('backlog_publish')?.execute(
+        {
+          job: 'performance-tuning',
+          title,
+          body: BODY_FOR_TEST,
+          labels: ['performance-optimization'],
+          occurrence,
+          runId: 'run-1',
+        },
+        firstExec,
+      ),
+    ).rejects.toThrow(/owned by another session/u)
   })
 
   it('extracts the marker and session-start window from the typed real session contract', async () => {

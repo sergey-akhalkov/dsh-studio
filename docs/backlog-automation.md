@@ -384,3 +384,39 @@ history only: it was moved to
 `openspec/changes/archive/2026-12-12-add-autobatch/` without syncing its deltas, and its
 `/approve` comment requirement never became a second active protocol. The `backlog-automation` spec
 is the single source.
+
+## Change worktrees, readiness, conflicts, and final authorization
+
+Backlog automation consumes only the workflows host services (`workflowsReviewStatus` with
+`integrationStatus`, and `workflowsMergeGate`); it never imports workflows runtime internals. The
+automation root keeps claims, receipts, presentations, owner approvals, and monitor records; the
+dedicated implementation worktree of `automation/impl/<change>` is resolved from the git worktree
+mapping and owns readiness, status, archive git work, conflict state, and merge authorization.
+Missing or mismatched services refuse the action instead of falling back to an unchecked path.
+
+The implementation job dispatches lane worktrees and records the dispatched lane identities in the
+shared workflows lane handoff; `open` records each lane's delivered head so readiness checks Git
+ancestry in the assembled change worktree. After H1 is recorded and the receipt matches, the
+monitor returns the explicit `workflows(action: "start", definitionId: "integration-review",
+change: "<change>")` only when the change is eligible and no current PASS covers it; a live task
+review, missing approved task/receipt, stale whole-spec PASS, unmerged lane, conflict, or
+unavailable readiness service yields `wait` with the remedy and starts nothing.
+
+Base updates call `workflowsMergeGate.baseUpdate` with the resolved change workspace. A verified
+clean update or no-op preserves the integration PASS and requests no automatic re-review; the new
+head still needs any applicable owner approval and green checks, and an implementation-changing
+remark invalidates the evidence. A real conflict is persisted as `review-required` by the service
+before aborting, leaves the branch head unchanged, pushes nothing, survives restart and clean
+retries, and resumes through the ordinary push flow after resolution; a fresh integration PASS
+covering the resolution is required even for an identical digest, and force-push is never used.
+An archived branch with a post-archive conflict or implementation edit is restored through the
+unarchive path: only the archive commit's own spec sync is reversed, intervening base changes and
+conflict evidence are preserved, and new approvals, fresh covering integration PASS, new archive,
+and approval of the resulting head are required.
+
+Immediately before `gh pr merge` of an implementation pull request the monitor re-reads the live
+PR source and base heads, checks the local branch and fetched base, and calls
+`workflowsMergeGate.authorize` for the exact workspace/change/branch/base while retaining
+`--match-head-commit`. A denial, unavailable service, or moved head results in zero merge calls.
+Proposal PRs keep their existing receipt, whole-spec, and green-check path; release PR ownership
+is unchanged and the monitor never merges a release PR.

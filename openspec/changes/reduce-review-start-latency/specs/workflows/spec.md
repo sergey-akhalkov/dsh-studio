@@ -51,6 +51,17 @@ Each review step SHALL retain a bounded optional `phases` object containing only
 - **WHEN** review-cycle measurements are persisted
 - **THEN** the new diagnostic fields contain only bounded timestamps and fixed literals, with no prompt, finding text, diff, secret, or machine path
 
+#### Scenario: Publication, coverage, and persistence are distinct boundaries
+
+- **WHEN** a verdict publication is confirmed, coverage is verified, and the completion settlement is written
+- **THEN** `verdictAt` is stamped only after confirmed authoritative publication, `coverageAt` records the verified coverage boundary, and `settledAt` is recorded only after the settlement write is persisted
+- **AND** a failed verdict write or failed settlement write leaves the unconfirmed boundary absent, and the independent boundaries are not required to be equal
+
+#### Scenario: Automatic events request time starts at entry
+
+- **WHEN** a review start is initiated by a file event, tool admission, trace, or turn close
+- **THEN** `requestedAt` is captured when the originating event enters the Host, before preparation, waiting for admission, or resume work
+
 ### Requirement: Review phase durations in status
 
 `workflows status` SHALL report measured review-cycle durations from the recorded phase boundaries for starting, live, and settled reviews. An interval whose endpoints are missing, invalid, or out of order MUST be reported as unknown. Status MUST read authenticated state without initiating or retrying recovery. The existing run identity, next step, liveness, attempts, and failure information MUST remain available.
@@ -125,6 +136,11 @@ A single `workflows start` for a definition with the review gate SHALL skip enum
 
 - **WHEN** the caller requests `workflows start` with `all: true`
 - **THEN** the existing batch selection, concurrent dispatch, authorization, duplicate reporting, and bounded response rules apply
+
+#### Scenario: Prepared history belongs to one store revision
+
+- **WHEN** another run-store write changes the revision while the preparatory history read is in flight
+- **THEN** that reading is not reused as authoritative, the explicit start does not perform a second hidden listing after acquiring admission when the pinned read remained current, and candidate selection and live coverage use the same verified listing
 
 ### Requirement: Deterministic task-review completion
 
@@ -215,6 +231,31 @@ The engine SHALL settle an eligible pending `complete-review` step without anoth
 - **WHEN** completion coverage is current but another required workflow step is still unsatisfied
 - **THEN** only the eligible coverage step settles and the remaining obligation continues to block completion
 
+#### Scenario: Replaced or deleted reviewed task cannot settle
+
+- **WHEN** the reviewed section task was replaced, deleted, or unchecked and a `PASS` exists for the new task identity or no tasks remain checked
+- **THEN** coverage identity fails against the originating run's reviewed set, `complete-review` stays open, and the run does not complete
+
+#### Scenario: Deferred completion step is not engine-owned
+
+- **WHEN** `complete-review` resolves to effective ownership `defer` for the installed legacy configuration
+- **THEN** deterministic completion and ordinary advancement do not settle that deferred step automatically
+
+#### Scenario: Temporary approval during publication or rollback
+
+- **WHEN** a publication writes a portable approval and its local verdict write fails or is fenced before rollback completes
+- **THEN** completion waits for the publication transaction to settle, never observes the temporary approval as coverage, and the rollback removes it without completing another run
+
+#### Scenario: Final check re-reads Stop and archive state
+
+- **WHEN** a user Stop or archive move lands after coverage verification but before the final persistence commit
+- **THEN** the commit predicate refuses the write, no successful completion is recorded, and the run remains unsettled
+
+#### Scenario: Persistence failure leaves settlement unknown
+
+- **WHEN** the coverage check succeeds but the durable completion write fails or is delayed
+- **THEN** `settledAt` is absent on failure and recorded only after the successful write, so the measured coverage-to-settlement interval includes the write delay
+
 ### Requirement: Task-review coverage settlement latency
 
 The P95 elapsed time from successful publication of the last required current portable approval to durable settlement of an eligible `complete-review` step SHALL be at most five seconds in the acceptance run. The measurement MUST include the delay before verification and MUST NOT depend on another model turn.
@@ -223,6 +264,11 @@ The P95 elapsed time from successful publication of the last required current po
 
 - **WHEN** the acceptance run observes eligible approval publications and their corresponding durable coverage settlements without intervening model turns
 - **THEN** the measured P95 is at most 5,000 milliseconds and every eligible publication has a corresponding settlement
+
+#### Scenario: Representative acceptance uses genuine accepted reviews
+
+- **WHEN** the acceptance workload supplies at least twenty independently eligible task-review runs from real Host starts with controlled reviewer `PASS` outcomes
+- **THEN** each pending coverage step is verified from its own final portable approval publication, the actual mode/fallback distribution is recorded separately from forced fixture regressions, and any missing durable settlement fails the run
 
 #### Scenario: Delayed verification counts toward latency
 
@@ -286,6 +332,11 @@ Before reviewer activation, the review step SHALL record `reviewMode` as `snapsh
 - **THEN** the run detail names that cause in a bounded form and still reports the live-worktree review, including after settlement
 - **AND** the corresponding category is `repo-root`, `change-outside-root`, or `unmerged-index`
 
+#### Scenario: Unreachable repository root is not a scratch failure
+
+- **WHEN** Git cannot prove the repository root even though the change path is readable
+- **THEN** the fallback category is `repo-root`, not `scratch-ignore`
+
 #### Scenario: Unmerged entries require guarded fallback
 
 - **WHEN** the real Git index contains unresolved conflicts at snapshot preparation
@@ -295,6 +346,11 @@ Before reviewer activation, the review step SHALL record `reviewMode` as `snapsh
 
 - **WHEN** a review prepares a frozen snapshot successfully
 - **THEN** the review step and status report `snapshot` before the verdict and carry no `fallbackReason`
+
+#### Scenario: Registered review start records mode and category
+
+- **WHEN** a real Host review start prepares a safe snapshot or is forced to guarded live inputs by the real index
+- **THEN** the authenticated run and status project the selected mode, the single applicable category, and the same measured intervals as the read surface
 
 #### Scenario: Preparation has not selected a mode
 
@@ -426,6 +482,11 @@ Before activating a provider for a recovered review, the engine SHALL recheck th
 
 - **WHEN** a recovered task-review run awaits coverage and a later publication supplies its last required current portable approval
 - **THEN** the pending coverage step settles without another model turn or another activation of the recovered reviewer
+
+#### Scenario: Approval watcher carries the change identity
+
+- **WHEN** a recovered run awaits coverage and a portable approval file appears under a change's review directory
+- **THEN** the watcher derives the change name from the approval path, triggers the deterministic coverage check, and settles the run durably without a turn-close event
 
 #### Scenario: Stale evidence retains fresh-round eligibility
 

@@ -1244,9 +1244,9 @@ describe('live reviews', () => {
       digest: 'd'.repeat(64),
       command: reviewStartCommand(CHANGE, 'spec-review'),
     }
-    const entry = entries[0]
-    if (entry === undefined) throw new Error('the orphaned review was not projected')
-    const expired = { ...entry, digest: 'd'.repeat(64) }
+    const projected = entries[0]
+    if (projected === undefined) throw new Error('the expired projection is missing')
+    const expired = { ...projected, digest: 'd'.repeat(64) }
     expect(uncoveredDueReviews([due], [expired], [])).toEqual([due])
     // The default projection still omits an orphan entirely.
     expect(

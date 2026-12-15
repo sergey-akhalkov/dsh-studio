@@ -189,6 +189,8 @@ export type LockOwnership = {
 };
 export interface LockVerifyRequest {
     readonly root: string;
+    /** The checkout whose branch and revision are checked; defaults to the root. */
+    readonly checkout?: string;
     readonly runId: string;
     /** The job that acquired the lock; omitted, the run id alone names the owner. */
     readonly job?: string;

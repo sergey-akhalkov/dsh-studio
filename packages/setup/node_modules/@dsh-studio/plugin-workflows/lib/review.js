@@ -9,6 +9,7 @@ import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDi
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, worktreeDigest } from './git.js';
 import { localRecordError } from './projection.js';
+import { reconcileConflictObligation } from './merge-authorization.js';
 import { classifyFailure } from './review-queue.js';
 import { reviewInputTree } from './review-snapshot.js';
 import { setRunStatus, settleStep } from './runs.js';
@@ -834,6 +835,17 @@ export function renderReviewPrompt(input) {
     if (contextParts.length > 0)
         lines.push('', '## Context', '', contextParts.join('\n\n'));
     if (input.focused !== undefined) {
+        if (input.focused.conflict !== undefined) {
+            const conflict = input.focused.conflict;
+            lines.push('', '## Conflict resolution', '');
+            lines.push('This integration round is required because a managed merge conflict was recorded.', `The attempted base commit is \`${conflict.baseHead}\`; the attempted branch commit is \`${conflict.branchHead}\`.`);
+            if (conflict.baseRef !== undefined)
+                lines.push(`- Attempted base reference: ${conflict.baseRef}`);
+            if (conflict.reviewedHead !== undefined) {
+                lines.push(`- Resolved reviewed commit: \`${conflict.reviewedHead}\``);
+            }
+            lines.push('Confirm that the resolved change incorporates the attempted base and accounts for the conflict resolution; a previous verdict for the unresolved revision does not cover it.');
+        }
         lines.push('', previousFindingsBlock(input.focused.previous));
         lines.push('', input.focused.changes === undefined
             ? unavailableDiffBlock(input.focused)
@@ -1260,6 +1272,14 @@ function baseRecord(input, now) {
         ...(input.prepared.scopeDigest === undefined
             ? {}
             : { scopeDigest: input.prepared.scopeDigest }),
+        ...(input.prepared.reviewedHead === undefined
+            ? {}
+            : { reviewedHead: input.prepared.reviewedHead }),
+        ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+        ...(input.prepared.baseHead === undefined ? {} : { baseHead: input.prepared.baseHead }),
+        ...(input.prepared.resolutionRevision === undefined
+            ? {}
+            : { resolutionRevision: input.prepared.resolutionRevision }),
         ...(input.prepared.tree === undefined
             ? {}
             : {
@@ -1597,6 +1617,14 @@ export async function readSettledReviewRound(input) {
         }
     }
     else {
+        if (input.conflictAt !== undefined) {
+            const revision = record.resolutionRevision;
+            if (revision === undefined ||
+                revision.conflictAt.baseHead !== input.conflictAt.baseHead ||
+                revision.conflictAt.branchHead !== input.conflictAt.branchHead) {
+                return undefined;
+            }
+        }
         if (input.digests === undefined)
             return undefined;
         const digests = typeof input.digests === 'function' ? await input.digests() : input.digests;
@@ -1818,6 +1846,17 @@ function priorFindingsOf(value, acceptPass) {
         digest: value.digest,
         findings,
         ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
+        ...(() => {
+            const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined;
+            const conflict = revision !== undefined && isRecord(revision.conflictAt)
+                ? revision.conflictAt
+                : undefined;
+            return conflict !== undefined &&
+                typeof conflict.baseHead === 'string' &&
+                typeof conflict.branchHead === 'string'
+                ? { resolutionConflict: { baseHead: conflict.baseHead, branchHead: conflict.branchHead } }
+                : {};
+        })(),
         ...(Array.isArray(value.taskIds)
             ? {
                 taskIds: value.taskIds.filter((entry) => typeof entry === 'string' && TASK_ID_PATTERN.test(entry)),
@@ -1953,7 +1992,14 @@ async function focusedAttempt(input, record) {
     if (spec.scope !== 'task' && !integration)
         return undefined;
     const prior = await priorFindingsFor(input, integration);
-    if (prior === undefined || prior.digest === record.digest)
+    if (prior === undefined)
+        return undefined;
+    const requiredConflict = integration ? input.prepared.resolutionRevision?.conflictAt : undefined;
+    const conflictUncovered = requiredConflict !== undefined &&
+        (prior.resolutionConflict === undefined ||
+            prior.resolutionConflict.baseHead !== requiredConflict.baseHead ||
+            prior.resolutionConflict.branchHead !== requiredConflict.branchHead);
+    if (prior.digest === record.digest && !conflictUncovered)
         return undefined;
     if (integration) {
         // A live-worktree fallback reviews inputs that can move during the round,
@@ -1985,7 +2031,23 @@ async function focusedAttempt(input, record) {
         }));
         return {
             ids: previous.map((entry) => entry.id),
-            context: { previous, changes: built.changes, integration: true },
+            context: {
+                previous,
+                changes: built.changes,
+                integration: true,
+                ...(requiredConflict === undefined
+                    ? {}
+                    : {
+                        conflict: {
+                            baseHead: requiredConflict.baseHead,
+                            branchHead: requiredConflict.branchHead,
+                            ...(input.prepared.baseRef === undefined ? {} : { baseRef: input.prepared.baseRef }),
+                            ...(input.prepared.reviewedHead === undefined
+                                ? {}
+                                : { reviewedHead: input.prepared.reviewedHead }),
+                        },
+                    }),
+            },
         };
     }
     // A section whose covered set changed is a different review scope: a newly
@@ -2544,6 +2606,15 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
     }
     const settled = await settleFromRecord(input, published, local.path, now);
     const run = consumeReviewRequest(settled.run);
+    const authoritative = settled.settled?.record ?? published;
+    if (authoritative.verdict === 'PASS' &&
+        authoritative.scope === 'whole' &&
+        authoritative.phase === 'integration') {
+        await reconcileConflictObligation({
+            workspace: input.context.workspace,
+            change: authoritative.change,
+        }).catch(() => undefined);
+    }
     // The verified publication the step settled from — candidate or replacement.
     // An unsettled attempt returns none, so completion and notifications never
     // read the original candidate.

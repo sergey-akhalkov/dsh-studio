@@ -39,6 +39,50 @@ export function isTaskChecked(workspace: string, change: string, taskId: string)
   return checkedTaskIdsOf(workspace, change)?.includes(taskId) ?? false
 }
 
+/**
+ * Whether the signed reviewed unit of a task-review run is still the current
+ * checked unit of its change. A section must retain exactly its reviewed
+ * checked-task set; an individual task must still exist and remain checked.
+ */
+export function reviewedUnitCurrent(
+  workspace: string,
+  change: string,
+  context: Readonly<Record<string, unknown>>,
+  markdown?: string,
+): boolean {
+  let plan: string
+  if (markdown !== undefined) {
+    plan = markdown
+  } else {
+    try {
+      plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
+    } catch {
+      return false
+    }
+  }
+  const sectionKey =
+    typeof context.section === 'string' && context.section !== '' ? context.section : undefined
+  if (sectionKey !== undefined) {
+    const matches = taskSections(plan).filter((entry) => entry.key === sectionKey)
+    if (matches.length !== 1) return false
+    const section = matches[0] as TaskSection
+    const covered = new Set(section.covered.map((task) => task.id))
+    const reviewed = Array.isArray(context.taskIds)
+      ? context.taskIds.filter((id): id is string => typeof id === 'string')
+      : []
+    // A section with no checked tasks (or a replaced/deleted task) never
+    // satisfies the original reviewed set.
+    return (
+      reviewed.length > 0 &&
+      new Set(reviewed).size === reviewed.length &&
+      covered.size === reviewed.length &&
+      reviewed.every((id) => covered.has(id))
+    )
+  }
+  const taskId = typeof context.taskId === 'string' ? context.taskId : undefined
+  return taskId !== undefined && checkedTaskIds(plan).includes(taskId)
+}
+
 export interface NumberedTask {
   readonly id: string
   readonly number: string
