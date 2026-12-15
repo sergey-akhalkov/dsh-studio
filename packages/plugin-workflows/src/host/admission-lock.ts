@@ -16,12 +16,15 @@ export class AdmissionLockError extends Error {
 export interface FileLockOptions {
   readonly timeoutMs?: number
   readonly pollMs?: number
+  /** A lock older than this is reclaimed even when its owner PID is still alive. */
+  readonly staleMs?: number
   readonly signal?: AbortSignal
   readonly stopped?: () => boolean
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000
 const DEFAULT_POLL_MS = 20
+const DEFAULT_STALE_MS = 120_000
 
 const sleep = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds))
@@ -31,23 +34,31 @@ export function fileLockPath(workspace: string, name: string): string {
   return join(workspace, '.dsh', 'workflows', 'locks', `${name}.lock`)
 }
 
-async function ownerPid(lock: string): Promise<number | undefined> {
+async function ownerInfo(
+  lock: string,
+): Promise<{ readonly pid: number; readonly at?: number } | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'))
     if (typeof parsed !== 'object' || parsed === null) return undefined
-    const pid = (parsed as { pid?: unknown }).pid
-    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined
+    const record = parsed as { pid?: unknown; at?: unknown }
+    const pid = record.pid
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
+    return {
+      pid,
+      ...(typeof record.at === 'number' && Number.isFinite(record.at) ? { at: record.at } : {}),
+    }
   } catch {
     return undefined
   }
 }
 
 /** True only when the recorded owner process is proven dead. */
-async function ownerIsDead(lock: string): Promise<boolean> {
-  const pid = await ownerPid(lock)
-  if (pid === undefined) return false
+async function ownerIsDead(lock: string, staleMs: number): Promise<boolean> {
+  const owner = await ownerInfo(lock)
+  if (owner === undefined) return false
+  if (owner.at !== undefined && Date.now() - owner.at >= staleMs) return true
   try {
-    process.kill(pid, 0)
+    process.kill(owner.pid, 0)
     return false
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH'
@@ -61,6 +72,7 @@ export async function acquireFileLock(
 ): Promise<() => Promise<void>> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS
+  const staleMs = options.staleMs ?? DEFAULT_STALE_MS
   const lock = fileLockPath(workspace, name)
   const token = `${String(process.pid)}-${randomUUID()}`
   const staged = `${lock}.${token}.tmp`
@@ -123,7 +135,7 @@ export async function acquireFileLock(
         await rm(staged, { recursive: true, force: true })
         throw new AdmissionLockError(`the workflow lock could not be taken: ${String(error)}`)
       }
-      if (await ownerIsDead(lock)) {
+      if (await ownerIsDead(lock, staleMs)) {
         // Move the dead lock aside atomically so a concurrent reclaimer never
         // deletes the live lock another process just published.
         const dead = `${lock}.dead.${token}`

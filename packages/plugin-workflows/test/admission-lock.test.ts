@@ -91,6 +91,34 @@ describe('workspace admission file lock', () => {
     expect(Date.now() - started).toBeLessThan(500)
   })
 
+  it('reclaims a hung owner lock after its stale bound even when the PID is alive', async () => {
+    const root = await workspace()
+    const stale = fileLockPath(root, 'hung')
+    await mkdir(stale, { recursive: true })
+    await writeFile(
+      join(stale, 'owner.json'),
+      JSON.stringify({ token: 'hung-owner', pid: process.pid, at: Date.now() - 60_000 }),
+    )
+    // A fresh live lock with the same PID must not be reclaimed.
+    const live = fileLockPath(root, 'fresh')
+    await mkdir(live, { recursive: true })
+    await writeFile(
+      join(live, 'owner.json'),
+      JSON.stringify({ token: 'fresh-owner', pid: process.pid, at: Date.now() }),
+    )
+    await expect(
+      acquireFileLock(root, 'fresh', { timeoutMs: 40, pollMs: 5, staleMs: 120_000 }),
+    ).rejects.toBeInstanceOf(AdmissionLockError)
+    const release = await acquireFileLock(root, 'hung', {
+      timeoutMs: 500,
+      pollMs: 5,
+      staleMs: 30_000,
+    })
+    await release()
+    await expect(stat(stale)).rejects.toMatchObject({ code: 'ENOENT' })
+    await rm(live, { recursive: true, force: true })
+  })
+
   it('serializes two independent OS processes on one workspace', async () => {
     const root = await workspace()
     const child = fileURLToPath(new URL('./admission-lock-child.mjs', import.meta.url))
