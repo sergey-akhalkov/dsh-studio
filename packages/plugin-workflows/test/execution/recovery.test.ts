@@ -1,0 +1,1842 @@
+import { describe, expect, it, vi } from 'vitest'
+import type {
+  AssessmentResult,
+  AssessmentTrigger,
+  AssignmentAttempt,
+  AuthorizationRecord,
+  BottleneckRecord,
+  CapacityWait,
+  ExecutionLane,
+  ExecutionRegistryState,
+  ExecutionSummary,
+} from '../../src/host/execution/contracts.ts'
+import {
+  type AuthorizationObservation,
+  DEFAULT_MAX_RECOVERY_ATTEMPTS,
+  type IntegrationEvidence,
+  type LeadObligation,
+  type ParentObservation,
+  type RecoveryInput,
+  type ReviewEvidence,
+  type RuntimeChildObservation,
+  reconcileAssessmentObligations,
+  recoverExecution,
+  type WorkerReportObservation,
+  type WorktreeObservation,
+} from '../../src/host/execution/recovery.ts'
+import {
+  admitOperation,
+  applyDurableStop,
+  durableStop,
+  isExecutionStopped,
+  type OwnedOperation,
+  type QueuedExecutionMessage,
+  recheckAdmission,
+  revokeQueuedMessagesFor,
+  type StopExecutionDeps,
+  stoppedGeneration,
+} from '../../src/host/execution/stop.ts'
+
+const EXECUTION_ID = 'exec-auth'
+const AUTH_ID = 'auth-1'
+const ROOT_SESSION = 'session-root'
+const GENERATION = 3
+const LANE_ID = 'auth#1'
+const ATTEMPT_ID = 'assign-1'
+const WORKTREE = 'D:/worktrees/wt-auth-1'
+const BRANCH = 'lane/auth/1'
+const FINGERPRINT = 'fp-lane-1'
+const TAG = 'lane-tag: auth#1'
+
+function authRecord(overrides: Partial<AuthorizationRecord> = {}): AuthorizationRecord {
+  return {
+    authorizationId: AUTH_ID,
+    sourceKind: 'direct_owner_event',
+    sourceEventId: 'event-1',
+    rootSessionId: ROOT_SESSION,
+    originTurn: 1,
+    repositoryId: 'repo-1',
+    workspaceId: 'workspace-1',
+    scopeRevision: 1,
+    scopeKind: 'changes',
+    outcomeDigest: 'outcome-digest',
+    outcomes: [{ id: 'outcome-auth', description: 'Implement auth' }],
+    units: ['auth'],
+    allowedPaths: { auth: ['packages/plugin-auth/'] },
+    completion: 'implement',
+    parallel: true,
+    generation: GENERATION,
+    ...overrides,
+  }
+}
+
+function laneFixture(overrides: Partial<ExecutionLane> = {}): ExecutionLane {
+  return {
+    id: LANE_ID,
+    executionId: EXECUTION_ID,
+    unitId: 'auth',
+    kind: 'plan',
+    state: 'running',
+    owner: 'lead',
+    taskCoverage: ['t1', 't2'],
+    paths: ['packages/plugin-auth/'],
+    mode: 'write',
+    dependencies: [],
+    fingerprint: FINGERPRINT,
+    worktree: WORKTREE,
+    branch: BRANCH,
+    baseRevision: 'base-1',
+    ...overrides,
+  }
+}
+
+function attemptFixture(overrides: Partial<AssignmentAttempt> = {}): AssignmentAttempt {
+  return {
+    assignmentId: ATTEMPT_ID,
+    executionId: EXECUTION_ID,
+    laneId: LANE_ID,
+    kind: 'activation',
+    attemptState: 'confirmed',
+    parentSessionId: ROOT_SESSION,
+    childId: 'child-1',
+    runId: 'run-1',
+    root: WORKTREE,
+    fingerprint: FINGERPRINT,
+    tag: TAG,
+    generation: GENERATION,
+    startedAt: 100,
+    confirmedAt: 120,
+    ...overrides,
+  }
+}
+
+function summaryFixture(
+  lanes: readonly ExecutionLane[],
+  overrides: Partial<ExecutionSummary> = {},
+): ExecutionSummary {
+  return {
+    executionId: EXECUTION_ID,
+    authorizationId: AUTH_ID,
+    rootSessionId: ROOT_SESSION,
+    workspaceId: 'workspace-1',
+    repositoryId: 'repo-1',
+    scopeRevision: 1,
+    state: 'running',
+    completion: 'implement',
+    parallel: true,
+    writingLimit: 8,
+    maxWriteLanes: 8,
+    assessmentIntervalSeconds: 900,
+    outcomes: [{ id: 'outcome-auth', description: 'Implement auth' }],
+    units: [
+      {
+        id: 'auth',
+        change: 'auth',
+        tasks: ['t1', 't2'],
+        paths: ['packages/plugin-auth/'],
+      },
+    ],
+    lanes,
+    assessmentsDue: [],
+    bottleneckIds: [],
+    generation: GENERATION,
+    cancellationGeneration: 0,
+    ...overrides,
+  }
+}
+
+interface FixtureOptions {
+  readonly lanes?: readonly ExecutionLane[]
+  readonly assignments?: readonly AssignmentAttempt[]
+  readonly auth?: AuthorizationRecord
+  readonly summary?: Partial<ExecutionSummary>
+  readonly triggers?: Readonly<Record<string, readonly AssessmentTrigger[]>>
+  readonly assessments?: Readonly<Record<string, readonly AssessmentResult[]>>
+  readonly bottlenecks?: Readonly<Record<string, readonly BottleneckRecord[]>>
+  readonly waits?: Readonly<Record<string, CapacityWait>>
+  readonly stopped?: Readonly<Record<string, { readonly generation: number; readonly at: number }>>
+  readonly generation?: number
+}
+
+function makeState(options: FixtureOptions = {}): ExecutionRegistryState {
+  const lanes = options.lanes ?? [laneFixture()]
+  const assignments = options.assignments ?? []
+  const auth = options.auth ?? authRecord()
+  const summary = summaryFixture(lanes, {
+    authorizationId: auth.authorizationId,
+    completion: auth.completion,
+    parallel: auth.parallel,
+    ...options.summary,
+  })
+  return {
+    version: 1,
+    generation: options.generation ?? 7,
+    executions: { [EXECUTION_ID]: summary },
+    authorizations: { [auth.authorizationId]: auth },
+    lanes: Object.fromEntries(lanes.map((lane) => [lane.id, lane])),
+    assignments: Object.fromEntries(
+      assignments.map((assignment) => [assignment.assignmentId, assignment]),
+    ),
+    triggers: options.triggers ?? {},
+    assessments: options.assessments ?? {},
+    bottlenecks: options.bottlenecks ?? {},
+    waits: options.waits ?? {},
+    stopped: options.stopped ?? {},
+  }
+}
+
+function validAuthorization(
+  overrides: Partial<AuthorizationObservation> = {},
+): AuthorizationObservation {
+  return {
+    valid: true,
+    authorizationId: AUTH_ID,
+    rootSessionId: ROOT_SESSION,
+    repositoryId: 'repo-1',
+    workspaceId: 'workspace-1',
+    scopeRevision: 1,
+    generation: GENERATION,
+    completion: 'implement',
+    parallel: true,
+    ...overrides,
+  }
+}
+
+function runningObservation(
+  overrides: Partial<RuntimeChildObservation> = {},
+): RuntimeChildObservation {
+  return {
+    childId: 'child-1',
+    parentSessionId: ROOT_SESSION,
+    runId: 'run-1',
+    status: 'running',
+    root: WORKTREE,
+    assignmentId: ATTEMPT_ID,
+    tag: TAG,
+    fingerprint: FINGERPRINT,
+    accepted: true,
+    acceptedAt: 120,
+    startedAt: 100,
+    ...overrides,
+  }
+}
+
+function exitedObservation(
+  overrides: Partial<RuntimeChildObservation> = {},
+): RuntimeChildObservation {
+  return runningObservation({ status: 'exited', endedAt: 200, ...overrides })
+}
+
+function verifiedWorktree(overrides: Partial<WorktreeObservation> = {}): WorktreeObservation {
+  return {
+    root: WORKTREE,
+    status: 'verified',
+    branch: BRANCH,
+    head: 'head-2',
+    baseRevision: 'base-1',
+    dirtyPaths: [],
+    ...overrides,
+  }
+}
+
+function passReview(overrides: Partial<ReviewEvidence> = {}): ReviewEvidence {
+  return {
+    unitId: 'task-review:auth#1',
+    laneId: LANE_ID,
+    taskIds: ['t1', 't2'],
+    verdict: 'PASS',
+    verified: true,
+    reviewedRevision: 'head-2',
+    currentRevision: 'head-2',
+    settled: true,
+    runId: 'review-run-1',
+    ...overrides,
+  }
+}
+
+function recoverInput(
+  state: ExecutionRegistryState,
+  overrides: Partial<RecoveryInput> = {},
+): RecoveryInput {
+  return {
+    registry: state,
+    executionId: EXECUTION_ID,
+    now: 1_000,
+    authorization: validAuthorization(),
+    runtime: [],
+    worktrees: { [WORKTREE]: verifiedWorktree() },
+    ...overrides,
+  }
+}
+
+function blockersOf(report: { readonly blockers: readonly { readonly code: string }[] }): string[] {
+  return report.blockers.map((blocker) => blocker.code)
+}
+
+describe('conservative assignment recovery', () => {
+  it('confirms an accepted child from matching runtime identity without a second worker', () => {
+    const lane = laneFixture({ state: 'starting' })
+    const attempt = attemptFixture({
+      attemptState: 'accepted',
+      childId: undefined,
+      runId: undefined,
+      startedAt: undefined,
+      confirmedAt: undefined,
+    })
+    const state = makeState({ lanes: [lane], assignments: [attempt] })
+    const result = recoverExecution(recoverInput(state, { runtime: [runningObservation()] }))
+    const confirmed = result.registry.assignments[ATTEMPT_ID]
+    expect(confirmed).toMatchObject({
+      attemptState: 'confirmed',
+      childId: 'child-1',
+      runId: 'run-1',
+      root: WORKTREE,
+      confirmedAt: 120,
+    })
+    expect(result.report.assignments[0]).toMatchObject({
+      status: 'live',
+      released: false,
+    })
+    expect(result.report.actions).toEqual([])
+    expect(result.registry.lanes[LANE_ID]?.state).toBe('running')
+    expect(result.report.executionState).toBe('running')
+    expect(result.registry.generation).toBe(state.generation + 1)
+  })
+
+  it('keeps uncertain attempts reserved across crashes before and after acceptance', () => {
+    const cases: Array<{
+      readonly state: Partial<AssignmentAttempt>
+      readonly runtime: readonly RuntimeChildObservation[]
+      readonly label: string
+    }> = [
+      {
+        state: { attemptState: 'intent', childId: undefined, runId: undefined },
+        runtime: [],
+        label: 'intent without observation',
+      },
+      {
+        state: { attemptState: 'submitted', childId: undefined, runId: undefined },
+        runtime: [],
+        label: 'submitted without observation',
+      },
+      {
+        state: { attemptState: 'accepted', childId: undefined, runId: undefined },
+        runtime: [],
+        label: 'accepted without observation',
+      },
+      {
+        state: {},
+        runtime: [runningObservation({ parentSessionId: 'other-parent' })],
+        label: 'wrong parent observation',
+      },
+      {
+        state: {},
+        runtime: [runningObservation({ root: 'D:/worktrees/wt-other' })],
+        label: 'wrong root observation',
+      },
+      {
+        state: {},
+        runtime: [runningObservation({ fingerprint: 'fp-other' })],
+        label: 'wrong fingerprint observation',
+      },
+      {
+        state: {},
+        runtime: [runningObservation({ status: 'unknown' })],
+        label: 'unknown liveness',
+      },
+      {
+        state: { childId: 'child-1', runId: 'run-1' },
+        runtime: [runningObservation({ accepted: false })],
+        label: 'unaccepted running observation',
+      },
+    ]
+    for (const testCase of cases) {
+      const lane = laneFixture({ state: 'starting' })
+      const attempt = attemptFixture(testCase.state)
+      const state = makeState({ lanes: [lane], assignments: [attempt] })
+      const result = recoverExecution(recoverInput(state, { runtime: testCase.runtime }))
+      const report = result.report.assignments[0]
+      expect(report?.status, testCase.label).toBe('uncertain')
+      expect(report?.released, testCase.label).toBe(false)
+      expect(result.report.actions, testCase.label).toEqual([])
+      expect(result.report.handoffs, testCase.label).toEqual([])
+      expect(result.registry.lanes[LANE_ID]?.state, testCase.label).toBe('recovering')
+      expect(blockersOf(result.report), testCase.label).toContain('assignment_uncertain')
+      expect(result.registry.assignments[ATTEMPT_ID]?.attemptState, testCase.label).toBe(
+        testCase.state.attemptState ?? attempt.attemptState,
+      )
+    }
+  })
+
+  it('refuses reassignment when a persisted exited child is still observed active', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture({
+      attemptState: 'exited',
+      endedAt: 150,
+      failure: 'context exhausted',
+    })
+    const state = makeState({ lanes: [lane], assignments: [attempt] })
+    const result = recoverExecution(
+      recoverInput(state, {
+        runtime: [runningObservation({ status: 'exited' }), runningObservation()],
+      }),
+    )
+    expect(result.report.assignments[0]).toMatchObject({ status: 'conflict', released: false })
+    expect(result.report.lanes[0]?.state).toBe('recovering')
+    expect(result.report.actions).toEqual([])
+    expect(blockersOf(result.report)).toContain('duplicate_writer')
+  })
+
+  it('reconstructs a verified handoff for a missing report and preserves dirty work', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture()
+    const state = makeState({ lanes: [lane], assignments: [attempt] })
+    const result = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation({ failure: undefined })],
+        worktrees: {
+          [WORKTREE]: verifiedWorktree({ dirtyPaths: ['src/z.ts', 'src/a.ts', 'src/a.ts'] }),
+        },
+        reviews: [],
+      }),
+    )
+    expect(result.registry.assignments[ATTEMPT_ID]).toMatchObject({
+      attemptState: 'exited',
+      endedAt: 200,
+    })
+    expect(result.report.assignments[0]).toMatchObject({ status: 'exited', released: true })
+    expect(result.report.lanes[0]).toMatchObject({
+      previousState: 'running',
+      state: 'recovering',
+      completedTasks: [],
+      remainingTasks: ['t1', 't2'],
+      nextAction: 'replace_worker',
+    })
+    const handoff = result.report.handoffs[0]
+    expect(handoff).toMatchObject({
+      worktree: WORKTREE,
+      branch: BRANCH,
+      baseRevision: 'base-1',
+      revision: 'head-2',
+      dirtyPaths: ['src/a.ts', 'src/z.ts'],
+      completedTasks: [],
+      remainingTasks: ['t1', 't2'],
+      reportMissing: true,
+      contextExhausted: false,
+      nextAction: 'replace_worker',
+    })
+    expect(handoff?.outstandingReviews).toContainEqual({ status: 'missing', taskIds: ['t1', 't2'] })
+    expect(result.report.actions).toHaveLength(1)
+    expect(result.report.actions[0]).toMatchObject({
+      kind: 'replace_worker',
+      mode: 'activation',
+      generation: GENERATION,
+      handoff,
+    })
+    expect(result.report.preservedWorktrees).toContain(WORKTREE)
+
+    const unverifiedReport = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: {
+          [ATTEMPT_ID]: {
+            assignmentId: ATTEMPT_ID,
+            verified: false,
+            head: 'head-2',
+            completedTaskIds: ['t1', 't2'],
+          },
+        },
+        reviews: [],
+      }),
+    )
+    expect(unverifiedReport.report.handoffs[0]).toMatchObject({
+      completedTasks: [],
+      remainingTasks: ['t1', 't2'],
+      reportMissing: true,
+    })
+  })
+
+  it('does not duplicate a successor when crash recovery already persisted its intent', () => {
+    const original = attemptFixture({
+      attemptState: 'exited',
+      endedAt: 200,
+      failure: 'context exhausted',
+    })
+    const successorIntent = attemptFixture({
+      assignmentId: 'assign-2',
+      attemptState: 'intent',
+      childId: undefined,
+      runId: undefined,
+      startedAt: 1_000,
+      confirmedAt: undefined,
+    })
+    const state = makeState({
+      lanes: [laneFixture({ state: 'recovering' })],
+      assignments: [original, successorIntent],
+    })
+    const result = recoverExecution(recoverInput(state, { runtime: [], reviews: [] }))
+    expect(
+      result.report.assignments.find((entry) => entry.assignmentId === 'assign-2'),
+    ).toMatchObject({ status: 'uncertain', released: false })
+    expect(result.report.actions).toEqual([])
+    expect(result.report.handoffs).toEqual([])
+    expect(result.registry.lanes[LANE_ID]?.state).toBe('recovering')
+    expect(blockersOf(result.report)).toContain('assignment_uncertain')
+  })
+
+  it('resumes a cold-capable child after context exhaustion and replaces an incompatible child', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture({ childId: 'child-ctx', runId: 'run-ctx' })
+    const state = makeState({ lanes: [lane], assignments: [attempt] })
+    const report: WorkerReportObservation = {
+      assignmentId: ATTEMPT_ID,
+      verified: true,
+      head: 'head-2',
+      completedTaskIds: ['t1'],
+      remainingTaskIds: ['t2'],
+      changedPaths: ['src/feature.ts'],
+      contextExhausted: true,
+    }
+    const resumed = recoverExecution(
+      recoverInput(state, {
+        runtime: [
+          exitedObservation({
+            childId: 'child-ctx',
+            runId: 'run-ctx',
+            coldResumeSupported: true,
+            contextExhausted: true,
+          }),
+        ],
+        reports: { [ATTEMPT_ID]: report },
+      }),
+    )
+    expect(resumed.report.actions[0]).toMatchObject({
+      kind: 'resume_worker',
+      mode: 'cold_resume',
+    })
+    expect(resumed.report.handoffs[0]).toMatchObject({
+      childId: 'child-ctx',
+      runId: 'run-ctx',
+      completedTasks: ['t1'],
+      remainingTasks: ['t2'],
+      changedPaths: ['src/feature.ts'],
+      reportMissing: false,
+      contextExhausted: true,
+      nextAction: 'resume_worker',
+    })
+    expect(resumed.report.handoffs[0]?.evidence).toContain(`report:${ATTEMPT_ID}`)
+
+    const replaced = recoverExecution(
+      recoverInput(state, {
+        runtime: [
+          exitedObservation({
+            childId: 'child-ctx',
+            runId: 'run-ctx',
+            coldResumeSupported: false,
+            contextExhausted: true,
+          }),
+        ],
+        reports: { [ATTEMPT_ID]: report },
+      }),
+    )
+    expect(replaced.report.actions[0]).toMatchObject({
+      kind: 'replace_worker',
+      mode: 'activation',
+    })
+    expect(replaced.report.handoffs[0]?.contextExhausted).toBe(true)
+  })
+
+  it('rejects unverified or stale worktrees and foreign ownership without deleting evidence', () => {
+    const cases: Array<{
+      readonly worktree: WorktreeObservation
+      readonly code: string
+    }> = [
+      {
+        worktree: verifiedWorktree({ status: 'missing', dirtyPaths: ['src/dirty.ts'] }),
+        code: 'worktree_unverified',
+      },
+      {
+        worktree: verifiedWorktree({ status: 'unreadable', error: 'git failed' }),
+        code: 'worktree_unverified',
+      },
+      {
+        worktree: verifiedWorktree({ branch: 'lane/other' }),
+        code: 'worktree_unverified',
+      },
+      {
+        worktree: verifiedWorktree({ head: '' }),
+        code: 'worktree_unverified',
+      },
+      {
+        worktree: verifiedWorktree({ status: 'foreign' }),
+        code: 'worktree_owned_by_other',
+      },
+      {
+        worktree: verifiedWorktree({ ownerLaneId: 'auth#2' }),
+        code: 'worktree_owned_by_other',
+      },
+      {
+        worktree: verifiedWorktree({ ownerExecutionId: 'exec-other' }),
+        code: 'worktree_owned_by_other',
+      },
+    ]
+    for (const testCase of cases) {
+      const state = makeState({
+        lanes: [laneFixture()],
+        assignments: [attemptFixture()],
+      })
+      const result = recoverExecution(
+        recoverInput(state, {
+          runtime: [exitedObservation()],
+          worktrees: { [WORKTREE]: testCase.worktree },
+        }),
+      )
+      expect(result.report.actions, testCase.code).toEqual([])
+      expect(result.report.handoffs, testCase.code).toEqual([])
+      expect(result.registry.lanes[LANE_ID]?.state, testCase.code).toBe('blocked')
+      expect(result.report.lanes[0], testCase.code).toMatchObject({
+        state: 'blocked',
+        completedTasks: [],
+        remainingTasks: ['t1', 't2'],
+        nextAction: 'blocked',
+      })
+      expect(blockersOf(result.report), testCase.code).toContain(testCase.code)
+      expect(result.report.preservedWorktrees, testCase.code).toContain(WORKTREE)
+      expect(result.registry.lanes[LANE_ID]?.worktree, testCase.code).toBe(WORKTREE)
+    }
+  })
+
+  it('reconciles current PASS, stale PASS, FINDINGS and pending review evidence', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture()
+    const state = makeState({ lanes: [lane], assignments: [attempt] })
+    const completeReport: WorkerReportObservation = {
+      assignmentId: ATTEMPT_ID,
+      verified: true,
+      head: 'head-2',
+      completedTaskIds: ['t1', 't2'],
+    }
+
+    const passed = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [passReview()],
+      }),
+    )
+    expect(passed.registry.lanes[LANE_ID]?.state).toBe('completed')
+    expect(passed.report.lanes[0]).toMatchObject({
+      state: 'completed',
+      completedTasks: ['t1', 't2'],
+      remainingTasks: [],
+      outstandingReviews: [],
+      nextAction: 'none',
+    })
+    expect(passed.report.actions).toEqual([])
+
+    const stale = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [
+          passReview({
+            reviewedRevision: 'head-1',
+            currentRevision: 'head-1',
+            unitId: 'old-review',
+          }),
+        ],
+      }),
+    )
+    expect(stale.registry.lanes[LANE_ID]?.state).toBe('awaiting_review')
+    expect(stale.report.actions).toEqual([])
+    expect(stale.report.lanes[0]?.outstandingReviews).toContainEqual(
+      expect.objectContaining({ unitId: 'old-review', status: 'stale' }),
+    )
+
+    const findings = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [passReview({ verdict: 'FINDINGS', unitId: 'findings-review' })],
+      }),
+    )
+    expect(findings.registry.lanes[LANE_ID]?.state).toBe('needs_correction')
+    expect(findings.report.lanes[0]?.nextAction).toBe('correction')
+    expect(findings.report.actions).toEqual([])
+    expect(findings.report.lanes[0]?.outstandingReviews).toContainEqual(
+      expect.objectContaining({ unitId: 'findings-review', status: 'FINDINGS' }),
+    )
+
+    const pending = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [
+          passReview({
+            verdict: 'pending',
+            settled: false,
+            runId: 'review-run-live',
+            unitId: 'pending-review',
+          }),
+        ],
+      }),
+    )
+    expect(pending.registry.lanes[LANE_ID]?.state).toBe('awaiting_review')
+    expect(pending.report.actions).toEqual([])
+    expect(pending.report.lanes[0]?.outstandingReviews).toContainEqual(
+      expect.objectContaining({
+        unitId: 'pending-review',
+        status: 'pending',
+        runId: 'review-run-live',
+      }),
+    )
+
+    const unverified = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [passReview({ verified: false, unitId: 'unverified-review' })],
+      }),
+    )
+    expect(unverified.registry.lanes[LANE_ID]?.state).toBe('awaiting_review')
+    expect(unverified.report.lanes[0]?.completedTasks).toEqual(['t1', 't2'])
+    expect(unverified.report.lanes[0]?.outstandingReviews).toContainEqual(
+      expect.objectContaining({ unitId: 'unverified-review', status: 'unreadable' }),
+    )
+  })
+
+  it('preserves an in-flight integration and never repeats a verified completed integration', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture()
+    const auth = authRecord({ completion: 'archive' })
+    const state = makeState({
+      lanes: [lane],
+      assignments: [attempt],
+      auth,
+      summary: { completion: 'archive' },
+    })
+    const baseReview = passReview()
+    const completeReport: WorkerReportObservation = {
+      assignmentId: ATTEMPT_ID,
+      verified: true,
+      head: 'head-2',
+      completedTaskIds: ['t1', 't2'],
+    }
+    const runningIntegration: IntegrationEvidence = {
+      integrationId: 'integrate-1',
+      target: 'main',
+      laneIds: [LANE_ID],
+      inputDigests: ['head-2'],
+      status: 'running',
+      verified: true,
+      attempts: 1,
+    }
+    const inFlight = recoverExecution(
+      recoverInput(state, {
+        authorization: validAuthorization({ completion: 'archive' }),
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [baseReview],
+        integrations: [runningIntegration],
+      }),
+    )
+    expect(inFlight.registry.lanes[LANE_ID]?.state).toBe('awaiting_integration')
+    expect(inFlight.report.actions).toEqual([])
+    expect(inFlight.report.integrations[0]).toMatchObject({
+      integrationId: 'integrate-1',
+      status: 'running',
+      credited: false,
+      actionSelected: false,
+    })
+
+    const completed: IntegrationEvidence = {
+      ...runningIntegration,
+      status: 'completed',
+      resultRevision: 'integrated-rev',
+    }
+    const doneInput = recoverInput(state, {
+      authorization: validAuthorization({ completion: 'archive' }),
+      runtime: [exitedObservation()],
+      reports: { [ATTEMPT_ID]: completeReport },
+      reviews: [baseReview],
+      integrations: [completed, { ...completed }],
+    })
+    const completedResult = recoverExecution(doneInput)
+    expect(completedResult.registry.lanes[LANE_ID]?.state).toBe('completed')
+    expect(completedResult.report.integrations).toHaveLength(1)
+    expect(completedResult.report.integrations[0]).toMatchObject({
+      integrationId: 'integrate-1',
+      status: 'completed',
+      credited: true,
+      actionSelected: false,
+    })
+    expect(completedResult.report.actions).toEqual([])
+    const repeated = recoverExecution({ ...doneInput, registry: completedResult.registry })
+    expect(repeated.registry).toBe(completedResult.registry)
+    expect(repeated.report.actions).toEqual([])
+
+    const failed: IntegrationEvidence = {
+      ...runningIntegration,
+      status: 'failed',
+      attempts: 1,
+      maxAttempts: 3,
+    }
+    const retry = recoverExecution(
+      recoverInput(state, {
+        authorization: validAuthorization({ completion: 'archive' }),
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [baseReview],
+        integrations: [failed],
+      }),
+    )
+    expect(retry.report.actions).toContainEqual({
+      kind: 'integration',
+      executionId: EXECUTION_ID,
+      integrationId: 'integrate-1',
+      mode: 'retry',
+      target: 'main',
+      inputDigests: ['head-2'],
+      generation: GENERATION,
+    })
+    const exhausted = recoverExecution(
+      recoverInput(state, {
+        authorization: validAuthorization({ completion: 'archive' }),
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [baseReview],
+        integrations: [{ ...failed, attempts: 3 }],
+      }),
+    )
+    expect(exhausted.report.actions).toEqual([])
+    expect(blockersOf(exhausted.report)).toContain('integration_retry_budget_exhausted')
+
+    const unverified = recoverExecution(
+      recoverInput(state, {
+        authorization: validAuthorization({ completion: 'archive' }),
+        runtime: [exitedObservation()],
+        reports: { [ATTEMPT_ID]: completeReport },
+        reviews: [baseReview],
+        integrations: [{ ...completed, verified: false }],
+      }),
+    )
+    expect(unverified.registry.lanes[LANE_ID]?.state).toBe('awaiting_integration')
+    expect(unverified.report.integrations[0]?.credited).toBe(false)
+    expect(blockersOf(unverified.report)).toContain('integration_unverified')
+  })
+
+  it('blocks recovery on invalid authorization, stale generations and stale fingerprints', () => {
+    const lane = laneFixture()
+    const attempt = attemptFixture()
+    const state = makeState({
+      lanes: [lane],
+      assignments: [attempt],
+      summary: { nextAssessmentAt: 50_000 },
+    })
+    const invalid = recoverExecution(
+      recoverInput(state, {
+        authorization: validAuthorization({ valid: false, reason: 'owner withdrew' }),
+        runtime: [exitedObservation()],
+        assessment: {
+          recoveryTrigger: {
+            triggerId: 'recovery-1',
+            executionId: EXECUTION_ID,
+            kind: 'recovery',
+            observedAt: 1_000,
+            scopeRevision: 1,
+          },
+        },
+      }),
+    )
+    expect(invalid.report.executionState).toBe('blocked')
+    expect(invalid.report.actions).toEqual([])
+    expect(invalid.report.authorizationValid).toBe(false)
+    expect(invalid.registry.executions[EXECUTION_ID]).toMatchObject({
+      state: 'blocked',
+      nextAssessmentAt: null,
+    })
+    expect(invalid.registry.triggers[EXECUTION_ID]).toBeUndefined()
+    expect(invalid.report.assessment.nextAssessmentAt).toBeNull()
+    expect(blockersOf(invalid.report)).toContain('authorization_invalid')
+
+    const mismatched = recoverExecution(
+      recoverInput(state, { authorization: validAuthorization({ rootSessionId: 'foreign' }) }),
+    )
+    expect(mismatched.report.authorizationValid).toBe(false)
+    expect(mismatched.report.actions).toEqual([])
+
+    const staleGeneration = recoverExecution(
+      recoverInput(
+        makeState({
+          lanes: [lane],
+          assignments: [attemptFixture({ generation: GENERATION - 1 })],
+        }),
+        { runtime: [exitedObservation()] },
+      ),
+    )
+    expect(staleGeneration.report.actions).toEqual([])
+    expect(staleGeneration.registry.lanes[LANE_ID]?.state).toBe('blocked')
+    expect(blockersOf(staleGeneration.report)).toContain('generation_stale')
+
+    const staleFingerprint = recoverExecution(
+      recoverInput(
+        makeState({
+          lanes: [lane],
+          assignments: [attemptFixture({ fingerprint: 'fp-old' })],
+        }),
+        { runtime: [exitedObservation({ fingerprint: 'fp-old' })] },
+      ),
+    )
+    expect(staleFingerprint.report.actions).toEqual([])
+    expect(staleFingerprint.registry.lanes[LANE_ID]?.state).toBe('blocked')
+    expect(blockersOf(staleFingerprint.report)).toContain('fingerprint_stale')
+
+    const sequential = recoverExecution(
+      recoverInput(
+        makeState({
+          lanes: [lane],
+          assignments: [attempt],
+          auth: authRecord({ parallel: false }),
+        }),
+        {
+          authorization: validAuthorization({ parallel: false }),
+          runtime: [exitedObservation()],
+        },
+      ),
+    )
+    expect(sequential.report.actions).toEqual([])
+    expect(sequential.registry.lanes[LANE_ID]?.state).toBe('blocked')
+    expect(blockersOf(sequential.report)).toContain('delegation_restricted')
+  })
+
+  it('refuses duplicate writers for one lane or a shared worktree', () => {
+    const first = attemptFixture()
+    const second = attemptFixture({
+      assignmentId: 'assign-2',
+      childId: 'child-2',
+      runId: 'run-2',
+      startedAt: 150,
+      confirmedAt: 160,
+    })
+    const sameLaneState = makeState({
+      lanes: [laneFixture()],
+      assignments: [first, second],
+    })
+    const sameLane = recoverExecution(
+      recoverInput(sameLaneState, {
+        runtime: [
+          runningObservation(),
+          runningObservation({ assignmentId: 'assign-2', childId: 'child-2', runId: 'run-2' }),
+        ],
+      }),
+    )
+    expect(sameLane.report.actions).toEqual([])
+    expect(sameLane.registry.lanes[LANE_ID]?.state).toBe('recovering')
+    expect(blockersOf(sameLane.report)).toContain('duplicate_writer')
+
+    const liveLane = laneFixture({ id: 'auth#1', worktree: WORKTREE })
+    const endedLane = laneFixture({
+      id: 'auth#2',
+      taskCoverage: ['t3'],
+      worktree: WORKTREE,
+      branch: BRANCH,
+    })
+    const sharedState = makeState({
+      lanes: [liveLane, endedLane],
+      assignments: [
+        attemptFixture({ assignmentId: 'live-assign', laneId: 'auth#1' }),
+        attemptFixture({
+          assignmentId: 'ended-assign',
+          laneId: 'auth#2',
+          childId: 'child-old',
+          runId: 'run-old',
+          attemptState: 'exited',
+          endedAt: 150,
+        }),
+      ],
+    })
+    const shared = recoverExecution(
+      recoverInput(sharedState, {
+        runtime: [runningObservation({ assignmentId: 'live-assign' })],
+      }),
+    )
+    expect(shared.report.actions).toEqual([])
+    expect(shared.report.lanes.find((lane) => lane.laneId === 'auth#2')?.state).toBe('blocked')
+    expect(blockersOf(shared.report)).toContain('duplicate_writer')
+
+    const twoEnded = makeState({
+      lanes: [
+        laneFixture({ id: 'auth#1', taskCoverage: ['t1'], worktree: WORKTREE }),
+        laneFixture({ id: 'auth#2', taskCoverage: ['t2'], worktree: WORKTREE, branch: BRANCH }),
+      ],
+      assignments: [
+        attemptFixture({
+          assignmentId: 'ended-1',
+          laneId: 'auth#1',
+          childId: 'child-a',
+          runId: 'run-a',
+          attemptState: 'exited',
+          endedAt: 150,
+        }),
+        attemptFixture({
+          assignmentId: 'ended-2',
+          laneId: 'auth#2',
+          childId: 'child-b',
+          runId: 'run-b',
+          attemptState: 'exited',
+          endedAt: 150,
+        }),
+      ],
+    })
+    const queued = recoverExecution(recoverInput(twoEnded))
+    expect(queued.report.actions).toHaveLength(1)
+    expect(queued.report.actions[0]).toMatchObject({ kind: 'replace_worker', laneId: 'auth#1' })
+    expect(queued.report.lanes.find((lane) => lane.laneId === 'auth#2')?.state).toBe('blocked')
+    expect(blockersOf(queued.report)).toContain('duplicate_writer')
+  })
+
+  it('bounds recovery retries and still recovers independent lanes', () => {
+    const attempts: AssignmentAttempt[] = Array.from(
+      { length: DEFAULT_MAX_RECOVERY_ATTEMPTS + 1 },
+      (_, index) =>
+        attemptFixture({
+          assignmentId: `assign-${index + 1}`,
+          childId: `child-${index + 1}`,
+          runId: `run-${index + 1}`,
+          attemptState: 'exited',
+          endedAt: 200 + index,
+          failure: 'context exhausted',
+          startedAt: 100 + index,
+          confirmedAt: 120 + index,
+        }),
+    )
+    const exhaustedLane = laneFixture({ id: 'auth#1' })
+    const independentLane = laneFixture({
+      id: 'auth#2',
+      taskCoverage: ['t3'],
+      worktree: 'D:/worktrees/wt-auth-2',
+      branch: 'lane/auth/2',
+    })
+    const state = makeState({
+      lanes: [exhaustedLane, independentLane],
+      assignments: [
+        ...attempts,
+        attemptFixture({
+          assignmentId: 'independent',
+          laneId: 'auth#2',
+          childId: 'child-independent',
+          runId: 'run-independent',
+          attemptState: 'exited',
+          endedAt: 300,
+          root: 'D:/worktrees/wt-auth-2',
+        }),
+      ],
+    })
+    const result = recoverExecution(
+      recoverInput(state, {
+        worktrees: {
+          [WORKTREE]: verifiedWorktree(),
+          'D:/worktrees/wt-auth-2': verifiedWorktree({
+            root: 'D:/worktrees/wt-auth-2',
+            branch: 'lane/auth/2',
+            head: 'head-3',
+          }),
+        },
+      }),
+    )
+    expect(result.report.actions).toHaveLength(1)
+    expect(result.report.actions[0]).toMatchObject({
+      kind: 'replace_worker',
+      laneId: 'auth#2',
+    })
+    expect(result.report.lanes.find((lane) => lane.laneId === 'auth#1')).toMatchObject({
+      state: 'blocked',
+      nextAction: 'blocked',
+    })
+    expect(result.report.lanes.find((lane) => lane.laneId === 'auth#1')?.worktree).toBe(WORKTREE)
+    expect(blockersOf(result.report)).toContain('recovery_budget_exhausted')
+  })
+
+  it('reconciles assessment obligations without resetting triggers and preserves deadlines', () => {
+    const oldTrigger: AssessmentTrigger = {
+      triggerId: 'intake-1',
+      executionId: EXECUTION_ID,
+      kind: 'intake',
+      observedAt: 100,
+      scopeRevision: 1,
+    }
+    const recoveryTrigger: AssessmentTrigger = {
+      triggerId: 'recovery-1',
+      executionId: EXECUTION_ID,
+      kind: 'recovery',
+      observedAt: 1_000,
+      scopeRevision: 1,
+    }
+    const lane = laneFixture()
+    const state = makeState({
+      lanes: [lane],
+      assignments: [attemptFixture()],
+      summary: { nextAssessmentAt: 900_000 },
+      triggers: { [EXECUTION_ID]: [oldTrigger] },
+    })
+    const input = recoverInput(state, {
+      now: 100_000,
+      runtime: [runningObservation()],
+      assessment: { recoveryTrigger },
+    })
+    const first = recoverExecution(input)
+    expect(first.report.assessment.pendingTriggerIds).toEqual(['intake-1', 'recovery-1'])
+    expect(first.report.assessment).toMatchObject({
+      oldestObservedAt: 100,
+      overdue: true,
+      overdueSince: 60_100,
+      nextAssessmentAt: 900_000,
+      recoveryTriggerAdded: true,
+    })
+    expect(first.registry.triggers[EXECUTION_ID]).toEqual([oldTrigger, recoveryTrigger])
+    const second = recoverExecution({ ...input, registry: first.registry })
+    expect(second.registry).toBe(first.registry)
+    expect(second.report.assessment.recoveryTriggerAdded).toBe(false)
+    expect(second.report.assessment.oldestObservedAt).toBe(100)
+
+    const coveredAssessment: AssessmentResult = {
+      assessmentId: 'assessment-1',
+      triggerIds: ['intake-1'],
+      scopeRevision: 1,
+      inputDigest: 'input-digest-1',
+      coveredObligations: ['outcome-auth'],
+      proposedPartitions: [],
+      retainedConstraints: [],
+      alternatives: [],
+      bottlenecks: [],
+      actions: [],
+      releaseConditions: [],
+      uncovered: [],
+      nextReviewAt: null,
+    }
+    const covered = reconcileAssessmentObligations({
+      executionId: EXECUTION_ID,
+      scopeRevision: 1,
+      triggers: [oldTrigger],
+      assessments: [coveredAssessment],
+      active: true,
+      now: 50_000,
+      nextAssessmentAt: 900_000,
+      currentInputDigest: 'input-digest-1',
+    })
+    expect(covered.pending).toEqual([])
+    expect(covered.summary.overdue).toBe(false)
+    expect(covered.summary.nextAssessmentAt).toBe(900_000)
+
+    const staleDigest = reconcileAssessmentObligations({
+      executionId: EXECUTION_ID,
+      scopeRevision: 1,
+      triggers: [oldTrigger],
+      assessments: [coveredAssessment],
+      active: true,
+      now: 70_000,
+      nextAssessmentAt: 900_000,
+      currentInputDigest: 'input-digest-2',
+    })
+    expect(staleDigest.summary.pendingTriggerIds).toEqual(['intake-1'])
+    expect(staleDigest.summary.overdue).toBe(true)
+
+    const staleScope = reconcileAssessmentObligations({
+      executionId: EXECUTION_ID,
+      scopeRevision: 2,
+      triggers: [oldTrigger],
+      assessments: [coveredAssessment],
+      active: true,
+      now: 70_000,
+      nextAssessmentAt: 900_000,
+    })
+    expect(staleScope.summary.pendingTriggerIds).toEqual([])
+
+    const stopped = reconcileAssessmentObligations({
+      executionId: EXECUTION_ID,
+      scopeRevision: 1,
+      triggers: [oldTrigger],
+      assessments: [],
+      active: false,
+      now: 70_000,
+      nextAssessmentAt: 900_000,
+    })
+    expect(stopped.summary.nextAssessmentAt).toBeNull()
+    expect(stopped.summary.overdue).toBe(false)
+  })
+
+  it('clears a stale assessment deadline after terminal completion without reopening work', () => {
+    const state = makeState({
+      lanes: [laneFixture({ state: 'completed' })],
+      assignments: [attemptFixture({ attemptState: 'exited', endedAt: 200 })],
+      summary: { state: 'completed', nextAssessmentAt: 1_000, assessmentsDue: [] },
+    })
+    const result = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        assessment: {
+          recoveryTrigger: {
+            triggerId: 'recovery-terminal',
+            executionId: EXECUTION_ID,
+            kind: 'recovery',
+            observedAt: 1_000,
+            scopeRevision: 1,
+          },
+        },
+      }),
+    )
+    expect(result.registry.executions[EXECUTION_ID]).toMatchObject({
+      state: 'completed',
+      nextAssessmentAt: null,
+    })
+    expect(result.registry.triggers[EXECUTION_ID]).toBeUndefined()
+    expect(result.report.actions).toEqual([])
+    expect(result.report.handoffs).toEqual([])
+    expect(result.report.assessment.nextAssessmentAt).toBeNull()
+    expect(result.report.executionState).toBe('completed')
+  })
+
+  it('invalidates stale capacity waits and preserves verified waits', () => {
+    const waitingLane = laneFixture({ state: 'capacity_wait' })
+    const idleLane = laneFixture({
+      id: 'auth#2',
+      state: 'ready',
+      worktree: 'D:/worktrees/wt-auth-2',
+      branch: 'lane/auth/2',
+    })
+    const validFingerprint = FINGERPRINT
+    const staleFingerprintValue = 'fp-stale'
+    const validWait: CapacityWait = {
+      laneId: waitingLane.id,
+      executionId: EXECUTION_ID,
+      scopeRevision: 1,
+      ownerSessionId: ROOT_SESSION,
+      workspaceId: 'workspace-1',
+      fingerprint: validFingerprint,
+      mode: 'write',
+      requiredResource: 'writing',
+      effectiveLimit: 8,
+      occupyingReservationIds: ['reservation-1'],
+      firstWaitingAt: 100,
+      releaseCondition: 'writing capacity becomes available',
+    }
+    const staleWait: CapacityWait = {
+      ...validWait,
+      laneId: idleLane.id,
+      fingerprint: staleFingerprintValue,
+    }
+    const state = makeState({
+      lanes: [waitingLane, idleLane],
+      waits: { valid: validWait, stale: staleWait },
+    })
+    const result = recoverExecution(recoverInput(state))
+    expect(result.registry.waits).toEqual({ valid: validWait })
+    expect(result.report.invalidatedWaits).toEqual(['stale'])
+    expect(result.registry.lanes[waitingLane.id]?.state).toBe('capacity_wait')
+  })
+
+  it('drives lead obligations only through a verified eligible parent and never duplicates a turn', () => {
+    const state = makeState({
+      lanes: [laneFixture()],
+      assignments: [attemptFixture({ attemptState: 'exited', endedAt: 200 })],
+    })
+    const obligation: LeadObligation = {
+      obligationId: 'lead-tick-1',
+      executionId: EXECUTION_ID,
+      kind: 'task_tick',
+      state: 'pending',
+      laneId: LANE_ID,
+    }
+    const absent = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        reviews: [passReview()],
+        leadObligations: [obligation],
+      }),
+    )
+    expect(absent.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(absent.report.obligations[0]).toMatchObject({
+      obligationId: 'lead-tick-1',
+      driven: false,
+    })
+    expect(blockersOf(absent.report)).toContain('parent_unavailable')
+    expect(absent.report.parent).toMatchObject({ identityVerified: false, deliverable: false })
+
+    const wrongParent: ParentObservation = {
+      rootSessionId: 'other-root',
+      state: 'idle',
+      identityVerified: true,
+    }
+    const mismatched = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: wrongParent,
+        leadObligations: [obligation],
+      }),
+    )
+    expect(mismatched.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(blockersOf(mismatched.report)).toContain('parent_identity_unverified')
+
+    const offline: ParentObservation = {
+      rootSessionId: ROOT_SESSION,
+      state: 'offline',
+      identityVerified: true,
+      restoration: 'available',
+    }
+    const secondObligation: LeadObligation = {
+      ...obligation,
+      obligationId: 'lead-tick-2',
+      kind: 'handoff_verification',
+    }
+    const restoring = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: offline,
+        leadObligations: [obligation, secondObligation],
+      }),
+    )
+    const restoreActions = restoring.report.actions.filter((action) => action.kind === 'lead')
+    expect(restoreActions).toEqual([
+      {
+        kind: 'lead',
+        executionId: EXECUTION_ID,
+        obligationId: 'lead-tick-1',
+        mode: 'restore',
+        rootSessionId: ROOT_SESSION,
+        generation: GENERATION,
+      },
+    ])
+    expect(
+      restoring.report.obligations.find((entry) => entry.obligationId === 'lead-tick-2'),
+    ).toMatchObject({
+      driven: false,
+    })
+
+    const idleParent: ParentObservation = {
+      rootSessionId: ROOT_SESSION,
+      state: 'idle',
+      identityVerified: true,
+      continuationAllowed: true,
+    }
+    const delivered = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: idleParent,
+        leadObligations: [obligation],
+      }),
+    )
+    expect(delivered.report.actions.filter((action) => action.kind === 'lead')).toEqual([
+      {
+        kind: 'lead',
+        executionId: EXECUTION_ID,
+        obligationId: 'lead-tick-1',
+        mode: 'deliver',
+        rootSessionId: ROOT_SESSION,
+        generation: GENERATION,
+      },
+    ])
+
+    for (const settledState of ['delivering', 'accepted', 'completed', 'blocked'] as const) {
+      const settled = recoverExecution(
+        recoverInput(state, {
+          runtime: [exitedObservation()],
+          parent: idleParent,
+          leadObligations: [{ ...obligation, state: settledState }],
+        }),
+      )
+      expect(settled.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+      if (settledState === 'delivering') {
+        expect(blockersOf(settled.report)).toContain('lead_delivery_uncertain')
+      } else if (settledState === 'accepted' || settledState === 'completed') {
+        expect(blockersOf(settled.report)).not.toContain('lead_delivery_uncertain')
+      }
+    }
+
+    const busy = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: { ...idleParent, activeTurn: true },
+        leadObligations: [obligation],
+      }),
+    )
+    expect(busy.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(busy.report.obligations[0]?.reason).toContain('active turn')
+
+    const withheld = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: {
+          ...idleParent,
+          continuationAllowed: false,
+          continuationReason: 'goal round budget exhausted',
+        },
+        leadObligations: [obligation],
+      }),
+    )
+    expect(withheld.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(blockersOf(withheld.report)).toContain('continuation_withheld')
+
+    const exhausted = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: idleParent,
+        leadObligations: [{ ...obligation, attempts: 3, maxAttempts: 3 }],
+      }),
+    )
+    expect(exhausted.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(exhausted.report.obligations[0]).toMatchObject({ state: 'blocked', driven: false })
+    expect(blockersOf(exhausted.report)).toContain('lead_retry_budget_exhausted')
+
+    const restored = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: {
+          rootSessionId: ROOT_SESSION,
+          state: 'offline',
+          identityVerified: true,
+          restoration: 'restored',
+        },
+        leadObligations: [{ ...obligation, state: 'failed', attempts: 1, maxAttempts: 3 }],
+      }),
+    )
+    expect(restored.report.actions.filter((action) => action.kind === 'lead')).toEqual([
+      expect.objectContaining({ obligationId: 'lead-tick-1', mode: 'deliver' }),
+    ])
+
+    const restorationFailed = recoverExecution(
+      recoverInput(state, {
+        runtime: [exitedObservation()],
+        parent: {
+          rootSessionId: ROOT_SESSION,
+          state: 'offline',
+          identityVerified: true,
+          restoration: 'failed',
+        },
+        leadObligations: [obligation],
+      }),
+    )
+    expect(restorationFailed.report.actions.filter((action) => action.kind === 'lead')).toEqual([])
+    expect(blockersOf(restorationFailed.report)).toContain('parent_restoration_failed')
+  })
+})
+
+describe('durable stop and cancellation races', () => {
+  function stopFixtureState(): ExecutionRegistryState {
+    return makeState({
+      lanes: [laneFixture({ state: 'running' })],
+      assignments: [attemptFixture()],
+      summary: { nextAssessmentAt: 900_000, cancellationGeneration: 0 },
+      triggers: {
+        [EXECUTION_ID]: [
+          {
+            triggerId: 'intake-1',
+            executionId: EXECUTION_ID,
+            kind: 'intake',
+            observedAt: 100,
+            scopeRevision: 1,
+          },
+        ],
+      },
+      bottlenecks: {
+        [EXECUTION_ID]: [
+          {
+            id: 'bottleneck-1',
+            cause: 'serialized lanes',
+            executionId: EXECUTION_ID,
+            affectedLanes: [LANE_ID],
+            firstObservedAt: 100,
+            owner: 'lead',
+            attemptedRemedies: [],
+            expectedReleaseCondition: 'split accepted',
+            nextReviewAt: 2_000,
+          },
+        ],
+      },
+    })
+  }
+
+  it('persists stop first, disables admissions, revokes queued work and cancels owned operations', async () => {
+    const state = stopFixtureState()
+    const initialAdmission = admitOperation(state, EXECUTION_ID, 'dispatch')
+    expect(initialAdmission.allowed).toBe(true)
+    if (!initialAdmission.allowed) throw new Error('expected admission')
+    const queue: QueuedExecutionMessage[] = [
+      { messageId: 'exec-msg', executionId: EXECUTION_ID, kind: 'execution' },
+      { messageId: 'gate-msg', executionId: EXECUTION_ID, kind: 'gate' },
+      { messageId: 'assessment-msg', executionId: EXECUTION_ID, kind: 'assessment' },
+      { messageId: 'wake-msg', executionId: EXECUTION_ID, kind: 'wake' },
+      { messageId: 'retry-msg', executionId: EXECUTION_ID, kind: 'retry' },
+      { messageId: 'handoff-msg', executionId: EXECUTION_ID, kind: 'handoff' },
+      { messageId: 'review-msg', executionId: EXECUTION_ID, kind: 'review' },
+      { messageId: 'integration-msg', executionId: EXECUTION_ID, kind: 'integration' },
+      { messageId: 'foreign-msg', executionId: 'exec-other', kind: 'execution' },
+    ]
+    const calls: string[] = []
+    const cancelled: string[] = []
+    let persisted: ExecutionRegistryState | undefined
+    const operations: OwnedOperation[] = [
+      { operationId: 'assessment-1', executionId: EXECUTION_ID, kind: 'assessment' },
+      { operationId: 'handoff-1', executionId: EXECUTION_ID, kind: 'handoff' },
+      { operationId: 'integration-1', executionId: EXECUTION_ID, kind: 'integration' },
+      { operationId: 'retry-1', executionId: EXECUTION_ID, kind: 'retry' },
+      { operationId: 'review-1', executionId: EXECUTION_ID, kind: 'review' },
+      { operationId: 'worker-1', executionId: EXECUTION_ID, kind: 'worker' },
+      { operationId: 'wake-1', executionId: EXECUTION_ID, kind: 'wake' },
+      { operationId: 'foreign-op', executionId: 'exec-other', kind: 'worker' },
+    ]
+    const deps: StopExecutionDeps = {
+      persistStop: (next) => {
+        calls.push('persist')
+        persisted = next
+      },
+      revokeQueued: (executionId, generation) => {
+        calls.push(`revoke:${generation}`)
+        const result = revokeQueuedMessagesFor(queue, executionId)
+        queue.splice(0, queue.length, ...result.kept)
+        return result.revoked
+      },
+      ownedOperations: () => {
+        calls.push('list')
+        return operations
+      },
+      cancelOperation: (operation, generation) => {
+        calls.push(`cancel:${operation.operationId}:${generation}`)
+        cancelled.push(operation.operationId)
+        return true
+      },
+    }
+    const result = await durableStop(
+      state,
+      { executionId: EXECUTION_ID, at: 500, reason: 'owner stop' },
+      deps,
+    )
+    if (!result.ok) throw new Error(result.message)
+    expect(result).toMatchObject({
+      executionState: 'stopped',
+      admissionEnabled: false,
+      cancellationGeneration: 1,
+      cancellationRequested: true,
+      repeated: false,
+      revokedMessageIds: [
+        'exec-msg',
+        'gate-msg',
+        'assessment-msg',
+        'wake-msg',
+        'retry-msg',
+        'handoff-msg',
+        'review-msg',
+        'integration-msg',
+      ],
+      revokedMessagesComplete: true,
+      cancellationComplete: true,
+      errors: [],
+    })
+    expect(cancelled).toEqual([
+      'assessment-1',
+      'handoff-1',
+      'integration-1',
+      'retry-1',
+      'review-1',
+      'wake-1',
+      'worker-1',
+    ])
+    expect(calls).toEqual([
+      'persist',
+      'revoke:1',
+      'list',
+      'cancel:assessment-1:1',
+      'cancel:handoff-1:1',
+      'cancel:integration-1:1',
+      'cancel:retry-1:1',
+      'cancel:review-1:1',
+      'cancel:wake-1:1',
+      'cancel:worker-1:1',
+    ])
+    expect(queue.map((message) => message.messageId)).toEqual(['foreign-msg'])
+    expect(result.preservedWorktrees).toContain(WORKTREE)
+    expect(result.preservedEvidence).toEqual(
+      expect.arrayContaining([
+        `lane:${LANE_ID}:running`,
+        `assignment:${ATTEMPT_ID}:confirmed`,
+        'trigger:intake-1',
+        'bottleneck:bottleneck-1',
+      ]),
+    )
+    expect(persisted?.executions[EXECUTION_ID]).toMatchObject({
+      state: 'stopped',
+      cancellationGeneration: 1,
+      nextAssessmentAt: null,
+    })
+    expect(persisted?.stopped[EXECUTION_ID]).toEqual({ generation: 1, at: 500 })
+    expect(result.state.lanes[LANE_ID]?.worktree).toBe(WORKTREE)
+    expect(result.state.triggers[EXECUTION_ID]).toHaveLength(1)
+    expect(result.state.bottlenecks[EXECUTION_ID]).toHaveLength(1)
+    expect(state.executions[EXECUTION_ID]?.state).toBe('running')
+    expect(state.stopped[EXECUTION_ID]).toBeUndefined()
+
+    expect(isExecutionStopped(result.state, EXECUTION_ID)).toBe(true)
+    expect(stoppedGeneration(result.state, EXECUTION_ID)).toBe(1)
+    expect(recheckAdmission(result.state, initialAdmission.permit)).toMatchObject({
+      allowed: false,
+      reason: 'execution_stopped',
+      requiresRenewedAuthorization: true,
+    })
+    for (const kind of [
+      'dispatch',
+      'assessment',
+      'wake',
+      'retry',
+      'continuation',
+      'preparation',
+      'handoff',
+      'review',
+      'integration',
+    ] as const) {
+      expect(admitOperation(result.state, EXECUTION_ID, kind).allowed, kind).toBe(false)
+    }
+  })
+
+  it('is idempotent on repeated stop without repeated persistence, revocation or cancellation', async () => {
+    const state = stopFixtureState()
+    const first = applyDurableStop(state, EXECUTION_ID, 500, 'owner stop')
+    if (!first.ok) throw new Error(first.message)
+    expect(first.repeated).toBe(false)
+    const repeatedTransition = applyDurableStop(first.state, EXECUTION_ID, 600, 'again')
+    expect(repeatedTransition).toMatchObject({
+      ok: true,
+      repeated: true,
+      state: first.state,
+      record: { executionId: EXECUTION_ID, generation: 1, at: 500 },
+    })
+
+    const persistStop = vi.fn()
+    const revokeQueued = vi.fn(() => ['should-not-run'])
+    const ownedOperations = vi.fn(() => [])
+    const cancelOperation = vi.fn()
+    const result = await durableStop(
+      first.state,
+      { executionId: EXECUTION_ID, at: 700, reason: 'again' },
+      { persistStop, revokeQueued, ownedOperations, cancelOperation },
+    )
+    if (!result.ok) throw new Error(result.message)
+    expect(result).toMatchObject({
+      repeated: true,
+      admissionEnabled: false,
+      cancellationGeneration: 1,
+      cancellationRequested: true,
+      revokedMessageIds: [],
+      cancellationRequests: [],
+      cancellationComplete: true,
+    })
+    expect(persistStop).not.toHaveBeenCalled()
+    expect(revokeQueued).not.toHaveBeenCalled()
+    expect(ownedOperations).not.toHaveBeenCalled()
+    expect(cancelOperation).not.toHaveBeenCalled()
+    expect(result.state).toBe(first.state)
+  })
+
+  it('performs no side effects when stop persistence fails', async () => {
+    const state = stopFixtureState()
+    const revokeQueued = vi.fn(() => [])
+    const ownedOperations = vi.fn<() => readonly OwnedOperation[]>(() => [])
+    const cancelOperation = vi.fn()
+    const result = await durableStop(
+      state,
+      { executionId: EXECUTION_ID, at: 500 },
+      {
+        persistStop: () => {
+          throw new Error('disk unavailable')
+        },
+        revokeQueued,
+        ownedOperations,
+        cancelOperation,
+      },
+    )
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'STOP_NOT_PERSISTED',
+      retryable: true,
+    })
+    expect(revokeQueued).not.toHaveBeenCalled()
+    expect(ownedOperations).not.toHaveBeenCalled()
+    expect(cancelOperation).not.toHaveBeenCalled()
+    expect(admitOperation(state, EXECUTION_ID, 'dispatch').allowed).toBe(true)
+    expect(isExecutionStopped(state, EXECUTION_ID)).toBe(false)
+  })
+
+  it('keeps the stop durable and reports failed revocation or cancellation requests', async () => {
+    const state = stopFixtureState()
+    let persisted: ExecutionRegistryState | undefined
+    const result = await durableStop(
+      state,
+      { executionId: EXECUTION_ID, at: 500 },
+      {
+        persistStop: (next) => {
+          persisted = next
+        },
+        revokeQueued: () => {
+          throw new Error('queue offline')
+        },
+        ownedOperations: () => [
+          { operationId: 'op-ok', executionId: EXECUTION_ID, kind: 'review' },
+          { operationId: 'op-declined', executionId: EXECUTION_ID, kind: 'retry' },
+          { operationId: 'op-throws', executionId: EXECUTION_ID, kind: 'handoff' },
+        ],
+        cancelOperation: (operation) => {
+          if (operation.operationId === 'op-declined') return false
+          if (operation.operationId === 'op-throws') throw new Error('cancel failed')
+          return true
+        },
+      },
+    )
+    if (!result.ok) throw new Error(result.message)
+    expect(result.state.stopped[EXECUTION_ID]).toEqual({ generation: 1, at: 500 })
+    expect(persisted?.stopped[EXECUTION_ID]).toEqual({ generation: 1, at: 500 })
+    expect(result.revokedMessagesComplete).toBe(false)
+    expect(result.cancellationComplete).toBe(false)
+    expect(result.cancellationRequested).toBe(false)
+    expect(result.cancellationRequests).toEqual([
+      {
+        operationId: 'op-declined',
+        requested: false,
+        error: 'the cancellation request was declined',
+      },
+      { operationId: 'op-ok', requested: true },
+      { operationId: 'op-throws', requested: false, error: 'cancel failed' },
+    ])
+    expect(result.errors).toHaveLength(2)
+    expect(admitOperation(result.state, EXECUTION_ID, 'retry').allowed).toBe(false)
+    expect(result.preservedWorktrees).toContain(WORKTREE)
+  })
+
+  it('rechecks a pre-stop preparation permit after the stop and denies every operation boundary', async () => {
+    const state = stopFixtureState()
+    const permitResult = admitOperation(state, EXECUTION_ID, 'preparation')
+    if (!permitResult.allowed) throw new Error('expected preparation permit')
+    let releasePreparation = (): void => {}
+    const preparationGate = new Promise<void>((resolve) => {
+      releasePreparation = resolve
+    })
+    let dispatchedAfterStop = false
+    let stoppedState: ExecutionRegistryState = state
+    const pendingDispatch = (async () => {
+      await preparationGate
+      if (recheckAdmission(stoppedState, permitResult.permit).allowed) {
+        dispatchedAfterStop = true
+      }
+    })()
+    const stopResult = await durableStop(
+      state,
+      { executionId: EXECUTION_ID, at: 500 },
+      {
+        persistStop: (next) => {
+          stoppedState = next
+        },
+        revokeQueued: () => [],
+        ownedOperations: () => [
+          { operationId: 'prep-1', executionId: EXECUTION_ID, kind: 'preparation' },
+        ],
+        cancelOperation: () => true,
+      },
+    )
+    if (!stopResult.ok) throw new Error(stopResult.message)
+    releasePreparation()
+    await pendingDispatch
+    expect(dispatchedAfterStop).toBe(false)
+    expect(recheckAdmission(stoppedState, permitResult.permit).allowed).toBe(false)
+  })
+
+  it('prevents late events, recovery triggers and automatic resume after restart', async () => {
+    const state = stopFixtureState()
+    const result = await durableStop(
+      state,
+      { executionId: EXECUTION_ID, at: 500 },
+      {
+        persistStop: () => {},
+        revokeQueued: () => [],
+        ownedOperations: () => [],
+        cancelOperation: () => true,
+      },
+    )
+    if (!result.ok) throw new Error(result.message)
+    const restarted = JSON.parse(JSON.stringify(result.state)) as ExecutionRegistryState
+    expect(isExecutionStopped(restarted, EXECUTION_ID)).toBe(true)
+    expect(admitOperation(restarted, EXECUTION_ID, 'wake')).toMatchObject({
+      allowed: false,
+      reason: 'execution_stopped',
+      requiresRenewedAuthorization: true,
+    })
+    expect(
+      admitOperation(restarted, EXECUTION_ID, 'assessment', result.cancellationGeneration - 1),
+    ).toMatchObject({ allowed: false, reason: 'execution_stopped' })
+
+    const lateEvent = recoverExecution(
+      recoverInput(restarted, {
+        authorization: validAuthorization({ generation: GENERATION + 1 }),
+        runtime: [runningObservation({ status: 'exited', endedAt: 600 })],
+        reports: {
+          [ATTEMPT_ID]: {
+            assignmentId: ATTEMPT_ID,
+            verified: true,
+            head: 'head-2',
+            completedTaskIds: ['t1', 't2'],
+          },
+        },
+        reviews: [passReview()],
+        assessment: {
+          recoveryTrigger: {
+            triggerId: 'recovery-after-stop',
+            executionId: EXECUTION_ID,
+            kind: 'recovery',
+            observedAt: 600,
+            scopeRevision: 1,
+          },
+        },
+        leadObligations: [
+          {
+            obligationId: 'late-tick',
+            executionId: EXECUTION_ID,
+            kind: 'task_tick',
+            state: 'pending',
+          },
+        ],
+        integrations: [
+          {
+            integrationId: 'integrate-after-stop',
+            target: 'main',
+            inputDigests: ['head-2'],
+            status: 'failed',
+            verified: true,
+            attempts: 0,
+          },
+        ],
+      }),
+    )
+    expect(lateEvent.registry).toBe(restarted)
+    expect(lateEvent.report.executionState).toBe('stopped')
+    expect(lateEvent.report.actions).toEqual([])
+    expect(lateEvent.report.handoffs).toEqual([])
+    expect(lateEvent.registry.triggers[EXECUTION_ID]?.map((trigger) => trigger.triggerId)).toEqual([
+      'intake-1',
+    ])
+    expect(lateEvent.report.assessment).toMatchObject({
+      nextAssessmentAt: null,
+      overdue: false,
+      recoveryTriggerAdded: false,
+    })
+    expect(lateEvent.report.obligations[0]).toMatchObject({
+      obligationId: 'late-tick',
+      state: 'pending',
+      driven: false,
+      reason: 'execution_stopped',
+    })
+    expect(lateEvent.report.integrations[0]).toMatchObject({
+      integrationId: 'integrate-after-stop',
+      credited: false,
+      actionSelected: false,
+      reason: 'execution_stopped',
+    })
+    expect(lateEvent.report.preservedWorktrees).toContain(WORKTREE)
+    expect(lateEvent.report.preservedEvidence).toContain('trigger:intake-1')
+  })
+})
