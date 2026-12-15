@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
-import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
+import { appTokenEnv, isAppLogin } from './github.js';
+import { appPushUrl, pushEnvironment } from './implementation.js';
+import { acquireLease, appendJournalEntry, compareAndSwapJsonFile, readIdentity, readJournal, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, } from './state.js';
 /**
  * The dependency update job: one Host-owned procedure per inventory row, the
  * upstream-replacement assessment gate, and the per-run report under
@@ -16,11 +20,8 @@ import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, read
  * assessment, an already-open dependency pull request, or a failed gate; the
  * aggregated pull request itself belongs to the publication path.
  *
- * The inventory is read from the checkout's committed
- * `inventory.generated.ts`, the generated form the dashboard serves and
- * `pnpm gen:check` keeps in sync with `dependencies.yml`; this package ships no
- * YAML parser and adds no dependency for one. The shared check is injected as a
- * seam for the same reason: no sibling plugin is imported here.
+ * The inventory is read from the checkout's committed `dependencies.yml`; the
+ * generated module is never a fallback. The shared check is injected as a seam.
  *
  * One batch belongs to one run: `check`, `prepare`, and `open` share the
  * dependency lease, and a report is only replaced after the work it already
@@ -30,8 +31,6 @@ import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, read
 const JOB = 'dependency-update';
 /** Repository path of the inventory's owning document. */
 const INVENTORY_DOCUMENT = 'packages/plugin-dependencies/dependencies.yml';
-/** Repository path of the generated inventory module the checkout carries. */
-const INVENTORY_MODULE = 'packages/plugin-dependencies/src/host/inventory.generated.ts';
 /** The run report inside the automation checkout. */
 const REPORT = join('.dsh', 'backlog', 'dependency', 'report.json');
 /** Head prefix of the aggregated dependency pull request. */
@@ -48,14 +47,18 @@ const ROW_STATES = new Set([
     'could-not-check',
 ]);
 /** The ordered steps; a run executes each needed step once. */
-const STEPS = ['install', 'build', 'gen', 'validate'];
+const STEPS = ['install', 'gen', 'build', 'gen2', 'gen:check', 'validate:repo'];
 /** The pnpm invocation of each step. */
 const STEP_ARGUMENTS = {
     install: ['install'],
-    build: ['build'],
     gen: ['gen'],
-    validate: ['validate:repo'],
+    build: ['build'],
+    gen2: ['gen'],
+    'gen:check': ['gen:check'],
+    'validate:repo': ['validate:repo'],
 };
+/** The full repository update cycle shared by repository-effect procedures. */
+const REPO_STEPS = STEPS;
 /**
  * Rows deferred with a retirement even when they are not selected themselves.
  * The DSH engine target can supply desktop Computer Use, whose migration removes
@@ -65,6 +68,18 @@ const DEPENDENTS = new Map([['dsh-engine', ['nuphus-mcp']]]);
 /** A JSON dependency pin in a package manifest. */
 function jsonPin(path, name, prefix = '') {
     return { path, before: `"${name}": "${prefix}`, after: '"' };
+}
+function jsonPinAll(path, name, prefix = '') {
+    return { path, before: `"${name}": "${prefix}`, after: '"', all: true };
+}
+function docPin(path, before, after, options = {}) {
+    return {
+        path,
+        before,
+        after,
+        ...(options.all === true ? { all: true } : {}),
+        ...(options.optional === true ? { optional: true } : {}),
+    };
 }
 /** A packageManager pin in the root manifest. */
 const PACKAGE_MANAGER_PIN = {
@@ -78,6 +93,89 @@ const NOTICE_CODEX_PIN = {
     before: 'pinned npm release `@openai/codex` `',
     after: '`',
 };
+const OPENSPEC_LOCK = 'packages/plugin-openspec/openspec.lock.json';
+const PONYTAIL_LOCK = 'packages/plugin-ponytail/ponytail.lock.json';
+const ANSWER_PAGE_LOCK = 'packages/plugin-answer-page/answer-page.lock.json';
+const DOCS_INSTALL = 'docs/install.md';
+const INSTALL_PS1 = 'install.ps1';
+const DSH_JSON = 'dsh.json';
+const CODEX_README = 'packages/plugin-codex-subagent/README.md';
+const DOCS_CODEX = 'docs/codex-subagent.md';
+const OPENSPEC_SCRIPT = {
+    kind: 'script',
+    program: 'pnpm',
+    args: ({ target }) => [
+        'openspec:update',
+        '--version',
+        target,
+    ],
+    label: ({ target }) => `pnpm openspec:update --version ${target}`,
+};
+const PONYTAIL_SCRIPT = {
+    kind: 'script',
+    program: 'pnpm',
+    args: ({ target }) => [
+        'ponytail:update',
+        '--version',
+        target,
+    ],
+    label: ({ target }) => `pnpm ponytail:update --version ${target}`,
+};
+const ANSWER_PAGE_SCRIPT = {
+    kind: 'script',
+    program: 'pnpm',
+    args: ({ target }) => [
+        'answer-page:update',
+        '--version',
+        target,
+    ],
+    label: ({ target }) => `pnpm answer-page:update --version ${target}`,
+};
+const CODEX_FORK_SCRIPT = {
+    kind: 'script',
+    program: 'pnpm',
+    args: ({ current, target }) => [
+        'codex-fork:rebase',
+        '--target',
+        target,
+        '--current',
+        current,
+    ],
+    label: ({ current, target }) => `pnpm codex-fork:rebase --target ${target} --current ${current}`,
+};
+const OPENSPEC_DOCS_PINS = [
+    {
+        path: DOCS_INSTALL,
+        before: 'npm install -g @fission-ai/openspec@',
+        after: '\n',
+        all: true,
+        optional: true,
+    },
+];
+function openspecInventoryPins(from) {
+    return [
+        { row: 'openspec-assets', before: 'pinned: ', after: '\n', from },
+        { row: 'openspec-cli', before: 'pinned: ', after: '\n', from },
+        { before: 'command: "npm install -g @fission-ai/openspec@', after: '"', from },
+    ];
+}
+const SERENA_DOC_PINS = [
+    docPin('docs/setup-composition.md', '- serena-agent==', '\n', { optional: true }),
+    docPin('docs/lazy-mcp.md', '"serena-agent==', '"', { all: true, optional: true }),
+    docPin('docs/lazy-mcp.md', '`serena-agent==', '`', { optional: true }),
+];
+const CODEX_DOC_PINS = [
+    docPin('README.md', 'ships `@openai/codex` ', ';', { optional: true }),
+    docPin('README.md', 'runs `@openai/codex` ', ' and', { optional: true }),
+    docPin(CODEX_README, '(`@openai/codex` `', '`)', { optional: true }),
+    docPin(CODEX_README, 'verified against the bundled `@openai/codex` ', ',', {
+        optional: true,
+    }),
+    docPin(CODEX_README, '- Bundled CLI: `@openai/codex` `', '`', { optional: true }),
+    docPin(DOCS_CODEX, 'dependency `@openai/codex` `', '`', { optional: true }),
+    docPin(DOCS_CODEX, 'verified against the bundled `@openai/codex` ', ',', { optional: true }),
+    docPin(DOCS_CODEX, 'bundled `@openai/codex`\n', ' dependency', { optional: true }),
+];
 /** The Hindsight runtime pin the setup defaults declare. */
 const DEFAULTS_SERENA_PIN = {
     path: 'packages/setup/defaults.yml',
@@ -88,74 +186,277 @@ const DEFAULTS_SERENA_PIN = {
 function inventoryPin(row, before, after = '\n', from) {
     return { row, before, after, ...(from === undefined ? {} : { from }) };
 }
-/**
- * The one exact procedure per inventory row. A row without an entry here has no
- * Host-owned procedure yet, so `prepare` and `open` refuse it instead of running
- * the inventory's documented text.
- */
+/** The one exact procedure per inventory row; unsupported rows refuse atomically. */
 const PROCEDURES = new Map([
+    {
+        row: 'openspec-assets',
+        documents: [{ path: OPENSPEC_LOCK, before: '"version": "', after: '"' }],
+        inventory: openspecInventoryPins('openspec-assets'),
+        steps: REPO_STEPS,
+        commands: [OPENSPEC_SCRIPT],
+        script: 'openspec:update',
+    },
+    {
+        row: 'openspec-cli',
+        documents: OPENSPEC_DOCS_PINS,
+        inventory: openspecInventoryPins('openspec-cli'),
+        steps: REPO_STEPS,
+        commands: [
+            {
+                kind: 'machine',
+                program: 'npm',
+                args: ({ target }) => [
+                    'install',
+                    '-g',
+                    `@fission-ai/openspec@${target}`,
+                ],
+                label: ({ target }) => `npm install -g @fission-ai/openspec@${target}`,
+            },
+            OPENSPEC_SCRIPT,
+        ],
+        script: 'openspec:update',
+    },
+    {
+        row: 'ponytail-assets',
+        documents: [{ path: PONYTAIL_LOCK, before: '"version": "', after: '"' }],
+        inventory: [inventoryPin('ponytail-assets', 'pinned: ')],
+        steps: REPO_STEPS,
+        commands: [PONYTAIL_SCRIPT],
+        script: 'ponytail:update',
+    },
+    {
+        row: 'answer-page-assets',
+        documents: [{ path: ANSWER_PAGE_LOCK, before: '"version": "', after: '"' }],
+        inventory: [inventoryPin('answer-page-assets', 'pinned: ')],
+        steps: REPO_STEPS,
+        commands: [ANSWER_PAGE_SCRIPT],
+        script: 'answer-page:update',
+    },
+    {
+        row: 'huashu-design',
+        documents: [
+            docPin(DSH_JSON, 'github:alchaincyf/huashu-design#', '"'),
+            docPin(INSTALL_PS1, 'github:alchaincyf/huashu-design#', "'"),
+        ],
+        inventory: [inventoryPin('huashu-design', 'pinned: ')],
+        steps: REPO_STEPS,
+        ownerActions: [
+            {
+                action: () => 'Compare the new upstream SKILL.md with the adapter DESCRIPTION in packages/plugin-huashu-design/src/host/index.ts and re-sync it when the trigger words or scope changed',
+                reason: 'The upstream skill is Chinese-only; its prose cannot be merged mechanically by the Host.',
+            },
+        ],
+    },
     {
         row: 'hindsight-package',
         documents: [
             jsonPin('packages/plugin-hindsight/package.json', '@vectorize-io/hindsight-coding-agents'),
+            { ...jsonPin('package.json', '@vectorize-io/hindsight-coding-agents'), optional: true },
         ],
         inventory: [inventoryPin('hindsight-package', 'pinned: ')],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
+    },
+    {
+        row: 'hindsight-embed',
+        documents: [
+            docPin(INSTALL_PS1, "$ToolVersion = '", "'"),
+            docPin(INSTALL_PS1, "$ApiVersion = '", "'"),
+        ],
+        inventory: [inventoryPin('hindsight-embed', 'pinned: ')],
+        steps: REPO_STEPS,
+        ownerActions: [
+            {
+                action: () => 'install.ps1 -HindsightOnly',
+                reason: 'Run the installer from an ordinary PowerShell window; the session never runs the installer.',
+            },
+        ],
     },
     {
         row: 'fflate',
         documents: [jsonPin('packages/plugin-hindsight/package.json', 'fflate')],
         inventory: [inventoryPin('fflate', 'pinned: ')],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
     },
     {
         row: 'mcp-client',
         documents: [jsonPin('packages/plugin-mcp-lazy/package.json', '@modelcontextprotocol/client')],
         inventory: [inventoryPin('mcp-client', 'pinned: ')],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
     },
     {
         row: 'yaml',
-        documents: [jsonPin('packages/plugin-workflows/package.json', 'yaml')],
+        documents: [
+            jsonPin('packages/plugin-workflows/package.json', 'yaml'),
+            jsonPin('packages/plugin-backlog/package.json', 'yaml'),
+            { ...jsonPin('package.json', 'yaml'), optional: true },
+        ],
         inventory: [inventoryPin('yaml', 'pinned: ')],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
     },
     {
         row: 'schemastery',
         documents: [
-            jsonPin('packages/plugin-codex-subagent/package.json', '@deepseek-ai/schemastery', '~'),
+            jsonPinAll('packages/plugin-codex-subagent/package.json', '@deepseek-ai/schemastery', '~'),
+            jsonPinAll('packages/plugin-workflows/package.json', '@deepseek-ai/schemastery', '~'),
+            jsonPinAll('packages/plugin-worktrees/package.json', '@deepseek-ai/schemastery', '~'),
+            jsonPinAll('packages/plugin-goal-continuity/package.json', '@deepseek-ai/schemastery', '~'),
+            jsonPinAll('packages/plugin-coordinator/package.json', '@deepseek-ai/schemastery', '~'),
         ],
         inventory: [
             inventoryPin('schemastery', 'pinned: '),
             inventoryPin('schemastery', 'range: "~', '"'),
         ],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
     },
     {
         row: 'openai-codex',
         documents: [
             jsonPin('packages/plugin-codex-subagent/package.json', '@openai/codex'),
             NOTICE_CODEX_PIN,
+            { ...jsonPin('package.json', '@openai/codex'), optional: true },
+            ...CODEX_DOC_PINS,
         ],
         inventory: [
             inventoryPin('openai-codex', 'pinned: '),
             inventoryPin('codex-fork', 'version: ', '\n', 'openai-codex'),
         ],
-        steps: ['install', 'build', 'gen', 'validate'],
+        steps: REPO_STEPS,
+    },
+    {
+        row: 'codex-fork',
+        inventory: [],
+        steps: REPO_STEPS,
+        commands: [CODEX_FORK_SCRIPT],
+        script: 'codex-fork:rebase',
+        verify: {
+            kind: 'machine',
+            program: 'pnpm',
+            args: () => ['exec', 'vitest', 'run', 'packages/plugin-codex-subagent/test'],
+            label: () => 'pnpm exec vitest run packages/plugin-codex-subagent/test',
+        },
     },
     {
         row: 'serena-agent',
-        documents: [DEFAULTS_SERENA_PIN],
+        documents: [DEFAULTS_SERENA_PIN, ...SERENA_DOC_PINS],
         inventory: [inventoryPin('serena-agent', 'pinned: ')],
-        steps: ['gen', 'validate'],
+        steps: REPO_STEPS,
+    },
+    {
+        row: 'dsh-engine',
+        documents: [
+            docPin(DSH_JSON, '"enginesDsh": "', '"', { optional: true }),
+            docPin(INSTALL_PS1, "$DshEngineRange = '", "'", { optional: true }),
+        ],
+        inventory: [],
+        steps: REPO_STEPS,
+        ownerActions: [
+            {
+                action: () => 'Install a DeepSeek Harness runtime inside the declared range and restart the application',
+                reason: 'The running application owns its runtime; the job never replaces it.',
+            },
+        ],
+    },
+    {
+        row: 'node',
+        documents: [docPin('package.json', '"node": "', '"')],
+        inventory: [],
+        steps: REPO_STEPS,
+        ownerActions: [
+            {
+                action: () => 'Install a Node.js runtime inside the declared range and restart the application',
+                reason: 'The running application owns its runtime; the job never swaps it.',
+            },
+        ],
     },
     {
         row: 'pnpm',
         documents: [PACKAGE_MANAGER_PIN],
         inventory: [inventoryPin('pnpm', 'pinned: ')],
-        steps: ['install', 'validate'],
+        steps: REPO_STEPS,
+    },
+    {
+        row: 'uv',
+        inventory: [],
+        steps: [],
+        commands: [
+            {
+                kind: 'machine',
+                program: 'uv',
+                args: () => ['self', 'update'],
+                label: () => 'uv self update',
+            },
+        ],
+    },
+    {
+        row: 'nuphus-mcp',
+        inventory: [],
+        steps: [],
+        commands: [
+            {
+                kind: 'machine',
+                program: 'npm',
+                args: () => ['install', '-g', '@nuphus/nuphus-mcp@latest'],
+                label: () => 'npm install -g @nuphus/nuphus-mcp@latest',
+            },
+        ],
+    },
+    {
+        row: 'playwright',
+        inventory: [],
+        steps: [],
+        commands: [
+            {
+                kind: 'machine',
+                program: 'python',
+                args: () => ['-m', 'pip', 'install', '--upgrade', 'playwright'],
+                label: () => 'python -m pip install --upgrade playwright',
+            },
+            {
+                kind: 'machine',
+                program: 'python',
+                args: () => ['-m', 'playwright', 'install', 'chromium'],
+                label: () => 'python -m playwright install chromium',
+            },
+        ],
+    },
+    {
+        row: 'rtk',
+        inventory: [],
+        steps: [],
+        ownerActions: [
+            {
+                action: () => 'Install rtk from the project installation guide (winget or Homebrew), then run rtk --version and rtk gain',
+                reason: 'The inventory documents only the installation guide; the Host never guesses a package manager.',
+            },
+        ],
+    },
+    {
+        row: 'python',
+        inventory: [],
+        steps: [],
+        ownerActions: [
+            {
+                action: () => 'Install Python 3 from https://www.python.org/downloads/ and run python -m playwright install chromium',
+                reason: 'The inventory documents only the download page; no exact idempotent command exists.',
+            },
+        ],
+    },
+    {
+        row: 'ffmpeg',
+        inventory: [],
+        steps: [],
+        ownerActions: [
+            {
+                action: () => 'Install ffmpeg and put it on PATH, then verify a video export with audio',
+                reason: 'The inventory documents only the presence requirement; the Host never guesses an installer.',
+            },
+        ],
     },
 ].map((procedure) => [procedure.row, procedure]));
+/** Every inventory row id that has one Host-owned procedure. */
+export function dependencyProcedureRows() {
+    return [...PROCEDURES.keys()].sort();
+}
 const JSON_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [
@@ -222,10 +523,6 @@ async function readReport(root) {
     }
     return parsed;
 }
-async function writeReport(root, report) {
-    await ensureStateDirectory(root);
-    await writeJsonFile(dependencyReportFile(root), report);
-}
 /** The checkout HEAD the batch is bound to. */
 async function readHead(git, root, signal) {
     const result = await git.run('git', ['rev-parse', 'HEAD'], {
@@ -258,48 +555,40 @@ function leaseLost(action) {
         finished: true,
     };
 }
-/**
- * Write one owned report, refusing before the write when this attempt lost the lease.
- *
- * shortcut: the lease is re-read immediately before the atomic write instead of
- * holding it across the write; upgrade when a report write must be a compare-and-set.
- */
-async function ownedReportWrite(root, seams, ownership, action, report) {
-    if (!(await stillOwns(root, seams, ownership)))
-        return leaseLost(action);
-    await writeReport(root, report);
-    return undefined;
+/** Write one owned report through compare-and-set on the stored report. */
+async function ownedReportWrite(root, seams, ownership, action, expected, report) {
+    let current = expected;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost(action);
+        const swapped = await compareAndSwapJsonFile(dependencyReportFile(root), current, report);
+        if (swapped)
+            return undefined;
+        // A legitimate live owner retries against the current report on conflict;
+        // it never blind-writes over the document that changed underneath it.
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost(action);
+        const reread = await readReport(root);
+        current = reread === undefined ? undefined : reread;
+    }
+    return leaseLost(action);
 }
-/**
- * Read the inventory the checkout carries. The generated module is the same
- * validated document the dashboard serves and `pnpm gen:check` keeps in sync
- * with `dependencies.yml`; parsing its embedded JSON needs no YAML parser.
- *
- * shortcut: the checked inventory is the committed generated module, not the
- * YAML document; upgrade when a fetched tree can carry an absent or stale
- * module (`gen:check` keeps both files in sync today).
- */
+/** Read the inventory from the target checkout's `dependencies.yml`. */
 async function readInventory(root) {
-    const path = join(root, INVENTORY_MODULE);
+    const path = join(root, INVENTORY_DOCUMENT);
     let text;
     try {
         text = await readFile(path, 'utf8');
     }
     catch {
-        throw new Error(`The checkout "${root}" has no readable ${INVENTORY_MODULE}; restore the inventory and run \`pnpm gen\` there, then retry`);
-    }
-    const marker = 'export const INVENTORY';
-    const at = text.indexOf(marker);
-    const open = at === -1 ? -1 : text.indexOf('{', at);
-    if (at === -1 || open === -1) {
-        throw new Error(`The checkout "${root}" carries an unreadable ${INVENTORY_MODULE}; regenerate it with \`pnpm gen\` and retry`);
+        throw new Error(`The checkout "${root}" has no readable ${INVENTORY_DOCUMENT}; restore the document there and retry the check`);
     }
     let parsed;
     try {
-        parsed = JSON.parse(text.slice(open));
+        parsed = parseYaml(text);
     }
     catch {
-        throw new Error(`The checkout "${root}" carries a ${INVENTORY_MODULE} that is not the generated inventory JSON; regenerate it with \`pnpm gen\` and retry`);
+        throw new Error(`The checkout "${root}" carries an unreadable ${INVENTORY_DOCUMENT}; restore the document there and retry the check`);
     }
     if (!isRecord(parsed) || !Array.isArray(parsed.rows)) {
         throw new Error(`The checkout "${root}" carries no inventory rows in ${INVENTORY_DOCUMENT}`);
@@ -480,13 +769,27 @@ async function carriedBatch(root, previous, rows, sha, inventory) {
     const known = new Set(inventory.map((row) => row.id));
     const deferred = previous.deferred.filter((item) => known.has(item.row));
     const gates = reverted || procedures.length === 0 || previous.sha !== sha ? [] : previous.gates;
-    return { procedures, assessments, deferred, gates };
+    const keptRevision = !reverted && procedures.length > 0 && previous.sha === sha;
+    return {
+        procedures,
+        assessments,
+        deferred,
+        gates,
+        machineActions: keptRevision ? (previous.machineActions ?? []) : [],
+        ownerActions: keptRevision ? (previous.ownerActions ?? []) : [],
+    };
 }
 /** The `check` action: the shared check, the carried batch, and the selection. */
-async function checkAction(seams, root, ownership, signal) {
+async function checkAction(seams, root, ownership, targetSha, signal) {
     const previous = await readReport(root);
     const inventory = await readInventory(root);
     const before = await readHead(seams.git, root, signal);
+    if (before !== targetSha) {
+        return {
+            result: failure('check', 'stale', `The dependency checkout HEAD ${before} differs from fetched origin/main ${targetSha}; check out the fetched target or rerun the job, because the automation never resets local state`),
+            finished: true,
+        };
+    }
     const checked = await seams.check({
         root,
         inventory: inventory.document,
@@ -506,7 +809,14 @@ async function checkAction(seams, root, ownership, signal) {
     const { selected, skipped } = selectRows(rows);
     const at = new Date(seams.now()).toISOString();
     const carried = previous === undefined
-        ? { procedures: [], assessments: [], deferred: [], gates: [] }
+        ? {
+            procedures: [],
+            assessments: [],
+            deferred: [],
+            gates: [],
+            machineActions: [],
+            ownerActions: [],
+        }
         : await carriedBatch(root, previous, rows, before, inventory.rows);
     const report = {
         runId: ownership.runId,
@@ -514,7 +824,7 @@ async function checkAction(seams, root, ownership, signal) {
         attempt: ownership.attempt,
         fetchedAt: at,
         date: at.slice(0, 10),
-        sha: before,
+        sha: targetSha,
         checkedAt: typeof checked.checkedAt === 'string' ? checked.checkedAt : at,
         rows,
         selected: selected.map((row) => row.id),
@@ -523,6 +833,8 @@ async function checkAction(seams, root, ownership, signal) {
         deferred: carried.deferred,
         procedures: carried.procedures,
         gates: carried.gates,
+        machineActions: carried.machineActions,
+        ownerActions: carried.ownerActions,
         pullRequest: null,
     };
     // A stale attempt never writes into the batch: the lease must still be this
@@ -535,11 +847,13 @@ async function checkAction(seams, root, ownership, signal) {
     if (previous !== undefined && reportOwner(previous).runId !== ownership.runId) {
         await journalBatch(root, previous, 'expired');
     }
-    await writeReport(root, report);
+    const lost = await ownedReportWrite(root, seams, ownership, 'check', previous, report);
+    if (lost !== undefined)
+        return lost;
     await journalBatch(root, report, 'confirmed');
     return {
         result: success('check', {
-            sha: before,
+            sha: targetSha,
             complete: checked.complete === true,
             selected: selected.map((row) => ({
                 id: row.id,
@@ -795,39 +1109,66 @@ function routeRetirements(report, assessment) {
 function replaceOnce(text, edit, label) {
     if (edit.find === '')
         throw new Error(`The ${label} edit is empty; check the procedure table`);
-    let offset = 0;
-    let scope = text;
     if (edit.row !== undefined) {
         const marker = `  - id: ${edit.row}\n`;
-        const start = text.indexOf(marker);
-        if (start === -1)
-            throw new Error(`${label} has no row block "${edit.row}"`);
-        const next = text.indexOf('\n  - id: ', start + marker.length);
-        const end = next === -1 ? text.length : next + 1;
-        offset = start;
-        scope = text.slice(start, end);
+        let search = 0;
+        let chosen;
+        for (;;) {
+            const start = text.indexOf(marker, search);
+            if (start === -1)
+                break;
+            const next = text.indexOf('\n  - id: ', start + marker.length);
+            const end = next === -1 ? text.length : next + 1;
+            const scope = text.slice(start, end);
+            if (scope.includes(edit.find)) {
+                if (chosen !== undefined)
+                    throw new Error(`${label} has more than one "${edit.row}" block carrying the pin; the pin is ambiguous`);
+                chosen = { start, scope };
+            }
+            search = end;
+        }
+        if (chosen === undefined) {
+            throw new Error(`${label} has no row block "${edit.row}" carrying ${JSON.stringify(edit.find)}`);
+        }
+        if (edit.all === true) {
+            return (text.slice(0, chosen.start) +
+                chosen.scope.replaceAll(edit.find, edit.replace) +
+                text.slice(chosen.start + chosen.scope.length));
+        }
+        const first = chosen.scope.indexOf(edit.find);
+        if (chosen.scope.indexOf(edit.find, first + edit.find.length) !== -1) {
+            throw new Error(`${label} carries ${JSON.stringify(edit.find)} more than once; the pin cannot be identified. Re-run check on the fetched tree`);
+        }
+        const at = chosen.start + first;
+        return text.slice(0, at) + edit.replace + text.slice(at + edit.find.length);
     }
-    const first = scope.indexOf(edit.find);
+    const first = text.indexOf(edit.find);
     if (first === -1) {
         throw new Error(`${label} no longer carries ${JSON.stringify(edit.find)}; the pin is not where its row says it is. Re-run check on the fetched tree`);
     }
-    if (scope.indexOf(edit.find, first + edit.find.length) !== -1) {
+    if (edit.all === true)
+        return text.replaceAll(edit.find, edit.replace);
+    if (text.indexOf(edit.find, first + edit.find.length) !== -1) {
         throw new Error(`${label} carries ${JSON.stringify(edit.find)} more than once; the pin cannot be identified. Re-run check on the fetched tree`);
     }
-    const at = offset + first;
-    return text.slice(0, at) + edit.replace + text.slice(at + edit.find.length);
+    return text.slice(0, first) + edit.replace + text.slice(first + edit.find.length);
 }
 /** Whether one literal is present, optionally inside one inventory row block. */
 function carriesPin(text, pin) {
     if (pin.row === undefined)
         return text.includes(pin.find);
     const marker = `  - id: ${pin.row}\n`;
-    const start = text.indexOf(marker);
-    if (start === -1)
-        return false;
-    const next = text.indexOf('\n  - id: ', start + marker.length);
-    const end = next === -1 ? text.length : next + 1;
-    return text.slice(start, end).includes(pin.find);
+    let search = 0;
+    for (;;) {
+        const start = text.indexOf(marker, search);
+        if (start === -1)
+            return false;
+        const next = text.indexOf('\n  - id: ', start + marker.length);
+        const end = next === -1 ? text.length : next + 1;
+        if (text.slice(start, end).includes(pin.find))
+            return true;
+        search = end;
+    }
 }
 /** Plan every routine row's documents before any file is written. */
 async function planEdits(root, report, routine) {
@@ -855,11 +1196,25 @@ async function planEdits(root, report, routine) {
             const documents = new Set();
             const pins = [];
             for (const pin of procedure.documents ?? []) {
-                const text = await readDocument(pin.path);
+                let text;
+                try {
+                    text = await readDocument(pin.path);
+                }
+                catch (error) {
+                    if (pin.optional === true)
+                        continue;
+                    throw error;
+                }
                 const replacement = `${pin.before}${pair.target}${pin.after}`;
+                if (text.includes(replacement)) {
+                    documents.add(pin.path);
+                    pins.push({ path: pin.path, text: replacement });
+                    continue;
+                }
                 files.set(pin.path, replaceOnce(text, {
                     find: `${pin.before}${pair.current}${pin.after}`,
                     replace: replacement,
+                    ...(pin.all === true ? { all: true } : {}),
                 }, pin.path));
                 documents.add(pin.path);
                 pins.push({ path: pin.path, text: replacement });
@@ -874,7 +1229,7 @@ async function planEdits(root, report, routine) {
                 files.set(INVENTORY_DOCUMENT, replaceOnce(text, {
                     find: `${pin.before}${source.current}${pin.after}`,
                     replace: replacement,
-                    row: pin.row,
+                    ...(pin.row === undefined ? {} : { row: pin.row }),
                 }, INVENTORY_DOCUMENT));
                 documents.add(INVENTORY_DOCUMENT);
                 pins.push({ path: INVENTORY_DOCUMENT, text: replacement, row: pin.row });
@@ -883,7 +1238,10 @@ async function planEdits(root, report, routine) {
                 row: id,
                 target: pair.target,
                 documents: [...documents],
-                commands: procedure.steps.map((step) => `pnpm ${STEP_ARGUMENTS[step].join(' ')}`),
+                commands: [
+                    ...(procedure.commands ?? []).map((command) => command.label(pair)),
+                    ...procedure.steps.map((step) => `pnpm ${STEP_ARGUMENTS[step].join(' ')}`),
+                ],
                 pins,
             });
         }
@@ -913,6 +1271,36 @@ async function runStep(run, root, step, signal) {
         ...(firstError === undefined || firstError === '' ? {} : { firstError }),
     };
 }
+/** Run one procedure script or machine command through the argv-only runner. */
+async function runProcedureCommand(input) {
+    const args = input.command.args(input.pair);
+    const invocation = commandInvocation(input.command.program, args);
+    const result = await input.run.run(invocation.command, invocation.args, {
+        cwd: input.root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    const firstError = result.exitCode === 0 ? undefined : firstLine(result.stderr) || firstLine(result.stdout);
+    return {
+        row: input.row,
+        command: input.command.label(input.pair),
+        args,
+        exitCode: result.exitCode,
+        ...(firstError === undefined || firstError === '' ? {} : { firstError }),
+        label: input.command.label(input.pair),
+    };
+}
+/** Whether the checkout's root manifest declares one package script. */
+async function hasPackageScript(root, script) {
+    try {
+        const parsed = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+        if (!isRecord(parsed) || !isRecord(parsed.scripts))
+            return false;
+        return typeof parsed.scripts[script] === 'string';
+    }
+    catch {
+        return false;
+    }
+}
 /** The first applied row whose resolved evidence differs from the one it ran under. */
 function reappliedAssessment(report, records) {
     const applied = new Set(report.procedures.map((procedure) => procedure.row));
@@ -934,7 +1322,7 @@ function driftRemedy(procedure) {
     return `The working tree no longer carries the prepared ${procedure.target} of row "${procedure.row}"; restore the prepared documents or run action "check" again`;
 }
 /** The `prepare` action: assessments, retirement routing, then routine rows. */
-async function prepareAction(seams, root, ownership, input, signal) {
+async function prepareAction(seams, root, ownership, input, targetSha, signal) {
     const report = await readReport(root);
     if (report === undefined) {
         return {
@@ -943,6 +1331,12 @@ async function prepareAction(seams, root, ownership, input, signal) {
         };
     }
     const head = await readHead(seams.git, root, signal);
+    if (targetSha !== report.sha) {
+        return {
+            result: failure('prepare', 'stale', `The fetched origin/main moved from ${report.sha} to ${targetSha}; run action "check" again so the report matches the fetched tree`),
+            finished: true,
+        };
+    }
     if (head !== report.sha) {
         return {
             result: failure('prepare', 'stale', `The checkout HEAD moved from ${report.sha} to ${head}; run action "check" again so the report matches the fetched tree`),
@@ -1029,14 +1423,14 @@ async function prepareAction(seams, root, ownership, input, signal) {
     if (reportOwner(report).runId !== ownership.runId) {
         await journalBatch(root, report, 'expired');
     }
-    const assessedLost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed);
+    const assessedLost = await ownedReportWrite(root, seams, ownership, 'prepare', report, assessed);
     if (assessedLost !== undefined)
         return assessedLost;
     if (!runGate) {
         const completedAt = report.completedAt ?? (routine.length === 0 ? new Date(seams.now()).toISOString() : undefined);
         if (completedAt !== undefined) {
             const completed = { ...assessed, completedAt };
-            const completedLost = await ownedReportWrite(root, seams, ownership, 'prepare', completed);
+            const completedLost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed, completed);
             if (completedLost !== undefined)
                 return completedLost;
             if (!(await stillOwns(root, seams, ownership)))
@@ -1068,6 +1462,48 @@ async function prepareAction(seams, root, ownership, input, signal) {
             finished: false,
         };
     }
+    // A script or machine command can fail; it runs before any planned document
+    // is written, and its result is recorded even when it stops the row.
+    const machineActions = [...(report.machineActions ?? [])];
+    for (const id of pending) {
+        const procedure = PROCEDURES.get(id);
+        if (procedure === undefined)
+            continue;
+        if (procedure.script !== undefined && !(await hasPackageScript(root, procedure.script))) {
+            return {
+                result: failure('prepare', 'command', `Row "${id}" requires the package.json script "${procedure.script}", but it is missing; restore the script and retry`),
+                finished: false,
+            };
+        }
+        const pair = updatePair(report, id);
+        if ('remedy' in pair) {
+            return { result: failure('prepare', 'edit', pair.remedy), finished: false };
+        }
+        for (const command of procedure.commands ?? []) {
+            if (!(await stillOwns(root, seams, ownership)))
+                return leaseLost('prepare');
+            const result = await runProcedureCommand({
+                run: seams.run,
+                root,
+                row: id,
+                command,
+                pair,
+                ...(signal === undefined ? {} : { signal }),
+            });
+            const { label, ...record } = result;
+            machineActions.push(record);
+            if (result.exitCode !== 0) {
+                const failed = { ...assessed, machineActions };
+                const failedLost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed, failed);
+                if (failedLost !== undefined)
+                    return failedLost;
+                return {
+                    result: failure('prepare', 'command', `\`${label}\` exited ${String(result.exitCode)}${result.firstError === undefined ? '' : `: ${result.firstError}`}; the row stopped and no pull request may open`),
+                    finished: false,
+                };
+            }
+        }
+    }
     const plan = await planEdits(root, report, pending);
     if ('remedy' in plan)
         return { result: failure('prepare', 'edit', plan.remedy), finished: false };
@@ -1086,8 +1522,28 @@ async function prepareAction(seams, root, ownership, input, signal) {
             pins: row.pins,
         })),
     ];
-    const staged = { ...assessed, procedures };
-    const stagedLost = await ownedReportWrite(root, seams, ownership, 'prepare', staged);
+    const ownerActions = [...(report.ownerActions ?? [])];
+    const knownOwnerActions = new Set(ownerActions.map((item) => `${item.row}\u0000${item.action}\u0000${item.reason}`));
+    for (const row of plan.rows) {
+        const procedure = PROCEDURES.get(row.row);
+        const pair = updatePair(report, row.row);
+        if (procedure === undefined || 'remedy' in pair)
+            continue;
+        for (const ownerAction of procedure.ownerActions ?? []) {
+            const item = {
+                row: row.row,
+                action: ownerAction.action(pair),
+                reason: ownerAction.reason,
+            };
+            const key = `${item.row}\u0000${item.action}\u0000${item.reason}`;
+            if (knownOwnerActions.has(key))
+                continue;
+            knownOwnerActions.add(key);
+            ownerActions.push(item);
+        }
+    }
+    const staged = { ...assessed, procedures, machineActions, ownerActions };
+    const stagedLost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed, staged);
     if (stagedLost !== undefined)
         return stagedLost;
     // The gate covers every applied row, including the rows an earlier run
@@ -1103,7 +1559,7 @@ async function prepareAction(seams, root, ownership, input, signal) {
         const gate = await runStep(seams.run, root, step, signal);
         gates.push(gate);
         if (gate.exitCode !== 0) {
-            const failedLost = await ownedReportWrite(root, seams, ownership, 'prepare', {
+            const failedLost = await ownedReportWrite(root, seams, ownership, 'prepare', staged, {
                 ...staged,
                 gates,
             });
@@ -1116,7 +1572,7 @@ async function prepareAction(seams, root, ownership, input, signal) {
         }
     }
     const finalReport = { ...staged, gates };
-    const finalLost = await ownedReportWrite(root, seams, ownership, 'prepare', finalReport);
+    const finalLost = await ownedReportWrite(root, seams, ownership, 'prepare', staged, finalReport);
     if (finalLost !== undefined)
         return finalLost;
     return {
@@ -1130,6 +1586,8 @@ async function prepareAction(seams, root, ownership, input, signal) {
             })),
             deferred,
             skipped: report.skipped,
+            machineActions,
+            ownerActions,
             completed: finalReport.completedAt !== undefined,
             ready: routine.length > 0,
             report: dependencyReportFile(root),
@@ -1162,8 +1620,8 @@ function storedAssessments(report) {
  * shortcut: 1000 open pull requests is the page bound; upgrade when a
  * repository can exceed it with one of ours.
  */
-async function findOpenPullRequest(seams, root, signal) {
-    const result = await seams.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '1000', '--json', 'number,headRefName'], { cwd: root, ...(signal === undefined ? {} : { signal }) });
+async function findOpenPullRequest(seams, root, token, signal) {
+    const result = await seams.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '1000', '--json', 'number,headRefName'], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
     if (result.exitCode !== 0) {
         return {
             remedy: `Run \`gh pr list --state open\` in the automation checkout; the open dependency pull requests could not be read: ${firstLine(result.stderr)}`,
@@ -1196,8 +1654,221 @@ async function findOpenPullRequest(seams, root, signal) {
     }
     return { open: false };
 }
+const GLOBAL_GATE_COMMANDS = [
+    { args: ['gen'] },
+    { args: ['check'] },
+    { args: ['gen:check'] },
+    { args: ['validate:repo'] },
+    { args: ['validate:composition'] },
+    { args: ['validate:installer'] },
+];
+/** Run one globally ordered publication gate command in the automation checkout. */
+async function runGlobalGate(run, root, args, signal) {
+    const invocation = commandInvocation('pnpm', args);
+    const result = await run.run(invocation.command, invocation.args, {
+        cwd: root,
+        ...(signal === undefined ? {} : { signal }),
+    });
+    const firstError = result.exitCode === 0 ? undefined : firstLine(result.stderr) || firstLine(result.stdout);
+    return {
+        command: `pnpm ${args.join(' ')}`,
+        exitCode: result.exitCode,
+        ...(firstError === undefined || firstError === '' ? {} : { firstError }),
+    };
+}
+/** The entry paths the dependency job owns when it makes the aggregated commit. */
+function dependencyOwnedPath(report, path) {
+    if (path === INVENTORY_DOCUMENT || path === 'pnpm-lock.yaml')
+        return true;
+    if (path === 'packages/setup/package.json' ||
+        path === 'packages/setup/cordis.patch.yml' ||
+        path.startsWith('packages/setup/node_modules/@dsh-studio/') ||
+        path.startsWith('packages/setup/node_modules/@deepseek-ai/') ||
+        path === 'packages/plugin-dependencies/src/host/inventory.generated.ts') {
+        return true;
+    }
+    for (const procedure of report.procedures) {
+        if (procedure.documents.includes(path))
+            return true;
+        const owned = {
+            'openspec-assets': ['packages/plugin-openspec/'],
+            'openspec-cli': ['packages/plugin-openspec/'],
+            'ponytail-assets': ['packages/plugin-ponytail/'],
+            'answer-page-assets': ['packages/plugin-answer-page/'],
+            'codex-fork': ['packages/plugin-codex-subagent/'],
+            'huashu-design': ['packages/plugin-huashu-design/'],
+            'openai-codex': ['packages/plugin-codex-subagent/'],
+            'serena-agent': ['packages/setup/defaults.yml', 'packages/setup/cordis.patch.yml'],
+        };
+        for (const prefix of owned[procedure.row] ?? []) {
+            if (path === prefix || path.startsWith(prefix))
+                return true;
+        }
+        if (path.startsWith('packages/setup/node_modules/@dsh-studio/'))
+            return true;
+    }
+    return false;
+}
+/** Parse `git status --porcelain` paths. */
+function porcelainPaths(stdout) {
+    const paths = [];
+    for (const line of stdout.split(/\r?\n/u)) {
+        if (line.trim().length < 4)
+            continue;
+        let path = line.slice(3).trim();
+        const arrow = path.indexOf(' -> ');
+        if (arrow !== -1)
+            path = path.slice(arrow + 4);
+        path = path.replace(/^"|"$/gu, '');
+        if (path !== '')
+            paths.push(path);
+    }
+    return [...new Set(paths)].sort();
+}
+/** The JSON package version in one git revision, when readable. */
+async function versionAt(git, root, revision, path, signal) {
+    const shown = await git.run('git', ['show', `${revision}:${path}`], {
+        cwd: root,
+        ...(signal === undefined ? {} : { signal }),
+    });
+    if (shown.exitCode !== 0)
+        return undefined;
+    try {
+        const parsed = JSON.parse(shown.stdout);
+        return isRecord(parsed) && typeof parsed.version === 'string' ? parsed.version : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Refuse any shared-version change or release-note path before publication. */
+async function versionGuard(seams, root, changed, signal) {
+    if (changed.some((path) => /(^|\/)(CHANGELOG|RELEASE|release-notes)(\.|$)/iu.test(path) ||
+        path.startsWith('docs/releas'))) {
+        return 'The dependency batch touches a release-note path; the shared version and release notes are an owner release decision, so nothing was pushed';
+    }
+    const manifests = new Set(['package.json']);
+    for (const path of changed) {
+        if (/^(?:packages\/[^/]+\/)?package\.json$/u.test(path))
+            manifests.add(path);
+    }
+    for (const manifest of manifests) {
+        let local;
+        try {
+            local = JSON.parse(await readFile(join(root, manifest), 'utf8'));
+        }
+        catch {
+            continue;
+        }
+        if (!isRecord(local) || typeof local.version !== 'string')
+            continue;
+        const base = await versionAt(seams.git, root, 'origin/main', manifest, signal);
+        if (base === undefined) {
+            return `The shared version of origin/main:${manifest} could not be read; nothing was pushed`;
+        }
+        if (local.version !== base) {
+            return `The dependency batch changes the shared version of ${manifest} from ${base} to ${local.version}; a version bump is a release decision, so nothing was pushed`;
+        }
+    }
+    return undefined;
+}
+/** The Markdown body of the aggregated dependency pull request. */
+async function pullRequestBody(root, report) {
+    let risks = new Map();
+    try {
+        const parsed = parseYaml(await readFile(join(root, INVENTORY_DOCUMENT), 'utf8'));
+        if (isRecord(parsed) && Array.isArray(parsed.rows)) {
+            const found = new Map();
+            for (const entry of parsed.rows) {
+                if (isRecord(entry) && typeof entry.id === 'string' && typeof entry.risk === 'string') {
+                    found.set(entry.id, entry.risk);
+                }
+            }
+            risks = found;
+        }
+    }
+    catch {
+        risks = new Map();
+    }
+    const updated = [];
+    for (const procedure of report.procedures) {
+        const row = report.rows.find((entry) => entry.id === procedure.row);
+        const owning = [...procedure.documents].filter((path) => path !== INVENTORY_DOCUMENT);
+        updated.push(`- \`${procedure.row}\`: ${row?.current ?? '?'} -> ${procedure.target} (${owning.length === 0 ? INVENTORY_DOCUMENT : owning.map((path) => `\`${path}\``).join(', ')})`);
+    }
+    const checks = report.gates.map((gate) => `- \`${gate.command}\`: exit ${String(gate.exitCode)}${gate.firstError === undefined ? '' : ` (${gate.firstError})`}`);
+    const machineActions = (report.machineActions ?? []).map((action) => `- \`${action.row}\`: \`${action.command}\` -> exit ${String(action.exitCode)}${action.firstError === undefined ? '' : ` (${action.firstError})`}`);
+    const ownerActions = (report.ownerActions ?? []).map((action) => `- \`${action.row}\`: owner action \`${action.action}\` (${action.reason})`);
+    const skipped = report.skipped.map((row) => `- \`${row.id}\`: ${row.state} — ${row.reason}`);
+    const riskLines = [];
+    for (const procedure of report.procedures) {
+        const risk = risks.get(procedure.row);
+        if (risk !== undefined)
+            riskLines.push(`- \`${procedure.row}\`: ${risk}`);
+    }
+    for (const item of report.deferred) {
+        riskLines.push(`- Deferred retirement \`${item.row}\` / \`${item.plugin}\` (${item.capability}) — ${item.nextAction}${item.change === undefined ? '' : ` [OpenSpec change: ${item.change}]`}${item.pullRequest === undefined ? '' : ` [implementation PR #${String(item.pullRequest)}]`}`);
+    }
+    const section = (heading, lines) => `## ${heading}\n${lines.length === 0 ? '- None' : lines.join('\n')}`;
+    return [
+        section('Updated', updated),
+        section('Checks', checks),
+        section('Machine actions', [...machineActions, ...ownerActions]),
+        section('Skipped', skipped),
+        section('Risks', riskLines),
+        '',
+    ].join('\n\n');
+}
+/** The current publication journal state for one report date. */
+async function dependencyPublicationEntry(root, date) {
+    const journal = await readJournal(root);
+    const entries = (journal?.entries ?? []).filter((entry) => entry.kind === 'publication' && entry.key === `dependency-pr/${date}`);
+    const confirmed = entries.find((entry) => entry.phase === 'confirmed');
+    const attempted = [...entries].reverse().find((entry) => entry.phase === 'attempted');
+    const chosen = confirmed ?? attempted;
+    if (chosen === undefined)
+        return undefined;
+    const number = chosen.data?.['number'];
+    return {
+        phase: chosen.phase,
+        ...(typeof number === 'number' ? { number } : {}),
+        ...(chosen.attempt === undefined ? {} : { attempt: chosen.attempt }),
+    };
+}
+async function recordDependencyPublication(root, input) {
+    await appendJournalEntry(root, {
+        kind: 'publication',
+        key: `dependency-pr/${input.date}`,
+        phase: input.phase,
+        runId: input.runId,
+        owner: { job: JOB, runId: input.runId },
+        attempt: input.attempt,
+        data: {
+            destination: `pr/${input.branch}`,
+            revision: input.revision,
+            branch: input.branch,
+            ...(input.number === undefined ? {} : { number: input.number }),
+        },
+    });
+}
+/** Find an already created PR for the dependency branch after a lost response. */
+async function listedPullRequestNumber(gh, root, token, branch, signal) {
+    const listed = await gh.run('gh', ['pr', 'list', '--state', 'all', '--head', branch, '--limit', '1', '--json', 'number'], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
+    if (listed.exitCode !== 0)
+        return undefined;
+    try {
+        const parsed = JSON.parse(listed.stdout);
+        if (!Array.isArray(parsed))
+            return undefined;
+        const found = parsed.find((entry) => isRecord(entry) && typeof entry.number === 'number');
+        return isRecord(found) ? found.number : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 /** The `open` action: every guard that must hold before publication. */
-async function openAction(seams, root, ownership, signal) {
+async function openAction(seams, root, ownership, targetSha, signal) {
     const report = await readReport(root);
     if (report === undefined) {
         return {
@@ -1206,9 +1877,9 @@ async function openAction(seams, root, ownership, signal) {
         };
     }
     const head = await readHead(seams.git, root, signal);
-    if (head !== report.sha) {
+    if (head !== report.sha || targetSha !== report.sha) {
         return {
-            result: failure('open', 'stale', `The checkout HEAD moved from ${report.sha} to ${head}; run action "check" and "prepare" again so the report matches the fetched tree`),
+            result: failure('open', 'stale', `The checkout HEAD ${head} or fetched origin/main ${targetSha} moved from the report's ${report.sha}; run action "check" and "prepare" again so the report matches the fetched tree`),
             finished: true,
         };
     }
@@ -1279,29 +1950,352 @@ async function openAction(seams, root, ownership, signal) {
             finished: true,
         };
     }
-    const existing = await findOpenPullRequest(seams, root, signal);
+    const token = await seams.token(root, signal);
+    const config = seams.readConfig(root);
+    const branch = `${BRANCH_PREFIX}${report.date}`;
+    const existing = await findOpenPullRequest(seams, root, token, signal);
     if ('remedy' in existing) {
         return { result: failure('open', 'github', existing.remedy), finished: false };
     }
+    const publication = await dependencyPublicationEntry(root, report.date);
+    let adopted;
     if (existing.open) {
-        return {
-            result: failure('open', 'pull-request', `Dependency pull request #${String(existing.number)} on \`${existing.branch}\` is already open; close or merge it before the next batch`),
-            finished: false,
+        if (existing.branch === branch &&
+            publication?.phase === 'attempted' &&
+            publication.attempt !== undefined) {
+            adopted = existing.number;
+        }
+        else {
+            return {
+                result: failure('open', 'pull-request', `Dependency pull request #${String(existing.number)} on \`${existing.branch}\` is already open; close or merge it before the next batch`),
+                finished: false,
+            };
+        }
+    }
+    // The publication gate runs in one fixed order; the first non-zero result
+    // stops the run, persists its evidence, leaves edits uncommitted, and opens nothing.
+    const gates = [...report.gates];
+    for (const command of GLOBAL_GATE_COMMANDS) {
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost('open');
+        const gate = await runGlobalGate(seams.run, root, command.args, signal);
+        gates.push(gate);
+        if (gate.exitCode !== 0) {
+            const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
+                ...report,
+                gates,
+            });
+            if (failedLost !== undefined)
+                return failedLost;
+            return {
+                result: failure('open', 'command', `\`${gate.command}\` exited ${String(gate.exitCode)}${gate.firstError === undefined ? '' : `: ${gate.firstError}`}; the gate stopped the run and no pull request was opened`),
+                finished: false,
+            };
+        }
+    }
+    const machineActions = [...(report.machineActions ?? [])];
+    for (const id of routine) {
+        const verify = PROCEDURES.get(id)?.verify;
+        if (verify === undefined)
+            continue;
+        const pair = updatePair(report, id);
+        if ('remedy' in pair)
+            continue;
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost('open');
+        const result = await runProcedureCommand({
+            run: seams.run,
+            root,
+            row: id,
+            command: verify,
+            pair,
+            ...(signal === undefined ? {} : { signal }),
+        });
+        const { label, ...record } = result;
+        machineActions.push(record);
+        const gate = {
+            command: label,
+            exitCode: result.exitCode,
+            ...(result.firstError === undefined ? {} : { firstError: result.firstError }),
         };
+        gates.push(gate);
+        if (gate.exitCode !== 0) {
+            const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
+                ...report,
+                gates,
+                machineActions,
+            });
+            if (failedLost !== undefined)
+                return failedLost;
+            return {
+                result: failure('open', 'command', `\`${gate.command}\` exited ${String(gate.exitCode)}${gate.firstError === undefined ? '' : `: ${gate.firstError}`}; the row verification stopped the run and no pull request was opened`),
+                finished: false,
+            };
+        }
     }
     if (!(await stillOwns(root, seams, ownership)))
         return leaseLost('open');
-    await journalBatch(root, await handedOff(root, report, ownership), 'consumed', ownership.attempt);
+    const persisted = { ...report, gates, machineActions };
+    const persistedLost = await ownedReportWrite(root, seams, ownership, 'open', report, persisted);
+    if (persistedLost !== undefined)
+        return persistedLost;
+    let pullRequestNumber = adopted ?? null;
+    if (adopted === undefined) {
+        const status = await seams.git.run('git', ['status', '--porcelain'], {
+            cwd: root,
+            ...(signal === undefined ? {} : { signal }),
+        });
+        if (status.exitCode !== 0) {
+            return {
+                result: failure('open', 'git', `The automation checkout status could not be read: ${firstLine(status.stderr)}; nothing was pushed`),
+                finished: false,
+            };
+        }
+        const ownedChanged = porcelainPaths(status.stdout).filter((path) => dependencyOwnedPath(report, path));
+        if (ownedChanged.length === 0 && publication === undefined) {
+            const consumedLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
+                ...persisted,
+                pullRequest: null,
+            });
+            if (consumedLost !== undefined)
+                return consumedLost;
+            if (!(await stillOwns(root, seams, ownership)))
+                return leaseLost('open');
+            await journalBatch(root, await handedOff(root, persisted, ownership), 'consumed', ownership.attempt);
+            return {
+                result: success('open', {
+                    sha: report.sha,
+                    ready: true,
+                    completed: false,
+                    pullRequest: null,
+                    selected: report.selected,
+                    applied: report.procedures,
+                    deferred: report.deferred,
+                    note: 'Every guard passed; the batch changed no repository file and opened no pull request',
+                }),
+                finished: true,
+            };
+        }
+        const guard = await versionGuard(seams, root, ownedChanged, signal);
+        if (guard !== undefined) {
+            return { result: failure('open', 'version', guard), finished: false };
+        }
+        if (ownedChanged.length > 0) {
+            const currentBranch = await seams.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+                cwd: root,
+                ...(signal === undefined ? {} : { signal }),
+            });
+            if (currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== branch) {
+                let switched = await seams.git.run('git', ['switch', '-c', branch], {
+                    cwd: root,
+                    ...(signal === undefined ? {} : { signal }),
+                });
+                if (switched.exitCode !== 0) {
+                    switched = await seams.git.run('git', ['switch', branch], {
+                        cwd: root,
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                }
+                if (switched.exitCode !== 0) {
+                    return {
+                        result: failure('open', 'git', `The dependency branch \`${branch}\` could not be created: ${firstLine(switched.stderr)}`),
+                        finished: false,
+                    };
+                }
+            }
+            const title = `chore(deps): update plugin dependencies — ${report.date}`;
+            const added = await seams.git.run('git', ['add', '--', ...ownedChanged], {
+                cwd: root,
+                ...(signal === undefined ? {} : { signal }),
+            });
+            if (added.exitCode !== 0) {
+                return {
+                    result: failure('open', 'git', `The dependency-owned paths could not be staged: ${firstLine(added.stderr)}`),
+                    finished: false,
+                };
+            }
+            const committed = await seams.git.run('git', ['commit', '-m', title], {
+                cwd: root,
+                ...(signal === undefined ? {} : { signal }),
+            });
+            if (committed.exitCode !== 0) {
+                return {
+                    result: failure('open', 'git', `The dependency batch could not be committed: ${firstLine(committed.stderr)}`),
+                    finished: false,
+                };
+            }
+        }
+        const pushUrl = await appPushUrl({
+            root,
+            git: seams.git,
+            ...(signal === undefined ? {} : { signal }),
+        }).catch((error) => error);
+        if (pushUrl instanceof Error) {
+            return { result: failure('open', 'git', pushUrl.message), finished: false };
+        }
+        const pushed = await seams.git.run('git', ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`], {
+            cwd: root,
+            env: pushEnvironment(token),
+            ...(signal === undefined ? {} : { signal }),
+        });
+        if (pushed.exitCode !== 0) {
+            return {
+                result: failure('open', 'git', `The dependency branch \`${branch}\` could not be pushed: ${firstLine(pushed.stderr)}; no force-push was attempted`),
+                finished: false,
+            };
+        }
+        const attempt = publication?.attempt ?? randomUUID();
+        if (publication?.phase !== 'attempted') {
+            await recordDependencyPublication(root, {
+                runId: reportOwner(report).runId,
+                date: report.date,
+                revision: report.sha,
+                branch,
+                phase: 'attempted',
+                attempt,
+            });
+        }
+        if (publication?.phase === 'confirmed' && publication.number !== undefined) {
+            pullRequestNumber = publication.number;
+        }
+        else {
+            let created = await listedPullRequestNumber(seams.gh, root, token, branch, signal);
+            if (created === undefined) {
+                const title = `chore(deps): update plugin dependencies — ${report.date}`;
+                const body = await pullRequestBody(root, persisted);
+                const result = await seams.gh.run('gh', [
+                    'pr',
+                    'create',
+                    '--base',
+                    'main',
+                    '--head',
+                    branch,
+                    '--title',
+                    title,
+                    '--body',
+                    body,
+                    '--label',
+                    config.labels.automation,
+                    '--label',
+                    config.labels.dependencies,
+                ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
+                if (result.exitCode === 0) {
+                    const match = /(?:\/pull\/)?(\d+)\s*$/u.exec(result.stdout.trim());
+                    if (match?.[1] !== undefined)
+                        created = Number(match[1]);
+                }
+                if (created === undefined) {
+                    created = await listedPullRequestNumber(seams.gh, root, token, branch, signal);
+                }
+                if (created === undefined) {
+                    return {
+                        result: failure('open', 'github', `The dependency pull request could not be created: ${result.exitCode === 0 ? 'unreadable response' : firstLine(result.stderr)}; the journal keeps the attempt for reconciliation`),
+                        finished: false,
+                    };
+                }
+            }
+            const viewed = await seams.gh.run('gh', [
+                'pr',
+                'view',
+                String(created),
+                '--json',
+                'number,headRefName,baseRefName,body,labels,author,state',
+            ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
+            let readback;
+            try {
+                readback = viewed.exitCode === 0 ? JSON.parse(viewed.stdout) : undefined;
+            }
+            catch {
+                readback = undefined;
+            }
+            if (!isRecord(readback)) {
+                return {
+                    result: failure('open', 'github', `The created dependency pull request #${String(created)} could not be read back: ${firstLine(viewed.stderr)}`),
+                    finished: false,
+                };
+            }
+            const labels = Array.isArray(readback.labels)
+                ? readback.labels
+                    .map((entry) => typeof entry === 'string'
+                    ? entry
+                    : isRecord(entry) && typeof entry.name === 'string'
+                        ? entry.name
+                        : '')
+                    .filter((name) => name !== '')
+                : [];
+            const author = isRecord(readback.author) && typeof readback.author.login === 'string'
+                ? {
+                    login: readback.author.login,
+                    ...(typeof readback.author.id === 'number' || typeof readback.author.id === 'string'
+                        ? { id: readback.author.id }
+                        : {}),
+                    ...(typeof readback.author.type === 'string' ? { type: readback.author.type } : {}),
+                    ...(typeof readback.author.is_bot === 'boolean'
+                        ? { is_bot: readback.author.is_bot }
+                        : {}),
+                }
+                : undefined;
+            const identity = await readIdentity(root);
+            const appOk = author !== undefined &&
+                (identity !== undefined
+                    ? isAppLogin(author.login, identity.appLogin, author.is_bot === true || author.type === 'Bot')
+                    : /\[bot\]$/u.test(author.login) || author.login.startsWith('app/'));
+            const readbackBody = typeof readback.body === 'string' ? readback.body : '';
+            const bodyOk = readbackBody !== '' &&
+                ['## Updated', '## Checks', '## Machine actions', '## Skipped', '## Risks'].every((heading) => readbackBody.includes(heading)) &&
+                !/^(?:Fixes|Closes) #/mu.test(readbackBody);
+            if (readback.number !== created ||
+                readback.headRefName !== branch ||
+                readback.baseRefName !== 'main' ||
+                readback.state !== 'OPEN' ||
+                !appOk ||
+                !labels.includes(config.labels.automation) ||
+                !labels.includes(config.labels.dependencies) ||
+                !bodyOk) {
+                return {
+                    result: failure('open', 'publication', `The dependency pull request #${String(created)} read-back does not show the app author, both labels, the dependency branch/base, and the five required body sections; inspect it and do not create a duplicate`),
+                    finished: false,
+                };
+            }
+            await recordDependencyPublication(root, {
+                runId: reportOwner(report).runId,
+                date: report.date,
+                revision: report.sha,
+                branch,
+                phase: 'confirmed',
+                attempt,
+                number: created,
+            });
+            pullRequestNumber = created;
+        }
+    }
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('open');
+    const finalLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
+        ...persisted,
+        pullRequest: pullRequestNumber,
+    });
+    if (finalLost !== undefined)
+        return finalLost;
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('open');
+    const finalReport = {
+        ...persisted,
+        pullRequest: pullRequestNumber,
+    };
+    await journalBatch(root, await handedOff(root, finalReport, ownership), 'consumed', ownership.attempt);
     return {
         result: success('open', {
             sha: report.sha,
             ready: true,
             completed: false,
-            pullRequest: null,
+            pullRequest: pullRequestNumber,
+            branch,
+            title: `chore(deps): update plugin dependencies — ${report.date}`,
             selected: report.selected,
             applied: report.procedures,
             deferred: report.deferred,
-            note: 'Every guard passed; the aggregated pull request itself is created by the publication path',
+            note: 'Every guard passed and the aggregated app-authored pull request is open',
         }),
         finished: true,
     };
@@ -1354,7 +2348,50 @@ async function withRun(seams, root, runId, options, action) {
         now: seams.now,
         ...(options.expectedBranch === undefined ? {} : { expectedBranch: options.expectedBranch }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-    }, async (branch) => ({ branch, outcome: await action(ownership, options.signal) }));
+    }, async (branch) => {
+        let token;
+        try {
+            token = await seams.token(root, options.signal);
+        }
+        catch (error) {
+            return {
+                branch,
+                outcome: {
+                    result: failure('run', 'github', `The GitHub App installation token could not be minted: ${messageOf(error)}`),
+                    finished: true,
+                },
+            };
+        }
+        const fetched = await seams.git.run('git', ['fetch', '--quiet', 'origin', 'main'], {
+            cwd: root,
+            env: pushEnvironment(token),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        if (fetched.exitCode !== 0) {
+            return {
+                branch,
+                outcome: {
+                    result: failure('run', 'stale', `Fetching origin/main failed in the dependency checkout: ${firstLine(fetched.stderr)}; nothing was changed`),
+                    finished: true,
+                },
+            };
+        }
+        const remote = await seams.git.run('git', ['rev-parse', 'origin/main'], {
+            cwd: root,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        const target = remote.stdout.trim();
+        if (remote.exitCode !== 0 || !/^[0-9a-f]{40}$/u.test(target)) {
+            return {
+                branch,
+                outcome: {
+                    result: failure('run', 'stale', `The fetched origin/main could not be read (git exit ${String(remote.exitCode)}): ${firstLine(remote.stderr)}`),
+                    finished: true,
+                },
+            };
+        }
+        return { branch, outcome: await action(ownership, target, options.signal) };
+    });
     if (!lock.acquired) {
         // The checkout was never touched, so this run owns no batch to hold.
         await releaseLease(root, JOB, runId, ownership.attempt, seams.now);
@@ -1370,7 +2407,7 @@ async function withRun(seams, root, runId, options, action) {
     }
     // The branch is read only after the lock is acquired; the result carries it
     // so the run can prove which branch the procedures edited.
-    return { ...lock.value.outcome.result, branch: lock.value.branch };
+    return { branch: lock.value.branch, ...lock.value.outcome.result };
 }
 /**
  * Build the `backlog_dependency` tool. Every action holds the dependency lease
@@ -1379,7 +2416,7 @@ async function withRun(seams, root, runId, options, action) {
 export function buildDependencyTool(seams) {
     return {
         name: 'backlog_dependency',
-        description: 'Run one dependency update batch in the automation checkout. "check" evaluates the fetched inventory through the shared read-only contract and records every row, the selected updates, and the skipped rows. "prepare" validates the skill\'s upstream-replacement assessments for the whole selection, persists them before any procedure, defers every retire finding and its dependent rows to the normal OpenSpec process, and applies only the remaining supported row procedures. "open" refuses an unsupported row, stale or incomplete evidence, an already-open dependency pull request, or a failed gate; it never creates the pull request. Every action holds the dependency lease and the one checkout lock.',
+        description: 'Run one dependency update batch in the automation checkout. "check" fetches origin/main, checks the target checkout inventory through the shared read-only contract, and records every row, the selected updates, and the skipped rows. "prepare" validates the skill\'s upstream-replacement assessments for the whole selection, persists them before any procedure, defers every retire finding and its dependent rows to the normal OpenSpec process, and applies only the remaining supported row procedures. "open" refuses an unsupported row, stale or incomplete evidence, an already-open dependency pull request, or a failed gate; after the ordered publication gate and read-back it commits the dependency-owned paths, pushes the branch, and creates one app-authored labelled pull request. Every action holds the dependency lease and the one checkout lock.',
         parameters: {
             action: {
                 type: 'string',
@@ -1440,12 +2477,13 @@ export function buildDependencyTool(seams) {
                 ...(typeof record.ttlMinutes === 'number' ? { ttlMinutes: record.ttlMinutes } : {}),
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             };
-            const outcome = await withRun(seams, root, runId, options, async (ownership, signal) => {
+            const outcome = await withRun(seams, root, runId, options, async (ownership, targetSha, signal) => {
                 if (action === 'check')
-                    return checkAction(seams, root, ownership, signal);
-                if (action === 'prepare')
-                    return prepareAction(seams, root, ownership, assessments, signal);
-                return openAction(seams, root, ownership, signal);
+                    return checkAction(seams, root, ownership, targetSha, signal);
+                if (action === 'prepare') {
+                    return prepareAction(seams, root, ownership, assessments, targetSha, signal);
+                }
+                return openAction(seams, root, ownership, targetSha, signal);
             });
             return { ...outcome, action };
         },

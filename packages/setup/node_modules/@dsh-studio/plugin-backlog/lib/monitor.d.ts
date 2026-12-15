@@ -70,7 +70,7 @@ export interface MonitorEntry {
 export type MonitorAction = 'ignore' | 'present' | 'approve' | 'review' | 'archive' | 'merge' | 'update' | 'unarchive' | 'escalate' | 'wait';
 export interface MonitorDecision {
     readonly number: number;
-    readonly kind: 'proposal' | 'implementation' | 'unknown';
+    readonly kind: 'proposal' | 'implementation' | 'dependency' | 'unknown';
     readonly change?: string;
     readonly head: string;
     readonly action: MonitorAction;
@@ -96,7 +96,7 @@ export interface MonitorSnapshot {
 }
 /** The automation branch a pull request belongs to. */
 export declare function pullRequestKind(headRefName: string): {
-    readonly kind: 'proposal' | 'implementation';
+    readonly kind: 'proposal' | 'implementation' | 'dependency';
     readonly change: string;
 } | undefined;
 /** The latest APPROVED owner review on the presented head after the presentation. */

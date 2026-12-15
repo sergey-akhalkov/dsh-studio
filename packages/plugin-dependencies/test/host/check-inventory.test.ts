@@ -57,15 +57,17 @@ describe('shared inventory check', () => {
   it('checks the target checkout inventory, not the installed bundle pins', async () => {
     const installed = INVENTORY.rows.find((entry) => entry.id === 'fflate')
     if (installed === undefined) throw new Error('the installed inventory has no fflate row')
-    expect(installed.pinned).toBe('0.8.3')
-    const { outcome } = await check(inventory([{ ...installed, pinned: '0.8.2' }]), {
-      'https://registry.npmjs.org/fflate': { versions: { '0.8.2': {}, '0.8.3': {} } },
+    const pin = installed.pinned
+    if (pin === null) throw new Error('the installed inventory has no fflate pin')
+    const older = '0.0.1'
+    const { outcome } = await check(inventory([{ ...installed, pinned: older }]), {
+      'https://registry.npmjs.org/fflate': { versions: { [older]: {}, [pin]: {} } },
     })
     expect(outcome.rows.map((entry) => entry.id)).toEqual(['fflate'])
     expect(resultFor(outcome, 'fflate')).toMatchObject({
-      current: '0.8.2',
+      current: older,
       state: 'update',
-      target: '0.8.3',
+      target: pin,
     })
   })
 

@@ -4,6 +4,7 @@ import { appTokenEnv, isAppLogin } from './github.js';
 import { listClaimRecords, listIssueBindings, readApproval, readIdentity, readMonitorRecord, } from './state.js';
 const PROPOSAL_PREFIX = 'automation/change/';
 const IMPLEMENTATION_PREFIX = 'automation/impl/';
+const DEPENDENCY_PREFIX = 'automation/dependencies/';
 const STATE_RANK = {
     OPEN: 2,
     MERGED: 1,
@@ -34,6 +35,38 @@ function label(pullRequest) {
 function approvedAt(records, pullRequest) {
     const approval = records.approvals?.[pullRequest.number];
     return approval !== undefined && approval.commitSha === pullRequest.headRefOid;
+}
+/** Build the dependency rows: every open dependency pull request, outside change rows. */
+export function buildDependencyBoard(pullRequests, records = {}) {
+    const rows = [];
+    for (const pullRequest of pullRequests) {
+        if (pullRequest.state !== 'OPEN' ||
+            !pullRequest.headRefName.startsWith(DEPENDENCY_PREFIX) ||
+            pullRequest.headRefName.length === DEPENDENCY_PREFIX.length) {
+            continue;
+        }
+        const monitor = records.monitors?.[pullRequest.number];
+        let state = 'awaiting owner review';
+        let nextAction = `Approve the presented head of dependency pull request #${String(pullRequest.number)} with the standard GitHub review`;
+        if (approvedAt(records, pullRequest)) {
+            state = 'approved; merge pending';
+            nextAction = `Wait for the monitor to merge dependency pull request #${String(pullRequest.number)}`;
+        }
+        else if ((monitor?.failures ?? 0) >= 2 || monitor?.escalatedAt !== undefined) {
+            state = 'checks failed; monitor waiting';
+            nextAction =
+                monitor?.escalatedAt === undefined
+                    ? `Wait for the monitor to escalate or retry the failed checks on dependency pull request #${String(pullRequest.number)}`
+                    : `Review the failed checks and escalation on dependency pull request #${String(pullRequest.number)}`;
+        }
+        rows.push({
+            number: pullRequest.number,
+            branch: pullRequest.headRefName,
+            state,
+            nextAction,
+        });
+    }
+    return rows.sort((left, right) => left.number - right.number);
 }
 /** Build the board rows; only automation branches appear, newest state wins. */
 export function buildBoard(pullRequests, records = {}, now = Date.now()) {
@@ -215,8 +248,22 @@ const OUTPUT = {
                     additionalProperties: false,
                 },
             },
+            dependencies: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: {
+                        number: { type: 'integer' },
+                        branch: { type: 'string' },
+                        state: { type: 'string' },
+                        nextAction: { type: 'string' },
+                    },
+                    required: ['number', 'branch', 'state', 'nextAction'],
+                    additionalProperties: false,
+                },
+            },
         },
-        required: ['rows'],
+        required: ['rows', 'dependencies'],
         additionalProperties: false,
     },
     render: (_args, value) => {
@@ -225,7 +272,18 @@ const OUTPUT = {
             Array.isArray(value.rows)
             ? (value.rows ?? [])
             : [];
-        return [{ type: 'text', text: formatBoard(rows) }];
+        const dependencies = typeof value === 'object' &&
+            value !== null &&
+            Array.isArray(value.dependencies)
+            ? (value.dependencies ?? [])
+            : [];
+        const dependencyText = dependencies.length === 0
+            ? ''
+            : `\n\nDependency updates:\n${dependencies
+                .map((row) => `${row.branch}: ${row.state}\n  next: ${row.nextAction}`)
+                .join('\n')}`;
+        const boardText = rows.length === 0 && dependencies.length > 0 ? '' : formatBoard(rows);
+        return [{ type: 'text', text: `${boardText}${dependencyText}` }];
     },
 };
 /** The read-only board tool; it lists pull requests and reads local records only. */
@@ -318,10 +376,13 @@ export function buildBoardTool(deps) {
             const claims = await listClaimRecords(stateRoot);
             const issues = await listIssueBindings(stateRoot);
             const archives = {};
+            const monitors = {};
             for (const pullRequest of pullRequests) {
                 const record = await readMonitorRecord(stateRoot, pullRequest.number);
                 if (record?.archive !== undefined)
                     archives[pullRequest.number] = record.archive;
+                if (record !== undefined)
+                    monitors[pullRequest.number] = record;
             }
             const rows = buildBoard(pullRequests, { approvals, claims, issues, archives }).filter((row) => change === undefined ||
                 row.change === change ||
@@ -329,7 +390,8 @@ export function buildBoardTool(deps) {
                 (change !== undefined &&
                     row.issue !== undefined &&
                     row.change === `issue #${String(row.issue)}`));
-            return { rows };
+            const dependencies = buildDependencyBoard(pullRequests, { approvals, monitors });
+            return { rows, dependencies };
         },
     };
 }

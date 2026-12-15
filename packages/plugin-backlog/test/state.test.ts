@@ -11,6 +11,7 @@ import {
   appendJournalEntry,
   checkoutLockFile,
   clearClaimRecord,
+  compareAndSwapJsonFile,
   consumeReviewEvidence,
   dispatchFile,
   emptyPublication,
@@ -1958,5 +1959,39 @@ describe('attempt identity', () => {
     })
     expect(dispatch.acquired).toBe(true)
     expect(dispatch.dispatch.attempt).not.toBe('run-legacy@legacy')
+  })
+
+  it('compare-and-set matches the expected token and lets exactly one concurrent caller win', async () => {
+    const root = await tempRoot()
+    const file = join(stateDirectory(root), 'dependency-cas.json')
+    const first = {
+      owner: { job: 'dependency-update', runId: 'run-a' },
+      attempt: 'attempt-a',
+      value: 1,
+    }
+    expect(await compareAndSwapJsonFile(file, undefined, first)).toBe(true)
+    // A stale attempt against a different stored owner writes nothing.
+    expect(
+      await compareAndSwapJsonFile(
+        file,
+        { owner: { job: 'dependency-update', runId: 'run-old' }, attempt: 'attempt-old' },
+        { ...first, value: 3 },
+      ),
+    ).toBe(false)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(first)
+    // Matching just the owner token is a compare-and-set on that token.
+    const expected = { owner: first.owner, attempt: first.attempt }
+    const second = { ...first, attempt: 'attempt-b', value: 2 }
+    const third = { ...first, attempt: 'attempt-c', value: 4 }
+    const results = await Promise.all([
+      compareAndSwapJsonFile(file, expected, second),
+      compareAndSwapJsonFile(file, expected, third),
+    ])
+    expect(results.filter(Boolean)).toHaveLength(1)
+    expect([second, third]).toContainEqual(JSON.parse(await readFile(file, 'utf8')))
+    // A legitimate takeover retries its compare-and-set read on conflict.
+    const current = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+    expect(await compareAndSwapJsonFile(file, current, { ...current, value: 5 })).toBe(true)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ value: 5 })
   })
 })

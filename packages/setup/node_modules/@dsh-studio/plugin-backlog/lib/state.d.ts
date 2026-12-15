@@ -14,6 +14,13 @@ import type { CommandRunner } from './command.js';
 export declare function stateDirectory(root: string): string;
 /** Create the state directory and a self-ignoring `.dsh` marker; returns its path. */
 export declare function ensureStateDirectory(root: string): Promise<string>;
+/**
+ * Compare-and-set one JSON state file under its exclusive state lock. The
+ * expected value's own fields must equal the stored document (passing
+ * `{ owner, attempt }` checks just that token; `undefined` requires absence).
+ * Writes atomically only on a match and reports whether it wrote.
+ */
+export declare function compareAndSwapJsonFile<T>(file: string, expected: unknown, next: T): Promise<boolean>;
 /** Write one state file atomically (temp file + rename). */
 export declare function writeJsonFile(file: string, value: unknown): Promise<void>;
 /**

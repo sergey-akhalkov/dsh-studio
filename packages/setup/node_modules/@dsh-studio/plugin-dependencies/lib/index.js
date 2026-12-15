@@ -10,12 +10,42 @@
  */
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { checkInventory } from './check.js';
+import { systemPresenceEnvironment } from './presence.js';
 import { createDependenciesRoute, DEPENDENCIES_ROUTE, } from './routes.js';
+import { CheckBudget } from './sources.js';
 import { validVersionText } from './version.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-dependencies';
 /** The shared read-only check contract and its per-row outcome types. */
 export { checkInventory } from './check.js';
+/**
+ * Run the shared check over a parsed target-checkout inventory with the real
+ * request budget, runtime versions, and machine presence environment.
+ */
+export async function checkCheckout(input) {
+    const fetcher = input.fetcher ??
+        ((url, init) => {
+            const signal = input.signal;
+            return fetch(url, {
+                ...init,
+                ...(signal === undefined ? {} : { signal }),
+            });
+        });
+    const now = input.now ?? (() => Date.now());
+    const budget = new CheckBudget({ fetcher, now });
+    return checkInventory({
+        root: input.root,
+        inventory: input.inventory,
+        budget,
+        runtimes: {
+            node: process.versions.node,
+            ...(resolveRuntimeVersion() === undefined ? {} : { dsh: resolveRuntimeVersion() }),
+        },
+        presence: systemPresenceEnvironment(),
+        now: () => new Date(now()),
+    });
+}
 /** The one read-only route the Client reads and refreshes. */
 export { DEPENDENCIES_ROUTE };
 /**

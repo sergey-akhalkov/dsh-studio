@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { checkCheckout } from '@dsh-studio/plugin-dependencies'
 import { buildBoardTool } from './board.js'
 import { defaultCommandRunner } from './command.js'
 import { readBacklogConfig } from './config.js'
+import { buildDependencyTool } from './dependency.js'
 import {
   type CredentialReader,
   fetchGithubApi,
@@ -125,6 +127,12 @@ const SKILLS: readonly SkillAsset[] = [
     directory: 'backlog-monitor',
     description:
       'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+  },
+  {
+    name: 'backlog-dependency-update',
+    directory: 'backlog-dependency-update',
+    description:
+      'Backlog dependency update job: run the daily read-only inventory check, research every selected upstream change against the fetched setup, record source references and retire/retain/no-overlap decisions, apply the Host-owned row procedures and the ordered publication gate, and open one app-authored aggregated pull request the owner approves for the monitor to merge.',
   },
 ]
 
@@ -542,6 +550,16 @@ export function apply(ctx: Context): void {
           return undefined
         }
       },
+    }),
+    buildDependencyTool({
+      resolveRoot: workspaceOf,
+      git: defaultCommandRunner,
+      gh: defaultCommandRunner,
+      run: defaultCommandRunner,
+      readConfig,
+      token,
+      check: (input) => checkCheckout(input),
+      now: () => Date.now(),
     }),
   ]
   for (const tool of tools) ctx.tools.register(tool)

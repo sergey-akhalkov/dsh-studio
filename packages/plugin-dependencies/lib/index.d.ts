@@ -9,12 +9,27 @@
  * fetched target tree against its own pins instead of this bundle's.
  */
 import type { Context } from '@deepseek-ai/cordis';
+import { type CheckOutcome } from './check.js';
 import { DEPENDENCIES_ROUTE, type DependenciesRouteOptions } from './routes.js';
+import { type Fetcher } from './sources.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-dependencies";
 export type { CheckOutcome, CheckRow, InventoryCheckOptions } from './check.js';
 /** The shared read-only check contract and its per-row outcome types. */
 export { checkInventory } from './check.js';
+/** One target-checkout check over a parsed inventory document. */
+export interface CheckCheckoutInput {
+    readonly root: string;
+    readonly inventory: unknown;
+    readonly signal?: AbortSignal;
+    readonly fetcher?: Fetcher;
+    readonly now?: () => number;
+}
+/**
+ * Run the shared check over a parsed target-checkout inventory with the real
+ * request budget, runtime versions, and machine presence environment.
+ */
+export declare function checkCheckout(input: CheckCheckoutInput): Promise<CheckOutcome>;
 /** The one read-only route the Client reads and refreshes. */
 export { DEPENDENCIES_ROUTE };
 /**

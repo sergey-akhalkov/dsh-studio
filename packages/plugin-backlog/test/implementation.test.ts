@@ -3442,6 +3442,23 @@ describe('release planning', () => {
     expect(plan).toMatchObject({ action: 'none' })
   })
 
+  it('ignores a merged dependency pull request', async () => {
+    const root = await tempRoot()
+    const dependency = {
+      number: 42,
+      headRefName: 'automation/dependencies/2026-12-14',
+      mergedAt: '2026-01-11T00:00:00.000Z',
+      title: 'chore(deps): update plugin dependencies — 2026-12-14',
+    }
+    const gh = releaseStub({
+      merged: [RELEASE_MERGED[0], dependency],
+      open: [],
+      proposal: '',
+    })
+    const plan = await planRelease({ root, git: gh, gh, token: 'token', now: NOW })
+    expect(plan).toMatchObject({ action: 'none', merged: [] })
+  })
+
   it('opens one patch release and recomputes an open one to minor for a new capability', async () => {
     const root = await tempRoot()
     const patch = releaseStub({

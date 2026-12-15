@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildBoard, buildBoardTool, type PullRequestInfo } from '../src/host/board.ts'
+import {
+  buildBoard,
+  buildBoardTool,
+  buildDependencyBoard,
+  type PullRequestInfo,
+} from '../src/host/board.ts'
 import type { CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { writeApproval, writeClaimRecord, writeIssueBinding } from '../src/host/state.ts'
@@ -348,5 +353,77 @@ describe('owner board', () => {
     for (const forbidden of ['create', 'comment', 'edit', 'merge', 'reopen', 'delete']) {
       expect(calls[0]?.args).not.toContain(forbidden)
     }
+  })
+
+  it('lists the open dependency pull request outside change rows with its state and next owner action', async () => {
+    const dependency: PullRequestInfo = {
+      number: 20,
+      headRefName: 'automation/dependencies/2026-12-14',
+      state: 'OPEN',
+      headRefOid: 'dep-head',
+    }
+    expect(buildBoard([proposal, implementation, dependency])).toHaveLength(1)
+    expect(buildDependencyBoard([proposal, dependency])).toEqual([
+      expect.objectContaining({
+        number: 20,
+        branch: 'automation/dependencies/2026-12-14',
+        state: 'awaiting owner review',
+        nextAction: expect.stringMatching(/Approve the presented head.*#20/u),
+      }),
+    ])
+    expect(
+      buildDependencyBoard([dependency], {
+        approvals: {
+          20: { reviewId: 3, commitSha: 'dep-head', approvedAt: '2026-12-14T12:00:00Z' },
+        },
+      })[0],
+    ).toMatchObject({ state: 'approved; merge pending' })
+    expect(
+      buildDependencyBoard([{ ...dependency, headRefOid: 'new-head' }], {
+        approvals: {
+          20: { reviewId: 3, commitSha: 'dep-head', approvedAt: '2026-12-14T12:00:00Z' },
+        },
+        monitors: { 20: { failures: 2, escalatedAt: '2026-12-14T13:00:00Z' } },
+      })[0],
+    ).toMatchObject({ state: 'checks failed; monitor waiting' })
+    expect(buildDependencyBoard([{ ...dependency, state: 'MERGED' }])).toEqual([])
+  })
+
+  it('returns the dependency rows separately from the board tool rows', async () => {
+    const root = await tempRoot()
+    const calls: unknown[] = []
+    const gh: CommandRunner = {
+      run(_command, args) {
+        calls.push(args)
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: JSON.stringify([
+            proposal,
+            {
+              number: 20,
+              headRefName: 'automation/dependencies/2026-12-14',
+              state: 'OPEN',
+              headRefOid: 'dep-head',
+            },
+          ]),
+          stderr: '',
+        })
+      },
+    }
+    const tool = buildBoardTool({
+      resolveRoot: () => root,
+      gh,
+      token: () => Promise.resolve('ghs_app'),
+      readConfig: () => ({ ...parseBacklogConfig(undefined, root), checkoutPath: root }),
+    })
+    const value = (await tool.execute({}, {} as ToolRunContext)) as {
+      rows: unknown[]
+      dependencies: Array<{ number: number; state: string }>
+    }
+    expect(value.rows).toHaveLength(1)
+    expect(value.dependencies).toEqual([
+      expect.objectContaining({ number: 20, state: 'awaiting owner review' }),
+    ])
+    expect(calls).toHaveLength(1)
   })
 })

@@ -467,9 +467,12 @@ export async function planReleaseWindow(input) {
             }
         }
     }
-    const commitLog = logRecords(log.stdout);
-    const windowShas = new Set(commitLog.map((record) => record.sha));
+    const rawLog = logRecords(log.stdout);
+    const windowShas = new Set(rawLog.map((record) => record.sha));
     const inWindow = mergedPullRequests.filter((entry) => entry.mergeCommit !== undefined && windowShas.has(entry.mergeCommit));
+    const dependencyMerges = inWindow.filter((entry) => entry.headRefName.startsWith('automation/dependencies/'));
+    const dependencyShas = new Set(dependencyMerges.flatMap((entry) => entry.mergeCommit === undefined ? [] : [entry.mergeCommit]));
+    const commitLog = rawLog.filter((record) => !dependencyShas.has(record.sha));
     const mergedByCommit = new Map();
     for (const entry of inWindow) {
         if (entry.mergeCommit !== undefined)
@@ -485,6 +488,7 @@ export async function planReleaseWindow(input) {
         state.commits.push({ sha: record.sha, subject: record.text.trim(), path });
     }
     state.pullRequests = inWindow
+        .filter((entry) => !entry.headRefName.startsWith('automation/dependencies/'))
         .map((entry) => {
         const changeName = entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)
             ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
@@ -497,6 +501,16 @@ export async function planReleaseWindow(input) {
         };
     })
         .sort((left, right) => left.number - right.number);
+    if (dependencyMerges.length > 0 &&
+        state.commits.length === 0 &&
+        state.changes.length === 0 &&
+        state.issues.length === 0) {
+        return finishPlan(state, {
+            decision: 'no_changes',
+            classification: 'empty',
+            reason: 'only dependency update pull requests merged after the last release; no release content is eligible',
+        });
+    }
     // Eligibility: a completed issue the tracker closed as wontfix or invalid is
     // not released content. The caller reads the labels; the Host owns the rule.
     if (input.gh !== undefined && state.issues.length > 0) {

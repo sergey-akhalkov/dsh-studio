@@ -203,7 +203,7 @@ export class AttentionEngine {
       this.markViewed(facts.visibleSessionId)
     }
 
-    for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace]) {
+    for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace.keys()]) {
       if (!present.has(id)) this.dropSession(id, events)
     }
 

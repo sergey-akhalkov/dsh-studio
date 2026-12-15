@@ -31,10 +31,10 @@
 - [x] 3.3 Implement the procedure table for the repository pin rows (`hindsight-package`, `fflate`,
       `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `serena-agent`, `pnpm`) and verify each edit touches
       only the owning document, the inventory, and the lockfile.
-- [ ] 3.4 Implement the script, commit, and fork procedures (`openspec-assets`, `ponytail-assets`,
+- [x] 3.4 Implement the script, commit, and fork procedures (`openspec-assets`, `ponytail-assets`,
       `answer-page-assets`, `huashu-design`, `codex-fork`) and verify the documented command runs, the fork
       tests run, and a missing script or a conflict fails the row with one remedy.
-- [ ] 3.5 Implement the installer, engine, and machine procedures (`hindsight-embed`, `dsh-engine`, `node`,
+- [x] 3.5 Implement the installer, engine, and machine procedures (`hindsight-embed`, `dsh-engine`, `node`,
       `uv`, `nuphus-mcp`, `rtk`, `python`, `playwright`, `ffmpeg`); verify an exact idempotent command is
       recorded and a documentation-only row is reported as an owner action instead of being guessed.
 - [x] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
@@ -53,34 +53,34 @@
 
 ## 4. Publication gate and the aggregated pull request
 
-- [ ] 4.1 Implement the ordered gate (`pnpm gen`, `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`,
+- [x] 4.1 Implement the ordered gate (`pnpm gen`, `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`,
       `pnpm validate:composition`, `pnpm validate:installer`, per-row verify) and verify a non-zero exit
       opens no pull request and names the command.
-- [ ] 4.2 Implement the branch, title, labels, body sections, app author, read-back, no-version-bump, and
+- [x] 4.2 Implement the branch, title, labels, body sections, app author, read-back, no-version-bump, and
       one-open-pull-request rule; verify with the existing stubbed `gh` fixtures.
 
 ## 5. Monitor, board, and release boundary
 
-- [ ] 5.1 Add `automation/dependencies/` to `pullRequestKind` and the monitor's presentation/approval path;
+- [x] 5.1 Add `automation/dependencies/` to `pullRequestKind` and the monitor's presentation/approval path;
       verify the owner APPROVED review on the presented head merges on green, a new head invalidates it, and
       app/foreign reviews merge nothing.
-- [ ] 5.2 Implement the dependency remark, base-merge conflict, stall, and repeated-failure paths; verify a
+- [x] 5.2 Implement the dependency remark, base-merge conflict, stall, and repeated-failure paths; verify a
       force-push is never attempted.
-- [ ] 5.3 Add the dependency row to the owner board and verify it lists the open pull request, its state, and
+- [x] 5.3 Add the dependency row to the owner board and verify it lists the open pull request, its state, and
       the next owner action without a change.
-- [ ] 5.4 Verify the release planner ignores a merged dependency pull request and still selects only
+- [x] 5.4 Verify the release planner ignores a merged dependency pull request and still selects only
       `automation/impl/` merges.
 
 ## 6. Skill, registration, and documentation
 
-- [ ] 6.1 Add `packages/plugin-backlog/assets/backlog-dependency-update/SKILL.md` and register it in the
+- [x] 6.1 Add `packages/plugin-backlog/assets/backlog-dependency-update/SKILL.md` and register it in the
       plugin's skill list. Require research between `check` and `prepare`, source references,
       `no-overlap` or a justified `retire` or `retain` decision for each finding, and a separate retirement
       item. Verify the instructions, completion rule and catalog in
       `packages/plugin-backlog/test/skills.test.ts`.
-- [ ] 6.2 Document the job, its label, schedule, procedures, merge rule, disabled default, and rollback in
+- [x] 6.2 Document the job, its label, schedule, procedures, merge rule, disabled default, and rollback in
       `docs/plugins.md`; verify `pnpm exec biome check` on the edited page.
-- [ ] 6.3 Run `pnpm gen` and `pnpm build` for the setup vendor and the new skill registration; verify
+- [x] 6.3 Run `pnpm gen` and `pnpm build` for the setup vendor and the new skill registration; verify
       `pnpm gen:check` and `git diff --exit-code` are clean after the build.
 
 ## 7. Integration

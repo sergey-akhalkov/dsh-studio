@@ -14,6 +14,10 @@ export function pullRequestKind(headRefName) {
         const change = headRefName.slice('automation/impl/'.length);
         return change === '' ? undefined : { kind: 'implementation', change };
     }
+    if (headRefName.startsWith('automation/dependencies/')) {
+        const branch = headRefName.slice('automation/dependencies/'.length);
+        return branch === '' ? undefined : { kind: 'dependency', change: branch };
+    }
     return undefined;
 }
 const COMMIT = /^[0-9a-f]{40}$/u;
@@ -425,6 +429,16 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
+    if (kind.kind === 'dependency') {
+        // The dependency branch carries no plan, receipt, or archive: the owner's
+        // APPROVED review on the presented head plus green checks merge it directly.
+        return {
+            ...base,
+            action: 'merge',
+            reasons: ['the owner approved the presented dependency head and its checks are green'],
+            ignored,
+        };
+    }
     if (archive !== undefined) {
         // `h2` stays the archive commit and never moves; a base merge records the
         // new head awaiting the owner's approval beside it, so a later unarchive
@@ -815,7 +829,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
     ]);
     let receipt = 'missing';
     let integration = false;
-    if (split !== undefined) {
+    if (split !== undefined && split.kind !== 'dependency') {
         const receipts = deps.receipts();
         if (receipts !== undefined) {
             // The archive-only H2 inherits its H1 adoption evidence; the archived
@@ -1416,6 +1430,19 @@ export function buildMonitorTool(deps) {
                         reason: 'no APPROVED review by the repository owner on the presented head after its presentation; nothing was recorded',
                     };
                 }
+                if (split.kind === 'dependency') {
+                    await writeApproval(root, number, {
+                        reviewId: accepted.id,
+                        commitSha: accepted.commitId,
+                        approvedAt: accepted.submittedAt,
+                    });
+                    await writeMonitorRecord(root, number, {
+                        ...records,
+                        processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+                        remarksProcessedAt: accepted.submittedAt,
+                    });
+                    return { ok: true, reviewId: accepted.id };
+                }
                 // The archive commit (H2) or the recorded head awaiting its merge is
                 // approved as the merge permission only: the receipt was checked before
                 // the archive and the plan no longer sits at the active change directory,
@@ -1693,6 +1720,7 @@ export function buildMonitorTool(deps) {
                     };
                 }
                 const branch = pullRequest.headRefName;
+                const dependency = live.decision.kind === 'dependency';
                 const switched = await deps.git.run('git', ['switch', branch], { cwd: root });
                 if (switched.exitCode !== 0) {
                     fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`);
@@ -1712,10 +1740,33 @@ export function buildMonitorTool(deps) {
                 const merged = await deps.git.run('git', ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`], { cwd: root });
                 if (merged.exitCode !== 0) {
                     await deps.git.run('git', ['merge', '--abort'], { cwd: root });
+                    let escalated = false;
+                    if (dependency && records?.escalatedAt === undefined) {
+                        await refreshToken();
+                        const response = await deps.api.request({
+                            method: 'POST',
+                            path: `/repos/${repository}/issues/${String(number)}/comments`,
+                            token,
+                            body: {
+                                body: `The automation escalated pull request #${String(number)} once: the dependency branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
+                            },
+                            ...(signal === undefined ? {} : { signal }),
+                        });
+                        if (response.status === 201 || response.status === 200) {
+                            await writeMonitorRecord(root, number, {
+                                ...records,
+                                escalatedAt: new Date(now()).toISOString(),
+                            });
+                            escalated = true;
+                        }
+                    }
                     return {
                         ok: false,
                         conflict: true,
-                        reason: 'the base merge conflicts; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed',
+                        ...(escalated ? { escalated: true } : {}),
+                        reason: dependency
+                            ? 'the dependency base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed'
+                            : 'the base merge conflicts; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed',
                     };
                 }
                 const remark = latestRemark(live.entry, {
@@ -1740,9 +1791,22 @@ export function buildMonitorTool(deps) {
                                     at: new Date(remark.at).toISOString(),
                                     ...(remark.body === undefined ? {} : { body: remark.body }),
                                 },
-                                instruction: 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
+                                instruction: dependency
+                                    ? 'the base is current; apply the remark on this branch, run the dependency checks (pnpm gen, pnpm check, pnpm gen:check, pnpm validate:repo, pnpm validate:composition, pnpm validate:installer), commit, and push normally without force'
+                                    : 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
                             }),
-                        revalidate: { change: live.decision.change, definition: 'integration-review' },
+                        revalidate: dependency
+                            ? {
+                                checks: [
+                                    'pnpm gen',
+                                    'pnpm check',
+                                    'pnpm gen:check',
+                                    'pnpm validate:repo',
+                                    'pnpm validate:composition',
+                                    'pnpm validate:installer',
+                                ],
+                            }
+                            : { change: live.decision.change, definition: 'integration-review' },
                     };
                 }
                 await refreshToken();
@@ -1780,7 +1844,18 @@ export function buildMonitorTool(deps) {
                                 ...(remark.body === undefined ? {} : { body: remark.body }),
                             },
                         }),
-                    revalidate: { change: live.decision.change, definition: 'integration-review' },
+                    revalidate: dependency
+                        ? {
+                            checks: [
+                                'pnpm gen',
+                                'pnpm check',
+                                'pnpm gen:check',
+                                'pnpm validate:repo',
+                                'pnpm validate:composition',
+                                'pnpm validate:installer',
+                            ],
+                        }
+                        : { change: live.decision.change, definition: 'integration-review' },
                 };
             }
             if (action === 'unarchive' || action === 'archive' || action === 'commit-archive') {

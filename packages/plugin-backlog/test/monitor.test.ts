@@ -16,6 +16,7 @@ import {
   monitorChecksGreen,
   outstandingRemarks,
   planMonitor,
+  pullRequestKind,
   remarkReplyConfirmed,
   replyMarker,
 } from '../src/host/monitor.ts'
@@ -43,6 +44,170 @@ afterEach(async () => {
     const cleanup = cleanups.pop()
     if (cleanup !== undefined) await cleanup()
   }
+})
+
+describe('dependency approval', () => {
+  const dependencyEntry = (overrides: Partial<MonitorEntry> = {}): MonitorEntry =>
+    entry({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/dependencies/2026-12-14',
+      },
+      receipt: 'missing',
+      integration: false,
+      ...overrides,
+    })
+  const decide = (entryValue: MonitorEntry) =>
+    planMonitor({
+      entries: [entryValue],
+      identity: IDENTITY,
+      repository: REPOSITORY,
+      now: NOW,
+    })[0]
+
+  it('plans merge for the owner approval on the presented dependency head without receipt or spec PASS', () => {
+    expect(pullRequestKind('automation/dependencies/2026-12-14')).toMatchObject({
+      kind: 'dependency',
+    })
+    expect(decide(dependencyEntry())).toMatchObject({ kind: 'dependency', action: 'merge' })
+  })
+
+  it('invalidates approval on a new head, ignores foreign and app reviews, and waits on red checks', () => {
+    const moved = dependencyEntry({
+      pullRequest: { ...dependencyEntry().pullRequest, headRefOid: NEXT },
+    })
+    expect(decide(moved)?.action).toBe('present')
+    const foreign = dependencyEntry({
+      reviews: [
+        {
+          id: 6,
+          login: 'stranger',
+          state: 'APPROVED',
+          commitId: HEAD,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+    })
+    expect(decide(foreign)?.action).toBe('wait')
+    const app = dependencyEntry({
+      reviews: [
+        {
+          id: 7,
+          login: 'dsh-agent[bot]',
+          state: 'APPROVED',
+          commitId: HEAD,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+    })
+    expect(decide(app)?.action).toBe('wait')
+    const red = dependencyEntry({
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+    })
+    expect(decide(red)?.action).toBe('wait')
+  })
+
+  it('merges the dependency pull request with the app token after live re-read', async () => {
+    const current = await harness({ headRefName: 'automation/dependencies/2026-12-14' })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      merged?: number
+    }
+    expect(merged).toMatchObject({ ok: true, merged: 5 })
+    const mergeCall = current.gh.calls.find(
+      (call) => call.args[0] === 'pr' && call.args[1] === 'merge',
+    )
+    expect(mergeCall?.args).toEqual(['pr', 'merge', '5', '--merge', '--match-head-commit', HEAD])
+    expect(current.receipts.issued).toHaveLength(0)
+  })
+})
+
+describe('dependency remark', () => {
+  it('updates the dependency branch with a normal push and aborting conflict escalates once', async () => {
+    const current = await harness({
+      headRefName: 'automation/dependencies/2026-12-14',
+      mergeable: 'CONFLICTING',
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse'
+        ? ok('automation/dependencies/2026-12-14\n')
+        : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    let mergeConflicts = true
+    let headReads = 0
+    const dependencyGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'merge' && mergeConflicts) {
+        return { exitCode: 1, stdout: '', stderr: 'conflict' }
+      }
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return ok(`${headReads++ === 0 ? HEAD : NEXT}\n`)
+      }
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      return ok()
+    })
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: dependencyGit,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const conflicted = (await tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; conflict?: boolean; escalated?: boolean }
+    expect(conflicted).toMatchObject({ ok: false, conflict: true })
+    expect(
+      dependencyGit.calls.some((call) => call.args[0] === 'merge' && call.args[1] === '--abort'),
+    ).toBe(true)
+    expect(dependencyGit.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(current.root, 5))?.escalatedAt).toBeDefined()
+
+    mergeConflicts = false
+    headReads = 0
+    const updated = (await tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head: string }
+    expect(updated).toMatchObject({ ok: true, head: NEXT })
+    const push = dependencyGit.calls.find((call) => call.args[0] === 'push')
+    expect(push?.args.join(' ')).not.toContain('--force')
+    expect(push?.args.join(' ')).not.toContain('+refs')
+    expect(
+      dependencyGit.calls.some(
+        (call) => call.args[0] === 'fetch' && call.args.some((arg) => arg.startsWith('main:')),
+      ),
+    ).toBe(true)
+  })
 })
 
 async function tempRoot(): Promise<string> {

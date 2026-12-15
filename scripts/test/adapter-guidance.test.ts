@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import { parseCompositionFragment } from '../lib/fragments.ts'
 import { computeGenerated, parseDefaults } from '../lib/generate.ts'
 import type { DshVersions, PackageManifest, WorkspacePackage } from '../lib/workspace.ts'
@@ -13,6 +14,15 @@ import type { DshVersions, PackageManifest, WorkspacePackage } from '../lib/work
  */
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
+
+function inventorySerenaPin(): string {
+  const parsed = parseYaml(
+    readFileSync(join(repoRoot, 'packages', 'plugin-dependencies', 'dependencies.yml'), 'utf8'),
+  ) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
+  const row = parsed?.rows?.find((entry) => entry.id === 'serena-agent')
+  if (typeof row?.pinned !== 'string') throw new Error('serena-agent inventory row is missing')
+  return row.pinned
+}
 
 const VERSIONS: DshVersions = {
   runtime: '0.2.1-rc.3',
@@ -82,7 +92,7 @@ describe('setup lazy MCP configuration', () => {
         command: 'uvx',
         args: [
           '--from',
-          'serena-agent==1.7.0',
+          `serena-agent==${inventorySerenaPin()}`,
           'serena',
           'start-mcp-server',
           '--context=vscode',
