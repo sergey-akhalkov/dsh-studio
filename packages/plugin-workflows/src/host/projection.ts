@@ -12,6 +12,8 @@ import {
   type WorkflowRun,
 } from './runs.js'
 
+export * from './execution/projection.js'
+
 /**
  * Read-only run projection over the process records the setup already writes:
  * work checkpoints, native review records, and portable

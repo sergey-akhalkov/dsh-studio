@@ -1,5 +1,6 @@
 import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode } from 'react'
+import type { ExecutionProjectionView } from './execution.tsx'
 import { EN, reasonLabel, type Translate } from './locale.ts'
 
 export type { Translate }
@@ -85,6 +86,8 @@ export interface HealthView {
   readonly lastErrorAt?: number
   readonly lastError?: string
   readonly session: string
+  /** The bounded read-only continuous execution projection, when the host has one. */
+  readonly execution?: ExecutionProjectionView
 }
 
 export interface RunStepView {
