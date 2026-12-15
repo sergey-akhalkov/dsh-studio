@@ -405,11 +405,12 @@ describe('runReviewStep', () => {
       key: '1',
       title: '1. Compose the profile',
       recordId: 'fedcba9876543210',
+      headingOrdinal: 2,
       covered: [
         { id: '0123456789abcdef', number: '1.1', text: 'First covered' },
         { id: '1111111111111111', number: '1.2', text: 'Second covered' },
       ],
-      unchecked: [],
+      unchecked: [{ id: '2222222222222222', number: '1.3', text: 'Excluded unchecked task' }],
     }
     const digest = sectionReviewDigest(section, DIGEST)
     const preservedPath = join(root, portableApprovalPath('auth', '0123456789abcdef'))
@@ -453,6 +454,15 @@ describe('runReviewStep', () => {
       section: '1',
       taskIds: section.covered.map((task) => task.id),
       digest,
+      headingOrdinal: 2,
+      workspace: root,
+      reviewedWorktree: root,
+      reviewedRevision: DIGEST,
+      reviewedTasks: [
+        { id: '0123456789abcdef', number: '1.1', text: 'First covered' },
+        { id: '1111111111111111', number: '1.2', text: 'Second covered' },
+      ],
+      uncheckedTaskIds: ['2222222222222222'],
     })
     // The matching approval stays byte-identical; the other covered task gets one.
     expect(await readFile(preservedPath, 'utf8')).toBe(preserved)
@@ -3217,6 +3227,54 @@ describe('integration review worktree binding', () => {
     )
     expect(stale.run.steps[0]?.state).toBe('blocked')
     expect(stale.run.steps[0]?.reason).toContain('stale')
+  })
+
+  it('focuses an equal-digest conflict resolution and carries the conflict context', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const reviewedHead = 'a'.repeat(40)
+    const conflict = { baseHead: 'b'.repeat(40), branchHead: 'c'.repeat(40) }
+    await writeIntegrationPrior(root, {
+      verdict: 'PASS',
+      overrides: { reviewedHead },
+    })
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_BEFORE,
+      reviewCwd: '/snapshot/run-1',
+      reviewedHead,
+      baseRef: 'main',
+      baseHead: conflict.baseHead,
+      resolutionRevision: { head: reviewedHead, conflictAt: conflict },
+    }
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+    const { prompt, outcome } = await integrationAttempt(root, prepared, {
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      runGit: fakeGit({ statuses: '', patch: '' }).runGit,
+    })
+    expect(prompt).toContain('## Conflict resolution')
+    expect(prompt).toContain(conflict.baseHead)
+    expect(prompt).toContain(conflict.branchHead)
+    expect(prompt).toContain('## Changes since the last review')
+    expect(prompt).toContain('Changed paths (0):')
+    expect(prompt).toContain('This focused integration round is stricter')
+    expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+  })
+
+  it('does not focus an equal-digest round without an uncovered conflict', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, { verdict: 'PASS' })
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_BEFORE,
+      reviewCwd: '/snapshot/run-1',
+    }
+    const { prompt } = await integrationAttempt(root, prepared, {
+      runGit: fakeGit({ statuses: '', patch: '' }).runGit,
+    })
+    expect(prompt).not.toContain('## Changes since the last review')
+    expect(prompt).not.toContain('## Conflict resolution')
   })
 })
 

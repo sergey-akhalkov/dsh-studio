@@ -36,7 +36,7 @@ import {
   type WorkflowRun,
   writeRun,
 } from './runs.js'
-import { checkedTaskIdsOf } from './tasks.js'
+import { checkedTaskIdsOf, reviewedUnitCurrent } from './tasks.js'
 
 /**
  * The intake runner. It walks the declared steps in order, completes a main
@@ -386,6 +386,13 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
     }
     const step = pending.step
     const ownership = resolved.steps.find((entry) => entry.id === step.id)?.ownership ?? 'own'
+    if (
+      step.evidence?.kind === 'check' &&
+      step.evidence.source === 'task-review-coverage' &&
+      ownership !== 'own'
+    ) {
+      return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) }
+    }
     if (ownership === 'defer') {
       if (input.readRecord === undefined) {
         return {
@@ -415,6 +422,15 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
       continue
     }
     if (step.executor === 'main') {
+      if (step.evidence?.kind === 'check' && step.evidence.source === 'task-review-coverage') {
+        const change = run.context.name
+        if (
+          typeof change !== 'string' ||
+          !reviewedUnitCurrent(input.evidenceContext.workspace, change, run.context)
+        ) {
+          return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) }
+        }
+      }
       const check = await verifyEvidence(
         step.evidence ?? { kind: 'declaration' },
         input.evidenceContext,

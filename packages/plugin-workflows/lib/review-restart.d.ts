@@ -1,5 +1,6 @@
 import type { Definition, Step } from './definitions.js';
 import { type WorkflowRun } from './runs.js';
+import type { MergeConflictIdentity } from './merge-authorization.js';
 /**
  * The restart cleanup: a fresh review round supersedes the interrupted runs of
  * its own unit. Recovery already marked them interrupted; this write settles
@@ -65,6 +66,8 @@ export declare function resumeCandidateMatches(input: {
     readonly step: Step;
     readonly reviewKey: string;
     readonly publishedRunId?: string;
+    readonly enforceConflict?: boolean;
+    readonly conflictAt?: MergeConflictIdentity;
 }): boolean;
 /**
  * The newest interrupted run of one review unit a start may resume in place,
@@ -81,6 +84,8 @@ export declare function resumeCandidateFor(input: {
     readonly reviewKey: string;
     readonly publishedRunId?: string;
     readonly targetId?: string;
+    readonly enforceConflict?: boolean;
+    readonly conflictAt?: MergeConflictIdentity;
 }): WorkflowRun | undefined;
 export interface RestartSupersedeDeps {
     readonly definitions: readonly Definition[];

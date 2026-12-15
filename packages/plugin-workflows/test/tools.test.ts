@@ -1096,4 +1096,33 @@ describe('observational review diagnostics', () => {
       /not authenticated/u,
     )
   })
+
+  it('reports the executing review step diagnostics for a multi-phase run', async () => {
+    const run = {
+      ...runFor('/workspace'),
+      steps: [
+        {
+          id: 'spec-review',
+          state: 'done' as const,
+          reviewMode: 'snapshot' as const,
+          phases: { requestedAt: 100, admittedAt: 110 },
+        },
+        {
+          id: 'integration-review',
+          state: 'open' as const,
+          reviewMode: 'live' as const,
+          fallbackReason: 'unmerged-index' as const,
+          phases: { requestedAt: 200, admittedAt: 250 },
+        },
+      ],
+    }
+    const text = await executeWorkflowsTool(
+      { action: 'status', runId: run.id },
+      host([definition('model-start')], [run]),
+    )
+    expect(text).toContain('next integration-review')
+    expect(text).toContain('mode live (unmerged-index)')
+    expect(text).toContain('admission=50ms')
+    expect(text).not.toContain('mode snapshot')
+  })
 })

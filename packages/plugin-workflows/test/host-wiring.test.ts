@@ -38,6 +38,78 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
   }
 })
 
+describe('managed merge host services', () => {
+  it('provides the merge gate and the shared integration status service', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const status = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | { integrationStatus?: (workspace: string, change: string) => Promise<unknown> }
+      | undefined
+    expect(typeof status?.integrationStatus).toBe('function')
+    const result = await status?.integrationStatus?.(workspace, 'auth')
+    expect(result).toMatchObject({
+      readiness: { ready: false },
+      state: 'ready',
+    })
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as
+      | { authorize?: unknown; baseUpdate?: unknown }
+      | undefined
+    expect(typeof gate?.authorize).toBe('function')
+    expect(typeof gate?.baseUpdate).toBe('function')
+  })
+
+  it('denies an unauthorized final change merge before execution', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    execFileSync('git', ['branch', 'automation/impl/auth'], { cwd: workspace })
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const decision = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-managed-merge',
+        name: 'pwsh',
+        arguments: { command: 'git merge automation/impl/auth' },
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(decision).toMatchObject({ kind: 'deny' })
+    expect((decision as { reason?: string }).reason).toContain('managed merge is refused')
+    // The unauthorized merge runs nothing: no merge commit or MERGE_HEAD appears.
+    const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    expect(headAfter).toBe(headBefore)
+    await expect(readFile(join(workspace, '.git', 'MERGE_HEAD'), 'utf8')).rejects.toThrow()
+  })
+})
+
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
@@ -373,9 +445,11 @@ function fakeHost(
     /** Appended amendment coverage the goal-continuity status exposes to the close. */
     readonly amendmentCovers?: (askCallId: string, questionId: string) => boolean
     /** Whether the goal-continuity status still accepts an assumed decision. */
-    readonly assumptionActive?: boolean
+    readonly assumptionActive?: boolean | ((askCallId: string) => boolean)
     /** The accepted-amendment journal state the close carries. */
     readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
+    /** Omit the goal-continuity supervisor service from the host. */
+    readonly noGoalContinuity?: boolean
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -684,6 +758,7 @@ function fakeHost(
         }
       }
       if (name === 'goalContinuityStatus') {
+        if (options.noGoalContinuity === true) return undefined
         return {
           automation: options.automation ?? false,
           defaultOnPending: true,
@@ -695,7 +770,10 @@ function fakeHost(
                 amendmentCoversFor: (_agent: unknown, askCallId: string, questionId: string) =>
                   options.amendmentCovers?.(askCallId, questionId) === true,
               }),
-          assumptionActiveFor: () => options.assumptionActive ?? true,
+          assumptionActiveFor: (_agent: unknown, askCallId: unknown) =>
+            typeof options.assumptionActive === 'function'
+              ? options.assumptionActive(String(askCallId))
+              : (options.assumptionActive ?? true),
           ...(options.amendmentJournalState === undefined
             ? {}
             : { amendmentJournalStateFor: () => options.amendmentJournalState }),
@@ -1496,7 +1574,12 @@ describe('retro fresh checkpoint', () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     // q1 (layout) and q2 (font size) share the public question id; only the
     // host-confirmed re-ask link lets q2's answer account for q1's reply.
-    const run = async (reaskLinks?: unknown, answerId = 'layout'): Promise<string> => {
+    const run = async (
+      reaskLinks?: unknown,
+      answerId = 'layout',
+      split = false,
+      outcome: 'done' | 'continue' = 'done',
+    ): Promise<string> => {
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace, {
         ...(reaskLinks === undefined ? {} : { reaskLinks }),
@@ -1529,7 +1612,12 @@ describe('retro fresh checkpoint', () => {
           { isError: false, content: [{ type: 'text', text: 'ok' }] },
         )
       }
-      const decisions = [{ id: 'layout', askCallId: 'ask-font', kind: 'answered' }]
+      const decisions = split
+        ? [
+            { id: 'primary', askCallId: 'ask-original', kind: 'answered' },
+            { id: 'backup', askCallId: 'ask-replacement', kind: 'answered' },
+          ]
+        : [{ id: 'layout', askCallId: 'ask-font', kind: 'answered' }]
       const digest = (await import('node:crypto'))
         .createHash('sha256')
         .update(
@@ -1573,18 +1661,32 @@ describe('retro fresh checkpoint', () => {
           version: 2,
           checkpoint: 'checkpoint-2-aaaaaaaa',
           revision: 1,
-          outcome: 'done',
+          outcome: split ? outcome : 'done',
           turn: 2,
           callId: 'checkpoint-call',
           digest,
           lanes: [],
           decisions,
           next: 'done',
+          ...(split
+            ? {
+                bottleneck: {
+                  id: 'primary',
+                  owner: 'lead',
+                  action: 'user_decision',
+                  blockingLanes: [],
+                },
+              }
+            : {}),
         })}\n`,
         'utf8',
       )
       // Both replies precede the checkpoint result in the journal.
-      const reply = (callId: string, order: number): Record<string, unknown> => ({
+      const reply = (
+        callId: string,
+        order: number,
+        answerIds: readonly string[] = [answerId],
+      ): Record<string, unknown> => ({
         type: 'user/message',
         seq: order,
         time: Date.now(),
@@ -1593,15 +1695,18 @@ describe('retro fresh checkpoint', () => {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ answers: [{ id: answerId, selected: ['a'] }] }),
+              text: JSON.stringify({
+                answers: answerIds.map((id) => ({ id, selected: ['a'] })),
+              }),
             },
           ],
         },
       })
       events.push(
         { type: 'turn/start', data: { turn: 2 } },
-        reply('ask-layout', 1),
-        reply('ask-font', 2),
+        ...(split
+          ? [reply('ask-original', 1, ['primary', 'backup'])]
+          : [reply('ask-layout', 1), reply('ask-font', 2)]),
         { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
         {
           type: 'tool/result',
@@ -1629,12 +1734,26 @@ describe('retro fresh checkpoint', () => {
     expect(
       await run([{ priorAskCallId: 'ask-layout', askCallId: 'ask-font' }], 'font-size'),
     ).toContain('authenticated amendment')
+    // One reply with two questions: the original call answers primary while its
+    // confirmed re-ask answers backup; both close paths cover them per question.
+    const splitLink = [{ priorAskCallId: 'ask-original', askCallId: 'ask-replacement' }]
+    for (const outcome of ['done', 'continue'] as const) {
+      expect(await run(splitLink, 'layout', true, outcome)).not.toContain('authenticated amendment')
+    }
   })
 
   it('ignores an answer already settled by its own turn checkpoint', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const run = async (
-      ownCheckpoint: 'none' | 'empty' | 'unsigned' | 'stale-digest' | 'matched',
+      ownCheckpoint:
+        | 'none'
+        | 'empty'
+        | 'unsigned'
+        | 'stale-digest'
+        | 'matched'
+        | 'missing-pair'
+        | 'foreign-digest'
+        | 'wrong-seq',
       later = false,
       journalUnreadable = false,
       askSecond = false,
@@ -1677,18 +1796,44 @@ describe('retro fresh checkpoint', () => {
         ownCheckpoint === 'none' || ownCheckpoint === 'empty'
           ? []
           : [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
-      const savedDigest = (await import('node:crypto'))
-        .createHash('sha256')
+      const identity = (value: string): string =>
+        createHash('sha256').update(value).digest('hex').slice(0, 32)
+      const oldAnswerDigest = createHash('sha256')
+        .update(JSON.stringify([{ id: 'old', selected: ['a'], custom: '' }]))
+        .digest('hex')
+        .slice(0, 32)
+      const savedDecisionKeys =
+        ownCheckpoint === 'matched' ||
+        ownCheckpoint === 'missing-pair' ||
+        ownCheckpoint === 'foreign-digest' ||
+        ownCheckpoint === 'wrong-seq'
+          ? [
+              {
+                id: identity('old'),
+                askCallId: identity('ask-old'),
+                ...(ownCheckpoint === 'missing-pair'
+                  ? {}
+                  : {
+                      answerSeq: ownCheckpoint === 'wrong-seq' ? 5 : 2,
+                      answerDigest:
+                        ownCheckpoint === 'foreign-digest' ? 'f'.repeat(32) : oldAnswerDigest,
+                    }),
+              },
+            ]
+          : undefined
+      const savedDigest = createHash('sha256')
         .update(
           JSON.stringify({
             checkpointId: 'checkpoint-1-aaaaaaaa',
             revision: 1,
             decisions: savedDecisions,
+            ...(savedDecisionKeys === undefined ? {} : { decisionKeys: savedDecisionKeys }),
           }),
         )
         .digest('hex')
       const answer = (id: string, selected: string): Record<string, unknown> => ({
         type: 'tool/result',
+        ...(id === 'old' ? { seq: 2 } : {}),
         data: {
           message: {
             toolCallId: id === 'old' ? 'ask-old' : 'ask-current',
@@ -1733,7 +1878,11 @@ describe('retro fresh checkpoint', () => {
                       {
                         type: 'text',
                         text:
-                          ownCheckpoint === 'matched' || ownCheckpoint === 'stale-digest'
+                          ownCheckpoint === 'matched' ||
+                          ownCheckpoint === 'stale-digest' ||
+                          ownCheckpoint === 'missing-pair' ||
+                          ownCheckpoint === 'foreign-digest' ||
+                          ownCheckpoint === 'wrong-seq'
                             ? `Decision digest ${savedDigest}; call checkpoint-1.`
                             : 'checkpoint recorded',
                       },
@@ -1812,10 +1961,15 @@ describe('retro fresh checkpoint', () => {
             outcome: 'continue',
             turn: 1,
             lanes: [],
-            ...(ownCheckpoint === 'matched' || ownCheckpoint === 'stale-digest'
+            ...(ownCheckpoint === 'matched' ||
+            ownCheckpoint === 'stale-digest' ||
+            ownCheckpoint === 'missing-pair' ||
+            ownCheckpoint === 'foreign-digest' ||
+            ownCheckpoint === 'wrong-seq'
               ? { digest: savedDigest }
               : {}),
             decisions: savedDecisions,
+            ...(savedDecisionKeys === undefined ? {} : { decisionKeys: savedDecisionKeys }),
           })}\n`,
           'utf8',
         )
@@ -1900,7 +2054,12 @@ describe('retro fresh checkpoint', () => {
     // A later same-turn call without a digest must not borrow the earlier call's
     // digest to authenticate the saved record.
     expect(await run('stale-digest')).toContain('authenticated amendment')
-    // Only the saved record's matching answered decision and digest settle it.
+    // A keyed record without the observed answer pair or with a foreign pair is
+    // not proof of the answer, even with a matching write-time digest.
+    expect(await run('missing-pair')).toContain('authenticated amendment')
+    expect(await run('foreign-digest')).toContain('authenticated amendment')
+    expect(await run('wrong-seq')).toContain('authenticated amendment')
+    // Only the saved record's matching full key and answer pair settle it.
     expect(await run('matched')).not.toContain('authenticated amendment')
     // A later answer to the same call is not settled by the earlier write.
     expect(await run('matched', true)).toContain('authenticated amendment')
@@ -1930,6 +2089,23 @@ describe('retro fresh checkpoint', () => {
       const crypto = await import('node:crypto')
       const savedDecisions =
         options.replaced === true ? [] : [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
+      const identity = (value: string): string =>
+        crypto.createHash('sha256').update(value).digest('hex').slice(0, 32)
+      const savedDecisionKeys =
+        options.replaced === true
+          ? undefined
+          : [
+              {
+                id: identity('old'),
+                askCallId: identity('ask-old'),
+                answerSeq: 2,
+                answerDigest: crypto
+                  .createHash('sha256')
+                  .update(JSON.stringify([{ id: 'old', selected: ['a'], custom: '' }]))
+                  .digest('hex')
+                  .slice(0, 32),
+              },
+            ]
       const savedDigest = crypto
         .createHash('sha256')
         .update(
@@ -1938,6 +2114,7 @@ describe('retro fresh checkpoint', () => {
             revision: 1,
             decisions: savedDecisions,
             next: 'continue',
+            ...(savedDecisionKeys === undefined ? {} : { decisionKeys: savedDecisionKeys }),
           }),
         )
         .digest('hex')
@@ -1957,6 +2134,7 @@ describe('retro fresh checkpoint', () => {
         { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-old' } },
         {
           type: 'tool/result',
+          seq: 2,
           data: {
             message: {
               toolCallId: 'ask-old',
@@ -2002,6 +2180,7 @@ describe('retro fresh checkpoint', () => {
           turn: 2,
           lanes: [],
           decisions: savedDecisions,
+          ...(savedDecisionKeys === undefined ? {} : { decisionKeys: savedDecisionKeys }),
           next: 'continue',
         })}\n`,
         'utf8',
@@ -2099,15 +2278,348 @@ describe('retro fresh checkpoint', () => {
     )
   })
 
+  it('treats custom-only answers as answered and skipped replies as unanswered at the close', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const run = async (custom: string | undefined): Promise<string> => {
+      const workspace = await tempWorkspace()
+      const host = fakeHost(workspace, { noGoalContinuity: true })
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const decisions: Array<Record<string, unknown>> = []
+      const doneDigest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-2-aaaaaaaa',
+            revision: 1,
+            decisions,
+            next: 'report',
+          }),
+        )
+        .digest('hex')
+      const answer =
+        custom === undefined ? { id: 'color', selected: [] } : { id: 'color', selected: [], custom }
+      const events: Array<Record<string, unknown>> = [
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'tool/call',
+          data: {
+            name: 'ask_user_question',
+            callId: 'ask-1',
+            arguments: JSON.stringify({ questions: [{ id: 'color', question: 'Color?' }] }),
+          },
+        },
+        {
+          type: 'tool/result',
+          seq: 2,
+          data: {
+            message: {
+              toolCallId: 'ask-1',
+              isError: false,
+              content: [{ type: 'text', text: JSON.stringify({ answers: [answer] }) }],
+            },
+          },
+        },
+        {
+          type: 'user/message',
+          data: {
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Withdraw that answer.' }],
+          },
+        },
+        { type: 'turn/start', data: { turn: 2 } },
+      ]
+      ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      events.push(
+        {
+          type: 'tool/call',
+          data: {
+            name: 'work_checkpoint',
+            callId: 'checkpoint-call',
+            arguments: JSON.stringify({ outcome: 'done', next: 'report' }),
+          },
+        },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-call',
+              isError: false,
+              content: [
+                { type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` },
+              ],
+            },
+          },
+        },
+      )
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'checkpoint-call',
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        {
+          isError: false,
+          content: [{ type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` }],
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      let retro: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'retro',
+        ) as typeof retro
+        return retro !== undefined
+      })
+      const checkpointPath = String(retro?.context.checkpoint ?? '')
+      await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+      await writeFile(
+        join(workspace, checkpointPath),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          callId: 'checkpoint-call',
+          digest: doneDigest,
+          outcome: 'done',
+          turn: 2,
+          lanes: [],
+          decisions: [],
+          next: 'report',
+        })}\n`,
+        'utf8',
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      return JSON.stringify(host.steers)
+    }
+    expect(await run('blue')).not.toContain('authenticated amendment')
+    expect(await run(undefined)).toContain('authenticated amendment')
+    expect(await run('   ')).toContain('authenticated amendment')
+  })
+
+  it('does not require a revoked amendment after a fresh done plan without a bottleneck', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace, { noGoalContinuity: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const decisions: Array<Record<string, unknown>> = []
+    const doneDigest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          checkpointId: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          decisions,
+          next: 'report',
+        }),
+      )
+      .digest('hex')
+    const events: Array<Record<string, unknown>> = [
+      { type: 'turn/start', data: { turn: 1 } },
+      {
+        type: 'tool/call',
+        data: {
+          name: 'ask_user_question',
+          callId: 'ask-1',
+          arguments: JSON.stringify({ questions: [{ id: 'guard', question: 'Guard?' }] }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: 2,
+        data: {
+          message: {
+            toolCallId: 'ask-1',
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ answers: [{ id: 'guard', selected: ['a'] }] }),
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'tool/call',
+        data: {
+          name: 'work_checkpoint',
+          callId: 'checkpoint-1',
+          arguments: JSON.stringify({
+            outcome: 'continue',
+            lanes: [],
+            bottleneck: {
+              id: 'guard',
+              owner: 'lead',
+              action: 'user_decision',
+              blockingLanes: [],
+            },
+            next: 'continue',
+          }),
+        },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: 'checkpoint-1',
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: `Decision digest ${'a'.repeat(64)}; call checkpoint-1.`,
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Withdraw that answer.' }],
+        },
+      },
+      { type: 'turn/start', data: { turn: 2 } },
+    ]
+    ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 2,
+        step: 1,
+        messages: [],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `call-${String(index)}`,
+          name,
+          arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    events.push(
+      {
+        type: 'tool/call',
+        data: {
+          name: 'work_checkpoint',
+          callId: 'checkpoint-call',
+          arguments: JSON.stringify({ outcome: 'done', next: 'report' }),
+        },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: 'checkpoint-call',
+            isError: false,
+            content: [
+              { type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` },
+            ],
+          },
+        },
+      },
+    )
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'checkpoint-call',
+        name: 'work_checkpoint',
+        arguments: {},
+      },
+      {
+        isError: false,
+        content: [{ type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` }],
+      },
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    let retro: { id: string; context: Record<string, unknown> } | undefined
+    await waitFor(async () => {
+      retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+        (entry) => entry.definition.id === 'retro',
+      ) as typeof retro
+      return retro !== undefined
+    })
+    const checkpointPath = String(retro?.context.checkpoint ?? '')
+    await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+    await writeFile(
+      join(workspace, checkpointPath),
+      `${JSON.stringify({
+        version: 2,
+        checkpoint: 'checkpoint-2-aaaaaaaa',
+        revision: 1,
+        callId: 'checkpoint-call',
+        digest: doneDigest,
+        outcome: 'done',
+        turn: 2,
+        lanes: [],
+        decisions: [],
+        next: 'report',
+      })}\n`,
+      'utf8',
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    expect(JSON.stringify(host.steers)).not.toContain('authenticated amendment')
+  })
+
   it('refuses an assumed decision whose grant the supervisor no longer accepts', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-    const run = async (assumptionActive: boolean): Promise<string> => {
+    const run = async (
+      assumptionActive: boolean | ((askCallId: string) => boolean),
+      sibling = false,
+    ): Promise<string> => {
       const workspace = await tempWorkspace()
       const epoch = { goalId: 'goal-1', objectiveDigest: 'a'.repeat(32), materialCounter: 0 }
       const host = fakeHost(workspace, { goalEpoch: epoch, assumptionActive })
       apply(host.ctx as never)
       await new Promise((resolve) => setTimeout(resolve, 100))
-      const decisions = [{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }]
+      const decisions = sibling
+        ? [
+            { id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true },
+            { id: 'sibling', askCallId: 'ask-2', kind: 'assumed', reversible: true },
+          ]
+        : [{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }]
       const digest = (await import('node:crypto'))
         .createHash('sha256')
         .update(
@@ -2215,6 +2727,10 @@ describe('retro fresh checkpoint', () => {
     // The goal supervisor rejects the assumed decision once the grant is gone.
     expect(await run(false)).toContain('no longer holds')
     expect(await run(true)).not.toContain('no longer holds')
+    // Every assumed decision is re-checked: a withdrawn grant on a sibling
+    // assumption refuses the close even when the bottleneck's own grant holds.
+    expect(await run((askCallId) => askCallId !== 'ask-2', true)).toContain('no longer holds')
+    expect(await run(() => true, true)).not.toContain('no longer holds')
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {
@@ -2377,6 +2893,148 @@ describe('retro fresh checkpoint', () => {
       )
     expect(staleSteers.filter((text) => text.includes('UNCHECKED')).length).toBe(1)
     expect(staleSteers.length).toBeLessThanOrEqual(4)
+  })
+
+  it('settles a valid continue checkpoint across turns without a second retro obligation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const preStep = async (turn: number): Promise<void> => {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    const progress = async (turn: number): Promise<void> => {
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(turn)}-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `checkpoint-call-${String(turn)}`,
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'checkpoint recorded' }] },
+      )
+    }
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const retroFor = async (
+      turn: number,
+    ): Promise<{ id: string; context: Record<string, unknown> } | undefined> => {
+      let found: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        found = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) =>
+            entry.definition.id === 'retro' &&
+            String(entry.context.checkpoint ?? '').endsWith(`/${String(turn)}.json`),
+        ) as typeof found
+        return found !== undefined
+      })
+      return found
+    }
+    const validRecord = (turn: number, target: string): string =>
+      JSON.stringify({
+        checkpoint: `checkpoint-${String(turn)}-aaaaaaaa`,
+        outcome: 'continue',
+        turn,
+        lanes: [],
+        next: 'continue the work',
+        bottleneckAge: 0,
+        bottleneck: {
+          id: `guard-${String(turn)}`,
+          owner: 'lead',
+          action: 'lead_action',
+          blockingLanes: ['edit'],
+          targets: [target],
+        },
+      })
+    const remedy = async (turn: number, target: string): Promise<void> => {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `remedy-call-${String(turn)}`,
+          name: 'edit',
+          arguments: { file_path: target },
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    const sessionKey = createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+    const writeRecord = async (turn: number, target: string): Promise<void> => {
+      const path = join(workspace, '.dsh', 'work-checkpoints', sessionKey, `${String(turn)}.json`)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, validRecord(turn, target), 'utf8')
+    }
+    // Turn 1: a valid continue record and its executed remedy exist before the close.
+    await preStep(1)
+    await progress(1)
+    await remedy(1, 'src/app.ts')
+    await writeRecord(1, 'src/app.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const first = await retroFor(1)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    const settled = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+    expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+    const steersAfterFirst = host.steers.length
+    expect(
+      host.steers
+        .map((message) =>
+          ((message as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((block) => block.text ?? '')
+            .join(''),
+        )
+        .filter((text) =>
+          /older than the configured step interval|survived|does not match/u.test(text),
+        ),
+    ).toEqual([])
+
+    // Turn 2: a fresh checkpoint settles its own run, leaving no second open retro.
+    await preStep(2)
+    await progress(2)
+    await remedy(2, 'src/next.ts')
+    await writeRecord(2, 'src/next.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const second = await retroFor(2)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, second?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    // A further close of the same turn adds no second retro obligation.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const all = await runs.listAuthenticatedRuns(workspace, auth)
+    const retro = all.filter((entry) => entry.definition.id === 'retro')
+    expect(
+      retro.filter((entry) => entry.status === 'running' || entry.status === 'blocked'),
+    ).toEqual([])
+    expect(host.steers.slice(steersAfterFirst), JSON.stringify(host.steers)).toEqual([])
   })
 })
 
@@ -13169,6 +13827,100 @@ const CONDITION_WIRING_DEFINITIONS: readonly unknown[] = [
     ],
   },
 ]
+
+describe('archive gate path data', () => {
+  const name = ['archive', 'guard', 'vcs', 'paths'].join('-')
+  const gateHost = async (): Promise<ReturnType<typeof fakeHost>> => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return host
+  }
+  const gate = async (
+    host: ReturnType<typeof fakeHost>,
+    command: string,
+    agentTool = 'pwsh',
+  ): Promise<{ kind?: string; reason?: string; nextCalled: boolean }> => {
+    let nextCalled = false
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'path-data', name: agentTool, arguments: { command } },
+      async () => {
+        nextCalled = true
+        return { kind: 'continue' }
+      },
+    )) as { kind?: string; reason?: string } | undefined
+    return { kind: decision?.kind, reason: decision?.reason, nextCalled }
+  }
+
+  it('allows ordinary VCS commands that name an archived path', async () => {
+    const host = await gateHost()
+    for (const agentTool of ['pwsh', 'bash']) {
+      for (const command of [
+        `git add -- openspec/changes/archive/${name}`,
+        `git restore --staged -- openspec/changes/${name}`,
+        `git status -- openspec/changes/archive/${name}`,
+        `git log --oneline -- openspec/changes/archive/${name}`,
+        `git rm --cached openspec/changes/archive/${name}/proposal.md`,
+        'git add -- openspec/changes/archive/mv-note.md',
+      ]) {
+        const result = await gate(host, command, agentTool)
+        expect(result.kind, `${agentTool}: ${command}`).toBe('continue')
+        expect(result.nextCalled, `${agentTool}: ${command}`).toBe(true)
+      }
+    }
+  })
+
+  it('allows a rename wholly inside the archive without archive evidence', async () => {
+    const host = await gateHost()
+    for (const command of [
+      `Rename-Item -Path openspec/changes/archive/${name} -NewName 2026-12-01-${name}`,
+      `git mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `Move-Item -Path openspec/changes/archive/${name} -Destination openspec/changes/archive/2026-12-01-${name}`,
+    ]) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('continue')
+      expect(result.nextCalled, command).toBe(true)
+    }
+  })
+
+  it('keeps archive invocations and moves gated with the existing reasons', async () => {
+    const host = await gateHost()
+    for (const [command, reason] of [
+      [`git status; openspec archive ${name}`, /the archive command could not be parsed safely/u],
+      [`bash -c "openspec archive ${name}"`, /the archive command could not be parsed safely/u],
+      [
+        `Write-Output "openspec archive ${name}"`,
+        /the archive command could not be parsed safely/u,
+      ],
+      [`openspec "archive" ${name}`, /the archive command could not be parsed safely/u],
+      [
+        `git status; git mv openspec/changes/${name} "openspec/changes/archive"`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `git mv openspec/changes/archive/${name} openspec/changes/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `mv -t openspec/changes openspec/changes/archive/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        'git status -- openspec/changes/archive; git mv docs/a.md docs/b.md',
+        /the archive move could not be parsed safely/u,
+      ],
+    ] as const) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('deny')
+      expect(result.reason, command).toMatch(reason)
+      expect(result.nextCalled, command).toBe(false)
+    }
+  })
+})
 
 describe('turn-close condition wiring', () => {
   async function conditionRows(

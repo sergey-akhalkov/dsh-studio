@@ -1548,7 +1548,7 @@ describe('completion evidence phases and deferral', { timeout: 300_000 }, () => 
     expect(review?.phases?.coverageAt).toBeTypeOf('number')
     expect(review?.phases?.settledAt).toBeTypeOf('number')
     expect(review?.phases?.verdictAt).toBeUndefined()
-    expect(review?.phases?.settledAt).toBe(review?.phases?.coverageAt)
+    expect(review?.phases?.settledAt).toBeGreaterThanOrEqual(review?.phases?.coverageAt ?? 0)
   })
 
   it('keeps completion open while unchecked tasks defer coverage', async () => {
@@ -1595,5 +1595,161 @@ describe('completion evidence phases and deferral', { timeout: 300_000 }, () => 
     expect(settled?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeTypeOf(
       'number',
     )
+  })
+
+  it('refuses completion when the reviewed section task was replaced or deleted', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    for (const replacement of ['- [x] 1.1 Beta task\n', '- [ ] 1.1 Beta task\n', '']) {
+      const workspace = await approvedWorkspace()
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+        `# Tasks\n\n## 1. Engine\n\n${replacement}`,
+        'utf8',
+      )
+      if (replacement.startsWith('- [x]')) {
+        const beta = taskIdOf('Beta task')
+        await writeFile(
+          join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${beta}.json`),
+          `${JSON.stringify({
+            rule: 'task-review',
+            change: 'auth',
+            scope: 'task',
+            taskId: beta,
+            digest: 'a'.repeat(64),
+            verdict: 'PASS',
+            findings: [],
+            target: { provider: 'codex-subagent' },
+            time: '2026-11-19T09:00:00.000Z',
+          })}\n`,
+          'utf8',
+        )
+      }
+      const runId = await crashedRun(workspace)
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      apply(fakeHost(workspace).ctx as never, {
+        reviewers: { codex: { provider: 'codex-subagent' } },
+      })
+      await waitForRunStatus(workspace, runId, (run) => run.status !== 'running')
+      const settled = await readAuthenticatedRun(workspace, runId, auth)
+      expect(settled?.status).not.toBe('completed')
+      expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+    }
+  })
+
+  it('refuses completion when an individually reviewed task identity changed', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Beta task\n',
+      'utf8',
+    )
+    const beta = taskIdOf('Beta task')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${beta}.json`),
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: beta,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-11-19T09:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const base = createRun({
+      definition: 'task-review',
+      trigger: 'fs.change',
+      session: CRASHED_SESSION,
+      workspace,
+      context: { name: 'auth', taskId: TASK_ID },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    const run = settleStep(base, 'review', 'done', { at: 1_100 })
+    await writeRun(workspace, run, auth)
+    apply(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    await waitForRunStatus(workspace, run.id, (current) => current.status !== 'running')
+    const settled = await readAuthenticatedRun(workspace, run.id, auth)
+    expect(settled?.status).not.toBe('completed')
+    expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+  })
+
+  it('does not complete a coverage step whose effective owner is deferred', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'deferred-completion',
+      name: 'Deferred completion',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'defer',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+        legacy: { plugin: 'legacy-owner', signal: 'task-review' },
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/deferred-completion/{name}/tasks/{taskId}.json',
+          },
+          next: 'complete-review',
+          blockTurnClose: true,
+        },
+        {
+          id: 'complete-review',
+          title: 'Confirm completion',
+          executor: 'main',
+          prompt: 'Confirm coverage.',
+          ownership: 'defer',
+          legacy: { plugin: 'legacy-owner', signal: 'task-review' },
+          evidence: { kind: 'check', source: 'task-review-coverage' },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    registerTestDefinition({ source: 'workflows-test', definitions: [definition] })
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const base = createRun({
+      definition: definition.id,
+      trigger: 'turn.stopping',
+      session: 'session-deferred',
+      workspace,
+      context: { name: 'auth', section: '1', sectionTitle: '1. Engine', taskIds: [TASK_ID] },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    const run = settleStep(base, 'review', 'done', { at: 1_100 })
+    await writeRun(workspace, run, auth)
+    apply(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    await waitForRunStatus(workspace, run.id, (current) => current.status !== 'running')
+    const settled = await readAuthenticatedRun(workspace, run.id, auth)
+    expect(settled?.status).not.toBe('completed')
+    expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
   })
 })

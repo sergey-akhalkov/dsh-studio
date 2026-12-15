@@ -309,22 +309,32 @@ function reviewStatusOf(ctx) {
  * the workflows plugin, a failed summary, or an unknown row leaves the list
  * exactly as it was; archived rows never carry the field.
  */
-async function withReviewFacts(list, workspace, status) {
+function startReviewFacts(workspace, status, names) {
     if (status === undefined)
-        return list;
+        return undefined;
     // The engine is present, so the live route is available even when the static
     // summaries below fail; the panel must keep polling it either way.
     try {
-        const summaries = await status.summaries(workspace, list.changes.map((row) => row.name));
-        return {
-            ...list,
-            reviewAvailable: true,
-            changes: list.changes.map((row) => summaries[row.name] === undefined ? row : { ...row, review: summaries[row.name] }),
-        };
+        return Promise.resolve(status.summaries(workspace, names)).catch(() => undefined);
     }
     catch {
-        return { ...list, reviewAvailable: true };
+        return Promise.resolve(undefined);
     }
+}
+async function attachReviewFacts(list, status, facts) {
+    if (status === undefined || facts === undefined)
+        return list;
+    const summaries = await facts;
+    return {
+        ...list,
+        reviewAvailable: true,
+        changes: list.changes.map((row) => summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] }),
+    };
+}
+async function withReviewFacts(list, workspace, status) {
+    if (status === undefined)
+        return list;
+    return attachReviewFacts(list, status, startReviewFacts(workspace, status, list.changes.map((row) => row.name)));
 }
 /** A bounded one-line reason, never the whole request body. */
 function boundedReason(text) {
@@ -490,8 +500,10 @@ function registerRoutes(ctx) {
                             const row = rows.value.find((entry) => entry.name === rowName);
                             if (row === undefined)
                                 return { row: null, removed: true };
+                            const status = reviewStatusOf(ctx);
+                            const reviewFacts = startReviewFacts(workspace, status, [row.name]);
                             const [enriched] = await enrichActiveChanges(workspace, [row]);
-                            const listed = await withReviewFacts({
+                            const listed = await attachReviewFacts({
                                 changes: enriched === undefined ? [] : [enriched],
                                 archived: [],
                                 counts: {
@@ -499,7 +511,7 @@ function registerRoutes(ctx) {
                                     archived: 0,
                                     capabilities: 0,
                                 },
-                            }, workspace, reviewStatusOf(ctx));
+                            }, status, reviewFacts);
                             return {
                                 row: listed.changes[0] ?? null,
                                 ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
@@ -605,6 +617,8 @@ function registerRoutes(ctx) {
                         // and loaded by its own totals read after paint. The empty view's
                         // archive preview is another after-paint read, never a wait here.
                         const active = await workspaceActiveRows(reads, workspace, fresh);
+                        const status = reviewStatusOf(ctx);
+                        const reviewFacts = startReviewFacts(workspace, status, active.value.map((row) => row.name));
                         const changes = await enrichActiveChanges(workspace, active.value);
                         const archivedKnown = reads.retained(workspace, 'rows');
                         const capabilitiesKnown = reads.retained(workspace, 'capabilities');
@@ -614,7 +628,7 @@ function registerRoutes(ctx) {
                             pending.push('archive');
                         if (capabilitiesKnown === undefined)
                             pending.push('specs');
-                        return withReviewFacts({
+                        return attachReviewFacts({
                             changes,
                             archived: [],
                             counts: {
@@ -623,7 +637,7 @@ function registerRoutes(ctx) {
                                 capabilities: capabilitiesKnown?.value.length ?? 0,
                             },
                             pending,
-                        }, workspace, reviewStatusOf(ctx));
+                        }, status, reviewFacts);
                     });
                     return jsonResponse(200, {
                         ...result.value,

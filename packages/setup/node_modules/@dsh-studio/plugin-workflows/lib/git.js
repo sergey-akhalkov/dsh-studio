@@ -86,15 +86,19 @@ function hashParts(parts) {
     return hash.digest('hex');
 }
 export async function repositoryRoot(cwd, runGit, signal) {
+    return (await repositoryRootStrict(cwd, runGit, signal)) ?? cwd;
+}
+/** The repository root, or undefined when Git cannot prove it. */
+export async function repositoryRootStrict(cwd, runGit, signal) {
     try {
         const raw = (await runGit(['rev-parse', '--show-toplevel'], cwd, signal))
             .toString('utf8')
             .trim();
-        return raw === '' ? cwd : resolve(raw);
+        return raw === '' ? undefined : resolve(raw);
     }
     catch (error) {
         rethrowIfAborted(error, signal);
-        return cwd;
+        return undefined;
     }
 }
 /** Files that count as implementation work rather than documentation/plan state. */

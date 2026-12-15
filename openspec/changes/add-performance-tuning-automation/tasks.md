@@ -25,7 +25,9 @@ committed contracts. The serial integration tail owns shared Host registration a
 - [x] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, the
       caller's scheduled-job marker, the derived window instant (resume, next, first run, replay,
       discarded cursor), the four window selectors, source coverage, exclusion inputs, missing-source
-      diagnostics, and one remedy on required-source failure. Test a late delivery, a retry resolving to
+      diagnostics, and one remedy on required-source failure. Test a bound project with no recorded
+      sessions has a path-free full-tool remedy, and the caller marker/session-start window against a
+      typed real ToolRunContext/SessionEvent/SessionHeader contract fixture. Test a late delivery, a retry resolving to
       the same instant, a resumed claimed window, an empty journal, an ambiguous missed period with its
       `recover` remedy, recovery of two missed periods followed by a successful next daily run, an
       unbound caller, a disabled job, an unsupported window, a missing root, a failed required source, and
@@ -39,18 +41,25 @@ committed contracts. The serial integration tail owns shared Host registration a
       unsupported dependency assumption.
 - [x] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
       impacts separately. Test ten overlapping tasks with ten minutes of owner savings and 100 task-minutes
-      of engineering savings, partial overlaps, owner-decision waits, and increased resource use.
+      of engineering savings, partial overlaps, owner-decision waits, increased resource use, and that
+      `unit` is carried from observations/candidates so tokens/tool calls remain resources and only ms durations rank.
 - [x] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
       thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
       sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and
       missing factor evidence.
 - [x] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
       throughput ordering, supported cost and ROI calculations, deterministic ties, and measurement-gap
-      exposure ranking. Verify that a missing direct measurement cannot promote a better-instrumented
+      exposure ranking. Verify investigation confirmations (baseline/owner waits/task graphs/factors/
+      verification) through the registered performance_evidence tool for confirmed and estimated verified
+      optimizations, measured duration sum (1000+120000+121000=242000ms below floor; percentile data not
+      treated as sum), explicit D8 gap confirmation, 300000ms raw phase without D8 stays quiet, ready-gap
+      exposure/blank-field materiality. Verify that a missing direct measurement cannot promote a better-instrumented
       cheap candidate, that unmeasured exposure is never presented as recoverable time, that an unknown
       optional factor sorts after a measured value, and that every input permutation of the `[8, 12]`,
       `[11, 15]`, `[14, 18]` ranges and of a growth-known versus growth-unknown pair selects the same
-      winner.
+      winner. Test a mixed episode with 60,000ms duration and 100,000 tokens: only duration ranks.
+      Three raw durations without dependencies/mechanism/critical path never become verified; a single
+      1ms observation is quiet with no automatic measurement gap.
 
 ## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`, `packages/plugin-backlog/test/publisher.test.ts`
 
@@ -70,12 +79,17 @@ committed contracts. The serial integration tail owns shared Host registration a
       moving the cursor, two missed periods recovered before a successful next daily run, freeze after
       claim, repeated identical freeze, refusal of a different intent, and complete only by the owner.
 - [x] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
-      records by component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
-      uncovered remainder, an equivalent foreign-authored issue, an uncertain association, and selection
-      of the next eligible finding without changing its actual rank.
+      records by type, component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
+      uncovered remainder (including its mechanism/acceptance surviving selection), an equivalent
+      foreign-authored issue, the same-fingerprint criteria conflict only in issue/PR body text,
+      unrelated name-only active changes and criteria-less private records, partial/full active-change
+      permutations, a noncanonical app-authored equivalent issue not blocking the next candidate, an
+      uncertain association, and selection of the next eligible finding without changing its actual rank.
 - [x] 3.3 Implement the optimization-first decision, the actionable measurement-gap fallback, and the
       quiet outcome. Verify that bare missing telemetry, unsupported causes, and failed evidence gates
-      cannot generate an optimization or an unearned measurement issue.
+      cannot generate an optimization or an unearned measurement issue; missing baseline stays a private
+      signal until substantial cost, blocked decision, no equivalent source, and bounded acceptance are
+      demonstrated, so a single 1ms observation selects quiet.
 - [x] 3.4 Preserve canonical titles and use the existing publisher fingerprint and draft-label contracts.
       Test changing dates, counts, ranks, and versions, distinct measurement and optimization identities,
       recurrence comments, closed recurrence, preserved issue descriptions, and links to prior measurement
@@ -84,14 +98,20 @@ committed contracts. The serial integration tail owns shared Host registration a
       responses, verify one public finding per window, sanitizer rejection, a failed read-back, recovery
       after a successful external write, and refusal to switch candidates after an uncertain result.
 - [x] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
-      criteria. Verify measured improvement, a missed target, pending verification after an inactive
-      window, and supported regression without automatic issue closure or owner approval.
+      criteria. Verify sentence word minima (`Collect five samples or more`, `Confirm five independent
+      observations or more`, `minimum 3 observations and 5 runs or more`) restrict numeral vocabulary and
+      take the maximum; verify measured improvement, a missed target, pending verification after an inactive
+      window, supported regression without automatic issue closure or owner approval, and all numeric
+      minimum forms (`minimum 3 observations`, `samples >= 5`, `>=5 samples`, `≥5 runs`, `5+ runs`,
+      `5 or more independent observations`, word numbers/`or more`, reversed phrasing) taking the maximum.
 - [x] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
       reconciliation confirm it on retry: a saved canonical issue number is verified first by author,
       marker, and labels; without it the publisher searches labelled issues and then performs a complete
       unlabelled marker-only search before proving absence, because the label is only a scope hint. An
       accepted-but-unanswered create counts once and adds no second comment, while a complete unlabelled
-      absence proof clears the record under the lock. Verify the lost-answer case, the marker-loss case
+      absence proof clears the record under the lock. A confirmed foreign author is distinguished from
+      incomplete author data: an unlabelled marker with missing author stops preserving pending and
+      never creates a duplicate. Verify the lost-answer case, incomplete-author case, marker-loss case
       after an accepted create (known number and marker-only search), the complete-absence-check case,
       one counter increment, zero second comments, the note preserved
       across an indeterminate result, and unchanged fingerprint, label, cap, and read-back behavior.
@@ -128,7 +148,12 @@ committed contracts. The serial integration tail owns shared Host registration a
       tools, including the case-insensitive approval-label collision, and verify the derivation against
       the real delivery contract rather than a stubbed field. Verify initial installation schedules
       nothing, bootstrap creates exactly one enabled task, repeated bootstrap is idempotent, and sync
-      updates or removes only the owned task.
+      updates or removes only the owned task. One shared RRULE parser rejects non-UTC DTSTART, duplicate
+      INTERVAL, and unsupported parameters before registry copy/sync while preserving the old registry;
+      window records retain schedule membership across DAILY/INTERVAL/DAILY cycles and lease handoff keeps
+      every research session excluded. Two sessions sharing a runId cannot share a live attempt; freeze
+      rejects comma/owner/reserved-marker drafts while keeping claimed; rejection matching uses frozen
+      occurrence/logical runId even when the session id differs or runId was omitted.
 - [x] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
       the common fingerprint, label map, new-issue cap semantics, monitor, or unrelated jobs. Verify an
       unsolicited second finding cannot bypass the window decision through the registered Host tool.

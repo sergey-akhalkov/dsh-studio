@@ -1885,6 +1885,82 @@ describe('owned checkpoint decisions', () => {
     }
   })
 
+  it('covers a split answer per question across the original call and its confirmed re-ask', () => {
+    const closeWith = (input: {
+      readonly decisions: readonly Record<string, unknown>[]
+      readonly outcome: 'continue' | 'done'
+      readonly reaskLinks?: readonly { priorAskCallId: string; askCallId: string }[]
+    }): string | undefined => {
+      const decisions = input.decisions
+      const digest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-1-aaaaaaaa',
+            revision: 1,
+            decisions,
+            bottleneckAge: 2,
+          }),
+        )
+        .digest('hex')
+      return checkpointCloseIssue({
+        record: {
+          version: 2,
+          checkpoint: 'checkpoint-1-aaaaaaaa',
+          revision: 1,
+          outcome: input.outcome,
+          callId: 'call-cp',
+          digest,
+          lanes: [],
+          decisions,
+          bottleneckAge: 2,
+          bottleneck: {
+            id: 'primary',
+            owner: 'lead',
+            action: 'user_decision',
+            blockingLanes: [],
+          },
+        },
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        observations: [
+          {
+            toolName: 'work_checkpoint',
+            arguments: {},
+            ok: true,
+            seq: 1,
+            callId: 'call-cp',
+            detail: `Decision digest ${digest}; call call-cp.`,
+          },
+        ],
+        bottleneckAge: 2,
+        fresh: true,
+        workerVisible: true,
+        enforceParallel: true,
+        checkpointOrder: 3,
+        questionReplies: [
+          { askCallId: 'ask-original', order: 1, questionIds: ['primary', 'backup'] },
+        ],
+        defaultOnPending: true,
+        ...(input.reaskLinks === undefined ? {} : { reaskLinks: input.reaskLinks }),
+      })
+    }
+    const primary = { id: 'primary', askCallId: 'ask-original', kind: 'answered' }
+    const backup = { id: 'backup', askCallId: 'ask-replacement', kind: 'answered' }
+    const link = [{ priorAskCallId: 'ask-original', askCallId: 'ask-replacement' }]
+    for (const outcome of ['continue', 'done'] as const) {
+      // Without the confirmed link the replacement decision cannot repay the
+      // original reply's second question.
+      expect(closeWith({ decisions: [primary, backup], outcome })).toContain(
+        'no authenticated amendment',
+      )
+      // Before the replacement is answered the backup question stays open.
+      expect(closeWith({ decisions: [primary], outcome, reaskLinks: link })).toContain(
+        'no authenticated amendment',
+      )
+      // The original call covers primary and the linked replacement covers backup.
+      expect(closeWith({ decisions: [primary, backup], outcome, reaskLinks: link })).toBeUndefined()
+    }
+  })
+
   it('refuses the turn close while a checkpoint issue is present', () => {
     const retro = shipped('retro')
     const run = runFor(retro, true)

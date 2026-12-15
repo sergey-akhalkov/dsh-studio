@@ -1729,3 +1729,16 @@ check, `pnpm build`, `pnpm gen`, `pnpm gen:check` and `pnpm validate:repo` are g
 `packages/plugin-workflows` typechecks clean. Task 1.45 (full configured-pool `pnpm check` on the
 integrated revision), whole-spec/task/integration review PASS records, spec sync, archive and
 batched release remain for the lead; no version bump, tag, push or release was performed here.
+
+Review hardening on 2026-12-15 (`7b3477668`, merged `main` first): stale section/task identity now
+blocks completion; publication/rollback transactions are fenced against temporary approvals;
+prepared history is revision-pinned and reused for candidate/live coverage; Stop, archive, session
+generation, and run generation are rechecked before both completion writes; deferred ownership
+never auto-settles; retry runners reset activation; verdict, coverage, and settlement timestamps
+are separate confirmed boundaries; automatic events stamp `requestedAt` at entry; status selects
+the executing review step; both signed read routes revalidate unit identity; recovery approval
+watcher derives the change name from the path and settles without a turn close; Git-root
+classification is `repo-root`; and the representative acceptance uses 20 real Host task-review
+starts (median 338 ms, P95 416 ms, max 869 ms, 0 missing; mode snapshot 20). The joint task 1.40
+nine-file run is green (524 tests), build/gen/gen:check/validate:repo and strict OpenSpec
+validation pass. Review records, sync, archive, task 1.45 and release remain for the lead.

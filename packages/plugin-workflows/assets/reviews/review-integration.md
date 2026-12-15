@@ -27,6 +27,18 @@ including unchanged consumers of the changed code. Ask:
 Do not re-report a finding that a task record already covers and the code now fixes. A
 finding must be true of the current worktree.
 
+The integration round runs only in the change worktree once every task is checked with its
+committed task-review approval, task reviews are settled, the whole-spec PASS is current, every
+dispatched lane is merged, and the Git index has no unresolved entries. A resolved merge conflict
+is an independent review obligation: the prompt's conflict-resolution section names the attempted
+base and branch commits and the reviewed revision, and even an identical content digest or an
+empty comparison requires a fresh verdict. Focused review is bounded to 200 paths, 400 patch
+lines, and 32 KiB; anything larger, binary, missing, or live-fallback is reviewed in full. A
+focused PASS must close every prior finding and contain zero findings, including P1 observations.
+Only publishing this current PASS lets the host clear the recorded `review-required` obligation,
+and only while that conflict identity, resolved revision, and reviewed inputs remain current; a
+crash, restart, stale verdict, or newer conflict never clears it.
+
 ## Review posture
 
 You decide this review. Do not ask the user, propose a plan, or wait for confirmation: the run is
@@ -119,6 +131,5 @@ Return `PASS` when no in-envelope P0 remains; on a full round, list any remainin
 as P1 findings. On a focused round a `PASS` requires every prior finding closed and an empty
 `findings` list, including P1 observations: while any prior finding is still open or any new P0/P1
 exists, return `FINDINGS` naming it.
-
 
 

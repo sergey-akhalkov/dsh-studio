@@ -12,6 +12,7 @@ import {
   type IssueDiscussionComment,
   readIssueDiscussion,
 } from './proposal.js'
+import { planReleaseWindow, type ReleaseBump } from './release.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -74,6 +75,20 @@ export interface ReviewStatusApi {
   ): Promise<Readonly<Record<string, unknown>>>
   /** The current integration-review PASS the archive needs; read-only. */
   integrationPass?(workspace: string, change: string): Promise<boolean>
+  /** The shared readiness and durable merge state from the workflows service. */
+  integrationStatus?(
+    workspace: string,
+    change: string,
+  ): Promise<{
+    readonly readiness: {
+      readonly ready: boolean
+      readonly state: string
+      readonly detail: string
+      readonly remedy: string
+    }
+    readonly state: 'ready' | 'review-required'
+    readonly conflictAt?: { readonly baseHead: string; readonly branchHead: string }
+  }>
   /**
    * The current task-review verdict of the requested tasks.md sections in one
    * workspace. A unit that never settled has no entry.
@@ -83,6 +98,30 @@ export interface ReviewStatusApi {
     change: string,
     sections: readonly string[],
   ): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>
+}
+
+/** The workflows merge gate service consumed without importing its runtime. */
+export interface MergeGateApi {
+  authorize(input: {
+    readonly workspace: string
+    readonly change: string
+    readonly branch: string
+    readonly base: string
+  }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
+  baseUpdate(input: {
+    readonly workspace: string
+    readonly change: string
+    readonly branch: string
+    readonly base: string
+    readonly signal?: AbortSignal
+  }): Promise<
+    | { readonly ok: true; readonly head: string; readonly transition: 'no-op' | 'updated' }
+    | {
+        readonly ok: false
+        readonly reason: string
+        readonly conflict?: { readonly baseHead: string; readonly branchHead: string }
+      }
+  >
 }
 
 /** The read-only receipt check and the signing action the workflows Host provides. */
@@ -959,6 +998,78 @@ export function implementationBranch(change: string): string {
   return `${IMPLEMENTATION_PREFIX}${change}`
 }
 
+/** The workflows lane-handoff record stored in a change worktree. */
+export function laneHandoffFile(workspace: string, change: string): string {
+  return join(workspace, '.dsh', 'workflows', 'lane-handoff', `${change}.json`)
+}
+
+/**
+ * Resolve the dedicated change worktree that owns the implementation branch,
+ * keeping the automation root for claims, receipts, and monitor records.
+ */
+export async function resolveChangeWorkspace(input: {
+  readonly root: string
+  readonly change: string
+  readonly git: CommandRunner
+  readonly signal?: AbortSignal
+}): Promise<string> {
+  if (!CHANGE_NAME.test(input.change)) return input.root
+  const listing = await input.git
+    .run('git', ['worktree', 'list', '--porcelain'], {
+      cwd: input.root,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    .catch(() => undefined)
+  if (listing === undefined || listing.exitCode !== 0) return input.root
+  const wanted = `refs/heads/${implementationBranch(input.change)}`
+  for (const block of listing.stdout.split(/\r?\n\r?\n/u)) {
+    const lines = block.split(/\r?\n/u)
+    const path = lines
+      .find((line) => line.startsWith('worktree '))
+      ?.slice('worktree '.length)
+      .trim()
+    const ref = lines
+      .find((line) => line.startsWith('branch '))
+      ?.slice('branch '.length)
+      .trim()
+    if (path !== undefined && path !== '' && ref === wanted) return path
+  }
+  return input.root
+}
+
+/** Record the dispatched lanes and, when readable, their delivered lane heads. */
+export async function writeLaneHandoff(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly git: CommandRunner
+  readonly lanes: readonly { readonly tag: string; readonly worktree?: string }[]
+  readonly signal?: AbortSignal
+}): Promise<void> {
+  if (!CHANGE_NAME.test(input.change)) return
+  const lanes: Array<{ readonly lane: string; readonly head?: string }> = []
+  for (const entry of input.lanes) {
+    const lane = entry.tag === '' ? undefined : entry.tag
+    if (lane === undefined) continue
+    let head: string | undefined
+    if (entry.worktree !== undefined) {
+      const result = await input.git
+        .run('git', ['-C', entry.worktree, 'rev-parse', 'HEAD'], {
+          cwd: input.workspace,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        .catch(() => undefined)
+      const candidate = result?.exitCode === 0 ? result.stdout.trim() : ''
+      if (COMMIT.test(candidate)) head = candidate
+    }
+    lanes.push({ lane, ...(head === undefined ? {} : { head }) })
+  }
+  await writeJsonFile(laneHandoffFile(input.workspace, input.change), {
+    version: 1,
+    change: input.change,
+    lanes,
+  })
+}
+
 export interface LaneDispatch {
   readonly change: string
   readonly lane: number
@@ -1254,6 +1365,13 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     assignments,
     lanes: dispatches,
   } satisfies LaneAssignment)
+  await writeLaneHandoff({
+    workspace: input.root,
+    change: input.change,
+    git: input.git,
+    lanes: dispatches.map((dispatch) => ({ tag: dispatch.tag })),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   return dispatches
 }
 
@@ -1409,6 +1527,7 @@ async function requireTaskBinding(root: string): Promise<void> {
  */
 async function checkoutRefusal(input: {
   readonly root: string
+  readonly checkout?: string
   readonly runId: string
   readonly git: CommandRunner
   readonly action: string
@@ -1422,6 +1541,7 @@ async function checkoutRefusal(input: {
 }): Promise<string | undefined> {
   const ownership = await verifyCheckoutLock({
     root: input.root,
+    ...(input.checkout === undefined ? {} : { checkout: input.checkout }),
     runId: input.runId,
     git: input.git,
     ...(input.job === undefined ? {} : { job: input.job }),
@@ -2119,6 +2239,16 @@ export async function openImplementationPullRequest(
       `the task reviews of "${change}" are still pending (${advance.pending.map((review) => review.unit).join(', ')}); the implementation pull request opens only after every dispatched lane passes`,
     )
   }
+  await writeLaneHandoff({
+    workspace: input.root,
+    change,
+    git: input.git,
+    lanes: assignment.lanes.map((lane) => ({
+      tag: lane.tag,
+      worktree: lane.worktree,
+    })),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   // Consumed evidence binds this PASS to the journal's confirmed assignment:
   // an earlier PASS never completes a later one.
   const reviewAt = typeof coverage.at === 'string' && coverage.at !== '' ? coverage.at : undefined
@@ -2290,6 +2420,8 @@ export interface ArchiveIo {
    * plan (the monitor reads `integrationPass` before it plans the archive).
    */
   readonly reviews?: ReviewStatusApi
+  /** The shared managed merge/base-update service, when the host provides it. */
+  readonly mergeGate?: MergeGateApi
   readonly runId: string
   /** The app installation token for the ordinary push. */
   readonly token: string
@@ -2315,9 +2447,11 @@ async function lockRefusal(
   input: ArchiveIo,
   action: string,
   expected?: { readonly branch?: string; readonly revision?: string },
+  checkout?: string,
 ): Promise<string | undefined> {
   return checkoutRefusal({
     root: input.root,
+    ...(checkout === undefined ? {} : { checkout }),
     runId: input.runId,
     git: input.git,
     ...(input.job === undefined ? {} : { job: input.job }),
@@ -2331,8 +2465,8 @@ async function lockRefusal(
   })
 }
 
-async function requireLock(input: ArchiveIo): Promise<void> {
-  const refused = await lockRefusal(input, 'archive work')
+async function requireLock(input: ArchiveIo, checkout?: string): Promise<void> {
+  const refused = await lockRefusal(input, 'archive work', undefined, checkout)
   if (refused !== undefined) fail(refused)
 }
 
@@ -2365,7 +2499,13 @@ async function requireIntegrationPass(
         'the workflows integration review status is unavailable; enable the dsh-studio-workflows row and start a fresh session',
     }
   }
-  if (!(await reviews.integrationPass(input.root, input.change))) {
+  const workspace = await resolveChangeWorkspace({
+    root: input.root,
+    change: input.change,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (!(await reviews.integrationPass(workspace, input.change))) {
     return {
       ok: false,
       reason: `the integration review of "${input.change}" has no current PASS; start it and wait for the PASS before archiving`,
@@ -2374,20 +2514,20 @@ async function requireIntegrationPass(
   return { ok: true }
 }
 
-async function checkoutImplementationBranch(input: ArchiveIo): Promise<string> {
+async function checkoutImplementationBranch(input: ArchiveIo, checkout?: string): Promise<string> {
   const branch = implementationBranch(input.change)
   // The switch moves HEAD: the lock and its owner are verified immediately
   // before it, never from a reading taken when the stage started.
-  const refused = await lockRefusal(input, 'archive checkout')
+  const refused = await lockRefusal(input, 'archive checkout', undefined, checkout)
   if (refused !== undefined) fail(refused)
   const switched = await input.git.run('git', ['switch', branch], {
-    cwd: input.root,
+    cwd: checkout ?? input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (switched.exitCode !== 0) {
     fail(`the implementation branch could not be checked out: ${firstLine(switched.stderr)}`)
   }
-  const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+  const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: checkout ?? input.root })
   return head.stdout.trim()
 }
 
@@ -2399,6 +2539,7 @@ async function checkoutImplementationBranch(input: ArchiveIo): Promise<string> {
  */
 async function confirmArchiveHead(
   input: ArchiveIo & { readonly h1: string; readonly recoveringHead?: string },
+  checkout?: string,
 ): Promise<
   | {
       readonly ok: true
@@ -2420,7 +2561,7 @@ async function confirmArchiveHead(
     }
   }
   const local = await input.git.run('git', ['rev-parse', 'HEAD'], {
-    cwd: input.root,
+    cwd: checkout ?? input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   const head = local.stdout.trim()
@@ -2585,6 +2726,12 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   if (!CHANGE_NAME.test(input.change))
     return { ok: false, reason: `"${input.change}" is not a change name` }
   await requireLock(input)
+  const workspace = await resolveChangeWorkspace({
+    root: input.root,
+    change: input.change,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   const approval = await readApproval(input.root, input.pullRequest)
   const presentation = await readPresentation(input.root, input.pullRequest)
   if (approval === undefined || presentation === undefined) {
@@ -2593,8 +2740,8 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   if (approval.commitSha !== presentation.headSha) {
     return { ok: false, reason: 'the presented head and the owner approval name different commits' }
   }
-  await checkoutImplementationBranch(input)
-  const confirmed = await confirmArchiveHead({ ...input, h1: approval.commitSha })
+  await checkoutImplementationBranch(input, workspace)
+  const confirmed = await confirmArchiveHead({ ...input, h1: approval.commitSha }, workspace)
   if (!confirmed.ok) return confirmed
   const integration = await requireIntegrationPass(input)
   if (!integration.ok) return integration
@@ -2603,13 +2750,13 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   const shownTasks = await input.git.run(
     'git',
     ['show', `HEAD:openspec/changes/${input.change}/tasks.md`],
-    { cwd: input.root },
+    { cwd: workspace },
   )
   const tasksText =
     shownTasks.exitCode === 0
       ? shownTasks.stdout
       : await readFile(
-          join(input.root, 'openspec', 'changes', input.change, 'tasks.md'),
+          join(workspace, 'openspec', 'changes', input.change, 'tasks.md'),
           'utf8',
         ).catch(() => '')
   const checkedTasks = tasksText
@@ -2617,7 +2764,7 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
     .filter((line) => /^\s*[-*+]\s*\[[xX]\]/u.test(line))
   if (checkedTasks.length > 0) {
     if (input.reviews !== undefined) {
-      const summary = await input.reviews.summaries(input.root, [input.change])
+      const summary = await input.reviews.summaries(workspace, [input.change])
       const coverage = isRecord(summary[input.change])
         ? (summary[input.change] as { readonly tasks?: unknown }).tasks
         : undefined
@@ -2637,7 +2784,7 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
       }
     } else {
       const reviews = await readdir(
-        join(input.root, 'openspec', 'changes', input.change, 'reviews'),
+        join(workspace, 'openspec', 'changes', input.change, 'reviews'),
       ).catch(() => [])
       if (reviews.filter((name) => name.endsWith('.json')).length === 0) {
         return {
@@ -2652,13 +2799,13 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   const shown = await input.git.run(
     'git',
     ['show', `HEAD:openspec/changes/${input.change}/proposal.md`],
-    { cwd: input.root },
+    { cwd: workspace },
   )
   const proposal =
     shown.exitCode === 0
       ? shown.stdout
       : await readFile(
-          join(input.root, 'openspec', 'changes', input.change, 'proposal.md'),
+          join(workspace, 'openspec', 'changes', input.change, 'proposal.md'),
           'utf8',
         ).catch(() => undefined)
   if (proposal === undefined) {
@@ -2718,9 +2865,15 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   readonly record?: ArchiveRecord
 }> {
   await requireLock(input)
+  const workspace = await resolveChangeWorkspace({
+    root: input.root,
+    change: input.change,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   const branch = implementationBranch(input.change)
   const current = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-    cwd: input.root,
+    cwd: workspace,
   })
   if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
     return { ok: false, reason: `the checkout is not on ${branch}; archive nothing` }
@@ -2745,24 +2898,24 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   // created the exact H2 commit and possibly pushed it, but lost the push
   // confirmation or the local record. Never create a second archive commit.
   const initialHeadRead = await input.git.run('git', ['rev-parse', 'HEAD'], {
-    cwd: input.root,
+    cwd: workspace,
   })
   const initialHead = initialHeadRead.stdout.trim()
   let recoveringHead: string | undefined
   if (initialHeadRead.exitCode === 0 && COMMIT.test(initialHead) && initialHead !== input.h1) {
     const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', initialHead], {
-      cwd: input.root,
+      cwd: workspace,
     })
     const parentIds = parents.stdout
       .trim()
       .split(/\s+/u)
       .filter((entry) => entry !== '')
-    const activePresent = await access(join(input.root, 'openspec', 'changes', input.change)).then(
+    const activePresent = await access(join(workspace, 'openspec', 'changes', input.change)).then(
       () => true,
       () => false,
     )
     const archivedNow = (
-      await changeNames(join(input.root, 'openspec', 'changes', 'archive'))
+      await changeNames(join(workspace, 'openspec', 'changes', 'archive'))
     ).filter((name) => archivedChangeName(name) === input.change)
     if (
       parents.exitCode === 0 &&
@@ -2773,7 +2926,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       archivedNow.length === 1
     ) {
       const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
-        cwd: input.root,
+        cwd: workspace,
       })
       if (recoveryStatus.stdout.trim() !== '') {
         return {
@@ -2788,24 +2941,27 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   // The H1 binding is read again immediately before the commit: the archive
   // command ran in between, and a branch that moved, a dismissed review, or a
   // receipt replaced since the preparation must publish nothing.
-  const confirmed = await confirmArchiveHead({
-    ...input,
-    h1: input.h1,
-    ...(recoveringHead === undefined ? {} : { recoveringHead }),
-  })
+  const confirmed = await confirmArchiveHead(
+    {
+      ...input,
+      h1: input.h1,
+      ...(recoveringHead === undefined ? {} : { recoveringHead }),
+    },
+    workspace,
+  )
   if (!confirmed.ok) return confirmed
   let h2: string
   if (recoveringHead !== undefined) {
     h2 = recoveringHead
   } else {
-    const present = await changeNames(join(input.root, 'openspec', 'changes'))
+    const present = await changeNames(join(workspace, 'openspec', 'changes'))
     if (present.includes(input.change)) {
       return {
         ok: false,
         reason: `openspec/changes/${input.change}/ still exists; the archive command did not move it, so nothing was committed`,
       }
     }
-    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
+    const archived = (await changeNames(join(workspace, 'openspec', 'changes', 'archive'))).filter(
       (name) => archivedChangeName(name) === input.change,
     )
     if (archived.length !== 1) {
@@ -2814,7 +2970,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
         reason: `the archive directory does not name exactly one "${input.change}" archive; nothing was committed`,
       }
     }
-    const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
+    const status = await input.git.run('git', ['status', '--porcelain'], { cwd: workspace })
     const changed = status.stdout
       .split(/\r?\n/u)
       .map((line) => line.trim())
@@ -2844,22 +3000,24 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     }
     // The index and the commit are written only while this run still owns the
     // checkout on the owner-approved H1 the archive is made on.
-    const beforeCommit = await lockRefusal(input, 'archive commit', {
-      branch,
-      revision: input.h1,
-    })
+    const beforeCommit = await lockRefusal(
+      input,
+      'archive commit',
+      { branch, revision: input.h1 },
+      workspace,
+    )
     if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
     const staged = await input.git.run('git', ['add', '-A', 'openspec/changes', 'openspec/specs'], {
-      cwd: input.root,
+      cwd: workspace,
     })
     if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
     const committed = await input.git.run(
       'git',
       ['commit', '-m', `chore(openspec): archive ${input.change}`],
-      { cwd: input.root },
+      { cwd: workspace },
     )
     if (committed.exitCode !== 0) return { ok: false, reason: firstLine(committed.stderr) }
-    const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+    const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
     h2 = head.stdout.trim()
     if (!COMMIT.test(h2) || h2 === input.h1) {
       return {
@@ -2868,7 +3026,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       }
     }
     const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', 'HEAD'], {
-      cwd: input.root,
+      cwd: workspace,
     })
     const parentIds = parents.stdout
       .trim()
@@ -2895,7 +3053,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     branch,
     change: input.change,
   } as const
-  const beforePush = await lockRefusal(input, 'archive push', { branch, revision: h2 })
+  const beforePush = await lockRefusal(input, 'archive push', { branch, revision: h2 }, workspace)
   if (beforePush !== undefined) return { ok: false, reason: beforePush }
   const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
   if (pushedClaim.state === 'attempted') {
@@ -2904,7 +3062,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
         'git',
         ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
         {
-          cwd: input.root,
+          cwd: workspace,
           env: pushEnvironment(input.token),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         },
@@ -2950,6 +3108,12 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   readonly resumed?: boolean
 }> {
   await requireLock(input)
+  const workspace = await resolveChangeWorkspace({
+    root: input.root,
+    change: input.change,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   const monitor: MonitorRecord | undefined = await readMonitorRecord(input.root, input.pullRequest)
   const archive = monitor?.archive
   if (archive === undefined)
@@ -2964,32 +3128,32 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   }
   const branch = implementationBranch(input.change)
   const current = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-    cwd: input.root,
+    cwd: workspace,
   })
   if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
     return { ok: false, reason: `the checkout is not on ${branch}; nothing was restored` }
   }
   // The restore edits the index and commits relative to the head it starts on:
   // read it once and re-verify that same revision before every write.
-  const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+  const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
   if (headRead.exitCode !== 0) return { ok: false, reason: firstLine(headRead.stderr) }
   const baseHead = headRead.stdout.trim()
   if (!COMMIT.test(baseHead)) {
     return { ok: false, reason: 'the checkout carries no readable head; nothing was restored' }
   }
-  const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
+  const archived = (await changeNames(join(workspace, 'openspec', 'changes', 'archive'))).filter(
     (name) => archivedChangeName(name) === input.change,
   )
   // A previous run may have committed the restoration and lost the push
   // confirmation or the monitor clear. Resume that exact recorded commit under
   // its publication tuple instead of creating another restoration commit.
-  const activePresent = await access(join(input.root, 'openspec', 'changes', input.change)).then(
+  const activePresent = await access(join(workspace, 'openspec', 'changes', input.change)).then(
     () => true,
     () => false,
   )
   if (activePresent && archived.length === 0) {
     const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
-      cwd: input.root,
+      cwd: workspace,
     })
     if (recoveryStatus.stdout.trim() !== '') {
       return {
@@ -3005,7 +3169,12 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       branch,
       change: input.change,
     } as const
-    const beforePush = await lockRefusal(input, 'unarchive push', { branch, revision: baseHead })
+    const beforePush = await lockRefusal(
+      input,
+      'unarchive push',
+      { branch, revision: baseHead },
+      workspace,
+    )
     if (beforePush !== undefined) return { ok: false, reason: beforePush }
     const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
     if (pushedClaim.state === 'attempted') {
@@ -3013,7 +3182,7 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
         'git',
         ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
         {
-          cwd: input.root,
+          cwd: workspace,
           env: pushEnvironment(input.token),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         },
@@ -3050,7 +3219,7 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   const diff = await input.git.run(
     'git',
     ['diff', archive.h1, archive.h2, '--', 'openspec/specs'],
-    { cwd: input.root },
+    { cwd: workspace },
   )
   if (diff.exitCode !== 0) {
     return {
@@ -3058,12 +3227,17 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       reason: `the archive commit's spec changes could not be read: ${firstLine(diff.stderr)}`,
     }
   }
-  const beforeMove = await lockRefusal(input, 'unarchive', { branch, revision: baseHead })
+  const beforeMove = await lockRefusal(
+    input,
+    'unarchive',
+    { branch, revision: baseHead },
+    workspace,
+  )
   if (beforeMove !== undefined) return { ok: false, reason: beforeMove }
   const moved = await input.git.run(
     'git',
     ['mv', repositoryPath(`archive/${archived[0]}`), repositoryPath(input.change)],
-    { cwd: input.root },
+    { cwd: workspace },
   )
   if (moved.exitCode !== 0) return { ok: false, reason: firstLine(moved.stderr) }
   if (diff.stdout.trim() !== '') {
@@ -3073,18 +3247,23 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       'backlog',
       `unarchive-${String(input.pullRequest)}.patch`,
     )
-    const beforeApply = await lockRefusal(input, 'unarchive', { branch, revision: baseHead })
+    const beforeApply = await lockRefusal(
+      input,
+      'unarchive',
+      { branch, revision: baseHead },
+      workspace,
+    )
     if (beforeApply !== undefined) return { ok: false, reason: beforeApply }
     await writeFile(patch, diff.stdout, 'utf8')
     const applied = await input.git.run('git', ['apply', '--reverse', '--index', patch], {
-      cwd: input.root,
+      cwd: workspace,
     })
     await rm(patch, { force: true })
     if (applied.exitCode !== 0) {
       await input.git.run(
         'git',
         ['mv', repositoryPath(input.change), repositoryPath(`archive/${archived[0]}`)],
-        { cwd: input.root },
+        { cwd: workspace },
       )
       return {
         ok: false,
@@ -3092,15 +3271,20 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       }
     }
   }
-  const beforeCommit = await lockRefusal(input, 'unarchive', { branch, revision: baseHead })
+  const beforeCommit = await lockRefusal(
+    input,
+    'unarchive',
+    { branch, revision: baseHead },
+    workspace,
+  )
   if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
   const committed = await input.git.run(
     'git',
     ['commit', '-m', `fix(openspec): restore ${input.change} after the owner remark`],
-    { cwd: input.root },
+    { cwd: workspace },
   )
   if (committed.exitCode !== 0) return { ok: false, reason: firstLine(committed.stderr) }
-  const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+  const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
   const restored = head.stdout.trim()
   // The restored head is one publication of this remark: intent before the
   // push, confirmation after it, and a confirmed tuple is never pushed again.
@@ -3111,7 +3295,12 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
     branch,
     change: input.change,
   } as const
-  const beforePush = await lockRefusal(input, 'unarchive push', { branch, revision: restored })
+  const beforePush = await lockRefusal(
+    input,
+    'unarchive push',
+    { branch, revision: restored },
+    workspace,
+  )
   if (beforePush !== undefined) return { ok: false, reason: beforePush }
   const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
   if (pushedClaim.state === 'attempted') {
@@ -3119,7 +3308,7 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       'git',
       ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
       {
-        cwd: input.root,
+        cwd: workspace,
         env: pushEnvironment(input.token),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
@@ -3168,7 +3357,8 @@ export async function writeCloseoutPlan(
 // Release planning
 // ---------------------------------------------------------------------------
 
-export type ReleaseBump = 'patch' | 'minor'
+export type { ReleaseBump } from './release.js'
+export { nextVersion } from './release.js'
 
 export interface ReleasePlan {
   readonly action: 'none' | 'open' | 'update' | 'stop'
@@ -3177,160 +3367,8 @@ export interface ReleasePlan {
   readonly bump?: ReleaseBump
   readonly version?: string
   readonly major?: string
-}
-
-interface MergedPullRequest {
-  readonly number: number
-  readonly headRefName: string
-  readonly mergedAt: string
-  readonly title: string
-}
-
-export function nextVersion(current: string, bump: ReleaseBump): string {
-  const text = current.trim()
-  // The repository releases SemVer, including a prerelease suffix such as
-  // `7.0.0-rc.1` (scripts/release-prepare.ts accepts the same shape). Build
-  // metadata (`+build.4`) is not a prerelease: a patch batch still increments.
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(text)
-  if (match === null) fail(`the root version "${current}" is not a semver version`)
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  const stable = `${String(major)}.${String(minor)}.${String(patch)}`
-  const prerelease = match[4] !== undefined
-  if (bump === 'minor') return `${String(major)}.${String(minor + 1)}.0`
-  // A prerelease releases its own core version on a patch batch; a stable
-  // version increments the patch.
-  return prerelease ? stable : `${String(major)}.${String(minor)}.${String(patch + 1)}`
-}
-
-/** Whether a merged change adds a capability or removes one, from its proposal. */
-function sectionBody(text: string, heading: string): string {
-  const lines = text.split(/\r?\n/u)
-  const start = lines.findIndex((line) => line.trim() === heading)
-  if (start === -1) return ''
-  const body: string[] = []
-  for (const line of lines.slice(start + 1)) {
-    if (/^###\s+/u.test(line)) break
-    body.push(line)
-  }
-  return body.join('\n')
-}
-
-function classifyChange(text: string): { addsCapability: boolean; major: string | undefined } {
-  const newCapabilities = sectionBody(text, '### New Capabilities')
-  const removed = sectionBody(text, '### Removed Capabilities')
-  const addsCapability =
-    /^\s*-\s+\S/mu.test(newCapabilities) || /^#{2,}\s+ADDED Requirements\s*$/mu.test(text)
-  // A removed requirement is a major decision exactly like a removed
-  // capability; the delta heading alone must stop the release.
-  const major =
-    removed.trim() !== ''
-      ? 'a removed capability'
-      : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
-        ? 'a removed requirement'
-        : undefined
-  return { addsCapability, major }
-}
-
-/**
- * Fetch the target branch and resolve the exact commit the release class is
- * read from. A stale local `origin/main` must never decide a patch release.
- */
-async function fetchedTarget(input: ReleaseInput): Promise<string> {
-  const options = {
-    cwd: input.root,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  }
-  const fetched = await input.git.run('git', ['fetch', '--quiet', 'origin', TARGET_BRANCH], options)
-  if (fetched.exitCode !== 0) {
-    fail(`the target branch could not be fetched: ${firstLine(fetched.stderr)}`)
-  }
-  const resolved = await input.git.run('git', ['rev-parse', `origin/${TARGET_BRANCH}`], options)
-  const sha = resolved.stdout.trim()
-  if (resolved.exitCode !== 0 || !COMMIT.test(sha)) {
-    fail(`the fetched target branch has no readable commit: ${firstLine(resolved.stderr)}`)
-  }
-  return sha
-}
-
-/**
- * The proposal and delta specs of one change as the fetched target tree
- * carries them. A merged implementation change lives under
- * `openspec/changes/archive/`, so the active directory alone would classify it
- * as a fix. An enumeration or read error is reported, never read as absence.
- */
-async function changeArtifacts(
-  input: ReleaseInput,
-  directory: string,
-  sha: string,
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
-): Promise<{ readonly text?: string; readonly error?: string }> {
-  const listed = await input.git.run(
-    'git',
-    ['ls-tree', '-r', '--name-only', sha, '--', directory],
-    options,
-  )
-  if (listed.exitCode !== 0) {
-    return {
-      error: `the merged change tree of ${directory} could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
-    }
-  }
-  const paths = listed.stdout
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-  const proposal = `${directory}/proposal.md`
-  if (!paths.includes(proposal)) {
-    return {
-      error: `the merged change ${directory} carries no proposal.md at ${sha}; the release class cannot be decided`,
-    }
-  }
-  const texts: string[] = []
-  for (const path of [
-    proposal,
-    ...paths.filter(
-      (entry) => entry.startsWith(`${directory}/specs/`) && entry.endsWith('/spec.md'),
-    ),
-  ]) {
-    const shown = await input.git.run('git', ['show', `${sha}:${path}`], options)
-    if (shown.exitCode !== 0) {
-      return {
-        error: `the artifact ${path} of ${directory} could not be read from ${sha}: ${firstLine(shown.stderr)}`,
-      }
-    }
-    texts.push(shown.stdout)
-  }
-  return { text: texts.join('\n') }
-}
-
-/** The archive directory of a merged change, when the fetched tree carries one. */
-async function archivedDirectory(
-  input: ReleaseInput,
-  change: string,
-  sha: string,
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
-): Promise<{ readonly directory?: string; readonly error?: string }> {
-  const listed = await input.git.run(
-    'git',
-    ['ls-tree', '-r', '--name-only', sha, '--', 'openspec/changes/archive'],
-    options,
-  )
-  if (listed.exitCode !== 0) {
-    return {
-      error: `the archived change tree could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
-    }
-  }
-  const matches = new Set<string>()
-  for (const path of listed.stdout.split(/\r?\n/u)) {
-    const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
-    const name = match?.[1]
-    if (name === undefined) continue
-    if (archivedChangeName(name) === change) {
-      matches.add(`openspec/changes/archive/${name}`)
-    }
-  }
-  return { directory: [...matches].sort().at(-1) }
+  readonly deferred?: boolean
+  readonly competingReleasePullRequest?: number
 }
 
 export interface ReleaseInput {
@@ -3338,178 +3376,52 @@ export interface ReleaseInput {
   readonly git: CommandRunner
   readonly gh: CommandRunner
   readonly token: string
+  readonly runner?: CommandRunner
   readonly now?: number
   readonly signal?: AbortSignal
 }
 
 /**
- * Recompute the release batch: the implementation pull requests merged after
- * the last release, the open release pull request, and the version rule. The
- * app never opens a release without a new merge and never merges one itself; a
- * major change stops for the owner.
+ * Recompute the batched release plan through the shared daily release planner:
+ * the same published window, classification, issue attribution, and version
+ * decision the daily job uses. A major change stops for the owner; an open
+ * release pull request is updated in place by the owner-controlled path.
  */
 export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
-  const options = {
-    cwd: input.root,
+  const window = await planReleaseWindow({
+    root: input.root,
+    git: input.git,
+    gh: input.gh,
+    token: input.token,
+    runner: input.runner ?? input.git,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const merged = window.pullRequests
+    .filter((pullRequest) => pullRequest.automation)
+    .map((pullRequest) => pullRequest.number)
+  if (window.decision === 'no_changes') {
+    return { action: 'none', reason: window.reason, merged: [] }
   }
-  const listed = await input.gh.run(
-    'gh',
-    [
-      'pr',
-      'list',
-      '--state',
-      'merged',
-      '--limit',
-      '100',
-      '--json',
-      'number,headRefName,mergedAt,title,author',
-    ],
-    { ...options, env: appTokenEnv(input.token) },
-  )
-  if (listed.exitCode !== 0)
-    fail(`the merged pull-request list could not be read: ${firstLine(listed.stderr)}`)
-  const parsed = parseJson(listed.stdout, 'gh pr list')
-  const merged: MergedPullRequest[] = []
-  const identity = await readIdentity(input.root)
-  if (Array.isArray(parsed)) {
-    for (const entry of parsed) {
-      if (!isRecord(entry)) continue
-      if (
-        typeof entry.number !== 'number' ||
-        typeof entry.headRefName !== 'string' ||
-        typeof entry.mergedAt !== 'string'
-      ) {
-        continue
-      }
-      const author =
-        isRecord(entry.author) && typeof entry.author.login === 'string'
-          ? entry.author.login
-          : undefined
-      if (
-        author !== undefined &&
-        identity !== undefined &&
-        !isAppLogin(author, identity.appLogin)
-      ) {
-        continue
-      }
-      merged.push({
-        number: entry.number,
-        headRefName: entry.headRefName,
-        mergedAt: entry.mergedAt,
-        title: typeof entry.title === 'string' ? entry.title : '',
-      })
-    }
-  }
-  const lastRelease = merged
-    .filter((entry) => entry.headRefName.startsWith(RELEASE_PREFIX))
-    .map((entry) => Date.parse(entry.mergedAt))
-    .filter((value) => !Number.isNaN(value))
-    .sort((left, right) => right - left)[0]
-  const implementations = merged
-    .filter((entry) => entry.headRefName.startsWith(IMPLEMENTATION_PREFIX))
-    .filter((entry) => lastRelease === undefined || Date.parse(entry.mergedAt) > lastRelease)
-    .sort((left, right) => Date.parse(left.mergedAt) - Date.parse(right.mergedAt))
-  if (implementations.length === 0) {
-    return {
-      action: 'none',
-      reason: 'no implementation pull request merged after the last release',
-      merged: [],
-    }
-  }
-  const open = await input.gh.run(
-    'gh',
-    ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,body'],
-    { ...options, env: appTokenEnv(input.token) },
-  )
-  if (open.exitCode !== 0)
-    fail(`the open pull-request list could not be read: ${firstLine(open.stderr)}`)
-  const openList = parseJson(open.stdout, 'gh pr list')
-  const openRelease = Array.isArray(openList)
-    ? openList.find(
-        (entry) =>
-          isRecord(entry) &&
-          typeof entry.headRefName === 'string' &&
-          entry.headRefName.startsWith(RELEASE_PREFIX),
-      )
-    : undefined
-  // Every merged artifact is read from the commit fetched now, so a stale ref
-  // cannot hide a removed requirement behind a patch publication.
-  const sha = await fetchedTarget(input)
-  let bump: ReleaseBump = 'patch'
-  const majors: string[] = []
-  const unreadable: string[] = []
-  for (const entry of implementations) {
-    const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
-    if (!CHANGE_NAME.test(change)) continue
-    const archived = await archivedDirectory(input, change, sha, options)
-    if (archived.error !== undefined) {
-      return {
-        action: 'stop',
-        reason: archived.error,
-        merged: implementations.map((item) => item.number),
-      }
-    }
-    const artifacts = await changeArtifacts(
-      input,
-      archived.directory ?? `openspec/changes/${change}`,
-      sha,
-      options,
-    )
-    if (artifacts.error !== undefined) {
-      return {
-        action: 'stop',
-        reason: artifacts.error,
-        merged: implementations.map((item) => item.number),
-      }
-    }
-    const text = artifacts.text ?? ''
-    if (text.trim() === '') {
-      unreadable.push(change)
-      continue
-    }
-    const classified = classifyChange(text)
-    if (classified.major !== undefined) majors.push(`${change}: ${classified.major}`)
-    if (classified.addsCapability) bump = 'minor'
-  }
-  if (unreadable.length > 0) {
+  if (window.decision === 'blocked') {
     return {
       action: 'stop',
-      reason: `the merged change artifacts of ${unreadable.join(', ')} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`,
-      merged: implementations.map((entry) => entry.number),
+      reason: window.reason,
+      merged,
+      ...(window.classification === 'breaking' && window.blockers.length > 0
+        ? { major: window.blockers.join('; ') }
+        : {}),
     }
   }
-  const packageFile = await input.git.run('git', ['show', `${sha}:package.json`], options)
-  if (packageFile.exitCode !== 0)
-    fail(`the root package.json could not be read: ${firstLine(packageFile.stderr)}`)
-  let current = ''
-  try {
-    const parsedVersion = JSON.parse(packageFile.stdout) as unknown
-    current =
-      isRecord(parsedVersion) && typeof parsedVersion.version === 'string'
-        ? parsedVersion.version
-        : ''
-  } catch {
-    fail('the root package.json is not valid JSON')
-  }
-  if (majors.length > 0) {
-    return {
-      action: 'stop',
-      reason: `a merged change removes a capability or requirement (${majors.join('; ')}); choose the major version yourself`,
-      merged: implementations.map((entry) => entry.number),
-      major: majors.join('; '),
-    }
-  }
-  const version = nextVersion(current, bump)
   return {
-    action: openRelease === undefined ? 'open' : 'update',
-    reason:
-      openRelease === undefined
-        ? `a new implementation merge exists after the last release; open one ${bump} release`
-        : `an open release pull request exists; recompute it as ${bump} ${version}`,
-    merged: implementations.map((entry) => entry.number),
-    bump,
-    version,
+    action: window.competingReleasePullRequest === undefined ? 'open' : 'update',
+    reason: window.reason,
+    merged,
+    ...(window.bump === undefined ? {} : { bump: window.bump }),
+    ...(window.version === undefined ? {} : { version: window.version }),
+    ...(window.deferred ? { deferred: true } : {}),
+    ...(window.competingReleasePullRequest === undefined
+      ? {}
+      : { competingReleasePullRequest: window.competingReleasePullRequest }),
   }
 }
 
@@ -3529,6 +3441,13 @@ export async function openReleasePullRequest(
 ): Promise<{ readonly ok: boolean; readonly reason?: string; readonly number?: number }> {
   if (!/^\d+\.\d+\.\d+$/u.test(input.version)) {
     return { ok: false, reason: `"${input.version}" is not an X.Y.Z version` }
+  }
+  if (input.config.jobs.some((job) => job.kind === 'release' && job.enabled)) {
+    return {
+      ok: false,
+      reason:
+        'the daily release job is enabled; owner release pull-request creation is rejected and releases run through backlog_release prepare and publish',
+    }
   }
   const runId = input.runId.trim()
   if (runId === '') {
@@ -3870,6 +3789,7 @@ export interface ImplementationToolDeps {
   readonly openspec: CommandRunner
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   readonly reviews: () => ReviewStatusApi | undefined
+  readonly mergeGate?: () => MergeGateApi | undefined
   readonly receipts: () => AutomationReceiptApi | undefined
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
@@ -4222,6 +4142,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           job: PUBLICATION_JOB,
           token: await token(),
           ...(action === 'unarchive' ? {} : { reviews: requireReviews(deps) }),
+          ...(deps.mergeGate?.() === undefined ? {} : { mergeGate: deps.mergeGate?.() }),
           ...(deps.now === undefined ? {} : { now: deps.now() }),
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),

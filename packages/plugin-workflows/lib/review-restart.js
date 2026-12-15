@@ -187,6 +187,23 @@ export function resumeCandidateMatches(input) {
         return false;
     if (pendingStep(run) !== input.step.id)
         return false;
+    if (input.enforceConflict === true) {
+        const raw = run.context.resolutionConflict;
+        const conflict = typeof raw === 'object' &&
+            raw !== null &&
+            !Array.isArray(raw) &&
+            typeof raw.baseHead === 'string' &&
+            typeof raw.branchHead === 'string'
+            ? {
+                baseHead: raw.baseHead,
+                branchHead: raw.branchHead,
+            }
+            : undefined;
+        if (conflict?.baseHead !== input.conflictAt?.baseHead ||
+            conflict?.branchHead !== input.conflictAt?.branchHead) {
+            return false;
+        }
+    }
     return reviewKeyOfRun(run, input.step, input.definitionVersion) === input.reviewKey;
 }
 /**
@@ -206,6 +223,8 @@ export function resumeCandidateFor(input) {
             step: input.step,
             reviewKey: input.reviewKey,
             ...(input.publishedRunId === undefined ? {} : { publishedRunId: input.publishedRunId }),
+            ...(input.enforceConflict === true ? { enforceConflict: true } : {}),
+            ...(input.conflictAt === undefined ? {} : { conflictAt: input.conflictAt }),
         }));
 }
 export async function supersedeInterruptedReviews(deps, input) {

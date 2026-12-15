@@ -120,6 +120,7 @@ function observationOfPhase(
     lossClass: record.lossClass ?? 'workflow-phase',
     mechanism: record.mechanism,
     source: 'workflows',
+    unit: 'ms',
     durations,
     ...(record.percentiles === undefined ? {} : { percentiles: record.percentiles }),
     ...(record.runId === undefined ? {} : { runId: record.runId }),
@@ -159,6 +160,7 @@ function observationOfMeasurement(
   return {
     ...rest,
     source,
+    unit: record.unit ?? 'ms',
     lossClass: lossClass ?? source,
     durations,
     ...(effectiveCoverage === undefined ? {} : { coverage: effectiveCoverage }),
@@ -247,6 +249,7 @@ export function createPerformanceSources(
         distribution: (typeof evidence)['durationMinutes'],
         scale: number,
         ref: string,
+        unit: PerformanceObservation['unit'],
       ): PerformanceObservation | undefined => {
         const percentiles = toPercentiles(distribution, scale)
         if (distribution.n === 0 || percentiles === undefined) {
@@ -265,6 +268,7 @@ export function createPerformanceSources(
           lossClass,
           mechanism,
           source: 'sessions',
+          unit,
           durations: [],
           percentiles,
           occurrences: distribution.n,
@@ -282,6 +286,7 @@ export function createPerformanceSources(
           evidence.durationMinutes,
           60_000,
           'sessions:durationMinutes',
+          'ms',
         ),
         makeObservation(
           'sessions:episode-active',
@@ -290,6 +295,7 @@ export function createPerformanceSources(
           evidence.activeMinutes,
           60_000,
           'sessions:activeMinutes',
+          'ms',
         ),
         makeObservation(
           'sessions:episode-tokens',
@@ -298,6 +304,7 @@ export function createPerformanceSources(
           evidence.tokensPerEpisode,
           1,
           'sessions:tokensPerEpisode',
+          'tokens',
         ),
         makeObservation(
           'sessions:episode-tool-calls',
@@ -306,6 +313,7 @@ export function createPerformanceSources(
           evidence.toolCallsPerEpisode,
           1,
           'sessions:toolCallsPerEpisode',
+          'calls',
         ),
       ].filter((observation): observation is PerformanceObservation => observation !== undefined)
       return {
@@ -526,6 +534,7 @@ async function reviewFiles(
 }
 
 interface ReviewRunInfo {
+  readonly runId: string
   readonly definition: string
   readonly contextName?: string
   readonly taskId?: string
@@ -584,15 +593,17 @@ async function reviewRuns(
         }
       }
     }
-    if (settledAt === undefined) continue
+    const runId =
+      typeof parsed.id === 'string' && parsed.id !== '' ? parsed.id : name.replace(/\.json$/u, '')
     runs.push({
+      runId,
       definition,
       ...(typeof context.name === 'string' ? { contextName: context.name } : {}),
       ...(typeof context.taskId === 'string' ? { taskId: context.taskId } : {}),
       ...(typeof parsed.reviewKey === 'string' ? { reviewKey: parsed.reviewKey } : {}),
       ...(requestedAt === undefined ? {} : { requestedAt }),
       ...(verdictAt === undefined ? {} : { verdictAt }),
-      settledAt,
+      ...(settledAt === undefined ? {} : { settledAt }),
     })
   }
   return {
@@ -609,7 +620,11 @@ function reviewRunFor(
   definition: string,
   change: string | undefined,
   taskId: string | undefined,
+  runId: string | undefined,
 ): ReviewRunInfo | undefined {
+  if (runId !== undefined) {
+    return runs.find((run) => run.runId === runId && run.definition === definition)
+  }
   let best: ReviewRunInfo | undefined
   for (const run of runs) {
     if (run.definition !== definition) continue
@@ -689,7 +704,11 @@ export async function readProjectReviewEvidence(
     ) {
       continue
     }
-    const run = reviewRunFor(runs, definition, change, taskId)
+    const parsedRunId =
+      typeof parsed.runId === 'string' && parsed.runId.trim() !== ''
+        ? parsed.runId.trim()
+        : undefined
+    const run = reviewRunFor(runs, definition, change, taskId, parsedRunId)
     const publishedAt = timeValue(parsed.settledAt ?? parsed.publishedAt) ?? run?.verdictAt
     const completedAt = run?.settledAt
     records.push({
@@ -743,7 +762,32 @@ export async function readVitestMeasurements(
   if (!isRecord(parsed) || !Array.isArray(parsed.testResults)) {
     return { records: [], limitations: ['test measurement report has no test results list'] }
   }
+  const originOf = (value: Record<string, unknown>): string | undefined => {
+    for (const key of ['sessionId', 'dshSessionId', 'session'] as const) {
+      const raw = value[key]
+      if (typeof raw === 'string' && raw.trim() !== '') return raw.trim()
+    }
+    return undefined
+  }
+  const reportOrigin = originOf(parsed)
+  const excluded = new Set(query.exclude)
+  const limitations: string[] = []
+  if (reportOrigin === undefined) {
+    if (excluded.size > 0) {
+      return {
+        records: [],
+        limitations: [
+          'test measurement report has no verifiable session origin; excluded sessions could not be ruled out and its timings were skipped',
+        ],
+      }
+    }
+    limitations.push(
+      'test measurement report has no verifiable session origin; exclusions were not applied',
+    )
+  }
   const runStart = timeValue(parsed.startTime)
+  const reportRunId =
+    typeof parsed.runId === 'string' && parsed.runId.trim() !== '' ? parsed.runId.trim() : undefined
   const records: MeasurementRecord[] = []
   let skipped = 0
   for (const entry of parsed.testResults) {
@@ -751,6 +795,8 @@ export async function readVitestMeasurements(
       skipped += 1
       continue
     }
+    const entryOrigin = originOf(entry) ?? reportOrigin
+    if (entryOrigin !== undefined && excluded.has(entryOrigin)) continue
     const start = timeValue(entry.startTime) ?? runStart
     const end = timeValue(entry.endTime)
     if (start === undefined || end === undefined || end < start) {
@@ -770,19 +816,18 @@ export async function readVitestMeasurements(
       mechanism: 'vitest-suite',
       durations: [clippedEnd - clippedStart],
       occurrences: start >= query.from && start < query.to ? 1 : 0,
-      runId: `vitest:${String(runStart ?? start)}`,
+      runId: reportRunId ?? `vitest:${String(runStart ?? start)}`,
       refs: [
         `tests:vitest:${rel}`,
         ...(clippedStart !== start || clippedEnd !== end ? ['tests:clipped-to-window'] : []),
       ],
     })
   }
+  if (skipped > 0) {
+    limitations.push(`${String(skipped)} test suite record(s) lacked timing and were skipped`)
+  }
   return {
     records,
-    ...(skipped === 0
-      ? {}
-      : {
-          limitations: [`${String(skipped)} test suite record(s) lacked timing and were skipped`],
-        }),
+    ...(limitations.length === 0 ? {} : { limitations }),
   }
 }

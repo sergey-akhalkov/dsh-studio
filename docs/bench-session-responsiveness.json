@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-15T02:11:46.306Z",
-  "repositoryRevision": "cb9326672c1452c8ddbb866eaf4223ac2a19a112",
+  "generatedAt": "2026-12-15T04:59:33.537Z",
+  "repositoryRevision": "3bf9fd5b0ba80b8c951c85d58579150bd0162496",
   "packageVersion": "7.0.0-rc2",
   "workflowsBundle": {
     "package": "@dsh-studio/plugin-workflows",
     "version": "7.0.0-rc2",
-    "libSha256": "5359076c82dc2fce17607e86bf55510ceb05c5b2c09fe1a2e95586eb55f0a86b"
+    "libSha256": "80ccab0aa773be5ee1dcd87dd191be987d23c453254cdc8411c8137b7c0027be"
   },
   "dsh": {
     "version": "unknown",
@@ -28,28 +28,28 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 22.486,
-        "p90": 26.002,
-        "p95": 38.388,
-        "max": 38.388,
+        "median": 22.861,
+        "p90": 27.945,
+        "p95": 35.68,
+        "max": 35.68,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 3.056,
-        "p90": 4.543,
-        "p95": 18.187,
-        "max": 18.187,
+        "median": 3.506,
+        "p90": 3.989,
+        "p95": 19.333,
+        "max": 19.333,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 1.909,
-        "p90": 2.345,
-        "p95": 2.727,
-        "max": 2.727
+        "median": 1.927,
+        "p90": 2.623,
+        "p95": 3.148,
+        "max": 3.148
       }
     },
     "large": {
@@ -57,28 +57,28 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 1815.064,
-        "p90": 2739.539,
-        "p95": 3437.707,
-        "max": 3437.707,
+        "median": 1904.637,
+        "p90": 2252.723,
+        "p95": 3475.266,
+        "max": 3475.266,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 76.85,
-        "p90": 88.833,
-        "p95": 108.013,
-        "max": 108.013,
+        "median": 86.666,
+        "p90": 120.511,
+        "p95": 136.603,
+        "max": 136.603,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 42.914,
-        "p90": 57.161,
-        "p95": 71.278,
-        "max": 71.278
+        "median": 50.786,
+        "p90": 62.211,
+        "p95": 84.355,
+        "max": 84.355
       }
     },
     "open-click-to-frame": {

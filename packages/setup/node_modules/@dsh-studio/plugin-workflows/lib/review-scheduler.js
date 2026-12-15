@@ -9,11 +9,17 @@ import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
 import { setRunStatus, settleStep, stampReviewPhase, } from './runs.js';
 function liveIdentity(input) {
-    return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}`;
+    return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`;
 }
 function queueIdentity(input) {
     const scope = input.taskId ?? input.phase ?? 'whole';
-    return `${input.workspace}/${input.rule}/${input.change}/${scope}/${input.digest}/${input.reviewer}`;
+    return `${input.workspace}/${input.rule}/${input.change}/${scope}/${input.digest}/${input.reviewer}/${input.conflict ?? ''}`;
+}
+function conflictOfPrepared(prepared) {
+    return prepared.resolutionRevision?.conflictAt;
+}
+function conflictKey(conflict) {
+    return conflict === undefined ? undefined : `${conflict.baseHead}:${conflict.branchHead}`;
 }
 function queueFile(input) {
     const scope = input.taskId ?? input.phase ?? 'whole';
@@ -30,6 +36,10 @@ function queueFile(input) {
             ...(input.phase === undefined ? {} : { phase: input.phase }),
             digest: input.digest,
             reviewer: input.request.reviewer.id,
+            ...(() => {
+                const conflict = conflictKey(conflictOfPrepared(input.request.prepared));
+                return conflict === undefined ? {} : { conflict };
+            })(),
         }),
         state: 'queued',
     };
@@ -120,6 +130,8 @@ export class ReviewScheduler {
     digests = new Map();
     /** The scoped worktree digest each live attempt bound, for whole-scope identity. */
     scopeDigests = new Map();
+    /** The conflict resolution each live integration attempt bound. */
+    conflicts = new Map();
     /** Live reviews by complete identity, so the host admits before a snapshot. */
     liveRuns = new Map();
     liveKeys = new Map();
@@ -130,6 +142,50 @@ export class ReviewScheduler {
     attemptApprovals = new Map();
     recordLocks = new Map();
     approvalLocks = new Map();
+    /** Approval publication/rollback transactions in flight per workspace. */
+    publicationTransactions = new Map();
+    publicationWaiters = new Map();
+    /** Whether an approval publication or its rollback is still in progress. */
+    publicationsBusy(workspace) {
+        return (this.publicationTransactions.get(workspace) ?? 0) > 0;
+    }
+    /** Whether a workspace still holds an approval awaiting rollback. */
+    hasPendingRollback(workspace) {
+        for (const pending of this.pendingRestores.values()) {
+            if (pending.workspace === workspace)
+                return true;
+        }
+        return false;
+    }
+    /** Resolve once every in-flight publication/rollback for a workspace ends. */
+    async whenPublicationsSettled(workspace) {
+        while (this.publicationsBusy(workspace) && !this.disposed) {
+            await new Promise((resolve) => {
+                const waiters = this.publicationWaiters.get(workspace) ?? [];
+                waiters.push(resolve);
+                this.publicationWaiters.set(workspace, waiters);
+            });
+        }
+    }
+    beginPublication(workspace) {
+        this.publicationTransactions.set(workspace, (this.publicationTransactions.get(workspace) ?? 0) + 1);
+        let ended = false;
+        return () => {
+            if (ended)
+                return;
+            ended = true;
+            const next = (this.publicationTransactions.get(workspace) ?? 1) - 1;
+            if (next > 0) {
+                this.publicationTransactions.set(workspace, next);
+                return;
+            }
+            this.publicationTransactions.delete(workspace);
+            const waiters = this.publicationWaiters.get(workspace) ?? [];
+            this.publicationWaiters.delete(workspace);
+            for (const resolve of waiters)
+                resolve();
+        };
+    }
     /** Rollbacks held until the approval lock can confirm the destination. */
     pendingRestores = new Map();
     /** Workspaces whose persisted rollback registry was already reloaded. */
@@ -765,6 +821,10 @@ export class ReviewScheduler {
     scopeDigestFor(runId) {
         return this.scopeDigests.get(runId);
     }
+    /** The conflict resolution identity the current attempt bound, if any. */
+    conflictAtFor(runId) {
+        return this.conflicts.get(runId);
+    }
     /** The run already covering this review, before any snapshot is prepared. */
     liveRun(input) {
         const exact = this.liveRuns.get(liveIdentity(input));
@@ -920,6 +980,7 @@ export class ReviewScheduler {
                 this.previews.delete(entry.run.id);
                 this.digests.delete(entry.run.id);
                 this.scopeDigests.delete(entry.run.id);
+                this.conflicts.delete(entry.run.id);
                 this.lastSettled.delete(entry.run.id);
                 if (!this.disposed) {
                     this.host.onSettled?.({
@@ -932,6 +993,9 @@ export class ReviewScheduler {
                         ...(entry.request.prepared.scopeDigest === undefined
                             ? {}
                             : { scopeDigest: entry.request.prepared.scopeDigest }),
+                        ...(entry.request.prepared.resolutionRevision === undefined
+                            ? {}
+                            : { conflictAt: entry.request.prepared.resolutionRevision.conflictAt }),
                         settledAt: settled?.settledAt === undefined ? Date.now() : Date.parse(settled.settledAt),
                         findings: fenced ? 0 : (settled?.findings ?? 0),
                         classes: fenced ? [] : (settled?.classes ?? []),
@@ -1087,6 +1151,9 @@ export class ReviewScheduler {
             ...(request.prepared.section === undefined
                 ? {}
                 : { covered: request.prepared.section.covered.map((task) => task.id) }),
+            ...(request.prepared.resolutionRevision === undefined
+                ? {}
+                : { conflictAt: request.prepared.resolutionRevision.conflictAt }),
             // A whole-scope record is due only at its prepared digest or its scoped
             // worktree binding: an unrelated file moving the full tree leaves a
             // scoped record current.
@@ -1272,6 +1339,10 @@ export class ReviewScheduler {
             ...(entry.phase === undefined ? {} : { phase: entry.phase }),
             digest: outcome.digest,
             reviewer: entry.request.reviewer.id,
+            ...(() => {
+                const conflict = conflictKey(conflictOfPrepared(outcome.prepared));
+                return conflict === undefined ? {} : { conflict };
+            })(),
         });
         const replaced = await this.queue.replaceIdentity(entry, identity);
         if (!replaced.replaced) {
@@ -1295,6 +1366,11 @@ export class ReviewScheduler {
             this.scopeDigests.delete(entry.run.id);
         else
             this.scopeDigests.set(entry.run.id, outcome.prepared.scopeDigest);
+        const replacedConflict = conflictOfPrepared(outcome.prepared);
+        if (replacedConflict === undefined)
+            this.conflicts.delete(entry.run.id);
+        else
+            this.conflicts.set(entry.run.id, replacedConflict);
         this.rememberLive(entry, outcome.liveDigest);
     }
     /** Settle a finished attempt: retry (publishing nothing) or publish once. */
@@ -1515,23 +1591,27 @@ export class ReviewScheduler {
             }
         }
         const finalOutcome = teardownConfirmed ? outcome : withUnconfirmedTeardown(outcome);
-        // Sample the publication clock after the awaited checks so the record and
-        // the settlement callback share the time the verdict actually landed.
-        const publishedAt = Date.now();
-        const result = await this.withApprovalLock(entry.workspace, () => this.publish(entry, finalOutcome, publishedAt));
-        // A failed publication wrote no local record, or settled ERROR despite
-        // writing an approval: roll back the approvals it wrote so a failed review
-        // never satisfies the archive gate.
-        const failedPublication = result.recordPath === undefined || result.record?.verdict === 'ERROR';
-        if (failedPublication && (result.approvalPaths?.length ?? 0) > 0) {
-            await this.discardFencedRecord(entry, result.approvalPaths, result.approvalTime, result.record?.verdict === 'ERROR', result.approvalRestores ?? []);
+        const endPublication = this.beginPublication(entry.workspace);
+        let result;
+        try {
+            result = await this.withApprovalLock(entry.workspace, () => this.publish(entry, finalOutcome, Date.now()));
+            // A failed publication wrote no local record, or settled ERROR despite
+            // writing an approval: roll back the approvals it wrote so a failed review
+            // never satisfies the archive gate.
+            const failedPublication = result.recordPath === undefined || result.record?.verdict === 'ERROR';
+            if (failedPublication && (result.approvalPaths?.length ?? 0) > 0) {
+                await this.discardFencedRecord(entry, result.approvalPaths, result.approvalTime, result.record?.verdict === 'ERROR', result.approvalRestores ?? []);
+            }
+            // The fence can land while the record is being verified/written; remove
+            // any surviving PASS for the settled run before reporting completion.
+            if (this.fenced.has(entry.run.id)) {
+                await this.discardFencedRecord(entry, result.approvalPaths, result.approvalTime, result.record?.verdict === 'ERROR', result.approvalRestores ?? []);
+                await this.queue.complete(entry, 'discarded');
+                return;
+            }
         }
-        // The fence can land while the record is being verified/written; remove
-        // any surviving PASS for the settled run before reporting completion.
-        if (this.fenced.has(entry.run.id)) {
-            await this.discardFencedRecord(entry, result.approvalPaths, result.approvalTime, result.record?.verdict === 'ERROR', result.approvalRestores ?? []);
-            await this.queue.complete(entry, 'discarded');
-            return;
+        finally {
+            endPublication();
         }
         const state = result.discarded === true
             ? 'discarded'
@@ -1569,7 +1649,14 @@ export class ReviewScheduler {
     }
     /** Publish a terminal attempt whose child teardown is not yet confirmed. */
     async publishAndQuarantine(entry, outcome, now) {
-        const result = await this.withApprovalLock(entry.workspace, () => this.publish(entry, outcome, now));
+        const endPublication = this.beginPublication(entry.workspace);
+        let result;
+        try {
+            result = await this.withApprovalLock(entry.workspace, () => this.publish(entry, outcome, now));
+        }
+        finally {
+            endPublication();
+        }
         this.quarantine(entry, result.discarded === true
             ? 'discarded'
             : result.record?.verdict === 'PASS'
@@ -1599,13 +1686,16 @@ export class ReviewScheduler {
         // review with no later obligation in this run settles at the same boundary;
         // a pending completion step stamps its own settlement later.
         let publishedRun = result.run;
-        if (result.record !== undefined) {
+        const confirmedAt = Date.now();
+        if (result.record !== undefined &&
+            result.recordPath !== undefined &&
+            result.discarded !== true) {
             const stepId = entry.request.step.id;
-            publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: now });
+            publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: confirmedAt });
             const index = publishedRun.steps.findIndex((step) => step.id === stepId);
             const later = index < 0 ? [] : publishedRun.steps.slice(index + 1);
             if (later.every((step) => step.state === 'done' || step.state === 'cancelled')) {
-                publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: now });
+                publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: confirmedAt });
             }
         }
         await this.host.persistRun(entry.workspace, publishedRun).catch(() => undefined);
@@ -1616,7 +1706,7 @@ export class ReviewScheduler {
             : result.record?.verdict === 'PASS'
                 ? 'completed'
                 : 'failed';
-        this.rememberSettled(entry, state, result, new Date(now).toISOString());
+        this.rememberSettled(entry, state, result, new Date(confirmedAt).toISOString());
         if (result.approvalPaths !== undefined) {
             // The saved bytes' producer is host-local rollback metadata: read it
             // before this run becomes the path's owner.
@@ -1710,6 +1800,10 @@ export class ReviewScheduler {
             ...(entry.phase === undefined ? {} : { phase: entry.phase }),
             digest: liveDigest,
             reviewer: entry.request.reviewer.id,
+            ...(() => {
+                const conflict = conflictKey(conflictOfPrepared(entry.request.prepared));
+                return conflict === undefined ? {} : { conflict };
+            })(),
         });
         this.liveRuns.set(key, entry.run);
         this.liveKeys.set(entry.run.id, key);
@@ -1737,6 +1831,11 @@ export class ReviewScheduler {
         if (this.disposed)
             return;
         this.disposed = true;
+        for (const waiters of this.publicationWaiters.values()) {
+            for (const resolve of waiters)
+                resolve();
+        }
+        this.publicationWaiters.clear();
         for (const pending of this.pendingRestores.values()) {
             if (pending.timer !== undefined)
                 clearTimeout(pending.timer);
@@ -1815,6 +1914,10 @@ export class ReviewScheduler {
             ...(input.phase === undefined ? {} : { phase: input.phase }),
             digest: input.liveDigest ?? input.digest,
             reviewer,
+            ...(() => {
+                const conflict = conflictKey(conflictOfPrepared(input.request.prepared));
+                return conflict === undefined ? {} : { conflict };
+            })(),
         });
         const existing = this.liveRuns.get(key);
         if (existing !== undefined) {
@@ -1851,6 +1954,9 @@ export class ReviewScheduler {
         if (entry.request.prepared.scopeDigest !== undefined) {
             this.scopeDigests.set(entry.run.id, entry.request.prepared.scopeDigest);
         }
+        const preparedConflict = conflictOfPrepared(entry.request.prepared);
+        if (preparedConflict !== undefined)
+            this.conflicts.set(entry.run.id, preparedConflict);
         // Reserve the coverage before awaiting the queue: a section and a task that
         // it covers must not both admit when two sessions advance at once.
         const overlapping = this.coveringEntry(entry);

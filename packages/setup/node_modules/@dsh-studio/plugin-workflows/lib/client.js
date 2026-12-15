@@ -13905,6 +13905,8 @@ window.__ModuleLoader__.load({
     // packages/plugin-workflows/src/client/review-store.ts
     var LIVE_REVIEWS_PATH = "/api/workflows/reviews/live";
     var LIVE_POLL_MS = 4e3;
+    var LIVE_REQUEST_TIMEOUT_MS = 1e4;
+    var LIVE_STALE_MS = 3e4;
     var MAX_LIVE_SESSIONS = 100;
     function liveSessions(ids, active, start2 = 0) {
       const all = [];
@@ -13976,6 +13978,10 @@ window.__ModuleLoader__.load({
         String(value2.fallbackReason)
       ) ? value2.fallbackReason : void 0;
       const durations = decodeDurations(value2.durations);
+      const ageMs = typeof value2.ageMs === "number" && Number.isFinite(value2.ageMs) && value2.ageMs >= 0 ? value2.ageMs : void 0;
+      const expired = value2.expired === true;
+      const expiryReasonRaw = nonEmpty(value2.expiryReason);
+      const expiryReason = expiryReasonRaw === void 0 ? void 0 : expiryReasonRaw.slice(0, 200);
       return {
         session,
         runId,
@@ -13993,7 +13999,10 @@ window.__ModuleLoader__.load({
         ...prompt === void 0 ? {} : { prompt },
         ...reviewMode === void 0 ? {} : { reviewMode },
         ...fallbackReason === void 0 ? {} : { fallbackReason },
-        ...durations === void 0 ? {} : { durations }
+        ...durations === void 0 ? {} : { durations },
+        ...ageMs === void 0 ? {} : { ageMs },
+        ...expired ? { expired: true } : {},
+        ...expiryReason === void 0 ? {} : { expiryReason }
       };
     }
     function decodeDurations(value2) {
@@ -14037,8 +14046,9 @@ window.__ModuleLoader__.load({
       if (verdict !== "PASS" && verdict !== "FINDINGS" && verdict !== "ERROR" || typeof findings !== "number" || !Number.isSafeInteger(findings) || findings < 0 || settledAt === void 0 || title === void 0 || classes === void 0) {
         return void 0;
       }
+      const { ageMs: _ageMs, expired: _expired, expiryReason: _expiryReason, ...live } = base;
       return {
-        ...base,
+        ...live,
         state: "settled",
         title,
         verdict,
@@ -14145,6 +14155,9 @@ window.__ModuleLoader__.load({
       const listeners2 = /* @__PURE__ */ new Map();
       const last = /* @__PURE__ */ new Map();
       const intervalMs = options.intervalMs ?? LIVE_POLL_MS;
+      const requestTimeoutMs = options.requestTimeoutMs ?? LIVE_REQUEST_TIMEOUT_MS;
+      const staleMs = options.staleMs ?? LIVE_STALE_MS;
+      const now2 = options.now ?? Date.now;
       const fetchLive = options.fetch ?? defaultFetch;
       const setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
       const clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
@@ -14152,6 +14165,8 @@ window.__ModuleLoader__.load({
       let timer2;
       let disposed = false;
       let inFlight = false;
+      let requestTimer;
+      let lastSuccessAt;
       let activeSession;
       let activeOwner;
       let rotation = 0;
@@ -14161,6 +14176,18 @@ window.__ModuleLoader__.load({
           const entries = last.get(session) ?? [];
           for (const listener of sessionListeners) listener(entries);
         }
+      };
+      const expireStale = () => {
+        if (lastSuccessAt === void 0 || now2() - lastSuccessAt < staleMs) return;
+        let changed = false;
+        for (const [session, entries] of last) {
+          const kept = entries.filter((entry) => entry.state === "due" || entry.state === "settled");
+          if (kept.length !== entries.length) {
+            last.set(session, kept);
+            changed = true;
+          }
+        }
+        if (changed) publish();
       };
       const poll = async () => {
         if (disposed) return;
@@ -14178,7 +14205,18 @@ window.__ModuleLoader__.load({
         }
         inFlight = true;
         try {
-          const body = await fetchLive(liveReviewsUrl(sessions));
+          const read = Promise.resolve().then(() => fetchLive(liveReviewsUrl(sessions)));
+          read.catch(() => void 0);
+          const timed = new Promise((_resolve, reject) => {
+            requestTimer = setTimer(() => {
+              reject(new Error("the live review read timed out"));
+            }, requestTimeoutMs);
+          });
+          const body = await Promise.race([read, timed]);
+          if (requestTimer !== void 0) {
+            clearTimer(requestTimer);
+            requestTimer = void 0;
+          }
           if (disposed) return;
           const bySession = /* @__PURE__ */ new Map();
           for (const entry of decodeReviewFeed(body)) {
@@ -14189,9 +14227,15 @@ window.__ModuleLoader__.load({
             }
           }
           for (const session of sessions) last.set(session, bySession.get(session) ?? []);
+          lastSuccessAt = now2();
           publish();
         } catch {
+          expireStale();
         } finally {
+          if (requestTimer !== void 0) {
+            clearTimer(requestTimer);
+            requestTimer = void 0;
+          }
           inFlight = false;
         }
       };
@@ -14238,6 +14282,8 @@ window.__ModuleLoader__.load({
           activeOwner = void 0;
           if (timer2 !== void 0) clearTimer(timer2);
           timer2 = void 0;
+          if (requestTimer !== void 0) clearTimer(requestTimer);
+          requestTimer = void 0;
           documentLike?.removeEventListener?.("visibilitychange", onVisibility);
         }
       };
@@ -14285,6 +14331,7 @@ window.__ModuleLoader__.load({
     function visibleReviews(entries, dismissed) {
       return entries.filter((entry) => {
         if (dismissed.has(reviewSignature(entry))) return false;
+        if (entry.state !== "settled" && entry.state !== "due" && entry.expired === true) return false;
         if (entry.state !== "settled") return true;
         const legacy = `${entry.runId ?? ""}|settled|${entry.verdict}`;
         if (!dismissed.has(legacy)) return true;
@@ -14576,7 +14623,7 @@ window.__ModuleLoader__.load({
       }
       const leftPrompt = "prompt" in entry ? entry.prompt : void 0;
       const rightPrompt = "prompt" in other ? other.prompt : void 0;
-      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
+      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && entry.ageMs === other.ageMs && entry.expired === other.expired && entry.expiryReason === other.expiryReason && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
         (row, rowIndex) => row.class === other.classes[rowIndex]?.class && row.count === other.classes[rowIndex]?.count
       ));
     }
@@ -14586,11 +14633,11 @@ window.__ModuleLoader__.load({
     }
     function openReviewEntries(entries) {
       return entries.filter(
-        (entry) => entry.state === "starting" || entry.state === "live" || entry.state === "waiting"
+        (entry) => (entry.state === "starting" || entry.state === "live" || entry.state === "waiting") && entry.expired !== true
       );
     }
     function markEntry(entries) {
-      return entries.find((entry) => entry.state !== "waiting");
+      return entries.find((entry) => entry.state !== "waiting" && entry.expired !== true);
     }
     function reviewMarkView(entry, t) {
       if (entry.state === "waiting") {

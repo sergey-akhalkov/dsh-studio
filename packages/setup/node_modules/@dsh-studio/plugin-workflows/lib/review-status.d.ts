@@ -1,5 +1,7 @@
 import { type Definition, type RecordEvidence } from './definitions.js';
 import { type GitRunner } from './git.js';
+import type { IntegrationReadiness } from './integration-readiness.js';
+import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js';
 import { type SnapshotFallbackCategory } from './review-snapshot.js';
 import { type ReviewDurationsView, type WorkflowRun } from './runs.js';
 import type { ReviewLiveness } from './tools.js';
@@ -73,6 +75,8 @@ export interface ReviewLiveEntry {
     readonly digest?: string;
     /** The scoped digest of the change's owned surface, for whole-scope coverage. */
     readonly scopeDigest?: string;
+    /** The conflict resolution identity this run covers on an integration round. */
+    readonly conflictAt?: MergeConflictIdentity;
     /** The engine's failure class on an ERROR settlement. */
     readonly failureClass?: string;
     /** The installed definition's display name, when the workspace has it. */
@@ -85,6 +89,12 @@ export interface ReviewLiveEntry {
     readonly fallbackReason?: SnapshotFallbackCategory;
     /** Measured or unknown review-cycle intervals; absent without diagnostics. */
     readonly durations?: ReviewDurationsView;
+    /** Report-only age of the projected attempt at the host read, in milliseconds. */
+    readonly ageMs?: number;
+    /** Report-only expiry: this projection has no active executor or admission. */
+    readonly expired?: boolean;
+    /** Bounded reason for an expired projection. */
+    readonly expiryReason?: string;
 }
 /** One repeated finding class and its count on a settled record. */
 export interface ReviewFindingClassCount {
@@ -140,6 +150,8 @@ export interface ReviewDueEntry {
     readonly covered?: readonly string[];
     /** The reviewed-inputs digest the obligation is due at; the identity for whole scope. */
     readonly digest?: string;
+    /** The outstanding conflict obligation an integration row requires coverage of. */
+    readonly conflictAt?: MergeConflictIdentity;
     /**
      * ISO time this due observation was made. A retained settlement older than
      * this observation is history: the current worktree may have invalidated it.
@@ -206,6 +218,8 @@ export interface ReviewSettlementFacts {
     readonly digest?: string;
     /** The scoped worktree digest the attempt bound, when its record carries one. */
     readonly scopeDigest?: string;
+    /** The conflict resolution identity an integration verdict covers. */
+    readonly conflictAt?: MergeConflictIdentity;
     /** The engine's failure class on an ERROR settlement. */
     readonly failureClass?: string;
     /** Epoch milliseconds when the settlement was observed. */
@@ -230,6 +244,18 @@ export interface ReviewLiveSource {
     digestFor?(runId: string): string | undefined;
     /** The scoped worktree digest the current attempt bound, for whole-scope identity. */
     scopeDigestFor?(runId: string): string | undefined;
+    /** The conflict identity an integration attempt was prepared under. */
+    conflictAtFor?(runId: string): MergeConflictIdentity | undefined;
+    /** Read time for the report-only expiry age; absent omits expiry fields. */
+    readonly now?: number;
+    /** Include overdue orphaned projections as expired report-only rows. */
+    readonly includeExpired?: boolean;
+}
+/** The shared integration decision exposed to feature plugins and status reads. */
+export interface IntegrationReviewStatus {
+    readonly readiness: IntegrationReadiness;
+    readonly state: MergeStateStatus;
+    readonly conflictAt?: MergeConflictIdentity;
 }
 /** The host service a feature plugin reads as `workflowsReviewStatus`. */
 export interface WorkflowsReviewStatusService {
@@ -242,12 +268,21 @@ export interface WorkflowsReviewStatusService {
      */
     integrationPass(workspace: string, change: string): Promise<boolean>;
     /**
+     * The read-only shared integration decision: current readiness and the durable
+     * merge state (`ready` or `review-required`) for the canonical change worktree.
+     */
+    integrationStatus(workspace: string, change: string): Promise<IntegrationReviewStatus>;
+    /**
      * The current `task-review` verdict of each requested tasks.md section, read
      * from one workspace's settled records. The automation's lane wait reads it in
      * each lane worktree, so only a unit that actually settled has a verdict.
      */
     sectionVerdicts(workspace: string, change: string, sections: readonly string[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
+    /** Assignment-aware read-only status bound to the dispatch worktree and inputs. */
+    assignmentStatus?(workspace: string, request: AssignmentReviewRequest): Promise<AssignmentReviewStatus>;
 }
+/** Report-only age after which an executor-less projection is reported expired. */
+export declare const REVIEW_LIVE_EXPIRY_MS: number;
 /** The documented bound on retained settlements in the review feed. */
 export declare const MAX_RETAINED_REVIEWS = 200;
 /**
@@ -290,6 +325,45 @@ export declare function summaries(workspace: string, changes: readonly string[],
  * no current verdict at all.
  */
 export declare function sectionVerdicts(workspace: string, change: string, sections: readonly string[], settled: readonly ReviewSettledEntry[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
+export type AssignmentReviewKind = 'whole-spec' | 'section' | 'task' | 'integration';
+export interface AssignmentReviewRequest {
+    readonly change: string;
+    /** The actual dispatch worktree; absent reads the given workspace. */
+    readonly worktree?: string;
+    readonly startingRevision?: string;
+    readonly kind: AssignmentReviewKind;
+    readonly sectionKey?: string;
+    readonly headingOrdinal?: number;
+    readonly taskId?: string;
+    readonly assignedTaskIds?: readonly string[];
+    readonly runId?: string;
+    readonly reviewedInputsDigest?: string;
+}
+export interface AssignmentReviewStatus {
+    readonly status: 'current-pass' | 'current-findings' | 'current-error' | 'pending' | 'missing' | 'stale';
+    readonly current: boolean;
+    readonly kind: AssignmentReviewKind;
+    readonly change: string;
+    readonly worktree: string;
+    readonly revision?: string;
+    readonly sectionKey?: string;
+    readonly headingOrdinal?: number;
+    readonly checkedTaskIds?: readonly string[];
+    readonly runId?: string;
+    readonly digest?: string;
+    readonly reason: string;
+}
+/**
+ * Assignment-aware read-only review status. It binds the actual dispatch
+ * worktree and starting revision to the recorded review run, reviewed inputs
+ * and complete current checked set. Reading never writes evidence, gates or
+ * settings: every call returns a fresh observation from the filesystem.
+ */
+export declare function assignmentReviewStatus(workspace: string, request: AssignmentReviewRequest, options?: {
+    readonly runGit?: GitRunner;
+    readonly definitions?: readonly Definition[];
+    readonly authenticatedRun?: AuthenticatedRunReader;
+}): Promise<AssignmentReviewStatus>;
 type AuthenticatedRunReader = (workspace: string, runId: string) => Promise<WorkflowRun | undefined>;
 /**
  * Re-read the authenticated run for every live row at the read boundary, so a

@@ -34,6 +34,7 @@ function observationOfPhase(record, query) {
         lossClass: record.lossClass ?? 'workflow-phase',
         mechanism: record.mechanism,
         source: 'workflows',
+        unit: 'ms',
         durations,
         ...(record.percentiles === undefined ? {} : { percentiles: record.percentiles }),
         ...(record.runId === undefined ? {} : { runId: record.runId }),
@@ -68,6 +69,7 @@ function observationOfMeasurement(record, source) {
     return {
         ...rest,
         source,
+        unit: record.unit ?? 'ms',
         lossClass: lossClass ?? source,
         durations,
         ...(effectiveCoverage === undefined ? {} : { coverage: effectiveCoverage }),
@@ -134,7 +136,7 @@ export function createPerformanceSources(apis) {
                 };
             };
             const diagnostics = [];
-            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref) => {
+            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref, unit) => {
                 const percentiles = toPercentiles(distribution, scale);
                 if (distribution.n === 0 || percentiles === undefined) {
                     diagnostics.push({
@@ -151,6 +153,7 @@ export function createPerformanceSources(apis) {
                     lossClass,
                     mechanism,
                     source: 'sessions',
+                    unit,
                     durations: [],
                     percentiles,
                     occurrences: distribution.n,
@@ -161,10 +164,10 @@ export function createPerformanceSources(apis) {
                 };
             };
             const observations = [
-                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes'),
-                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes'),
-                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode'),
-                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode'),
+                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes', 'ms'),
+                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes', 'ms'),
+                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode', 'tokens'),
+                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode', 'calls'),
             ].filter((observation) => observation !== undefined);
             return {
                 ok: true,
@@ -439,16 +442,16 @@ async function reviewRuns(query) {
                 }
             }
         }
-        if (settledAt === undefined)
-            continue;
+        const runId = typeof parsed.id === 'string' && parsed.id !== '' ? parsed.id : name.replace(/\.json$/u, '');
         runs.push({
+            runId,
             definition,
             ...(typeof context.name === 'string' ? { contextName: context.name } : {}),
             ...(typeof context.taskId === 'string' ? { taskId: context.taskId } : {}),
             ...(typeof parsed.reviewKey === 'string' ? { reviewKey: parsed.reviewKey } : {}),
             ...(requestedAt === undefined ? {} : { requestedAt }),
             ...(verdictAt === undefined ? {} : { verdictAt }),
-            settledAt,
+            ...(settledAt === undefined ? {} : { settledAt }),
         });
     }
     return {
@@ -458,7 +461,10 @@ async function reviewRuns(query) {
             : [`${String(skipped)} workflow run record(s) were unreadable and skipped`],
     };
 }
-function reviewRunFor(runs, definition, change, taskId) {
+function reviewRunFor(runs, definition, change, taskId, runId) {
+    if (runId !== undefined) {
+        return runs.find((run) => run.runId === runId && run.definition === definition);
+    }
     let best;
     for (const run of runs) {
         if (run.definition !== definition)
@@ -536,7 +542,10 @@ export async function readProjectReviewEvidence(query) {
             (typeof parsed.ownerSession === 'string' && excluded.has(parsed.ownerSession))) {
             continue;
         }
-        const run = reviewRunFor(runs, definition, change, taskId);
+        const parsedRunId = typeof parsed.runId === 'string' && parsed.runId.trim() !== ''
+            ? parsed.runId.trim()
+            : undefined;
+        const run = reviewRunFor(runs, definition, change, taskId, parsedRunId);
         const publishedAt = timeValue(parsed.settledAt ?? parsed.publishedAt) ?? run?.verdictAt;
         const completedAt = run?.settledAt;
         records.push({
@@ -587,7 +596,30 @@ export async function readVitestMeasurements(query) {
     if (!isRecord(parsed) || !Array.isArray(parsed.testResults)) {
         return { records: [], limitations: ['test measurement report has no test results list'] };
     }
+    const originOf = (value) => {
+        for (const key of ['sessionId', 'dshSessionId', 'session']) {
+            const raw = value[key];
+            if (typeof raw === 'string' && raw.trim() !== '')
+                return raw.trim();
+        }
+        return undefined;
+    };
+    const reportOrigin = originOf(parsed);
+    const excluded = new Set(query.exclude);
+    const limitations = [];
+    if (reportOrigin === undefined) {
+        if (excluded.size > 0) {
+            return {
+                records: [],
+                limitations: [
+                    'test measurement report has no verifiable session origin; excluded sessions could not be ruled out and its timings were skipped',
+                ],
+            };
+        }
+        limitations.push('test measurement report has no verifiable session origin; exclusions were not applied');
+    }
     const runStart = timeValue(parsed.startTime);
+    const reportRunId = typeof parsed.runId === 'string' && parsed.runId.trim() !== '' ? parsed.runId.trim() : undefined;
     const records = [];
     let skipped = 0;
     for (const entry of parsed.testResults) {
@@ -595,6 +627,9 @@ export async function readVitestMeasurements(query) {
             skipped += 1;
             continue;
         }
+        const entryOrigin = originOf(entry) ?? reportOrigin;
+        if (entryOrigin !== undefined && excluded.has(entryOrigin))
+            continue;
         const start = timeValue(entry.startTime) ?? runStart;
         const end = timeValue(entry.endTime);
         if (start === undefined || end === undefined || end < start) {
@@ -616,19 +651,18 @@ export async function readVitestMeasurements(query) {
             mechanism: 'vitest-suite',
             durations: [clippedEnd - clippedStart],
             occurrences: start >= query.from && start < query.to ? 1 : 0,
-            runId: `vitest:${String(runStart ?? start)}`,
+            runId: reportRunId ?? `vitest:${String(runStart ?? start)}`,
             refs: [
                 `tests:vitest:${rel}`,
                 ...(clippedStart !== start || clippedEnd !== end ? ['tests:clipped-to-window'] : []),
             ],
         });
     }
+    if (skipped > 0) {
+        limitations.push(`${String(skipped)} test suite record(s) lacked timing and were skipped`);
+    }
     return {
         records,
-        ...(skipped === 0
-            ? {}
-            : {
-                limitations: [`${String(skipped)} test suite record(s) lacked timing and were skipped`],
-            }),
+        ...(limitations.length === 0 ? {} : { limitations }),
     };
 }

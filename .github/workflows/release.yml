@@ -5,6 +5,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      resume_sha:
+        description: Full release commit SHA for a verified recovery stage
+        required: false
+        type: string
+      resume_stage:
+        description: Recovery stage (release, close-issues, or publish)
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.ref == 'refs/heads/main' && 'release-main' || format('ci-{0}', github.ref) }}
@@ -126,42 +135,46 @@ jobs:
         run: pnpm validate:installer
 
   # A version whose tag exists was already released: this push only validates.
-  # The version bump in the pushed commit is the owner's release request.
+  # The version bump in the pushed commit is the owner's release request; an
+  # automated release commit carries its three trailers and tracked notes. A
+  # dispatch resumes only a verified recovery stage for the original release SHA.
   gate:
     needs: validate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '')
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
+      automated: ${{ steps.check.outputs.automated }}
+      previous_version: ${{ steps.check.outputs.previous_version }}
+      release_sha: ${{ steps.check.outputs.release_sha }}
+      resume_stage: ${{ steps.check.outputs.resume_stage }}
+      resume: ${{ steps.check.outputs.resume }}
     steps:
-      - name: Check out
+      - name: Check out the pushed commit with its tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Read the setup version
-        id: version
-        run: |
-          version=$(node -p "require('./packages/setup/package.json').version")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Fetch all tags
+        run: git fetch --tags --force
 
-      - name: Publish only a version whose tag does not exist
+      - name: Classify the pushed commit or validate the recovery stage
         id: check
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RESUME_SHA: ${{ inputs.resume_sha }}
+          RESUME_STAGE: ${{ inputs.resume_stage }}
         run: |
-          tag="v${{ steps.version.outputs.version }}"
-          if gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "tag $tag already exists; validation only"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            node scripts/release-recover.ts --sha "$RESUME_SHA" --stage "$RESUME_STAGE" >> "$GITHUB_OUTPUT"
           else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "tag $tag is new; this push publishes"
+            node scripts/check-automated-release.ts >> "$GITHUB_OUTPUT"
           fi
 
   publish:
@@ -181,6 +194,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -233,27 +247,33 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-  # The GitHub Release names the tag and its generated notes. It is created last, so a
-  # failed gate or deployment publishes no Release; a rerun leaves an existing Release
-  # and its notes untouched. The tag is created here, on the validated commit. Only
-  # v2.0.0 carries the tracked migration note, because its identity rename retires the
-  # old install URL; the note is read from the pushed commit, appended to the
-  # API-generated notes, and created in one call so a retry cannot leave the Release
-  # without it.
+  # The GitHub Release names the tag and its generated or tracked notes. It is created last,
+  # so a failed gate or deployment publishes no Release; a rerun leaves an existing Release
+  # and its notes untouched. Automated releases consume their tracked notes file; manual
+  # releases keep the generated-notes path, and v2.0.0 keeps its tracked migration note.
   release:
     needs: [gate, publish]
+    if: |
+      always() && needs.gate.result == 'success' && (
+        (needs.gate.outputs.publish == 'true' && needs.publish.result == 'success') ||
+        needs.gate.outputs.resume_stage == 'release'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Check out the pushed commit for the tracked release note
+      - name: Check out the release commit for the tracked release note
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Create the GitHub Release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.gate.outputs.version }}
+          GITHUB_SHA: ${{ needs.gate.outputs.release_sha }}
+          AUTOMATED: ${{ needs.gate.outputs.automated }}
         run: |
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "the Release for $TAG already exists; leaving it unchanged"
@@ -261,15 +281,26 @@ jobs:
             gh api repos/$GH_REPO/releases/generate-notes -f tag_name=$TAG --jq .body > "$RUNNER_TEMP/generated-notes.md"
             cat "$RUNNER_TEMP/generated-notes.md" docs/release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
             gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$GITHUB_SHA"
+          elif [ "$AUTOMATED" = "true" ]; then
+            NOTES="docs/release-notes/v${{ needs.gate.outputs.version }}.md"
+            if [ ! -s "$NOTES" ]; then
+              echo "missing tracked release notes: $NOTES"
+              exit 1
+            fi
+            gh release create "$TAG" --notes-file "$NOTES" --target "$GITHUB_SHA"
           else
             gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
 
   # Closes the issues an archived change names with `Fixes #<n>`. It waits for both the
   # published index and the Release, so a partial release closes nothing; a rerun posts
-  # no second comment.
+  # no second comment. A verified dispatch may resume only the closeout stage.
   close-issues:
     needs: [gate, release]
+    if: |
+      always() && needs.gate.result == 'success' && (
+        needs.release.result == 'success' || needs.gate.outputs.resume_stage == 'close-issues'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -280,6 +311,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install Node.js
         uses: actions/setup-node@v4

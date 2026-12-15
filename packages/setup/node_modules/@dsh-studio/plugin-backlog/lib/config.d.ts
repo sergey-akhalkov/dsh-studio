@@ -5,8 +5,8 @@
  */
 /** Repository-relative path of the registry document. */
 export declare const CONFIG_RELATIVE_PATH: string;
-/** The five job kinds; a monitor is one registry entry of its own kind. */
-export declare const JOB_KINDS: readonly ["proposal", "discovery", "implementation", "dependency-update", "monitor"];
+/** The six job kinds; a monitor is one registry entry of its own kind. */
+export declare const JOB_KINDS: readonly ["proposal", "discovery", "implementation", "dependency-update", "monitor", "release"];
 export type JobKind = (typeof JOB_KINDS)[number];
 /** One configured job; the scheduler, publisher, and monitor share its rules. */
 export interface JobConfig {
@@ -62,6 +62,11 @@ export declare const DEFAULT_CHECKOUT_SUFFIX = "-automation";
  * with `"enabled": false`.
  */
 export declare const DEFAULT_JOBS: readonly JobConfig[];
+/** One parser for the performance schedule, used before config copy and before schedule sync. */
+export declare function parsePerformanceRrule(rrule: string): {
+    readonly first: number;
+    readonly intervalMs: number;
+} | undefined;
 /** Resolve the automation checkout: absolute as given, or relative to the main checkout. */
 export declare function resolveCheckoutPath(root: string, configured?: string): string;
 /** Parse the registry; `undefined` means no file, so the proposed defaults apply. */
