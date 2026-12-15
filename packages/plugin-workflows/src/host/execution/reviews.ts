@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { acquireFileLock } from '../admission-lock.js'
 import { writeAtomic } from '../approval-store.js'
 import { CHANGE_NAME } from '../command-parse.js'
 import { type Definition, reviewIdentityOf, type Step } from '../definitions.js'
@@ -93,6 +94,27 @@ function serialized<T>(key: string, action: () => Promise<T>): Promise<T> {
     next.catch(() => undefined),
   )
   return next
+}
+
+async function withHandoffStoreLock<T>(workspace: string, action: () => Promise<T>): Promise<T> {
+  let root: string
+  try {
+    root = await laneRootStoreRoot(workspace)
+  } catch {
+    throw new Error('the shared handoff store root cannot be resolved')
+  }
+  return serialized(`handoff-store:${foldPath(root)}`, async () => {
+    const release = await acquireFileLock(root, 'review-handoffs', {
+      timeoutMs: 15_000,
+      pollMs: 10,
+      staleMs: 60 * 60 * 1000,
+    })
+    try {
+      return await action()
+    } finally {
+      await release()
+    }
+  })
 }
 
 async function readPlan(workspace: string, change: string): Promise<string | undefined> {
@@ -463,7 +485,10 @@ export async function submitManagedReviewStarts(
         readonly kind: 'pending'
         readonly target: ManagedReviewTarget
         readonly request: ManagedReviewStartRequest
-        readonly promise: Promise<ManagedReviewStartOutcome>
+        readonly promise: Promise<
+          | { readonly ok: true; readonly outcome: ManagedReviewStartOutcome }
+          | { readonly ok: false; readonly error: unknown }
+        >
       }
     | { readonly kind: 'done'; readonly result: ManagedReviewSubmission }
   > = []
@@ -570,12 +595,14 @@ export async function submitManagedReviewStarts(
       ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
       ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
     }
-    let promise: Promise<ManagedReviewStartOutcome>
-    try {
-      promise = Promise.resolve(input.start(request))
-    } catch (error) {
-      promise = Promise.reject(error)
-    }
+    // Attach the rejection handler when the request is created so one immediate
+    // failure cannot become an unhandled rejection while later targets prepare.
+    const promise = Promise.resolve()
+      .then(() => input.start(request))
+      .then(
+        (outcome) => ({ ok: true as const, outcome }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
     submissions.push({ kind: 'pending', target, request, promise })
   }
   const results: ManagedReviewSubmission[] = []
@@ -590,41 +617,42 @@ export async function submitManagedReviewStarts(
       request: entry.request,
       ...(entry.target.handoffIds === undefined ? {} : { handoffIds: entry.target.handoffIds }),
     }
-    try {
-      const outcome = await entry.promise
-      if (outcome.kind === 'started') {
-        results.push({
-          ...base,
-          status: 'started',
-          ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
-        })
-      } else if (outcome.kind === 'duplicate') {
-        results.push({
-          ...base,
-          status: 'duplicate',
-          ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
-          reason: 'the existing explicit review round supplies coverage',
-        })
-      } else if (outcome.kind === 'blocked') {
-        results.push({
-          ...base,
-          status: 'blocked',
-          code: outcome.code,
-          reason: outcome.reason,
-        })
-      } else {
-        results.push({ ...base, status: 'refused', reason: outcome.reason })
-      }
-    } catch (error) {
-      const failure = classifyFailure(error, 'start')
+    const settled = await entry.promise
+    if (!settled.ok) {
+      const failure = classifyFailure(settled.error, 'start')
       results.push({
         ...base,
         status: 'failed',
-        reason: error instanceof Error ? error.message : String(error),
+        reason: settled.error instanceof Error ? settled.error.message : String(settled.error),
         failureClass: failure.failureClass,
         retryable: failure.transient,
         ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
       })
+      continue
+    }
+    const outcome = settled.outcome
+    if (outcome.kind === 'started') {
+      results.push({
+        ...base,
+        status: 'started',
+        ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+      })
+    } else if (outcome.kind === 'duplicate') {
+      results.push({
+        ...base,
+        status: 'duplicate',
+        ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+        reason: 'the existing explicit review round supplies coverage',
+      })
+    } else if (outcome.kind === 'blocked') {
+      results.push({
+        ...base,
+        status: 'blocked',
+        code: outcome.code,
+        reason: outcome.reason,
+      })
+    } else {
+      results.push({ ...base, status: 'refused', reason: outcome.reason })
     }
   }
   return results
@@ -784,6 +812,100 @@ function isCodePath(path: string): boolean {
   if (path === 'openspec' || path.startsWith('openspec/')) return false
   if (path === 'market' || path.startsWith('market/')) return false
   return !/\.(?:md|mdx)$/iu.test(path)
+}
+
+function validateHandoffPaths(input: {
+  readonly change: string
+  readonly markdown: string
+  readonly sectionKey: string
+  readonly paths: readonly string[]
+}): { readonly code: string; readonly reason: string } | undefined {
+  if (input.paths.length === 0) {
+    return { code: 'no_implementation_change', reason: 'the handoff carries no content change' }
+  }
+  const owned = reviewOwnedPaths(input.markdown, { sectionKey: input.sectionKey })
+  if (owned.length === 0) {
+    return { code: 'unscoped_unit', reason: 'the plan lane declares no owned paths' }
+  }
+  const approvalPrefix = `openspec/changes/${input.change}/reviews/`
+  for (const path of input.paths) {
+    if (path === `openspec/changes/${input.change}/tasks.md`) {
+      return {
+        code: 'worker_ticked_tasks',
+        reason: 'the worker handoff modified tasks.md; only the lead ticks tasks',
+      }
+    }
+    if (path.startsWith(approvalPrefix)) {
+      return {
+        code: 'worker_published_approval',
+        reason:
+          'the worker handoff modified review approvals; only independent review publishes them',
+      }
+    }
+    if (!ownedPathMatches(path, owned)) {
+      return {
+        code: 'unowned_path',
+        reason: `the handoff changes a path outside the plan lane: ${path}`,
+      }
+    }
+  }
+  if (!input.paths.some(isCodePath)) {
+    return {
+      code: 'no_implementation_change',
+      reason: 'the handoff carries no committed implementation change',
+    }
+  }
+  return undefined
+}
+
+export async function verifyHandoffContentPreserved(
+  workspace: string,
+  handoff: Pick<SiblingHandoffRecord, 'handoffId' | 'implementationRevision' | 'changedPaths'>,
+  targetRevision: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  if (
+    !TREE_OR_COMMIT.test(handoff.implementationRevision) ||
+    !TREE_OR_COMMIT.test(targetRevision)
+  ) {
+    return { ok: false, reason: 'the handoff implementation revision is not a commit id' }
+  }
+  if (!Array.isArray(handoff.changedPaths) || handoff.changedPaths.length === 0) {
+    return { ok: false, reason: `handoff "${handoff.handoffId}" records no handed-off paths` }
+  }
+  try {
+    const raw = await runGit(
+      [
+        'diff',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        handoff.implementationRevision,
+        targetRevision,
+        '--',
+        ...handoff.changedPaths,
+      ],
+      workspace,
+      signal,
+    )
+    const changed = raw
+      .toString('utf8')
+      .split('\0')
+      .filter((path) => path !== '')
+    if (changed.length > 0) {
+      return {
+        ok: false,
+        reason: `handoff "${handoff.handoffId}" handed-off code was changed or removed after its implementation revision: ${changed.slice(0, 3).join(', ')}`,
+      }
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: `handoff "${handoff.handoffId}" implementation content cannot be compared with the target revision`,
+    }
+  }
+  return { ok: true }
 }
 
 async function treeChanges(
@@ -1111,12 +1233,6 @@ export async function verifyCodeOnlyCorrection(
     )
   }
   const baseline = taskBaselineOf(markdown)
-  if (record.taskIds !== undefined && !sameIdSet(baseline.checkedIds, record.taskIds)) {
-    return refusal(
-      'tasks_changed',
-      'the checked task set changed since the settled FINDINGS record',
-    )
-  }
   let resolvedSection: ReturnType<typeof resolveTaskSection> | undefined
   if (unit.section) {
     try {
@@ -1419,6 +1535,39 @@ export async function submitCodeOnlyCorrection(
     }
     const state = read.state
     const existing = state.rounds[key]
+    const adopt = async (
+      status: 'duplicate' | 'live' | 'published',
+      runId: string | undefined,
+      verdictValue?: 'PASS' | 'FINDINGS' | 'ERROR',
+      returnStatus: Exclude<
+        SubmitCodeOnlyCorrectionResult['status'],
+        'started' | 'blocked' | 'ineligible' | 'failed'
+      > = 'duplicate_manual',
+    ): Promise<SubmitCodeOnlyCorrectionResult> => {
+      const round: CorrectionRoundRecord = {
+        key,
+        change: input.change,
+        definitionId: input.definition.id,
+        unitKey: verdict.unitKey,
+        settledRunId: input.record.runId ?? '',
+        correctedDigest: verdict.correctedDigest,
+        status,
+        ...(runId === undefined ? {} : { runId }),
+        ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
+        updatedAt: now,
+      }
+      await writeCorrectionState(workspace, {
+        ...state,
+        rounds: { ...state.rounds, [key]: round },
+      })
+      return {
+        status: returnStatus,
+        key,
+        correctedDigest: verdict.correctedDigest,
+        ...(runId === undefined ? {} : { runId }),
+        ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
+      }
+    }
     if (existing !== undefined && existing.status === 'published') {
       return {
         status: 'published',
@@ -1471,6 +1620,24 @@ export async function submitCodeOnlyCorrection(
         verdict: published.verdict,
       }
     }
+    // Reconcile a current settled round feed at the corrected content identity
+    // too; a transport ERROR without a delivered verdict is not a publication.
+    const settledMatch = (input.settled ?? []).find(
+      (entry) =>
+        entry.change === input.change &&
+        (entry.definition === input.definition.id || entry.store === input.definition.id) &&
+        entry.unit === 'tasks' &&
+        entry.unitKey === verdict.unitKey &&
+        (entry.digest === verdict.correctedDigest || entry.scopeDigest === verdict.correctedDigest),
+    )
+    if (
+      settledMatch !== undefined &&
+      (settledMatch.verdict === 'PASS' ||
+        settledMatch.verdict === 'FINDINGS' ||
+        (settledMatch.verdict === 'ERROR' && settledMatch.failureClass === 'invalid-output'))
+    ) {
+      return adopt('published', settledMatch.runId, settledMatch.verdict, 'published')
+    }
     if (
       existing !== undefined &&
       (existing.status === 'started' ||
@@ -1501,7 +1668,9 @@ export async function submitCodeOnlyCorrection(
         entry.change === input.change &&
         entry.definitionId === input.definition.id &&
         entry.unitKey === verdict.unitKey &&
-        entry.status !== 'settled',
+        entry.status !== 'settled' &&
+        (entry.digest === undefined || entry.digest === verdict.correctedDigest) &&
+        (entry.scopeDigest === undefined || entry.scopeDigest === verdict.correctedDigest),
     )
     const manualSettled = (input.manualStarts ?? []).find(
       (entry) =>
@@ -1509,41 +1678,9 @@ export async function submitCodeOnlyCorrection(
         entry.definitionId === input.definition.id &&
         entry.unitKey === verdict.unitKey &&
         entry.status === 'settled' &&
-        (entry.digest === undefined || entry.digest === verdict.correctedDigest),
+        entry.digest === verdict.correctedDigest &&
+        (entry.verdict === 'PASS' || entry.verdict === 'FINDINGS' || entry.verdict === 'ERROR'),
     )
-    const adopt = async (
-      status: 'duplicate' | 'live' | 'published',
-      runId: string | undefined,
-      verdictValue?: 'PASS' | 'FINDINGS' | 'ERROR',
-      returnStatus: Exclude<
-        SubmitCodeOnlyCorrectionResult['status'],
-        'started' | 'blocked' | 'ineligible' | 'failed'
-      > = 'duplicate_manual',
-    ): Promise<SubmitCodeOnlyCorrectionResult> => {
-      const round: CorrectionRoundRecord = {
-        key,
-        change: input.change,
-        definitionId: input.definition.id,
-        unitKey: verdict.unitKey,
-        settledRunId: input.record.runId ?? '',
-        correctedDigest: verdict.correctedDigest,
-        status,
-        ...(runId === undefined ? {} : { runId }),
-        ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
-        updatedAt: now,
-      }
-      await writeCorrectionState(workspace, {
-        ...state,
-        rounds: { ...state.rounds, [key]: round },
-      })
-      return {
-        status: returnStatus,
-        key,
-        correctedDigest: verdict.correctedDigest,
-        ...(runId === undefined ? {} : { runId }),
-        ...(verdictValue === undefined ? {} : { verdict: verdictValue }),
-      }
-    }
     if (liveEntry !== undefined) {
       return adopt('live', liveEntry.runId, undefined, 'already_live')
     }
@@ -1772,6 +1909,8 @@ export interface HandoffCheck {
   readonly command: string
   readonly passed: boolean
   readonly result?: string
+  /** The handed-off revision the Host bound this check observation to. */
+  readonly revision?: string
 }
 
 export interface WorkerHandoffReport {
@@ -1880,8 +2019,14 @@ export async function readSiblingHandoff(
   workspace: string,
   handoffId: string,
 ): Promise<SiblingHandoffRecord | undefined> {
-  const read = await readHandoffStore(workspace)
-  return read.ok ? read.store.handoffs[handoffId] : undefined
+  try {
+    return await withHandoffStoreLock(workspace, async () => {
+      const read = await readHandoffStore(workspace)
+      return read.ok ? read.store.handoffs[handoffId] : undefined
+    })
+  } catch {
+    return undefined
+  }
 }
 
 export async function listSiblingHandoffs(
@@ -1899,11 +2044,20 @@ export async function readSiblingHandoffs(
   | { readonly ok: true; readonly handoffs: readonly SiblingHandoffRecord[] }
   | { readonly ok: false; readonly reason: string }
 > {
-  const read = await readHandoffStore(workspace)
-  if (!read.ok) return read
-  return {
-    ok: true,
-    handoffs: Object.values(read.store.handoffs).filter((entry) => entry.change === change),
+  try {
+    return await withHandoffStoreLock(workspace, async () => {
+      const read = await readHandoffStore(workspace)
+      if (!read.ok) return read
+      return {
+        ok: true as const,
+        handoffs: Object.values(read.store.handoffs).filter((entry) => entry.change === change),
+      }
+    })
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : 'the sibling handoff store is unavailable',
+    }
   }
 }
 
@@ -2176,6 +2330,34 @@ export async function beginSiblingHandoff(
       reason: 'the handoff section identity does not match the plan lane',
     }
   }
+  const pathViolation = validateHandoffPaths({
+    change: report.change,
+    markdown,
+    sectionKey: sectionInfo.section.key,
+    paths: actualPaths,
+  })
+  if (pathViolation !== undefined) {
+    return { ok: false, code: pathViolation.code, reason: pathViolation.reason }
+  }
+  if (!Array.isArray(report.checks) || report.checks.length === 0) {
+    return {
+      ok: false,
+      code: 'checks_missing',
+      reason: 'the handoff has no targeted verification checks for the handed-off revision',
+    }
+  }
+  if (
+    report.checks.some(
+      (check) =>
+        typeof check.command !== 'string' || check.command.trim() === '' || check.passed !== true,
+    )
+  ) {
+    return {
+      ok: false,
+      code: 'checks_failed',
+      reason: 'the handoff verification checks did not pass for the handed-off revision',
+    }
+  }
   if (!Array.isArray(report.completedTaskIds) || report.completedTaskIds.length === 0) {
     return { ok: false, code: 'no_completed_tasks', reason: 'the handoff names no completed tasks' }
   }
@@ -2224,7 +2406,7 @@ export async function beginSiblingHandoff(
     return { ok: false, code: 'exclusive_root_conflict', reason: reserved.reason }
   }
   try {
-    const result = await serialized(`handoffs:${foldPath(worktree)}`, async () => {
+    const result = await withHandoffStoreLock(workspace, async () => {
       const read = await readHandoffStore(workspace)
       if (!read.ok) return { ok: false as const, code: 'store_unreadable', reason: read.reason }
       const active = Object.values(read.store.handoffs).filter((entry) => entry.status === 'active')
@@ -2270,7 +2452,12 @@ export async function beginSiblingHandoff(
         planShapeDigest: shapeDigest,
         tickDigest,
         changedPaths: actualPaths,
-        checks: report.checks,
+        checks: report.checks.map((check) => ({
+          command: check.command,
+          passed: check.passed,
+          ...(check.result === undefined ? {} : { result: check.result }),
+          revision: implementation,
+        })),
         status: 'active',
         createdAt: now,
         updatedAt: now,
@@ -2323,230 +2510,254 @@ export type LeadTickResult =
 export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResult> {
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
-  const readRecord = await readSiblingHandoff(input.workspace, input.handoffId)
-  if (readRecord === undefined) {
+  try {
+    return await withHandoffStoreLock(input.workspace, async (): Promise<LeadTickResult> => {
+      const read = await readHandoffStore(input.workspace)
+      if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
+      const record = read.store.handoffs[input.handoffId]
+      if (record === undefined) {
+        return {
+          ok: false,
+          code: 'handoff_missing',
+          reason: `handoff "${input.handoffId}" is not recorded`,
+        }
+      }
+      if (record.leadSessionId !== input.leadSessionId) {
+        return {
+          ok: false,
+          code: 'not_lead',
+          reason: 'only the lead session that accepted this handoff may tick its tasks',
+        }
+      }
+      if (record.status !== 'active') {
+        return {
+          ok: false,
+          code: 'handoff_released',
+          reason: 'the sibling handoff has been released',
+        }
+      }
+      const conflict = liveOwnerConflict(input.liveOwners ?? [], record)
+      if (conflict !== undefined) return { ok: false, code: 'live_owner', reason: conflict }
+      const worktree = record.worktree
+      const head = await resolveCommit(worktree, 'HEAD', runGit, signal)
+      if (head === undefined) {
+        return {
+          ok: false,
+          code: 'worktree_invalid',
+          reason: 'the handed-off worktree revision cannot be read',
+        }
+      }
+      const requested = input.taskIds ?? record.completedTaskIds
+      if (requested.length === 0 || new Set(requested).size !== requested.length) {
+        return {
+          ok: false,
+          code: 'task_invalid',
+          reason: 'the tick request must name distinct completed tasks',
+        }
+      }
+      for (const taskId of requested) {
+        if (!record.completedTaskIds.includes(taskId)) {
+          return {
+            ok: false,
+            code: 'task_not_authorized',
+            reason: `task "${taskId}" was not completed by this handoff`,
+          }
+        }
+      }
+      if (record.tickRevision !== undefined && head === record.tickRevision) {
+        const already = record.checkedTaskIds ?? []
+        if (requested.every((id) => already.includes(id))) {
+          return { ok: true, revision: head, taskIds: [...requested], handoff: record }
+        }
+      }
+      if (head !== record.implementationRevision) {
+        return {
+          ok: false,
+          code: 'revision_changed',
+          reason: 'the sibling revision moved before the lead tick',
+        }
+      }
+      const dirty = await dirtyWorktreePaths(worktree, runGit, signal)
+      if (dirty === undefined) {
+        return {
+          ok: false,
+          code: 'worktree_unverifiable',
+          reason: 'the sibling worktree state cannot be read',
+        }
+      }
+      if (dirty.length > 0) {
+        return {
+          ok: false,
+          code: 'dirty_worktree',
+          reason: `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`,
+        }
+      }
+      const planPath = `openspec/changes/${record.change}/tasks.md`
+      const original = await readFile(join(worktree, ...planPath.split('/')), 'utf8').catch(
+        () => undefined,
+      )
+      if (original === undefined) {
+        return {
+          ok: false,
+          code: 'plan_missing',
+          reason: `change "${record.change}" has no readable tasks.md in the sibling`,
+        }
+      }
+      if (planShapeDigest(original) !== record.planShapeDigest) {
+        return {
+          ok: false,
+          code: 'plan_conflict',
+          reason: 'the sibling plan changed since the handoff',
+        }
+      }
+      const pathViolation = validateHandoffPaths({
+        change: record.change,
+        markdown: original,
+        sectionKey: record.sectionKey,
+        paths: record.changedPaths,
+      })
+      if (pathViolation !== undefined) {
+        return { ok: false, code: pathViolation.code, reason: pathViolation.reason }
+      }
+      if (!Array.isArray(record.checks) || record.checks.length === 0) {
+        return {
+          ok: false,
+          code: 'checks_missing',
+          reason: 'the handoff has no Host-verified checks for the handed-off revision',
+        }
+      }
+      if (
+        record.checks.some(
+          (check) =>
+            check.passed !== true ||
+            typeof check.command !== 'string' ||
+            check.command.trim() === '' ||
+            check.revision !== record.implementationRevision,
+        )
+      ) {
+        return {
+          ok: false,
+          code: 'checks_failed',
+          reason: 'the handoff checks are not verified successes for the handed-off revision',
+        }
+      }
+      const lines = original.split(/\r?\n/u)
+      const tasks = numberedTasks(original)
+      for (const taskId of requested) {
+        const task = tasks.find((entry) => entry.id === taskId)
+        if (task === undefined) {
+          return {
+            ok: false,
+            code: 'task_missing',
+            reason: `task "${taskId}" is not present in the sibling plan`,
+          }
+        }
+        if (task.checked) {
+          return {
+            ok: false,
+            code: 'already_checked',
+            reason: `task "${task.number} ${task.text}" is already checked in the sibling`,
+          }
+        }
+        let found = -1
+        for (let index = 0; index < lines.length; index += 1) {
+          const line = lines[index] ?? ''
+          const match = /^(\s*-\s*)\[ \]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line)
+          if (match === null) continue
+          if (match[3] !== task.text) continue
+          found = index
+          break
+        }
+        if (found === -1) {
+          return {
+            ok: false,
+            code: 'task_missing',
+            reason: `task "${taskId}" could not be located for ticking`,
+          }
+        }
+        const line = lines[found] as string
+        lines[found] = line.replace(/^(\s*-\s*)\[ \]/u, '$1[x]')
+      }
+      const updated = lines.join(original.includes('\r\n') ? '\r\n' : '\n')
+      if (planShapeDigest(updated) !== record.planShapeDigest) {
+        return {
+          ok: false,
+          code: 'plan_conflict',
+          reason: 'the tick edit changed more than task checkboxes',
+        }
+      }
+      const target = join(worktree, ...planPath.split('/'))
+      const temporary = `${target}.${String(process.pid)}-${String(Date.now())}.tmp`
+      try {
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(temporary, updated, 'utf8')
+        await rename(temporary, target)
+      } catch (error) {
+        await unlink(temporary).catch(() => undefined)
+        return {
+          ok: false,
+          code: 'write_failed',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+      try {
+        await runGit(['add', '--', planPath], worktree, signal)
+        await runGit(
+          [
+            '-c',
+            'user.name=dsh-workflows',
+            '-c',
+            'user.email=workflows@localhost',
+            'commit',
+            '-m',
+            `workflows: lead tick for ${record.change}`,
+            '--',
+            planPath,
+          ],
+          worktree,
+          signal,
+        )
+      } catch (error) {
+        await writeFile(target, original, 'utf8').catch(() => undefined)
+        await runGit(['reset', '-q', '--', planPath], worktree, signal).catch(() => undefined)
+        return {
+          ok: false,
+          code: 'tick_commit_failed',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+      }
+      const revision = await resolveCommit(worktree, 'HEAD', runGit, signal)
+      if (revision === undefined) {
+        return {
+          ok: false,
+          code: 'tick_commit_failed',
+          reason: 'the lead tick revision cannot be resolved',
+        }
+      }
+      const checked = [...new Set([...(record.checkedTaskIds ?? []), ...requested])]
+      const nextRecord: SiblingHandoffRecord = {
+        ...record,
+        tickRevision: revision,
+        checkedTaskIds: checked,
+        updatedAt: input.now ?? Date.now(),
+      }
+      const latest = await readHandoffStore(input.workspace)
+      if (!latest.ok) {
+        return { ok: false, code: 'store_unreadable', reason: latest.reason }
+      }
+      await writeHandoffStore(input.workspace, {
+        ...latest.store,
+        handoffs: { ...latest.store.handoffs, [record.handoffId]: nextRecord },
+      })
+      return { ok: true, revision, taskIds: [...requested], handoff: nextRecord }
+    })
+  } catch (error) {
     return {
       ok: false,
-      code: 'handoff_missing',
-      reason: `handoff "${input.handoffId}" is not recorded`,
+      code: 'store_unreadable',
+      reason: error instanceof Error ? error.message : 'the shared handoff store is unavailable',
     }
   }
-  let storeRoot: string
-  try {
-    storeRoot = await laneRootStoreRoot(input.workspace)
-  } catch {
-    storeRoot = resolve(input.workspace)
-  }
-  const queueKey = `lead-tick:${foldPath(storeRoot)}:${readRecord.change}`
-  return serialized(queueKey, async () => {
-    const read = await readHandoffStore(input.workspace)
-    if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
-    const record = read.store.handoffs[input.handoffId]
-    if (record === undefined) {
-      return {
-        ok: false,
-        code: 'handoff_missing',
-        reason: `handoff "${input.handoffId}" is not recorded`,
-      }
-    }
-    if (record.leadSessionId !== input.leadSessionId) {
-      return {
-        ok: false,
-        code: 'not_lead',
-        reason: 'only the lead session that accepted this handoff may tick its tasks',
-      }
-    }
-    if (record.status !== 'active') {
-      return {
-        ok: false,
-        code: 'handoff_released',
-        reason: 'the sibling handoff has been released',
-      }
-    }
-    const conflict = liveOwnerConflict(input.liveOwners ?? [], record)
-    if (conflict !== undefined) return { ok: false, code: 'live_owner', reason: conflict }
-    const worktree = record.worktree
-    const head = await resolveCommit(worktree, 'HEAD', runGit, signal)
-    if (head === undefined) {
-      return {
-        ok: false,
-        code: 'worktree_invalid',
-        reason: 'the handed-off worktree revision cannot be read',
-      }
-    }
-    const requested = input.taskIds ?? record.completedTaskIds
-    if (requested.length === 0 || new Set(requested).size !== requested.length) {
-      return {
-        ok: false,
-        code: 'task_invalid',
-        reason: 'the tick request must name distinct completed tasks',
-      }
-    }
-    for (const taskId of requested) {
-      if (!record.completedTaskIds.includes(taskId)) {
-        return {
-          ok: false,
-          code: 'task_not_authorized',
-          reason: `task "${taskId}" was not completed by this handoff`,
-        }
-      }
-    }
-    if (record.tickRevision !== undefined && head === record.tickRevision) {
-      const already = record.checkedTaskIds ?? []
-      if (requested.every((id) => already.includes(id))) {
-        return { ok: true, revision: head, taskIds: [...requested], handoff: record }
-      }
-    }
-    if (head !== record.implementationRevision) {
-      return {
-        ok: false,
-        code: 'revision_changed',
-        reason: 'the sibling revision moved before the lead tick',
-      }
-    }
-    const dirty = await dirtyWorktreePaths(worktree, runGit, signal)
-    if (dirty === undefined) {
-      return {
-        ok: false,
-        code: 'worktree_unverifiable',
-        reason: 'the sibling worktree state cannot be read',
-      }
-    }
-    if (dirty.length > 0) {
-      return {
-        ok: false,
-        code: 'dirty_worktree',
-        reason: `unrelated uncommitted content is present: ${dirty.slice(0, 3).join(', ')}`,
-      }
-    }
-    const planPath = `openspec/changes/${record.change}/tasks.md`
-    const original = await readFile(join(worktree, ...planPath.split('/')), 'utf8').catch(
-      () => undefined,
-    )
-    if (original === undefined) {
-      return {
-        ok: false,
-        code: 'plan_missing',
-        reason: `change "${record.change}" has no readable tasks.md in the sibling`,
-      }
-    }
-    if (planShapeDigest(original) !== record.planShapeDigest) {
-      return {
-        ok: false,
-        code: 'plan_conflict',
-        reason: 'the sibling plan changed since the handoff',
-      }
-    }
-    const lines = original.split(/\r?\n/u)
-    const tasks = numberedTasks(original)
-    for (const taskId of requested) {
-      const task = tasks.find((entry) => entry.id === taskId)
-      if (task === undefined) {
-        return {
-          ok: false,
-          code: 'task_missing',
-          reason: `task "${taskId}" is not present in the sibling plan`,
-        }
-      }
-      if (task.checked) {
-        return {
-          ok: false,
-          code: 'already_checked',
-          reason: `task "${task.number} ${task.text}" is already checked in the sibling`,
-        }
-      }
-      let found = -1
-      for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index] ?? ''
-        const match = /^(\s*-\s*)\[ \]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line)
-        if (match === null) continue
-        if (match[3] !== task.text) continue
-        found = index
-        break
-      }
-      if (found === -1) {
-        return {
-          ok: false,
-          code: 'task_missing',
-          reason: `task "${taskId}" could not be located for ticking`,
-        }
-      }
-      const line = lines[found] as string
-      lines[found] = line.replace(/^(\s*-\s*)\[ \]/u, '$1[x]')
-    }
-    const updated = lines.join(original.includes('\r\n') ? '\r\n' : '\n')
-    if (planShapeDigest(updated) !== record.planShapeDigest) {
-      return {
-        ok: false,
-        code: 'plan_conflict',
-        reason: 'the tick edit changed more than task checkboxes',
-      }
-    }
-    const target = join(worktree, ...planPath.split('/'))
-    const temporary = `${target}.${String(process.pid)}-${String(Date.now())}.tmp`
-    try {
-      await mkdir(dirname(target), { recursive: true })
-      await writeFile(temporary, updated, 'utf8')
-      await rename(temporary, target)
-    } catch (error) {
-      await unlink(temporary).catch(() => undefined)
-      return {
-        ok: false,
-        code: 'write_failed',
-        reason: error instanceof Error ? error.message : String(error),
-      }
-    }
-    try {
-      await runGit(['add', '--', planPath], worktree, signal)
-      await runGit(
-        [
-          '-c',
-          'user.name=dsh-workflows',
-          '-c',
-          'user.email=workflows@localhost',
-          'commit',
-          '-m',
-          `workflows: lead tick for ${record.change}`,
-          '--',
-          planPath,
-        ],
-        worktree,
-        signal,
-      )
-    } catch (error) {
-      await writeFile(target, original, 'utf8').catch(() => undefined)
-      await runGit(['reset', '-q', '--', planPath], worktree, signal).catch(() => undefined)
-      return {
-        ok: false,
-        code: 'tick_commit_failed',
-        reason: error instanceof Error ? error.message : String(error),
-      }
-    }
-    const revision = await resolveCommit(worktree, 'HEAD', runGit, signal)
-    if (revision === undefined) {
-      return {
-        ok: false,
-        code: 'tick_commit_failed',
-        reason: 'the lead tick revision cannot be resolved',
-      }
-    }
-    const checked = [...new Set([...(record.checkedTaskIds ?? []), ...requested])]
-    const nextRecord: SiblingHandoffRecord = {
-      ...record,
-      tickRevision: revision,
-      checkedTaskIds: checked,
-      updatedAt: input.now ?? Date.now(),
-    }
-    const latest = await readHandoffStore(input.workspace)
-    if (!latest.ok) {
-      return { ok: false, code: 'store_unreadable', reason: latest.reason }
-    }
-    await writeHandoffStore(input.workspace, {
-      ...latest.store,
-      handoffs: { ...latest.store.handoffs, [record.handoffId]: nextRecord },
-    })
-    return { ok: true, revision, taskIds: [...requested], handoff: nextRecord }
-  })
 }
 
 export interface ReleaseSiblingHandoffInput {
@@ -2562,35 +2773,54 @@ export async function releaseSiblingHandoff(
   | { readonly ok: true; readonly handoff: SiblingHandoffRecord }
   | { readonly ok: false; readonly code: string; readonly reason: string }
 > {
-  const read = await readHandoffStore(input.workspace)
-  if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
-  const record = read.store.handoffs[input.handoffId]
-  if (record === undefined)
-    return { ok: false, code: 'handoff_missing', reason: 'the handoff is not recorded' }
-  if (record.leadSessionId !== input.leadSessionId) {
+  try {
+    const result = await withHandoffStoreLock(
+      input.workspace,
+      async (): Promise<
+        | { readonly ok: true; readonly handoff: SiblingHandoffRecord }
+        | { readonly ok: false; readonly code: string; readonly reason: string }
+      > => {
+        const read = await readHandoffStore(input.workspace)
+        if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
+        const record = read.store.handoffs[input.handoffId]
+        if (record === undefined)
+          return { ok: false, code: 'handoff_missing', reason: 'the handoff is not recorded' }
+        if (record.leadSessionId !== input.leadSessionId) {
+          return {
+            ok: false,
+            code: 'not_lead',
+            reason: 'only the accepting lead may release this handoff',
+          }
+        }
+        if (record.status === 'released') return { ok: true, handoff: record }
+        const next: SiblingHandoffRecord = {
+          ...record,
+          status: 'released',
+          releasedAt: input.now ?? Date.now(),
+          updatedAt: input.now ?? Date.now(),
+        }
+        await writeHandoffStore(input.workspace, {
+          ...read.store,
+          handoffs: { ...read.store.handoffs, [record.handoffId]: next },
+        })
+        return { ok: true, handoff: next }
+      },
+    )
+    if (result.ok && result.handoff.status === 'released') {
+      await releaseLaneRoot(
+        input.workspace,
+        `lead-handoff:${result.handoff.handoffId}`,
+        input.leadSessionId,
+      ).catch(() => undefined)
+    }
+    return result
+  } catch (error) {
     return {
       ok: false,
-      code: 'not_lead',
-      reason: 'only the accepting lead may release this handoff',
+      code: 'store_unreadable',
+      reason: error instanceof Error ? error.message : 'the shared handoff store is unavailable',
     }
   }
-  if (record.status === 'released') return { ok: true, handoff: record }
-  await releaseLaneRoot(
-    input.workspace,
-    `lead-handoff:${record.handoffId}`,
-    input.leadSessionId,
-  ).catch(() => undefined)
-  const next: SiblingHandoffRecord = {
-    ...record,
-    status: 'released',
-    releasedAt: input.now ?? Date.now(),
-    updatedAt: input.now ?? Date.now(),
-  }
-  await writeHandoffStore(input.workspace, {
-    ...read.store,
-    handoffs: { ...read.store.handoffs, [record.handoffId]: next },
-  })
-  return { ok: true, handoff: next }
 }
 
 export interface HandoffReviewUnit {
@@ -2641,7 +2871,16 @@ export async function resolveHandoffReviewUnit(
       reason: 'the review submission needs distinct handoff identities',
     }
   }
-  const read = await readHandoffStore(input.workspace)
+  let read: Awaited<ReturnType<typeof readHandoffStore>>
+  try {
+    read = await withHandoffStoreLock(input.workspace, () => readHandoffStore(input.workspace))
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'store_unreadable',
+      reason: error instanceof Error ? error.message : 'the shared handoff store is unavailable',
+    }
+  }
   if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
   const records: SiblingHandoffRecord[] = []
   for (const handoffId of input.handoffIds) {
@@ -2773,6 +3012,15 @@ export async function resolveHandoffReviewUnit(
       reason: 'the repository relationship cannot be verified',
     }
   }
+  for (const owner of input.liveOwners ?? []) {
+    if (owner.root !== undefined && foldPath(owner.root) === foldPath(reviewWorkspace)) {
+      return {
+        ok: false,
+        code: 'live_owner',
+        reason: `the review checkout "${reviewWorkspace}" still has a live writer`,
+      }
+    }
+  }
   const markdown = await readPlan(reviewWorkspace, input.change)
   if (markdown === undefined) {
     return {
@@ -2849,6 +3097,25 @@ export async function resolveHandoffReviewUnit(
         reason: `handoff "${record.handoffId}" implementation is not included in the review checkout`,
       }
     }
+    const pathViolation = validateHandoffPaths({
+      change: input.change,
+      markdown,
+      sectionKey: record.sectionKey,
+      paths: record.changedPaths,
+    })
+    if (pathViolation !== undefined) {
+      return { ok: false, code: pathViolation.code, reason: pathViolation.reason }
+    }
+    const content = await verifyHandoffContentPreserved(
+      reviewWorkspace,
+      record,
+      reviewHead,
+      runGit,
+      signal,
+    )
+    if (!content.ok) {
+      return { ok: false, code: 'revision_changed', reason: content.reason }
+    }
   }
   const matchingSections = taskSections(markdown).filter((entry) => entry.key === sectionKey)
   if (matchingSections.length !== 1) {
@@ -2870,6 +3137,78 @@ export async function resolveHandoffReviewUnit(
         ok: false,
         code: 'missing_local_tick',
         reason: `task "${taskId}" is not checked in the review checkout; only the lead ticks the reviewed sibling`,
+      }
+    }
+  }
+  for (const record of records) {
+    if (record.tickRevision === undefined || !TREE_OR_COMMIT.test(record.tickRevision)) {
+      return {
+        ok: false,
+        code: 'missing_lead_tick',
+        reason: `handoff "${record.handoffId}" has no confirmed lead tick revision`,
+      }
+    }
+    if (
+      !Array.isArray(record.checkedTaskIds) ||
+      !record.completedTaskIds.every((taskId) => record.checkedTaskIds?.includes(taskId) === true)
+    ) {
+      return {
+        ok: false,
+        code: 'missing_lead_tick',
+        reason: `handoff "${record.handoffId}" has checked tasks without a confirmed lead tick`,
+      }
+    }
+    const tickCommit = await resolveCommit(reviewWorkspace, record.tickRevision, runGit, signal)
+    if (
+      tickCommit === undefined ||
+      tickCommit !== record.tickRevision ||
+      tickCommit === record.implementationRevision
+    ) {
+      return {
+        ok: false,
+        code: 'missing_lead_tick',
+        reason: `handoff "${record.handoffId}" lead tick revision cannot be resolved`,
+      }
+    }
+    const tickIncluded = await isAncestor(reviewWorkspace, tickCommit, reviewHead, runGit, signal)
+    if (tickIncluded !== true) {
+      return {
+        ok: false,
+        code: 'reconciliation_required',
+        reason: `handoff "${record.handoffId}" lead tick revision is not included in the review checkout`,
+      }
+    }
+    let tickPlan: string
+    try {
+      tickPlan = (
+        await runGit(
+          ['show', `${record.tickRevision}:openspec/changes/${input.change}/tasks.md`],
+          reviewWorkspace,
+          signal,
+        )
+      ).toString('utf8')
+    } catch {
+      return {
+        ok: false,
+        code: 'worktree_unverifiable',
+        reason: `handoff "${record.handoffId}" lead tick revision plan cannot be read`,
+      }
+    }
+    if (planShapeDigest(tickPlan) !== record.planShapeDigest) {
+      return {
+        ok: false,
+        code: 'plan_conflict',
+        reason: `handoff "${record.handoffId}" lead tick revision has a conflicting plan`,
+      }
+    }
+    const tickTasks = numberedTasks(tickPlan)
+    for (const taskId of record.completedTaskIds) {
+      if (tickTasks.find((entry) => entry.id === taskId)?.checked !== true) {
+        return {
+          ok: false,
+          code: 'missing_lead_tick',
+          reason: `task "${taskId}" is not confirmed by the lead tick revision of handoff "${record.handoffId}"`,
+        }
       }
     }
   }
