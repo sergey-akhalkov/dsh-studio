@@ -141,7 +141,7 @@ window.__ModuleLoader__.load({
         if (facts.visibleSessionId !== void 0 && viewing(facts, facts.visibleSessionId)) {
           this.markViewed(facts.visibleSessionId);
         }
-        for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace]) {
+        for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace.keys()]) {
           if (!present.has(id)) this.dropSession(id, events);
         }
         if (!facts.enabled) {

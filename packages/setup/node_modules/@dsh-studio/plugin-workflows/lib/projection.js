@@ -373,11 +373,6 @@ export function localRecordError(record) {
         return 'field "reviewedTree" must be a hex tree id';
     }
     const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
-    if (record.reviewedHead !== undefined) {
-        if (typeof record.reviewedHead !== 'string' || !commit.test(record.reviewedHead)) {
-            return 'field "reviewedHead" must be a commit id';
-        }
-    }
     if (record.baseRef !== undefined) {
         if (typeof record.baseRef !== 'string' || record.baseRef.trim() === '') {
             return 'field "baseRef" must be a non-empty string';

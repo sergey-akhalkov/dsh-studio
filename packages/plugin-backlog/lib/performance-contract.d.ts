@@ -219,6 +219,8 @@ export interface Candidate {
     readonly component: string;
     readonly lossClass: string;
     readonly mechanism: string;
+    /** Native unit of the measured distribution; only `ms` enters latency ranking. */
+    readonly unit?: 'ms' | 'tokens' | 'calls' | string;
     readonly claim: ClaimKind;
     readonly occurrences: number;
     readonly samples: number;
@@ -306,6 +308,25 @@ export interface EvidenceCoverageEntry {
 export interface EvidenceMissingEntry {
     readonly area: string;
     readonly reason: string;
+}
+/** Observed-cost materiality floor shared by automatic and provided measurement gaps. */
+export declare const SUBSTANTIVE_GAP_MS: number;
+/** Structured evidence supplied by the read-only investigation for one measured candidate. */
+export interface InvestigationConfirmation {
+    readonly candidateId: string;
+    readonly claim?: ClaimKind;
+    readonly baseline?: Baseline;
+    readonly baselineSamples?: number;
+    readonly ownerWaits?: readonly OwnerWait[];
+    readonly taskGraphs?: readonly EngineeringTask[];
+    readonly factors?: Factors;
+    readonly verification?: string;
+    readonly coverage?: number;
+    readonly tasks?: readonly string[];
+    readonly interval?: string;
+    readonly acceptance?: readonly string[];
+    readonly resources?: readonly ResourceImpact[];
+    readonly gap?: MeasurementGap;
 }
 export interface PerformanceEvidenceBundle {
     readonly ok: true;

@@ -1335,11 +1335,11 @@ export function checkpointCloseIssue(input) {
      */
     const answeredBy = (entries, reply) => {
         const ids = reply.questionIds ?? [];
-        return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
-            ? entries.some((entry) => namesAsk(entry, call) && entry.kind === 'answered')
-            : ids.every((questionId) => entries.some((entry) => namesAsk(entry, call) &&
-                namesQuestion(entry, questionId) &&
-                entry.kind === 'answered')));
+        const calls = answerCallsOf(reply.askCallId);
+        if (ids.length === 0) {
+            return calls.some((call) => entries.some((entry) => namesAsk(entry, call) && entry.kind === 'answered'));
+        }
+        return ids.every((questionId) => calls.some((call) => entries.some((entry) => namesAsk(entry, call) && namesQuestion(entry, questionId) && entry.kind === 'answered')));
     };
     const recordedDigest = typeof record.digest === 'string' ? record.digest : undefined;
     const recomputedDigest = checkpointRecordDigest(record);
@@ -1547,11 +1547,13 @@ export function checkpointCloseIssue(input) {
         // later decision for that call satisfies the bottleneck.
         const covered = (reply) => {
             const ids = reply.questionIds ?? [];
-            return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
-                ? remedyDecisions.some((decision) => namesAsk(decision, call))
-                : ids.every((questionId) => remedyDecisions.some((decision) => namesAsk(decision, call) &&
-                    namesQuestion(decision, questionId) &&
-                    decision.kind === 'answered')));
+            const calls = answerCallsOf(reply.askCallId);
+            if (ids.length === 0) {
+                return calls.some((call) => remedyDecisions.some((decision) => namesAsk(decision, call)));
+            }
+            return ids.every((questionId) => calls.some((call) => remedyDecisions.some((decision) => namesAsk(decision, call) &&
+                namesQuestion(decision, questionId) &&
+                decision.kind === 'answered')));
         };
         const uncovered = (input.questionReplies ?? []).find((reply) => !covered(reply));
         if (uncovered !== undefined) {

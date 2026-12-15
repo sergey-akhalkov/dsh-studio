@@ -1255,7 +1255,19 @@ function baseRecord(input, now) {
                 section: section.key,
                 sectionTitle: section.title,
                 taskIds: section.covered.map((task) => task.id),
+                reviewedTasks: section.covered.map((task) => ({
+                    id: task.id,
+                    number: task.number,
+                    text: task.text,
+                })),
+                uncheckedTaskIds: section.unchecked.map((task) => task.id),
+                ...(section.headingOrdinal === undefined
+                    ? {}
+                    : { headingOrdinal: section.headingOrdinal }),
             }),
+        workspace: input.context.workspace,
+        reviewedWorktree: input.prepared.reviewCwd ?? input.prepared.liveCwd ?? input.context.workspace,
+        reviewedRevision: input.prepared.tree ?? input.prepared.specDigest,
         digest: preparedReviewDigest(input.prepared, input.step),
         ...(input.prepared.scopeDigest === undefined
             ? {}

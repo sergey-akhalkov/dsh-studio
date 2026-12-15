@@ -31,6 +31,7 @@ import {
   type RankedMeasurementGap,
   type Ranking,
   type RankingMode,
+  SUBSTANTIVE_GAP_MS,
   type SupportedRange,
 } from './performance-contract.js'
 
@@ -386,7 +387,7 @@ export function rankCandidates(entries: readonly CandidateEntry[]): Ranking {
 /** A gap needs observed cost, the missing measurement, and a bounded check. */
 export function measurementGapQualifies(gap: MeasurementGap): boolean {
   return (
-    gap.exposureMs > 0 &&
+    gap.exposureMs >= SUBSTANTIVE_GAP_MS &&
     gap.blockedDecision.trim() !== '' &&
     gap.missingMeasurement.trim() !== '' &&
     gap.checkedSources.length > 0 &&

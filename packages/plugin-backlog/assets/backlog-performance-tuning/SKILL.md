@@ -198,11 +198,19 @@ The public body has these eight sections in this exact order:
    never private ids, paths, session references, or quotations).
    Raw production observations are assessed before ranking: repeated comparable raw durations with
    at least three independent samples and positive excess over the fastest attained comparable run
-   yield an estimated optimization using that run as the `comparable` attainable baseline; otherwise
-   raw observations yield a bounded measurement gap. Unavailable producers (for example no local
-   Vitest report, builds, CI, or interactions) stay unknown; empty/partial reads and empty session
-   distributions are reported as missing/coverage limitations, never full coverage. The evidence
-   response is compact and size-capped; ask for a narrower window if candidates are omitted.
+   record only a measured excess/private signal using that run as the `comparable` baseline. They do
+   not prove an optimization or critical-path impact without dependencies, mechanism evidence,
+   owner impact, and verification. An observation without a baseline stays a private signal until
+   D8 conditions are demonstrated (substantial observed cost, concrete blocked decision, no
+   equivalent source, bounded acceptance); a single 1ms observation selects nothing. Only millisecond
+   durations enter latency ranking; tokens and tool calls stay separate resources. Unavailable
+   producers (for example no local Vitest report, builds, CI, or interactions) stay unknown;
+   empty/partial reads and empty session distributions are reported as missing/coverage
+   limitations, never full coverage. The evidence response is compact and size-capped; ask for a
+   narrower window if candidates are omitted. Freeze requires exact publishable labels and the
+   verified body without a reserved marker; a live window attempt belongs to its session, while
+   sanctioned lease handoff retains all research-session history and publisher sanitizer rejection
+   closes the frozen decision as `rejected`.
 3. Measurement evidence: observed window, independent samples, occurrences, coverage, the
    selection mode, baseline provenance, and the applicable formula with substituted values. State
    the measured coverage share (for example 85% measured and 15% unmeasured), name every

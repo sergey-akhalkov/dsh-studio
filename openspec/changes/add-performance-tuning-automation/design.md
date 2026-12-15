@@ -105,6 +105,10 @@ observed state. Never add independent candidate estimates into a promised total 
 | `EngineeringImpact` | task-minutes per day | Sum of recoverable time across independent affected tasks |
 | `ResourceImpact` | native measured units | Observed consumption minus supported optimized consumption |
 
+Each observation and candidate carries its native `unit`. Only millisecond durations enter latency
+ranking; tokens and tool calls are retained as separate resource observations whose optimized saving
+remains explicitly unknown unless supported.
+
 For a window of `D` days, calculate owner impact as the difference between the durations of the observed
 and optimized interval unions divided by `D`.
 
@@ -286,7 +290,10 @@ Both use `performance-optimization`.
 
 A measurement finding requires observed exposure, the precise missing interval or dimension, the
 blocked decision, a check of existing sources, and a bounded measurement acceptance test. Missing
-telemetry alone is insufficient.
+telemetry alone is insufficient: a raw observation without a baseline stays a private signal until all
+these conditions are demonstrated. An insubstantial single observation (for example 1ms) creates no
+measurement request; the initial materiality floor is five observed minutes, recorded as a calibration
+shortcut rather than a new registry knob.
 
 Rank qualifying gaps by measured unobserved exposure. When coverage is duration-weighted,
 `UnmeasuredExposure = Exposure * (1 - Coverage)`. With count-only coverage, sum known durations of
@@ -318,8 +325,16 @@ recurrence. It verifies the app author and hidden marker before adopting an exis
 
 ### D10. Separate ranking from publication eligibility
 
-Retain every supported candidate in the register. Compare the component, interval, mechanism, and
-acceptance criteria against existing issues, active changes, and related pull requests.
+Retain every supported candidate in the register. Compare finding type, component, mechanism, interval,
+and acceptance criteria against existing issues, active changes, related pull requests, and private
+records. Missing structured fields are confirmed from the record's body for content-bearing issues and
+PRs; active changes and private records must carry explicit confirmed links and compatible criteria.
+Missing fields are never a wildcard when the candidate states criteria; a same-fingerprint body-text
+criteria conflict suppresses that candidate rather than commenting on the canonical issue. All full-
+coverage matches are checked before any partial remainder regardless of input order. An app-authored
+equivalent issue with a noncanonical title is recorded as covered without a public action, so selection
+continues to the next candidate. The selected uncovered remainder carries its own mechanism and
+acceptance criteria in the selection result, including for measurement gaps.
 
 | Existing work | Publication behavior |
 | --- | --- |
@@ -370,14 +385,14 @@ of silently disappearing.
 
 ### Raw-observation assessment
 
-The register converts raw production observations before ranking. Repeated comparable raw durations
-with at least three independent samples and a positive excess over the fastest attained comparable
-execution produce an estimated optimization with that fastest execution as the `comparable` attainable
-baseline, a point estimated impact over the excess, evidence-cited Q/A/S factors, and a verification
-criterion. Raw observations without that comparable baseline evidence produce a bounded measurement-gap
-candidate carrying the observed exposure, blocked decision, checked sources, and acceptance criteria.
-No missing baseline, factor, owner impact, or calibration threshold is fabricated; aggregate-only
-sources may produce measurement gaps while raw repeated timing records can produce optimizations.
+The register assesses raw production observations before ranking. Repeated raw durations with at least
+three independent samples and a positive excess over the fastest attained comparable execution may
+record that fastest run as a `comparable` baseline and the measurable excess. This is only a measured
+signal: it does not establish critical-path impact, mechanism confidence, owner impact, or verification
+and MUST NOT become a verified optimization from durations alone. Raw observations without a comparable
+baseline stay private signals until D8 is demonstrated (substantial observed cost, concrete blocked
+decision, no equivalent source, bounded acceptance); insubstantial single observations select nothing.
+No missing baseline, factor, owner impact, or calibration threshold is fabricated.
 
 A missing or unreadable root, unsupported window, or failed required source returns `ok: false` with
 a reason and one remedy line. An unavailable optional source contributes a coverage limitation and
@@ -416,7 +431,12 @@ A valid root identifies the project, not the caller. The evidence tool SHALL als
 to the scheduled job: the calling session's opening prompt carries the
 `[dsh-studio:backlog-task ...]` marker for the `performance-tuning` job of the bound registry and
 checkout. A session in the same checkout without that marker, and any call while the job is disabled,
-receives `ok: false` and reads nothing.
+receives `ok: false` and reads nothing. The marker is read from the first non-context real
+`user/message` SessionEvent and the window start from the real `session.header.createdAt`; a typed
+fixture against the ToolRunContext/SessionEvent/SessionHeader contract pins this integration. Remedy
+text never interpolates an absolute project root, including the empty-project refusal. Claim history
+(`researchSessions`) retains every attempt's session across lease handoff and completion, and window
+records store their recurrence schedule so DTSTART/INTERVAL changes keep old completed windows valid.
 
 ### D13. Bound experiments and preserve the owner gate
 
@@ -477,9 +497,15 @@ publishable labels with matching digests and no config owner-label conflict; a m
 unpublishable intent is refused without changing `claimed`.
 
 Performance recurrence accepts `FREQ=DAILY` with optional positive `INTERVAL`, calculated from the
-current DTSTART; unsupported RRULE parameters are refused during registry validation and before any
-schedule create or update. Recovery advances discarded marks only on the active recurrence grid while
-preserving completed windows of the previous schedule.
+current DTSTART by the single parser in config.ts; non-UTC DTSTART, duplicate parameters, and
+unsupported RRULE parameters are refused during registry validation before any copy or schedule
+create/update, preserving the old configuration. Window records retain their schedule membership and
+research-session history across lease handoff; recovery starts after the newer of the active cursor
+and the newest legacy boundary, so DAILY -> INTERVAL=2 -> DAILY cycles recover without blocking.
+A live claim belongs to its owning session even when two sessions share a run id; freeze also refuses
+label values containing comma/quote, owner labels, and the reserved publisher marker while keeping
+claimed. Rejection matching uses a uniquely matched frozen occurrence (or logical run id), so a
+session-id fallback or omitted explicit run id cannot leave pending stranded.
 
 Retry the same intent after interruption. Never select a replacement finding for a window with an
 existing publication intent. Keep the shared publisher, scheduler, and monitor independent of
@@ -516,9 +542,12 @@ duplicate it. Without a saved number, the publisher searches open and closed iss
 labelled record scope and then, to prove absence before a create, by a complete **unlabelled
 marker-only** issue search across the repository; the label is a scope hint, never the finding
 identity. Absence is proven only by a complete search (a bounded full page does not prove it), and only
-then clears the pending note under the publication lock (`withoutAbsentMarker`). Confirmation of the
-create or that complete proof clear the note; a surviving unfinished-create marker is confirmed rather
-than adopted from the list, so a retry counts once and adds no comment. This change owns the tests and
+then clears the pending note under the publication lock (`withoutAbsentMarker`). Missing author data is
+treated as `unknown`, never as a confirmed foreign author: a marker-bearing issue with incomplete
+author data preserves pending and stops with a private diagnostic, while a confirmed foreign author is
+not the app's publication. Confirmation of the create or that complete proof clear the note; a surviving
+unfinished-create marker is confirmed rather than adopted from the list, so a retry counts once and adds
+no comment. This change owns the tests and
 documentation for that path because its one-finding contract depends on it, and closes the lost-answer
 and new-occurrence behavior with the existing publisher suite. The fix MUST NOT change the fingerprint,
 label, cap, or read-back contracts.

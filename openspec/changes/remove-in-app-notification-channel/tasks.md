@@ -29,7 +29,7 @@ Ownership: sections 1 and 2 both edit `src/client/runtime.ts` and `test/runtime.
 
 ## 4. Verify Windows Desktop delivery
 
-- [ ] 4.1 Run `pnpm dogfood` and verify `install.ps1` succeeds against a copy of the Desktop profile. If the owner updates the live installation, installation is from external PowerShell with Desktop closed. Agent sessions must never install into or reload the live profile.
+- [x] 4.1 Run `pnpm dogfood` and verify `install.ps1` succeeds against a copy of the Desktop profile. If the owner updates the live installation, installation is from external PowerShell with Desktop closed. Agent sessions must never install into or reload the live profile.
 - [ ] 4.2 With OS notifications enabled and permission granted, record owner-visible evidence on Windows Desktop. A new question in A while B is focused must show exactly one native Windows toast for A and leave B selected. A turn finishing in A while Settings is open must show one native toast after grouping. Verify neither event displays an in-app card.
 - [ ] 4.3 Repeat the reported question case and a finished turn while A is visible and focused. Record that neither event produces a toast, card, sound, or new title count. Use a fresh event in each case so an existing waiting count cannot mask the result.
 - [ ] 4.4 Before or with 4.2–4.3, record in `openspec/changes/remove-in-app-notification-channel/reviews/acceptance.md`: Windows, Desktop, and DSH versions, `git rev-parse HEAD`, the SHA-256 of installed `lib/client.js` equal to the built pinned `lib/client.js`, that `DSH_HOME` was a throwaway profile, exact observations and time, with no secrets and no live profile.

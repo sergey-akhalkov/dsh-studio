@@ -21,6 +21,10 @@ record SHALL read as `AI integration review passed`, `AI integration review not 
 `AI integration review: N findings`, and SHALL appear only while the change's task list is non-empty
 and fully checked and the workspace's `integration-review` definition is installed and owned; a
 reopened plan or a disabled definition SHALL omit it, and the unit SHALL follow the whole-spec unit.
+When that record carries a `reviewedHead`, its state SHALL also honor the archive gate's
+committed-revision restriction: the recorded revision MUST be contained in the current branch and no
+owned implementation path may have changed after it, so a matching worktree alone SHALL NOT make it
+current.
 A live review SHALL read as `AI spec review running · N`, `AI task review · <unit>`, or
 `AI code review · N`, and the waiting form SHALL read `Waiting for the AI reviewer`. A live unit MUST
 replace only its own unit and MUST NOT be rendered as settled. Every whole-spec or integration state
@@ -73,6 +77,11 @@ SHALL state that the agent archive needs the review. A passed review MUST NOT be
 #### Scenario: Worktree changed after the integration PASS
 
 - **WHEN** the integration record is a PASS whose scoped worktree digest differs from the current worktree
+- **THEN** the row shows `AI integration review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request that names `integration-review`
+
+#### Scenario: Committed implementation changed after the integration PASS
+
+- **WHEN** the integration record is a PASS with a `reviewedHead` and a later commit changes a reviewed implementation path while the worktree is restored to the reviewed content
 - **THEN** the row shows `AI integration review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request that names `integration-review`
 
 #### Scenario: Integration findings or error

@@ -99,6 +99,7 @@ export function visibleReviews(
 ): ReviewEntry[] {
   return entries.filter((entry) => {
     if (dismissed.has(reviewSignature(entry))) return false
+    if (entry.state !== 'settled' && entry.state !== 'due' && entry.expired === true) return false
     if (entry.state !== 'settled') return true
     // A legacy unitless settled key migrates only when this run has one
     // settlement of that verdict; two phases of it are ambiguous and visible.

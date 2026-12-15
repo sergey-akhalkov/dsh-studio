@@ -655,7 +655,8 @@ describe('frozen intent guard and publisher integration', () => {
       config,
       callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(BOUND_ROOT))}.`,
       boundRoot: BOUND_ROOT,
-      now: T + 17 * MINUTE,
+      now: Date.now(),
+      runStart: T + 17 * MINUTE,
     }
     const claim = await executePerformanceWindow(
       { action: 'claim', runId: 'run-1', attempt: 'a1', leaseTtlMs: 60 * 60_000 },
@@ -1453,6 +1454,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
         },
       ],
@@ -1464,6 +1467,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
           remainder: {
             mechanism: 'queue scheduling wait',

@@ -1166,7 +1166,7 @@ describe('persistent issue sessions', () => {
       registryRoot: ROOT,
       schedule,
     })
-    expect(first.created.sort()).toEqual(['monitor', 'proposal'])
+    expect([...first.created].sort()).toEqual(['monitor', 'proposal'])
     expect(schedule.tasks.some((task) => task.id === issue.taskId)).toBe(true)
     expect((await readIssueBinding(checkout, 7))?.taskId).toBe(issue.taskId)
     const disabled = parseBacklogConfig(
@@ -1187,7 +1187,7 @@ describe('persistent issue sessions', () => {
       registryRoot: ROOT,
       schedule,
     })
-    expect(removed.removed.sort()).toEqual(['monitor', 'proposal'])
+    expect([...removed.removed].sort()).toEqual(['monitor', 'proposal'])
     expect(schedule.tasks.map((task) => task.id)).toEqual([issue.taskId])
     // Disabling registry jobs preserves the issue binding and session for recovery.
     expect(await readIssueBinding(checkout, 7)).toMatchObject({

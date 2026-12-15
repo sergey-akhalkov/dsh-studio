@@ -34,6 +34,7 @@ function observationOfPhase(record, query) {
         lossClass: record.lossClass ?? 'workflow-phase',
         mechanism: record.mechanism,
         source: 'workflows',
+        unit: 'ms',
         durations,
         ...(record.percentiles === undefined ? {} : { percentiles: record.percentiles }),
         ...(record.runId === undefined ? {} : { runId: record.runId }),
@@ -68,6 +69,7 @@ function observationOfMeasurement(record, source) {
     return {
         ...rest,
         source,
+        unit: record.unit ?? 'ms',
         lossClass: lossClass ?? source,
         durations,
         ...(effectiveCoverage === undefined ? {} : { coverage: effectiveCoverage }),
@@ -134,7 +136,7 @@ export function createPerformanceSources(apis) {
                 };
             };
             const diagnostics = [];
-            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref) => {
+            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref, unit) => {
                 const percentiles = toPercentiles(distribution, scale);
                 if (distribution.n === 0 || percentiles === undefined) {
                     diagnostics.push({
@@ -151,6 +153,7 @@ export function createPerformanceSources(apis) {
                     lossClass,
                     mechanism,
                     source: 'sessions',
+                    unit,
                     durations: [],
                     percentiles,
                     occurrences: distribution.n,
@@ -161,10 +164,10 @@ export function createPerformanceSources(apis) {
                 };
             };
             const observations = [
-                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes'),
-                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes'),
-                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode'),
-                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode'),
+                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes', 'ms'),
+                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes', 'ms'),
+                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode', 'tokens'),
+                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode', 'calls'),
             ].filter((observation) => observation !== undefined);
             return {
                 ok: true,

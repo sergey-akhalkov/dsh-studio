@@ -67,6 +67,14 @@ describe('session review mark', () => {
     expect(sameEntries([], [entry()])).toBe(false)
   })
 
+  it('ends the live mark for an expired entry and compares its expiry fields', () => {
+    const expired = entry({ expired: true, ageMs: 2000, expiryReason: 'no active executor' })
+    expect(openReviewEntries([expired])).toEqual([])
+    expect(markEntry([expired])).toBeUndefined()
+    expect(sameEntries([entry()], [expired])).toBe(false)
+    expect(sameEntries([expired], [{ ...expired }])).toBe(true)
+  })
+
   it('scopes a retained batch to its session, so a switch never shows the old count', () => {
     const state = { session: 'session-a', entries: [entry()] }
     expect(sessionEntries(state, 'session-a')).toEqual([entry()])

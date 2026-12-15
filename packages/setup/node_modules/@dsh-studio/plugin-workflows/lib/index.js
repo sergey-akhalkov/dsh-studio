@@ -25,11 +25,11 @@ import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
 import { evaluateIntegrationReadiness } from './integration-readiness.js';
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
-import { authorizeMerge, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, } from './merge-authorization.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
+import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { authorizeMerge, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, } from './merge-authorization.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
@@ -43,7 +43,7 @@ import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
-import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
+import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
@@ -261,6 +261,30 @@ function collapseDotSegments(text) {
 }
 /** A relative `archive` path token, with `.`/`..`/`changes` prefixes. */
 const RELATIVE_ARCHIVE = /(?:^|[\s;:=([])(?:\.{1,2}[\\/])*(?:changes[\\/])?archive(?:[\\/]|[<>)}\s;&|]|$)/u;
+/**
+ * A move whose readable source and destination are both already under
+ * `openspec/changes/archive/` cannot archive an active change.
+ */
+function archiveInternalRename(candidate) {
+    try {
+        if (/[;&|<>\r\n]/u.test(candidate))
+            return false;
+        const archivePaths = candidate.match(/openspec[\\/]+changes[\\/]+archive(?:[\\/]|$)/gu);
+        if (archivePaths === null || archivePaths.length < 2)
+            return false;
+        if (/openspec[\\/]+changes[\\/]+(?!archive(?:[\\/]|$))[^\\/\s;&|<>()]+/u.test(candidate)) {
+            return false;
+        }
+        if (/(?:^|[\s;&|<>()])openspec[\\/]+changes(?=$|[\s;&|<>()])/u.test(candidate))
+            return false;
+        if (RELATIVE_ARCHIVE.test(candidate))
+            return false;
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 /** A crude archive mention for a compound command the ordinary parser cannot read. */
 function rawArchiveAction(command) {
     // A backtick or backslash line continuation joins two physical lines.
@@ -284,9 +308,11 @@ function rawArchiveAction(command) {
         collapseDotSegments(spaced),
         collapseDotSegments(spacedPath),
     ].flatMap((value) => [value, value.replace(/[\\/]+/gu, '/')]);
-    const moveVerb = /\b(?:git\s+mv|mv|move-item)\b/u;
+    const moveVerb = /(?<![\w/\\-])(?:git\s+mv|mv|move-item)(?![\w/\\-])/u;
     if (moveVerb.test(merged) || moveVerb.test(spaced)) {
         for (const candidate of candidates) {
+            if (archiveInternalRename(candidate))
+                continue;
             if (/openspec[\\/]+changes[\\/]+archive(?:[\\/]|[<>)}\s;&|,]|$)/u.test(candidate)) {
                 return 'move';
             }
@@ -296,7 +322,7 @@ function rawArchiveAction(command) {
                 return 'move';
         }
     }
-    const invocation = /\bopenspec\b[\s\S]*\barchive\b/u;
+    const invocation = /(?<![\w/\\])openspec(?![\w/\\])[\s\S]*?(?<![\w/\\])archive(?![\w/\\])/u;
     if (invocation.test(merged) || invocation.test(spaced))
         return 'invocation';
     return undefined;
@@ -568,6 +594,7 @@ function sectionReviewOf(section, covered, recordId) {
     return {
         key: section.key,
         title: section.title,
+        headingOrdinal: section.headingOrdinal,
         recordId,
         covered: covered.map((task) => ({ id: task.id, number: task.number, text: task.text })),
         unchecked: section.unchecked.map((task) => ({
@@ -1349,7 +1376,9 @@ export function apply(ctx, config = {}, observers) {
             integrationStatus: async (workspace, change) => {
                 const readiness = await integrationReadinessOf(workspace, change);
                 const merge = await readMergeState(workspace, change).catch(() => undefined);
-                const state = merge?.ok === true && merge.state?.state !== 'review-required' ? 'ready' : 'review-required';
+                const state = merge?.ok === true && merge.state?.state !== 'review-required'
+                    ? 'ready'
+                    : 'review-required';
                 const conflictAt = merge?.ok === true && merge.state?.state === 'review-required'
                     ? merge.state.conflictAt
                     : undefined;
@@ -1365,6 +1394,10 @@ export function apply(ctx, config = {}, observers) {
                 const definitions = await definitionsFor(workspace);
                 return reviewStatusSectionVerdicts(workspace, change, sections, mergeSettledReviews(settledReviewsByWorkspace.get(workspace) ?? [], await durableReviewsFor(workspace, definitions)));
             },
+            assignmentStatus: async (workspace, request) => reviewStatusAssignmentStatus(workspace, request, {
+                runGit: defaultGit,
+                definitions: await definitionsFor(request.worktree ?? workspace),
+            }),
         };
         ctx.provide('workflowsReviewStatus', reviewStatusService);
     }
@@ -3262,7 +3295,7 @@ export function apply(ctx, config = {}, observers) {
                                     ...(suppressedStep.review?.phase === 'integration'
                                         ? {
                                             enforceConflict: true,
-                                            ...(await currentConflictAt(workspace, suppressedChange).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })),
+                                            ...(await currentConflictAt(workspace, suppressedChange).then((conflictAt) => (conflictAt === undefined ? {} : { conflictAt }))),
                                         }
                                         : {}),
                                 });
@@ -5236,7 +5269,9 @@ export function apply(ctx, config = {}, observers) {
     };
     const managedChangeNames = async (workspace) => {
         const names = new Set();
-        const active = await readdir(join(workspace, 'openspec', 'changes'), { withFileTypes: true }).catch(() => []);
+        const active = await readdir(join(workspace, 'openspec', 'changes'), {
+            withFileTypes: true,
+        }).catch(() => []);
         for (const entry of active) {
             if (entry.isDirectory() && CHANGE_NAME.test(entry.name))
                 names.add(entry.name);
@@ -6487,7 +6522,7 @@ export function apply(ctx, config = {}, observers) {
      * The live and settled review facts one workspace's feed and integration
      * readiness share: the same liveness projection and durable records.
      */
-    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup) => {
+    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup, options = {}) => {
         await loadDefinitions(workspace);
         const runs = new Map();
         for (const run of promptRunsByWorkspace.get(workspace) ?? [])
@@ -6511,6 +6546,8 @@ export function apply(ctx, config = {}, observers) {
             digestFor: (runId) => reviewScheduler.digestFor(runId),
             scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
             conflictAtFor: (runId) => reviewScheduler.conflictAtFor(runId),
+            now: journal.time(),
+            ...(options.includeExpired === true ? { includeExpired: true } : {}),
         });
         const live = await enrichLiveReviewDiagnostics(workspace, liveBase, definitions, authenticatedRun);
         const durable = await durableReviewsFor(workspace, definitions);
@@ -6552,7 +6589,7 @@ export function apply(ctx, config = {}, observers) {
             runGit: defaultGit,
         });
     };
-    async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup) {
+    async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup, options = {}) {
         await loadDefinitions(workspace);
         // The persisted rows are the exact pre-restart obligations; only a workspace
         // without them falls back to reconstructing from persisted involvement.
@@ -6622,7 +6659,7 @@ export function apply(ctx, config = {}, observers) {
                     reconciledRestored.add(key);
             }
         }
-        const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun);
+        const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun, options);
         // Only the due rows no run or verdict already covers: an explicit start
         // turns its unit into a live row instead of keeping both. The read stays
         // pure; the obligation ends when its settlement is recorded.
@@ -9302,7 +9339,9 @@ export function apply(ctx, config = {}, observers) {
                     !relWorkdir.startsWith('../') &&
                     !relWorkdir.startsWith('..\\'));
             const managed = await managedMergeDecision(workspace, command);
-            if (managed.kind === 'ignore' || managed.kind === 'lane-assembly' || managed.kind === 'deny') {
+            if (managed.kind === 'ignore' ||
+                managed.kind === 'lane-assembly' ||
+                managed.kind === 'deny') {
                 return await next();
             }
             if (!inside) {
@@ -9944,6 +9983,41 @@ export function apply(ctx, config = {}, observers) {
                         return undefined;
                     }
                 };
+                /** One answer batch parsed the way the goal host hashes it. */
+                const answerDigestOfText = (text) => {
+                    try {
+                        const value = JSON.parse(text);
+                        if (!isRecord(value) || !Array.isArray(value.answers)) {
+                            return undefined;
+                        }
+                        const answers = [];
+                        for (const raw of value.answers) {
+                            if (!isRecord(raw) || typeof raw.id !== 'string')
+                                return undefined;
+                            const selected = Array.isArray(raw.selected)
+                                ? raw.selected.filter((entry) => typeof entry === 'string')
+                                : [];
+                            answers.push({
+                                id: raw.id,
+                                selected,
+                                custom: typeof raw.custom === 'string' ? raw.custom : '',
+                            });
+                        }
+                        return createHash('sha256')
+                            .update(JSON.stringify([...answers]
+                            .map((answer) => ({
+                            id: answer.id,
+                            selected: [...answer.selected],
+                            custom: answer.custom,
+                        }))
+                            .sort((left, right) => left.id.localeCompare(right.id))))
+                            .digest('hex')
+                            .slice(0, 32);
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
                 /** The question ids one sent `ask_user_question` arguments value names. */
                 const askedIdsOf = (raw) => {
                     try {
@@ -9988,10 +10062,15 @@ export function apply(ctx, config = {}, observers) {
                                 const raw = typeof event.data.arguments === 'string'
                                     ? JSON.parse(event.data.arguments)
                                     : event.data.arguments;
-                                if (isRecord(raw) && isRecord(raw.bottleneck)) {
-                                    const action = typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined;
-                                    const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined;
+                                if (isRecord(raw)) {
                                     const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined;
+                                    const bottleneck = isRecord(raw.bottleneck) ? raw.bottleneck : undefined;
+                                    const action = bottleneck !== undefined && typeof bottleneck.action === 'string'
+                                        ? bottleneck.action
+                                        : undefined;
+                                    const id = bottleneck !== undefined && typeof bottleneck.id === 'string'
+                                        ? bottleneck.id
+                                        : undefined;
                                     if (action !== undefined || id !== undefined || outcome === 'done') {
                                         checkpointPlanCalls.set(callId, {
                                             ...(action === undefined ? {} : { action }),
@@ -10037,21 +10116,24 @@ export function apply(ctx, config = {}, observers) {
                             continue;
                         if (event.data?.message?.isError === true || !askCalls.has(callId))
                             continue;
-                        const answered = answerIdsOf(textOf(event.data?.message?.content));
+                        const contentText = textOf(event.data?.message?.content);
+                        const answered = answerIdsOf(contentText);
                         if (answered !== undefined) {
                             pendingAskCalls.delete(callId);
+                            const answerDigest = answerDigestOfText(contentText);
                             replies.push({
                                 askCallId: callId,
                                 order: index,
-                                ...(typeof event.seq === 'number'
-                                    ? { seq: event.seq }
-                                    : {}),
+                                seq: typeof event.seq === 'number'
+                                    ? event.seq
+                                    : index,
                                 questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                                answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
+                                answeredIds: selectedIdsOf(contentText) ?? [],
+                                ...(answerDigest === undefined ? {} : { answerDigest }),
                                 turn,
                             });
                         }
-                        else if (/pending/iu.test(textOf(event.data?.message?.content))) {
+                        else if (/pending/iu.test(contentText)) {
                             pendingAskCalls.add(callId);
                         }
                         continue;
@@ -10072,20 +10154,17 @@ export function apply(ctx, config = {}, observers) {
                     pendingAskCalls.delete(source.callId);
                     // The reply carries its own answer batch: its question ids prove
                     // which questions it actually answered.
+                    const replyText = typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content);
+                    const replyDigest = answerDigestOfText(replyText);
                     replies.push({
                         askCallId: source.callId,
                         order: index,
-                        ...(typeof event.seq === 'number'
-                            ? { seq: event.seq }
-                            : {}),
-                        questionIds: askQuestionIdsByCall.get(source.callId) ??
-                            answerIdsOf(typeof event.data?.text === 'string'
-                                ? event.data.text
-                                : textOf(event.data?.content)) ??
-                            [],
-                        answeredIds: selectedIdsOf(typeof event.data?.text === 'string'
-                            ? event.data.text
-                            : textOf(event.data?.content)) ?? [],
+                        seq: typeof event.seq === 'number'
+                            ? event.seq
+                            : index,
+                        questionIds: askQuestionIdsByCall.get(source.callId) ?? answerIdsOf(replyText) ?? [],
+                        answeredIds: selectedIdsOf(replyText) ?? [],
+                        ...(replyDigest === undefined ? {} : { answerDigest: replyDigest }),
                         turn,
                     });
                 }
@@ -10112,28 +10191,32 @@ export function apply(ctx, config = {}, observers) {
                             record.digest === expected.digest &&
                             checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
-                            const keys = new Set();
-                            const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
-                            // A keyed record matches only its full ask+question pair; the
-                            // display ids are clipped and redacted and can collide.
-                            const keyed = Array.isArray(record.decisionKeys);
-                            for (const [position, entry] of record.decisions.entries()) {
-                                if (!isRecord(entry) || entry.kind !== 'answered')
-                                    continue;
-                                if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
-                                    continue;
-                                if (keyed) {
+                            const answers = new Map();
+                            if (Array.isArray(record.decisionKeys)) {
+                                const decisionKeys = record.decisionKeys;
+                                for (const [position, entry] of record.decisions.entries()) {
+                                    if (!isRecord(entry) || entry.kind !== 'answered')
+                                        continue;
+                                    if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') {
+                                        continue;
+                                    }
                                     const key = decisionKeys[position];
                                     if (isRecord(key) &&
                                         typeof key.id === 'string' &&
-                                        typeof key.askCallId === 'string') {
-                                        keys.add(`${key.askCallId}\u0000${key.id}`);
+                                        typeof key.askCallId === 'string' &&
+                                        typeof key.answerSeq === 'number' &&
+                                        Number.isSafeInteger(key.answerSeq) &&
+                                        typeof key.answerDigest === 'string' &&
+                                        /^[a-f0-9]{32}$/u.test(key.answerDigest)) {
+                                        answers.set(`${key.askCallId}\u0000${key.id}`, {
+                                            answerSeq: key.answerSeq,
+                                            answerDigest: key.answerDigest,
+                                        });
                                     }
-                                    continue;
                                 }
-                                keys.add(`${entry.askCallId}\u0000${entry.id}`);
                             }
-                            saved = { keys, order: expected.order };
+                            if (answers.size > 0)
+                                saved = { answers, order: expected.order };
                         }
                     }
                     catch {
@@ -10206,14 +10289,22 @@ export function apply(ctx, config = {}, observers) {
                     })) {
                         return true;
                     }
+                    if (reply.answerDigest === undefined)
+                        return false;
+                    const answerSeq = reply.seq;
+                    const answerDigest = reply.answerDigest;
                     for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
                         const saved = savedAnswerKeys(turn);
                         // An earlier checkpoint cannot settle a later answer event.
                         if (saved === undefined || saved.order <= reply.order)
                             continue;
                         const calls = linkedCalls(reply.askCallId);
-                        if (reply.questionIds.every((id) => calls.some((call) => saved.keys.has(`${call}\u0000${id}`) ||
-                            saved.keys.has(`${identity(call)}\u0000${identity(id)}`)))) {
+                        if (reply.questionIds.every((id) => calls.some((call) => {
+                            const pair = saved.answers.get(`${identity(call)}\u0000${identity(id)}`);
+                            return (pair !== undefined &&
+                                pair.answerSeq === answerSeq &&
+                                pair.answerDigest === answerDigest);
+                        }))) {
                             return true;
                         }
                     }
@@ -12342,7 +12433,9 @@ export function apply(ctx, config = {}, observers) {
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
         readAuthenticatedRun: authenticatedRunLookup,
-        reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup),
+        reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
+            includeExpired: true,
+        }),
         cancelReviewFor: async (workspace, session, runId) => {
             const feed = await liveReviewsIn(workspace, [session]);
             if (!feed.live.some((entry) => entry.runId === runId && entry.session === session))

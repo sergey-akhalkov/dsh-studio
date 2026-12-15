@@ -75,8 +75,12 @@ replays the same frozen intent and stored body/labels from private state without
 `rejected`, keeps the selection/reason, and advances the cursor so the next window proceeds. `recover`
 applies only to missed periods on the active grid when no claimed or pending window exists; completed
 windows before a changed `DTSTART` remain valid history. The performance job accepts `FREQ=DAILY` with
-optional positive `INTERVAL` from `DTSTART`; unsupported RRULE parameters are refused before schedule
-sync. The required label is the exact lower-case `performance-optimization`: preflight rejects case
+optional positive `INTERVAL` from a UTC `DTSTART:...Z`; one shared parser refuses non-UTC DTSTART,
+duplicate/unsupported RRULE parameters before registry copy or schedule sync and keeps the old config.
+A live attempt is owned by its claiming session even when two sessions share a run id; expired leases
+hand off while retaining every research session. Reconciliation checks body-text criteria, full
+coverage before any partial remainder regardless of order, and treats a noncanonical app-authored
+equivalent issue as private coverage rather than a comment target. The required label is the exact lower-case `performance-optimization`: preflight rejects case
 variants with a rename, refuses case-insensitive conflicts with `labels.approval`, `labels.explore`,
 `labels.propose`, or `labels.apply`, and the publisher refuses drafts carrying owner labels before any
 token call. To stop safely, disable the job and run `sync`: its task is removed while existing issues,

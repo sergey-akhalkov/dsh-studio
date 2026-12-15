@@ -19,6 +19,12 @@ Run from the lane worktree at `HEAD` with the default Vitest pool:
 - `pnpm typecheck` — exit 0.
 - `pnpm exec biome check --write` on touched TypeScript/test files — exit 0, only pre-existing warnings/suggested unsafe fixes.
 
+After the post-CLI overlap optimization: `pnpm exec vitest run packages/plugin-openspec/test`
+— 9 files, **427 tests passed**, exit 0; `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit`
+— exit 0. Workspace-wide `pnpm typecheck` currently reports inherited errors in merged files
+`packages/plugin-backlog/test/schedule.test.ts` and `packages/plugin-notifications/src/client/engine.ts`,
+outside this lane.
+
 No `pnpm check`, `pnpm validate`, `pnpm build` or `pnpm gen` ran in this lane; the generated
 `lib/**` and `packages/setup/**` still need the integration tail (3.7).
 
@@ -228,9 +234,44 @@ The dominant cost is the required cold Windows CLI process startup, and the fres
 Host simultaneously runs unrelated setup background commands (`gh api`, `glab`,
 git worktree checks) that add CPU contention (machine load observed at 42–84% from
 other sessions/antivirus during profiling). A small safe Host overlap of review
-summaries with file enrichment would only address part of the ~100–170 ms post-CLI
-slice and cannot reliably remove the multi-second CLI tail while preserving the
-required one `list --json` read before paint and empty cold snapshots. Options are
-a clean quiet-machine re-measurement of the same fixed harness, an owner-accepted
-exception for the documented cold p95, or an explicit scope change (prewarm/cache
-or non-CLI membership); 2.8 remains open.
+summaries with file enrichment was implemented (below) and saves at most part of
+the ~100–170 ms post-CLI slice; it cannot remove the multi-second CLI tail while
+preserving the required one `list --json` read before paint and empty cold snapshots.
+Options are a clean quiet-machine re-measurement of the same fixed harness, an
+owner-accepted exception for the documented cold p95, or an explicit scope change
+(prewarm/cache or non-CLI membership); 2.8 remains open.
+
+### Post-CLI overlap optimization (review summaries + file enrichment)
+
+`active=1` and `row=<name>` now start `workflowsReviewStatus.summaries` as soon as the
+shared active CLI rows settle, concurrently with `enrichActiveChanges`; the existing
+review-fact attachment still runs after both settle, missing summaries still leave
+rows usable with `reviewAvailable: true`, and the route payload/contract is unchanged.
+Two route tests were added first and failed on the previous code with
+`AssertionError: expected [] to deeply equal [ [ 'add-auth' ] ]`:
+`starts active-row review summaries alongside row file enrichment` and
+`starts a saved row’s review summary alongside its file enrichment`. Both pass after
+the change (427 tests total).
+
+Controlled route benchmark before/after on the same 5-active-change workload fixture,
+real file enrichment, real list JSON, mocked spawn and a stub review summary delay
+(alternating baseline/optimized; baseline is built `lib/index.js`, optimized is the
+compiled `opt-lib/index.js`):
+
+| Summary delay | Baseline median | Optimized median | Saved median |
+| ---: | ---: | ---: | ---: |
+| 0 ms (30 pairs) | 21.45 ms | 21.16 ms | 0.29 ms |
+| 25 ms (30 pairs) | 56.02 ms | 45.37 ms | 10.65 ms |
+| 100 ms (15 pairs) | 151.10 ms | 132.07 ms | 19.03 ms |
+| 250 ms (15 pairs) | 277.02 ms | 271.63 ms | 5.39 ms (noisy under 97–100% machine load) |
+
+The overlap saves roughly the file-enrichment duration only when review summaries
+take longer than that slice (observed ~10–19 ms; the delay-250 run was noisy under
+external load). A real-Host smoke on the optimized build succeeded: one fresh
+Host/page sample showed 2,451.2 ms to visible rows (CLI spawn 2,161.7 ms, post-CLI
+219.2 ms). A clean post-optimization n=30 cold rerun was not usable while external
+sessions held machine load at 97–100% (observed rows 5.6–11.6 s); its partial A/B
+data is intentionally not treated as acceptance evidence. The earlier clean n=30
+cold result remains **p95 3,934.7 ms, miss**; this safe micro-optimization cannot
+close the 434.7 ms gap, and 2.8 stays unticked pending quiet re-measurement or owner
+exception/scope decision.

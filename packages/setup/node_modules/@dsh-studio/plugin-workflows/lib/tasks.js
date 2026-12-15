@@ -267,10 +267,11 @@ export function sectionRecordId(key) {
 export function sectionSelector(key) {
     return `id:${sectionRecordId(key)}`;
 }
-function sectionOf(title, tasks) {
+function sectionOf(title, tasks, headingOrdinal) {
     return {
         key: sectionKeyOf(title),
         title,
+        headingOrdinal,
         tasks,
         covered: tasks.filter((task) => task.checked),
         unchecked: tasks.filter((task) => !task.checked),
@@ -305,8 +306,8 @@ export function taskSections(markdown) {
         else
             current.tasks.push(entry);
     }
-    const built = sections.map((section) => sectionOf(section.title, section.tasks));
-    return untitled.length === 0 ? built : [sectionOf('', untitled), ...built];
+    const built = sections.map((section, index) => sectionOf(section.title, section.tasks, index + 1));
+    return untitled.length === 0 ? built : [sectionOf('', untitled, 0), ...built];
 }
 /** One-line description of a section's selectors, for a rejection message. */
 function sectionLabel(section) {

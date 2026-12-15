@@ -536,6 +536,8 @@ export function portableApprovalPath(change: string, taskId: string): string {
 export interface SectionReview {
   readonly key: string
   readonly title: string
+  /** Level-2 heading ordinal in tasks.md; 0 for the untitled leading group. */
+  readonly headingOrdinal?: number
   /** The stable 16-hex id the step's record evidence names in place of a task id. */
   readonly recordId: string
   readonly covered: ReadonlyArray<{
@@ -584,6 +586,21 @@ export interface ReviewRecord {
   readonly section?: string
   readonly sectionTitle?: string
   readonly taskIds?: readonly string[]
+  /** The complete frozen checked task set reviewed in the section snapshot. */
+  readonly reviewedTasks?: readonly {
+    readonly id: string
+    readonly number: string
+    readonly text: string
+  }[]
+  /** Unchecked section tasks deliberately excluded from this review. */
+  readonly uncheckedTaskIds?: readonly string[]
+  /** Heading ordinal of the resolved section when this is a section review. */
+  readonly headingOrdinal?: number
+  /** Workspace and reviewed worktree the attempt ran against. */
+  readonly workspace?: string
+  readonly reviewedWorktree?: string
+  /** The reviewed revision or frozen content tree identity. */
+  readonly reviewedRevision?: string
   readonly digest: string
   /** The scoped digest of the change's owned surface; digest stays the full binding. */
   readonly scopeDigest?: string
@@ -1781,7 +1798,19 @@ function baseRecord(
           section: section.key,
           sectionTitle: section.title,
           taskIds: section.covered.map((task) => task.id),
+          reviewedTasks: section.covered.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+          })),
+          uncheckedTaskIds: section.unchecked.map((task) => task.id),
+          ...(section.headingOrdinal === undefined
+            ? {}
+            : { headingOrdinal: section.headingOrdinal }),
         }),
+    workspace: input.context.workspace,
+    reviewedWorktree: input.prepared.reviewCwd ?? input.prepared.liveCwd ?? input.context.workspace,
+    reviewedRevision: input.prepared.tree ?? input.prepared.specDigest,
     digest: preparedReviewDigest(input.prepared, input.step),
     ...(input.prepared.scopeDigest === undefined
       ? {}
