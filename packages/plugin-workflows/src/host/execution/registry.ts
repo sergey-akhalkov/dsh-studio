@@ -543,6 +543,46 @@ async function lockIsAbandoned(lock: string): Promise<boolean> {
   }
 }
 
+async function lockToken(lock: string): Promise<string | undefined> {
+  try {
+    const raw: unknown = JSON.parse(await readFile(join(lock, LOCK_OWNER), 'utf8'))
+    if (!isRecord(raw) || typeof raw.token !== 'string') return undefined
+    return raw.token
+  } catch {
+    return undefined
+  }
+}
+
+async function claimIsAbandoned(claim: string): Promise<boolean> {
+  const pid = await ownerPid(claim)
+  if (pid !== undefined) {
+    if (pid === process.pid) return false
+    try {
+      process.kill(pid, 0)
+      return false
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ESRCH'
+    }
+  }
+  try {
+    const info = await stat(claim)
+    return Date.now() - info.mtimeMs > LOCK_STALE_MS
+  } catch {
+    return false
+  }
+}
+
+async function releaseClaim(claim: string, token: string): Promise<void> {
+  if ((await lockToken(claim)) !== token) return
+  const released = `${claim}.released.${token}`
+  try {
+    await rename(claim, released)
+    await rm(released, { recursive: true, force: true })
+  } catch {
+    // A successor already replaced the claim; it releases its own.
+  }
+}
+
 async function acquireLock(
   lock: string,
   options: ExecutionRegistryOptions,
@@ -607,13 +647,65 @@ async function acquireLock(
         )
       }
       if (await lockIsAbandoned(lock)) {
-        const dead = `${lock}.dead.${token}`
+        // Reclaiming a dead lock is itself serialized by an exclusive claim,
+        // and the owner is rechecked under that claim: two sessions that saw
+        // the dead lock must not let the second remove the first's new lock.
+        const claim = `${lock}.reclaim`
+        const stagedClaim = `${claim}.${token}.tmp`
+        let held = false
         try {
-          await rename(lock, dead)
-          await rm(dead, { recursive: true, force: true })
-          continue
+          await mkdir(stagedClaim)
+          await open(join(stagedClaim, LOCK_OWNER), 'wx', 0o600).then(async (handle) => {
+            try {
+              await handle.writeFile(
+                JSON.stringify({ token, pid: process.pid, at: Date.now() }),
+                'utf8',
+              )
+            } finally {
+              await handle.close()
+            }
+          })
+          await rename(stagedClaim, claim)
+          held = true
         } catch {
-          // Another process reclaimed it or published a fresh owner.
+          await rm(stagedClaim, { recursive: true, force: true }).catch(() => undefined)
+          if (await claimIsAbandoned(claim)) {
+            const observed = await lockToken(claim)
+            const staleClaim = `${claim}.stale.${token}.${randomUUID()}`
+            try {
+              await rename(claim, staleClaim)
+              const moved = await lockToken(staleClaim)
+              if (moved !== observed) {
+                await rename(staleClaim, claim).catch(() => undefined)
+              } else {
+                await rm(staleClaim, { recursive: true, force: true })
+              }
+            } catch {
+              // A sibling reclaimer already handled or replaced the claim.
+            }
+          }
+        }
+        if (held) {
+          try {
+            if (await lockIsAbandoned(lock)) {
+              const observed = await lockToken(lock)
+              const dead = `${lock}.dead.${token}.${randomUUID()}`
+              try {
+                await rename(lock, dead)
+                const moved = await lockToken(dead)
+                if (moved !== observed) {
+                  await rename(dead, lock).catch(() => undefined)
+                } else {
+                  await rm(dead, { recursive: true, force: true })
+                }
+              } catch {
+                // The lock changed under the claim; the next attempt rechecks.
+              }
+            }
+          } finally {
+            await releaseClaim(claim, token)
+          }
+          continue
         }
       }
       if (Date.now() >= deadline) {
@@ -684,7 +776,7 @@ function parseStateEnvelope(
   auth: HostAuth,
 ):
   | { readonly ok: true; readonly envelope: StoredStateEnvelope }
-  | { readonly ok: false; readonly reason: string } {
+  | { readonly ok: false; readonly reason: string; readonly unauthenticated?: boolean } {
   if (!isRecord(raw)) return { ok: false, reason: 'the state record is not an object' }
   const { signature, ...rest } = raw
   if (
@@ -693,7 +785,13 @@ function parseStateEnvelope(
     raw.repositoryId !== repositoryId ||
     typeof signature !== 'string'
   ) {
-    return { ok: false, reason: 'the state record is unsigned or belongs to another repository' }
+    return {
+      ok: false,
+      reason: 'the state record is unsigned or belongs to another repository',
+      ...(raw.repositoryId !== repositoryId || typeof signature !== 'string'
+        ? { unauthenticated: true }
+        : {}),
+    }
   }
   const payload = {
     v: raw.v,
@@ -703,7 +801,7 @@ function parseStateEnvelope(
     recovery: raw.recovery,
   }
   if (!auth.verify(STATE_DOMAIN, payload, signature)) {
-    return { ok: false, reason: 'the state record failed authentication' }
+    return { ok: false, reason: 'the state record failed authentication', unauthenticated: true }
   }
   if (
     !isRecord(raw.recovery) ||
@@ -745,16 +843,21 @@ function parseStopsEnvelope(
   auth: HostAuth,
 ):
   | { readonly ok: true; readonly envelope: StoredStopsEnvelope }
-  | { readonly ok: false; readonly reason: string } {
+  | { readonly ok: false; readonly reason: string; readonly unauthenticated?: boolean } {
   if (!isRecord(raw)) return { ok: false, reason: 'the stop ledger is not an object' }
   const { signature, ...rest } = raw
   if (
-    raw.v !== 1 ||
+    typeof raw.repositoryId !== 'string' ||
     raw.repositoryId !== repositoryId ||
-    typeof signature !== 'string' ||
-    !isNonNegativeInteger(raw.generation) ||
-    !isValidStopMap(raw.stopped)
+    typeof signature !== 'string'
   ) {
+    return {
+      ok: false,
+      reason: 'the durable stop ledger is malformed',
+      unauthenticated: true,
+    }
+  }
+  if (raw.v !== 1 || !isNonNegativeInteger(raw.generation) || !isValidStopMap(raw.stopped)) {
     return { ok: false, reason: 'the durable stop ledger is malformed' }
   }
   const payload = {
@@ -764,7 +867,11 @@ function parseStopsEnvelope(
     stopped: raw.stopped,
   }
   if (!auth.verify(STOPS_DOMAIN, payload, signature)) {
-    return { ok: false, reason: 'the durable stop ledger failed authentication' }
+    return {
+      ok: false,
+      reason: 'the durable stop ledger failed authentication',
+      unauthenticated: true,
+    }
   }
   void rest
   return {
@@ -837,6 +944,9 @@ interface LockedInspection {
   readonly primaryIssue?: string
   readonly ledgerIssue?: string
   readonly backupIssue?: string
+  readonly stateVerified: boolean
+  readonly stopsVerified: boolean
+  readonly authFailure: boolean
 }
 
 async function inspectLocked(
@@ -850,10 +960,14 @@ async function inspectLocked(
 
   let primary: StoredStateEnvelope | undefined
   let primaryIssue: string | undefined
+  let authFailure = false
   if (primaryRead.kind === 'ok') {
     const parsed = parseStateEnvelope(primaryRead.value, paths.repositoryId, options.auth)
     if (parsed.ok) primary = parsed.envelope
-    else primaryIssue = parsed.reason
+    else {
+      primaryIssue = parsed.reason
+      if (parsed.unauthenticated === true) authFailure = true
+    }
   } else if (primaryRead.kind === 'missing') {
     primaryIssue = 'the state file is missing'
   } else {
@@ -865,7 +979,10 @@ async function inspectLocked(
   if (backupRead.kind === 'ok') {
     const parsed = parseStateEnvelope(backupRead.value, paths.repositoryId, options.auth)
     if (parsed.ok) backup = parsed.envelope
-    else backupIssue = parsed.reason
+    else {
+      backupIssue = parsed.reason
+      if (parsed.unauthenticated === true) authFailure = true
+    }
   } else if (backupRead.kind === 'invalid') {
     backupIssue = backupRead.reason
   }
@@ -875,7 +992,10 @@ async function inspectLocked(
   if (ledgerRead.kind === 'ok') {
     const parsed = parseStopsEnvelope(ledgerRead.value, paths.repositoryId, options.auth)
     if (parsed.ok) ledger = parsed.envelope
-    else ledgerIssue = parsed.reason
+    else {
+      ledgerIssue = parsed.reason
+      if (parsed.unauthenticated === true) authFailure = true
+    }
   } else if (ledgerRead.kind === 'invalid') {
     ledgerIssue = ledgerRead.reason
   }
@@ -955,6 +1075,9 @@ async function inspectLocked(
     ...(primaryIssue === undefined ? {} : { primaryIssue }),
     ...(ledgerIssue === undefined ? {} : { ledgerIssue }),
     ...(backupIssue === undefined ? {} : { backupIssue }),
+    stateVerified: primary !== undefined || backup !== undefined,
+    stopsVerified: ledger !== undefined || ledgerRead.kind === 'missing',
+    authFailure,
   }
 }
 
@@ -1089,6 +1212,39 @@ function sameReservationIdentity(
   )
 }
 
+function writeOwnershipConflict(
+  candidate: {
+    readonly laneId: string
+    readonly worktree?: string
+    readonly branch?: string
+    readonly paths: readonly string[]
+  },
+  other: ExecutionReservation,
+): string | undefined {
+  if (other.mode !== 'write' || !holdsOwnership(other)) return undefined
+  if (other.laneId === candidate.laneId) {
+    return `lane "${candidate.laneId}" is already owned by execution "${other.executionId}"`
+  }
+  if (
+    candidate.worktree !== undefined &&
+    other.worktree !== undefined &&
+    foldPath(candidate.worktree) === foldPath(other.worktree)
+  ) {
+    return `the worktree root is already owned by lane "${other.laneId}"`
+  }
+  if (candidate.branch !== undefined && other.branch === candidate.branch) {
+    return `the branch is already owned by lane "${other.laneId}"`
+  }
+  for (const path of candidate.paths) {
+    for (const owned of other.paths) {
+      if (executionPathsOverlap(path, owned)) {
+        return `path "${path}" overlaps lane "${other.laneId}" ownership of "${owned}"`
+      }
+    }
+  }
+  return undefined
+}
+
 export interface ReserveExecutionLaneInput {
   readonly executionId: string
   readonly laneId: string
@@ -1173,6 +1329,18 @@ export async function reserveExecutionLane(
         document: doc,
       }
     }
+    if (
+      execution !== undefined &&
+      (input.scopeRevision !== execution.scopeRevision || input.generation !== execution.generation)
+    ) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        reason:
+          'the reservation scope revision or generation is stale for the registered execution',
+        document: doc,
+      }
+    }
     const existing = doc.reservations.find(
       (entry) =>
         entry.executionId === input.executionId &&
@@ -1209,49 +1377,17 @@ export async function reserveExecutionLane(
       for (const other of doc.reservations) {
         if (other.mode !== 'write' || !holdsOwnership(other)) continue
         if (other.executionId === input.executionId && other.laneId === input.laneId) continue
-        if (other.laneId === input.laneId) {
-          return {
-            ok: false,
-            code: 'CONFLICT',
-            reason: `lane "${input.laneId}" is already owned by execution "${other.executionId}"`,
-            document: doc,
-          }
-        }
-        if (
-          input.worktree !== undefined &&
-          other.worktree !== undefined &&
-          foldPath(input.worktree) === foldPath(other.worktree)
-        ) {
-          return {
-            ok: false,
-            code: 'CONFLICT',
-            reason: `the worktree root is already owned by lane "${other.laneId}"`,
-            document: doc,
-          }
-        }
-        if (
-          input.branch !== undefined &&
-          other.branch !== undefined &&
-          input.branch === other.branch
-        ) {
-          return {
-            ok: false,
-            code: 'CONFLICT',
-            reason: `the branch is already owned by lane "${other.laneId}"`,
-            document: doc,
-          }
-        }
-        for (const path of normalized.paths) {
-          for (const owned of other.paths) {
-            if (executionPathsOverlap(path, owned)) {
-              return {
-                ok: false,
-                code: 'CONFLICT',
-                reason: `path "${path}" overlaps lane "${other.laneId}" ownership of "${owned}"`,
-                document: doc,
-              }
-            }
-          }
+        const conflict = writeOwnershipConflict(
+          {
+            laneId: input.laneId,
+            ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+            ...(input.branch === undefined ? {} : { branch: input.branch }),
+            paths: normalized.paths,
+          },
+          other,
+        )
+        if (conflict !== undefined) {
+          return { ok: false, code: 'CONFLICT', reason: conflict, document: doc }
         }
       }
     }
@@ -1331,6 +1467,21 @@ export async function transitionExecutionReservation(
         ok: false,
         code: 'CONFLICT',
         reason: 'the reservation fingerprint does not match',
+        document: doc,
+      }
+    }
+    const execution = doc.state.executions[reservation.executionId]
+    if (
+      (input.state === 'reserved' || input.state === 'active') &&
+      execution !== undefined &&
+      (reservation.scopeRevision !== execution.scopeRevision ||
+        reservation.generation !== execution.generation)
+    ) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        reason:
+          'the reservation scope revision or generation is stale for the registered execution',
         document: doc,
       }
     }
@@ -1415,6 +1566,8 @@ export interface SplitExecutionReservationInput {
   readonly expectedFingerprint?: string
   /** Required when the broad reservation is active: runtime release was verified first. */
   readonly relinquishmentVerified?: boolean
+  /** Required deliverables from the confirmed handoff plan, when the parent lane carries no descriptor. */
+  readonly requiredDeliverables?: readonly string[]
   readonly children: readonly SplitReservationChild[]
 }
 
@@ -1489,6 +1642,80 @@ export async function splitExecutionReservation(
     if (!parentPaths.ok) {
       return { ok: false, code: 'INVALID', reason: parentPaths.reason, document: doc }
     }
+    const parentExecution = doc.state.executions[parent.executionId]
+    if (
+      parentExecution !== undefined &&
+      (parent.scopeRevision !== parentExecution.scopeRevision ||
+        parent.generation !== parentExecution.generation)
+    ) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        reason: 'the broad reservation scope revision or generation is stale',
+        document: doc,
+      }
+    }
+    const parentLane =
+      parentExecution?.lanes.find((lane) => lane.id === parent.laneId) ??
+      doc.state.lanes[parent.laneId] ??
+      Object.values(doc.state.lanes).find(
+        (lane) => lane.executionId === parent.executionId && lane.id === parent.laneId,
+      )
+    const parentDescriptor = parentLane?.child ?? parent.child
+    const parentPlanKey =
+      parentLane?.kind === 'plan'
+        ? parentLane.id
+        : (parentDescriptor?.parentPlanKey ?? parent.laneId)
+    const parentTasks: readonly string[] | undefined =
+      parentLane !== undefined
+        ? parentLane.taskCoverage
+        : (parentDescriptor?.taskIds ?? parent.child?.taskIds)
+    if (parentTasks === undefined) {
+      return {
+        ok: false,
+        code: 'INVALID',
+        reason: 'the parent lane task scope cannot be verified for transfer',
+        document: doc,
+      }
+    }
+    const parentTaskSet = new Set(parentTasks)
+    let requiredDeliverables: readonly string[] | undefined
+    const descriptorDeliverables = parentDescriptor?.deliverableSubsets
+    if (descriptorDeliverables !== undefined && descriptorDeliverables.length > 0) {
+      requiredDeliverables = descriptorDeliverables
+    }
+    if (input.requiredDeliverables !== undefined) {
+      const requestedDeliverables = input.requiredDeliverables
+      if (
+        !hasStringArray(requestedDeliverables) ||
+        requestedDeliverables.some((item) => item === '') ||
+        new Set(requestedDeliverables).size !== requestedDeliverables.length
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: 'the required deliverables plan is malformed',
+          document: doc,
+        }
+      }
+      const plannedDeliverables = [...(requiredDeliverables ?? [])].sort()
+      const requestedSorted = [...requestedDeliverables].sort()
+      if (
+        requiredDeliverables !== undefined &&
+        (plannedDeliverables.length !== requestedSorted.length ||
+          !plannedDeliverables.every((item, index) => item === requestedSorted[index]))
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: 'the required deliverables do not match the parent handoff plan',
+          document: doc,
+        }
+      }
+      requiredDeliverables = requestedDeliverables
+    }
+    const requiredDeliverableSet =
+      requiredDeliverables === undefined ? undefined : new Set(requiredDeliverables)
     const planned: Array<{
       readonly laneId: string
       readonly fingerprint: string
@@ -1557,10 +1784,7 @@ export async function splitExecutionReservation(
       if (
         doc.reservations.some(
           (existing) =>
-            existing.id !== parent.id &&
-            existing.executionId === parent.executionId &&
-            existing.laneId === laneId &&
-            holdsOwnership(existing),
+            existing.id !== parent.id && existing.laneId === laneId && holdsOwnership(existing),
         )
       ) {
         return {
@@ -1581,6 +1805,57 @@ export async function splitExecutionReservation(
       const normalized = canonicalExecutionPaths(child.paths)
       if (!normalized.ok) {
         return { ok: false, code: 'INVALID', reason: normalized.reason, document: doc }
+      }
+      if (
+        child.taskIds.some((task) => task === '') ||
+        child.deliverableSubsets.some((deliverable) => deliverable === '') ||
+        new Set(child.taskIds).size !== child.taskIds.length ||
+        new Set(child.deliverableSubsets).size !== child.deliverableSubsets.length
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: `child "${child.childId}" has malformed task or deliverable coverage`,
+          document: doc,
+        }
+      }
+      if (child.parentPlanKey !== parentPlanKey) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: `child "${child.childId}" does not belong to parent plan "${parentPlanKey}"`,
+          document: doc,
+        }
+      }
+      if (child.taskIds.length === 0 && child.deliverableSubsets.length === 0) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: `child "${child.childId}" covers no task or deliverable subset`,
+          document: doc,
+        }
+      }
+      for (const taskId of child.taskIds) {
+        if (!parentTaskSet.has(taskId)) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            reason: `child task "${taskId}" is outside the parent task scope`,
+            document: doc,
+          }
+        }
+      }
+      if (requiredDeliverableSet !== undefined) {
+        for (const deliverable of child.deliverableSubsets) {
+          if (!requiredDeliverableSet.has(deliverable)) {
+            return {
+              ok: false,
+              code: 'INVALID',
+              reason: `child deliverable "${deliverable}" is outside the required parent outcomes`,
+              document: doc,
+            }
+          }
+        }
       }
       if (parent.mode === 'read' && child.mode === 'write') {
         return {
@@ -1619,43 +1894,59 @@ export async function splitExecutionReservation(
             }
           }
         }
+        for (const deliverable of child.deliverableSubsets) {
+          if (prior.child.deliverableSubsets.includes(deliverable)) {
+            return {
+              ok: false,
+              code: 'INVALID',
+              reason: `deliverable "${deliverable}" is assigned to both "${prior.laneId}" and "${laneId}"`,
+              document: doc,
+            }
+          }
+        }
+        if (child.mode === 'write' && prior.child.mode === 'write') {
+          if (
+            entry.worktree !== undefined &&
+            prior.worktree !== undefined &&
+            foldPath(entry.worktree) === foldPath(prior.worktree)
+          ) {
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              reason: `child worktree root conflicts with sibling lane "${prior.laneId}"`,
+              document: doc,
+            }
+          }
+          if (
+            entry.branch !== undefined &&
+            prior.branch !== undefined &&
+            entry.branch === prior.branch
+          ) {
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              reason: `child branch conflicts with sibling lane "${prior.laneId}"`,
+              document: doc,
+            }
+          }
+        }
       }
       if (child.mode === 'write') {
         for (const other of doc.reservations) {
           if (other.id === parent.id || other.mode !== 'write' || !holdsOwnership(other)) {
             continue
           }
-          for (const path of normalized.paths) {
-            for (const owned of other.paths) {
-              if (executionPathsOverlap(path, owned)) {
-                return {
-                  ok: false,
-                  code: 'CONFLICT',
-                  reason: `child path "${path}" overlaps lane "${other.laneId}" ownership of "${owned}"`,
-                  document: doc,
-                }
-              }
-            }
-          }
-          if (
-            entry.worktree !== undefined &&
-            other.worktree !== undefined &&
-            foldPath(entry.worktree) === foldPath(other.worktree)
-          ) {
-            return {
-              ok: false,
-              code: 'CONFLICT',
-              reason: `child worktree root is already owned by lane "${other.laneId}"`,
-              document: doc,
-            }
-          }
-          if (entry.branch !== undefined && other.branch === entry.branch) {
-            return {
-              ok: false,
-              code: 'CONFLICT',
-              reason: `child branch is already owned by lane "${other.laneId}"`,
-              document: doc,
-            }
+          const conflict = writeOwnershipConflict(
+            {
+              laneId,
+              ...(entry.worktree === undefined ? {} : { worktree: entry.worktree }),
+              ...(entry.branch === undefined ? {} : { branch: entry.branch }),
+              paths: normalized.paths,
+            },
+            other,
+          )
+          if (conflict !== undefined) {
+            return { ok: false, code: 'CONFLICT', reason: conflict, document: doc }
           }
         }
       }
@@ -1684,6 +1975,53 @@ export async function splitExecutionReservation(
           code: 'INVALID',
           reason: `broad path "${broad}" is not covered by any child reservation`,
           document: doc,
+        }
+      }
+    }
+    const coveredTasks = new Set(planned.flatMap((entry) => entry.child.taskIds))
+    for (const taskId of parentTasks) {
+      if (!coveredTasks.has(taskId)) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          reason: `parent task "${taskId}" is not covered by any child reservation`,
+          document: doc,
+        }
+      }
+      const covering = planned.filter((entry) => entry.child.taskIds.includes(taskId))
+      if (covering.length > 1) {
+        const validSplit = covering.every((entry, index) => {
+          if (entry.child.deliverableSubsets.length === 0) return false
+          return covering.every(
+            (other, otherIndex) =>
+              otherIndex === index ||
+              entry.child.deliverableSubsets.every(
+                (deliverable) => !other.child.deliverableSubsets.includes(deliverable),
+              ),
+          )
+        })
+        if (!validSplit) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            reason: `parent task "${taskId}" is covered by several children without disjoint deliverable subsets`,
+            document: doc,
+          }
+        }
+      }
+    }
+    if (requiredDeliverables !== undefined) {
+      const coveredDeliverables = new Set(
+        planned.flatMap((entry) => entry.child.deliverableSubsets),
+      )
+      for (const deliverable of requiredDeliverables) {
+        if (!coveredDeliverables.has(deliverable)) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            reason: `required deliverable "${deliverable}" is not covered by any child reservation`,
+            document: doc,
+          }
         }
       }
     }
@@ -1735,7 +2073,6 @@ export async function splitExecutionReservation(
       generation: doc.state.generation + 1,
       stopped: doc.state.stopped,
     }
-    const parentLane = doc.state.lanes[parent.laneId]
     if (parentLane !== undefined) {
       const childLanes: ExecutionLane[] = planned.map((entry, index) => {
         const reservation = children[index]
@@ -1854,6 +2191,15 @@ export async function stopExecution(
       // A stop stays authoritative even while an unreadable state is quarantined:
       // persist it in the authenticated ledger without clearing recovery or
       // granting any admission.
+      if (loaded.authFailure && !loaded.stopsVerified) {
+        return {
+          ok: false,
+          code: 'RECOVERY_REQUIRED',
+          reason:
+            'the durable stop ledger failed authentication; the original records are preserved and admission stays blocked',
+          document: loaded.document,
+        }
+      }
       const stopped = { ...loaded.stops, [input.executionId]: stop }
       const ledgerGeneration =
         Math.max(loaded.document.state.generation, loaded.ledger?.generation ?? 0) + 1
@@ -1950,6 +2296,57 @@ function validateStoppedInvariants(
   }
 }
 
+function applyDurableStops(
+  state: ExecutionRegistryState,
+  stops: Readonly<Record<string, DurableExecutionStop>>,
+): ExecutionRegistryState {
+  const executions = { ...state.executions }
+  let changed = false
+  for (const [executionId, stop] of Object.entries(stops)) {
+    const execution = executions[executionId]
+    if (execution === undefined) continue
+    const cancellationGeneration = Math.max(execution.cancellationGeneration, stop.generation)
+    const stoppedState = execution.state === 'stopping' ? 'stopping' : 'stopped'
+    if (
+      execution.cancellationGeneration === cancellationGeneration &&
+      execution.state === stoppedState
+    ) {
+      continue
+    }
+    executions[executionId] = {
+      ...execution,
+      state: stoppedState,
+      cancellationGeneration,
+      generation: Math.max(execution.generation, stop.generation),
+    }
+    changed = true
+  }
+  return changed ? { ...state, executions } : state
+}
+
+function sameHeldReservationIdentity(
+  left: ExecutionReservation,
+  right: ExecutionReservation,
+): boolean {
+  return (
+    holdsOwnership(left) &&
+    left.id === right.id &&
+    left.executionId === right.executionId &&
+    left.laneId === right.laneId &&
+    left.ownerSessionId === right.ownerSessionId &&
+    left.workspaceId === right.workspaceId &&
+    left.fingerprint === right.fingerprint &&
+    left.mode === right.mode &&
+    left.worktree === right.worktree &&
+    left.branch === right.branch &&
+    left.baseRevision === right.baseRevision &&
+    left.scopeRevision === right.scopeRevision &&
+    left.generation === right.generation &&
+    JSON.stringify(left.paths) === JSON.stringify(right.paths) &&
+    JSON.stringify(left.child ?? null) === JSON.stringify(right.child ?? null)
+  )
+}
+
 export type ExecutionRegistryMutator = (
   document: ExecutionRegistryDocument,
   context: ExecutionRegistryMutationContext,
@@ -2013,6 +2410,8 @@ export async function transactExecutionRegistry(
 }
 
 export interface RecoverExecutionRegistryInput {
+  /** Registry generation of the verified snapshot being replaced; required with a snapshot. */
+  readonly expectedGeneration?: number
   readonly state?: ExecutionRegistryState
   readonly reservations?: readonly ExecutionReservation[]
 }
@@ -2029,15 +2428,58 @@ export async function recoverExecutionRegistry(
 ): Promise<ExecutionRegistryDocument> {
   return withRegistryLock(workspace, options, async (paths) => {
     const loaded = await inspectLocked(paths, options)
-    if (loaded.status === 'ok' && input.state === undefined && input.reservations === undefined) {
-      return loaded.document
+    const replacing = input.state !== undefined || input.reservations !== undefined
+    if (loaded.status === 'ok' && !replacing) return loaded.document
+    if (loaded.status === 'missing' && !replacing) return loaded.document
+    if (loaded.status === 'recovery') {
+      if (!loaded.stopsVerified) {
+        throw new ExecutionRegistryRecoveryError(
+          'the durable stop ledger is not authenticated; original records are preserved and admission stays blocked',
+        )
+      }
+      if (loaded.authFailure && !loaded.stateVerified) {
+        throw new ExecutionRegistryRecoveryError(
+          'the execution state failed authentication; original records are preserved and admission stays blocked',
+        )
+      }
+      if (!replacing && !loaded.stateVerified) {
+        throw new ExecutionRegistryRecoveryError(
+          'no verified execution state exists for automatic recovery; original records are preserved',
+        )
+      }
     }
-    if (
-      loaded.status === 'missing' &&
-      input.state === undefined &&
-      input.reservations === undefined
-    ) {
-      return loaded.document
+    if (replacing) {
+      if (
+        input.expectedGeneration === undefined ||
+        !isNonNegativeInteger(input.expectedGeneration)
+      ) {
+        throw new ExecutionRegistryError(
+          'recovery with a replacement snapshot requires the verified expectedGeneration',
+        )
+      }
+      if (input.expectedGeneration !== loaded.document.state.generation) {
+        throw new ExecutionRegistryError(
+          `the recovery snapshot generation ${String(input.expectedGeneration)} is stale for the current generation ${String(loaded.document.state.generation)}`,
+        )
+      }
+    }
+    if (loaded.status === 'ok') {
+      const candidateState = structuredClone(input.state ?? loaded.document.state)
+      const candidateReservations =
+        input.reservations === undefined
+          ? loaded.document.reservations
+          : validateReservations(structuredClone(input.reservations))
+      if (
+        candidateReservations !== undefined &&
+        isValidRegistryState(candidateState) &&
+        JSON.stringify(candidateState) === JSON.stringify(loaded.document.state) &&
+        JSON.stringify(candidateReservations) === JSON.stringify(loaded.document.reservations)
+      ) {
+        return loaded.document
+      }
+      throw new ExecutionRegistryError(
+        'the execution registry is already current; recovery cannot replace verified owners',
+      )
     }
     const sourceState = structuredClone(input.state ?? loaded.document.state)
     const sourceReservations =
@@ -2047,6 +2489,17 @@ export async function recoverExecutionRegistry(
     if (sourceReservations === undefined || !isValidRegistryState(sourceState)) {
       throw new ExecutionRegistryError('the recovery replacement document is malformed')
     }
+    if (replacing) {
+      for (const held of loaded.document.reservations) {
+        if (!holdsOwnership(held)) continue
+        const kept = sourceReservations.find((entry) => entry.id === held.id)
+        if (kept === undefined || !sameHeldReservationIdentity(kept, held)) {
+          throw new ExecutionRegistryError(
+            `the recovery snapshot drops or changes currently held reservation "${held.id}"`,
+          )
+        }
+      }
+    }
     const merged = mergeStops([loaded.stops, sourceState.stopped])
     const nextGeneration =
       Math.max(
@@ -2054,12 +2507,15 @@ export async function recoverExecutionRegistry(
         sourceState.generation,
         loaded.ledger?.generation ?? 0,
       ) + 1
-    const state: ExecutionRegistryState = {
-      ...sourceState,
-      version: 1,
-      generation: nextGeneration,
-      stopped: merged.stopped,
-    }
+    const state: ExecutionRegistryState = applyDurableStops(
+      {
+        ...sourceState,
+        version: 1,
+        generation: nextGeneration,
+        stopped: merged.stopped,
+      },
+      merged.stopped,
+    )
     validateStoppedInvariants(state, merged.stopped)
     const stamp = `${String(Date.now())}-${randomUUID().slice(0, 8)}`
     if (loaded.primaryIssue !== undefined && loaded.primaryIssue !== 'the state file is missing') {

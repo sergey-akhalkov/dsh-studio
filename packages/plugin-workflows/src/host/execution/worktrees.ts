@@ -56,6 +56,8 @@ function shortReason(stderr: string): string {
 export interface RepositoryWorktreeContext {
   /** Canonical main worktree root, used as the repository identity. */
   readonly repositoryRoot: string
+  /** Canonical root of the worktree the starting session is running in. */
+  readonly callerRoot: string
   readonly commonDir: string
   /** Canonical parent directory holding the repository and its siblings. */
   readonly parent: string
@@ -171,10 +173,17 @@ async function resolveContext(workspace: string): Promise<RepositoryWorktreeCont
   }
   return {
     repositoryRoot,
+    callerRoot: workspaceRoot,
     commonDir,
     parent: dirname(repositoryRoot),
     repositoryId: foldPath(commonDir),
   }
+}
+
+function sameOrNestedPath(candidate: string, root: string): boolean {
+  const left = foldPath(candidate)
+  const right = foldPath(root)
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
 }
 
 function validateRequest(request: ExecutionWorktreeRequest): WorktreeFailure | undefined {
@@ -223,7 +232,7 @@ export async function planExecutionWorktree(
     }
   }
   const revision = request.baseRevision.trim()
-  const resolved = await runGit(context.repositoryRoot, [
+  const resolved = await runGit(context.callerRoot, [
     'rev-parse',
     '--verify',
     '--end-of-options',
@@ -257,13 +266,14 @@ export async function planExecutionWorktree(
     }
   }
   if (
-    foldPath(lexical) === foldPath(context.repositoryRoot) ||
-    foldPath(lexical) === foldPath(context.commonDir)
+    sameOrNestedPath(lexical, context.repositoryRoot) ||
+    sameOrNestedPath(lexical, context.commonDir) ||
+    sameOrNestedPath(lexical, context.callerRoot)
   ) {
     return {
       ok: false,
       code: 'PATH_CONFLICT',
-      reason: 'the generated destination collides with the repository itself',
+      reason: 'the generated destination collides with the repository or the caller worktree',
     }
   }
   let target = lexical
@@ -286,6 +296,21 @@ export async function planExecutionWorktree(
         ok: false,
         code: 'PATH_CONFLICT',
         reason: 'the destination resolves through an alias outside its canonical sibling path',
+        root: foldPath(target),
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    if (
+      sameOrNestedPath(target, context.repositoryRoot) ||
+      sameOrNestedPath(target, context.commonDir) ||
+      sameOrNestedPath(target, context.callerRoot)
+    ) {
+      return {
+        ok: false,
+        code: 'PATH_CONFLICT',
+        reason: 'the destination resolves to the repository or caller worktree itself',
         root: foldPath(target),
         branch,
         baseRevision,
@@ -401,11 +426,15 @@ async function verifyExisting(spec: ExecutionWorktreeSpec): Promise<WorktreeVeri
       preserved: true,
     }
   }
-  if (spec.root === foldPath(spec.context.repositoryRoot)) {
+  if (
+    spec.root === foldPath(spec.context.repositoryRoot) ||
+    sameOrNestedPath(spec.root, spec.context.callerRoot)
+  ) {
     return {
       ok: false,
       code: 'PATH_CONFLICT',
-      reason: 'the destination is the repository main worktree; a write lane needs its own sibling',
+      reason:
+        'the destination is the repository main or caller worktree; a write lane needs its own sibling',
       root: spec.root,
       branch: spec.branch,
       baseRevision: spec.baseRevision,
@@ -678,7 +707,7 @@ export async function prepareExecutionWorktree(
         laneKey: request.laneKey,
         session: request.session,
       },
-      { store: request.workspace },
+      { storeRoot: spec.context.commonDir },
     )
     if (!reserved.ok) {
       return {

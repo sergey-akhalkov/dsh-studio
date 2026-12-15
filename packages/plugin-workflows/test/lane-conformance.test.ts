@@ -428,4 +428,80 @@ describe('the shared lane conformance fixture', () => {
       ).ok,
     ).toBe(true)
   })
+
+  it('requires full reservation identity for an idempotent repeat and keeps a live root', async () => {
+    const { repo } = await worktreeFixture()
+    const rootA = join(repo, '..', 'reserved-a')
+    const rootB = join(repo, '..', 'reserved-b')
+    expect(
+      (
+        await reserveLaneRoot(repo, {
+          root: rootA,
+          callId: 'call-1',
+          laneKey: 'lane-a',
+          session: 'session-1',
+        })
+      ).ok,
+    ).toBe(true)
+    await markLaneRootLive(repo, 'call-1', 'child-1', 'session-1')
+    const changedRoot = await reserveLaneRoot(repo, {
+      root: rootB,
+      callId: 'call-1',
+      laneKey: 'lane-a',
+      session: 'session-1',
+    })
+    expect(changedRoot.ok).toBe(false)
+    if (!changedRoot.ok) expect(changedRoot.reason).toContain('already holds')
+    const changedLane = await reserveLaneRoot(repo, {
+      root: rootA,
+      callId: 'call-1',
+      laneKey: 'lane-b',
+      session: 'session-1',
+    })
+    expect(changedLane.ok).toBe(false)
+    const same = await reserveLaneRoot(repo, {
+      root: rootA,
+      callId: 'call-1',
+      laneKey: 'lane-a',
+      session: 'session-1',
+    })
+    expect(same.ok).toBe(true)
+    const store = JSON.parse(
+      await readFile(join(repo, '.git', '.dsh', 'lane-roots.json'), 'utf8'),
+    ) as {
+      reservations: Array<{
+        root: string
+        callId: string
+        laneKey: string
+        status: string
+        child?: string
+      }>
+    }
+    expect(store.reservations).toHaveLength(1)
+    expect(store.reservations[0]).toMatchObject({
+      root: rootA,
+      callId: 'call-1',
+      laneKey: 'lane-a',
+      status: 'live',
+      child: 'child-1',
+    })
+    const competitor = await reserveLaneRoot(repo, {
+      root: rootA,
+      callId: 'call-2',
+      laneKey: 'lane-a',
+      session: 'session-2',
+    })
+    expect(competitor.ok).toBe(false)
+    await releaseLaneRoot(repo, 'call-1', 'session-1')
+    expect(
+      (
+        await reserveLaneRoot(repo, {
+          root: rootB,
+          callId: 'call-1',
+          laneKey: 'lane-a',
+          session: 'session-1',
+        })
+      ).ok,
+    ).toBe(true)
+  })
 })
