@@ -36,9 +36,9 @@ export async function waitForSignal(
       }
       const onEvent = (): void => finish()
       settlementWaiters.add(onEvent)
-      // Yield one event-loop turn so a condition that changes in a microtask
-      // after the observed event is rechecked without any wall-clock timer.
-      setImmediate(finish)
+      // Poll at a short interval so a condition updated between the check and
+      // waiter registration (without a later notifySettlement) is still seen.
+      setTimeout(finish, 10)
     })
   }
 }

@@ -6464,6 +6464,9 @@ export function apply(ctx, config = {}, observers) {
         const step = definition?.steps.find((entry) => entry.executor === 'review');
         const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id);
         return ((stored?.state === 'open' || stored?.state === 'blocked') &&
+            stored.evidence === undefined &&
+            stored.settlement === undefined &&
+            stored.phases?.verdictAt === undefined &&
             (stored.phases?.requestedAt !== undefined || stored.phases?.admittedAt !== undefined));
     };
     /**
