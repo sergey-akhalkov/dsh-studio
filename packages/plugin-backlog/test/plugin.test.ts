@@ -119,7 +119,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the fourteen Host tools without spawning or using the network', async () => {
+  it('registers the fifteen Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -128,6 +128,7 @@ describe('backlog plugin', () => {
       'backlog_board',
       'backlog_claim',
       'backlog_config',
+      'backlog_dependency',
       'backlog_implementation',
       'backlog_lock',
       'backlog_monitor',
@@ -186,6 +187,7 @@ describe('backlog plugin', () => {
       'backlog-tokenomics',
       'backlog-implementation',
       'backlog-monitor',
+      'backlog-dependency-update',
       'backlog-release',
     ])
     for (const candidate of candidates) {
@@ -203,6 +205,7 @@ describe('backlog plugin', () => {
     }
     expect(manifest.files).toContain('assets/backlog-release/SKILL.md')
     expect(manifest.files).toContain('assets/backlog-tokenomics/SKILL.md')
+    expect(manifest.files).toContain('assets/backlog-dependency-update/SKILL.md')
     expect(
       existsSync(
         join(

@@ -10,6 +10,7 @@ import {
   type IssueBinding,
   listClaimRecords,
   listIssueBindings,
+  type MonitorRecord,
   readApproval,
   readIdentity,
   readMonitorRecord,
@@ -42,6 +43,8 @@ export interface BoardRecords {
   readonly issues?: readonly IssueBinding[]
   /** Recorded archive transitions by pull-request number. */
   readonly archives?: Readonly<Record<number, ArchiveRecord>>
+  /** Monitor records by pull-request number, for dependency check state. */
+  readonly monitors?: Readonly<Record<number, MonitorRecord>>
 }
 
 export interface BoardRow {
@@ -55,8 +58,16 @@ export interface BoardRow {
   readonly nextAction: string
 }
 
+export interface DependencyBoardRow {
+  readonly number: number
+  readonly branch: string
+  readonly state: string
+  readonly nextAction: string
+}
+
 const PROPOSAL_PREFIX = 'automation/change/'
 const IMPLEMENTATION_PREFIX = 'automation/impl/'
+const DEPENDENCY_PREFIX = 'automation/dependencies/'
 
 const STATE_RANK: Readonly<Record<PullRequestState, number>> = {
   OPEN: 2,
@@ -96,6 +107,43 @@ function label(pullRequest: PullRequestInfo): string {
 function approvedAt(records: BoardRecords, pullRequest: PullRequestInfo): boolean {
   const approval = records.approvals?.[pullRequest.number]
   return approval !== undefined && approval.commitSha === pullRequest.headRefOid
+}
+
+/** Build the dependency rows: every open dependency pull request, outside change rows. */
+export function buildDependencyBoard(
+  pullRequests: readonly PullRequestInfo[],
+  records: BoardRecords = {},
+): DependencyBoardRow[] {
+  const rows: DependencyBoardRow[] = []
+  for (const pullRequest of pullRequests) {
+    if (
+      pullRequest.state !== 'OPEN' ||
+      !pullRequest.headRefName.startsWith(DEPENDENCY_PREFIX) ||
+      pullRequest.headRefName.length === DEPENDENCY_PREFIX.length
+    ) {
+      continue
+    }
+    const monitor = records.monitors?.[pullRequest.number]
+    let state = 'awaiting owner review'
+    let nextAction = `Approve the presented head of dependency pull request #${String(pullRequest.number)} with the standard GitHub review`
+    if (approvedAt(records, pullRequest)) {
+      state = 'approved; merge pending'
+      nextAction = `Wait for the monitor to merge dependency pull request #${String(pullRequest.number)}`
+    } else if ((monitor?.failures ?? 0) >= 2 || monitor?.escalatedAt !== undefined) {
+      state = 'checks failed; monitor waiting'
+      nextAction =
+        monitor?.escalatedAt === undefined
+          ? `Wait for the monitor to escalate or retry the failed checks on dependency pull request #${String(pullRequest.number)}`
+          : `Review the failed checks and escalation on dependency pull request #${String(pullRequest.number)}`
+    }
+    rows.push({
+      number: pullRequest.number,
+      branch: pullRequest.headRefName,
+      state,
+      nextAction,
+    })
+  }
+  return rows.sort((left, right) => left.number - right.number)
 }
 
 /** Build the board rows; only automation branches appear, newest state wins. */
@@ -288,8 +336,22 @@ const OUTPUT = {
           additionalProperties: false,
         },
       },
+      dependencies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            number: { type: 'integer' },
+            branch: { type: 'string' },
+            state: { type: 'string' },
+            nextAction: { type: 'string' },
+          },
+          required: ['number', 'branch', 'state', 'nextAction'],
+          additionalProperties: false,
+        },
+      },
     },
-    required: ['rows'],
+    required: ['rows', 'dependencies'],
     additionalProperties: false,
   },
   render: (_args: unknown, value: unknown) => {
@@ -299,7 +361,20 @@ const OUTPUT = {
       Array.isArray((value as { rows?: unknown }).rows)
         ? ((value as { rows: ReadonlyArray<BoardRow> }).rows ?? [])
         : []
-    return [{ type: 'text' as const, text: formatBoard(rows) }]
+    const dependencies =
+      typeof value === 'object' &&
+      value !== null &&
+      Array.isArray((value as { dependencies?: unknown }).dependencies)
+        ? ((value as { dependencies: ReadonlyArray<DependencyBoardRow> }).dependencies ?? [])
+        : []
+    const dependencyText =
+      dependencies.length === 0
+        ? ''
+        : `\n\nDependency updates:\n${dependencies
+            .map((row) => `${row.branch}: ${row.state}\n  next: ${row.nextAction}`)
+            .join('\n')}`
+    const boardText = rows.length === 0 && dependencies.length > 0 ? '' : formatBoard(rows)
+    return [{ type: 'text' as const, text: `${boardText}${dependencyText}` }]
   },
 } satisfies ToolDefinition['output']
 
@@ -413,9 +488,11 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
       const claims = await listClaimRecords(stateRoot)
       const issues = await listIssueBindings(stateRoot)
       const archives: Record<number, ArchiveRecord> = {}
+      const monitors: Record<number, MonitorRecord> = {}
       for (const pullRequest of pullRequests) {
         const record = await readMonitorRecord(stateRoot, pullRequest.number)
         if (record?.archive !== undefined) archives[pullRequest.number] = record.archive
+        if (record !== undefined) monitors[pullRequest.number] = record
       }
       const rows = buildBoard(pullRequests, { approvals, claims, issues, archives }).filter(
         (row) =>
@@ -426,7 +503,8 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
             row.issue !== undefined &&
             row.change === `issue #${String(row.issue)}`),
       )
-      return { rows }
+      const dependencies = buildDependencyBoard(pullRequests, { approvals, monitors })
+      return { rows, dependencies }
     },
   }
 }

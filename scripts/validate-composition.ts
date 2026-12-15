@@ -132,9 +132,23 @@ export function assertGoalContinuityDefaults(row: string, label: string): void {
   }
 }
 
+/** The Serena pin comes from the committed inventory so a row update never strands a hardcode. */
+function inventorySerenaPin(): string {
+  const text = readFileSync(
+    join(rootDir, 'packages', 'plugin-dependencies', 'dependencies.yml'),
+    'utf8',
+  )
+  const parsed = parse(text) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
+  const row = parsed?.rows?.find((entry) => entry.id === 'serena-agent')
+  if (typeof row?.pinned !== 'string' || row.pinned === '') {
+    throw new Error('packages/plugin-dependencies/dependencies.yml has no serena-agent pin')
+  }
+  return row.pinned
+}
+
 const SERENA_ARGS = [
   '--from',
-  'serena-agent==1.7.0',
+  `serena-agent==${inventorySerenaPin()}`,
   'serena',
   'start-mcp-server',
   '--context=vscode',

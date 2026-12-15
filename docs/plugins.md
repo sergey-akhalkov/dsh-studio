@@ -530,6 +530,69 @@ permits resource-only operation; read or format errors affect only the affected 
 calculation. Removing the file disables estimates without altering provider configuration,
 billing arrangements, or published findings. Privacy requires keeping the tariff table and
 commercial calculations out of prompts, tool responses, and public findings.
+### Dependency updates
+
+The fifth job kind `dependency-update` ships **disabled** by default with skill
+`backlog-dependency-update`, rrule `DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY` (`00:00Z`, `03:00`
+Europe/Moscow), and cap `1`. Enabling it requires the `dependencies-updates` label
+(`labels.dependencies`), a readable inventory in the fetched target checkout, and the GitHub App
+installation; a missing label stops before any write with the remedy
+`gh label create "dependencies-updates"`. The bootstrap creates one `Backlog: dependency-update`
+task and sync edits or removes only that task.
+
+Each run fetches `origin/main`, checks every row of `packages/plugin-dependencies/dependencies.yml`
+in the automation checkout through the shared read-only check, and selects only admissible
+updates: stable releases inside the declared range, commit rows whose release tag is a descendant
+of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
+procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
+`dsh.json`, `install.ps1`, `defaults.yml`, docs, and lockfiles), the asset update scripts
+`pnpm openspec:update` / `pnpm ponytail:update` / `pnpm answer-page:update`, the machine-effect
+commands (`openspec-cli` npm global install, `uv self update`, `nuphus-mcp` npm global install,
+Playwright pip and Chromium install), and the `huashu-design` and `codex-fork` repository
+procedures. The running DeepSeek Harness application, `hindsight-embed` installer, and
+documentation-only `rtk`, `python`, and `ffmpeg` rows are reported as owner actions and never
+guessed or run by the session. Every script or machine command runs as fixed argv, its result is
+recorded, and a failure stops the batch with the command and first error.
+
+Before any routine edit or machine command, the skill's research assessments bind the fetched SHA,
+row, current value, and target; each selected row records its source references and explicit
+`no-overlap` or a justified `retire`/`retain` decision per finding. Missing, stale, or incomplete
+evidence blocks preparation, publication, merge, and completion even without a pull request.
+Retirements and their dependent rows are deferred to the normal OpenSpec process with a separate
+change and implementation pull request, reused when one already exists; the job never uninstalls a
+plugin.
+
+Publication runs the ordered gate in the automation checkout: `pnpm gen`, `pnpm check`,
+`pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`,
+`pnpm validate:installer`, then each selected row's verification. The first non-zero exits leaves
+the edits uncommitted, records the failed command and first error, and opens nothing. After the
+gate passes the Host commits only dependency-owned paths, pushes the normal branch, and opens at
+most one app-authored pull request on `automation/dependencies/<YYYY-MM-DD>` (UTC report date) with
+the `automation` and `dependencies-updates` labels, base `main`, title
+`chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,
+`## Machine actions`, `## Skipped`, and `## Risks`. The read-back verifies the app author, labels,
+branch, base, and body; a lost create response is reconciled through the publication journal
+without a duplicate. The shared setup version is never bumped and no release notes or
+`Fixes`/`Closes` lines are added.
+
+The existing monitor recognizes `automation/dependencies/` as a third pull-request kind. It
+presents the head and merges only after the owner's `APPROVED` review on that presented head and
+green CI, using the app token; no receipt and no whole-spec `PASS` are required, a new head
+invalidates the approval, and app or foreign reviews are ignored. An owner remark updates the
+branch; a conflict is resolved by merging the base with a normal push and re-running checks, never
+with a force-push. A stall or two consecutive failed attempts escalates once. The owner board
+lists every open dependency pull request outside the change rows with its state and next owner
+action (`awaiting owner review`, `approved; merge pending`, or `checks failed; monitor waiting`).
+A merged dependency pull request is never a release candidate and never triggers a release pull
+request; the release planner keeps counting only `automation/impl/` merges. Run state, target SHA,
+selection, assessments, applied edits, gate results, machine and owner actions, and the pull-request
+number live in the automation checkout under `.dsh/backlog/dependency/`.
+
+Rollback is disabling `dependency-update` in `.dsh/backlog.json` and running `sync`; its owned task
+is removed while unrelated schedules and history remain, and an already open dependency pull
+request stays open for the owner to close or merge. The shipped `dsh-studio-backlog` row stays
+`disabled`; enabling the job, creating the label, and installing a future release remain owner
+decisions.
 
 ## Goal continuity
 

@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
 import {
   assertCodexRouteDefaults,
@@ -19,6 +20,11 @@ import {
  */
 
 const defaults = readFileSync(join(rootDir, 'packages', 'setup', 'defaults.yml'), 'utf8')
+const inventory = parseYaml(
+  readFileSync(join(rootDir, 'packages', 'plugin-dependencies', 'dependencies.yml'), 'utf8'),
+) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
+const serenaPin = inventory?.rows?.find((entry) => entry.id === 'serena-agent')?.pinned
+if (typeof serenaPin !== 'string') throw new Error('serena-agent inventory pin is missing')
 const row = rowBlock(defaults, 'dsh-studio-goal-continuity')
 const codexRow = rowBlock(defaults, 'dsh-studio-codex-subagent')
 
@@ -78,7 +84,7 @@ describe('setup Serena-only composition validation', () => {
     '        command: uvx',
     '        args:',
     '          - --from',
-    '          - serena-agent==1.7.0',
+    `          - serena-agent==${serenaPin}`,
     '          - serena',
     '          - start-mcp-server',
     '          - --context=vscode',

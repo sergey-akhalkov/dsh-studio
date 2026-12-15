@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkCheckout } from '@dsh-studio/plugin-dependencies';
 import { buildBoardTool } from './board.js';
 import { defaultCommandRunner } from './command.js';
 import { readBacklogConfig } from './config.js';
+import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
 import { buildImplementationTool, } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
@@ -84,6 +86,11 @@ const SKILLS = [
         name: 'backlog-monitor',
         directory: 'backlog-monitor',
         description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+    },
+    {
+        name: 'backlog-dependency-update',
+        directory: 'backlog-dependency-update',
+        description: 'Backlog dependency update job: run the daily read-only inventory check, research every selected upstream change against the fetched setup, record source references and retire/retain/no-overlap decisions, apply the Host-owned row procedures and the ordered publication gate, and open one app-authored aggregated pull request the owner approves for the monitor to merge.',
     },
     {
         name: 'backlog-release',
@@ -536,6 +543,16 @@ export function apply(ctx) {
                     return undefined;
                 }
             },
+        }),
+        buildDependencyTool({
+            resolveRoot: workspaceOf,
+            git: defaultCommandRunner,
+            gh: defaultCommandRunner,
+            run: defaultCommandRunner,
+            readConfig,
+            token,
+            check: (input) => checkCheckout(input),
+            now: () => Date.now(),
         }),
         buildReleaseTool({
             resolveRoot: workspaceOf,

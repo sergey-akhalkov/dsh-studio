@@ -340,6 +340,35 @@ describe('release window planning', () => {
     expect(plan.version).toBe('6.2.0')
   })
 
+  it('does not classify a dependency-only merge as release content', async () => {
+    const dependency = 'a7'.repeat(20)
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: dependency, subject: 'chore(deps): update plugin dependencies — 2026-12-14' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependency },
+          title: 'chore(deps): update plugin dependencies — 2026-12-14',
+          body: '',
+        },
+      ],
+      files: ['packages/plugin-dependencies/dependencies.yml', 'pnpm-lock.yaml'],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('no_changes')
+    expect(plan.commits).toEqual([])
+    expect(plan.pullRequests).toEqual([])
+  })
+
   it('treats an empty capability template as maintenance', async () => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,

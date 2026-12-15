@@ -29,6 +29,7 @@
     "ponytail:update": "node scripts/update-ponytail.ts",
     "answer-page:update": "node scripts/update-answer-page.ts",
     "openspec:update": "node scripts/update-openspec.ts",
+    "codex-fork:rebase": "node scripts/update-codex-fork.ts",
     "validate:repo": "node scripts/validate-repo.ts",
     "design:mockups:check": "node scripts/check-design-mockups.ts",
     "validate:composition": "node scripts/validate-composition.ts",

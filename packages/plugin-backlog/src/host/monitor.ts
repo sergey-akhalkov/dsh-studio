@@ -138,7 +138,7 @@ export type MonitorAction =
 
 export interface MonitorDecision {
   readonly number: number
-  readonly kind: 'proposal' | 'implementation' | 'unknown'
+  readonly kind: 'proposal' | 'implementation' | 'dependency' | 'unknown'
   readonly change?: string
   readonly head: string
   readonly action: MonitorAction
@@ -164,7 +164,9 @@ export interface MonitorSnapshot {
 /** The automation branch a pull request belongs to. */
 export function pullRequestKind(
   headRefName: string,
-): { readonly kind: 'proposal' | 'implementation'; readonly change: string } | undefined {
+):
+  | { readonly kind: 'proposal' | 'implementation' | 'dependency'; readonly change: string }
+  | undefined {
   if (headRefName.startsWith('automation/change/')) {
     const change = headRefName.slice('automation/change/'.length)
     return change === '' ? undefined : { kind: 'proposal', change }
@@ -172,6 +174,10 @@ export function pullRequestKind(
   if (headRefName.startsWith('automation/impl/')) {
     const change = headRefName.slice('automation/impl/'.length)
     return change === '' ? undefined : { kind: 'implementation', change }
+  }
+  if (headRefName.startsWith('automation/dependencies/')) {
+    const branch = headRefName.slice('automation/dependencies/'.length)
+    return branch === '' ? undefined : { kind: 'dependency', change: branch }
   }
   return undefined
 }
@@ -675,6 +681,16 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ...base,
       action: 'merge',
       reasons: ['the approved proposal head has green checks and a current receipt'],
+      ignored,
+    }
+  }
+  if (kind.kind === 'dependency') {
+    // The dependency branch carries no plan, receipt, or archive: the owner's
+    // APPROVED review on the presented head plus green checks merge it directly.
+    return {
+      ...base,
+      action: 'merge',
+      reasons: ['the owner approved the presented dependency head and its checks are green'],
       ignored,
     }
   }
@@ -1210,7 +1226,7 @@ async function readEntry(
   let receipt: MonitorEntry['receipt'] = 'missing'
   let integration = false
   let integrationStatus: MonitorEntry['integrationStatus']
-  if (split !== undefined) {
+  if (split !== undefined && split.kind !== 'dependency') {
     const receipts = deps.receipts()
     if (receipts !== undefined) {
       // The archive-only H2 inherits its H1 adoption evidence; the archived
@@ -1921,6 +1937,19 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               'no APPROVED review by the repository owner on the presented head after its presentation; nothing was recorded',
           }
         }
+        if (split.kind === 'dependency') {
+          await writeApproval(root, number, {
+            reviewId: accepted.id,
+            commitSha: accepted.commitId,
+            approvedAt: accepted.submittedAt,
+          })
+          await writeMonitorRecord(root, number, {
+            ...records,
+            processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+            remarksProcessedAt: accepted.submittedAt,
+          })
+          return { ok: true, reviewId: accepted.id }
+        }
         // The archive commit (H2) or the recorded head awaiting its merge is
         // approved as the merge permission only: the receipt was checked before
         // the archive and the plan no longer sits at the active change directory,
@@ -2332,8 +2361,9 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (change === undefined) {
           return { ok: false, reason: 'the update does not identify one change' }
         }
+        const dependency = live.decision.kind === 'dependency'
         const gate = deps.mergeGate?.()
-        if (gate === undefined) {
+        if (!dependency && gate === undefined) {
           return {
             ok: false,
             reason: 'the workflows merge gate service is unavailable; no base update was attempted',
@@ -2349,12 +2379,14 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           }
         }
         const branch = pullRequest.headRefName
-        const workspace = await resolveChangeWorkspace({
-          root,
-          change,
-          git: deps.git,
-          ...(signal === undefined ? {} : { signal }),
-        })
+        const workspace = dependency
+          ? root
+          : await resolveChangeWorkspace({
+              root,
+              change,
+              git: deps.git,
+              ...(signal === undefined ? {} : { signal }),
+            })
         const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace })
         if (switched.exitCode !== 0) {
           fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
@@ -2377,31 +2409,79 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         const before = (
           await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
         ).stdout.trim()
-        const updated = await gate.baseUpdate({
-          workspace,
-          change,
-          branch,
-          base: `origin/${pullRequest.baseRefName}`,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!updated.ok) {
-          return {
-            ok: false,
-            ...(updated.conflict === undefined
-              ? {}
-              : { conflict: true, obligation: updated.conflict }),
-            reason:
-              updated.conflict === undefined
-                ? updated.reason
-                : `${updated.reason}; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed`,
+        let head: string
+        let noOp: boolean
+        if (dependency) {
+          const merged = await deps.git.run(
+            'git',
+            ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`],
+            { cwd: workspace, ...(signal === undefined ? {} : { signal }) },
+          )
+          if (merged.exitCode !== 0) {
+            await deps.git.run('git', ['merge', '--abort'], { cwd: workspace })
+            let escalated = false
+            if (records?.escalatedAt === undefined) {
+              await refreshToken()
+              const response = await deps.api.request<{ id?: unknown }>({
+                method: 'POST',
+                path: `/repos/${repository}/issues/${String(number)}/comments`,
+                token,
+                body: {
+                  body: `The automation escalated pull request #${String(number)} once: the dependency branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
+                },
+                ...(signal === undefined ? {} : { signal }),
+              })
+              if (response.status === 201 || response.status === 200) {
+                await writeMonitorRecord(root, number, {
+                  ...records,
+                  escalatedAt: new Date(now()).toISOString(),
+                })
+                escalated = true
+              }
+            }
+            return {
+              ok: false,
+              conflict: true,
+              ...(escalated ? { escalated: true } : {}),
+              reason:
+                'the dependency base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed',
+            }
           }
+          head = (
+            await deps.git.run('git', ['rev-parse', 'HEAD'], {
+              cwd: workspace,
+              ...(signal === undefined ? {} : { signal }),
+            })
+          ).stdout.trim()
+          noOp = !COMMIT.test(head) || head === before
+        } else {
+          const updated = await gate!.baseUpdate({
+            workspace,
+            change,
+            branch,
+            base: `origin/${pullRequest.baseRefName}`,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          if (!updated.ok) {
+            return {
+              ok: false,
+              ...(updated.conflict === undefined
+                ? {}
+                : { conflict: true, obligation: updated.conflict }),
+              reason:
+                updated.conflict === undefined
+                  ? updated.reason
+                  : `${updated.reason}; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed`,
+            }
+          }
+          head = updated.head
+          noOp = !COMMIT.test(head) || updated.transition === 'no-op' || head === before
         }
-        const head = updated.head
         const remark = latestRemark(live.entry, {
           ownerLogin: live.identity.ownerLogin,
           appLogin: live.identity.appLogin,
         })
-        if (!COMMIT.test(head) || updated.transition === 'no-op' || head === before) {
+        if (noOp) {
           // A base merge can be a no-op. The remark content is then the whole
           // handoff: the agent applies it on this branch, commits, and pushes.
           return {
@@ -2418,13 +2498,25 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                     at: new Date(remark.at).toISOString(),
                     ...(remark.body === undefined ? {} : { body: remark.body }),
                   },
-                  instruction:
-                    'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
+                  instruction: dependency
+                    ? 'the base is current; apply the remark on this branch, run the dependency checks (pnpm gen, pnpm check, pnpm gen:check, pnpm validate:repo, pnpm validate:composition, pnpm validate:installer), commit, and push normally without force'
+                    : 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
                 }),
             ...(remark === undefined
               ? {}
               : {
-                  revalidate: { change, definition: 'integration-review' },
+                  revalidate: dependency
+                    ? {
+                        checks: [
+                          'pnpm gen',
+                          'pnpm check',
+                          'pnpm gen:check',
+                          'pnpm validate:repo',
+                          'pnpm validate:composition',
+                          'pnpm validate:installer',
+                        ],
+                      }
+                    : { change, definition: 'integration-review' },
                 }),
           }
         }
@@ -2470,7 +2562,18 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           ...(remark === undefined
             ? {}
             : {
-                revalidate: { change, definition: 'integration-review' },
+                revalidate: dependency
+                  ? {
+                      checks: [
+                        'pnpm gen',
+                        'pnpm check',
+                        'pnpm gen:check',
+                        'pnpm validate:repo',
+                        'pnpm validate:composition',
+                        'pnpm validate:installer',
+                      ],
+                    }
+                  : { change, definition: 'integration-review' },
               }),
         }
       }

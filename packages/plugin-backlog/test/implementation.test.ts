@@ -3609,6 +3609,27 @@ describe('release planning', () => {
     expect(viaTool).toMatchObject({ action: 'open', bump: window.bump, version: window.version })
   })
 
+  it('ignores a merged dependency pull request', async () => {
+    const root = await tempRoot()
+    const dependency = 'a7'.repeat(20)
+    const stub = releaseSharedStub({
+      commits: [
+        { sha: dependency, subject: 'chore(deps): update plugin dependencies — 2026-12-14' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependency },
+          title: 'chore(deps): update plugin dependencies — 2026-12-14',
+          body: '',
+        },
+      ],
+    })
+    const plan = await planRelease({ root, git: stub, gh: stub, token: 'token', now: NOW })
+    expect(plan).toMatchObject({ action: 'none', merged: [] })
+  })
+
   it('returns none when origin/main equals the published release', async () => {
     const root = await tempRoot()
     const stub = releaseSharedStub({ headEqualsBase: true })

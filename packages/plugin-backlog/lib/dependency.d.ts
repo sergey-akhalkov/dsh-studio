@@ -1,5 +1,6 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
+import type { BacklogConfig } from './config.js';
 /** One row state as the shared check reports it. */
 export type DependencyRowState = 'current' | 'update' | 'decision' | 'unpinned' | 'installed' | 'not-installed' | 'needs-attention' | 'could-not-check';
 /** What this module reads of the shared check's per-row outcome. */
@@ -37,6 +38,8 @@ export interface DependencySeams {
     readonly git: CommandRunner;
     readonly gh: CommandRunner;
     readonly run: CommandRunner;
+    readonly readConfig: (root: string) => BacklogConfig;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     /**
      * The shared read-only check: `checkInventory({ root, inventory, ... })` with
      * its own budget, runtimes, and presence environment. `inventory` is the
@@ -49,6 +52,8 @@ export interface DependencySeams {
     }) => Promise<CheckedInventory>;
     readonly now: () => number;
 }
+/** Every inventory row id that has one Host-owned procedure. */
+export declare function dependencyProcedureRows(): readonly string[];
 /** The report file of one checkout. */
 export declare function dependencyReportFile(root: string): string;
 /**

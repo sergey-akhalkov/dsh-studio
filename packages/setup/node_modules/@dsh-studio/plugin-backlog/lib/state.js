@@ -52,6 +52,36 @@ async function readJsonFile(file) {
         throw new Error(`backlog: the state file "${file}" is not valid JSON; inspect or remove it`);
     }
 }
+/**
+ * Compare-and-set one JSON state file under its exclusive state lock. The
+ * expected value's own fields must equal the stored document (passing
+ * `{ owner, attempt }` checks just that token; `undefined` requires absence).
+ * Writes atomically only on a match and reports whether it wrote.
+ */
+export async function compareAndSwapJsonFile(file, expected, next) {
+    return withStateLock(file, async () => {
+        const current = await readJsonFile(file);
+        if (expected === undefined) {
+            if (current !== undefined)
+                return false;
+        }
+        else if (current === undefined) {
+            return false;
+        }
+        else if (typeof expected === 'object' && expected !== null && !Array.isArray(expected)) {
+            const currentRecord = current;
+            for (const [key, value] of Object.entries(expected)) {
+                if (JSON.stringify(currentRecord[key]) !== JSON.stringify(value))
+                    return false;
+            }
+        }
+        else if (JSON.stringify(current) !== JSON.stringify(expected)) {
+            return false;
+        }
+        await writeJsonFile(file, next);
+        return true;
+    });
+}
 /** Write one state file atomically (temp file + rename). */
 export async function writeJsonFile(file, value) {
     await mkdir(dirname(file), { recursive: true });

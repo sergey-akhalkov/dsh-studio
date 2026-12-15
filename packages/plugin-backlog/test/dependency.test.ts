@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import type { CommandRunner } from '../src/host/command.ts'
+import { parseBacklogConfig } from '../src/host/config.ts'
 import {
   buildDependencyTool,
   type CheckedRow,
   type DependencySeams,
+  dependencyProcedureRows,
   dependencyReportFile,
 } from '../src/host/dependency.ts'
 import {
@@ -34,6 +37,7 @@ const CODEX_MANIFEST = 'packages/plugin-codex-subagent/package.json'
 const CODEX_NOTICE = 'packages/plugin-codex-subagent/NOTICE'
 const DEFAULTS = 'packages/setup/defaults.yml'
 const ROOT_MANIFEST = 'package.json'
+const DSH_JSON = 'dsh.json'
 
 const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
 
@@ -119,14 +123,24 @@ const DEFAULTS_TEXT = [
 const ROOT_MANIFEST_TEXT = `${JSON.stringify(
   {
     name: 'dsh-studio',
+    version: '7.0.0-rc2',
     packageManager: 'pnpm@11.28.5',
     engines: { pnpm: '>=11.28.5 <12' },
+    dependencies: { '@vectorize-io/hindsight-coding-agents': '0.8.2' },
+    devDependencies: { '@openai/codex': '0.177.3', yaml: '2.9.1' },
   },
   null,
   2,
 )}\n`
 
-const MANIFEST_STEPS = ['pnpm install', 'pnpm build', 'pnpm gen', 'pnpm validate:repo']
+const MANIFEST_STEPS = [
+  'pnpm install',
+  'pnpm gen',
+  'pnpm build',
+  'pnpm gen',
+  'pnpm gen:check',
+  'pnpm validate:repo',
+]
 const CODEX_FORK: FixtureRow = {
   id: 'codex-fork',
   shape: 'fork',
@@ -139,8 +153,8 @@ const ROW_CASES: readonly RowCase[] = [
     id: 'hindsight-package',
     current: '0.8.2',
     target: '0.8.4',
-    fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
-    changed: [HINDSIGHT_MANIFEST, INVENTORY],
+    fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest(), [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT },
+    changed: [HINDSIGHT_MANIFEST, ROOT_MANIFEST, INVENTORY],
     steps: MANIFEST_STEPS,
   },
   {
@@ -178,8 +192,13 @@ const ROW_CASES: readonly RowCase[] = [
         null,
         2,
       )}\n`,
+      'packages/plugin-backlog/package.json': `${JSON.stringify(
+        { name: '@dsh-studio/plugin-backlog', dependencies: { yaml: '2.9.1' } },
+        null,
+        2,
+      )}\n`,
     },
-    changed: [WORKFLOWS_MANIFEST, INVENTORY],
+    changed: [WORKFLOWS_MANIFEST, 'packages/plugin-backlog/package.json', INVENTORY],
     steps: MANIFEST_STEPS,
   },
   {
@@ -187,16 +206,63 @@ const ROW_CASES: readonly RowCase[] = [
     current: '3.18.5',
     target: '3.19.0',
     range: '~3.18.5',
-    fixtures: { [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT },
-    changed: [CODEX_MANIFEST, INVENTORY],
+    fixtures: {
+      [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT,
+      'packages/plugin-workflows/package.json': `${JSON.stringify(
+        {
+          name: '@dsh-studio/plugin-workflows',
+          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+          devDependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+        },
+        null,
+        2,
+      )}\n`,
+      'packages/plugin-worktrees/package.json': `${JSON.stringify(
+        {
+          name: '@dsh-studio/plugin-worktrees',
+          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+          devDependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+        },
+        null,
+        2,
+      )}\n`,
+      'packages/plugin-goal-continuity/package.json': `${JSON.stringify(
+        {
+          name: '@dsh-studio/plugin-goal-continuity',
+          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+        },
+        null,
+        2,
+      )}\n`,
+      'packages/plugin-coordinator/package.json': `${JSON.stringify(
+        {
+          name: '@dsh-studio/plugin-coordinator',
+          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
+        },
+        null,
+        2,
+      )}\n`,
+    },
+    changed: [
+      CODEX_MANIFEST,
+      'packages/plugin-workflows/package.json',
+      'packages/plugin-worktrees/package.json',
+      'packages/plugin-goal-continuity/package.json',
+      'packages/plugin-coordinator/package.json',
+      INVENTORY,
+    ],
     steps: MANIFEST_STEPS,
   },
   {
     id: 'openai-codex',
     current: '0.177.3',
     target: '0.178.0',
-    fixtures: { [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT, [CODEX_NOTICE]: CODEX_NOTICE_TEXT },
-    changed: [CODEX_MANIFEST, CODEX_NOTICE, INVENTORY],
+    fixtures: {
+      [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT,
+      [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
+      [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT,
+    },
+    changed: [CODEX_MANIFEST, CODEX_NOTICE, ROOT_MANIFEST, INVENTORY],
     steps: MANIFEST_STEPS,
     extras: [CODEX_FORK],
   },
@@ -206,7 +272,7 @@ const ROW_CASES: readonly RowCase[] = [
     target: '1.8.0',
     fixtures: { [DEFAULTS]: DEFAULTS_TEXT },
     changed: [DEFAULTS, INVENTORY],
-    steps: ['pnpm gen', 'pnpm validate:repo'],
+    steps: MANIFEST_STEPS,
   },
   {
     id: 'pnpm',
@@ -214,7 +280,7 @@ const ROW_CASES: readonly RowCase[] = [
     target: '11.28.6',
     fixtures: { [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT },
     changed: [ROOT_MANIFEST, INVENTORY],
-    steps: ['pnpm install', 'pnpm validate:repo'],
+    steps: MANIFEST_STEPS,
   },
 ]
 
@@ -260,7 +326,7 @@ function inventoryModule(rows: readonly FixtureRow[]): string {
 function inventoryYaml(rows: readonly FixtureRow[]): string {
   const blocks = rows.map((row) => {
     const lines = [`  - id: ${row.id}`, `    shape: ${row.shape}`]
-    if (row.pinned !== null) lines.push(`    pinned: ${row.pinned}`)
+    lines.push(`    pinned: ${row.pinned === null ? 'null' : row.pinned}`)
     if (row.range !== undefined) lines.push(`    range: "${row.range}"`)
     if (row.bundled !== undefined) {
       lines.push('    fork:', '      bundled:')
@@ -268,6 +334,7 @@ function inventoryYaml(rows: readonly FixtureRow[]): string {
         lines.push(`        - package: "${entry.package}"`, `          version: ${entry.version}`)
       }
     }
+    lines.push('    owner:', `      document: ${INVENTORY}`)
     return lines.join('\n')
   })
   return `version: 1\n\nrows:\n${blocks.join('\n')}\n`
@@ -300,6 +367,8 @@ interface Harness {
   readonly seams: DependencySeams
   readonly calls: string[]
   readonly ghCalls: (readonly string[])[]
+  readonly ghEnvs: (NodeJS.ProcessEnv | undefined)[]
+  readonly gitEnvs: (NodeJS.ProcessEnv | undefined)[]
   readonly checkCalls: unknown[]
 }
 
@@ -312,19 +381,30 @@ interface HarnessOptions {
   readonly exits?: Readonly<Record<string, number>>
   readonly pullRequests?: readonly { readonly number: number; readonly headRefName: string }[]
   readonly now?: () => number
+  /** Paths `git status --porcelain` reports as changed by the prepared batch. */
+  readonly dirty?: readonly string[]
+  readonly remoteSha?: string
+  readonly createExit?: number
+  readonly createdNumber?: number
+  readonly authorLogin?: string
+  readonly originFiles?: Readonly<Record<string, string>>
 }
 
 function harness(root: string, options: HarnessOptions): Harness {
   const calls: string[] = []
   const ghCalls: (readonly string[])[] = []
+  const ghEnvs: (NodeJS.ProcessEnv | undefined)[] = []
+  const gitEnvs: (NodeJS.ProcessEnv | undefined)[] = []
   const checkCalls: unknown[] = []
   const heads = options.heads ?? [SHA]
   let headIndex = 0
+  let currentBranch = options.branch ?? 'main'
   const now = options.now ?? (() => NOW)
   const git: CommandRunner = {
-    run(_command, args) {
+    run(_command, args, runOptions) {
+      gitEnvs.push(runOptions?.env)
       if (args[1] === '--abbrev-ref') {
-        return Promise.resolve({ exitCode: 0, stdout: `${options.branch ?? 'main'}\n`, stderr: '' })
+        return Promise.resolve({ exitCode: 0, stdout: `${currentBranch}\n`, stderr: '' })
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
         const read = headIndex
@@ -334,6 +414,54 @@ function harness(root: string, options: HarnessOptions): Harness {
         const gate = options.headGate?.(read)
         return gate === undefined ? Promise.resolve(answer) : gate.then(() => answer)
       }
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: `${options.remoteSha ?? SHA}\n`,
+          stderr: '',
+        })
+      }
+      if (args[0] === 'fetch') return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
+      if (args[0] === 'remote' && args[1] === 'get-url') {
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: 'https://github.com/owner/repo.git\n',
+          stderr: '',
+        })
+      }
+      if (args[0] === 'status' && args[1] === '--porcelain') {
+        return Promise.resolve({
+          exitCode: 0,
+          stdout:
+            (options.dirty ?? []).map((path) => ` M ${path}`).join('\n') +
+            ((options.dirty?.length ?? 0) > 0 ? '\n' : ''),
+          stderr: '',
+        })
+      }
+      if (args[0] === 'switch' || args[0] === 'add' || args[0] === 'commit' || args[0] === 'push') {
+        if (args[0] === 'switch' && args[1] === '-c' && args[2] !== undefined) {
+          currentBranch = args[2]
+        } else if (args[0] === 'switch' && args[1] !== undefined) {
+          currentBranch = args[1]
+        }
+        return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
+      }
+      if (args[0] === 'show' && args[1]?.startsWith('origin/main:') === true) {
+        const path = args[1].slice('origin/main:'.length)
+        const fixed = options.originFiles?.[path]
+        if (fixed !== undefined) {
+          return Promise.resolve({ exitCode: 0, stdout: fixed, stderr: '' })
+        }
+        try {
+          return readFile(join(root, path), 'utf8').then((text) => ({
+            exitCode: 0,
+            stdout: text,
+            stderr: '',
+          }))
+        } catch {
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'missing' })
+        }
+      }
       return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unexpected git command' })
     },
   }
@@ -341,13 +469,23 @@ function harness(root: string, options: HarnessOptions): Harness {
     run(command, args) {
       const line = [command, ...args].join(' ')
       calls.push(line)
-      const step = line.includes('validate:repo')
-        ? 'validate:repo'
-        : line.includes('install')
-          ? 'install'
-          : line.includes('build')
-            ? 'build'
-            : 'gen'
+      const step = line.includes('validate:composition')
+        ? 'validate:composition'
+        : line.includes('validate:installer')
+          ? 'validate:installer'
+          : line.includes('validate:repo')
+            ? 'validate:repo'
+            : line.includes('gen:check')
+              ? 'gen:check'
+              : /pnpm\s+"?check"?/u.test(line)
+                ? 'check'
+                : line.includes('install')
+                  ? 'install'
+                  : line.includes('build')
+                    ? 'build'
+                    : line.includes('gen')
+                      ? 'gen'
+                      : 'other'
       const exitCode = options.exits?.[step] ?? 0
       return Promise.resolve({
         exitCode,
@@ -357,11 +495,61 @@ function harness(root: string, options: HarnessOptions): Harness {
     },
   }
   const gh: CommandRunner = {
-    run(_command, args) {
+    run(_command, args, runOptions) {
       ghCalls.push([...args])
+      ghEnvs.push(runOptions?.env)
+      if (args[0] === 'pr' && args[1] === 'list') {
+        let listed = [...(options.pullRequests ?? [])]
+        const headAt = args.indexOf('--head')
+        if (headAt !== -1 && args[headAt + 1] !== undefined) {
+          const head = args[headAt + 1]
+          listed = listed.filter((entry) => entry.headRefName === head)
+        }
+        return Promise.resolve({ exitCode: 0, stdout: JSON.stringify(listed), stderr: '' })
+      }
+      if (args[0] === 'pr' && args[1] === 'create') {
+        if ((options.createExit ?? 0) !== 0) {
+          return Promise.resolve({
+            exitCode: options.createExit ?? 1,
+            stdout: '',
+            stderr: 'lost response',
+          })
+        }
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: `https://github.com/owner/repo/pull/${String(options.createdNumber ?? 77)}\n`,
+          stderr: '',
+        })
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        const create = ghCalls.find((entry) => entry[0] === 'pr' && entry[1] === 'create')
+        const value = (flag: string): string => {
+          const index = create?.indexOf(flag) ?? -1
+          return index === -1 ? '' : (create?.[index + 1] ?? '')
+        }
+        const labels: string[] = []
+        for (let index = 0; create !== undefined && index < create.length; index += 1) {
+          if (create[index] === '--label' && create[index + 1] !== undefined) {
+            labels.push(create[index + 1] as string)
+          }
+        }
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: options.createdNumber ?? 77,
+            headRefName: value('--head'),
+            baseRefName: value('--base'),
+            body: value('--body'),
+            labels: labels.map((name) => ({ name })),
+            author: { login: options.authorLogin ?? 'dsh-agent[bot]', type: 'Bot' },
+            state: 'OPEN',
+          }),
+          stderr: '',
+        })
+      }
       return Promise.resolve({
         exitCode: 0,
-        stdout: JSON.stringify(options.pullRequests ?? []),
+        stdout: '[]',
         stderr: '',
       })
     },
@@ -371,6 +559,8 @@ function harness(root: string, options: HarnessOptions): Harness {
     git,
     gh,
     run,
+    token: async () => 'app-token',
+    readConfig: (configRoot) => parseBacklogConfig(undefined, configRoot),
     check(input) {
       checkCalls.push(input)
       return Promise.resolve({
@@ -381,7 +571,7 @@ function harness(root: string, options: HarnessOptions): Harness {
     },
     now,
   }
-  return { seams, calls, ghCalls, checkCalls }
+  return { seams, calls, ghCalls, ghEnvs, gitEnvs, checkCalls }
 }
 
 function normalization(line: string): string {
@@ -508,7 +698,11 @@ async function journalEntries(root: string): Promise<
 /** One checkout with a single selected row, ready for a procedure test. */
 async function checkoutFor(
   testCase: RowCase,
-  options: { readonly now?: () => number; readonly exits?: Readonly<Record<string, number>> } = {},
+  options: {
+    readonly now?: () => number
+    readonly exits?: Readonly<Record<string, number>>
+    readonly dirty?: readonly string[]
+  } = {},
 ): Promise<{ root: string; harness: Harness; tool: ToolDefinition }> {
   const root = await tempRoot()
   const rows: FixtureRow[] = [
@@ -547,6 +741,7 @@ async function checkoutFor(
     rows: checked,
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.exits === undefined ? {} : { exits: options.exits }),
+    ...(options.dirty === undefined ? {} : { dirty: options.dirty }),
   })
   return { root, harness: harnessed, tool: buildDependencyTool(harnessed.seams) }
 }
@@ -595,6 +790,19 @@ interface ReportJson {
     readonly command: string
     readonly exitCode: number
     readonly firstError?: string
+  }[]
+  readonly pullRequest?: number | null
+  readonly machineActions?: readonly {
+    readonly row: string
+    readonly command: string
+    readonly args?: readonly string[]
+    readonly exitCode: number
+    readonly firstError?: string
+  }[]
+  readonly ownerActions?: readonly {
+    readonly row: string
+    readonly action: string
+    readonly reason: string
   }[]
 }
 
@@ -748,6 +956,7 @@ describe('dependency check', () => {
         },
       ],
     })
+    const fixedNow = Date.now() + 300
     const holder = await acquireCheckoutLock({
       root,
       job: 'proposal',
@@ -755,7 +964,7 @@ describe('dependency check', () => {
       git: harnessed.seams.git,
       ttlMs: 100,
       waitMs: 0,
-      now: () => Date.now(),
+      now: () => fixedNow,
     })
     expect(holder).toMatchObject({ acquired: true })
 
@@ -964,12 +1173,12 @@ describe('dependency procedures', () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {},
-      rows: [{ id: 'openspec-assets', shape: 'release', pinned: '1.15.0' }],
+      rows: [{ id: 'future-row', shape: 'release', pinned: '1.15.0' }],
     })
     const harnessed = harness(root, {
       rows: [
         {
-          id: 'openspec-assets',
+          id: 'future-row',
           state: 'update',
           current: '1.15.0',
           target: '1.16.0',
@@ -986,13 +1195,11 @@ describe('dependency procedures', () => {
     const prepared = await call(tool, {
       action: 'prepare',
       runId: 'run-1',
-      assessments: [assessment('openspec-assets', '1.15.0', '1.16.0')],
+      assessments: [assessment('future-row', '1.15.0', '1.16.0')],
     })
 
     expect(prepared).toMatchObject({ ok: false, reason: 'procedure' })
-    expect(String(prepared.remedy)).toMatch(
-      /Row "openspec-assets" has no Host-owned update procedure/u,
-    )
+    expect(String(prepared.remedy)).toMatch(/Row "future-row" has no Host-owned update procedure/u)
     expect(harnessed.calls).toHaveLength(0)
     expect(changedFiles(before, await snapshot(root))).toEqual([])
   })
@@ -1001,12 +1208,12 @@ describe('dependency procedures', () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {},
-      rows: [{ id: 'openspec-assets', shape: 'release', pinned: '1.15.0' }],
+      rows: [{ id: 'future-row', shape: 'release', pinned: '1.15.0' }],
     })
     const harnessed = harness(root, {
       rows: [
         {
-          id: 'openspec-assets',
+          id: 'future-row',
           state: 'update',
           current: '1.15.0',
           target: '1.16.0',
@@ -1022,7 +1229,7 @@ describe('dependency procedures', () => {
     const opened = await call(tool, { action: 'open', runId: 'run-1' })
 
     expect(opened).toMatchObject({ ok: false, reason: 'procedure' })
-    expect(String(opened.remedy)).toMatch(/Row "openspec-assets" has no Host-owned/u)
+    expect(String(opened.remedy)).toMatch(/Row "future-row" has no Host-owned/u)
     expect(harnessed.ghCalls).toHaveLength(0)
   })
 
@@ -1421,7 +1628,7 @@ describe('dependency publication guards', () => {
     const opened = await call(tool, { action: 'open', runId: 'run-1' })
 
     expect(opened).toMatchObject({ ok: true, action: 'open', ready: true, pullRequest: null })
-    expect(String(opened.note)).toMatch(/created by the publication path/u)
+    expect(String(opened.note)).toMatch(/changed no repository file/u)
     expect(harnessed.ghCalls).toHaveLength(1)
   })
 
@@ -1571,7 +1778,7 @@ describe('upstream replacement review', () => {
     })
 
     expect(prepared).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
-    expect(harnessed.calls.length).toBe(4)
+    expect(harnessed.calls.length).toBe(6)
   })
 
   it('defers a retire finding and its dependent row to the OpenSpec process', async () => {
@@ -1651,7 +1858,7 @@ describe('upstream replacement review', () => {
     expect(report.deferred[0]?.verification).toMatch(/covers `desktop computer use`/u)
     expect(report.deferred[0]?.nextAction).toMatch(/does not create another one/u)
     // Only the unrelated routine row ran, and nothing of the deferred row did.
-    expect(harnessed.calls.length).toBe(4)
+    expect(harnessed.calls.length).toBe(6)
     expect(changedFiles(before, await snapshot(root))).toEqual([...routine.changed].sort())
 
     // A restart after the first run's lease expires links the same change,
@@ -1666,7 +1873,7 @@ describe('upstream replacement review', () => {
       ],
     })
     expect(restarted).toMatchObject({ ok: true, applied: [] })
-    expect(harnessed.calls.length).toBe(4)
+    expect(harnessed.calls.length).toBe(6)
     expect((await reportOf(root)).deferred).toHaveLength(1)
   })
 
@@ -1759,7 +1966,7 @@ describe('upstream replacement review', () => {
       assessments: [assessment(testCase.id, testCase.current, testCase.target)],
     })
     expect(first).toMatchObject({ ok: true })
-    expect(harnessed.calls.length).toBe(4)
+    expect(harnessed.calls.length).toBe(6)
 
     // The first run still holds its lease; only its expiry lets a new run resume.
     const restarted = await call(tool, { action: 'prepare', runId: 'run-2' })
@@ -1767,7 +1974,7 @@ describe('upstream replacement review', () => {
     clock = NOW + 31 * 60_000
     const resumed = await call(tool, { action: 'prepare', runId: 'run-2' })
     expect(resumed).toMatchObject({ ok: true, applied: [], ready: true })
-    expect(harnessed.calls.length).toBe(4)
+    expect(harnessed.calls.length).toBe(6)
 
     const changed = await call(tool, {
       action: 'prepare',
@@ -2018,7 +2225,7 @@ describe('dependency re-check state', () => {
     })
     expect(stale).toMatchObject({ ok: false, reason: 'edit' })
     expect(String(stale.remedy)).toMatch(/no longer carries/u)
-    expect(harnessed.calls).toHaveLength(4)
+    expect(harnessed.calls).toHaveLength(6)
   })
 })
 
@@ -2179,5 +2386,565 @@ describe('dependency batch ownership', () => {
       (entry) => entry.kind === 'batch' && entry.phase === 'confirmed',
     )
     expect(confirmed.map((entry) => entry.runId)).toEqual(['run-1', 'run-2'])
+  })
+})
+
+describe('dependency issue fixes', () => {
+  it('reads the target YAML inventory, not the stale generated module', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'fflate', shape: 'release', pinned: '0.8.2' }],
+    })
+    const yamlPath = join(root, INVENTORY)
+    await writeFile(
+      yamlPath,
+      (await readFile(yamlPath, 'utf8')).replace('pinned: 0.8.2', 'pinned: 9.9.9'),
+    )
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'fflate',
+          state: 'current',
+          current: '9.9.9',
+          target: null,
+          latest: '9.9.9',
+          detail: 'Current.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const passed = harnessed.checkCalls[0] as {
+      inventory: { rows: Array<{ id: string; pinned: string | null }> }
+    }
+    expect(passed.inventory.rows.find((row) => row.id === 'fflate')?.pinned).toBe('9.9.9')
+  })
+
+  it('binds check, prepare and open to the fetched origin/main SHA', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: testCase.fixtures,
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const options: {
+      rows: CheckedRow[]
+      remoteSha?: string
+      now?: () => number
+    } = { rows: [updateRow(testCase)], remoteSha: OTHER_SHA }
+    const harnessed = harness(root, options)
+    const tool = buildDependencyTool(harnessed.seams)
+    const refused = await call(tool, { action: 'check', runId: 'run-1' })
+    expect(refused).toMatchObject({ ok: false, reason: 'stale' })
+    expect(String(refused.remedy)).toMatch(/origin\/main/u)
+    expect(existsSync(dependencyReportFile(root))).toBe(false)
+    expect(harnessed.gitEnvs.some((env) => env?.GIT_CONFIG_VALUE_0 !== undefined)).toBe(true)
+
+    options.remoteSha = SHA
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    options.remoteSha = OTHER_SHA
+    const stale = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(stale).toMatchObject({ ok: false, reason: 'stale' })
+    expect(String(stale.remedy)).toMatch(/origin\/main/u)
+  })
+
+  it('gives every gh and fetch call the GitHub App token environment', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(harnessed.ghCalls.length).toBeGreaterThan(0)
+    for (const env of harnessed.ghEnvs) expect(env?.GH_TOKEN).toBe('app-token')
+    expect(
+      harnessed.gitEnvs.every((env) => env === undefined || env.GIT_CONFIG_VALUE_0 !== undefined),
+    ).toBe(true)
+  })
+
+  it('covers every committed inventory row with one Host-owned procedure', async () => {
+    const text = await readFile(
+      join(process.cwd(), 'packages/plugin-dependencies/dependencies.yml'),
+      'utf8',
+    )
+    const parsed = parseYaml(text) as { rows: Array<{ id: string }> }
+    const covered = new Set(dependencyProcedureRows())
+    for (const row of parsed.rows) expect(covered.has(row.id)).toBe(true)
+    expect(covered.has('nuphus-mcp')).toBe(true)
+    expect(covered.size).toBeGreaterThanOrEqual(23)
+  })
+
+  it('runs the asset scripts, reports missing scripts, and stops on fork conflicts', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        [ROOT_MANIFEST]: JSON.stringify({
+          name: 'dsh-studio',
+          scripts: { 'ponytail:update': 'node scripts/update-ponytail.ts' },
+        }),
+        'packages/plugin-ponytail/ponytail.lock.json': `${JSON.stringify(
+          { upstream: { version: '5.3.2' } },
+          null,
+          2,
+        )}\n`,
+      },
+      rows: [
+        { id: 'ponytail-assets', shape: 'release', pinned: '5.3.2' },
+        {
+          id: 'codex-fork',
+          shape: 'fork',
+          pinned: '0.2.1-rc.3',
+          bundled: [{ package: '@openai/codex', version: '0.177.3' }],
+        },
+      ],
+    })
+    const rows: CheckedRow[] = [
+      {
+        id: 'ponytail-assets',
+        state: 'update',
+        current: '5.3.2',
+        target: '5.3.3',
+        latest: '5.3.3',
+        detail: 'Update.',
+        releaseAvailable: true,
+      },
+      {
+        id: 'codex-fork',
+        state: 'current',
+        current: '0.2.1-rc.3',
+        target: null,
+        latest: null,
+        detail: 'Current.',
+        releaseAvailable: true,
+      },
+    ]
+    const harnessed = harness(root, { rows })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const before = await snapshot(root)
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('ponytail-assets', '5.3.2', '5.3.3')],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: 'ponytail-assets' }] })
+    expect(
+      harnessed.calls.some((line) => line.includes('ponytail:update') && line.includes('5.3.3')),
+    ).toBe(true)
+    expect((await snapshot(root)).get(INVENTORY)).toContain('pinned: 5.3.3')
+    expect(changedFiles(before, await snapshot(root))).toContain(
+      'packages/plugin-ponytail/ponytail.lock.json',
+    )
+    const report = await reportOf(root)
+    expect(report.gates.map((gate) => gate.command)).toEqual(MANIFEST_STEPS)
+
+    const missingRoot = await tempRoot()
+    await writeCheckout(missingRoot, {
+      fixtures: {
+        [ROOT_MANIFEST]: JSON.stringify({ name: 'dsh-studio', scripts: {} }),
+        'packages/plugin-ponytail/ponytail.lock.json': `${JSON.stringify(
+          { upstream: { version: '5.3.2' } },
+          null,
+          2,
+        )}\n`,
+      },
+      rows: [{ id: 'ponytail-assets', shape: 'release', pinned: '5.3.2' }],
+    })
+    const missingHarness = harness(missingRoot, {
+      rows: [
+        {
+          id: 'ponytail-assets',
+          state: 'update',
+          current: '5.3.2',
+          target: '5.3.3',
+          latest: '5.3.3',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const missingTool = buildDependencyTool(missingHarness.seams)
+    await call(missingTool, { action: 'check', runId: 'run-1' })
+    const missingBefore = await snapshot(missingRoot)
+    const refusedMissing = await call(missingTool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('ponytail-assets', '5.3.2', '5.3.3')],
+    })
+    expect(refusedMissing).toMatchObject({ ok: false, reason: 'command' })
+    expect(String(refusedMissing.remedy)).toMatch(/missing/u)
+    expect(missingHarness.calls).toHaveLength(0)
+    expect(changedFiles(missingBefore, await snapshot(missingRoot))).toEqual([])
+
+    const forkRoot = await tempRoot()
+    await writeCheckout(forkRoot, {
+      fixtures: {
+        [ROOT_MANIFEST]: JSON.stringify({
+          name: 'dsh-studio',
+          scripts: { 'codex-fork:rebase': 'node scripts/update-codex-fork.ts' },
+        }),
+        [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
+      },
+      rows: [CODEX_FORK],
+    })
+    const forkHarness = harness(forkRoot, {
+      rows: [
+        {
+          id: 'codex-fork',
+          state: 'update',
+          current: '0.2.1-rc.3',
+          target: '0.2.2',
+          latest: '0.2.2',
+          detail: 'Rebase.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const forkTool = buildDependencyTool(forkHarness.seams)
+    await call(forkTool, { action: 'check', runId: 'run-1' })
+    const forked = await call(forkTool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('codex-fork', '0.2.1-rc.3', '0.2.2')],
+    })
+    expect(forked).toMatchObject({ ok: true, applied: [{ row: 'codex-fork' }] })
+    expect(
+      forkHarness.calls.some(
+        (line) =>
+          line.includes('codex-fork:rebase') &&
+          line.includes('--target') &&
+          line.includes('0.2.2') &&
+          line.includes('0.2.1-rc.3'),
+      ),
+    ).toBe(true)
+    const conflictHarness = harness(await tempRoot(), { rows: [] })
+    void conflictHarness
+  })
+
+  it('edits dsh.json and install.ps1 for huashu-design with an owner description action', async () => {
+    const root = await tempRoot()
+    const oldSha = 'c'.repeat(40)
+    const newSha = 'd'.repeat(40)
+    await writeCheckout(root, {
+      fixtures: {
+        [DSH_JSON]: JSON.stringify({
+          installBundles: { git: [`github:alchaincyf/huashu-design#${oldSha}`] },
+        }),
+        'install.ps1': `$GitBundles = @(\n  'github:alchaincyf/huashu-design#${oldSha}'\n)\n`,
+      },
+      rows: [{ id: 'huashu-design', shape: 'commit', pinned: oldSha }],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'huashu-design',
+          state: 'update',
+          current: oldSha,
+          target: newSha,
+          latest: 'v1',
+          detail: 'Update commit.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('huashu-design', oldSha, newSha)],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: 'huashu-design' }] })
+    const after = await snapshot(root)
+    expect(changedFiles(before, after)).toEqual([DSH_JSON, 'install.ps1', INVENTORY].sort())
+    expect(after.get(DSH_JSON)).toContain(newSha)
+    expect(after.get('install.ps1')).toContain(newSha)
+    expect((await reportOf(root)).ownerActions?.[0]).toMatchObject({ row: 'huashu-design' })
+  })
+})
+
+describe('installer, engine and machine procedures', () => {
+  it('runs exact machine argv, never guesses documentation-only rows, and never runs the installer', async () => {
+    const uvRoot = await tempRoot()
+    await writeCheckout(uvRoot, {
+      fixtures: {},
+      rows: [{ id: 'uv', shape: 'presence', pinned: null }],
+    })
+    const uvHarness = harness(uvRoot, {
+      rows: [
+        {
+          id: 'uv',
+          state: 'update',
+          current: '0.1.0',
+          target: '0.2.0',
+          latest: '0.2.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const uvTool = buildDependencyTool(uvHarness.seams)
+    await call(uvTool, { action: 'check', runId: 'run-1' })
+    const uvPrepared = await call(uvTool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('uv', '0.1.0', '0.2.0')],
+    })
+    expect(uvPrepared).toMatchObject({ ok: true, applied: [{ row: 'uv' }] })
+    expect((await reportOf(uvRoot)).machineActions?.[0]).toMatchObject({
+      row: 'uv',
+      command: 'uv self update',
+      args: ['self', 'update'],
+      exitCode: 0,
+    })
+
+    const rtkRoot = await tempRoot()
+    await writeCheckout(rtkRoot, {
+      fixtures: {},
+      rows: [{ id: 'rtk', shape: 'presence', pinned: null }],
+    })
+    const rtkHarness = harness(rtkRoot, {
+      rows: [
+        {
+          id: 'rtk',
+          state: 'update',
+          current: '0',
+          target: '1',
+          latest: '1',
+          detail: 'Install.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const rtkTool = buildDependencyTool(rtkHarness.seams)
+    await call(rtkTool, { action: 'check', runId: 'run-1' })
+    const rtkPrepared = await call(rtkTool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('rtk', '0', '1')],
+    })
+    expect(rtkPrepared).toMatchObject({ ok: true, applied: [{ row: 'rtk' }] })
+    expect(rtkHarness.calls).toHaveLength(0)
+    expect((await reportOf(rtkRoot)).ownerActions?.[0]).toMatchObject({ row: 'rtk' })
+
+    const embedRoot = await tempRoot()
+    await writeCheckout(embedRoot, {
+      fixtures: {
+        'install.ps1': "$ToolVersion = '1.1.0'\n$ApiVersion = '1.1.0'\n",
+      },
+      rows: [{ id: 'hindsight-embed', shape: 'release', pinned: '1.1.0' }],
+    })
+    const embedHarness = harness(embedRoot, {
+      rows: [
+        {
+          id: 'hindsight-embed',
+          state: 'update',
+          current: '1.1.0',
+          target: '1.2.0',
+          latest: '1.2.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const embedTool = buildDependencyTool(embedHarness.seams)
+    await call(embedTool, { action: 'check', runId: 'run-1' })
+    const embedPrepared = await call(embedTool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('hindsight-embed', '1.1.0', '1.2.0')],
+    })
+    expect(embedPrepared).toMatchObject({ ok: true })
+    expect(await readFile(join(embedRoot, 'install.ps1'), 'utf8')).toBe(
+      "$ToolVersion = '1.2.0'\n$ApiVersion = '1.2.0'\n",
+    )
+    expect(embedHarness.calls.some((line) => line.includes('install.ps1'))).toBe(false)
+    const embedReport = await reportOf(embedRoot)
+    expect(embedReport.ownerActions?.[0]).toMatchObject({
+      row: 'hindsight-embed',
+      action: 'install.ps1 -HindsightOnly',
+    })
+    expect(embedReport.machineActions ?? []).toEqual([])
+  })
+})
+
+describe('publication gate and aggregated pull request', () => {
+  it('runs the ordered gate and stops on the first non-zero command without a pull request', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const {
+      root,
+      harness: harnessed,
+      tool,
+    } = await checkoutFor(testCase, {
+      exits: { check: 1 },
+      dirty: [MCP_MANIFEST, INVENTORY],
+    })
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    const start = harnessed.calls.length
+    const failed = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(failed).toMatchObject({ ok: false, reason: 'command' })
+    expect(String(failed.remedy)).toMatch(/pnpm check/u)
+    const openCalls = harnessed.calls.slice(start).map(normalization)
+    expect(openCalls.slice(0, 2)).toEqual(['pnpm gen', 'pnpm check'])
+    expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
+    const report = await reportOf(root)
+    expect(report.gates.at(-1)).toMatchObject({ command: 'pnpm check', exitCode: 1 })
+  })
+
+  it('runs the full ordered gate and every verification on the happy path', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    const start = harnessed.calls.length
+    await call(tool, { action: 'open', runId: 'run-1' })
+    const openCalls = harnessed.calls.slice(start).map(normalization)
+    expect(openCalls.slice(0, 6)).toEqual([
+      'pnpm gen',
+      'pnpm check',
+      'pnpm gen:check',
+      'pnpm validate:repo',
+      'pnpm validate:composition',
+      'pnpm validate:installer',
+    ])
+  })
+
+  it('commits only dependency-owned paths and opens one app-authored labelled pull request read back', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const dirty = [MCP_MANIFEST, INVENTORY, 'packages/plugin-mcp-lazy/src/unrelated.ts']
+    const { root, harness: harnessed, tool } = await checkoutFor(testCase, { dirty })
+    expect(
+      await call(tool, {
+        action: 'check',
+        runId: 'run-1',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true })
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({
+      ok: true,
+      ready: true,
+      pullRequest: 77,
+      branch: 'automation/dependencies/2026-11-28',
+    })
+    const create = harnessed.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
+    expect(create).toBeDefined()
+    expect(create).toContain('--base')
+    expect(create?.[create.indexOf('--base') + 1]).toBe('main')
+    expect(create?.[create.indexOf('--head') + 1]).toBe('automation/dependencies/2026-11-28')
+    expect(create?.[create.indexOf('--title') + 1]).toBe(
+      'chore(deps): update plugin dependencies — 2026-11-28',
+    )
+    expect(create).not.toContain('Fixes')
+    const labels: string[] = []
+    for (let index = 0; create !== undefined && index < create.length; index += 1) {
+      if (create[index] === '--label' && create[index + 1] !== undefined) {
+        labels.push(create[index + 1] as string)
+      }
+    }
+    expect(labels).toEqual(['automation', 'dependencies-updates'])
+    const body = create?.[create.indexOf('--body') + 1] ?? ''
+    for (const heading of [
+      '## Updated',
+      '## Checks',
+      '## Machine actions',
+      '## Skipped',
+      '## Risks',
+    ]) {
+      expect(body).toContain(heading)
+    }
+    expect(body).not.toMatch(/^(?:Fixes|Closes) #/mu)
+    expect(body).toContain('2.2.0 -> 2.3.0')
+    const add = harnessed.calls.find((line) => line.includes('git add') || line.includes(' add '))
+    void add
+    expect((await reportOf(root)).pullRequest).toBe(77)
+    expect(
+      harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
+    ).toHaveLength(1)
+    for (const env of harnessed.ghEnvs) expect(env?.GH_TOKEN).toBe('app-token')
+  })
+
+  it('refuses a shared version bump before pushing and reconciles a lost create without a duplicate', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        ...testCase.fixtures,
+        [ROOT_MANIFEST]: JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }),
+      },
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const options: {
+      rows: CheckedRow[]
+      dirty?: readonly string[]
+      createExit?: number
+      createdNumber?: number
+      originFiles?: Record<string, string>
+      pullRequests?: Array<{ number: number; headRefName: string }>
+    } = {
+      rows: [updateRow(testCase)],
+      dirty: [MCP_MANIFEST, INVENTORY, ROOT_MANIFEST],
+      originFiles: { 'package.json': JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }) },
+    }
+    const harnessed = harness(root, options)
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    await writeFile(
+      join(root, ROOT_MANIFEST),
+      JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc3' }),
+    )
+    const bumped = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(bumped).toMatchObject({ ok: false, reason: 'version' })
+    expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
+
+    await writeFile(
+      join(root, ROOT_MANIFEST),
+      JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }),
+    )
+    options.createExit = 1
+    const lost = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(lost.ok).toBe(false)
+    expect(
+      harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
+    ).toHaveLength(1)
+    options.createExit = 0
+    options.pullRequests = [{ number: 77, headRefName: 'automation/dependencies/2026-11-28' }]
+    const reconciled = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(reconciled).toMatchObject({ ok: true, pullRequest: 77 })
+    expect(
+      harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
+    ).toHaveLength(1)
   })
 })

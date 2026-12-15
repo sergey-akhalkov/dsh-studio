@@ -1,7 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
-import { type ApprovalRecord, type ArchiveRecord, type ClaimRecord, type IssueBinding } from './state.js';
+import { type ApprovalRecord, type ArchiveRecord, type ClaimRecord, type IssueBinding, type MonitorRecord } from './state.js';
 /**
  * The read-only owner board: one row per change, its proposal and
  * implementation pull requests, the current state, and the next expected owner
@@ -26,6 +26,8 @@ export interface BoardRecords {
     readonly issues?: readonly IssueBinding[];
     /** Recorded archive transitions by pull-request number. */
     readonly archives?: Readonly<Record<number, ArchiveRecord>>;
+    /** Monitor records by pull-request number, for dependency check state. */
+    readonly monitors?: Readonly<Record<number, MonitorRecord>>;
 }
 export interface BoardRow {
     readonly change: string;
@@ -37,6 +39,14 @@ export interface BoardRow {
     readonly state: string;
     readonly nextAction: string;
 }
+export interface DependencyBoardRow {
+    readonly number: number;
+    readonly branch: string;
+    readonly state: string;
+    readonly nextAction: string;
+}
+/** Build the dependency rows: every open dependency pull request, outside change rows. */
+export declare function buildDependencyBoard(pullRequests: readonly PullRequestInfo[], records?: BoardRecords): DependencyBoardRow[];
 /** Build the board rows; only automation branches appear, newest state wins. */
 export declare function buildBoard(pullRequests: readonly PullRequestInfo[], records?: BoardRecords, now?: number): BoardRow[];
 /** Render the board as a short text table. */

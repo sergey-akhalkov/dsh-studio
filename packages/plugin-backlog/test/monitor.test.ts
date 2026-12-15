@@ -20,6 +20,7 @@ import {
   monitorChecksGreen,
   outstandingRemarks,
   planMonitor,
+  pullRequestKind,
   remarkReplyConfirmed,
   replyMarker,
 } from '../src/host/monitor.ts'
@@ -3030,5 +3031,86 @@ describe('monitor write actions', () => {
     }
     expect(after.decisions[0]?.action).toBe('present')
     expect(await readMonitorRecord(root, 5).then((record) => record?.archive)).toBeUndefined()
+  })
+})
+
+describe('dependency approval', () => {
+  const dependencyEntry = (overrides: Partial<MonitorEntry> = {}): MonitorEntry =>
+    entry({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/dependencies/2026-12-14',
+      },
+      receipt: 'missing',
+      integration: false,
+      ...overrides,
+    })
+  const decide = (entryValue: MonitorEntry) =>
+    planMonitor({
+      entries: [entryValue],
+      identity: IDENTITY,
+      repository: REPOSITORY,
+      now: NOW,
+    })[0]
+
+  it('plans merge for the owner approval on the presented dependency head without receipt or spec PASS', () => {
+    expect(pullRequestKind('automation/dependencies/2026-12-14')).toMatchObject({
+      kind: 'dependency',
+    })
+    expect(decide(dependencyEntry())).toMatchObject({ kind: 'dependency', action: 'merge' })
+  })
+
+  it('invalidates approval on a new head, ignores foreign and app reviews, and waits on red checks', () => {
+    const moved = dependencyEntry({
+      pullRequest: { ...dependencyEntry().pullRequest, headRefOid: NEXT },
+    })
+    expect(decide(moved)?.action).toBe('present')
+    const foreign = dependencyEntry({
+      reviews: [
+        {
+          id: 6,
+          login: 'stranger',
+          state: 'APPROVED',
+          commitId: HEAD,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+    })
+    expect(decide(foreign)?.action).toBe('wait')
+    const app = dependencyEntry({
+      reviews: [
+        {
+          id: 7,
+          login: 'dsh-agent[bot]',
+          state: 'APPROVED',
+          commitId: HEAD,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+    })
+    expect(decide(app)?.action).toBe('wait')
+    const red = dependencyEntry({
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+    })
+    expect(decide(red)?.action).toBe('wait')
+  })
+
+  it('merges the dependency pull request with the app token after live re-read', async () => {
+    const current = await harness({ headRefName: 'automation/dependencies/2026-12-14' })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      merged?: number
+    }
+    expect(merged).toMatchObject({ ok: true, merged: 5 })
+    const mergeCall = current.gh.calls.find(
+      (call) => call.args[0] === 'pr' && call.args[1] === 'merge',
+    )
+    expect(mergeCall?.args).toEqual(['pr', 'merge', '5', '--merge', '--match-head-commit', HEAD])
+    expect(current.receipts.issued).toHaveLength(0)
   })
 })
