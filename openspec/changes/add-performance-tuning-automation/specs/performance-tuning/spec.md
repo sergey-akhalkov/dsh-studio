@@ -272,6 +272,31 @@ Before ranking, the Host SHALL assess raw production observations. Repeated raw 
 - **WHEN** the caller passes `confirmations` for measured candidate ids with baseline, owner waits, dependency graphs, evidence-backed factors, verification, coverage, and criteria
 - **THEN** the Host recomputes the candidate and can return a verified optimization in confirmed or estimated mode through the registered `performance_evidence` tool without accepting a prebuilt candidate
 
+#### Scenario: Confirmed optimization needs a proven critical-path lowering
+
+- **WHEN** a confirmation supplies owner waits and baseline but its dependency graph is unsupported or a mandatory parallel operation makes engineering impact zero
+- **THEN** the registered tool returns the candidate as measured with `critical-path-unproven` and selection is quiet, never verified/optimization
+
+#### Scenario: Confirmed criteria merge and conflicts stay explicit
+
+- **WHEN** a confirmation supplies interval 7d and acceptance samples>=5 (possibly contradicting raw 17d/samples>=50)
+- **THEN** the candidate preserves the confirmed criteria, marks conflicting interval/acceptance in `impact.unknown` with gate `criteria-conflict`, and a canonical issue with 17d/samples>=50 suppresses as covered/none
+
+#### Scenario: Confirmed baseline counts recent raw repeats
+
+- **WHEN** the current window has one direct observation and two previous direct observations exist within the recent week, with a controlled baseline supplied by confirmation
+- **THEN** the current candidate counts samples=3 against that confirmed baseline and can be verified
+
+#### Scenario: Confirmation waits are clipped to the window
+
+- **WHEN** a confirmation owner wait lies entirely in the previous window or crosses the current window start
+- **THEN** it is clipped away or only its in-window recoverable tail counts; an out-of-window wait adds no today impact
+
+#### Scenario: Confirmation gap numbers are untrusted
+
+- **WHEN** a confirmation supplies exposureMs/knownDurationsMs=300000 for a raw 1ms observation with percentile 1ms or no measured durations
+- **THEN** the supplied numbers are discarded, the measured sum (1ms or absent) is used, and the gap is rejected as quiet
+
 #### Scenario: Exposure sums measured durations
 
 - **WHEN** raw observations measure 1000ms, 120000ms, and 121000ms and a confirmation supplies D8 gap justification
@@ -668,6 +693,41 @@ The job SHALL reconcile candidates against issues, active changes, PRs, and priv
 - **WHEN** a candidate says `review latency` and an existing issue says `review admission latency`
 - **THEN** the two significant mechanism token sets are not equal and do not suppress each other; generic `latency` is ignored while `review admission` matches `review admission`
 
+#### Scenario: Criteria conflicts on a canonical PR precede issue commenting
+
+- **WHEN** an open app canonical issue matches 7d/samples>=5 and a same-fingerprint canonical PR states 30d/samples>=50
+- **THEN** reconciliation checks the PR conflict first and returns covered/none, not comment/reopen on the issue
+
+#### Scenario: Decimal criterion boundaries include fractional tokens
+
+- **WHEN** the candidate criterion is `p95 <= 5` and the existing body states `p95 <= 5.5`
+- **THEN** the values conflict and reconciliation suppresses instead of confirming a prefix match
+
+#### Scenario: Remainder reconciliation updates measurement-gap identity and checks all sources
+
+- **WHEN** a measurement-gap candidate has a partial change remainder with a different mechanism/acceptance
+- **THEN** the derived remainder candidate also replaces `gap.missingMeasurement` and `gap.acceptance`; an issue for the original mechanism does not suppress the remainder, while a foreign canonical measurement issue, matching pull request, full active change, or full private record for the remainder does suppress it with none
+
+#### Scenario: Incomplete CLI app author remains unknown and comments require viewer confirmation
+
+- **WHEN** GitHub CLI returns `{login:'app/', is_bot:true}` for a marker-lost issue or a bare app login such as `dsh-agent` for a comment without `viewerDidAuthor:true`
+- **THEN** authorship stays unknown, pending creates/comments and run slots are preserved without resend; `viewerDidAuthor:true` confirms the bare login form, and a confirmed foreign author is not treated as the app
+
+#### Scenario: Terminal recovery preserves report and research history
+
+- **WHEN** an expired pending window is confirmed and reclaimed by another session with `report: runs/verified`, or a quiet/published completion carries an earlier report
+- **THEN** the terminal record keeps that report reference and includes both the original and recovering session in researchSessions
+
+#### Scenario: Measurement-gap remainder must be suitable and blank criteria stay private
+
+- **WHEN** an active change or private record offers a measurement-gap remainder with blank acceptance/mechanism or gap exposure below the D8 floor, or a canonical issue/PR conflicts for the remainder fingerprint
+- **THEN** the remainder is not published with create; the window stays covered/partial or covered/none from all four existing-work sources
+
+#### Scenario: Mixed shared minimum operators cover every coordinated count
+
+- **WHEN** acceptance says `minimum 3 observations and 5 runs` or `at least 3 observations and no fewer than five runs`
+- **THEN** the effective minimum is five; four observations stay pending and five can improve, with digit and word counts sharing the applicable operators
+
 #### Scenario: Numeric criteria use token boundaries
 
 - **WHEN** an existing issue or PR body says `samples>=50` and the candidate criterion is `samples>=5`
@@ -792,13 +852,13 @@ The Host SHALL atomically freeze window bounds, mode, type, candidate id, canoni
 
 #### Scenario: Accepted create without a marker keeps every ambiguous pending entry
 
-- **WHEN** publication of finding B searches unlabelled issues while pending finding A's app-authored title matches an issue that lost its marker (or the read lacks body/title data)
-- **THEN** pending A is preserved, its run slot remains occupied, B may proceed only within its own limit, and retrying A with the stored title stops without creating a duplicate; the same rule is applied to each pending entry being cleared
+- **WHEN** publication of another finding searches unlabelled issues while pending finding A's stored title matches an issue with app or unknown authorship that lost its marker (or the read lacks body/title data)
+- **THEN** pending A is preserved, its run slot remains occupied, other findings proceed only within their own limit, and retrying A with the stored title stops without a duplicate; only confirmed foreign authorship is excluded, and the rule is applied to each cleared pending entry
 
-#### Scenario: Lost comment reply with incomplete author stays pending
+#### Scenario: Lost comment reply with incomplete author or body stays pending
 
-- **WHEN** an occurrence comment was sent or may have been sent, a matching marker comment exists, and its author is missing/incomplete
-- **THEN** the publisher preserves pendingEvents and sends no duplicate until authorship can be verified
+- **WHEN** an occurrence comment was sent or may have been sent, a matching marker comment has a missing/incomplete author, or a pending occurrence sees an app comment returned without body text
+- **THEN** the publisher treats the read as incomplete, preserves pendingEvents, sends no duplicate until verification is possible, and keeps the event journaled
 
 #### Scenario: Publication bypasses the frozen intent
 
@@ -958,6 +1018,21 @@ The job SHALL compare subsequent supported measurements with the recorded baseli
 
 - **WHEN** comparable follow-up evidence meets the recorded target without an observed guardrail regression
 - **THEN** the private report records the measured improvement and stops routine recurrence comments
+
+#### Scenario: Alphanumeric modifiers remain eligible in minimum phrases
+
+- **WHEN** acceptance says `minimum 5 E2E runs` or `at least 5 p95 measurements`
+- **THEN** the minimum is five: four observations stay pending and five can improve; standalone numeric tokens are never swallowed as modifiers
+
+#### Scenario: Freeze rejects mutable title suffixes and accepts documented forms
+
+- **WHEN** freeze receives a structurally valid title containing a date, version (v1.2.3), percentage, rate, or #rank in either component or mechanism
+- **THEN** it is refused with the window still claimed; `[Performance][Optimize] Workflows - eliminate repeated history verification` and `[Performance][Measure] Workflows - measure review request-to-admission latency` pass freeze unchanged using the publisher's ASCII ` - ` separator
+
+#### Scenario: Every publisher authorization reads the clock freshly
+
+- **WHEN** the lease expires during GitHub list/read calls or between a reopen and the next label/comment write
+- **THEN** each authorizeWrite evaluates the clock function again, refuses the operation before that external write, and sends no create/comment/label edit
 
 #### Scenario: Sentence word minima restrict the numeral vocabulary
 

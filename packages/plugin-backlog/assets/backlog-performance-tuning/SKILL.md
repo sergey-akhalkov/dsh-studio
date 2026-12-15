@@ -266,3 +266,19 @@ session; no other write is made.
 - Freeze accepts only canonical structured titles and canonical label sets, stores label order, and every publisher external write rechecks owner/lease/session/logical runId. Accepted creates without markers keep every ambiguous pending entry and its cap slot; lost-reply comments with incomplete authors keep pendingEvents and send no duplicate.
 - Reconciliation checks full coverage from all work types before partial remainders, re-reconciles remainders, requires equal distinguishing mechanism tokens and token-boundary numeric criteria, and suppresses PR criteria conflicts. Follow-up minima in sentences accept numerals one..ten and take the maximum of all occurrences.
 
+
+## Round-six hardening
+- Every publisher authorization evaluates the injected clock function afresh (lease expiry during GitHub reads or between reopen and label/comment writes refuses before that write); title separator is ASCII  -  in both documentation and freeze.
+- Confirmations must prove critical path: dependency-unsupported or zero engineering impact gives gate critical-path-unproven and stays measured/quiet. Confirmation interval/acceptance merge into the candidate with explicit conflict gates; owner waits are clipped to the window; confirmed baselines count direct recent-week repeats for samples; confirmation exposure numbers are untrusted and gaps without a measured duration sum are rejected.
+- Freeze rejects mutable date/version/percent/rate/rank tokens in either title part. Registered Vitest measurements use expanded research exclusions and fail closed on unknown origin. Criteria boundaries include decimal fractions; remainder reconciliation updates gap missingMeasurement/acceptance; minimum words allow alphanumeric modifiers (E2E/p95) but not standalone numerals.
+
+
+### Section3 follow-through
+- Pending accepted creates whose stored title matches an app OR unknown-author issue without a marker stay pending and keep their run slot; only confirmed foreign authors are ignored. Pending occurrence comments with missing body or incomplete/unknown marker author are incomplete reads: preserve pendingEvents and send no duplicate.
+- Remainder reconciliation updates gap.missingMeasurement/gap.acceptance and checks issues (including foreign canonical measurement issues), pull requests, full active changes, and full private records. Freeze rejects ranks, durations, years, versions, and percentages in either title part. Minimum parsing supports shared/mixed operators across digit and word counts (minimum 3 observations and 5 runs; at least 3 observations and no fewer than five runs), taking the maximum.
+
+
+### Final section3 notes
+- Incomplete issue logins including app/ without a name are unknown and preserve pending/slots. Comments use viewerDidAuthor to confirm the bare CLI original app login (e.g. dsh-agent); without evidence bare app-slug logins stay unknown and pending comments are not resent; foreign authors are not app-confirmed.
+- Expired pending recovery merges researchSessions before both branches and keeps the request/previous report reference on published; quiet/published completion preserves report. Remainders must satisfy every non-blank acceptance criterion and re-apply measurement-gap D8 suitability; all four existing-work sources are checked for conflicts/full coverage. Minimum grammar includes no fewer than/not less than and minimum: for digits and words one..ten.
+

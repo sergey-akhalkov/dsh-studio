@@ -51,7 +51,7 @@ interface FakeIssue {
   state: string
   labels: string[]
   author: FakeAuthor
-  comments: { author?: FakeAuthor; body: string }[]
+  comments: { author?: FakeAuthor; body: string; viewerDidAuthor?: boolean }[]
 }
 
 interface RecordedCall {
@@ -263,6 +263,9 @@ class FakeGithub {
               : {
                   comments: visible.map((comment) => ({
                     body: comment.body,
+                    ...(comment.viewerDidAuthor === undefined
+                      ? {}
+                      : { viewerDidAuthor: comment.viewerDidAuthor }),
                     ...(comment.author === undefined ? {} : { author: comment.author }),
                   })),
                 }),
@@ -1388,7 +1391,7 @@ describe('issue publisher', () => {
     await writeIdentity(root, IDENTITY)
     const github = new FakeGithub()
     const config = parseBacklogConfig(
-      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 2 }] }),
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 3 }] }),
       root,
     )
     const a = {
@@ -1397,7 +1400,7 @@ describe('issue publisher', () => {
       labels: ['priority:P1'],
       occurrence: 'window-a',
       runId: 'run-1',
-      cap: 2,
+      cap: 3,
     }
     const b = {
       ...a,
@@ -1423,6 +1426,63 @@ describe('issue publisher', () => {
     ).rejects.toThrow(/has the unfinished create title but not its marker/u)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
     expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+    ;(issueA as { author?: unknown }).author = { login: 'app/', is_bot: true }
+    expect(
+      await publishDraft(
+        input(root, github, config, {
+          ...a,
+          title: 'Finding C cleanup',
+          occurrence: 'window-c',
+        }),
+      ),
+    ).toMatchObject({ action: 'created', issue: 3 })
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+    await expect(
+      publishDraft(input(root, github, config, { ...a, occurrence: 'window-a3' })),
+    ).rejects.toThrow(/has the unfinished create title but not its marker/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(3)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+    delete (issueA as { author?: unknown }).author
+    await expect(
+      publishDraft(input(root, github, config, { ...a, occurrence: 'window-a4' })),
+    ).rejects.toThrow(/has the unfinished create title but not its marker/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(3)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprintA]).toBeDefined()
+  })
+
+  it('confirms bare CLI app comment login only with viewerDidAuthor and preserves unknown pending', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const call = (occurrence: string) => input(root, github, config, { occurrence })
+    await publishDraft(call('window-1'))
+    github.failAfterComment = true
+    await expect(publishDraft(call('window-2'))).rejects.toThrow(/transient read failure/u)
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('issue missing')
+    const comment = issue.comments.at(-1)
+    if (comment === undefined) throw new Error('posted comment missing')
+    comment.author = { login: 'dsh-agent' }
+    comment.viewerDidAuthor = true
+    expect(await publishDraft(call('window-2'))).toMatchObject({ action: 'unchanged', issue: 1 })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    github.failAfterComment = true
+    await expect(publishDraft(call('window-3'))).rejects.toThrow(/transient read failure/u)
+    const second = issue.comments.at(-1)
+    if (second === undefined) throw new Error('second comment missing')
+    second.author = { login: 'dsh-agent' }
+    delete second.viewerDidAuthor
+    const before = callsOf(github, 'issue', 'comment').length
+    await expect(publishDraft(call('window-3'))).rejects.toThrow(/author could not be verified/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(before)
+    second.author = { login: 'foreign-user' }
+    second.viewerDidAuthor = false
+    expect(await publishDraft(call('window-3'))).toMatchObject({ action: 'commented', issue: 1 })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(before + 1)
   })
 
   it('keeps a lost-reply comment pending when the author is incomplete and sends no duplicate', async () => {
@@ -1446,6 +1506,14 @@ describe('issue publisher', () => {
     delete (posted as { author?: { login: string; is_bot?: boolean } }).author
     const before = callsOf(github, 'issue', 'comment').length
     await expect(publishDraft(call('window-2'))).rejects.toThrow(/author could not be verified/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(before)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      pendingEvents: [{ fingerprint, occurrence: 'window-2' }],
+    })
+    delete (posted as { body?: string }).body
+    await expect(publishDraft(call('window-2'))).rejects.toThrow(
+      /author could not be verified|could not be read back/u,
+    )
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(before)
     expect(await readPublication(root, 'exploratory')).toMatchObject({
       pendingEvents: [{ fingerprint, occurrence: 'window-2' }],

@@ -690,3 +690,62 @@ registry additions before applying the complete modified requirements.
   maximum across all numeric/word occurrences in sentence forms (`Collect five samples or more`,
   `minimum 3 observations and 5 runs or more`). Publisher tests inject a clock seam (`now`) rather than
   depending on Date.now/calendar date; production defaults to the real clock.
+
+## Round-six hardening (D3, D8, D10, D11, D12, D14, D16)
+
+- **D14 fresh clock at every authorization**: the publisher carries the `guardNow` clock function, not a
+  frozen timestamp. Each `authorizeWrite` invocation evaluates it again, so lease expiry during GitHub
+  list/read calls or between reopen and the next label/comment write refuses the operation before that
+  write. The tool guard also evaluates `now()` on entry; direct `publishDraft` callers default to the real
+  clock. Deterministic tests advance a mutable clock through fake reads.
+- **D3/D8 confirmed critical path and criteria**: confirmations supply evidence fragments, and the Host
+  gates an optimization as `critical-path-unproven` when its dependency graph is unsupported or its
+  computed engineering impact is zero (for example a mandatory parallel operation dominates); such a
+  candidate stays measured/quiet even with positive owner wait. Confirmation interval/acceptance are
+  merged (first defined value preserved) and differing values from another observation add explicit
+  interval/acceptance conflicts and the `criteria-conflict` gate. Measurement-gap confirmations cannot
+  supply trusted exposure numbers: `exposureMs`/`knownDurationsMs` from a confirmation are reset to zero
+  and only measured durations may replace them by their sum; with no measured sum the gap is rejected.
+- **D3 current-window repeats and clipping**: a confirmed baseline is also the baseline against which
+  direct raw repeats from the seven-day recent source are counted, so one current observation plus two
+  earlier direct observations yield samples=3 and can be verified in `current`. Confirmation owner waits
+  pass through `clipObservation` with the window bounds; waits entirely before the window are removed and
+  intersecting waits keep only their in-window recoverable tail.
+- **D10/D14 title, criteria, and minimum boundaries**: freeze rejects mutable date/version/percent/rate/#rank
+  tokens in either the component or mechanism while accepting the documented hyphen-separated examples;
+  the interface and skill use the publisher's ASCII ` - ` separator consistently. Numeric criteria match at
+  alphanumeric and decimal-fraction boundaries (`p95 <= 5` does not match `p95 <= 5.5`). Canonical PR
+  criteria conflicts are checked before an eligible canonical issue comment/reopen. `remainderCovered`
+  updates `gap.missingMeasurement` and `gap.acceptance` on the derived remainder candidate. Minimum phrases
+  allow alphanumeric modifiers (`E2E`, `p95`) while rejecting standalone numerals/number words as modifiers
+  and taking the maximum across occurrences.
+- **D11 Vitest and hierarchy**: the index passes `expandExclusions(query)` to `readVitestMeasurements`, so
+  descendant research sessions excluded via `sessionQuery` are skipped just like workflow/review records;
+  unknown report origin remains fail-closed when exclusions exist. Missing session hierarchy still fails
+  workflows/reviews closed with no observations.
+- **D14/D16 section3 follow-through**: an app-authored or unknown-author issue with the stored unfinished
+  create title but no marker keeps pending for each cleared entry; only confirmed foreign authorship is
+  excluded. A pending occurrence comment whose matching app comment has no body is an incomplete read:
+  pendingEvents is preserved and no duplicate is sent. `remainderCovered` checks all sources (issues
+  including foreign canonical measurement issues, pullRequests, full active changes, full private
+  records) using the remainder's own mechanism/missingMeasurement and acceptance, updating
+  `gap.missingMeasurement` and `gap.acceptance`. Freeze additionally rejects ranks, durations, years, and
+  version/percent tokens in either title part while preserving `claimed`. Minimum parsing handles shared
+  introductory operators and mixed digit/word coordinated counts (`minimum 3 observations and 5 runs`,
+  `at least 3 observations and no fewer than five runs`) taking the maximum (4 pending, 5 improved).
+- **D16/D14 final section3 additions**: `completeAuthorLogin` classifies empty, malformed, slash-ended and
+  `app/` without a name as unknown, so marker-lost pending creates survive GitHub CLI 2.97 incomplete
+  author responses. Comment authorization uses `commentAuthorState`: bare original GraphQL app login
+  (`dsh-agent`) is confirmed only with `viewerDidAuthor:true` (or otherwise recognized app identity);
+  without that evidence a bare app-slug login stays unknown and a pending comment is not resent, while a
+  confirmed foreign author is not app-authored. Terminal window transitions (including expired-pending
+  reconciliation to published on a new claim) retain the request/previous `report` reference and merge
+  `researchSessions` before both recovery branches so the second session is never lost. Remainder
+  suitability requires non-blank mechanism and every acceptance criterion, and re-applies
+  `measurementGapQualifies` to the selected remainder measurement for active changes and private records;
+  remainder coverage conflicts reuse all-source canonical issue/PR checks. Operators `no fewer than` /
+  `not less than` and `minimum:`/colon forms participate in the shared digit/word count grammar, as do
+  reverse colon forms (`Samples: >= 5`, `runs: ≥5`) alongside lower minima (`at least 3 samples`), taking
+  the maximum so four observations stay pending and five improve. Pending occurrence comments with an
+  unreadable body and possible app authorship preserve pendingEvents; marker-lost creates with absent
+  author remain unknown and pending too.

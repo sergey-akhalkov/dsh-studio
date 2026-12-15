@@ -150,6 +150,18 @@ function authorize(context) {
     }
     return { job, recurrence };
 }
+/** Dates, versions, percentages, measured rates, and ranks make a title mutable. */
+function hasMutableTitleToken(part) {
+    return (/\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/u.test(part) ||
+        /(?:^|[^a-z0-9])v?\d+\.\d+(?:\.\d+)*\b/iu.test(part) ||
+        /\b\d+(?:\.\d+)?\s*%/u.test(part) ||
+        /\b\d+(?:\.\d+)?\s*(?:milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|min|hours?|hrs?|h|days?|d|p\d{2}|samples?|observations?|runs?|trials?|measurements?|tasks?|reviews?)\b/iu.test(part) ||
+        /#\d+\b/u.test(part) ||
+        /\b(?:rank|ranks|top|no\.?|number)\s*#?-?\d+\b/iu.test(part) ||
+        /\bv\d+(?:\.\d+)*\b/iu.test(part) ||
+        /\b(?:19|20)\d{2}\b/u.test(part) ||
+        /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,)?\s+\d{4}\b/iu.test(part));
+}
 function isValidIntent(value) {
     if (!isRecord(value))
         return false;
@@ -214,7 +226,9 @@ function isValidIntent(value) {
         titleMechanism !== collapseWhitespace(titleMechanism) ||
         rest.indexOf(' - ', separator + 3) !== -1 ||
         !/[a-z]/iu.test(titleComponent) ||
-        !/[a-z]/iu.test(titleMechanism)) {
+        !/[a-z]/iu.test(titleMechanism) ||
+        hasMutableTitleToken(titleComponent) ||
+        hasMutableTitleToken(titleMechanism)) {
         return false;
     }
     if (occurrence !== performanceWindowKey(window.instant))
@@ -352,6 +366,13 @@ async function claimWindow(request, context, auth, records) {
             }
             return { ok: true, action: 'claim', record: existing, records, replayed: true };
         }
+        const researchSessions = [
+            ...new Set([
+                ...(existing.researchSessions ?? []),
+                ...(existing.owner?.sessionId === undefined ? [] : [existing.owner.sessionId]),
+                ...(context.callerSessionId === undefined ? [] : [context.callerSessionId]),
+            ]),
+        ];
         // An expired lease is reconciled before any new attempt can own the window.
         if (existing.state === 'pending' && existing.selection !== undefined) {
             if (selectionBelongsToWindow(existing.selection, instant) &&
@@ -361,19 +382,14 @@ async function claimWindow(request, context, auth, records) {
                     state: 'published',
                     outcome: 'published',
                     updatedAt: nowIso,
+                    ...(researchSessions.length === 0 ? {} : { researchSessions }),
+                    ...(request.report === undefined ? {} : { report: request.report }),
                 };
                 await writeJsonFile(performanceWindowFile(context.checkoutPath, instant), published);
                 const next = okRecords(records.map((record) => (record.instant === instant ? published : record)));
                 return { ok: true, action: 'claim', record: published, records: next, replayed: true };
             }
         }
-        const researchSessions = [
-            ...new Set([
-                ...(existing.researchSessions ?? []),
-                ...(existing.owner?.sessionId === undefined ? [] : [existing.owner.sessionId]),
-                ...(context.callerSessionId === undefined ? [] : [context.callerSessionId]),
-            ]),
-        ];
         const reconciled = {
             ...existing,
             state: existing.state,

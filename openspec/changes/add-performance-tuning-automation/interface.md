@@ -137,8 +137,12 @@ label, so no `LabelMap` key is added.
 
 Title forms:
 
-- `[Performance][Optimize] <component> — <stable mechanism>`
-- `[Performance][Measure] <component> — <the missing measurement>`
+- `[Performance][Optimize] <component> - <stable mechanism>`
+- `[Performance][Measure] <component> - <the missing measurement>`
+
+The single separator is ASCII space-hyphen-space (` - `), identical to the publisher canonical
+title and freeze validation. Both documented examples (`Workflows - eliminate repeated history
+verification`, `Workflows - measure review request-to-admission latency`) pass freeze unchanged.
 
 Body sections, in order: expected daily impact table (owner, engineering, compute, ranks, evidence and
 cause confidence), why this bottleneck was selected with the anonymous candidate table, evidence
@@ -171,6 +175,51 @@ in the same section order.
   numeric/token boundaries; equal significant mechanism tokens; app login forms via `isAppLogin`; pending
   create notes are retained per entry when app title matches without marker; publisher preserves pending
   comments with incomplete author data.
+
+## Round-six interface additions
+
+- `PublishInput.guardNow` is a `() => number` clock function (not a number); `authorizeWrite` evaluates it
+  for every operation, and `PublishToolDeps.now` supplies the same function to the tool guard.
+- `InvestigationConfirmation` interval/acceptance merge into the candidate with explicit conflict
+  unknowns/gates; confirmation owner waits are clipped to the window; confirmation gap
+  exposure/known-duration numbers are discarded (0) and replaced only by the measured duration sum when
+  present. A dependency-unsupported/zero-engineering impact gates optimization as
+  `critical-path-unproven`; `impact.unknown` carries interval-conflict/acceptance-conflict and gate
+  `criteria-conflict`. Current-window confirmed baselines count direct repeats from the seven-day source.
+- `performance_evidence` registered tool passes expanded research exclusions to Vitest test measurements;
+  unknown-origin reports stay skipped when exclusions exist. Freeze rejects date/version/percent/rate/#rank
+  tokens in either title part; documented canonical examples use the publisher's ASCII ` - ` separator and
+  pass freeze unchanged. Decimal-aware token boundaries compare criteria; remainder reconciliation updates
+  gap missingMeasurement/acceptance; minimum parsing admits alphanumeric modifiers E2E/p95 but not
+  standalone numerals.
+
+## Section3 follow-through interface notes
+
+- `withoutAbsentMarker` and the unlabelled current-pending guard preserve a pending create whose stored
+  title matches an app or unknown author issue without a marker; only confirmed foreign authors are
+  ignored. `updateDraft` treats a pendingOccurrence comment with missing body or unknown marker author as
+  an incomplete read: journal updates keep pendingEvents and throw before duplicate comment.
+- `remainderCovered` updates `gap.missingMeasurement`/`gap.acceptance` and checks issues (including foreign
+  canonical measurement issues), pullRequests, full active changes, and full private records.
+- Freeze's `hasMutableTitleToken` covers dates/years, ISO versions/v-prefixed versions, percentages,
+  durations with units, `#rank` and rank/top/number words in either title part. Mixed operator minimum
+  parsing supports shared prefix and coordinated digits/words (minimum/at least/no fewer than/not less
+  than) and takes the maximum.
+
+## Final section3 interface notes
+
+- `completeAuthorLogin` treats empty/slash-only/`app/`-without-name logins as unknown. Comments expose
+  optional `viewerDidAuthor`; `commentAuthorState` uses it (true → app for bare original GraphQL login),
+  otherwise recognized app login evidence, with bare app-slug login without evidence → unknown (pending
+  preserved) and other logins → foreign. Issue and comment pending guards preserve unknown authors.
+- Window claim reconciliation merges `researchSessions` before confirmed-published return, retains
+  `request.report ?? existing.report`, and publish/quiet terminal results keep request or prior report.
+- `remainderCovered` checks canonical conflicts and full coverage across issues (including foreign
+  canonical measurement issues), pull requests, full active changes and full private records without
+  recursing into partial remainders; `remainderSuitable` requires every acceptance criterion non-blank and
+  re-runs `measurementGapQualifies` on the selected measurement. Minimum grammar accepts
+  `minimum:`, `no fewer than`, `not less than` with digits and words one..ten, shared prefix and mixed
+  coordinated counts; rank/duration/sample suffix tokens are rejected in canonical titles.
 
 ## Checks
 
