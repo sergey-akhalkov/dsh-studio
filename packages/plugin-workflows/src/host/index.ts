@@ -99,7 +99,9 @@ import {
   CONTINUOUS_EXECUTION_DEFAULTS,
   type ContinuousExecutionConfig,
 } from './execution/contracts.js'
+import { checkpointIdFor } from './execution/dispatch.js'
 import { createContinuousExecutionManager } from './execution/manager.js'
+import { ExecutionMetrics } from './execution/metrics.js'
 import { resolveContinuousExecutionSettings, type ScopeResolver } from './execution/scope.js'
 import {
   adaptUserQuestions,
@@ -2055,10 +2057,30 @@ export function apply(
       }
     },
   }
+  const executionMetrics = new ExecutionMetrics()
+  const flashReviewer = reviewers.flash
+  const executionAssessmentRoute =
+    flashReviewer === undefined
+      ? { available: false, reason: 'the reviewers.flash assessment route is not configured' }
+      : {
+          provider: flashReviewer.provider,
+          ...(flashReviewer.model === undefined ? {} : { model: flashReviewer.model }),
+          ...(flashReviewer.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: flashReviewer.reasoningEffort }),
+          available: true,
+        }
+  const executionRuntimeAdapter = {
+    runtime: () => optionalService<SubagentRuntime>('subagents'),
+    agent: (sessionId: string) => (ctx.get('agents') as AgentsService | undefined)?.get(sessionId),
+  }
   const executionService = createContinuousExecutionManager({
     config: continuousExecutionConfig,
     resolver: executionScopeResolver,
     auth: () => HostAuth.load().catch(() => undefined),
+    runtime: executionRuntimeAdapter,
+    metrics: executionMetrics,
+    assessmentRoute: executionAssessmentRoute,
   })
   try {
     ctx.provide('workflowsExecution', executionService)
@@ -3939,18 +3961,65 @@ export function apply(
   }
 
   /** The lane one tagged worker start names, resolved before dispatch. */
-  const laneStartTarget = (
+  const laneStartTarget = async (
     workspace: string,
     session: string,
     turn: number | undefined,
     args: Readonly<Record<string, unknown>>,
     checkpointRoot: string = workspace,
-  ): PendingLaneStart | undefined => {
+  ): Promise<PendingLaneStart | undefined> => {
     const tags: readonly LaneStartTag[] = startTagsOf(args)
     if (tags.length !== 1) return undefined
     const tag = tags[0] as LaneStartTag
     // The installed subagent tool forwards only cwd; workdir is a shell field.
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined
+    try {
+      const managed = await executionService.resolveLaneStart({
+        workspace,
+        sessionId: session,
+        ...(turn === undefined ? {} : { turn }),
+        checkpointId:
+          tag.kind === 'checkpoint'
+            ? (tag.checkpointId ?? '')
+            : turn === undefined
+              ? ''
+              : checkpointIdFor(session, turn),
+        laneId:
+          tag.kind === 'checkpoint'
+            ? (tag.laneId ?? '')
+            : `${tag.change ?? ''}#${String(tag.n ?? '')}`,
+        kind: tag.kind,
+        ...(tag.kind === 'plan' ? { change: tag.change, n: tag.n } : {}),
+        arguments: args,
+        ...(cwd === undefined ? {} : { cwd }),
+      })
+      if (
+        managed !== undefined &&
+        managed.confirmed === true &&
+        managed.checkpointId !== undefined &&
+        managed.assignmentId !== undefined &&
+        managed.fingerprint !== ''
+      ) {
+        return {
+          callId: '',
+          change: tag.kind === 'plan' ? (tag.change ?? '') : '',
+          laneKey: managed.laneKey,
+          ...(tag.kind === 'plan' ? { planTag: `${tag.change ?? ''}#${String(tag.n ?? '')}` } : {}),
+          fingerprint: managed.fingerprint,
+          mode: managed.mode,
+          ...(managed.scope === undefined ? {} : { scope: managed.scope }),
+          ...(managed.root === undefined ? {} : { root: managed.root }),
+          ...(managed.root === undefined ? {} : { store: managed.root }),
+          ...(cwd !== undefined
+            ? { cwd }
+            : managed.root !== undefined
+              ? { cwd: managed.root }
+              : {}),
+        }
+      }
+    } catch {
+      // An unverifiable managed binding falls through to the ordinary record path.
+    }
     if (tag.kind === 'plan') {
       const change = tag.change ?? ''
       let plan: string
@@ -4230,6 +4299,9 @@ export function apply(
         undefined,
     )
     if (uncertified) return undefined
+    const managed = await executionService
+      .checkpointContext(workspace, session, journal.time())
+      .catch(() => undefined)
     const decision = await evaluateOwnedLaneGate({
       workspace,
       change,
@@ -4241,6 +4313,7 @@ export function apply(
       checkpointRoot: agent.session.header.cwd ?? workspace,
       resolvePaths: () => lanePathsFor(agent, workspace),
       ...(retainedTicks === undefined ? {} : { retainedTicks: [...retainedTicks] }),
+      ...(managed === undefined ? {} : { managed }),
     })
     return decision.decision === 'refuse' ? decision.steer : undefined
   }
@@ -6005,6 +6078,9 @@ export function apply(
         await flushStepPhases(workspace, String(session.id))
         const summary = `turn ${String(payload.turn)} stop attempt`
         if (payload.signal?.aborted === true) return
+        if (payload.agent.session.header.origin !== 'subagent') {
+          void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close')
+        }
         void record(
           workspace,
           {
@@ -6526,6 +6602,24 @@ export function apply(
             // A start belongs to this parent only; a foreign-parent child must
             // never satisfy a pending tagged call.
             if (parent !== session) return
+            {
+              const childAgent = services.agents.get(String(info.id))
+              const childCwd =
+                childAgent === undefined
+                  ? undefined
+                  : (childAgent.session.header.cwd ?? sessionCwd(services, childAgent.session))
+              void executionService
+                .observeRuntime(workspace, {
+                  childId: String(info.id),
+                  runId: String(info.runId),
+                  parentSessionId: parent,
+                  ...(childCwd === undefined ? {} : { cwd: childCwd }),
+                  accepted: true,
+                  active: true,
+                  provider: String(info.provider ?? ''),
+                })
+                .catch(() => undefined)
+            }
             const runId = String((info as { runId?: unknown }).runId ?? '')
             const handle = String(info.id)
             const resumed = pendingLaneResumes.get(`${session}\u0000${handle}`)
@@ -6588,6 +6682,36 @@ export function apply(
         agent.ctx.on('subagent/end', (info) => {
           try {
             recordSubagent(agent, 'subagent/end', info)
+            {
+              const endSession = String(agent.session.id)
+              const endWorkspace = workspaceFor(services, agent.session)
+              const endParent = String(
+                (info as { parentSessionId?: unknown }).parentSessionId ?? endSession,
+              )
+              if (endWorkspace !== undefined) {
+                void executionService
+                  .observeRuntime(endWorkspace, {
+                    childId: String(info.id),
+                    runId: String(info.runId),
+                    parentSessionId: endParent,
+                    exited: true,
+                    stopReason: describe((info as SubagentRunEndInfo).stopReason),
+                  })
+                  .then(async () => {
+                    await executionService.recordSessionMilestone(
+                      endWorkspace,
+                      endParent,
+                      'worker_end',
+                    )
+                    await executionService.recordSessionMilestone(
+                      endWorkspace,
+                      endParent,
+                      'resource_release',
+                    )
+                  })
+                  .catch(() => undefined)
+              }
+            }
             // An exited child no longer assigns its lane, and its root is free.
             const session = String(agent.session.id)
             const workspace = workspaceFor(services, agent.session)
@@ -11225,6 +11349,9 @@ export function apply(
         }
         const command = shellCommandOf(exec)
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
+        if (exec.name === 'work_checkpoint') {
+          void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint')
+        }
         const definitions = await definitionsFor(workspace)
         // A signal-less call after a reload cannot see its turn's stop unless
         // the journal names the open turn; with none and the owner executing,
@@ -11871,12 +11998,47 @@ export function apply(
         }
         // The goal must not complete while an involved change's checked task
         // has no portable PASS; another session's change never decides this goal.
+        const completionGoalEpoch = ((): string | undefined => {
+          try {
+            const continuity = optionalService<{
+              epochFor?: (value: unknown) => unknown
+            }>('goalContinuityStatus')
+            const rawEpoch = continuity?.epochFor?.(agent)
+            if (
+              isRecord(rawEpoch) &&
+              typeof rawEpoch.goalId === 'string' &&
+              typeof rawEpoch.objectiveDigest === 'string' &&
+              typeof rawEpoch.materialCounter === 'number'
+            ) {
+              return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
+            }
+          } catch {
+            // Absence of a goal epoch leaves the session-linked execution guard active.
+          }
+          return undefined
+        })()
         const goalRefusal = await goalCompletionRefusal({
           workspace,
           definitions,
           involved: async () => {
             const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
             return snapshot.complete ? snapshot.changes : undefined
+          },
+          managedCompletion: async () => {
+            const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
+            return executionService.completionRefusal({
+              workspace,
+              sessionId,
+              turn,
+              checkpointId: checkpointIdFor(sessionId, turn),
+              callId: String(exec.callId ?? ''),
+              outcome: 'done',
+              arguments: isRecord(exec.arguments) ? exec.arguments : {},
+              legacyAutomation:
+                (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
+                  ?.automation === true,
+              ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+            })
           },
           exec: {
             name: exec.name,
@@ -12155,7 +12317,7 @@ export function apply(
         if (workspace === undefined) return await next()
         const session = String(agent.session.id)
         const effectiveCwd = sessionCwd(services, agent.session)
-        const target = laneStartTarget(
+        const target = await laneStartTarget(
           workspace,
           session,
           turns.get(session),
@@ -13211,66 +13373,72 @@ export function apply(
             return undefined
           }
         })()
-        const checkpointOptions = (turn: number) => ({
-          ...checkpointFreshness(sessionId, turn),
-          workerVisible: workerToolVisible(payload.agent),
-          enforceParallel: checkpointApplicability.enforceParallel,
-          assignments: [
-            ...(
-              laneAssignments.get(sessionId) ?? new Map<string, Map<string, LaneAssignment>>()
-            ).values(),
-          ].flatMap((lanes) => [...lanes.values()]),
-          questionReplies: replyEvidence.replies,
-          ...(replyEvidence.answerOrders === undefined
-            ? {}
-            : { answerOrders: replyEvidence.answerOrders }),
-          ...(replyEvidence.pendingAsks === undefined
-            ? {}
-            : { pendingAsks: replyEvidence.pendingAsks }),
-          ...(replyEvidence.checkpointOrder === undefined
-            ? {}
-            : { checkpointOrder: replyEvidence.checkpointOrder }),
-          ...(replyEvidence.lastDirectMessageSeq === undefined
-            ? {}
-            : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
-          defaultOnPending: effectiveDefaultOnPending,
-          ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
-            ? {
-                amendmentJournalState: (() => {
-                  try {
-                    const state = goalContinuity.amendmentJournalStateFor?.(payload.agent)
-                    return state === 'ok' || state === 'missing' ? state : 'unreadable'
-                  } catch {
-                    return 'unreadable' as const
-                  }
-                })(),
-              }
-            : {}),
-          ...(typeof goalContinuity?.assumptionActiveFor === 'function'
-            ? {
-                assumptionActive: (
-                  askCallId: string,
-                  askCallIdKey: string | undefined,
-                  legacy: boolean,
-                ): boolean => {
-                  try {
-                    return (
-                      goalContinuity.assumptionActiveFor?.(
-                        payload.agent,
-                        askCallId,
-                        askCallIdKey,
-                        legacy,
-                      ) === true
-                    )
-                  } catch {
-                    return false
-                  }
-                },
-              }
-            : {}),
-          ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
-          ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
-        })
+        const checkpointOptions = async (turn: number) => {
+          const managed = await executionService
+            .checkpointContext(workspace, sessionId, journal.time())
+            .catch(() => undefined)
+          return {
+            ...checkpointFreshness(sessionId, turn),
+            workerVisible: workerToolVisible(payload.agent),
+            enforceParallel: checkpointApplicability.enforceParallel,
+            assignments: [
+              ...(
+                laneAssignments.get(sessionId) ?? new Map<string, Map<string, LaneAssignment>>()
+              ).values(),
+            ].flatMap((lanes) => [...lanes.values()]),
+            questionReplies: replyEvidence.replies,
+            ...(replyEvidence.answerOrders === undefined
+              ? {}
+              : { answerOrders: replyEvidence.answerOrders }),
+            ...(replyEvidence.pendingAsks === undefined
+              ? {}
+              : { pendingAsks: replyEvidence.pendingAsks }),
+            ...(replyEvidence.checkpointOrder === undefined
+              ? {}
+              : { checkpointOrder: replyEvidence.checkpointOrder }),
+            ...(replyEvidence.lastDirectMessageSeq === undefined
+              ? {}
+              : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
+            defaultOnPending: effectiveDefaultOnPending,
+            ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+              ? {
+                  amendmentJournalState: (() => {
+                    try {
+                      const state = goalContinuity.amendmentJournalStateFor?.(payload.agent)
+                      return state === 'ok' || state === 'missing' ? state : 'unreadable'
+                    } catch {
+                      return 'unreadable' as const
+                    }
+                  })(),
+                }
+              : {}),
+            ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+              ? {
+                  assumptionActive: (
+                    askCallId: string,
+                    askCallIdKey: string | undefined,
+                    legacy: boolean,
+                  ): boolean => {
+                    try {
+                      return (
+                        goalContinuity.assumptionActiveFor?.(
+                          payload.agent,
+                          askCallId,
+                          askCallIdKey,
+                          legacy,
+                        ) === true
+                      )
+                    } catch {
+                      return false
+                    }
+                  },
+                }
+              : {}),
+            ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+            ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
+            ...(managed === undefined ? {} : { managed }),
+          }
+        }
         const checkpointTurnOf = (path: string): number | undefined => {
           const name = path.replaceAll('\\', '/').split('/').at(-1) ?? ''
           const turn = Number(name.replace(/\.json$/u, ''))
@@ -13966,7 +14134,7 @@ export function apply(
                 run.context.checkpoint,
                 checkpointObservations(sessionId),
                 checkpointApplicability.bottleneckAge,
-                checkpointOptions(payload.turn),
+                await checkpointOptions(payload.turn),
               )
               if (DEBUG_ISSUE !== undefined) {
                 advanced.set(run.id, run)
@@ -14239,7 +14407,7 @@ export function apply(
                   current.context.checkpoint,
                   observations,
                   checkpointApplicability.bottleneckAge,
-                  checkpointOptions(payload.turn),
+                  await checkpointOptions(payload.turn),
                 )
               : undefined
           const closeContext = {
@@ -14589,7 +14757,7 @@ export function apply(
               currentRetro.context.checkpoint,
               checkpointObservations(sessionId),
               checkpointApplicability.bottleneckAge,
-              checkpointOptions(payload.turn),
+              await checkpointOptions(payload.turn),
             )
             const blocks =
               currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0
