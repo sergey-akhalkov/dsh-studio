@@ -1399,7 +1399,12 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     lanes: dispatches,
   } satisfies LaneAssignment)
   await writeLaneHandoff({
-    workspace: input.root,
+    workspace: await resolveChangeWorkspace({
+      root: input.root,
+      change: input.change,
+      git: input.git,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }),
     change: input.change,
     git: input.git,
     lanes: dispatches.map((dispatch) => ({ tag: dispatch.tag })),
@@ -2343,7 +2348,12 @@ export async function openImplementationPullRequest(
     )
   }
   await writeLaneHandoff({
-    workspace: input.root,
+    workspace: await resolveChangeWorkspace({
+      root: input.root,
+      change,
+      git: input.git,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }),
     change,
     git: input.git,
     lanes: assignment.lanes.map((lane) => ({

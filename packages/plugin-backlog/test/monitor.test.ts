@@ -1675,6 +1675,43 @@ describe('monitor decisions', () => {
     ).toBe('update')
   })
 
+  it('unarchives a post-archive implementation edit even when an integration PASS is reported', () => {
+    const edited = 'c'.repeat(40)
+    const decision = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: edited,
+      },
+      presentation: { headSha: edited, presentedAt: PRESENTED_AT, commentId: 2 },
+      reviews: [
+        {
+          id: 5,
+          login: 'owner',
+          state: 'APPROVED',
+          commitId: edited,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+      monitor: {
+        processedReviews: [5],
+        archive: {
+          change: 'auth',
+          pullRequest: 5,
+          h1: HEAD,
+          h2: NEXT,
+          archivedAt: '2026-01-01T00:30:00.000Z',
+        },
+      },
+      integration: true,
+      integrationStatus: {
+        readiness: { ready: false, state: 'incomplete', detail: 'change not active', remedy: '' },
+        state: 'ready',
+      },
+    })
+    expect(decision?.action).toBe('unarchive')
+  })
+
   it('escalates a stall or a repeated failure once', () => {
     const red = [{ name: 'ci', status: 'completed', conclusion: 'failure' as const }]
     expect(plan({ checks: red, monitor: { failures: 1 } })?.action).toBe('wait')

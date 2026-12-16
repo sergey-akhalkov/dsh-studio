@@ -902,7 +902,7 @@ export async function authorizeMerge(input) {
         return denial(`the Git index has unresolved entries: ${unmerged.slice(0, 5).join(', ')}; complete or abort the merge`);
     }
     if (directory.archived !== undefined) {
-        const covered = await archivedCoverage({ workspace, change, reviewedHead, head: branchHead }, runGit, input.signal);
+        const covered = await archivedCoverage({ workspace, change, reviewedHead, head: branchHead, baseHead }, runGit, input.signal);
         if (covered !== undefined)
             return denial(covered);
         const resolution = resolutionError(record, state);
@@ -950,6 +950,10 @@ export async function authorizeMerge(input) {
                 const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal);
                 if (expected === undefined || expected !== identity.tree) {
                     return denial('a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review');
+                }
+                const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal);
+                if (fromBase !== true) {
+                    return denial('a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review');
                 }
                 previous = commit;
             }
@@ -1032,6 +1036,10 @@ async function archivedCoverage(input, runGit, signal) {
             const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal);
             if (expected === undefined || expected !== identity.tree) {
                 return 'a commit after the archive introduced edits that are not the automatic base merge';
+            }
+            const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal);
+            if (fromBase !== true) {
+                return 'a commit after the archive merges a branch that is not contained in the target base';
             }
             previous = successor;
         }

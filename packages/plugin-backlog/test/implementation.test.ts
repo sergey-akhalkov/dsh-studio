@@ -4737,4 +4737,55 @@ describe('change worktree and lane handoff', () => {
       lanes: [{ lane: 'auth#1' }],
     })
   })
+
+  it('writes the lane handoff into the dedicated change worktree', async () => {
+    const root = await tempRoot()
+    const changePath = join(dirname(root), `${basename(root)}-change-auth`)
+    await mkdir(changePath, { recursive: true })
+    await writePlan(root, 'auth', {
+      created: '2026-01-01',
+      files: {
+        'proposal.md': 'Fixes #7\n',
+        'design.md': '# Design\n',
+        'tasks.md': '## Runtime\n\n- [ ] 1.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+        'reviews/1.json': '{"verdict":"PASS"}\n',
+      },
+    })
+    await writeFile(join(root, 'package.json'), '{"version":"6.1.0"}\n', 'utf8')
+    await acquireRunLock(root, 'run-1')
+    await claimChange(root, 'auth', SHA)
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(
+          `worktree ${root}\nbranch refs/heads/main\n\nworktree ${changePath}\nbranch refs/heads/automation/impl/auth\n\n`,
+        )
+      }
+      return ok()
+    })
+    await selectForDispatch(root, 'auth', SHA)
+    await dispatchLanes({
+      root,
+      change: 'auth',
+      git,
+      sha: SHA,
+      lanes: ['Runtime'],
+      runId: 'run-1',
+      receipts: receiptApi(),
+      now: NOW,
+      clock: CLOCK,
+    })
+    const handoff = JSON.parse(
+      await readFile(laneHandoffFile(changePath, 'auth'), 'utf8'),
+    ) as unknown
+    expect(handoff).toMatchObject({
+      version: 1,
+      change: 'auth',
+      lanes: [{ lane: 'auth#1' }],
+    })
+    await expect(readFile(laneHandoffFile(root, 'auth'), 'utf8')).rejects.toThrow()
+  })
 })
