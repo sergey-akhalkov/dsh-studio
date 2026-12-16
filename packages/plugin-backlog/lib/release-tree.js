@@ -16,6 +16,7 @@ const SHA = /^[0-9a-f]{40}$/u;
 /** The files a version release may change: manifests, generated bundles, and the notes. */
 const APPROVED_OUTPUTS = [
     /^package\.json$/u,
+    /^pnpm-lock\.yaml$/u,
     /^packages\/[^/]+\/package\.json$/u,
     /^packages\/[^/]+\/cordis\.patch\.yml$/u,
     /^packages\/[^/]+\/lib\/.+$/u,

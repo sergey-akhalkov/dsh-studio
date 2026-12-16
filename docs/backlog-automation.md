@@ -343,9 +343,9 @@ coordinates them and drafts the English summary. The Host owns every decision an
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
-  the approved release outputs (version manifests, generated plugin/setup outputs, and the intended
-  notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its own failed
-  preparation without deleting foreign files.
+  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
+  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its
+  own failed preparation without deleting foreign files.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last

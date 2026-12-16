@@ -46,6 +46,7 @@ function statusOf(entries: ReadonlyArray<readonly [string, string]>): string {
 
 const DEFAULT_STATUS: ReadonlyArray<readonly [string, string]> = [
   [' M', 'package.json'],
+  [' M', 'pnpm-lock.yaml'],
   [' M', 'packages/plugin-x/package.json'],
   [' M', 'packages/setup/package.json'],
   [' M', 'packages/setup/node_modules/@dsh-studio/plugin-x/package.json'],
@@ -314,7 +315,7 @@ describe('approved release outputs', () => {
     expect(approved('docs/release-notes/v9.9.9.md')).toBe(false)
     expect(approved('packages/plugin-x/src/host/release.ts')).toBe(false)
     expect(approved('packages/setup/defaults.yml')).toBe(false)
-    expect(approved('pnpm-lock.yaml')).toBe(false)
+    expect(approved('pnpm-lock.yaml')).toBe(true)
     expect(approved('scripts/release-window.ts')).toBe(false)
   })
 

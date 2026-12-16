@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
+import { isMap, isScalar, parseDocument } from 'yaml'
 import {
   archivedChanges,
   describePlan,
@@ -18,10 +19,62 @@ import { listPackages, type PackageManifest, rootDir, setupDir } from './lib/wor
  * manifest is generated, so its version is written before regeneration.
  */
 
-function setVersion(file: string, version: string): void {
-  const manifest = JSON.parse(readFileSync(file, 'utf8')) as PackageManifest
+const DEPENDENCY_SECTIONS = [
+  'dependencies',
+  'devDependencies',
+  'optionalDependencies',
+  'peerDependencies',
+] as const
+
+const LOCKFILE_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const
+
+type VersionedManifest = PackageManifest & {
+  optionalDependencies?: Record<string, string>
+}
+
+function setVersion(file: string, version: string, workspaceNames: ReadonlySet<string>): void {
+  const manifest = JSON.parse(readFileSync(file, 'utf8')) as VersionedManifest
   manifest.version = version
+  for (const section of DEPENDENCY_SECTIONS) {
+    const dependencies = manifest[section]
+    if (dependencies === undefined) continue
+    for (const [name, specifier] of Object.entries(dependencies)) {
+      if (workspaceNames.has(name) && valid(specifier) !== null) dependencies[name] = version
+    }
+  }
   writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n')
+}
+
+function setLockfileVersions(version: string, workspaceNames: ReadonlySet<string>): void {
+  const file = join(rootDir, 'pnpm-lock.yaml')
+  if (!existsSync(file)) return
+  const document = parseDocument(readFileSync(file, 'utf8'))
+  if (document.errors.length > 0) {
+    throw new Error(
+      `pnpm-lock.yaml is not valid YAML: ${document.errors[0]?.message ?? 'parse error'}`,
+    )
+  }
+  const importers = document.get('importers', true)
+  if (!isMap(importers)) throw new Error('pnpm-lock.yaml has no importers map')
+  for (const importerPair of importers.items) {
+    const importer = importerPair.value
+    if (!isMap(importer)) continue
+    for (const section of LOCKFILE_SECTIONS) {
+      const dependencies = importer.get(section, true)
+      if (!isMap(dependencies)) continue
+      for (const dependencyPair of dependencies.items) {
+        const name = isScalar(dependencyPair.key) ? String(dependencyPair.key.value) : ''
+        if (!workspaceNames.has(name)) continue
+        const entry = dependencyPair.value
+        if (!isMap(entry)) continue
+        const specifier = entry.get('specifier', true)
+        if (!isScalar(specifier) || typeof specifier.value !== 'string') continue
+        if (valid(specifier.value) === null) continue
+        specifier.value = version
+      }
+    }
+  }
+  writeFileSync(file, document.toString({ lineWidth: 0, flowCollectionPadding: false }))
 }
 
 function main(): number {
@@ -32,13 +85,18 @@ function main(): number {
     return 1
   }
 
-  setVersion(join(rootDir, 'package.json'), version)
-  for (const pkg of listPackages()) {
+  const packages = listPackages()
+  const workspaceNames = new Set(
+    packages.filter((pkg) => pkg.dir !== setupDir).map((pkg) => pkg.manifest.name),
+  )
+  setVersion(join(rootDir, 'package.json'), version, workspaceNames)
+  for (const pkg of packages) {
     if (pkg.dir === setupDir) continue
-    setVersion(join(pkg.dir, 'package.json'), version)
+    setVersion(join(pkg.dir, 'package.json'), version, workspaceNames)
   }
   const setupManifest = join(setupDir, 'package.json')
-  if (existsSync(setupManifest)) setVersion(setupManifest, version)
+  if (existsSync(setupManifest)) setVersion(setupManifest, version, workspaceNames)
+  setLockfileVersions(version, workspaceNames)
 
   execFileSync(process.execPath, [join(rootDir, 'scripts', 'generate.ts')], {
     cwd: rootDir,

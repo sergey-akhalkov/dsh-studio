@@ -40,6 +40,7 @@ function statusOf(entries: ReadonlyArray<readonly [string, string]>): string {
 
 const PREPARED: ReadonlyArray<readonly [string, string]> = [
   [' M', 'package.json'],
+  [' M', 'pnpm-lock.yaml'],
   [' M', 'packages/plugin-x/package.json'],
   [' M', 'packages/setup/package.json'],
   ['??', NOTES],
@@ -47,6 +48,7 @@ const PREPARED: ReadonlyArray<readonly [string, string]> = [
 
 const STAGED: ReadonlyArray<readonly [string, string]> = [
   ['M ', 'package.json'],
+  ['M ', 'pnpm-lock.yaml'],
   ['M ', 'packages/plugin-x/package.json'],
   ['M ', 'packages/setup/package.json'],
   ['A ', NOTES],
@@ -134,6 +136,7 @@ describe('guarded release commit', () => {
       'package.json',
       'packages/plugin-x/package.json',
       'packages/setup/package.json',
+      'pnpm-lock.yaml',
     ])
     const commit = calls.find((call) => call.args[0] === 'commit')
     expect(commit?.args).toEqual([
