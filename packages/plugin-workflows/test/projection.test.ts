@@ -536,4 +536,99 @@ describe('authenticated review diagnostics projection', () => {
     expect(after?.steps[0]).not.toHaveProperty('durations')
     expect(after?.steps[1]).not.toHaveProperty('fallbackReason')
   })
+
+  it('rejects diagnostics when an unsigned copy names another change, unit, or covered set', async () => {
+    const workspace = await tempWorkspace()
+    const authKey = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const signedSpec = createRun({
+      definition: 'spec-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review'],
+      now: 1_000,
+      id: 'run-signed-spec',
+    })
+    await writeRun(
+      workspace,
+      {
+        ...signedSpec,
+        steps: [
+          {
+            ...signedSpec.steps[0]!,
+            reviewMode: 'snapshot' as const,
+            phases: { requestedAt: 100, admittedAt: 140 },
+          },
+        ],
+      },
+      authKey,
+    )
+    const signedTask = createRun({
+      definition: 'task-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: {
+        name: 'auth',
+        section: '1',
+        sectionTitle: '1. Engine',
+        taskId: '1111111111111111',
+        taskIds: ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb'],
+      },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      id: 'run-signed-task',
+    })
+    await writeRun(
+      workspace,
+      {
+        ...signedTask,
+        steps: signedTask.steps.map((step) =>
+          step.id === 'review'
+            ? {
+                ...step,
+                reviewMode: 'live' as const,
+                fallbackReason: 'unmerged-index' as const,
+                phases: { requestedAt: 200, admittedAt: 260 },
+              }
+            : step,
+        ),
+      },
+      authKey,
+    )
+    const runsDirectory = join(workspace, '.dsh/workflows/runs')
+    // Two unsigned copies reuse the signed ids while naming another change
+    // and a different covered set; the signed files stay untouched.
+    await writeFile(
+      join(runsDirectory, 'run-copy-spec.json'),
+      JSON.stringify({ ...signedSpec, context: { name: 'other' } }),
+      'utf8',
+    )
+    await writeFile(
+      join(runsDirectory, 'run-copy-task.json'),
+      JSON.stringify({
+        ...signedTask,
+        context: {
+          name: 'auth',
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskId: '1111111111111111',
+          taskIds: ['aaaaaaaaaaaaaaaa'],
+        },
+      }),
+      'utf8',
+    )
+    const lookup = (target: string, id: string) => readAuthenticatedRun(target, id, authKey)
+    const rows = (await workspaceRuns(workspace, lookup)).filter((row) => row.source === 'workflow')
+    expect(rows).toHaveLength(4)
+    const foreign = rows.find((row) => row.title.includes('other'))
+    expect(foreign).toBeDefined()
+    expect(foreign?.steps[0]).not.toHaveProperty('reviewMode')
+    expect(foreign?.steps[0]).not.toHaveProperty('durations')
+    const withDiagnostics = rows.filter((row) =>
+      row.steps.some((step) => step.reviewMode !== undefined),
+    )
+    expect(withDiagnostics).toHaveLength(2)
+  })
 })

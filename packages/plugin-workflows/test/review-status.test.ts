@@ -2584,4 +2584,26 @@ describe('review-cycle diagnostics projection', () => {
     expect(second[0]).not.toHaveProperty('durations')
     expect(second[0]?.verdict).toBe('PASS')
   })
+
+  it('refuses diagnostics from a row naming another review unit', async () => {
+    const run = withStep(reviewRun({ definition: 'spec-review' }), {
+      reviewMode: 'snapshot',
+      phases: { requestedAt: 10, admittedAt: 20 },
+    })
+    const [entry] = live('/workspace', source([candidate(run, { state: 'live', attempt: 1 })]))
+    const mismatched: ReviewLiveEntry = {
+      ...entry!,
+      session: run.session,
+      runId: run.id,
+      unit: 'tasks',
+    }
+    const verified = await enrichLiveReviewDiagnostics(
+      '/workspace',
+      [mismatched],
+      shipped,
+      async (_workspace, runId) => (runId === run.id ? run : undefined),
+    )
+    expect(verified[0]).not.toHaveProperty('reviewMode')
+    expect(verified[0]).not.toHaveProperty('durations')
+  })
 })
