@@ -301,18 +301,23 @@ the tool deletes the plan file after success.
 
 Recovery is a rerun with the same plan: the issue markers make a lost create response, a comment
 posted before its labels, and a label or state update before its comment reconcilable without a
-duplicate. A publisher lock means another invocation is live; wait, or after confirming no publisher
-is running remove the file the diagnostic names and retry. If the private progress is lost, GitHub
-retains the backlog and occurrence history; rebuild coverage from the retained corpus before closing
-anything.
+duplicate. The last accepted plan stays separate from a new submission, so a failed token mint or a
+rejected addition never destroys recovery evidence; a first rejected submission is removed so a
+corrected plan can publish. Positions written before any saved plan are tied to the collection that
+examined the events: a repeat collection that loses them drops their positions and marks the window
+incomplete. A publisher lock means another invocation is live; wait, or after confirming no
+publisher is running remove the file the diagnostic names and retry. If the private progress is
+lost, GitHub retains the backlog and occurrence history; rebuild coverage from the retained corpus
+before closing anything.
 
 **Quiet windows and the cap.** After four consecutive fully observed windows without recurrence the
 run closes the open `retro` issue with one `retro:one-off` comment. An interrupted run, a coverage
 gap, or an incomplete window does not count; an empty but complete window does. At most three new
 issues are created per window, including retries, and overflow or withheld candidates are reported
-only in the private run report. The only public write scope is retro issues and their comments,
-labels, and open/closed state in the repository reported by `gh repo view --json nameWithOwner` in
-the main checkout.
+only in the private run report; the configured `retro.cap` is frozen into the pending window at
+preflight and applies through its retries. The only public write scope is retro issues and their
+comments, labels, and open/closed state in the repository reported by
+`gh repo view --json nameWithOwner` in the main checkout.
 
 **How to stop.** Disable the `retro` job in `.dsh/backlog.json` and run `sync` (which removes the
 `Backlog: retro` task), or delete that task, and set the row back to `disabled: true`. Existing

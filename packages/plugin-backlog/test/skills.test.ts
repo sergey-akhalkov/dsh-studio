@@ -126,9 +126,9 @@ describe('backlog job skills', () => {
       'When the run finds the old task still active, stop the retrospective and report it once',
     )
     expect(text).toContain('an already-disabled old task is not a blocker')
-    // The publisher enforces the configured cap under the global ceiling.
+    // The publisher freezes the configured cap at preflight under the global ceiling.
     expect(text).toContain(
-      'the smaller of the configured `retro.cap` and the global ceiling of three',
+      'the smaller of the `retro.cap` frozen at preflight and the global ceiling of three',
     )
     expect(text).toContain('counting the issues this window already created')
     // The automatic publication writes as the app.

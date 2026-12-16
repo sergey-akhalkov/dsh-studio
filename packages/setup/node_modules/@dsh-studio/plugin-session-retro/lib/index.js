@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appInstallationToken, installationTokenEnv } from './app-token.js';
 import { collectEvidence, serializeDigest } from './evidence.js';
-import { acquirePublisherLock, defaultPlanFile, main, processCommand, recoveryStashFile, releaseLock, } from './publisher.js';
+import { acquirePublisherLock, defaultPlanFile, main, processCommand, releaseLock, } from './publisher.js';
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill, the
  * on-demand evidence tool, and the bundled publisher tool. Registration starts
@@ -154,13 +154,10 @@ function positionsFile(window) {
 function storePositions(root, window, processed) {
     const relative = positionsFile(window);
     const file = join(root, relative);
-    const merged = { ...processed };
-    // A re-collection of the same pending window must not lower a position its
-    // earlier collection recorded: the next digest would repeat events already
-    // published. Merge by the maximum seq of each session. Only an absent file is
-    // a first collection: any other read or parse failure keeps the existing file
-    // untouched and stops the collection, or one transient error would erase
-    // positions a pending publication still needs.
+    // A re-collection keeps the positions a saved recovery plan already covers;
+    // without such a plan they belong only to the collection that examined the
+    // events. If a repeat collection lost them, drop them from the committed
+    // positions and mark the window incomplete so it cannot count as quiet.
     let raw;
     try {
         raw = readFileSync(file, 'utf8');
@@ -170,6 +167,8 @@ function storePositions(root, window, processed) {
             throw new Error(`session-retro: the saved evidence positions could not be read: ${relative} (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the file is unchanged`);
         }
     }
+    const existingProcessed = {};
+    let incomplete = false;
     if (raw !== undefined) {
         let existing;
         try {
@@ -182,15 +181,45 @@ function storePositions(root, window, processed) {
             for (const [session, seq] of Object.entries(existing.processed)) {
                 if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0)
                     continue;
-                const current = merged[session];
-                merged[session] = current === undefined ? seq : Math.max(current, seq);
+                existingProcessed[session] = seq;
             }
+        }
+        if (isRecord(existing) && existing.incomplete === true)
+            incomplete = true;
+    }
+    const lost = Object.entries(existingProcessed).some(([session, seq]) => seq > (processed[session] ?? -1));
+    const merged = { ...processed };
+    let covered = false;
+    if (lost) {
+        try {
+            const parsed = JSON.parse(readFileSync(defaultPlanFile(root), 'utf8'));
+            covered =
+                isRecord(parsed) &&
+                    isRecord(parsed.window) &&
+                    (parsed.window.from ?? null) === window.from &&
+                    parsed.window.to === window.to;
+        }
+        catch {
+            covered = false;
+        }
+        if (!covered)
+            incomplete = true;
+    }
+    if (!lost || covered) {
+        for (const [session, seq] of Object.entries(existingProcessed)) {
+            const current = merged[session];
+            merged[session] = current === undefined ? seq : Math.max(current, seq);
         }
     }
     try {
         mkdirSync(dirname(file), { recursive: true });
         const temporary = `${file}.${String(process.pid)}.tmp`;
-        writeFileSync(temporary, `${JSON.stringify({ from: window.from, to: window.to, processed: merged }, null, 2)}\n`, 'utf8');
+        writeFileSync(temporary, `${JSON.stringify({
+            from: window.from,
+            to: window.to,
+            processed: merged,
+            ...(incomplete ? { incomplete: true } : {}),
+        }, null, 2)}\n`, 'utf8');
         renameSync(temporary, file);
     }
     catch {
@@ -286,7 +315,7 @@ async function installationToken(deps, root) {
 }
 /** Run one publisher mode and return the JSON it printed; a non-zero exit throws its remedy. */
 async function runPublisher(deps, root, mode, argv, options = {}) {
-    const token = await installationToken(deps, root);
+    const token = options.token ?? (await installationToken(deps, root));
     const output = [];
     const errors = [];
     const code = main([...argv], {
@@ -317,6 +346,25 @@ function replaceFile(file, text) {
     const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`;
     writeFileSync(temporary, text, 'utf8');
     renameSync(temporary, file);
+}
+/** Whether two plan texts target the same frozen window; malformed plans are not accepted as prior state. */
+function samePlanWindow(prior, submitted) {
+    try {
+        const left = JSON.parse(prior);
+        const right = JSON.parse(submitted);
+        if (!isRecord(left) || !isRecord(right))
+            return false;
+        const a = isRecord(left.window) ? left.window : undefined;
+        const b = isRecord(right.window) ? right.window : undefined;
+        return (a !== undefined &&
+            b !== undefined &&
+            (a.from ?? null) === (b.from ?? null) &&
+            typeof a.to === 'string' &&
+            a.to === b.to);
+    }
+    catch {
+        return false;
+    }
 }
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the
@@ -374,25 +422,36 @@ export function buildPublishTool(deps) {
                 const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
                 writeFileSync(incoming, text, 'utf8');
                 let lock;
+                let minted = false;
+                let sameWindow = false;
+                const submitted = `${file}.submitted`;
                 try {
                     lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now());
-                    // The publisher mints the installation token before it reads or
-                    // saves the plan, so a failed mint would lose the submission with
-                    // its incoming file. Persist it at the recovery location first and
-                    // keep the plan it replaces for the publisher's rejection rollback.
-                    const stash = recoveryStashFile(file);
-                    if (existsSync(file))
-                        replaceFile(stash, readFileSync(file, 'utf8'));
-                    else
-                        rmSync(stash, { force: true });
-                    replaceFile(file, text);
+                    // Keep the new submission separate from the last accepted plan for
+                    // this window. Only a window without a saved plan adopts the
+                    // submission as its recovery copy if the token mint fails.
+                    const prior = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+                    sameWindow = prior !== undefined && samePlanWindow(prior, text);
+                    replaceFile(submitted, text);
+                    let token;
+                    try {
+                        token = await installationToken(deps, root);
+                    }
+                    catch (error) {
+                        if (!sameWindow)
+                            replaceFile(file, text);
+                        throw error;
+                    }
+                    minted = true;
                     argv.push('--plan', incoming);
-                    return await runPublisher(deps, root, action, argv, { lockHeld: true });
+                    return await runPublisher(deps, root, action, argv, { lockHeld: true, token });
                 }
                 finally {
                     if (lock !== undefined)
                         releaseLock(lock);
                     rmSync(incoming, { force: true });
+                    if (minted || !sameWindow)
+                        rmSync(submitted, { force: true });
                 }
             }
             return runPublisher(deps, root, action, argv);

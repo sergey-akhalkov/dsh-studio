@@ -231,15 +231,20 @@ function isActiveTask(task: ScheduleTask): boolean {
 
 /**
  * The owner's old weekly session-retro task: an active schedule this registry
- * does not manage whose title or prompt names the method and whose cadence is
- * weekly. The daily retro job waits until the owner disables it, because both
- * tasks would share one publisher window. A daily schedule that merely mentions
- * the method is not the old task and must not block the new cadence.
+ * does not manage that explicitly invokes the method (or carries its title as
+ * identifier) and whose cadence is weekly. A schedule that merely mentions the
+ * package or method in passing is not the old task and must not block the new
+ * cadence.
  */
 function isOldRetroTask(task: ScheduleTask, managed: (task: ScheduleTask) => boolean): boolean {
   if (!isActiveTask(task) || managed(task)) return false
   const text = `${task.title}\n${task.prompt ?? ''}`
-  if (!/session-retro/iu.test(text)) return false
+  const prompt = task.prompt ?? ''
+  const explicit =
+    /^(?:weekly\s+)?session-retro$/iu.test(task.title.trim()) ||
+    /(?:^|[^A-Za-z0-9_-])session-retro\s+(?:skill|method)\b/iu.test(prompt) ||
+    /\b(?:run|invoke|load|use|follow)\s+(?:the\s+)?[`"']?session-retro\b/iu.test(prompt)
+  if (!explicit) return false
   return weeklyCadence(task.rrule ?? '') || /\bweekly\b/iu.test(text)
 }
 

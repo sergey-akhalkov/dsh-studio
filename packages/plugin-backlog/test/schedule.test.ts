@@ -278,6 +278,31 @@ describe('bootstrap and sync', () => {
     expect(schedule.edits).toEqual([])
   })
 
+  it('does not let a foreign weekly schedule that only mentions the package block the retro job', async () => {
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'owner-weekly-digest',
+      title: 'Weekly issue digest',
+      prompt: 'List open issues for plugin-session-retro, read only.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'active',
+    })
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual([])
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(true)
+    expect(schedule.edits).toEqual([])
+  })
+
   it('recognizes a seven-day daily interval as the old weekly task', async () => {
     const schedule = new FakeSchedule()
     schedule.tasks.push({

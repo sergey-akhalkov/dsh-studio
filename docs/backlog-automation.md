@@ -543,12 +543,15 @@ checkout. The checked publisher ships in the `plugin-session-retro` bundle as th
 `scripts/manual/fixtures/session-retro-fake/run-tool.mjs` (built `plugin-session-retro` Host entry),
 not a repository-local script.
 
-The old weekly retrospective task is the owner's; the automation never edits it. Before enabling the
-`retro` job and running bootstrap or sync, the owner disables it; bootstrap withholds the daily task
-while the old weekly task is active, and a run that still finds it active stops before publishing.
-The first scheduled run then resumes the existing progress: a completed window starts at the saved
-cutoff without reopening the retained history, and a pending retry reuses its pending window without
-moving the cutoff. No second publisher state is created.
+The old weekly retrospective task is the owner's; the automation never edits it. Before the first
+daily run the owner disables it; bootstrap withholds the daily task while the old weekly task is
+active, and a run that still finds it active stops before publishing. Only an active unmanaged weekly
+task other than `Backlog: retro` that explicitly invokes the `session-retro` method, carries the old
+`session-retro` / `Weekly session-retro` title, or matches the owner's recorded old weekly task
+identifier withholds the new daily task; a task that merely mentions the package or method in passing
+does not. The first scheduled run then resumes the existing progress: a completed window starts at
+the saved cutoff without reopening the retained history, and a pending retry reuses its pending
+window without moving the cutoff. No second publisher state is created.
 
 ## Worktree cleanup
 

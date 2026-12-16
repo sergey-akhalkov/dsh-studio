@@ -39,10 +39,13 @@
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
  *
- * The Host persists a submitted plan at the recovery location before it mints
- * the installation token, so a failed mint cannot lose it; it keeps the plan it
- * replaced beside that file, and the publisher rolls back to it when it refuses
- * the submission. The publisher removes the kept copy once the plan is accepted.
+ * The Host keeps a new submission separate from the last accepted plan for the
+ * same window. A failed token mint preserves both; a rejected submission rolls
+ * back to the last accepted plan, and a first submission is removed when
+ * validation refuses it. A reconciled addition to an accepted plan becomes the
+ * saved copy only after validation passes. Positions lost by a repeat evidence
+ * collection are excluded from the committed map and make the window incomplete
+ * when no saved plan covers them.
  *
  * Identity
  * --------
@@ -88,6 +91,8 @@ export interface Progress {
     version: 1;
     lastCutoff?: string;
     pending?: PendingWindow;
+    /** The retro create cap frozen when this pending window started. */
+    cap?: number;
     processed: Record<string, number>;
     quiet: Record<string, QuietState>;
     recentWindows: Array<{
@@ -120,6 +125,8 @@ export interface StoredPositions {
     readonly processed: Record<string, number>;
     /** The plan the positions were last bound to, when a publication stamped them. */
     readonly plan?: string;
+    /** A repeat collection lost events not covered by a saved plan. */
+    readonly incomplete?: boolean;
 }
 /** Read one stored positions file; overridable so a test can inject a read failure. */
 export type PositionsReader = (file: string) => string;
@@ -127,11 +134,7 @@ export type PositionsReader = (file: string) => string;
 export declare function lockFile(root: string): string;
 /** Absolute default plan path under one checkout. */
 export declare function defaultPlanFile(root: string): string;
-/**
- * The previous saved plan, kept while the Host hands a submitted plan to the
- * publisher before it mints the installation token. The publisher restores it
- * when it refuses the submitted plan and removes it once that plan is accepted.
- */
+/** Legacy stash path from older builds; current publications never write it. */
 export declare function recoveryStashFile(savedPlan: string): string;
 /**
  * The configured retro job cap, lowered by the global ceiling of three. The
