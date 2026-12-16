@@ -56,6 +56,8 @@ const REPORT = join('.dsh', 'backlog', 'dependency', 'report.json')
 /** Head prefix of the aggregated dependency pull request. */
 const BRANCH_PREFIX = 'automation/dependencies/'
 
+const COMMIT = /^[0-9a-f]{40}$/u
+
 /** Every state the shared check may report for one row. */
 const ROW_STATES: ReadonlySet<string> = new Set([
   'current',
@@ -291,7 +293,7 @@ interface InventoryPin {
 /** One script or machine command a procedure runs through the argv runner. */
 interface ProcedureCommand {
   readonly kind: 'script' | 'machine'
-  readonly program: 'pnpm' | 'npm' | 'uv' | 'python'
+  readonly program: string
   readonly args: (pair: { readonly current: string; readonly target: string }) => readonly string[]
   readonly label: (pair: { readonly current: string; readonly target: string }) => string
 }
@@ -438,6 +440,49 @@ const CODEX_FORK_SCRIPT: ProcedureCommand = {
   ],
   label: ({ current, target }: { readonly current: string; readonly target: string }) =>
     `pnpm codex-fork:rebase --target ${target} --current ${current}`,
+}
+
+function vitestVerify(...paths: readonly string[]): ProcedureCommand {
+  return {
+    kind: 'script',
+    program: 'pnpm',
+    args: () => ['exec', 'vitest', 'run', ...paths],
+    label: () => `pnpm exec vitest run ${paths.join(' ')}`,
+  }
+}
+
+function commandVerify(
+  program: string,
+  args: readonly string[],
+  label = `${program} ${args.join(' ')}`,
+): ProcedureCommand {
+  return { kind: 'machine', program, args: () => args, label: () => label }
+}
+
+/** One individual verification per inventory row, run after the global gate. */
+const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
+  'openspec-assets': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
+  'openspec-cli': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
+  'ponytail-assets': vitestVerify('packages/plugin-ponytail/test'),
+  'answer-page-assets': vitestVerify('packages/plugin-answer-page/test'),
+  'huashu-design': vitestVerify('packages/plugin-huashu-design/test'),
+  'hindsight-package': vitestVerify('packages/plugin-hindsight/test/host.test.ts'),
+  'hindsight-embed': commandVerify('hindsight-embed', ['--version']),
+  fflate: vitestVerify('packages/plugin-hindsight/test/export-zip.test.ts'),
+  'mcp-client': vitestVerify('packages/plugin-mcp-lazy/test/lazy-mcp.test.ts'),
+  yaml: vitestVerify('packages/plugin-workflows/test'),
+  schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
+  'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
+  'serena-agent': vitestVerify('packages/plugin-dependencies/test/check-inventory.test.ts'),
+  'dsh-engine': commandVerify('pnpm', ['validate:repo']),
+  node: commandVerify('node', ['--version']),
+  pnpm: commandVerify('pnpm', ['--version']),
+  uv: commandVerify('uv', ['--version']),
+  'nuphus-mcp': commandVerify('npm', ['list', '-g', '@nuphus/nuphus-mcp']),
+  playwright: commandVerify('python', ['-m', 'playwright', '--version']),
+  rtk: commandVerify('rtk', ['--version']),
+  python: commandVerify('python', ['--version']),
+  ffmpeg: commandVerify('ffmpeg', ['-version']),
 }
 
 const OPENSPEC_DOCS_PINS: readonly DocumentPin[] = [
@@ -772,7 +817,14 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
         },
       ],
     },
-  ].map((procedure) => [procedure.row, procedure as Procedure]),
+  ].map((procedure) => {
+    const existing = (procedure as { readonly verify?: ProcedureCommand }).verify
+    const verify = existing ?? VERIFIES[procedure.row]
+    return [
+      procedure.row,
+      { ...procedure, ...(verify === undefined ? {} : { verify }) } as Procedure,
+    ]
+  }),
 )
 
 /** Every inventory row id that has one Host-owned procedure. */
@@ -2578,7 +2630,13 @@ async function dependencyPublicationEntry(
   root: string,
   date: string,
 ): Promise<
-  { readonly phase: string; readonly number?: number; readonly attempt?: string } | undefined
+  | {
+      readonly phase: string
+      readonly number?: number
+      readonly attempt?: string
+      readonly commit?: string
+    }
+  | undefined
 > {
   const journal = await readJournal(root)
   const entries = (journal?.entries ?? []).filter(
@@ -2589,10 +2647,12 @@ async function dependencyPublicationEntry(
   const chosen = confirmed ?? attempted
   if (chosen === undefined) return undefined
   const number = chosen.data?.['number']
+  const commit = chosen.data?.['commit']
   return {
     phase: chosen.phase,
     ...(typeof number === 'number' ? { number } : {}),
     ...(chosen.attempt === undefined ? {} : { attempt: chosen.attempt }),
+    ...(typeof commit === 'string' && COMMIT.test(commit) ? { commit } : {}),
   }
 }
 
@@ -2606,6 +2666,7 @@ async function recordDependencyPublication(
     readonly phase: 'attempted' | 'confirmed'
     readonly attempt: string
     readonly number?: number
+    readonly commit?: string
   },
 ): Promise<void> {
   await appendJournalEntry(root, {
@@ -2620,8 +2681,126 @@ async function recordDependencyPublication(
       revision: input.revision,
       branch: input.branch,
       ...(input.number === undefined ? {} : { number: input.number }),
+      ...(input.commit === undefined ? {} : { commit: input.commit }),
     },
   })
+}
+
+/** The published commit of one dependency branch, or a refusal naming why it is unreadable. */
+async function committedHead(
+  git: CommandRunner,
+  root: string,
+  fallback: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ readonly commit: string } | { readonly remedy: string }> {
+  const shown = await git.run('git', ['rev-parse', 'HEAD'], {
+    cwd: root,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  const sha = shown.stdout.trim()
+  if (shown.exitCode !== 0 || !COMMIT.test(sha)) {
+    return {
+      remedy: `The dependency branch head could not be read after preparing the commit: ${firstLine(shown.stderr)}`,
+    }
+  }
+  if (fallback !== undefined && sha !== fallback) {
+    return {
+      remedy: `The dependency branch head ${sha} does not match the recorded publication commit ${fallback}; nothing was pushed`,
+    }
+  }
+  return { commit: sha }
+}
+
+/**
+ * Read back one dependency pull request and require the exact app author,
+ * branch/base, open state, both labels, body sections, and published head.
+ * Creation, adoption, and journal-confirmed recovery all pass through here.
+ */
+async function approvedPullRequestReadback(
+  seams: DependencySeams,
+  root: string,
+  token: string,
+  number: number,
+  branch: string,
+  expectedHead: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true } | { readonly remedy: string }> {
+  const viewed = await seams.gh.run(
+    'gh',
+    [
+      'pr',
+      'view',
+      String(number),
+      '--json',
+      'number,headRefName,headRefOid,baseRefName,body,labels,author,state',
+    ],
+    { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
+  )
+  let readback: unknown
+  try {
+    readback = viewed.exitCode === 0 ? JSON.parse(viewed.stdout) : undefined
+  } catch {
+    readback = undefined
+  }
+  if (!isRecord(readback)) {
+    return {
+      remedy: `The dependency pull request #${String(number)} could not be read back: ${firstLine(viewed.stderr)}`,
+    }
+  }
+  const labels = Array.isArray(readback.labels)
+    ? readback.labels
+        .map((entry) =>
+          typeof entry === 'string'
+            ? entry
+            : isRecord(entry) && typeof entry.name === 'string'
+              ? entry.name
+              : '',
+        )
+        .filter((name) => name !== '')
+    : []
+  const author =
+    isRecord(readback.author) && typeof readback.author.login === 'string'
+      ? {
+          login: readback.author.login,
+          ...(typeof readback.author.id === 'number' || typeof readback.author.id === 'string'
+            ? { id: readback.author.id }
+            : {}),
+          ...(typeof readback.author.type === 'string' ? { type: readback.author.type } : {}),
+          ...(typeof readback.author.is_bot === 'boolean'
+            ? { is_bot: readback.author.is_bot }
+            : {}),
+        }
+      : undefined
+  const identity = await readIdentity(root)
+  const appOk =
+    author !== undefined &&
+    (identity !== undefined
+      ? isAppLogin(author.login, identity.appLogin, author.is_bot === true || author.type === 'Bot')
+      : /\[bot\]$/u.test(author.login) || author.login.startsWith('app/'))
+  const config = seams.readConfig(root)
+  const readbackBody = typeof readback.body === 'string' ? readback.body : ''
+  const bodyOk =
+    readbackBody !== '' &&
+    ['## Updated', '## Checks', '## Machine actions', '## Skipped', '## Risks'].every((heading) =>
+      readbackBody.includes(heading),
+    ) &&
+    !/^(?:Fixes|Closes) #/mu.test(readbackBody)
+  if (
+    readback.number !== number ||
+    readback.headRefName !== branch ||
+    readback.headRefOid !== expectedHead ||
+    readback.baseRefName !== 'main' ||
+    readback.state !== 'OPEN' ||
+    !appOk ||
+    !labels.includes(config.labels.automation) ||
+    !labels.includes(config.labels.dependencies) ||
+    !bodyOk
+  ) {
+    return {
+      remedy: `The dependency pull request #${String(number)} read-back does not show the app author, both labels, the published head ${expectedHead}, the dependency branch/base, and the five required body sections; inspect it and do not create a duplicate`,
+    }
+  }
+  return { ok: true }
 }
 
 /** Find an already created PR for the dependency branch after a lost response. */
@@ -2667,8 +2846,10 @@ async function openAction(
       finished: true,
     }
   }
+  let publication = await dependencyPublicationEntry(root, report.date)
   const head = await readHead(seams.git, root, signal)
-  if (head !== report.sha || targetSha !== report.sha) {
+  const recoveryHead = publication?.commit
+  if ((head !== report.sha && head !== recoveryHead) || targetSha !== report.sha) {
     return {
       result: failure(
         'open',
@@ -2711,7 +2892,10 @@ async function openAction(
       finished: false,
     }
   }
-  if (report.procedures.length > 0 && report.gates.length === 0) {
+  const gateProcedures = report.procedures.filter(
+    (procedure) => (PROCEDURES.get(procedure.row)?.steps.length ?? 0) > 0,
+  )
+  if (gateProcedures.length > 0 && report.gates.length === 0) {
     return {
       result: failure(
         'open',
@@ -2777,15 +2961,13 @@ async function openAction(
   if ('remedy' in existing) {
     return { result: failure('open', 'github', existing.remedy), finished: false }
   }
-  const publication = await dependencyPublicationEntry(root, report.date)
-  let adopted: number | undefined
   if (existing.open) {
     if (
       existing.branch === branch &&
       publication?.phase === 'attempted' &&
       publication.attempt !== undefined
     ) {
-      adopted = existing.number
+      // Recovered below through the same read-back validation as a create.
     } else {
       return {
         result: failure(
@@ -2823,9 +3005,19 @@ async function openAction(
   const machineActions: MachineActionRecord[] = [...(report.machineActions ?? [])]
   for (const id of routine) {
     const verify = PROCEDURES.get(id)?.verify
-    if (verify === undefined) continue
+    if (verify === undefined) {
+      return {
+        result: failure(
+          'open',
+          'procedure',
+          `Row "${id}" has no individual verification command; add its Host-owned verification before publication`,
+        ),
+        finished: false,
+      }
+    }
     const pair = updatePair(report, id)
-    if ('remedy' in pair) continue
+    if ('remedy' in pair)
+      return { result: failure('open', 'assessment', pair.remedy), finished: false }
     if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
     const result = await runProcedureCommand({
       run: seams.run,
@@ -2865,295 +3057,288 @@ async function openAction(
   const persistedLost = await ownedReportWrite(root, seams, ownership, 'open', report, persisted)
   if (persistedLost !== undefined) return persistedLost
 
-  let pullRequestNumber: number | null = adopted ?? null
-  if (adopted === undefined) {
-    const status = await seams.git.run('git', ['status', '--porcelain'], {
+  const status = await seams.git.run('git', ['status', '--porcelain'], {
+    cwd: root,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (status.exitCode !== 0) {
+    return {
+      result: failure(
+        'open',
+        'git',
+        `The automation checkout status could not be read: ${firstLine(status.stderr)}; nothing was pushed`,
+      ),
+      finished: false,
+    }
+  }
+  const ownedChanged = porcelainPaths(status.stdout).filter((path) =>
+    dependencyOwnedPath(report, path),
+  )
+  if (ownedChanged.length === 0 && publication === undefined && !existing.open) {
+    const consumedLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
+      ...persisted,
+      pullRequest: null,
+    })
+    if (consumedLost !== undefined) return consumedLost
+    if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
+    await journalBatch(
+      root,
+      await handedOff(root, persisted, ownership),
+      'consumed',
+      ownership.attempt,
+    )
+    return {
+      result: success('open', {
+        sha: report.sha,
+        ready: true,
+        completed: false,
+        pullRequest: null,
+        selected: report.selected,
+        applied: report.procedures,
+        deferred: report.deferred,
+        note: 'Every guard passed; the batch changed no repository file and opened no pull request',
+      }),
+      finished: true,
+    }
+  }
+  const guard = await versionGuard(seams, root, ownedChanged, signal)
+  if (guard !== undefined) {
+    return { result: failure('open', 'version', guard), finished: false }
+  }
+  let publishedHead = publication?.commit ?? report.sha
+  if (ownedChanged.length > 0) {
+    const currentBranch = await seams.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
       cwd: root,
       ...(signal === undefined ? {} : { signal }),
     })
-    if (status.exitCode !== 0) {
-      return {
-        result: failure(
-          'open',
-          'git',
-          `The automation checkout status could not be read: ${firstLine(status.stderr)}; nothing was pushed`,
-        ),
-        finished: false,
-      }
-    }
-    const ownedChanged = porcelainPaths(status.stdout).filter((path) =>
-      dependencyOwnedPath(report, path),
-    )
-    if (ownedChanged.length === 0 && publication === undefined) {
-      const consumedLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
-        ...persisted,
-        pullRequest: null,
-      })
-      if (consumedLost !== undefined) return consumedLost
-      if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
-      await journalBatch(
-        root,
-        await handedOff(root, persisted, ownership),
-        'consumed',
-        ownership.attempt,
-      )
-      return {
-        result: success('open', {
-          sha: report.sha,
-          ready: true,
-          completed: false,
-          pullRequest: null,
-          selected: report.selected,
-          applied: report.procedures,
-          deferred: report.deferred,
-          note: 'Every guard passed; the batch changed no repository file and opened no pull request',
-        }),
-        finished: true,
-      }
-    }
-    const guard = await versionGuard(seams, root, ownedChanged, signal)
-    if (guard !== undefined) {
-      return { result: failure('open', 'version', guard), finished: false }
-    }
-    if (ownedChanged.length > 0) {
-      const currentBranch = await seams.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    if (currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== branch) {
+      let switched = await seams.git.run('git', ['switch', '-c', branch], {
         cwd: root,
         ...(signal === undefined ? {} : { signal }),
       })
-      if (currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== branch) {
-        let switched = await seams.git.run('git', ['switch', '-c', branch], {
+      if (switched.exitCode !== 0) {
+        switched = await seams.git.run('git', ['switch', branch], {
           cwd: root,
           ...(signal === undefined ? {} : { signal }),
         })
-        if (switched.exitCode !== 0) {
-          switched = await seams.git.run('git', ['switch', branch], {
-            cwd: root,
-            ...(signal === undefined ? {} : { signal }),
-          })
-        }
-        if (switched.exitCode !== 0) {
-          return {
-            result: failure(
-              'open',
-              'git',
-              `The dependency branch \`${branch}\` could not be created: ${firstLine(switched.stderr)}`,
-            ),
-            finished: false,
+        if (switched.exitCode === 0) {
+          const branchHead = await readHead(seams.git, root, signal)
+          const allowedHeads = new Set([
+            report.sha,
+            ...(publication?.commit === undefined ? [] : [publication.commit]),
+          ])
+          if (!allowedHeads.has(branchHead)) {
+            return {
+              result: failure(
+                'open',
+                'git',
+                `The existing dependency branch \`${branch}\` points at ${branchHead}, which matches neither the verified base ${report.sha} nor the recorded publication commit; nothing was committed or pushed`,
+              ),
+              finished: false,
+            }
           }
         }
       }
-      const title = `chore(deps): update plugin dependencies — ${report.date}`
-      const added = await seams.git.run('git', ['add', '--', ...ownedChanged], {
-        cwd: root,
-        ...(signal === undefined ? {} : { signal }),
-      })
-      if (added.exitCode !== 0) {
+      if (switched.exitCode !== 0) {
         return {
           result: failure(
             'open',
             'git',
-            `The dependency-owned paths could not be staged: ${firstLine(added.stderr)}`,
-          ),
-          finished: false,
-        }
-      }
-      const committed = await seams.git.run('git', ['commit', '-m', title], {
-        cwd: root,
-        ...(signal === undefined ? {} : { signal }),
-      })
-      if (committed.exitCode !== 0) {
-        return {
-          result: failure(
-            'open',
-            'git',
-            `The dependency batch could not be committed: ${firstLine(committed.stderr)}`,
+            `The dependency branch \`${branch}\` could not be created: ${firstLine(switched.stderr)}`,
           ),
           finished: false,
         }
       }
     }
-    const pushUrl = await appPushUrl({
-      root,
-      git: seams.git,
+    const title = `chore(deps): update plugin dependencies — ${report.date}`
+    const added = await seams.git.run('git', ['add', '--', ...ownedChanged], {
+      cwd: root,
       ...(signal === undefined ? {} : { signal }),
-    }).catch((error: unknown) => error as Error)
-    if (pushUrl instanceof Error) {
-      return { result: failure('open', 'git', pushUrl.message), finished: false }
-    }
-    const pushed = await seams.git.run(
-      'git',
-      ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`],
-      {
-        cwd: root,
-        env: pushEnvironment(token),
-        ...(signal === undefined ? {} : { signal }),
-      },
-    )
-    if (pushed.exitCode !== 0) {
+    })
+    if (added.exitCode !== 0) {
       return {
         result: failure(
           'open',
           'git',
-          `The dependency branch \`${branch}\` could not be pushed: ${firstLine(pushed.stderr)}; no force-push was attempted`,
+          `The dependency-owned paths could not be staged: ${firstLine(added.stderr)}`,
         ),
         finished: false,
       }
     }
-    const attempt = publication?.attempt ?? randomUUID()
-    if (publication?.phase !== 'attempted') {
-      await recordDependencyPublication(root, {
-        runId: reportOwner(report).runId,
-        date: report.date,
-        revision: report.sha,
-        branch,
-        phase: 'attempted',
-        attempt,
-      })
-    }
-    if (publication?.phase === 'confirmed' && publication.number !== undefined) {
-      pullRequestNumber = publication.number
-    } else {
-      let created = await listedPullRequestNumber(seams.gh, root, token, branch, signal)
-      if (created === undefined) {
-        const title = `chore(deps): update plugin dependencies — ${report.date}`
-        const body = await pullRequestBody(root, persisted)
-        const result = await seams.gh.run(
-          'gh',
-          [
-            'pr',
-            'create',
-            '--base',
-            'main',
-            '--head',
-            branch,
-            '--title',
-            title,
-            '--body',
-            body,
-            '--label',
-            config.labels.automation,
-            '--label',
-            config.labels.dependencies,
-          ],
-          { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
-        )
-        if (result.exitCode === 0) {
-          const match = /(?:\/pull\/)?(\d+)\s*$/u.exec(result.stdout.trim())
-          if (match?.[1] !== undefined) created = Number(match[1])
-        }
-        if (created === undefined) {
-          created = await listedPullRequestNumber(seams.gh, root, token, branch, signal)
-        }
-        if (created === undefined) {
-          return {
-            result: failure(
-              'open',
-              'github',
-              `The dependency pull request could not be created: ${result.exitCode === 0 ? 'unreadable response' : firstLine(result.stderr)}; the journal keeps the attempt for reconciliation`,
-            ),
-            finished: false,
-          }
-        }
+    const staged = await seams.git.run('git', ['diff', '--cached', '--name-only'], {
+      cwd: root,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (staged.exitCode !== 0) {
+      return {
+        result: failure(
+          'open',
+          'git',
+          `The staged dependency batch could not be inspected: ${firstLine(staged.stderr)}; nothing was committed or pushed`,
+        ),
+        finished: false,
       }
-      const viewed = await seams.gh.run(
+    }
+    const stagedPaths = staged.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+    const unexpected = stagedPaths.filter((path) => !ownedChanged.includes(path))
+    if (unexpected.length > 0) {
+      return {
+        result: failure(
+          'open',
+          'path',
+          `The git index carries files outside the prepared dependency batch (${unexpected.join(', ')}); unstage them before publishing, nothing was committed or pushed`,
+        ),
+        finished: false,
+      }
+    }
+    const committed = await seams.git.run('git', ['commit', '-m', title], {
+      cwd: root,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (committed.exitCode !== 0) {
+      return {
+        result: failure(
+          'open',
+          'git',
+          `The dependency batch could not be committed: ${firstLine(committed.stderr)}`,
+        ),
+        finished: false,
+      }
+    }
+    const afterCommit = await committedHead(seams.git, root, undefined, signal)
+    if ('remedy' in afterCommit)
+      return { result: failure('open', 'git', afterCommit.remedy), finished: false }
+    publishedHead = afterCommit.commit
+  }
+  const pushUrl = await appPushUrl({
+    root,
+    git: seams.git,
+    ...(signal === undefined ? {} : { signal }),
+  }).catch((error: unknown) => error as Error)
+  if (pushUrl instanceof Error) {
+    return { result: failure('open', 'git', pushUrl.message), finished: false }
+  }
+  const pushed = await seams.git.run(
+    'git',
+    ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`],
+    {
+      cwd: root,
+      env: pushEnvironment(token),
+      ...(signal === undefined ? {} : { signal }),
+    },
+  )
+  if (pushed.exitCode !== 0) {
+    return {
+      result: failure(
+        'open',
+        'git',
+        `The dependency branch \`${branch}\` could not be pushed: ${firstLine(pushed.stderr)}; no force-push was attempted`,
+      ),
+      finished: false,
+    }
+  }
+  const attempt = publication?.attempt ?? randomUUID()
+  if (publication?.phase !== 'attempted' || publication.commit !== publishedHead) {
+    await recordDependencyPublication(root, {
+      runId: reportOwner(report).runId,
+      date: report.date,
+      revision: report.sha,
+      branch,
+      phase: 'attempted',
+      attempt,
+      commit: publishedHead,
+    })
+    publication = {
+      phase: 'attempted',
+      attempt,
+      commit: publishedHead,
+    }
+  }
+  let created: number | undefined
+  if (publication?.phase === 'confirmed' && publication.number !== undefined) {
+    created = publication.number
+  } else {
+    created = await listedPullRequestNumber(seams.gh, root, token, branch, signal)
+    if (created === undefined) {
+      const title = `chore(deps): update plugin dependencies — ${report.date}`
+      const body = await pullRequestBody(root, persisted)
+      const result = await seams.gh.run(
         'gh',
         [
           'pr',
-          'view',
-          String(created),
-          '--json',
-          'number,headRefName,baseRefName,body,labels,author,state',
+          'create',
+          '--base',
+          'main',
+          '--head',
+          branch,
+          '--title',
+          title,
+          '--body',
+          body,
+          '--label',
+          config.labels.automation,
+          '--label',
+          config.labels.dependencies,
         ],
         { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
       )
-      let readback: unknown
-      try {
-        readback = viewed.exitCode === 0 ? JSON.parse(viewed.stdout) : undefined
-      } catch {
-        readback = undefined
+      if (result.exitCode === 0) {
+        const match = /(?:\/pull\/)?(\d+)\s*$/u.exec(result.stdout.trim())
+        if (match?.[1] !== undefined) created = Number(match[1])
       }
-      if (!isRecord(readback)) {
+      if (created === undefined) {
+        created = await listedPullRequestNumber(seams.gh, root, token, branch, signal)
+      }
+      if (created === undefined) {
         return {
           result: failure(
             'open',
             'github',
-            `The created dependency pull request #${String(created)} could not be read back: ${firstLine(viewed.stderr)}`,
+            `The dependency pull request could not be created: ${result.exitCode === 0 ? 'unreadable response' : firstLine(result.stderr)}; the journal keeps the attempt for reconciliation`,
           ),
           finished: false,
         }
       }
-      const labels = Array.isArray(readback.labels)
-        ? readback.labels
-            .map((entry) =>
-              typeof entry === 'string'
-                ? entry
-                : isRecord(entry) && typeof entry.name === 'string'
-                  ? entry.name
-                  : '',
-            )
-            .filter((name) => name !== '')
-        : []
-      const author =
-        isRecord(readback.author) && typeof readback.author.login === 'string'
-          ? {
-              login: readback.author.login,
-              ...(typeof readback.author.id === 'number' || typeof readback.author.id === 'string'
-                ? { id: readback.author.id }
-                : {}),
-              ...(typeof readback.author.type === 'string' ? { type: readback.author.type } : {}),
-              ...(typeof readback.author.is_bot === 'boolean'
-                ? { is_bot: readback.author.is_bot }
-                : {}),
-            }
-          : undefined
-      const identity = await readIdentity(root)
-      const appOk =
-        author !== undefined &&
-        (identity !== undefined
-          ? isAppLogin(
-              author.login,
-              identity.appLogin,
-              author.is_bot === true || author.type === 'Bot',
-            )
-          : /\[bot\]$/u.test(author.login) || author.login.startsWith('app/'))
-      const readbackBody = typeof readback.body === 'string' ? readback.body : ''
-      const bodyOk =
-        readbackBody !== '' &&
-        ['## Updated', '## Checks', '## Machine actions', '## Skipped', '## Risks'].every(
-          (heading) => readbackBody.includes(heading),
-        ) &&
-        !/^(?:Fixes|Closes) #/mu.test(readbackBody)
-      if (
-        readback.number !== created ||
-        readback.headRefName !== branch ||
-        readback.baseRefName !== 'main' ||
-        readback.state !== 'OPEN' ||
-        !appOk ||
-        !labels.includes(config.labels.automation) ||
-        !labels.includes(config.labels.dependencies) ||
-        !bodyOk
-      ) {
-        return {
-          result: failure(
-            'open',
-            'publication',
-            `The dependency pull request #${String(created)} read-back does not show the app author, both labels, the dependency branch/base, and the five required body sections; inspect it and do not create a duplicate`,
-          ),
-          finished: false,
-        }
-      }
-      await recordDependencyPublication(root, {
-        runId: reportOwner(report).runId,
-        date: report.date,
-        revision: report.sha,
-        branch,
-        phase: 'confirmed',
-        attempt,
-        number: created,
-      })
-      pullRequestNumber = created
     }
   }
+  if (created === undefined) {
+    return {
+      result: failure('open', 'github', 'The dependency pull request number could not be read'),
+      finished: false,
+    }
+  }
+  const readback = await approvedPullRequestReadback(
+    seams,
+    root,
+    token,
+    created,
+    branch,
+    publishedHead,
+    signal,
+  )
+  if ('remedy' in readback) {
+    return { result: failure('open', 'publication', readback.remedy), finished: false }
+  }
+  if (
+    publication?.phase !== 'confirmed' ||
+    publication.number !== created ||
+    publication.commit !== publishedHead
+  ) {
+    await recordDependencyPublication(root, {
+      runId: reportOwner(report).runId,
+      date: report.date,
+      revision: report.sha,
+      branch,
+      phase: 'confirmed',
+      attempt,
+      number: created,
+      commit: publishedHead,
+    })
+  }
+  const pullRequestNumber: number | null = created
   if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
   const finalLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
     ...persisted,
