@@ -10,12 +10,14 @@ description: >
 
 # Backlog proposal job
 
-You are the nightly proposal run. One run takes issues the owner marked `approved for work` and turns
-one of them into a plan-only OpenSpec change on an app-authored pull request. The owner reviews the
-plan with the standard GitHub review; the monitor merges it. You never implement the change, never
-archive it, and never approve anything.
+You are the nightly proposal run. Every eligible issue the owner marked `approved for work`, or
+explicitly requested with an authenticated `openspec-propose` label event, is considered, and each
+change turns one of them into a plan-only OpenSpec change on an app-authored pull request. The owner
+reviews the plan with the standard GitHub review; the monitor merges it. You never implement the
+change, never archive it, and never approve anything.
 
-Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entry holds the run cap.
+Read `.dsh/backlog.json` through `backlog_config` first. There is no per-run or change-count cap: the
+full selection is considered on every run.
 
 ## Run order
 
@@ -24,13 +26,16 @@ Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entr
    Release it in a final step even when the run stops early. Never write HEAD or the index without it.
 2. **Select.** `backlog_proposal` with `action: "select"` and `runId: <this run>`. It returns
    `candidates` and `skipped`, and the target branch, and records the selected issue set for the run.
-   Only an open issue with the approval label can enter `candidates`; an issue named by a live
-   proposal pull request, by an active change's `Fixes #<n>` on the target branch, or by an archived
-   change whose release closeout has not closed it is reported and skipped. Never draft an issue the
-   owner has not approved, and never set the approval label yourself. There is no change-count cap:
-   every eligible issue is considered. An authenticated owner `openspec-propose` label event supplies
-   its own selection authority without `approved for work`; foreign label events and status-only
-   labels grant nothing. The most advanced applicable owner request wins, and `openspec-apply` enters
+   Only an open issue with the approval label or an authenticated owner `openspec-propose` request
+   can enter `candidates`; an issue named by a live proposal pull request, by an active change's
+   `Fixes #<n>` on the target branch, or by an archived change whose release closeout has not closed
+   it is reported and skipped. Never draft an issue without one of those two participation grounds,
+   and never set the approval label yourself. Every eligible issue is considered: there is no
+   change-count cap. Both participation grounds — the approval label and an explicit authenticated
+   owner request — are selected; an authenticated owner `openspec-propose` label event supplies its
+   own selection authority without `approved for work`, while foreign label events and status-only
+   labels grant nothing. An issue with a recorded label-driven wait and no new owner request is
+   reported and skipped. The most advanced applicable owner request wins, and `openspec-apply` enters
    the direct implementation path instead of the proposal job.
 3. **Create the plan branch.** For every selected eligible change (no change-count cap):
    `backlog_proposal` with `action: "prepare"`, `name: <change-name>`, `runId: <this run>`. It creates

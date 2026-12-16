@@ -16,6 +16,7 @@ import {
   dispatchFile,
   emptyPublication,
   ensureStateDirectory,
+  issueBindingFile,
   type JournalInput,
   journalFile,
   leaseFile,
@@ -24,6 +25,7 @@ import {
   readCheckoutLock,
   readClaimRecord,
   readIdentity,
+  readIssueBinding,
   readIssueDispatch,
   readJournal,
   readLease,
@@ -31,10 +33,12 @@ import {
   readPublication,
   readRunReport,
   reconcileExpiration,
+  recordIssueSession,
   releaseCheckoutLock,
   releaseIssueDispatch,
   releaseLease,
   renewCheckoutLock,
+  reserveIssueBinding,
   stateDirectory,
   verifyCheckoutLock,
   withCheckoutLock,
@@ -1993,5 +1997,57 @@ describe('attempt identity', () => {
     const current = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
     expect(await compareAndSwapJsonFile(file, current, { ...current, value: 5 })).toBe(true)
     expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ value: 5 })
+  })
+
+  it('preserves an unreadable or corrupt issue binding instead of reserving over it', async () => {
+    const root = await tempRoot()
+    await reserveIssueBinding({
+      root,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: root,
+      now: () => 1_000,
+    })
+    const file = issueBindingFile(root, 7)
+    await writeFile(file, '{broken', 'utf8')
+    await expect(
+      reserveIssueBinding({
+        root,
+        repository: 'owner/repo',
+        issue: 7,
+        checkout: root,
+        now: () => 2_000,
+      }),
+    ).rejects.toThrow(/not valid JSON|unreadable/u)
+    expect(await readFile(file, 'utf8')).toBe('{broken')
+    await expect(readIssueBinding(root, 7)).rejects.toThrow(/not valid JSON|unreadable/u)
+    const malformed = JSON.stringify({ version: 1, repository: 'owner/repo', issue: 7 })
+    await writeFile(file, malformed, 'utf8')
+    await expect(
+      reserveIssueBinding({
+        root,
+        repository: 'owner/repo',
+        issue: 7,
+        checkout: root,
+        now: () => 2_000,
+      }),
+    ).rejects.toThrow(/unreadable|invalid/u)
+    expect(await readFile(file, 'utf8')).toBe(malformed)
+  })
+
+  it('refuses to replace an already recorded issue session', async () => {
+    const root = await tempRoot()
+    await reserveIssueBinding({
+      root,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: root,
+      now: () => 1_000,
+    })
+    await recordIssueSession(root, 7, 'session-original', () => 1_000)
+    await expect(recordIssueSession(root, 7, 'session-replacement', () => 2_000)).rejects.toThrow(
+      /already|refus/u,
+    )
+    expect((await readIssueBinding(root, 7))?.sessionId).toBe('session-original')
   })
 })

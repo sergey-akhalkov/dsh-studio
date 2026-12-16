@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { provisionAutomationCheckout, samePath, validateAutomationCheckout } from './checkout.js';
 import { activeClaim, createClaim, holdsOpenClaim, readClaimRef, releaseClaim } from './claim.js';
-import { copyRegistryToCheckout } from './config.js';
+import { copyRegistryToCheckout, trackerBoundaryError } from './config.js';
 import { appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { runPreflight } from './preflight.js';
 import { applyBacklogTasks, OLD_RETRO_REMEDY } from './schedule.js';
@@ -299,12 +299,13 @@ export function buildClaimTool(seams) {
             // A claim write is refused before any token or ref: the tracker must
             // have an adapter, and the writing run must own the implementation lease,
             // which serializes every claim write of this checkout.
-            if (config.tracker !== 'github') {
+            const trackerError = trackerBoundaryError(config);
+            if (trackerError !== undefined) {
                 return {
                     ok: false,
                     action,
                     reason: 'tracker',
-                    remedy: `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`,
+                    remedy: trackerError,
                 };
             }
             // A claim write belongs to the automation checkout the owner recorded: a

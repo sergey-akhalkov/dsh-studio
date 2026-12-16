@@ -22,7 +22,7 @@ export interface ProposalIssue {
     readonly labels: readonly string[];
 }
 /** Why one approved (or waiting) issue produced no candidate. */
-export type ProposalSkipReason = 'approval' | 'live proposal' | 'active change' | 'archived unreleased' | 'already proposed' | 'owner authorization' | 'explicit request';
+export type ProposalSkipReason = 'approval' | 'live proposal' | 'active change' | 'archived unreleased' | 'already proposed' | 'owner authorization' | 'explicit request' | 'label-driven wait';
 export interface ProposalCandidate {
     readonly issue: number;
     readonly title: string;

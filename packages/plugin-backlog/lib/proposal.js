@@ -2,10 +2,10 @@ import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
-import { jobById, readBacklogConfig } from './config.js';
+import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { transitionIssueLabels } from './publisher.js';
-import { readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
+import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
  * a proposal branch, and the app-authored plan pull request. Every selection
@@ -375,6 +375,7 @@ export async function selectProposalCandidates(input) {
         readLiveProposals(input),
         readTargetChanges(input.git, input.root, TARGET_BRANCH, input.signal),
     ]);
+    const bindings = new Map((await listIssueBindings(input.root)).map((binding) => [binding.issue, binding]));
     const usage = await readProposalRun(input.root, runId);
     const used = new Set(usage?.used ?? []);
     const candidates = [];
@@ -403,6 +404,15 @@ export async function selectProposalCandidates(input) {
         }
         if (!approved && explicit === undefined) {
             skipped.push({ issue: issue.number, title: issue.title, reason: 'approval' });
+            continue;
+        }
+        if (explicit === undefined && bindings.get(issue.number)?.participation === 'label-driven') {
+            skipped.push({
+                issue: issue.number,
+                title: issue.title,
+                reason: 'label-driven wait',
+                detail: `issue #${String(issue.number)} awaits the owner's next explicit stage request`,
+            });
             continue;
         }
         const livePullRequest = live.get(issue.number);
@@ -726,6 +736,14 @@ async function requireRunAuthority(run, issues = [], extraExplicit = new Set()) 
         .map(([issue]) => Number(issue)));
     for (const issue of extraExplicit)
         explicitRequests.add(issue);
+    for (const issue of new Set(issues)) {
+        if (explicitRequests.has(issue))
+            continue;
+        const binding = await readIssueBinding(run.root, issue);
+        if (binding?.participation === 'label-driven') {
+            fail(`issue #${String(issue)} awaits the owner's explicit OpenSpec stage request; the nightly proposal job leaves its label-driven wait unchanged`);
+        }
+    }
     await requireCurrentApproval(run, issues, explicitRequests);
     if (issues.length > 0)
         await requireUnownedIssues(run, issues);
@@ -1325,7 +1343,7 @@ export function buildProposalTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
     return {
         name: 'backlog_proposal',
-        description: 'Run the proposal job steps in the automation checkout that `backlog_admin` bootstrap recorded, under one run gate: the live proposal checkout lock and, before every write, the current approval label of the issues. "select" reads open issues and reports the approved candidates plus every skipped issue with its exclusion, and records the selected issue set for this run; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date, refusing a name that already exists; "open" verifies the run\'s gate and selection, the committed plan, runs `openspec validate <name> --strict` through the platform invocation and the current whole-spec PASS gate, pushes the branch over the GitHub HTTPS URL with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It holds the per-run cap and used issues, never sets the approval label, and never writes a Fixes, Closes, or Resolves line into the pull-request body.',
+        description: 'Run the proposal job steps in the automation checkout that `backlog_admin` bootstrap recorded, under one run gate: the live proposal checkout lock and, before every write, the current approval label or authenticated explicit request of the issues. "select" reads open issues and reports every eligible candidate (the approval label or an authenticated owner openspec-propose request, with no per-run change cap) plus every skipped issue with its exclusion, including saved label-driven waits, and records the selected issue set for this run; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date, refusing a name that already exists; "open" verifies the run\'s gate and selection, the committed plan, runs `openspec validate <name> --strict` through the platform invocation and the current whole-spec PASS gate, pushes the branch over the GitHub HTTPS URL with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It records used issues so an issue is proposed once per run, never sets the approval label, and never writes a Fixes, Closes, or Resolves line into the pull-request body.',
         parameters: {
             action: {
                 type: 'string',
@@ -1366,6 +1384,9 @@ export function buildProposalTool(deps) {
             }
             const root = deps.resolveRoot(exec);
             const config = readConfig(root);
+            const trackerError = trackerBoundaryError(config);
+            if (trackerError !== undefined)
+                throw new Error(trackerError);
             const signal = exec.signal;
             const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
             if (runId === '') {

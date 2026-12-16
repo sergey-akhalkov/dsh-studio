@@ -74,7 +74,7 @@ describe('owner board', () => {
     const rows = buildBoard(
       [
         { ...proposal, state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z' },
-        { ...implementation, state: 'OPEN', headRefOid: 'head-2' },
+        { ...implementation, state: 'OPEN', headRefOid: 'head-3' },
       ],
       {
         approvals: {
@@ -86,6 +86,7 @@ describe('owner board', () => {
             pullRequest: 12,
             h1: 'head-2',
             h2: 'head-3',
+            verified: true,
             archivedAt: '2026-12-12T12:30:00Z',
           },
         },
@@ -425,5 +426,261 @@ describe('owner board', () => {
       expect.objectContaining({ number: 20, state: 'awaiting owner review' }),
     ])
     expect(calls).toHaveLength(1)
+  })
+
+  it('stops an unsupported tracker before minting a token or calling GitHub', async () => {
+    const root = await tempRoot()
+    let minted = 0
+    let called = 0
+    const tool = buildBoardTool({
+      resolveRoot: () => root,
+      gh: {
+        run: () => {
+          called += 1
+          return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+        },
+      },
+      token: () => {
+        minted += 1
+        return Promise.resolve('token')
+      },
+      readConfig: () => ({
+        ...parseBacklogConfig(JSON.stringify({ tracker: 'onedev' }), root),
+        checkoutPath: root,
+      }),
+    })
+    await expect(tool.execute({}, {} as ToolRunContext)).rejects.toThrow(
+      /tracker "github".*onedev/u,
+    )
+    expect(minted).toBe(0)
+    expect(called).toBe(0)
+  })
+
+  it('shows approved H1 and verified archive H2 as pending checks without asking for H2 approval', () => {
+    const binding = {
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: '/automation',
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active' as const,
+      change: 'one',
+      participation: 'label-driven',
+      stage: 'apply',
+      stageHistory: [
+        {
+          stage: 'propose',
+          event: 'propose-7',
+          status: 'completed',
+          at: '2026-12-12T10:00:00Z',
+        },
+      ],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-12-12T09:00:00Z',
+      updatedAt: '2026-12-12T12:00:00Z',
+    }
+    const rows = buildBoard(
+      [
+        { ...proposal, state: 'MERGED', mergedAt: '2026-12-12T10:00:00Z' },
+        {
+          ...implementation,
+          state: 'OPEN',
+          headRefOid: 'head-3',
+          checks: [{ name: 'ci', status: 'COMPLETED', conclusion: 'PENDING' }],
+        },
+      ],
+      {
+        approvals: {
+          12: { reviewId: 5, commitSha: 'head-2', approvedAt: '2026-12-12T12:00:00Z' },
+        },
+        archives: {
+          12: {
+            change: 'one',
+            pullRequest: 12,
+            h1: 'head-2',
+            h2: 'head-3',
+            verified: true,
+            archivedAt: '2026-12-12T12:30:00Z',
+          },
+        },
+        issues: [binding],
+      },
+    )
+    const changeRow = rows.find((row) => row.issue === undefined)
+    const issueRow = rows.find((row) => row.issue === 7)
+    expect(rows.every((row) => !row.nextAction.includes('Approve the presented head'))).toBe(true)
+    expect(changeRow?.state).toContain('H1 approved')
+    expect(changeRow?.state).toContain('verified archive-only H2 awaits checks')
+    expect(issueRow?.state).toContain('H1 head-2 approved; archive head-3 pending checks')
+    expect(issueRow?.nextAction).toBe(changeRow?.nextAction)
+    expect(issueRow?.nextAction).toMatch(/Wait for the verified archive checks/u)
+  })
+
+  it('explains a revoked approval or incompatible branch protection as a blocked merge on every row', () => {
+    const archive = {
+      change: 'one',
+      pullRequest: 12,
+      h1: 'head-2',
+      h2: 'head-3',
+      verified: true as const,
+      archivedAt: '2026-12-12T12:30:00Z',
+    }
+    const binding = {
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: '/automation',
+      sessionId: 'session-7',
+      status: 'active' as const,
+      change: 'one',
+      stage: 'apply',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-12-12T09:00:00Z',
+      updatedAt: '2026-12-12T12:00:00Z',
+    }
+    const baseRecords = {
+      approvals: {
+        12: { reviewId: 5, commitSha: 'head-2', approvedAt: '2026-12-12T12:00:00Z' },
+      },
+      archives: { 12: archive },
+      issues: [binding],
+    }
+    const revoked = buildBoard(
+      [
+        {
+          ...implementation,
+          state: 'OPEN',
+          headRefOid: 'head-3',
+          reviewDecision: 'CHANGES_REQUESTED',
+        },
+      ],
+      baseRecords,
+    )
+    for (const row of revoked) {
+      expect(row.state).toMatch(/blocked:.*revoked/u)
+      expect(row.nextAction).toMatch(/Recover implementation pull request #12/u)
+      expect(row.nextAction).not.toMatch(/Approve the presented head/u)
+    }
+    const protection = buildBoard(
+      [
+        {
+          ...implementation,
+          state: 'OPEN',
+          headRefOid: 'head-3',
+          reviewDecision: 'REVIEW_REQUIRED',
+          mergeStateStatus: 'BLOCKED',
+          checks: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        },
+      ],
+      baseRecords,
+    )
+    for (const row of protection) {
+      expect(row.state).toMatch(/repository protection requires a separate approval/u)
+      expect(row.nextAction).toMatch(/single-approval H1 protocol/u)
+      expect(row.nextAction).not.toMatch(/Approve the presented head/u)
+    }
+    const blockedMerge = buildBoard(
+      [
+        {
+          ...implementation,
+          state: 'OPEN',
+          headRefOid: 'head-3',
+          reviewDecision: 'APPROVED',
+          mergeStateStatus: 'BLOCKED',
+          checks: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+        },
+      ],
+      baseRecords,
+    )
+    for (const row of blockedMerge) {
+      expect(row.state).toMatch(/repository protection blocks the expected merge/u)
+      expect(row.nextAction).toMatch(/Resolve the blocked merge/u)
+    }
+  })
+
+  it('validates the serialized issue row against the declared output schema and requests checks', async () => {
+    const root = await tempRoot()
+    await mkdir(join(root, '.dsh', 'backlog'), { recursive: true })
+    await writeIssueBinding(root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: root,
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'one',
+      stage: 'apply',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-12-12T09:00:00Z',
+      updatedAt: '2026-12-12T12:00:00Z',
+    })
+    const calls: string[][] = []
+    const tool = buildBoardTool({
+      resolveRoot: () => root,
+      gh: {
+        run: (_command, args) => {
+          calls.push([...args])
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: JSON.stringify([
+              proposal,
+              {
+                ...implementation,
+                headRefOid: 'head-2',
+                statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+                reviewDecision: 'APPROVED',
+              },
+            ]),
+            stderr: '',
+          })
+        },
+      },
+      token: () => Promise.resolve('token'),
+      readConfig: () => ({ ...parseBacklogConfig(undefined, root), checkoutPath: root }),
+    })
+    const value = await tool.execute({}, {} as ToolRunContext)
+    const serialized = JSON.parse(JSON.stringify(value)) as {
+      rows: Array<Record<string, unknown>>
+      dependencies: unknown[]
+    }
+    const allowed = new Set([
+      'change',
+      'issue',
+      'stage',
+      'linkedChange',
+      'proposal',
+      'implementation',
+      'state',
+      'nextAction',
+    ])
+    for (const row of serialized.rows) {
+      expect(Object.keys(row).every((key) => allowed.has(key))).toBe(true)
+      expect(typeof row.change).toBe('string')
+      expect(typeof row.state).toBe('string')
+      expect(typeof row.nextAction).toBe('string')
+      if ('issue' in row) expect(Number.isInteger(row.issue)).toBe(true)
+      if ('stage' in row) expect(typeof row.stage).toBe('string')
+      if ('linkedChange' in row) expect(typeof row.linkedChange).toBe('string')
+      for (const key of ['proposal', 'implementation']) {
+        if (key in row) expect(typeof row[key]).toBe('string')
+      }
+    }
+    const issueRow = serialized.rows.find((row) => row.issue === 7)
+    expect(issueRow).toMatchObject({ issue: 7, stage: 'apply', linkedChange: 'one' })
+    const jsonArg = calls[0]?.[calls[0].indexOf('--json') + 1] ?? ''
+    for (const field of ['statusCheckRollup', 'mergeStateStatus', 'mergeable', 'reviewDecision']) {
+      expect(jsonArg).toContain(field)
+    }
   })
 })

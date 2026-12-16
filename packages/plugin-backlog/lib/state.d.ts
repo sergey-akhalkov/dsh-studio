@@ -237,6 +237,10 @@ export interface ArchiveRecord {
     /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
     readonly branchHead?: string;
     readonly archivedAt: string;
+    /** Set once the monitor verified the archive-only H1 successor and its plan receipt. */
+    readonly verified?: true;
+    readonly planDigest?: string;
+    readonly archivePath?: string;
 }
 /** The per-pull-request monitor record: processed reviews and one escalation. */
 export interface MonitorRecord {
@@ -260,6 +264,9 @@ export interface MonitorRecord {
     readonly completedIssueTransitions?: readonly number[];
     /** The archive commit state of an implementation pull request. */
     readonly archive?: ArchiveRecord;
+    /** When the merge itself was confirmed; issue label transitions settle separately. */
+    readonly mergeConfirmedAt?: string;
+    readonly mergeSha?: string;
 }
 export declare function readMonitorRecord(root: string, pullRequest: number): Promise<MonitorRecord | undefined>;
 export declare function writeMonitorRecord(root: string, pullRequest: number, record: MonitorRecord): Promise<void>;

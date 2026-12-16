@@ -23,6 +23,8 @@ import {
   checkoutLockFile,
   readProposalRun,
   readSelection,
+  reserveIssueBinding,
+  updateIssueBinding,
   writeIdentity,
   writeJsonFile,
   writeSelection,
@@ -255,6 +257,190 @@ function selectionRunner(options: { readonly onShow?: () => void } = {}): Stub {
 }
 
 describe('proposal selection', () => {
+  it('stops an unsupported tracker before minting a token or calling GitHub', async () => {
+    const directory = await tempRoot()
+    let minted = 0
+    let called = 0
+    const stub = new Stub(() => {
+      called += 1
+      return ok('[]')
+    })
+    const tool = buildProposalTool({
+      resolveRoot: () => directory,
+      gh: stub,
+      git: stub,
+      openspec: stub,
+      token: () => {
+        minted += 1
+        return Promise.resolve('installation-token')
+      },
+      reviews: () => undefined,
+      readConfig: () => parseBacklogConfig(JSON.stringify({ tracker: 'onedev' }), directory),
+      now: () => NOW,
+    })
+    await expect(tool.execute({ action: 'select', runId: 'run-1' }, exec)).rejects.toThrow(
+      /tracker "github".*onedev/u,
+    )
+    expect(minted).toBe(0)
+    expect(called).toBe(0)
+  })
+
+  it('keeps a label-driven issue waiting after completed exploration out of the nightly selection and prepare', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await reserveIssueBinding({
+      root: directory,
+      repository: 'owner/name',
+      issue: 7,
+      checkout: directory,
+      now: () => NOW,
+    })
+    await updateIssueBinding(directory, 7, (binding) => ({
+      ...binding,
+      participation: 'label-driven',
+      stage: 'explore',
+      stageHistory: [
+        {
+          stage: 'explore',
+          event: 'owner-explore-event',
+          status: 'completed',
+          at: '2026-12-11T10:00:00Z',
+        },
+      ],
+    }))
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            issue(7, 'Explored issue', ['approved for work', 'openspec-explore-done']),
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'api' && args[1] === '--paginate') return ok('[[]]')
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('main\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return failed()
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      if (command === 'git' && args[0] === 'switch') return ok()
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+      return failed(`unsupported ${command} ${args.join(' ')}`)
+    })
+    const selection = await selectProposalCandidates({
+      root: directory,
+      config: configAt(directory),
+      gh: stub,
+      git: stub,
+      token: 'installation-token',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(selection.candidates).toEqual([])
+    expect(selection.skipped).toContainEqual(
+      expect.objectContaining({ issue: 7, reason: 'label-driven wait' }),
+    )
+    // A selection recorded before the saved wait is rechecked before the branch switch.
+    await writeSelection(directory, { runId: 'run-1', candidates: [7] })
+    await expect(
+      prepareChange({
+        root: directory,
+        name: 'add-thing',
+        git: stub,
+        gh: stub,
+        token: 'installation-token',
+        approval: 'approved for work',
+        runId: 'run-1',
+        now: () => NOW,
+      }),
+    ).rejects.toThrow(/owner's explicit OpenSpec stage request/u)
+    expect(stub.calls.some((call) => call.args[0] === 'switch')).toBe(false)
+  })
+
+  it('lets an explicit authenticated propose request proceed even for a label-driven issue', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await writeIdentity(directory, {
+      appLogin: 'app',
+      ownerLogin: 'owner',
+      monitorLogin: 'app',
+    })
+    await reserveIssueBinding({
+      root: directory,
+      repository: 'owner/name',
+      issue: 7,
+      checkout: directory,
+      now: () => NOW,
+    })
+    await updateIssueBinding(directory, 7, (binding) => ({
+      ...binding,
+      participation: 'label-driven',
+      stage: 'explore',
+      stageHistory: [
+        {
+          stage: 'explore',
+          event: 'owner-explore-event',
+          status: 'completed',
+          at: '2026-12-11T10:00:00Z',
+        },
+      ],
+    }))
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify([issue(7, 'Explicit issue', ['openspec-propose'])]))
+      }
+      if (command === 'gh' && args[0] === 'api' && args[1] === '--paginate') {
+        return ok(
+          JSON.stringify([
+            [
+              {
+                event: 'labeled',
+                id: 11,
+                label: { name: 'openspec-propose' },
+                actor: { login: 'owner' },
+              },
+            ],
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('main\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return failed()
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      if (command === 'git' && args[0] === 'switch') return ok()
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+      return failed(`unsupported ${command} ${args.join(' ')}`)
+    })
+    const selection = await selectProposalCandidates({
+      root: directory,
+      config: configAt(directory),
+      gh: stub,
+      git: stub,
+      token: 'installation-token',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(selection.candidates).toEqual([
+      { issue: 7, title: 'Explicit issue', request: 'propose', requestEventId: '11' },
+    ])
+    const prepared = await prepareChange({
+      root: directory,
+      name: 'add-thing',
+      git: stub,
+      gh: stub,
+      token: 'installation-token',
+      approval: 'approved for work',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(prepared.branch).toBe('automation/change/add-thing')
+    expect(stub.calls.some((call) => call.args[0] === 'switch')).toBe(true)
+  })
+
   it('selects approved issues and reports every exclusion with its reason', async () => {
     const directory = await tempRoot()
     await holdLock(directory)
@@ -1152,6 +1338,7 @@ async function lockedPlan(
     readonly runId?: string
     readonly candidates?: readonly number[]
     readonly proposal?: string
+    readonly pausedIssue?: number
   } = {},
 ): Promise<string> {
   const directory = await planFixture()
@@ -1168,6 +1355,28 @@ async function lockedPlan(
     runId,
     candidates: options.candidates ?? [7],
   })
+  if (options.pausedIssue !== undefined) {
+    await reserveIssueBinding({
+      root: directory,
+      repository: 'owner/name',
+      issue: options.pausedIssue,
+      checkout: directory,
+      now: () => NOW,
+    })
+    await updateIssueBinding(directory, options.pausedIssue, (binding) => ({
+      ...binding,
+      participation: 'label-driven',
+      stage: 'explore',
+      stageHistory: [
+        {
+          stage: 'explore',
+          event: 'owner-explore-event',
+          status: 'completed',
+          at: '2026-12-11T10:00:00Z',
+        },
+      ],
+    }))
+  }
   return directory
 }
 
@@ -1180,12 +1389,14 @@ async function openFixture(
     readonly candidates?: readonly number[]
     readonly proposal?: string
     readonly runId?: string
+    readonly pausedIssue?: number
   } = {},
 ): Promise<unknown> {
   const directory = await lockedPlan({
     ...(options.runId === undefined ? {} : { runId: options.runId }),
     ...(options.candidates === undefined ? {} : { candidates: options.candidates }),
     ...(options.proposal === undefined ? {} : { proposal: options.proposal }),
+    ...(options.pausedIssue === undefined ? {} : { pausedIssue: options.pausedIssue }),
   })
   const issues = options.issues ?? [7]
   return openProposal({
@@ -1206,6 +1417,15 @@ async function openFixture(
 }
 
 describe('proposal pull request', () => {
+  it('rechecks a saved label-driven wait before pushing or opening the pull request', async () => {
+    const stub = openRunner({})
+    await expect(openFixture(stub, { reviews: passReviews(), pausedIssue: 7 })).rejects.toThrow(
+      /owner's explicit OpenSpec stage request/u,
+    )
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
   it('validates through the platform invocation, gates on the PASS, and pushes over the app HTTPS URL', async () => {
     const stub = openRunner({})
     const opened = (await openFixture(stub, { reviews: passReviews() })) as {

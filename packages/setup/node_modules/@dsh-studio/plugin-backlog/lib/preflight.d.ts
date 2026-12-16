@@ -1,5 +1,5 @@
 import type { CommandRunner } from './command.js';
-import type { BacklogConfig } from './config.js';
+import { type BacklogConfig } from './config.js';
 import { type CredentialReader, type GithubApi } from './github.js';
 /**
  * The one-pass preflight: every prerequisite the automation needs is checked

@@ -3,7 +3,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { provisionAutomationCheckout, samePath, validateAutomationCheckout } from './checkout.js'
 import { activeClaim, createClaim, holdsOpenClaim, readClaimRef, releaseClaim } from './claim.js'
 import type { CommandRunner } from './command.js'
-import { type BacklogConfig, copyRegistryToCheckout } from './config.js'
+import { type BacklogConfig, copyRegistryToCheckout, trackerBoundaryError } from './config.js'
 import {
   appTokenEnv,
   type CredentialReader,
@@ -396,12 +396,13 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
       // A claim write is refused before any token or ref: the tracker must
       // have an adapter, and the writing run must own the implementation lease,
       // which serializes every claim write of this checkout.
-      if (config.tracker !== 'github') {
+      const trackerError = trackerBoundaryError(config)
+      if (trackerError !== undefined) {
         return {
           ok: false,
           action,
           reason: 'tracker',
-          remedy: `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`,
+          remedy: trackerError,
         }
       }
       // A claim write belongs to the automation checkout the owner recorded: a

@@ -137,7 +137,17 @@ async function ensureIssueTaskLocked(input: IssueTaskInput): Promise<IssueTaskRe
       )
     }
     if (binding.sessionId === undefined && bound.sessionId !== undefined) {
-      binding = await recordIssueSession(input.root, input.issue, bound.sessionId, input.now)
+      binding = await recordTaskSession(input.root, input.issue, bound.sessionId, input.now)
+    } else if (
+      binding.sessionId !== undefined &&
+      bound.sessionId !== undefined &&
+      bound.sessionId !== binding.sessionId
+    ) {
+      const reason = `the bound issue task ${binding.taskId} reports session "${bound.sessionId}", which conflicts with the locally bound session "${binding.sessionId}"`
+      await suspendIssueBinding(input.root, input.issue, reason)
+      throw new Error(
+        `backlog: issue #${String(input.issue)} automatic delivery is suspended: ${reason}`,
+      )
     }
     return { binding, taskId: bound.id, created: false }
   }
@@ -154,7 +164,17 @@ async function ensureIssueTaskLocked(input: IssueTaskInput): Promise<IssueTaskRe
   if (existingTask !== undefined) {
     binding = await bindIssueTask(input.root, input.issue, existingTask.id)
     if (binding.sessionId === undefined && existingTask.sessionId !== undefined) {
-      binding = await recordIssueSession(input.root, input.issue, existingTask.sessionId, input.now)
+      binding = await recordTaskSession(input.root, input.issue, existingTask.sessionId, input.now)
+    } else if (
+      binding.sessionId !== undefined &&
+      existingTask.sessionId !== undefined &&
+      existingTask.sessionId !== binding.sessionId
+    ) {
+      const reason = `the issue task ${existingTask.id} reports session "${existingTask.sessionId}", which conflicts with the locally bound session "${binding.sessionId}"`
+      await suspendIssueBinding(input.root, input.issue, reason)
+      throw new Error(
+        `backlog: issue #${String(input.issue)} automatic delivery is suspended: ${reason}`,
+      )
     }
     return { binding, taskId: existingTask.id, created: false }
   }
@@ -181,9 +201,24 @@ async function ensureIssueTaskLocked(input: IssueTaskInput): Promise<IssueTaskRe
   )
   binding = await bindIssueTask(input.root, input.issue, created.id)
   if (binding.sessionId === undefined && created.sessionId !== undefined) {
-    binding = await recordIssueSession(input.root, input.issue, created.sessionId, input.now)
+    binding = await recordTaskSession(input.root, input.issue, created.sessionId, input.now)
   }
   return { binding, taskId: created.id, created: true }
+}
+
+/** Record the task's first session; a conflict with another issue suspends this binding. */
+async function recordTaskSession(
+  root: string,
+  issue: number,
+  sessionId: string,
+  now?: () => number,
+): Promise<IssueBinding> {
+  try {
+    return await recordIssueSession(root, issue, sessionId, now)
+  } catch (error) {
+    await suspendIssueBinding(root, issue, error instanceof Error ? error.message : String(error))
+    throw error
+  }
 }
 
 /**
@@ -384,54 +419,6 @@ export async function deliverIssueWork(input: IssueDeliveryInput): Promise<Issue
       repeated: true,
     }
   }
-  if (binding.sessionId === undefined) {
-    if (input.session.create === undefined) {
-      throw new Error(
-        `backlog: issue #${String(input.issue)} has no first-delivery session yet; establish it through the new_once task before further deliveries`,
-      )
-    }
-    const created = await input.session.create(
-      {
-        requestId: deliveryId,
-        cwd: binding.checkout,
-        content: [{ type: 'text', text: input.prompt }],
-      },
-      input.signal,
-    )
-    const sessionId = created.sessionId
-    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
-      throw new Error(
-        `backlog: the first delivery of issue #${String(input.issue)} established no readable session id`,
-      )
-    }
-    binding = await recordIssueSession(input.root, input.issue, sessionId, clock)
-    const confirmedAt = new Date(clock()).toISOString()
-    const delivery: IssueDeliveryRecord = {
-      id: deliveryId,
-      stage: input.stage,
-      event: input.event,
-      attempt: `${String(clock())}-${createHash('sha256').update(deliveryId).digest('hex').slice(0, 8)}-${confirmedAt}`,
-      status: 'confirmed',
-      prompt: input.prompt,
-      createdAt: confirmedAt,
-      updatedAt: confirmedAt,
-      sessionId,
-    }
-    await updateIssueBinding(input.root, input.issue, (current) => ({
-      ...current,
-      sessionId,
-      status: current.status === 'reserved' ? 'active' : current.status,
-      stage: input.stage,
-      deliveries: [...current.deliveries, delivery],
-      updatedAt: confirmedAt,
-    }))
-    return { deliveryId, status: 'confirmed', sessionId, repeated: false }
-  }
-  const problem = await sessionProblem(input.session, binding)
-  if (problem !== undefined) {
-    await suspendIssueBinding(input.root, input.issue, problem)
-    throw new Error(`backlog: issue #${String(input.issue)} delivery suspended: ${problem}`)
-  }
   const at = new Date(clock()).toISOString()
   binding = await updateIssueBinding(input.root, input.issue, (current) => {
     if (current.status === 'suspended') return current
@@ -475,8 +462,14 @@ export async function deliverIssueWork(input: IssueDeliveryInput): Promise<Issue
   await reconcileExpiration(input.root, {
     clock,
     confirm: async (_fact, unfinished) => {
+      let confirmed = true
       for (const work of unfinished) {
-        if (work.kind !== 'dispatch' || work.issue === undefined) continue
+        if (work.kind !== 'dispatch' || work.issue === undefined) {
+          // This recovery path can verify deliveries only; claims and
+          // publications keep the expired lease/run unreconciled.
+          confirmed = false
+          continue
+        }
         const current = await readIssueBinding(input.root, work.issue)
         const prefix = `${String(work.issue)}/`
         const deliveryId = work.key.startsWith(prefix) ? work.key.slice(prefix.length) : work.key
@@ -496,7 +489,7 @@ export async function deliverIssueWork(input: IssueDeliveryInput): Promise<Issue
           },
         })
       }
-      return true
+      return confirmed
     },
   })
   let acquired: Awaited<ReturnType<typeof acquireIssueDispatch>>
@@ -531,31 +524,67 @@ export async function deliverIssueWork(input: IssueDeliveryInput): Promise<Issue
       )
     }
     const sessionId = binding.sessionId
-    if (sessionId === undefined) {
-      throw new Error('backlog: the issue session id vanished before delivery')
+    let deliverySessionId = sessionId
+    let established = false
+    if (deliverySessionId === undefined) {
+      if (input.session.create === undefined) {
+        throw new Error(
+          `backlog: issue #${String(input.issue)} has no first-delivery session yet; establish it through the new_once task before further deliveries`,
+        )
+      }
+      const created = await input.session.create(
+        {
+          requestId: deliveryId,
+          cwd: binding.checkout,
+          content: [{ type: 'text', text: input.prompt }],
+        },
+        input.signal,
+      )
+      const createdId = created.sessionId
+      if (typeof createdId !== 'string' || createdId.trim() === '') {
+        throw new Error(
+          `backlog: the first delivery of issue #${String(input.issue)} established no readable session id`,
+        )
+      }
+      binding = await recordIssueSession(input.root, input.issue, createdId, clock)
+      deliverySessionId = createdId
+      established = true
+    } else {
+      const problem = await sessionProblem(input.session, binding)
+      if (problem !== undefined) {
+        await suspendIssueBinding(input.root, input.issue, problem)
+        throw new Error(`backlog: issue #${String(input.issue)} delivery suspended: ${problem}`)
+      }
     }
-    await input.session.prompt(
-      {
-        requestId: deliveryId,
-        sessionId,
-        mode: 'queue',
-        content: [{ type: 'text', text: input.prompt }],
-      },
-      input.signal,
-    )
+    if (!established) {
+      await input.session.prompt(
+        {
+          requestId: deliveryId,
+          sessionId: deliverySessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: input.prompt }],
+        },
+        input.signal,
+      )
+    }
     const confirmedAt = new Date(clock()).toISOString()
     await updateIssueBinding(input.root, input.issue, (current) => ({
       ...current,
-      sessionId,
+      sessionId: deliverySessionId,
       status: current.status === 'reserved' ? 'active' : current.status,
       deliveries: current.deliveries.map((delivery) =>
         delivery.id === deliveryId
-          ? { ...delivery, status: 'confirmed', sessionId, updatedAt: confirmedAt }
+          ? {
+              ...delivery,
+              status: 'confirmed',
+              sessionId: deliverySessionId,
+              updatedAt: confirmedAt,
+            }
           : delivery,
       ),
       updatedAt: confirmedAt,
     }))
-    return { deliveryId, status: 'confirmed', sessionId, repeated: false }
+    return { deliveryId, status: 'confirmed', sessionId: deliverySessionId, repeated: false }
   } finally {
     await releaseIssueDispatch(
       input.root,

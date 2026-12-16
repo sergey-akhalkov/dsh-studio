@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { checkCheckout } from '@dsh-studio/plugin-dependencies';
 import { buildBoardTool } from './board.js';
 import { defaultCommandRunner } from './command.js';
-import { readBacklogConfig } from './config.js';
+import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
 import { buildImplementationTool, } from './implementation.js';
@@ -242,6 +242,9 @@ export function apply(ctx) {
     };
     const token = async (root, signal) => {
         const config = readConfig(root);
+        const trackerError = trackerBoundaryError(config);
+        if (trackerError !== undefined)
+            throw new Error(trackerError);
         const privateKey = await readPrivateKey(seams.credentials, config.app.privateKeySecret);
         return (await mintInstallationToken({
             appId: config.app.appId,
