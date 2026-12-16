@@ -14,10 +14,14 @@ engine decides reviews, and the automation starts and waits.
 
 > **Do not enable this row yet.** The automation flow still carries open defects in its publication
 > journal and its owner-approval binding, tracked in
-> [issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55). Until that issue is closed,
-> enabling `dsh-studio-backlog` can act on a pull request the app did not author and can record a
-> publication it never confirmed. The row ships disabled for this reason, and the guidance below
-> describes the intended behaviour, not a certified one.
+> [issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55). Until that issue is closed
+> and its four mandatory regressions are verified — approval freshness, coverage of the dispatched
+> review, classification of removed requirements, and app identity — enabling `dsh-studio-backlog`
+> can act on a pull request the app did not author and can record a publication it never confirmed.
+> Activation also requires the integrated acceptance criteria and recorded evidence in
+> [acceptance.md](../openspec/changes/add-backlog-automation/acceptance.md), which still records
+> incomplete integration coverage where noted. The row ships disabled for this reason, and the
+> guidance below describes the intended behaviour, not a certified one.
 
 > **Still-open neighbour defects keep the row disabled.** The prerequisite hold above remains
 > [issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55). The dependency-update Host path
@@ -45,6 +49,9 @@ engine decides reviews, and the automation starts and waits.
 - For an enabled `retro` job, the `dsh-studio-session-retro` row enabled and a fresh session: its
   evidence tool and bundled publisher tool must be listed. The preflight stops with that row as the
   remedy.
+- One designated scheduling machine serves every schedule of the repository: run `bootstrap` and
+  `sync` only there. A second machine with its own checkout and local journal is not supported,
+  because live job leases and issue dispatches assume the single designated machine.
 
 ## The automation checkout
 
@@ -117,7 +124,9 @@ sets it. An enabled `retro` job also requires the session-retro row.
 
 ## Bootstrap and sync
 
-Both run through `backlog_admin` from a normal session in the main checkout:
+Both run through `backlog_admin` from a normal session in the main checkout on the one designated
+scheduling machine. Never bootstrap the same registry from another machine: it would create a second
+set of schedules with independent local state.
 
 - `action: "checkout"` provisions or reuses the dedicated checkout and copies the registry.
 - `action: "preflight"` is read-only: it verifies `gh auth status`, the app installation and token,
@@ -136,9 +145,18 @@ The setup creates no task at install, and the main checkout's working tree stays
 All four discovery/proposal jobs are nightly fresh sessions (`target: new`) in the automation
 checkout; each ends at an owner gate.
 
-- **Proposal** (`backlog-proposal`): selects only open issues carrying the approval label, excluding
-  issues owned by a live proposal pull request, an active change's `Fixes #<n>` on the target branch,
-  or an archived change whose release has not closed it, and reports every skip. It creates
+- **Proposal** (`backlog-proposal`): the nightly run selects open issues carrying the approval label,
+  excluding issues owned by a live proposal pull request, an active change's `Fixes #<n>` on the
+  target branch, or an archived change whose release has not closed it, and reports every skip. An
+  authenticated owner `openspec-propose` label event supplies its own selection authority without
+  the approval label; other explicit owner requests and recorded label-driven waits take precedence
+  over nightly selection for their issue, and the most advanced applicable request wins. In
+  particular, `openspec-apply` enters the direct implementation path instead of this proposal job; a
+  completed exploration does not implicitly request a proposal; and after a label-driven proposal
+  merges, implementation waits for an explicit owner `openspec-apply` request, with the nightly
+  implementation job deferring that issue while continuing independent nightly-only issues. Both
+  proposal paths share the same preparation, review, deduplication, and publication protocol. The
+  proposal job creates
   `automation/change/<name>` with `.openspec.yaml` carrying the plan's `created` date, writes the plan
   with one standalone `Fixes #<n>` line per resolved issue, runs `openspec validate <name> --strict`,
   starts the whole-spec review through `workflows` and waits for its current `PASS`, and opens one
@@ -157,7 +175,8 @@ checkout; each ends at an owner gate.
 
 The implementation and monitor jobs are the second half of the loop: the implementation job selects
 merged changes whose signed receipt digest matches the current whole-spec `PASS` (and supports direct
-`openspec-apply` entry without an earlier proposal or receipt), composes uncapped conflict-aware
+`openspec-apply` entry without an earlier proposal or receipt, while deferring label-driven issues
+that await the owner's explicit `openspec-apply` request), composes uncapped conflict-aware
 batches with bounded lane concurrency in lane worktrees, starts each due review explicitly, opens one
 app-authored implementation pull request per change on `automation/impl/<name>` with the
 `openspec-change-applying` label, archives through the standard gate, and merges on green; the
@@ -456,6 +475,19 @@ labels and foreign accounts grant no authority. Label replacements add and confi
 label before removing the consumed request label, preserve unrelated labels, and resume after an
 interruption.
 
+Compatible issues may share one OpenSpec change. The Host records the complete covered issue set
+before publishing, with one stable change name, one proposal branch when a proposal is requested,
+one implementation branch, and one pull request per applicable stage. Every covered issue keeps its
+own persistent session, stage history, links, and status transitions. The Host assigns one
+participating issue session as the shared change's coordinator and persists that assignment for
+recovery; other sessions contribute their issue-specific context and receive the shared decisions
+and results, and each pull-request remark is handled once in the responsible original issue
+session. The complete shared scope is visible before approval. Grouping respects the owner's stage
+choices: every label-driven issue included in a shared implementation needs its own required owner
+authorization before implementation starts, and issues with incompatible timing stay separate or
+wait for the owner to resolve the scope, so a shared change waits for a participant's remaining
+request instead of silently implementing a deferred issue.
+
 Each participating issue has one persistent Harness task (`target: new_once`) in the automation
 checkout and one unique repository/issue/task/session binding. The first delivery records the
 session id before further deliveries; later stages, decisions, and review remarks are queued to that
@@ -477,12 +509,19 @@ four-lane bound remain.
 ## Activation hold, migration, and recovery
 
 `dsh-studio-backlog` ships `disabled: true` and installation or row activation creates no schedule.
-Activation requires explicit owner action after #55 is closed, the regression and isolated
-acceptance evidence is recorded, the GitHub App is installed with the documented permissions and
-private-key profile secret, the machine-local registry is configured, the nine labels are verified,
-and repository protection permits the approved H1 to remain effective for the verified archive-only
-H2. Bootstrap from a normal session in the main checkout is the explicit start; it provisions or
-reuses the clean automation checkout and creates one task per enabled registry job plus one monitor.
+Activation requires explicit owner action after #55 is closed and the four mandatory regressions
+tracked there are verified: approval freshness (the live owner approval still matches the presented
+head), coverage of the dispatched review (the approved task and receipt cover the dispatched
+review), classification of removed requirements, and app identity (writes are attributed to the
+installed app). The integrated acceptance criteria and recorded results in
+[acceptance.md](../openspec/changes/add-backlog-automation/acceptance.md) must cover the required
+rounds; its remaining items stay open until repeated on one pinned integrated revision. Activation
+also requires the GitHub App installed with the documented permissions and private-key profile
+secret, the machine-local registry configured, the nine labels verified, and repository protection
+permitting the approved H1 to remain effective for the verified archive-only H2. Bootstrap from a
+normal session in the main checkout on the designated scheduling machine is the explicit start; it
+provisions or reuses the clean automation checkout and creates one task per enabled registry job
+plus one monitor.
 
 Existing registry values, job ids, owned schedules, discovery caps, checkout, completed tasks,
 review evidence, and receipts are preserved. Before resuming, reconcile owned schedules, issue
@@ -504,10 +543,12 @@ checkout. The checked publisher ships in the `plugin-session-retro` bundle as th
 `scripts/manual/fixtures/session-retro-fake/run-tool.mjs` (built `plugin-session-retro` Host entry),
 not a repository-local script.
 
-The old weekly retrospective task is the owner's; the automation never edits it. Before the first
-daily run the owner disables it. The first scheduled run then resumes the existing progress: a
-completed window starts at the saved cutoff without reopening the retained history, and a pending
-retry reuses its pending window without moving the cutoff. No second publisher state is created.
+The old weekly retrospective task is the owner's; the automation never edits it. Before enabling the
+`retro` job and running bootstrap or sync, the owner disables it; bootstrap withholds the daily task
+while the old weekly task is active, and a run that still finds it active stops before publishing.
+The first scheduled run then resumes the existing progress: a completed window starts at the saved
+cutoff without reopening the retained history, and a pending retry reuses its pending window without
+moving the cutoff. No second publisher state is created.
 
 ## Worktree cleanup
 
@@ -521,10 +562,14 @@ Because the automation checkout is a plain clone, the sweep never touches it.
 
 ## Rollback and stopping
 
-Disable the `dsh-studio-backlog` row and delete the `Backlog:` tasks; the automation then does
-nothing. Existing issues, branches, pull requests, and state remain. Rollback is a package version
-downgrade. The retro row can be disabled independently, and the owner's main-checkout progress is
-left in place for a later re-enable.
+Disable the `dsh-studio-backlog` row and disable or delete every task owned by the automation: both
+the registry job tasks titled `Backlog: <job id>` (created by bootstrap and sync, including the
+monitor) and the persistent issue tasks titled `Backlog issue #<n>`. Running `sync` after disabling
+the jobs removes the owned registry tasks; the persistent issue tasks must be disabled or deleted
+explicitly. The automation then does nothing. Existing issues, branches, pull requests, session
+bindings, review evidence, and private state remain available for recovery and a later re-enable.
+Rollback is a package version downgrade. The retro row can be disabled independently, and the
+owner's main-checkout progress is left in place for a later re-enable.
 
 ## Superseded `add-autobatch`
 

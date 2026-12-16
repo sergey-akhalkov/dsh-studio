@@ -250,12 +250,12 @@ with one line naming the remedy when either is missing. Acceptance evidence:
 
 ## Session retrospective
 
-[`packages/plugin-session-retro`](../packages/plugin-session-retro) is the opt-in weekly
+[`packages/plugin-session-retro`](../packages/plugin-session-retro) is the opt-in session
 retrospective. Its Host module registers the `session-retro` skill (bundled rank 600, model- and
-user-invocable) and one on-demand `session_retro_evidence` tool, both with
-`assets/session-retro/` as the resource base. The setup ships the `dsh-studio-session-retro` row
-**disabled**; enabling it makes the skill and tool available and starts no scan, timer, or GitHub
-call. Disabling it again removes both and costs nothing per step.
+user-invocable) and two tools, `session_retro_evidence` and the bundled `session_retro_publish`
+publisher, all with `assets/session-retro/` as the resource base. The setup ships the
+`dsh-studio-session-retro` row **disabled**; enabling it makes the skill and tools available and
+starts no scan, timer, or GitHub call. Disabling it again removes them and costs nothing per step.
 
 **Activation and prerequisites.** Set `disabled: false` on the `dsh-studio-session-retro` row in the
 profile's `cordis.patch.yml`, then start a fresh session. The run needs an authenticated `gh`
@@ -266,13 +266,17 @@ label once with `gh label create <name> --description "Session retrospective"`. 
 without writing anything to GitHub.
 
 **The scheduled run.** The cadence is the `retro` job in the automation registry
-(`.dsh/backlog.json`), which the backlog bootstrap turns into one Harness task; the setup itself
-installs no timer, so a profile without the backlog bundle keeps the manual weekly task. The first
-run covers retained eligible history; every later run covers `[previous cutoff, run time - 24
-hours)`. A session is eligible only after 24 hours without activity, and a run that failed or was
-interrupted reuses its pending window instead of moving the cutoff. The retro job reads evidence
-from the owner's main checkout and keeps its progress in the main checkout's `.dsh/session-retro`
-even when the run itself happens in the automation checkout.
+(`.dsh/backlog.json`), which ships **disabled by default** with the rrule
+`DTSTART:20260101T010000Z` + `RRULE:FREQ=DAILY` (daily 01:00 UTC) and cap `3`; the backlog bootstrap
+or sync turns it into one Harness task. The setup itself installs no timer, so a profile without the
+backlog bundle keeps the manual weekly task. Before enabling the `retro` job and running bootstrap
+or sync, the owner must disable the old weekly `session-retro` task; the automation never edits or
+disables it, reports it once, and withholds the daily `Backlog: retro` task while that old weekly
+task is active. The first run covers retained eligible history; every later run covers `[previous
+cutoff, run time - 24 hours)`. A session is eligible only after 24 hours without activity, and a run
+that failed or was interrupted reuses its pending window instead of moving the cutoff. The retro
+job reads evidence from the owner's main checkout and keeps its progress in the main checkout's
+`.dsh/session-retro` even when the run itself happens in the automation checkout.
 
 **Evidence and publication.** The skill calls `session_retro_evidence` once with the frozen window
 and the processed positions. The Host returns one digest bounded at 32 KiB: explicit coverage per
@@ -307,10 +311,12 @@ run closes the open `retro` issue with one `retro:one-off` comment. An interrupt
 gap, or an incomplete window does not count; an empty but complete window does. At most three new
 issues are created per window, including retries, and overflow or withheld candidates are reported
 only in the private run report. The only public write scope is retro issues and their comments,
-labels, and open/closed state in `sergey-akhalkov/dsh-studio`.
+labels, and open/closed state in the repository reported by `gh repo view --json nameWithOwner` in
+the main checkout.
 
-**How to stop.** Clear or delete the weekly Harness task and set the row back to `disabled: true`.
-Existing issues keep their evidence and history.
+**How to stop.** Disable the `retro` job in `.dsh/backlog.json` and run `sync` (which removes the
+`Backlog: retro` task), or delete that task, and set the row back to `disabled: true`. Existing
+issues keep their evidence and history.
 
 Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-session-retro/test): the
 window and digest against a fake session-query service, the skill text, and the publication plan
@@ -338,9 +344,12 @@ automation write is authored by the GitHub App whose private key lives in a prof
 the repository, so the owner's own credentials are never used and the app cannot approve its own pull
 request. The owner approves with a standard GitHub review: the Host signs an approval receipt for the
 plan digest of that exact approved commit, the archive gate refuses a receipt whose digest differs
-from the current `PASS`, and the merge waits for a second approval of the archive commit. The
-read-only owner board lists both pull requests of a change, its state and the next owner action. Full
-setup, limits and rollback are in [backlog-automation.md](backlog-automation.md).
+from the current `PASS`, and one approval of the implementation head H1 authorizes archiving H1 and
+merging its verified archive-only successor H2 while that H1 approval remains valid; H2 is never
+presented for a second approval, and repository protection that would dismiss H1 blocks the
+transition. The read-only owner board lists both pull requests of a change, its state and the next
+owner action. Full setup, limits and rollback are in
+[backlog-automation.md](backlog-automation.md).
 
 The same bundle carries the issue-driven OpenSpec lifecycle: authenticated owner stage labels
 (`openspec-explore`, `openspec-propose`, `openspec-apply`, and their done/ready status labels),
