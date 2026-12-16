@@ -44,6 +44,7 @@ function context(
     boundRoot: BOUND_ROOT,
     now: T + 17 * 60_000,
     runStart: T + 17 * 60_000,
+    callerSessionId: 'session-1',
     ...overrides,
   }
 }
@@ -173,6 +174,96 @@ describe('tokenomics occurrence derivation and fixed windows', () => {
 })
 
 describe('durable window claim, freeze, complete, and replay', () => {
+  it('binds the live owner, freeze, and complete to the trusted caller session', async () => {
+    const root = await tempCheckout()
+    const claimed = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'shared-run', attempt: 'attempt-a', leaseTtlMs: 1000 },
+      context(root, { now: T + 60_000, callerSessionId: 'session-a' }),
+    )
+    expect(claimed.ok).toBe(true)
+    const foreignClaim = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'shared-run' },
+      context(root, { now: T + 60_500, callerSessionId: 'session-b' }),
+    )
+    expect(foreignClaim).toMatchObject({ ok: false, reason: 'window-claimed' })
+    const foreignQuiet = await executeTokenomicsWindow(
+      { action: 'complete', runId: 'shared-run', attempt: 'attempt-a', outcome: 'quiet' },
+      context(root, { now: T + 60_500, callerSessionId: 'session-b' }),
+    )
+    expect(foreignQuiet).toMatchObject({ ok: false, reason: 'owner' })
+    const intent = frozenTokenomicsIntent({ runId: 'shared-run' })
+    const foreignFreeze = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'shared-run', attempt: 'attempt-a', intent },
+      context(root, { now: T + 60_600, callerSessionId: 'session-b' }),
+    )
+    expect(foreignFreeze).toMatchObject({ ok: false, reason: 'owner' })
+    const frozen = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'shared-run', attempt: 'attempt-a', intent },
+      context(root, { now: T + 60_700, callerSessionId: 'session-a' }),
+    )
+    expect(frozen.ok).toBe(true)
+    const expiredNow = T + 60_000 + 2000
+    const takeover = await executeTokenomicsWindow(
+      {
+        action: 'claim',
+        runId: 'run-b',
+        attempt: 'attempt-b',
+        leaseTtlMs: 60_000,
+      },
+      context(root, { now: expiredNow, callerSessionId: 'session-b' }),
+    )
+    expect(takeover.ok).toBe(true)
+    if (!takeover.ok) return
+    expect(takeover.record?.owner).toMatchObject({
+      runId: 'run-b',
+      attempt: 'attempt-b',
+      sessionId: 'session-b',
+    })
+    const oldComplete = await executeTokenomicsWindow(
+      { action: 'complete', runId: 'shared-run', attempt: 'attempt-a', outcome: 'published' },
+      context(root, {
+        now: expiredNow + 100,
+        callerSessionId: 'session-a',
+        confirmed: async () => true,
+      }),
+    )
+    expect(oldComplete).toMatchObject({ ok: false, reason: 'owner' })
+  })
+
+  it('refuses an arbitrary complete withheld transition while the trusted refusal path still records it', async () => {
+    const root = await tempCheckout()
+    await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+      context(root, { now: T + 60_000 }),
+    )
+    const intent = frozenTokenomicsIntent({ runId: 'run-1' })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent },
+      context(root, { now: T + 60_100 }),
+    )
+    for (const reason of [undefined, 'fabricated refusal']) {
+      const refused = await executeTokenomicsWindow(
+        {
+          action: 'complete',
+          runId: 'run-1',
+          attempt: 'attempt-1',
+          outcome: 'withheld',
+          ...(reason === undefined ? {} : { reason }),
+        },
+        context(root, { now: T + 60_200 }),
+      )
+      expect(refused).toMatchObject({ ok: false, reason: 'transition' })
+      expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+    }
+    const recorded = await recordTokenomicsRejection({
+      checkoutPath: root,
+      occurrence: intent.occurrence,
+      runId: intent.runId,
+      reason: 'disclosure rejected the frozen draft: commercial-terms',
+    })
+    expect(recorded.ok && recorded.record?.state).toBe('withheld')
+  })
+
   it('allows only one live claim holder, permits expired takeover, and lets only the current holder freeze or complete', async () => {
     const root = await tempCheckout()
     const first = await executeTokenomicsWindow(

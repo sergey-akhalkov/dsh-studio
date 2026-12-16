@@ -907,6 +907,7 @@ export interface DisclosureInput {
   readonly body?: string
   readonly labels?: readonly string[]
   readonly mode?: MeasurementMode
+  readonly type?: FindingType
   readonly privateValues?: readonly string[]
   readonly substitutedRates?: readonly number[]
   readonly resourceQuantities?: readonly number[]
@@ -932,6 +933,104 @@ const MONETARY_CLAIM =
   /\b(?:tariff|subscription amount|allocated cost|allocated expenditure|billing record|invoice|confirmed charge|provider charge|unit price|price per|rate per|cost per million)\b/iu
 const COMMERCIAL_NUMBER =
   /\b(?:cost|saving|savings|expense|expenditure|charge|payment|price|rate|allocated)\b[^.\n]{0,40}(?:[$€£₽¥]|\b\d+(?:\.\d+)?\s*(?:currency|monetary|cash)\b)/iu
+const MONETARY_UNIT = /\b(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD)\b|[$€£₽¥]|\bcurrency\b/iu
+const ABSOLUTE_NUMBER = /\d[\d,._]*/u
+const RELATIVE_OR_NATURAL =
+  /%|\b\d[\d,._]*\s*(?:percent|tokens?|requests?|calls?|minutes?|hours?|days?|count)\b/iu
+const RESOURCE_QUANTITY =
+  /\b\d[\d,._]*\s*(?:[A-Za-z-]+\s+){0,3}tokens?\b|\btokens?\b[^.\n]{0,20}\b\d[\d,._]*\b/iu
+
+function declaredMonetaryUnit(text: string): boolean {
+  if (MONETARY_UNIT.test(text)) return true
+  return text.split('\n').some((line) => {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('|')) return false
+    const cells = trimmed
+      .split('|')
+      .slice(1, -1)
+      .map((cell) => cell.trim())
+    return (
+      cells[0]?.toLowerCase() === 'unit' &&
+      /^(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD)$/iu.test(cells[1] ?? '')
+    )
+  })
+}
+
+function tableHasAbsoluteMonetaryAmount(text: string): boolean {
+  let impactColumn = -1
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('|')) {
+      impactColumn = -1
+      continue
+    }
+    const cells = trimmed
+      .split('|')
+      .slice(1, -1)
+      .map((cell) => cell.trim())
+    if (cells.length === 0 || cells.every((cell) => /^[-: ]*$/u.test(cell))) continue
+    const headerIndex = cells.findIndex((cell) => /supported impact/i.test(cell))
+    if (headerIndex >= 0) {
+      impactColumn = headerIndex
+      continue
+    }
+    if (/^candidate$/iu.test(cells[0] ?? '')) continue
+    const label = (cells[0] ?? '').toLowerCase()
+    if (/supported saving|savings?\b|\bcost\b|\bprice\b|\bamount\b|\bexpense\b/u.test(label)) {
+      const value = cells[1] ?? ''
+      if (ABSOLUTE_NUMBER.test(value) && !RELATIVE_OR_NATURAL.test(value)) return true
+    }
+    if (impactColumn >= 0) {
+      const value = cells[impactColumn] ?? ''
+      if (ABSOLUTE_NUMBER.test(value) && !RELATIVE_OR_NATURAL.test(value)) return true
+    }
+  }
+  return false
+}
+
+export function validateTokenomicsPublicStructure(input: {
+  readonly title?: string
+  readonly body: string
+  readonly type?: FindingType
+}): string | undefined {
+  const inferred =
+    input.type ??
+    (input.title?.includes('[Tokenomics][Measure]') === true ? 'measurement-gap' : 'optimization')
+  if (
+    input.title !== undefined &&
+    ((inferred === 'optimization' && !input.title.startsWith(TOKENOMICS_OPTIMIZE_TITLE_PREFIX)) ||
+      (inferred === 'measurement-gap' && !input.title.startsWith(TOKENOMICS_MEASURE_TITLE_PREFIX)))
+  ) {
+    return 'the title prefix does not match the frozen finding type'
+  }
+  const expected = [
+    '1. Expected daily impact',
+    '2. Selection rationale and anonymized comparison',
+    '3. Measurement evidence',
+    inferred === 'optimization'
+      ? '4. Root cause and reproduction'
+      : '4. Observed costly scenario and exact measurement gap',
+    inferred === 'optimization'
+      ? '5. Proposed optimization direction'
+      : '5. Smallest sufficient additional measurement',
+    '6. Checkable acceptance criteria and independent verification',
+    '7. Quality, speed, verification, autonomy, and privacy guardrails',
+    '8. Related issues, pull requests, and active OpenSpec changes',
+  ]
+  const headings = input.body
+    .split('\n')
+    .map((line) => /^##\s+(.+?)\s*$/u.exec(line)?.[1])
+    .filter((heading): heading is string => heading !== undefined)
+  if (headings.length !== expected.length) {
+    return `the public body must carry exactly the ${String(expected.length)} required sections in order`
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    if (headings[index] !== expected[index]) {
+      return `public section ${String(index + 1)} must be "## ${expected[index]}" for a ${inferred} finding`
+    }
+  }
+  return undefined
+}
 
 /**
  * Tokenomics disclosure boundary applied before the shared publisher sanitizer.
@@ -998,10 +1097,28 @@ export function checkTokenomicsDisclosure(input: DisclosureInput): DisclosureRes
       ])
     }
   }
-  if (input.mode !== undefined && input.mode !== 'resource' && CURRENCY.test(text)) {
-    return fail('commercial-terms', [
-      'monetary mode content must use disclosure-safe resource or relative values',
-    ])
+  if (input.mode !== undefined && input.mode !== 'resource') {
+    const monetaryAmount =
+      CURRENCY.test(text) || (declaredMonetaryUnit(text) && tableHasAbsoluteMonetaryAmount(text))
+    if (monetaryAmount) {
+      if (RESOURCE_QUANTITY.test(text)) {
+        return fail('reconstructible-disclosure', [
+          'an absolute monetary amount paired with a resource quantity could reveal a private commercial term',
+        ])
+      }
+      return fail('commercial-terms', [
+        'monetary mode content must use disclosure-safe resource or relative values',
+      ])
+    }
+    if (
+      RESOURCE_QUANTITY.test(text) &&
+      /supported impact|supported saving/iu.test(text) &&
+      tableHasAbsoluteMonetaryAmount(text)
+    ) {
+      return fail('reconstructible-disclosure', [
+        'an absolute impact paired with a resource quantity could reveal a private commercial term',
+      ])
+    }
   }
   return { ok: true }
 }
@@ -1259,6 +1376,10 @@ export function buildRecurrenceComment(input: RecurrenceCommentInput): string {
     input.type === 'optimization'
       ? '## 5. Proposed optimization direction'
       : '## 5. Smallest sufficient additional measurement'
+  const causeHeading =
+    input.type === 'optimization'
+      ? '## 4. Root cause and reproduction'
+      : '## 4. Observed costly scenario and exact measurement gap'
   return [
     '## 1. Expected daily impact',
     '',
@@ -1276,7 +1397,7 @@ export function buildRecurrenceComment(input: RecurrenceCommentInput): string {
       ? []
       : [`- Comparability: ${input.comparabilityNote}`]),
     '',
-    '## 4. Root cause and reproduction, or observed costly scenario and attribution gap',
+    causeHeading,
     '',
     'Unchanged from the canonical issue; the recurrence comment adds fresh evidence only.',
     '',
@@ -1308,6 +1429,9 @@ export interface TokenomicsPublishGuardInput {
   readonly labels?: readonly string[]
   readonly occurrence?: string
   readonly runId?: string
+  readonly logicalRunId?: string
+  readonly callerSessionId?: string
+  readonly now?: number
 }
 
 interface LocatedIntent {
@@ -1321,7 +1445,8 @@ async function locateFrozenIntent(
   | { readonly ok: true; readonly located: LocatedIntent }
   | { readonly ok: false; readonly reason: string }
 > {
-  const occurrence = input.occurrence?.trim() || input.runId?.trim() || ''
+  const logicalRunId = input.logicalRunId?.trim()
+  const occurrence = input.occurrence?.trim() || logicalRunId || input.runId?.trim() || ''
   if (occurrence === '') {
     return { ok: false, reason: 'a tokenomics publication requires the frozen occurrence' }
   }
@@ -1353,9 +1478,39 @@ async function locateFrozenIntent(
       record.selection.occurrence === occurrence &&
       record.selection.bodyDigest === bodyDigest &&
       record.selection.metadataDigest === metadataDigest &&
-      (input.runId === undefined || record.selection.runId === input.runId.trim()),
+      (logicalRunId !== undefined
+        ? record.selection.runId === logicalRunId
+        : input.runId === undefined ||
+          record.selection.runId === input.runId.trim() ||
+          (input.runId.trim() === input.callerSessionId?.trim() &&
+            record.owner?.sessionId === input.callerSessionId?.trim())),
   )
   return { ok: true, located: { pending, matches } }
+}
+
+function ownerRefusal(
+  record: TokenomicsWindowRecord,
+  input: TokenomicsPublishGuardInput,
+): string | undefined {
+  const owner = record.owner
+  const caller = input.callerSessionId?.trim()
+  if (owner?.sessionId === undefined || caller === undefined || caller === '') {
+    return 'a tokenomics publication requires the trusted caller session that owns the frozen window'
+  }
+  if (owner.sessionId !== caller) {
+    return 'the tokenomics window is owned by another session; claim it after the lease expires to replay the frozen intent'
+  }
+  if ((record.leaseExpiresAt ?? 0) <= (input.now ?? Date.now())) {
+    return 'the tokenomics window claim lease expired; claim the window again to take over its frozen intent before publishing'
+  }
+  if (
+    input.logicalRunId !== undefined &&
+    record.selection !== undefined &&
+    input.logicalRunId.trim() !== record.selection.runId
+  ) {
+    return 'the publication logical run id does not match the frozen tokenomics decision'
+  }
+  return undefined
 }
 
 /**
@@ -1391,11 +1546,14 @@ export async function tokenomicsPublishGuard(
   }
   const selection = matches[0]?.selection
   if (selection === undefined) return refuse('the frozen tokenomics intent is unreadable')
+  const owner = ownerRefusal(matches[0] as TokenomicsWindowRecord, input)
+  if (owner !== undefined) return refuse(owner)
   const disclosure = checkTokenomicsDisclosure({
     title: input.title,
     body: input.body,
     labels: input.labels ?? [],
     mode: selection.mode,
+    type: selection.type,
   })
   if (!disclosure.ok) {
     const recorded = await recordTokenomicsRejection({
@@ -1412,6 +1570,28 @@ export async function tokenomicsPublishGuard(
     }
     return refuse(
       `the tokenomics disclosure check rejected the draft (${disclosure.rule}); the frozen window is withheld and the rejected text is never retried`,
+    )
+  }
+  const structure = validateTokenomicsPublicStructure({
+    title: input.title,
+    body: input.body,
+    type: selection.type,
+  })
+  if (structure !== undefined) {
+    const recorded = await recordTokenomicsRejection({
+      checkoutPath: input.root,
+      occurrence: selection.occurrence,
+      runId: selection.runId,
+      reason: `public structure rejected the frozen draft: ${structure}`,
+      diagnostics: [structure],
+    })
+    if (!recorded.ok) {
+      return refuse(
+        `the public draft structure was rejected (${structure}) and withholding could not be recorded (${recorded.remedy})`,
+      )
+    }
+    return refuse(
+      `the public draft structure was rejected (${structure}); the frozen window is withheld`,
     )
   }
   const sanitized = sanitizePublicContent(`${input.title}\n${input.body}`)
@@ -1444,6 +1624,8 @@ export async function tokenomicsFrozenLabels(
   if (input.jobId !== TOKENOMICS_JOB) return undefined
   const located = await locateFrozenIntent(input)
   if (!located.ok || located.located.matches.length !== 1) return undefined
+  if (ownerRefusal(located.located.matches[0] as TokenomicsWindowRecord, input) !== undefined)
+    return undefined
   return located.located.matches[0]?.selection?.labels
 }
 
@@ -1469,6 +1651,8 @@ export async function tokenomicsOperationGuard(
   const intent = matches[0]?.selection
   if (intent === undefined)
     return 'backlog publish: the frozen tokenomics intent is unreadable; nothing was sent'
+  const ownership = ownerRefusal(matches[0] as TokenomicsWindowRecord, input)
+  if (ownership !== undefined) return `backlog publish: ${ownership}; nothing was sent`
   if (!(ALLOWED_OPERATIONS[intent.intent] ?? []).includes(input.operation)) {
     return `backlog publish: the frozen tokenomics publication intent is "${intent.intent}", which does not allow the concrete "${input.operation}" operation; nothing was sent`
   }
@@ -1500,6 +1684,8 @@ export async function assertFrozenSelection(
   const selection = matches[0]?.selection
   if (selection === undefined)
     return { ok: false, reason: 'the frozen tokenomics intent is unreadable' }
+  const ownership = ownerRefusal(matches[0] as TokenomicsWindowRecord, input)
+  if (ownership !== undefined) return { ok: false, reason: ownership }
   return { ok: true, selection }
 }
 
