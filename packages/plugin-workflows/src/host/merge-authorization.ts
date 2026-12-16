@@ -1207,7 +1207,7 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
   }
   if (directory.archived !== undefined) {
     const covered = await archivedCoverage(
-      { workspace, change, reviewedHead, head: branchHead },
+      { workspace, change, reviewedHead, head: branchHead, baseHead },
       runGit,
       input.signal,
     )
@@ -1272,6 +1272,12 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
             'a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review',
           )
         }
+        const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
+        if (fromBase !== true) {
+          return denial(
+            'a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review',
+          )
+        }
         previous = commit
       }
       if (previous !== branchHead) {
@@ -1324,6 +1330,7 @@ async function archivedCoverage(
     readonly change: string
     readonly reviewedHead: string
     readonly head: string
+    readonly baseHead: string
   },
   runGit: GitRunner,
   signal?: AbortSignal,
@@ -1371,6 +1378,10 @@ async function archivedCoverage(
       const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal)
       if (expected === undefined || expected !== identity.tree) {
         return 'a commit after the archive introduced edits that are not the automatic base merge'
+      }
+      const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal)
+      if (fromBase !== true) {
+        return 'a commit after the archive merges a branch that is not contained in the target base'
       }
       previous = successor
     }

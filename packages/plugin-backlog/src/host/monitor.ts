@@ -705,12 +705,7 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
         ignored,
       }
     }
-    if (
-      head !== archive.h2 &&
-      head !== archive.branchHead &&
-      entry.integrationStatus !== undefined &&
-      !entry.integration
-    ) {
+    if (head !== archive.h2 && head !== archive.branchHead) {
       return {
         ...base,
         action: 'unarchive',

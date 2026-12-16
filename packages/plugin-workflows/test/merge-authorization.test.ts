@@ -715,6 +715,32 @@ describe('managed merge authorization', () => {
     expect(head).toBeTruthy()
   })
 
+  it('refuses a clean automatic merge of a branch outside the target base', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'src/engine.ts', 'export const engine = 1\n')
+    const reviewed = await commit(root, 'engine before review')
+    await integrationPass(root, reviewed)
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'branch', 'base', reviewed)
+    git(root, 'checkout', '-b', 'side', reviewed)
+    await write(root, 'src/evil.ts', 'export const evil = 1\n')
+    const side = await commit(root, 'unreviewed side work')
+    git(root, 'checkout', 'work')
+    git(root, 'merge', '--no-ff', '--no-edit', side)
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('not contained in the target base'),
+    })
+  })
+
   it('refuses a record without the reviewed revision and a worktree-only match', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work')

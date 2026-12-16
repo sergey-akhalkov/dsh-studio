@@ -966,7 +966,12 @@ export async function dispatchLanes(input) {
         lanes: dispatches,
     });
     await writeLaneHandoff({
-        workspace: input.root,
+        workspace: await resolveChangeWorkspace({
+            root: input.root,
+            change: input.change,
+            git: input.git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        }),
         change: input.change,
         git: input.git,
         lanes: dispatches.map((dispatch) => ({ tag: dispatch.tag })),
@@ -1597,7 +1602,12 @@ export async function openImplementationPullRequest(input) {
         fail(`the task reviews of "${change}" are still pending (${advance.pending.map((review) => review.unit).join(', ')}); the implementation pull request opens only after every dispatched lane passes`);
     }
     await writeLaneHandoff({
-        workspace: input.root,
+        workspace: await resolveChangeWorkspace({
+            root: input.root,
+            change,
+            git: input.git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        }),
         change,
         git: input.git,
         lanes: assignment.lanes.map((lane) => ({
