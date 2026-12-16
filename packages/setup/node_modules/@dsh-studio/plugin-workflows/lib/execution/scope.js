@@ -260,9 +260,11 @@ function parseDelegationRestriction(text) {
 function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
-const IMPLEMENTATION_VERB = /\b(implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace)\b/iu;
-const IMPLEMENTATION_PROHIBITION = /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't)\s+(?:implement|make\s+(?:any\s+)?changes?|edit|modify|write\s+(?:any\s+)?code|change\s+(?:any\s+)?(?:files?|code)|start\s+(?:implement\w*|coding))\b|\bwithout\s+(?:implementing|making\s+(?:any\s+)?changes?|editing|writing\s+code)\b|\bno\s+implementation\b/iu;
+const IMPLEMENTATION_VERB = /\b(implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace|apply)\b/iu;
+const IMPLEMENTATION_PROHIBITION = /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't)\s+(?:implement|apply|archive|propose|explore|make\s+(?:any\s+)?changes?|edit|modify|write\s+(?:any\s+)?code|change\s+(?:any\s+)?(?:files?|code)|start\s+(?:implement\w*|coding))\b|\bwithout\s+(?:implementing|making\s+(?:any\s+)?changes?|editing|writing\s+code)\b|\bno\s+implementation\b/iu;
 const RESEARCH_PREFIX = /^\s*(?:please\s+)?(?:explain|describe|research|investigate|analy[sz]e|review|compare|summari[sz]e|discuss|tell\s+me|show\s+me|list|what|why|how|where|which|when|propose|suggest|outline|plan|design)\b/iu;
+const OPENSPEC_COMMAND = /(?:^|[\s`"'(])\/?openspec-[a-z][a-z-]*\b/iu;
+const ARCHIVE_REQUEST = /(?:^|[\s`"'(])\/?openspec-archive(?:-change)?\b|^\s*(?:please\s+)?archive\b/iu;
 const EXPLICIT_BOUNDARY_REVISION = /\b(?:(?:only|just)\s+(?:implement|do|work\s+on|handle)|(?:drop|remove|cancel|exclude|defer|out\s+of\s+scope|no\s+longer|stop\s+work(?:ing)?\s+on))\b/iu;
 const STANDALONE_PATH = /(?:^|[\s`"'(])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]*\/?|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt))\b/gu;
 const PATH_EXTENSION = /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt)$/iu;
@@ -296,9 +298,7 @@ async function parseOwnerText(resolver, workspace, text) {
             reason: 'the owner message asks for explanation or research, not implementation',
         };
     }
-    if (!IMPLEMENTATION_VERB.test(trimmed)) {
-        return { kind: 'ignored', reason: 'the owner message is not an implementation request' };
-    }
+    const command = OPENSPEC_COMMAND.test(trimmed);
     if (/\bactive\s+changes?\b/iu.test(trimmed)) {
         return { kind: 'scope', scope: { kind: 'active_changes' } };
     }
@@ -320,6 +320,9 @@ async function parseOwnerText(resolver, workspace, text) {
             kind: 'scope',
             scope: { kind: 'task', description: bounded(trimmed, MAX_DESCRIPTION), paths },
         };
+    }
+    if (!command && !IMPLEMENTATION_VERB.test(trimmed)) {
+        return { kind: 'ignored', reason: 'the owner message is not an implementation request' };
     }
     return {
         kind: 'unresolved',
@@ -693,7 +696,9 @@ export class InMemoryExecutionService {
         const completion = event.completion ??
             (event.sourceKind === 'direct_owner_event' ||
                 event.sourceKind === 'authenticated_clarification'
-                ? 'implement'
+                ? ARCHIVE_REQUEST.test(event.text ?? '')
+                    ? 'archive'
+                    : 'implement'
                 : undefined);
         if (completion !== 'implement' && completion !== 'archive' && completion !== 'integrate') {
             return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', 'the completion boundary must be implement, archive, or integrate');

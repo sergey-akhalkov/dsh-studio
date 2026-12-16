@@ -922,6 +922,63 @@ describe('section 2 review regressions', () => {
     }
   })
 
+  it('recognizes OpenSpec slash commands and maps archive requests to the archive boundary', async () => {
+    for (const [index, [text, completion]] of [
+      ['/openspec-apply-change add-alpha', 'implement'],
+      ['/openspec-propose add-beta', 'implement'],
+      ['/openspec-explore add-gamma', 'implement'],
+      ['/openspec-archive-change add-alpha', 'archive'],
+      ['/openspec-archive add-beta', 'archive'],
+      ['Archive add-gamma', 'archive'],
+    ].entries()) {
+      const fx = namedFixture()
+      const { service } = saved({ resolver: fx.resolver })
+      const intake = await service.recordOwnerEvent(
+        ownerEvent({ eventId: `command-${String(index)}`, text }),
+      )
+      expect(intake.status, text).toBe('authorized')
+      if (intake.status !== 'authorized') continue
+      expect(intake.authorization.units, text).toHaveLength(1)
+      expect(intake.authorization.completion, text).toBe(completion)
+    }
+  })
+
+  it('recognizes an explicit owner target without an English verb', async () => {
+    const fx = namedFixture()
+    const change = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
+      ownerEvent({ eventId: 'localized-change', text: 'Примени изменение add-alpha' }),
+    )
+    expect(change.status).toBe('authorized')
+    if (change.status === 'authorized') {
+      expect(change.authorization.units).toEqual(['add-alpha'])
+      expect(change.authorization.completion).toBe('implement')
+    }
+    const path = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
+      ownerEvent({ eventId: 'localized-path', text: 'Поправь src/widget.ts' }),
+    )
+    expect(path.status).toBe('authorized')
+    if (path.status === 'authorized') {
+      expect(path.authorization.scopeKind).toBe('task')
+      expect(Object.values(path.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
+    }
+  })
+
+  it('surfaces an OpenSpec command without a resolvable target as an owner decision', async () => {
+    const fx = namedFixture()
+    const unknown = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
+      ownerEvent({ eventId: 'command-unknown', text: '/openspec-propose add-new-change' }),
+    )
+    expect(unknown.status).toBe('unresolved')
+    if (unknown.status === 'unresolved') expect(unknown.code).toBe('OWNER_DECISION_REQUIRED')
+    const prohibited = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'command-prohibited',
+        text: 'Do not apply /openspec-apply-change add-alpha',
+      }),
+    )
+    expect(prohibited.status).toBe('ignored')
+  })
+
   it('retains previous obligations on a priority clarification', async () => {
     const fx = namedFixture()
     const { service } = saved({ resolver: fx.resolver })
