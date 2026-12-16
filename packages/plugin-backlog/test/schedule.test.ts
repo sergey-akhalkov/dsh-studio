@@ -1107,6 +1107,36 @@ describe('persistent issue sessions', () => {
     expect((await readIssueBinding(checkout, 7))?.sessionId).toBe('session-bound-7')
   })
 
+  it('suspends the issue when its bound task reports a different session id', async () => {
+    const schedule = new FakeSchedule()
+    schedule.nextSessionId = 'session-task-7'
+    const checkout = await tempCheckout()
+    const first = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    expect(first.binding.sessionId).toBe('session-task-7')
+    const task = schedule.tasks.find((entry) => entry.id === first.taskId)
+    if (task === undefined) throw new Error('the issue task was not created')
+    ;(task as { sessionId?: string }).sessionId = 'session-conflicting-7'
+    await expect(
+      ensureIssueTask({
+        root: checkout,
+        registryRoot: ROOT,
+        repository,
+        issue: 7,
+        schedule,
+      }),
+    ).rejects.toThrow(/sessionId|session/u)
+    const binding = await readIssueBinding(checkout, 7)
+    expect(binding?.status).toBe('suspended')
+    expect(binding?.sessionId).toBe('session-task-7')
+    expect(schedule.creates).toHaveLength(1)
+  })
+
   it('rejects a copied, malformed or unverifiable sessionId marker', async () => {
     const { checkout, first } = await issueSetup()
     await recordIssueSession(checkout, 7, 'session-original-7')

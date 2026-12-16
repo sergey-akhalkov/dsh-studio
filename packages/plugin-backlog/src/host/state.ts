@@ -2441,8 +2441,12 @@ export function issueBindingFile(root: string, issue: number): string {
   return recordFile(root, 'issues', String(issue))
 }
 
-function issueBindingRecord(value: unknown): IssueBinding | undefined {
-  if (!isRecord(value)) return undefined
+function issueBindingRecord(value: unknown, file: string): IssueBinding {
+  if (!isRecord(value)) {
+    throw new Error(
+      `backlog: the issue binding "${file}" is unreadable; inspect or repair it, it is never replaced automatically`,
+    )
+  }
   if (
     value.version !== 1 ||
     typeof value.repository !== 'string' ||
@@ -2460,7 +2464,9 @@ function issueBindingRecord(value: unknown): IssueBinding | undefined {
     typeof value.createdAt !== 'string' ||
     typeof value.updatedAt !== 'string'
   ) {
-    return undefined
+    throw new Error(
+      `backlog: the issue binding "${file}" is unreadable; inspect or repair it, it is never replaced automatically`,
+    )
   }
   return value as unknown as IssueBinding
 }
@@ -2469,9 +2475,12 @@ export async function readIssueBinding(
   root: string,
   issue: number,
 ): Promise<IssueBinding | undefined> {
-  const value = await readEphemeral<unknown>(issueBindingFile(root, issue))
+  const file = issueBindingFile(root, issue)
+  // A binding is durable state: only ENOENT means absent, while a read, parse,
+  // or structure failure must stop recovery without overwriting the record.
+  const value = await readJsonFile<unknown>(file)
   if (value === undefined) return undefined
-  return issueBindingRecord(value)
+  return issueBindingRecord(value, file)
 }
 
 export async function listIssueBindings(root: string): Promise<IssueBinding[]> {
@@ -2485,9 +2494,10 @@ export async function listIssueBindings(root: string): Promise<IssueBinding[]> {
   const bindings: IssueBinding[] = []
   for (const name of names.sort()) {
     if (!name.endsWith('.json')) continue
-    const value = await readEphemeral<unknown>(join(stateDirectory(root), 'issues', name))
-    const binding = issueBindingRecord(value)
-    if (binding !== undefined) bindings.push(binding)
+    const file = join(stateDirectory(root), 'issues', name)
+    const value = await readJsonFile<unknown>(file)
+    if (value === undefined) continue
+    bindings.push(issueBindingRecord(value, file))
   }
   return bindings
 }
@@ -2616,17 +2626,24 @@ export async function recordIssueSession(
       )
     }
   }
-  const updated = await updateIssueBinding(root, issue, (binding) => ({
-    ...binding,
-    sessionId,
-    status:
-      binding.status === 'suspended'
-        ? 'active'
-        : binding.status === 'reserved'
+  const updated = await updateIssueBinding(root, issue, (binding) => {
+    if (binding.sessionId !== undefined && binding.sessionId !== sessionId) {
+      throw new Error(
+        `backlog: issue #${String(issue)} already has session "${binding.sessionId}"; refusing replacement session "${sessionId}"`,
+      )
+    }
+    return {
+      ...binding,
+      sessionId,
+      status:
+        binding.status === 'suspended'
           ? 'active'
-          : binding.status,
-    updatedAt: new Date(now()).toISOString(),
-  }))
+          : binding.status === 'reserved'
+            ? 'active'
+            : binding.status,
+      updatedAt: new Date(now()).toISOString(),
+    }
+  })
   await appendJournalEntry(root, {
     kind: 'participation',
     key: `${updated.repository}#${String(issue)}/session`,
