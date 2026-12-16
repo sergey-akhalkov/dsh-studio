@@ -67,6 +67,34 @@ const MAX_TREE_FILES = 600
 const MAX_TREE_CHANGES = 100
 const MAX_PR = 100
 
+/** The assignment-aware status request the workflows engine accepts. */
+export interface AssignmentReviewRequest {
+  readonly change: string
+  readonly worktree?: string
+  readonly startingRevision?: string
+  readonly kind: 'whole-spec' | 'section' | 'task' | 'integration'
+  readonly sectionKey?: string
+  readonly headingOrdinal?: number
+  readonly taskId?: string
+  readonly assignedTaskIds?: readonly string[]
+  readonly runId?: string
+  readonly reviewedInputsDigest?: string
+}
+
+/** The read-only assignment status returned by the workflows engine. */
+export interface AssignmentReviewStatus {
+  readonly status:
+    | 'current-pass'
+    | 'current-findings'
+    | 'current-error'
+    | 'pending'
+    | 'missing'
+    | 'stale'
+  readonly current: boolean
+  readonly checkedTaskIds?: readonly string[]
+  readonly reason: string
+}
+
 /** The review-status service the workflows engine provides. */
 export interface ReviewStatusApi {
   summaries(
@@ -98,6 +126,11 @@ export interface ReviewStatusApi {
     change: string,
     sections: readonly string[],
   ): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>
+  /** Assignment-aware status bound to the dispatch worktree, revision, section and tasks. */
+  assignmentStatus?(
+    workspace: string,
+    request: AssignmentReviewRequest,
+  ): Promise<AssignmentReviewStatus>
 }
 
 /** The workflows merge gate service consumed without importing its runtime. */
@@ -1427,7 +1460,8 @@ export async function laneReviews(input: {
   readonly reviews: ReviewStatusApi
 }): Promise<LaneReview[]> {
   const sectionVerdicts = input.reviews.sectionVerdicts
-  if (sectionVerdicts === undefined) {
+  const assignmentStatus = input.reviews.assignmentStatus
+  if (sectionVerdicts === undefined && assignmentStatus === undefined) {
     fail(
       'the workflows review status service cannot report section verdicts; update the dsh-studio-workflows row and start a fresh session',
     )
@@ -1444,14 +1478,83 @@ export async function laneReviews(input: {
       `no lane assignment is recorded for "${input.change}"; dispatch the change before reading its status`,
     )
   }
+  const journal = assignmentStatus === undefined ? undefined : await readJournal(input.root)
+  const verdictOf = (status: AssignmentReviewStatus['status']): LaneVerdict =>
+    status === 'current-pass'
+      ? 'PASS'
+      : status === 'current-findings'
+        ? 'FINDINGS'
+        : status === 'current-error'
+          ? 'ERROR'
+          : 'PENDING'
   const reviews: LaneReview[] = []
   for (const assigned of assignment.lanes) {
+    const headingOrdinal = assigned.lane
     if (
       !isRecord(assigned) ||
       typeof assigned.title !== 'string' ||
       typeof assigned.worktree !== 'string'
     ) {
       fail(`the lane assignment of "${input.change}" is unreadable; dispatch the change again`)
+    }
+    if (assignmentStatus !== undefined) {
+      // Bind the wait to the confirmed dispatch fact: the lane worktree and
+      // revision plus the task ids assigned to this dispatch. A stale PASS
+      // from earlier work or a moved worktree never completes it.
+      const bound = Array.isArray(assignment.assignments)
+        ? assignment.assignments.find((record) => isRecord(record) && record.lane === assigned.lane)
+        : undefined
+      const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
+      const fact =
+        key === undefined
+          ? undefined
+          : journal?.entries.find(
+              (entry) =>
+                entry.kind === 'assignment' &&
+                entry.phase === 'confirmed' &&
+                entry.key === key &&
+                entry.change === input.change,
+            )
+      const data = fact?.data
+      const tasks =
+        data !== undefined &&
+        Array.isArray(data['tasks']) &&
+        data['tasks'].every((task) => typeof task === 'string')
+          ? (data['tasks'] as string[])
+          : undefined
+      if (
+        tasks === undefined ||
+        data?.['worktree'] !== assigned.worktree ||
+        data?.['revision'] !== assignment.sha ||
+        data?.['section'] !== assigned.lane ||
+        data?.['heading'] !== assigned.title
+      ) {
+        fail(
+          `the lane assignment of "${input.change}" (${assigned.title}) is not bound to its confirmed dispatch; dispatch the change again`,
+        )
+      }
+      const status = await assignmentStatus(assigned.worktree, {
+        change: input.change,
+        worktree: assigned.worktree,
+        startingRevision: assignment.sha,
+        kind: 'section',
+        sectionKey: assigned.title,
+        headingOrdinal,
+      })
+      const checked = status.checkedTaskIds ?? []
+      const verdict =
+        status.status === 'current-pass'
+          ? status.current && tasks.every((task) => checked.includes(task))
+            ? 'PASS'
+            : 'PENDING'
+          : verdictOf(status.status)
+      reviews.push({ change: input.change, unit: assigned.title, verdict })
+      continue
+    }
+    if (sectionVerdicts === undefined) {
+      fail(
+        'the workflows review status service cannot report section verdicts; update the dsh-studio-workflows row and start a fresh session',
+      )
     }
     const verdicts = await sectionVerdicts(assigned.worktree, input.change, [assigned.title])
     reviews.push({
@@ -3044,6 +3147,13 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       }
     }
   }
+  // The push publishes H2 only while the H1 approval still stands: the review
+  // is read again after local commit creation and immediately before the push.
+  const beforePublish = await confirmArchiveHead(
+    { ...input, h1: input.h1, recoveringHead: h2 },
+    workspace,
+  )
+  if (!beforePublish.ok) return beforePublish
   // The push publishes H2 under one journal tuple: the intent is recorded
   // before the external action, and a confirmed tuple is never pushed again.
   const publication = {
@@ -3057,7 +3167,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   if (beforePush !== undefined) return { ok: false, reason: beforePush }
   const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
   if (pushedClaim.state === 'attempted') {
-    if (confirmed.liveHead !== h2) {
+    if (beforePublish.liveHead !== h2) {
       const pushed = await input.git.run(
         'git',
         ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],

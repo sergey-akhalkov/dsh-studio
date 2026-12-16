@@ -23,6 +23,26 @@ export declare const RELEASE_PREFIX = "automation/release/";
  * add a `lanes` registry key when a repository needs another lane bound.
  */
 export declare const LANE_CAP = 4;
+/** The assignment-aware status request the workflows engine accepts. */
+export interface AssignmentReviewRequest {
+    readonly change: string;
+    readonly worktree?: string;
+    readonly startingRevision?: string;
+    readonly kind: 'whole-spec' | 'section' | 'task' | 'integration';
+    readonly sectionKey?: string;
+    readonly headingOrdinal?: number;
+    readonly taskId?: string;
+    readonly assignedTaskIds?: readonly string[];
+    readonly runId?: string;
+    readonly reviewedInputsDigest?: string;
+}
+/** The read-only assignment status returned by the workflows engine. */
+export interface AssignmentReviewStatus {
+    readonly status: 'current-pass' | 'current-findings' | 'current-error' | 'pending' | 'missing' | 'stale';
+    readonly current: boolean;
+    readonly checkedTaskIds?: readonly string[];
+    readonly reason: string;
+}
 /** The review-status service the workflows engine provides. */
 export interface ReviewStatusApi {
     summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
@@ -47,6 +67,8 @@ export interface ReviewStatusApi {
      * workspace. A unit that never settled has no entry.
      */
     sectionVerdicts?(workspace: string, change: string, sections: readonly string[]): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>;
+    /** Assignment-aware status bound to the dispatch worktree, revision, section and tasks. */
+    assignmentStatus?(workspace: string, request: AssignmentReviewRequest): Promise<AssignmentReviewStatus>;
 }
 /** The workflows merge gate service consumed without importing its runtime. */
 export interface MergeGateApi {
