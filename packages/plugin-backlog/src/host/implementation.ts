@@ -250,6 +250,7 @@ export interface OwnerReview {
   readonly state: string
   readonly commitId: string
   readonly submittedAt: string
+  readonly body?: string
 }
 
 function reviewTime(value: string): number {
@@ -2718,11 +2719,738 @@ interface ArchivePreparation {
   readonly change: string
   readonly pullRequest: number
   readonly h1: string
+  readonly reviewId: number | string
+  readonly digest: string
   readonly preparedAt: string
 }
 
 function archivePreparationFile(root: string, pullRequest: number): string {
   return join(stateDirectory(root), 'archives', `${String(pullRequest)}.json`)
+}
+
+/** Recursively list files relative to one directory. */
+async function relativeFiles(directory: string, prefix = ''): Promise<string[]> {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+  const files: string[] = []
+  for (const entry of entries) {
+    const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    if (entry.isDirectory())
+      files.push(...(await relativeFiles(join(directory, entry.name), relative)))
+    else if (entry.isFile()) files.push(relative)
+  }
+  return files.sort()
+}
+
+/** Read one file at a revision; undefined when the path does not exist there. */
+async function gitFileAt(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly revision: string
+  readonly path: string
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const shown = await input.git.run('git', ['show', `${input.revision}:${input.path}`], {
+    cwd: input.workspace,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  return shown.exitCode === 0 ? shown.stdout : undefined
+}
+
+/** Every file path recorded at one revision below a prefix. */
+async function gitFilesAt(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly revision: string
+  readonly prefix: string
+  readonly signal?: AbortSignal
+}): Promise<string[] | undefined> {
+  const listed = await input.git.run(
+    'git',
+    ['ls-tree', '-r', '-z', '--name-only', input.revision, '--', input.prefix],
+    {
+      cwd: input.workspace,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+  )
+  if (listed.exitCode !== 0) return undefined
+  return listed.stdout
+    .split('\0')
+    .map((path) => path.trim())
+    .filter((path) => path !== '')
+}
+
+function normalizedBlock(lines: readonly string[]): string {
+  return lines.join('\n').trim().replace(/\s+/gu, ' ')
+}
+
+/** The `### Requirement: <name>` blocks of one text, keyed by requirement name. */
+function requirementBlocks(text: string): Map<string, string> {
+  const blocks = new Map<string, string>()
+  let name: string | undefined
+  let buffer: string[] = []
+  const flush = (): void => {
+    if (name !== undefined) blocks.set(name, normalizedBlock(buffer))
+    name = undefined
+    buffer = []
+  }
+  for (const line of text.split(/\r?\n/u)) {
+    const requirement = /^###\s+Requirement:\s*(.+?)\s*$/u.exec(line)
+    if (requirement?.[1] !== undefined) {
+      flush()
+      name = requirement[1]
+      buffer = [line]
+      continue
+    }
+    if (/^#{1,2}\s+/u.test(line)) {
+      flush()
+      continue
+    }
+    if (name !== undefined) buffer.push(line)
+  }
+  flush()
+  return blocks
+}
+
+interface DeltaRequirements {
+  readonly added: Map<string, string>
+  readonly modified: Map<string, string>
+  readonly removed: Set<string>
+}
+
+/** The ADDED, MODIFIED, and REMOVED requirement blocks of one delta spec. */
+function deltaRequirements(delta: string): DeltaRequirements {
+  const added = new Map<string, string>()
+  const modified = new Map<string, string>()
+  const removed = new Set<string>()
+  let section: 'added' | 'modified' | 'removed' | undefined
+  let current = ''
+  const flush = (): void => {
+    if (section === undefined || current.trim() === '') return
+    if (section === 'removed') {
+      for (const name of requirementBlocks(current).keys()) removed.add(name)
+    } else {
+      const target = section === 'added' ? added : modified
+      for (const [name, block] of requirementBlocks(current)) target.set(name, block)
+    }
+    current = ''
+  }
+  for (const line of delta.split(/\r?\n/u)) {
+    const heading = /^##\s+(ADDED|MODIFIED|REMOVED)\s+Requirements\s*$/u.exec(line.trim())
+    if (heading?.[1] !== undefined) {
+      flush()
+      section = heading[1].toLowerCase() as 'added' | 'modified' | 'removed'
+      continue
+    }
+    if (/^##\s+/u.test(line)) {
+      flush()
+      section = undefined
+      continue
+    }
+    if (section !== undefined) current += `${line}\n`
+  }
+  flush()
+  return { added, modified, removed }
+}
+
+/** The main-spec requirements expected after applying one delta to H1's spec. */
+function expectedSpecRequirements(
+  base: string | undefined,
+  delta: string,
+): Map<string, string> | undefined {
+  const expected = requirementBlocks(base ?? '')
+  const operations = deltaRequirements(delta)
+  for (const [name, block] of operations.added) expected.set(name, block)
+  for (const [name, block] of operations.modified) expected.set(name, block)
+  for (const name of operations.removed) expected.delete(name)
+  return expected
+}
+
+function sameRequirements(left: Map<string, string>, right: Map<string, string>): boolean {
+  if (left.size !== right.size) return false
+  for (const [name, block] of left) {
+    if (right.get(name) !== block) return false
+  }
+  return true
+}
+
+interface ArchiveDelta {
+  readonly capability: string
+  readonly delta: string
+}
+
+/** The change's delta specs at H1, one per capability. */
+async function archiveDeltas(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly h1: string
+  readonly change: string
+  readonly signal?: AbortSignal
+}): Promise<Array<ArchiveDelta> | undefined> {
+  const prefix = `openspec/changes/${input.change}/specs`
+  const files = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h1,
+    prefix,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (files === undefined) return undefined
+  const deltas: ArchiveDelta[] = []
+  for (const path of files) {
+    const match = /^openspec\/changes\/[^/]+\/specs\/([^/]+)\/spec\.md$/u.exec(path)
+    if (match?.[1] === undefined) continue
+    const delta = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (delta === undefined) return undefined
+    deltas.push({ capability: match[1], delta })
+  }
+  return deltas.sort((left, right) => left.capability.localeCompare(right.capability))
+}
+
+/** The exact paths one archive H1 -> H2 transform may touch. */
+function archiveAllowedPaths(
+  change: string,
+  archiveDirectory: string,
+  deltas: readonly ArchiveDelta[],
+): string[] {
+  return [
+    `openspec/changes/${change}`,
+    `openspec/changes/archive/${archiveDirectory}`,
+    ...deltas.map((entry) => `openspec/specs/${entry.capability}/spec.md`),
+  ]
+}
+
+/** Parse `git status --porcelain` path names, including quoted and renamed entries. */
+function statusPaths(stdout: string): string[] {
+  const paths: string[] = []
+  for (const line of stdout.split(/\r?\n/u)) {
+    if (line.trim() === '') continue
+    let path = line.slice(3).trim().replace(/^"|"$/gu, '')
+    const rename = ' -> '
+    if (path.includes(rename)) path = path.slice(path.indexOf(rename) + rename.length).trim()
+    if (path !== '') paths.push(path)
+  }
+  return paths
+}
+
+function withinArchivePath(path: string, allowed: readonly string[]): boolean {
+  return allowed.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))
+}
+
+/** Verify the working tree's moved archive files and synchronized main specs. */
+async function verifyArchiveTransform(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly h1: string
+  readonly change: string
+  readonly archiveDirectory: string
+  readonly deltas: readonly ArchiveDelta[]
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const prefix = `openspec/changes/${input.change}`
+  const files = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h1,
+    prefix,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (files === undefined || files.length === 0) {
+    return {
+      ok: false,
+      reason: `the approved change files of "${input.change}" at h1 ${input.h1} could not be read; nothing was committed`,
+    }
+  }
+  const expectedArchive = new Map<string, string>()
+  for (const path of files) {
+    const relative = path.slice(prefix.length + 1)
+    const content = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (relative === '' || content === undefined) {
+      return {
+        ok: false,
+        reason: `the approved change file ${path} could not be read; nothing was committed`,
+      }
+    }
+    expectedArchive.set(relative, content)
+  }
+  const archiveRoot = join(
+    input.workspace,
+    'openspec',
+    'changes',
+    'archive',
+    input.archiveDirectory,
+  )
+  const actualFiles = await relativeFiles(archiveRoot)
+  if (
+    actualFiles.length !== expectedArchive.size ||
+    actualFiles.some((relative) => !expectedArchive.has(relative))
+  ) {
+    return {
+      ok: false,
+      reason:
+        'the archive directory does not carry exactly the changed files of the approved h1 tree; nothing was committed',
+    }
+  }
+  for (const relative of actualFiles) {
+    const actual = await readFile(join(archiveRoot, relative), 'utf8').catch(() => undefined)
+    if (actual !== expectedArchive.get(relative)) {
+      return {
+        ok: false,
+        reason: `the archived file ${relative} differs from the approved h1 change; nothing was committed`,
+      }
+    }
+  }
+  for (const entry of input.deltas) {
+    const specPath = `openspec/specs/${entry.capability}/spec.md`
+    const base = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path: specPath,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const expected = expectedSpecRequirements(base, entry.delta)
+    const actualText = await readFile(join(input.workspace, specPath), 'utf8').catch(
+      () => undefined,
+    )
+    if (
+      expected === undefined ||
+      actualText === undefined ||
+      !sameRequirements(expected, requirementBlocks(actualText))
+    ) {
+      return {
+        ok: false,
+        reason: `the main spec ${specPath} does not match the synchronization of the approved deltas; nothing was committed`,
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** Verify one committed archive H2 relative to H1 using its Git tree. */
+async function verifyArchiveCommit(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly h1: string
+  readonly h2: string
+  readonly change: string
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', input.h2], {
+    cwd: input.workspace,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const ids = parents.stdout
+    .trim()
+    .split(/\s+/u)
+    .filter((value) => value !== '')
+  if (parents.exitCode !== 0 || ids.length !== 2 || ids[0] !== input.h2 || ids[1] !== input.h1) {
+    return {
+      ok: false,
+      reason: `the archive commit ${input.h2} is not the sole child of h1 ${input.h1}; nothing was published`,
+    }
+  }
+  const prefix = `openspec/changes/${input.change}`
+  const h1Files = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h1,
+    prefix,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (h1Files === undefined || h1Files.length === 0) {
+    return {
+      ok: false,
+      reason: `the approved h1 change files could not be read; nothing was published`,
+    }
+  }
+  const h2Active = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h2,
+    prefix: `openspec/changes/${input.change}/`,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (h2Active === undefined || h2Active.length > 0) {
+    return {
+      ok: false,
+      reason: `the archive commit ${input.h2} still carries the active change; nothing was published`,
+    }
+  }
+  const archived = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h2,
+    prefix: 'openspec/changes/archive',
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (archived === undefined) {
+    return {
+      ok: false,
+      reason: `the archive tree of ${input.h2} could not be listed; nothing was published`,
+    }
+  }
+  const archiveDirs = new Set<string>()
+  for (const path of archived) {
+    const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
+    if (match?.[1] !== undefined && archivedChangeName(match[1]) === input.change)
+      archiveDirs.add(match[1])
+  }
+  if (archiveDirs.size !== 1) {
+    return {
+      ok: false,
+      reason: `the archive commit ${input.h2} does not carry exactly one "${input.change}" archive; nothing was published`,
+    }
+  }
+  const archiveDirectory = [...archiveDirs][0] as string
+  const archivePrefix = `openspec/changes/archive/${archiveDirectory}/`
+  const h2Archive = archived
+    .filter((path) => path.startsWith(archivePrefix))
+    .map((path) => path.slice(archivePrefix.length))
+    .sort()
+  const expectedRelative = h1Files.map((path) => path.slice(prefix.length + 1)).sort()
+  if (
+    h2Archive.length !== expectedRelative.length ||
+    h2Archive.some((relative, index) => relative !== expectedRelative[index])
+  ) {
+    return {
+      ok: false,
+      reason: `the archive commit ${input.h2} does not carry exactly the approved change files; nothing was published`,
+    }
+  }
+  for (const relative of expectedRelative) {
+    const before = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path: `${prefix}/${relative}`,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const after = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h2,
+      path: `${archivePrefix}${relative}`,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (before === undefined || after === undefined || before !== after) {
+      return {
+        ok: false,
+        reason: `the archived file ${relative} of ${input.h2} differs from the approved h1 change; nothing was published`,
+      }
+    }
+  }
+  const deltas = await archiveDeltas({
+    git: input.git,
+    workspace: input.workspace,
+    h1: input.h1,
+    change: input.change,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (deltas === undefined) {
+    return {
+      ok: false,
+      reason: `the delta specs at h1 ${input.h1} could not be read; nothing was published`,
+    }
+  }
+  for (const entry of deltas) {
+    const specPath = `openspec/specs/${entry.capability}/spec.md`
+    const base = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path: specPath,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const actual = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h2,
+      path: specPath,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const expected = expectedSpecRequirements(base, entry.delta)
+    if (
+      expected === undefined ||
+      actual === undefined ||
+      !sameRequirements(expected, requirementBlocks(actual))
+    ) {
+      return {
+        ok: false,
+        reason: `the archive commit ${input.h2} main spec ${specPath} does not match the approved delta synchronization; nothing was published`,
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** Verify that one head is the restoration of the recorded archive commit. */
+async function verifyRestorationCommit(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly h1: string
+  readonly h2: string
+  readonly head: string
+  readonly change: string
+  readonly deltas: readonly ArchiveDelta[]
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const signal = input.signal === undefined ? {} : { signal: input.signal }
+  const prefix = `openspec/changes/${input.change}`
+  const h1Files = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h1,
+    prefix,
+    ...signal,
+  })
+  const archivedFiles = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h2,
+    prefix: 'openspec/changes/archive',
+    ...signal,
+  })
+  if (h1Files === undefined || h1Files.length === 0 || archivedFiles === undefined) {
+    return {
+      ok: false,
+      reason: 'the recorded archive trees could not be read; the archive record is preserved',
+    }
+  }
+  const dirs = new Set<string>()
+  for (const path of archivedFiles) {
+    const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
+    if (match?.[1] !== undefined && archivedChangeName(match[1]) === input.change)
+      dirs.add(match[1])
+  }
+  if (dirs.size !== 1) {
+    return {
+      ok: false,
+      reason: `the recorded archive commit does not carry exactly one "${input.change}" archive; the archive record is preserved`,
+    }
+  }
+  const archivePrefix = `openspec/changes/archive/${[...dirs][0] as string}/`
+  const expected = h1Files.map((path) => path.slice(prefix.length + 1)).sort()
+  const h2Archived = archivedFiles
+    .filter((path) => path.startsWith(archivePrefix))
+    .map((path) => path.slice(archivePrefix.length))
+    .sort()
+  const headActive = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.head,
+    prefix,
+    ...signal,
+  })
+  if (headActive === undefined || headActive.length === 0) {
+    return {
+      ok: false,
+      reason: `the restored head ${input.head} does not carry the active change directory; the archive record is preserved`,
+    }
+  }
+  const actual = headActive.map((path) => path.slice(prefix.length + 1)).sort()
+  if (
+    expected.length !== h2Archived.length ||
+    expected.some((relative, index) => relative !== h2Archived[index]) ||
+    expected.length !== actual.length ||
+    expected.some((relative, index) => relative !== actual[index])
+  ) {
+    return {
+      ok: false,
+      reason: `the restored head ${input.head} does not carry the exact archived change files; the archive record is preserved`,
+    }
+  }
+  for (const relative of expected) {
+    const original = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path: `${prefix}/${relative}`,
+      ...signal,
+    })
+    const restored = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.head,
+      path: `${prefix}/${relative}`,
+      ...signal,
+    })
+    if (original === undefined || restored === undefined || original !== restored) {
+      return {
+        ok: false,
+        reason: `the restored file ${relative} differs from the approved h1 change; the archive record is preserved`,
+      }
+    }
+  }
+  const headArchived = await gitFilesAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.head,
+    prefix: 'openspec/changes/archive',
+    ...signal,
+  })
+  if (headArchived === undefined) {
+    return {
+      ok: false,
+      reason: 'the restored archive tree could not be read; the archive record is preserved',
+    }
+  }
+  if (
+    headArchived.some((path) => {
+      const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
+      return match?.[1] !== undefined && archivedChangeName(match[1]) === input.change
+    })
+  ) {
+    return {
+      ok: false,
+      reason: `the restored head ${input.head} still carries the archive directory; the archive record is preserved`,
+    }
+  }
+  for (const entry of input.deltas) {
+    const specPath = `openspec/specs/${entry.capability}/spec.md`
+    const base = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.h1,
+      path: specPath,
+      ...signal,
+    })
+    const current = await gitFileAt({
+      git: input.git,
+      workspace: input.workspace,
+      revision: input.head,
+      path: specPath,
+      ...signal,
+    })
+    const expectedMap = requirementBlocks(base ?? '')
+    const currentMap = requirementBlocks(current ?? '')
+    if (
+      (base === undefined && current !== undefined && currentMap.size > 0) ||
+      (base !== undefined && current === undefined) ||
+      !sameRequirements(expectedMap, currentMap)
+    ) {
+      return {
+        ok: false,
+        reason: `the restored main spec ${specPath} at ${input.head} still differs from the pre-archive spec; the archive record is preserved`,
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** The current remote branch head of the app push URL, or undefined when unreadable. */
+async function remoteBranchHead(input: {
+  readonly root: string
+  readonly workspace: string
+  readonly git: CommandRunner
+  readonly token: string
+  readonly branch: string
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const pushUrl = await appPushUrl({
+    root: input.root,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  }).catch(() => undefined)
+  if (pushUrl === undefined) return undefined
+  const listed = await input.git.run('git', ['ls-remote', pushUrl, `refs/heads/${input.branch}`], {
+    cwd: input.workspace,
+    env: pushEnvironment(input.token),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (listed.exitCode !== 0) return undefined
+  const hash = listed.stdout.trim().split(/\s+/u)[0] ?? ''
+  return COMMIT.test(hash) ? hash : undefined
+}
+
+/** Fetch owner discussion/inline comments and reject any substantive one after approval. */
+async function ownerRemarksAfter(input: {
+  readonly root: string
+  readonly gh: CommandRunner
+  readonly token: string
+  readonly pullRequest: number
+  readonly ownerLogin: string
+  readonly appLogin: string
+  readonly after: string
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const approvalTime = reviewTime(input.after)
+  for (const kind of ['issues', 'pulls'] as const) {
+    const listed = await input.gh.run(
+      'gh',
+      [
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/{owner}/{repo}/${kind}/${String(input.pullRequest)}/comments`,
+      ],
+      {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      },
+    )
+    if (listed.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the discussion of pull request #${String(input.pullRequest)} could not be read; archive nothing`,
+      }
+    }
+    if (listed.stdout.trim() === '') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(listed.stdout)
+    } catch {
+      return {
+        ok: false,
+        reason: `the discussion of pull request #${String(input.pullRequest)} returned unreadable JSON; archive nothing`,
+      }
+    }
+    const pages = Array.isArray(parsed) ? parsed : [parsed]
+    for (const page of pages) {
+      const entries = Array.isArray(page) ? page : [page]
+      for (const entry of entries) {
+        if (!isRecord(entry)) continue
+        const user = isRecord(entry.user)
+          ? entry.user
+          : isRecord(entry.author)
+            ? entry.author
+            : undefined
+        const login = user !== undefined && typeof user.login === 'string' ? user.login : ''
+        if (login !== input.ownerLogin || isAppLogin(login, input.appLogin)) continue
+        const body = typeof entry.body === 'string' ? entry.body.trim() : ''
+        if (body === '') continue
+        const at =
+          typeof entry.updated_at === 'string'
+            ? entry.updated_at
+            : typeof entry.created_at === 'string'
+              ? entry.created_at
+              : typeof entry.updatedAt === 'string'
+                ? entry.updatedAt
+                : typeof entry.createdAt === 'string'
+                  ? entry.createdAt
+                  : ''
+        if (reviewTime(at) > approvalTime) {
+          return {
+            ok: false,
+            reason: `the owner left a new remark on pull request #${String(input.pullRequest)} after approving h1; archive nothing until it is answered`,
+          }
+        }
+      }
+    }
+  }
+  return { ok: true }
 }
 
 /**
@@ -2789,6 +3517,8 @@ async function confirmArchiveHead(
       readonly head: string
       readonly issued?: boolean
       readonly liveHead?: string
+      readonly reviewId: number | string
+      readonly digest: string
     }
   | { readonly ok: false; readonly reason: string }
 > {
@@ -2876,36 +3606,58 @@ async function confirmArchiveHead(
         state: entry.state,
         commitId: commit,
         submittedAt: entry.submittedAt,
+        ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
       })
     }
   }
-  const standing = ownerApprovalOnHead({
-    reviews,
-    presentation,
-    ownerLogin: identity.ownerLogin,
-    appLogin: identity.appLogin,
-  })
-  if (standing === undefined) {
+  // The saved approval is a specific review identity: a dismissed review is
+  // never replaced by an older APPROVED review still present in the history.
+  const saved = reviews.find(
+    (review) =>
+      String(review.id) === String(approval.reviewId) &&
+      review.login === identity.ownerLogin &&
+      !isAppLogin(review.login, identity.appLogin) &&
+      review.state === 'APPROVED' &&
+      review.commitId === input.h1 &&
+      (Number.isNaN(Date.parse(approval.approvedAt))
+        ? true
+        : reviewTime(review.submittedAt) === reviewTime(approval.approvedAt)),
+  )
+  if (saved === undefined) {
     return {
       ok: false,
-      reason: `the owner has no standing APPROVED review on h1 ${input.h1}; a dismissed, moved, or superseded review archives nothing`,
+      reason: `the saved owner approval has no standing APPROVED review on h1 ${input.h1}; a dismissed, moved, or superseded review archives nothing`,
     }
   }
-  // A changes-requested review after the approval supersedes it even when the
-  // earlier APPROVED row is still listed; GitHub only rewrites a dismissed one.
+  const approvalAt = reviewTime(saved.submittedAt)
+  // A later changes-requested or substantive commented review supersedes it,
+  // even when the earlier APPROVED row is still listed.
   if (
     reviews.some(
       (review) =>
         review.login === identity.ownerLogin &&
-        review.state === 'CHANGES_REQUESTED' &&
-        reviewTime(review.submittedAt) > reviewTime(standing.submittedAt),
+        !isAppLogin(review.login, identity.appLogin) &&
+        (review.state === 'CHANGES_REQUESTED' ||
+          (review.state === 'COMMENTED' && (review.body ?? '').trim() !== '')) &&
+        reviewTime(review.submittedAt) > approvalAt,
     )
   ) {
     return {
       ok: false,
-      reason: `the owner requested changes after approving h1 ${input.h1}; the standing approval is superseded`,
+      reason: `the owner left a new remark after approving h1 ${input.h1}; the standing approval is superseded`,
     }
   }
+  const remarks = await ownerRemarksAfter({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    pullRequest: input.pullRequest,
+    ownerLogin: identity.ownerLogin,
+    appLogin: identity.appLogin,
+    after: saved.submittedAt,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (!remarks.ok) return remarks
   const receipt = await input.receipts.verify({
     workspace: input.root,
     change: input.change,
@@ -2948,9 +3700,22 @@ async function confirmArchiveHead(
         runId: input.runId,
       },
     })
-    return { ok: true, head: input.h1, issued: true, liveHead: live.headRefOid }
+    return {
+      ok: true,
+      head: input.h1,
+      issued: true,
+      liveHead: live.headRefOid,
+      reviewId: approval.reviewId,
+      digest: issued.digest,
+    }
   }
-  return { ok: true, head: input.h1, liveHead: live.headRefOid }
+  return {
+    ok: true,
+    head: input.h1,
+    liveHead: live.headRefOid,
+    reviewId: approval.reviewId,
+    digest: receipt.digest,
+  }
 }
 
 /**
@@ -3074,12 +3839,27 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
       reason: `the issue closeout plan for "${input.change}" is missing or incomplete${missingCloseout.length === 0 ? '' : ` (issues ${missingCloseout.join(', ')})`}; record it before archiving`,
     }
   }
+  // The approval and remarks are read once more after every slow prerequisite:
+  // a dismissal or a new owner remark during integration checks stops the command.
+  const rechecked = await confirmArchiveHead({ ...input, h1: approval.commitSha }, workspace)
+  if (!rechecked.ok) return rechecked
+  if (
+    rechecked.digest !== confirmed.digest ||
+    String(rechecked.reviewId) !== String(confirmed.reviewId)
+  ) {
+    return {
+      ok: false,
+      reason: `the owner approval or receipt of "${input.change}" changed while the archive was prepared; run archive-prepare again`,
+    }
+  }
   // H2 publication is the normal archive path: the preparation binds this
   // pull request and H1, so a direct commit without it publishes nothing.
   await writeJsonFile(archivePreparationFile(input.root, input.pullRequest), {
     change: input.change,
     pullRequest: input.pullRequest,
     h1: confirmed.head,
+    reviewId: rechecked.reviewId,
+    digest: rechecked.digest,
     preparedAt: new Date(input.now ?? Date.now()).toISOString(),
   } satisfies ArchivePreparation)
   return {
@@ -3146,13 +3926,37 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   const initialHead = initialHeadRead.stdout.trim()
   let recoveringHead: string | undefined
   if (initialHeadRead.exitCode === 0 && COMMIT.test(initialHead) && initialHead !== input.h1) {
-    const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', initialHead], {
-      cwd: workspace,
+    // Recovery is allowed only for the exact publication intent this run
+    // recorded: an arbitrary child commit carrying an archive directory is
+    // never accepted as a verified H2.
+    const journal = await readJournal(input.root)
+    const intent = (journal?.entries ?? []).find(
+      (entry) =>
+        entry.kind === 'publication' &&
+        (entry.phase === 'attempted' || entry.phase === 'confirmed') &&
+        entry.key === `archive/${String(input.pullRequest)}` &&
+        entry.change === input.change &&
+        entry.data?.['destination'] === `branch/archive/${input.change}` &&
+        entry.data?.['revision'] === initialHead &&
+        entry.data?.['branch'] === branch &&
+        (entry.owner?.job ?? PUBLICATION_JOB) === PUBLICATION_JOB &&
+        (entry.owner?.runId ?? entry.runId ?? '') === input.runId,
+    )
+    if (intent === undefined) {
+      return {
+        ok: false,
+        reason: `the local head ${initialHead} has no recorded archive publication intent for h1 ${input.h1}; refusing to publish an unverified archive commit`,
+      }
+    }
+    const verified = await verifyArchiveCommit({
+      git: input.git,
+      workspace,
+      h1: input.h1,
+      h2: initialHead,
+      change: input.change,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    const parentIds = parents.stdout
-      .trim()
-      .split(/\s+/u)
-      .filter((entry) => entry !== '')
+    if (!verified.ok) return verified
     const activePresent = await access(join(workspace, 'openspec', 'changes', input.change)).then(
       () => true,
       () => false,
@@ -3160,18 +3964,11 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     const archivedNow = (
       await changeNames(join(workspace, 'openspec', 'changes', 'archive'))
     ).filter((name) => archivedChangeName(name) === input.change)
-    if (
-      parents.exitCode === 0 &&
-      parentIds.length === 2 &&
-      parentIds[0] === initialHead &&
-      parentIds[1] === input.h1 &&
-      !activePresent &&
-      archivedNow.length === 1
-    ) {
+    if (!activePresent && archivedNow.length === 1) {
       const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
         cwd: workspace,
       })
-      if (recoveryStatus.stdout.trim() !== '') {
+      if (recoveryStatus.exitCode !== 0 || recoveryStatus.stdout.trim() !== '') {
         return {
           ok: false,
           reason:
@@ -3193,6 +3990,15 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     workspace,
   )
   if (!confirmed.ok) return confirmed
+  if (
+    String(confirmed.reviewId) !== String(preparation.reviewId) ||
+    confirmed.digest !== preparation.digest
+  ) {
+    return {
+      ok: false,
+      reason: `the confirmed archive preparation of "${input.change}" no longer matches the saved approval or receipt; run archive-prepare again`,
+    }
+  }
   let h2: string
   if (recoveringHead !== undefined) {
     h2 = recoveringHead
@@ -3214,33 +4020,45 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       }
     }
     const status = await input.git.run('git', ['status', '--porcelain'], { cwd: workspace })
-    const changed = status.stdout
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-    // `openspec archive` moves the change and syncs its delta into the main
-    // specs; any other path is not this archive's work and stops the commit.
-    const allowedPath = (line: string): boolean => {
-      const path = line
-        .replace(/^(?:[ADMRCU?!]{1,2})\s+/u, '')
-        .trim()
-        .replace(/^"|"$/gu, '')
-      if (path.startsWith(`openspec/changes/${input.change}/`)) return true
-      if (
-        /^openspec\/changes\/archive\/[^/]+-/.test(path) &&
-        archivedChangeName(path.split('/')[3] ?? '') === input.change
-      )
-        return true
-      if (path.startsWith('openspec/specs/')) return true
-      return false
+    if (status.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the archive status could not be read: ${firstLine(status.stderr)}`,
+      }
     }
-    if (changed.some((line) => !allowedPath(line))) {
+    const archiveDirectory = archived[0] as string
+    const deltas = await archiveDeltas({
+      git: input.git,
+      workspace,
+      h1: input.h1,
+      change: input.change,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (deltas === undefined) {
+      return {
+        ok: false,
+        reason: `the delta specs of "${input.change}" at h1 ${input.h1} could not be read; nothing was committed`,
+      }
+    }
+    const allowed = archiveAllowedPaths(input.change, archiveDirectory, deltas)
+    const changed = statusPaths(status.stdout)
+    if (changed.some((path) => !withinArchivePath(path, allowed))) {
       return {
         ok: false,
         reason:
           'the archive left unrelated edits outside the expected change movement and main-spec synchronization; nothing was committed',
       }
     }
+    const transform = await verifyArchiveTransform({
+      git: input.git,
+      workspace,
+      h1: input.h1,
+      change: input.change,
+      archiveDirectory,
+      deltas,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!transform.ok) return transform
     // The index and the commit are written only while this run still owns the
     // checkout on the owner-approved H1 the archive is made on.
     const beforeCommit = await lockRefusal(
@@ -3250,7 +4068,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       workspace,
     )
     if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
-    const staged = await input.git.run('git', ['add', '-A', 'openspec/changes', 'openspec/specs'], {
+    const staged = await input.git.run('git', ['add', '-A', '--', ...allowed], {
       cwd: workspace,
     })
     if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
@@ -3294,6 +4112,15 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     workspace,
   )
   if (!beforePublish.ok) return beforePublish
+  if (
+    String(beforePublish.reviewId) !== String(preparation.reviewId) ||
+    beforePublish.digest !== preparation.digest
+  ) {
+    return {
+      ok: false,
+      reason: `the owner approval or receipt of "${input.change}" changed before the archive push; nothing was pushed`,
+    }
+  }
   // The push publishes H2 under one journal tuple: the intent is recorded
   // before the external action, and a confirmed tuple is never pushed again.
   const publication = {
@@ -3324,24 +4151,46 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
         }
       }
     }
+  }
+  const observedHead = await remoteBranchHead({
+    root: input.root,
+    workspace,
+    git: input.git,
+    token: input.token,
+    branch,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (observedHead !== h2) {
+    return {
+      ok: false,
+      reason: `the remote branch ${branch} is ${observedHead ?? 'unreadable'}, not the verified archive h2 ${h2}; the archive record was not written`,
+    }
+  }
+  if (pushedClaim.state === 'attempted') {
     await confirmPublication(input.root, {
       runId: input.runId,
       attempt: pushedClaim.attempt,
       ...publication,
     })
   }
-  const record: ArchiveRecord = {
+  const record: ArchiveRecord & {
+    readonly reviewId: number | string
+    readonly digest: string
+    readonly transform: string
+  } = {
     change: input.change,
     pullRequest: input.pullRequest,
     h1: input.h1,
     h2,
+    reviewId: preparation.reviewId,
+    digest: preparation.digest,
+    transform: 'verified-archive-sync',
     archivedAt: new Date(input.now ?? Date.now()).toISOString(),
   }
   const previous = await readMonitorRecord(input.root, input.pullRequest)
   await writeMonitorRecord(input.root, input.pullRequest, {
     ...previous,
     archive: record,
-    remarksProcessedAt: record.archivedAt,
   })
   return { ok: true, h2, record }
 }
@@ -3368,14 +4217,13 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   const archive = monitor?.archive
   if (archive === undefined)
     return { ok: false, reason: 'the change was not archived; nothing to restore' }
-  // The monitor record is keyed by pull request; a request for another change
-  // must never move, diff, push, or clear that pull request's archive record.
   if (archive.change !== input.change || archive.pullRequest !== input.pullRequest) {
     return {
       ok: false,
       reason: `pull request #${String(input.pullRequest)} archived "${archive.change}", not "${input.change}"; nothing was restored`,
     }
   }
+  const signal = input.signal === undefined ? {} : { signal: input.signal }
   const branch = implementationBranch(input.change)
   const current = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     cwd: workspace,
@@ -3383,59 +4231,81 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
     return { ok: false, reason: `the checkout is not on ${branch}; nothing was restored` }
   }
-  // The restore edits the index and commits relative to the head it starts on:
-  // read it once and re-verify that same revision before every write.
   const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
   if (headRead.exitCode !== 0) return { ok: false, reason: firstLine(headRead.stderr) }
   const baseHead = headRead.stdout.trim()
   if (!COMMIT.test(baseHead)) {
     return { ok: false, reason: 'the checkout carries no readable head; nothing was restored' }
   }
+  // The recorded H2 must be the verified archive-only child of H1 and an
+  // ancestor of the current branch head before anything is restored.
+  const h2Verified = await verifyArchiveCommit({
+    git: input.git,
+    workspace,
+    h1: archive.h1,
+    h2: archive.h2,
+    change: input.change,
+    ...signal,
+  })
+  if (!h2Verified.ok) return h2Verified
+  const reachable = await input.git.run(
+    'git',
+    ['merge-base', '--is-ancestor', archive.h2, baseHead],
+    { cwd: workspace, ...signal },
+  )
+  if (reachable.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the recorded archive commit ${archive.h2} is not an ancestor of ${baseHead}; the archive record is preserved`,
+    }
+  }
+  const deltas = await archiveDeltas({
+    git: input.git,
+    workspace,
+    h1: archive.h1,
+    change: input.change,
+    ...signal,
+  })
+  if (deltas === undefined) {
+    return {
+      ok: false,
+      reason: `the delta specs at h1 ${archive.h1} could not be read; the archive record is preserved`,
+    }
+  }
+  const clean = await input.git.run('git', ['status', '--porcelain'], { cwd: workspace, ...signal })
+  if (clean.exitCode !== 0) return { ok: false, reason: firstLine(clean.stderr) }
+  if (clean.stdout.trim() !== '') {
+    return {
+      ok: false,
+      reason:
+        'the interrupted restoration has uncommitted edits; commit or resolve them before resuming',
+    }
+  }
   const archived = (await changeNames(join(workspace, 'openspec', 'changes', 'archive'))).filter(
     (name) => archivedChangeName(name) === input.change,
   )
-  // A previous run may have committed the restoration and lost the push
-  // confirmation or the monitor clear. Resume that exact recorded commit under
-  // its publication tuple instead of creating another restoration commit.
   const activePresent = await access(join(workspace, 'openspec', 'changes', input.change)).then(
     () => true,
     () => false,
   )
-  if (activePresent && archived.length === 0) {
-    const recoveryStatus = await input.git.run('git', ['status', '--porcelain'], {
-      cwd: workspace,
-    })
-    if (recoveryStatus.stdout.trim() !== '') {
-      return {
-        ok: false,
-        reason:
-          'the interrupted restoration has uncommitted edits; commit or resolve them before resuming',
-      }
-    }
-    const publication = {
-      slot: `unarchive/${String(input.pullRequest)}`,
-      destination: `branch/unarchive/${input.change}`,
-      revision: baseHead,
-      branch,
-      change: input.change,
-    } as const
-    const beforePush = await lockRefusal(
-      input,
-      'unarchive push',
-      { branch, revision: baseHead },
-      workspace,
-    )
+  const finishPublication = async (
+    revision: string,
+    publication: {
+      readonly slot: string
+      readonly destination: string
+      readonly revision: string
+      readonly branch: string
+      readonly change: string
+    },
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
+    const beforePush = await lockRefusal(input, 'unarchive push', { branch, revision }, workspace)
     if (beforePush !== undefined) return { ok: false, reason: beforePush }
     const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
     if (pushedClaim.state === 'attempted') {
       const pushed = await input.git.run(
         'git',
         ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
-        {
-          cwd: workspace,
-          env: pushEnvironment(input.token),
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        },
+        { cwd: workspace, env: pushEnvironment(input.token), ...signal },
       )
       if (pushed.exitCode !== 0) {
         return {
@@ -3443,33 +4313,90 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
           reason: `the restored head could not be pushed: ${firstLine(pushed.stderr)}`,
         }
       }
+    }
+    const observed = await remoteBranchHead({
+      root: input.root,
+      workspace,
+      git: input.git,
+      token: input.token,
+      branch,
+      ...signal,
+    })
+    if (observed !== revision) {
+      return {
+        ok: false,
+        reason: `the remote branch ${branch} is ${observed ?? 'unreadable'}, not the restored head ${revision}; the archive record is preserved`,
+      }
+    }
+    if (pushedClaim.state === 'attempted') {
       await confirmPublication(input.root, {
         runId: input.runId,
         attempt: pushedClaim.attempt,
         ...publication,
       })
     }
+    return { ok: true }
+  }
+  if (activePresent && archived.length === 0) {
+    // Resume only a restoration this run recorded: an arbitrary clean head with
+    // the active directory restored never clears the archive record.
+    const publication = {
+      slot: `unarchive/${String(input.pullRequest)}`,
+      destination: `branch/unarchive/${input.change}`,
+      revision: baseHead,
+      branch,
+      change: input.change,
+    } as const
+    const journal = await readJournal(input.root)
+    const intent = (journal?.entries ?? []).find(
+      (entry) =>
+        entry.kind === 'publication' &&
+        (entry.phase === 'attempted' || entry.phase === 'confirmed') &&
+        entry.key === publication.slot &&
+        entry.change === input.change &&
+        entry.data?.['destination'] === publication.destination &&
+        entry.data?.['revision'] === baseHead &&
+        entry.data?.['branch'] === branch &&
+        (entry.owner?.job ?? PUBLICATION_JOB) === PUBLICATION_JOB &&
+        (entry.owner?.runId ?? entry.runId ?? '') === input.runId,
+    )
+    if (intent === undefined) {
+      return {
+        ok: false,
+        reason: `the interrupted restoration at ${baseHead} has no recorded publication intent; the archive record is preserved`,
+      }
+    }
+    const restored = await verifyRestorationCommit({
+      git: input.git,
+      workspace,
+      h1: archive.h1,
+      h2: archive.h2,
+      head: baseHead,
+      change: input.change,
+      deltas,
+      ...signal,
+    })
+    if (!restored.ok) return restored
+    const published = await finishPublication(baseHead, publication)
+    if (!published.ok) return published
     await writeMonitorRecord(input.root, input.pullRequest, {
       ...monitor,
       archive: undefined,
       failures: 0,
-      remarksProcessedAt: new Date(input.now ?? Date.now()).toISOString(),
     })
     return { ok: true, head: baseHead, resumed: true }
   }
-  if (archived.length !== 1 || archived[0] === undefined) {
+  if (activePresent || archived.length !== 1 || archived[0] === undefined) {
     return {
       ok: false,
       reason: `the archive directory does not name exactly one "${input.change}" archive`,
     }
   }
-  // The archive commit also synchronized the main specs. Reverse only that
-  // commit's spec effect, so an independent later spec change survives; the
-  // patch stays unapplied when it no longer matches the current tree.
+  const archivedDirectory = archived[0]
   const diff = await input.git.run(
     'git',
     ['diff', archive.h1, archive.h2, '--', 'openspec/specs'],
-    { cwd: workspace },
+    { cwd: workspace, ...signal },
   )
   if (diff.exitCode !== 0) {
     return {
@@ -3486,7 +4413,7 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   if (beforeMove !== undefined) return { ok: false, reason: beforeMove }
   const moved = await input.git.run(
     'git',
-    ['mv', repositoryPath(`archive/${archived[0]}`), repositoryPath(input.change)],
+    ['mv', repositoryPath(`archive/${archivedDirectory}`), repositoryPath(input.change)],
     { cwd: workspace },
   )
   if (moved.exitCode !== 0) return { ok: false, reason: firstLine(moved.stderr) }
@@ -3512,12 +4439,36 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
     if (applied.exitCode !== 0) {
       await input.git.run(
         'git',
-        ['mv', repositoryPath(input.change), repositoryPath(`archive/${archived[0]}`)],
+        ['mv', repositoryPath(input.change), repositoryPath(`archive/${archivedDirectory}`)],
         { cwd: workspace },
       )
       return {
         ok: false,
         reason: `the specs the archive synchronized could not be restored: ${firstLine(applied.stderr)}`,
+      }
+    }
+  }
+  // The restored working tree must carry the archived change files and the
+  // pre-archive main specs before the restoration is committed.
+  for (const entry of deltas) {
+    const specPath = `openspec/specs/${entry.capability}/spec.md`
+    const base = await gitFileAt({
+      git: input.git,
+      workspace,
+      revision: archive.h1,
+      path: specPath,
+      ...signal,
+    })
+    const currentSpec = await readFile(join(workspace, specPath), 'utf8').catch(() => undefined)
+    if (
+      (base === undefined && currentSpec !== undefined) ||
+      (base !== undefined &&
+        (currentSpec === undefined ||
+          !sameRequirements(requirementBlocks(base), requirementBlocks(currentSpec))))
+    ) {
+      return {
+        ok: false,
+        reason: `the restored main spec ${specPath} does not match the pre-archive spec; the archive record is preserved`,
       }
     }
   }
@@ -3536,8 +4487,9 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   if (committed.exitCode !== 0) return { ok: false, reason: firstLine(committed.stderr) }
   const head = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
   const restored = head.stdout.trim()
-  // The restored head is one publication of this remark: intent before the
-  // push, confirmation after it, and a confirmed tuple is never pushed again.
+  if (!COMMIT.test(restored) || restored === baseHead) {
+    return { ok: false, reason: 'the restoration did not produce a new head; nothing was pushed' }
+  }
   const publication = {
     slot: `unarchive/${String(input.pullRequest)}`,
     destination: `branch/unarchive/${input.change}`,
@@ -3545,41 +4497,12 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
     branch,
     change: input.change,
   } as const
-  const beforePush = await lockRefusal(
-    input,
-    'unarchive push',
-    { branch, revision: restored },
-    workspace,
-  )
-  if (beforePush !== undefined) return { ok: false, reason: beforePush }
-  const pushedClaim = await beginPublication(input.root, { runId: input.runId, ...publication })
-  if (pushedClaim.state === 'attempted') {
-    const pushed = await input.git.run(
-      'git',
-      ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
-      {
-        cwd: workspace,
-        env: pushEnvironment(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      },
-    )
-    if (pushed.exitCode !== 0) {
-      return {
-        ok: false,
-        reason: `the restored head could not be pushed: ${firstLine(pushed.stderr)}`,
-      }
-    }
-    await confirmPublication(input.root, {
-      runId: input.runId,
-      attempt: pushedClaim.attempt,
-      ...publication,
-    })
-  }
+  const beforeShip = await finishPublication(restored, publication)
+  if (!beforeShip.ok) return beforeShip
   await writeMonitorRecord(input.root, input.pullRequest, {
     ...monitor,
     archive: undefined,
     failures: 0,
-    remarksProcessedAt: new Date(input.now ?? Date.now()).toISOString(),
   })
   return { ok: true, head: restored }
 }

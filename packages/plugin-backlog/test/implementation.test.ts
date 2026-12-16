@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -2092,6 +2092,8 @@ describe('archive path', () => {
       readonly pushFailures?: number
       readonly cleanAfterCommit?: boolean
       readonly revokeOnCommit?: boolean
+      readonly extraStatusLine?: string
+      readonly remoteHeadAfterPush?: string
     } = {},
   ): Promise<{
     root: string
@@ -2102,6 +2104,7 @@ describe('archive path', () => {
       phase: string
       /** Whether the archive commit already ran: it produces H2. */
       committed: boolean
+      restored: boolean
       remoteHead: string
       reviews: Array<Record<string, unknown>>
     }
@@ -2123,6 +2126,7 @@ describe('archive path', () => {
     const state = {
       phase: 'prepare',
       committed: false,
+      restored: false,
       remoteHead: H1,
       reviews: [
         {
@@ -2141,8 +2145,16 @@ describe('archive path', () => {
       }
       if (command === 'git' && args[0] === 'commit') {
         state.committed = true
+        if (state.phase === 'unarchive') state.restored = true
         if (options.revokeOnCommit === true) {
           state.reviews = [
+            {
+              id: 2,
+              author: { login: 'owner' },
+              state: 'APPROVED',
+              commit: { oid: H1 },
+              submittedAt: '2026-01-01T00:30:00.000Z',
+            },
             {
               id: 3,
               author: { login: 'owner' },
@@ -2155,33 +2167,84 @@ describe('archive path', () => {
         return ok()
       }
       if (command === 'git' && args[0] === 'rev-list') {
-        return ok(state.committed ? `${H2} ${H1}\n` : `${H1}\n`)
+        const target = args.at(-1)
+        if (target === H3) return ok(`${H3} ${H2}\n`)
+        if (
+          target === H2 ||
+          (target === 'HEAD' && (state.committed || state.phase !== 'prepare'))
+        ) {
+          return ok(`${H2} ${H1}\n`)
+        }
+        return ok(`${H1}\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse') {
         if (state.phase === 'prepare') return ok(`${H1}\n`)
         if (state.phase === 'commit') return ok(`${state.committed ? H2 : H1}\n`)
-        return ok(`${H3}\n`)
+        return ok(`${state.restored ? H3 : H2}\n`)
       }
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
       if (command === 'git' && args[0] === 'status') {
+        if (state.phase === 'unarchive') return ok('')
         if (state.committed && options.cleanAfterCommit === true) return ok('')
         return ok(
-          ' D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n',
+          ` D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n${options.extraStatusLine ?? ''}`,
         )
       }
       if (command === 'git' && args[0] === 'push') {
         pushAttempts += 1
-        return pushAttempts <= (options.pushFailures ?? 0) ? failed('network lost') : ok()
+        if (pushAttempts <= (options.pushFailures ?? 0)) return failed('network lost')
+        state.remoteHead =
+          options.remoteHeadAfterPush ?? (state.restored ? H3 : state.committed ? H2 : H1)
+        return ok()
       }
       if (command === 'git' && args[0] === 'diff') {
         return ok(
           'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
         )
       }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('tasks.md') === true) {
-        return ok(options.tasks ?? '')
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        const separator = spec.indexOf(':')
+        const revision = spec.slice(0, separator)
+        const path = spec.slice(separator + 1)
+        if (path.endsWith('tasks.md')) return ok(options.tasks ?? '')
+        if (
+          path === 'openspec/changes/auth/proposal.md' &&
+          (revision === H1 || revision === H3 || (revision === 'HEAD' && state.phase === 'prepare'))
+        ) {
+          return ok('Fixes #7\n')
+        }
+        if (path === 'openspec/changes/archive/2026-01-01-auth/proposal.md' && revision === H2) {
+          return ok('Fixes #7\n')
+        }
+        return failed('no such path')
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        let paths: string[] = []
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          paths = ['openspec/changes/auth/proposal.md']
+        } else if (revision === H2 && prefix === 'openspec/changes/auth/') {
+          paths = []
+        } else if (revision === H2 && prefix === 'openspec/changes/archive') {
+          paths = ['openspec/changes/archive/2026-01-01-auth/proposal.md']
+        } else if (revision === H3 && prefix === 'openspec/changes/auth') {
+          paths = ['openspec/changes/auth/proposal.md']
+        }
+        return ok(paths.length === 0 ? '' : `${paths.join('\0')}\0`)
+      }
+      if (command === 'git' && args[0] === 'ls-remote') {
+        return ok(`${state.remoteHead}\trefs/heads/automation/impl/auth\n`)
+      }
+      if (command === 'git' && args[0] === 'mv') {
+        const from = join(root, args[1] ?? '')
+        const to = join(root, args[2] ?? '')
+        mkdirSync(dirname(to), { recursive: true })
+        renameSync(from, to)
+        return ok()
       }
       if (command === 'git' && args[0] === 'apply') return ok()
       return ok()
@@ -3000,6 +3063,20 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'remote') {
         return ok('https://github.com/owner/repo.git\n')
       }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          return ok('openspec/changes/auth/proposal.md\0')
+        }
+        return ok('')
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        if (spec.endsWith('tasks.md')) return ok('')
+        if (spec.endsWith(':openspec/changes/auth/proposal.md')) return ok('Fixes #7\n')
+        return failed('no such path')
+      }
       return ok()
     })
     const rejectedParents = await commitArchive({
@@ -3046,6 +3123,26 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'apply') return failed('patch does not apply')
       if (command === 'git' && args[0] === 'remote') {
         return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'rev-list') return ok(`${H2} ${H1}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          return ok('openspec/changes/auth/proposal.md\0')
+        }
+        if (revision === H2 && prefix === 'openspec/changes/archive') {
+          return ok('openspec/changes/archive/2026-01-01-auth/proposal.md\0')
+        }
+        return ok('')
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        if (spec.endsWith(':openspec/changes/auth/proposal.md')) return ok('Fixes #7\n')
+        if (spec.endsWith(':openspec/changes/archive/2026-01-01-auth/proposal.md')) {
+          return ok('Fixes #7\n')
+        }
+        return failed('no such path')
       }
       return ok()
     })
@@ -3213,10 +3310,15 @@ describe('archive path', () => {
         archivedAt: new Date(NOW).toISOString(),
       },
     })
-    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
-    state.committed = true
-    state.phase = 'commit'
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'unarchive'
     const first = await unarchiveChange({
       root,
       change: 'auth',
@@ -3243,9 +3345,183 @@ describe('archive path', () => {
       now: NOW,
       clock: CLOCK,
     })
-    expect(resumed).toMatchObject({ ok: true, head: H2, resumed: true })
-    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(0)
+    expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(1)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('rejects an unrelated prepared main-spec change under the H1 approval', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      extraStatusLine: ' M openspec/specs/session-retro/spec.md\n',
+    })
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/unrelated edits/u)
+    expect(git.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('refuses to publish an arbitrary child archive commit without a recorded intent', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.committed = true
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/no recorded archive publication intent/u)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('does not confirm the archive publication when the remote branch is another commit', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      remoteHeadAfterPush: H3,
+    })
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/remote branch/u)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+    const phases = ((await readJournal(root))?.entries ?? [])
+      .filter((entry) => entry.kind === 'publication')
+      .map((entry) => entry.phase)
+    expect(phases).toEqual(['attempted'])
+  })
+
+  it('preserves the archive record when resuming a restoration without recorded intent', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({ cleanAfterCommit: true })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
+    state.committed = true
+    state.phase = 'commit'
+    const restored = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(restored.ok).toBe(false)
+    expect(restored.reason).toMatch(/no recorded publication intent/u)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(H2)
   })
 })
 
