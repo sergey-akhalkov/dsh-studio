@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-backlog",
-  "version": "7.0.0-rc7",
+  "version": "7.0.0-rc8",
   "description": "Backlog automation: a machine-local job registry, GitHub App identity, one dedicated checkout and lock, an issue publisher, bootstrap/sync tasks, a preflight, a claim, and a read-only owner board",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -46,7 +46,7 @@
     "@deepseek-ai/cordis": "~4.1.0"
   },
   "dependencies": {
-    "@dsh-studio/plugin-dependencies": "7.0.0-rc7",
+    "@dsh-studio/plugin-dependencies": "7.0.0-rc8",
     "yaml": "2.9.1"
   },
   "devDependencies": {
