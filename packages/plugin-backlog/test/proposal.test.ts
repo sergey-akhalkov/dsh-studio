@@ -1338,6 +1338,7 @@ async function lockedPlan(
     readonly runId?: string
     readonly candidates?: readonly number[]
     readonly proposal?: string
+    readonly pausedIssue?: number
   } = {},
 ): Promise<string> {
   const directory = await planFixture()
@@ -1354,6 +1355,28 @@ async function lockedPlan(
     runId,
     candidates: options.candidates ?? [7],
   })
+  if (options.pausedIssue !== undefined) {
+    await reserveIssueBinding({
+      root: directory,
+      repository: 'owner/name',
+      issue: options.pausedIssue,
+      checkout: directory,
+      now: () => NOW,
+    })
+    await updateIssueBinding(directory, options.pausedIssue, (binding) => ({
+      ...binding,
+      participation: 'label-driven',
+      stage: 'explore',
+      stageHistory: [
+        {
+          stage: 'explore',
+          event: 'owner-explore-event',
+          status: 'completed',
+          at: '2026-12-11T10:00:00Z',
+        },
+      ],
+    }))
+  }
   return directory
 }
 
@@ -1366,12 +1389,14 @@ async function openFixture(
     readonly candidates?: readonly number[]
     readonly proposal?: string
     readonly runId?: string
+    readonly pausedIssue?: number
   } = {},
 ): Promise<unknown> {
   const directory = await lockedPlan({
     ...(options.runId === undefined ? {} : { runId: options.runId }),
     ...(options.candidates === undefined ? {} : { candidates: options.candidates }),
     ...(options.proposal === undefined ? {} : { proposal: options.proposal }),
+    ...(options.pausedIssue === undefined ? {} : { pausedIssue: options.pausedIssue }),
   })
   const issues = options.issues ?? [7]
   return openProposal({
@@ -1392,6 +1417,15 @@ async function openFixture(
 }
 
 describe('proposal pull request', () => {
+  it('rechecks a saved label-driven wait before pushing or opening the pull request', async () => {
+    const stub = openRunner({})
+    await expect(openFixture(stub, { reviews: passReviews(), pausedIssue: 7 })).rejects.toThrow(
+      /owner's explicit OpenSpec stage request/u,
+    )
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
   it('validates through the platform invocation, gates on the PASS, and pushes over the app HTTPS URL', async () => {
     const stub = openRunner({})
     const opened = (await openFixture(stub, { reviews: passReviews() })) as {

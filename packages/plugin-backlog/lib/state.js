@@ -1642,9 +1642,10 @@ export function issueBindingFile(root, issue) {
     assertIssueNumber(issue);
     return recordFile(root, 'issues', String(issue));
 }
-function issueBindingRecord(value) {
-    if (!isRecord(value))
-        return undefined;
+function issueBindingRecord(value, file) {
+    if (!isRecord(value)) {
+        throw new Error(`backlog: the issue binding "${file}" is unreadable; inspect or repair it, it is never replaced automatically`);
+    }
     if (value.version !== 1 ||
         typeof value.repository !== 'string' ||
         value.repository.trim() === '' ||
@@ -1660,15 +1661,18 @@ function issueBindingRecord(value) {
         !Array.isArray(value.replies) ||
         typeof value.createdAt !== 'string' ||
         typeof value.updatedAt !== 'string') {
-        return undefined;
+        throw new Error(`backlog: the issue binding "${file}" is unreadable; inspect or repair it, it is never replaced automatically`);
     }
     return value;
 }
 export async function readIssueBinding(root, issue) {
-    const value = await readEphemeral(issueBindingFile(root, issue));
+    const file = issueBindingFile(root, issue);
+    // A binding is durable state: only ENOENT means absent, while a read, parse,
+    // or structure failure must stop recovery without overwriting the record.
+    const value = await readJsonFile(file);
     if (value === undefined)
         return undefined;
-    return issueBindingRecord(value);
+    return issueBindingRecord(value, file);
 }
 export async function listIssueBindings(root) {
     let names;
@@ -1684,10 +1688,11 @@ export async function listIssueBindings(root) {
     for (const name of names.sort()) {
         if (!name.endsWith('.json'))
             continue;
-        const value = await readEphemeral(join(stateDirectory(root), 'issues', name));
-        const binding = issueBindingRecord(value);
-        if (binding !== undefined)
-            bindings.push(binding);
+        const file = join(stateDirectory(root), 'issues', name);
+        const value = await readJsonFile(file);
+        if (value === undefined)
+            continue;
+        bindings.push(issueBindingRecord(value, file));
     }
     return bindings;
 }
@@ -1781,16 +1786,21 @@ export async function recordIssueSession(root, issue, sessionId, now = Date.now)
             throw new Error(`backlog: session "${sessionId}" is already bound to issue #${String(other.issue)}; refusing the conflict`);
         }
     }
-    const updated = await updateIssueBinding(root, issue, (binding) => ({
-        ...binding,
-        sessionId,
-        status: binding.status === 'suspended'
-            ? 'active'
-            : binding.status === 'reserved'
+    const updated = await updateIssueBinding(root, issue, (binding) => {
+        if (binding.sessionId !== undefined && binding.sessionId !== sessionId) {
+            throw new Error(`backlog: issue #${String(issue)} already has session "${binding.sessionId}"; refusing replacement session "${sessionId}"`);
+        }
+        return {
+            ...binding,
+            sessionId,
+            status: binding.status === 'suspended'
                 ? 'active'
-                : binding.status,
-        updatedAt: new Date(now()).toISOString(),
-    }));
+                : binding.status === 'reserved'
+                    ? 'active'
+                    : binding.status,
+            updatedAt: new Date(now()).toISOString(),
+        };
+    });
     await appendJournalEntry(root, {
         kind: 'participation',
         key: `${updated.repository}#${String(issue)}/session`,

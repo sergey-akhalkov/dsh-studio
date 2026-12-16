@@ -74,6 +74,11 @@ export declare function parseBacklogConfig(text: string | undefined, root: strin
 /** Read the registry from `<root>/.dsh/backlog.json`; an absent file means defaults. */
 export declare function readBacklogConfig(root: string): BacklogConfig;
 /**
+ * The one remedy line when the configured tracker has no adapter. The tracker
+ * boundary is checked before any token mint or tracker call.
+ */
+export declare function trackerBoundaryError(config: Pick<BacklogConfig, 'tracker'>): string | undefined;
+/**
  * Copy the machine-local registry into the automation checkout, whose `.dsh/`
  * is not tracked and so is not cloned. The copy is private runtime data; the
  * main checkout stays the place the owner edits. Returns whether a copy exists.

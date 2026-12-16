@@ -9,6 +9,11 @@ import { type ApprovalRecord, type ArchiveRecord, type ClaimRecord, type IssueBi
  * nothing.
  */
 export type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED';
+export interface BoardCheck {
+    readonly name?: string;
+    readonly status?: string;
+    readonly conclusion?: string;
+}
 export interface PullRequestInfo {
     readonly number: number;
     readonly headRefName: string;
@@ -17,6 +22,11 @@ export interface PullRequestInfo {
     readonly mergedAt?: string | null;
     readonly url?: string;
     readonly author?: string;
+    /** Current required checks, merge state, and review decision from GitHub. */
+    readonly checks?: readonly BoardCheck[];
+    readonly mergeStateStatus?: string;
+    readonly mergeable?: string;
+    readonly reviewDecision?: string;
 }
 export interface BoardRecords {
     /** The accepted owner approval by pull-request number. */
