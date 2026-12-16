@@ -279,6 +279,8 @@ export interface Progress {
   version: 1
   lastCutoff?: string
   pending?: PendingWindow
+  /** The retro create cap frozen when this pending window started. */
+  cap?: number
   processed: Record<string, number>
   quiet: Record<string, QuietState>
   recentWindows: Array<{
@@ -581,6 +583,12 @@ export function loadProgress(file: string): Progress {
     version: 1,
     ...(typeof parsed.lastCutoff === 'string' ? { lastCutoff: parsed.lastCutoff } : {}),
     ...(pending === undefined ? {} : { pending }),
+    ...(typeof parsed.cap === 'number' &&
+    Number.isSafeInteger(parsed.cap) &&
+    parsed.cap >= 1 &&
+    parsed.cap <= MAX_CREATES
+      ? { cap: parsed.cap }
+      : {}),
     processed,
     quiet,
     recentWindows: recentWindows.slice(-RECENT_WINDOWS),
@@ -906,8 +914,18 @@ function freezeWindow(
   const progress = loadProgress(file)
   const window = windowFor(progress, now)
   const pending = progress.pending !== undefined
+  let changed = false
   if (!pending) {
     progress.pending = window
+    changed = true
+  }
+  // The cap belongs to the run that froze the window; a retry uses the same
+  // cap even when the owner edits the registry before it publishes.
+  if (!pending || progress.cap === undefined) {
+    progress.cap = retroJobCap(root)
+    changed = true
+  }
+  if (changed) {
     saveProgress(file, progress)
   }
   return { window, progress, pending }
@@ -2040,7 +2058,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const check = checkPrerequisites(options.command)
     if (check.ok === false) throw new RetroError(check.remedy, 2)
     const repository = check.repository
-    const cap = retroJobCap(options.root)
+    const cap = progress.cap ?? retroJobCap(options.root)
     const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
     const changes = readActiveChanges(options.command, options.root)
     const tracked = readTrackedFiles(options.command)

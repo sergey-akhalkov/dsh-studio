@@ -15,7 +15,9 @@ starts in the automation checkout while the owner's sessions, review records, an
 live in the main checkout. The job prompt names that main checkout as the evidence root.
 
 Read `.dsh/backlog.json` through `backlog_config` first: the `retro` job entry holds the cadence and
-the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run stops.
+the issue cap. The cap is frozen into the publisher's pending window at preflight, so a later registry
+edit does not change the cap of a running retrospective; the next window uses the new value. The
+`dsh-studio-session-retro` row must be enabled, or the run stops.
 
 ## Run order
 
@@ -46,8 +48,9 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
    its pending window from the same progress file.
 5. **Publish through the bundle.** Never call `gh issue create`, `gh issue comment`, `gh issue edit`,
    `gh issue close`, or `gh issue reopen` directly. The bundled publisher owns every public retro
-   write and the issue cap: it applies the smaller of the configured `retro.cap` and the global
-   ceiling of three, counting the issues this window already created.
+   write and the issue cap: it applies the smaller of the `retro.cap` frozen at preflight and the
+   global ceiling of three, counting the issues this window already created. A config edit during the
+   window takes effect only for the next window.
 
 ## Migration from the old weekly task
 

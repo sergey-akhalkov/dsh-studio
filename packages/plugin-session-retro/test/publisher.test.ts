@@ -3230,6 +3230,37 @@ describe('session_retro_publish tool', () => {
     expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=token-loss-0001 -->')
   })
 
+  it('freezes the retro cap at preflight until the window completes', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    const registry = (cap: number): string =>
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true, cap }] })
+    await writeRepoFile(root, '.dsh/backlog.json', registry(1))
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    // The owner raises the cap after the run started; this window keeps the
+    // cap frozen at launch.
+    await writeRepoFile(root, '.dsh/backlog.json', registry(3))
+    const plan = planFor(window, [
+      safeCandidate('frozen-cap-0001', 1),
+      safeCandidate('frozen-cap-0002', 2),
+      safeCandidate('frozen-cap-0003', 3),
+    ])
+    const result = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(plan) },
+      {} as never,
+    )) as { created: number[]; withheld: Array<{ reason: string }> }
+    expect(result.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(result.withheld.some((entry) => entry.reason.includes('1-create ceiling'))).toBe(true)
+  })
+
   it('serializes concurrent publications so one call cannot apply another call’s plan', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
