@@ -266,6 +266,7 @@ import {
   readReviewThreadSequenceStrict,
   reviewedInputs,
   reviewInputTree,
+  SNAPSHOT_DIR,
   type SnapshotFallbackCategory,
   scopedReviewTree,
   signatureHash,
@@ -5540,6 +5541,11 @@ export function apply(
   // One change-tree watcher per workspace; it starts on the workspace's first
   // observed event and attributes a change to the session active there.
   const watchChanges = (workspace: string): void => {
+    // A review snapshot is a disposable frozen checkout: watching its change
+    // tree only leaks a file watcher per snapshot and reports its own teardown.
+    const normalized = workspace.replaceAll('\\', '/').toLowerCase()
+    const snapshots = `/${SNAPSHOT_DIR}/`.toLowerCase()
+    if (normalized.includes(snapshots) || normalized.endsWith(snapshots.slice(0, -1))) return
     if (watchers.has(workspace) || watching.has(workspace)) return
     watching.add(workspace)
     let watchFailed = false

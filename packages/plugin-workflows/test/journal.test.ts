@@ -963,6 +963,24 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     ).toBe(true)
   })
 
+  it('does not watch a disposable review snapshot workspace', async () => {
+    const base = await tempWorkspace()
+    const workspace = join(base, '.dsh', 'workflows', 'snapshots', 'review-unit')
+    await mkdir(join(workspace, 'openspec', 'changes', 'add-x'), { recursive: true })
+    const host = createHost(workspace)
+    apply(host.ctx as never)
+    await step(host, host.agent, 1, 1)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(host.fsWatchers).toHaveLength(0)
+    const journal = new Journal()
+    await waitFor(async () =>
+      (await journal.read(workspace, 'session-1', 0, 50)).records.some(
+        (record) => record.kind === 'agent/pre-step',
+      ),
+    )
+    host.dispose()
+  })
+
   it('fails the append when the repair read fails and preserves both records on retry', async () => {
     const workspace = await tempWorkspace()
     let calls = 0

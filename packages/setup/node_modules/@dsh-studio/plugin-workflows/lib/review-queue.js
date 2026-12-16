@@ -202,14 +202,17 @@ export class ReviewQueue {
     }
     /** Admission for one already prepared run; unexpected faults become internal. */
     async submit(run) {
+        let admitted;
         try {
-            return await this.submitInner(run);
+            return await this.submitInner(run, (entry) => {
+                admitted = entry;
+            });
         }
         catch (error) {
             // Deliberate engine failures (a permanent start rejection) surface as-is.
             if (error instanceof Error && EXPECTED_FAILURE_NAMES.has(error.name))
                 throw error;
-            const entry = this.entries.get(run.file.id);
+            const entry = this.entries.get(run.file.id) ?? admitted;
             if (entry !== undefined) {
                 const message = error instanceof Error ? error.message : String(error);
                 // Record the fault before the in-flight start settles so any ERROR it
@@ -286,7 +289,7 @@ export class ReviewQueue {
         this.persistEntry(run);
         return { kind: 'reserved' };
     }
-    async submitInner(run) {
+    async submitInner(run, onEntry) {
         const existing = this.identities.get(run.file.identity);
         if (existing !== undefined && !existing.finished) {
             return { kind: 'duplicate', run: existing.run };
@@ -300,6 +303,7 @@ export class ReviewQueue {
             finished: false,
             retryToken: 0,
         };
+        onEntry?.(entry);
         this.entries.set(run.file.id, entry);
         this.identities.set(run.file.identity, entry);
         const key = this.keys.get(run.file.key);
@@ -673,6 +677,10 @@ export class ReviewQueue {
         catch {
             // The observer is a seam; it must not change queue cleanup.
         }
+        // A settled admission no longer owns the run or its captured scheduler
+        // request; keeping the finished entry would retain the reviewer session.
+        if (this.entries.get(entry.run.file.id) === entry)
+            this.entries.delete(entry.run.file.id);
         this.safePump();
     }
     /** Pump from a background context; a fault settles the next waiter visibly. */

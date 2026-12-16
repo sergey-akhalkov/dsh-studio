@@ -217,15 +217,18 @@
         window: week
         minSamples: 20
         guardrail: failure-rate
-# The setup owns the timed ask_user_question row: on activation the bundle derives
-# it from every installed preset through the profile patch, so the wait is
-# configurable here, on the row's settings page, and a preset that already has its
-# own profile override keeps it (local precedence). A profile without the config
-# editor leaves the presets untouched and the bundle logs one warning.
+# The setup owns the timed ask_user_question row and bounds the DSH skill
+# filesystem watch cache (whose watchers otherwise retain finished subtree
+# agents): on activation the bundle derives both from every installed preset
+# through the profile patch, so the wait is configurable here, on the row's
+# settings page, and a preset that already has its own profile override keeps it
+# (local precedence). A profile without the config editor leaves the presets
+# untouched and the bundle logs one warning.
 - id: dsh-studio-question-timeout
   config:
     timed: true
     timeout: 300
+    skillWatchMaxProjects: 4
 # The Telegram bridge is inert until the owner supplies a bot token, owner id,
 # private forum group id, and instance id in the profile patch. The setup mounts
 # the row disabled; the profile override sets `disabled: false` and those four

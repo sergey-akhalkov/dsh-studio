@@ -129,6 +129,19 @@ describe('review queue admission', () => {
     queue.dispose()
   })
 
+  it('releases a settled admission from the entry map', async () => {
+    const state = hooks()
+    const queue = queueFor(state)
+    const first = run('a')
+    expect((await queue.submit(first)).kind).toBe('accepted')
+    const entries = (queue as unknown as { entries: Map<string, unknown> }).entries
+    expect(entries.has('a')).toBe(true)
+    await queue.complete(first, 'completed')
+    expect(entries.has('a')).toBe(false)
+    expect(queue.attemptFacts('a')).toEqual({})
+    queue.dispose()
+  })
+
   it('never times out a follower waiting on a shared key', async () => {
     const state = hooks()
     const queue = queueFor(state, { waitTimeoutMs: 10 })

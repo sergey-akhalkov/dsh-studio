@@ -5,6 +5,8 @@ export interface Config {
     timed?: boolean;
     /** Foreground wait in seconds before the timed question returns pending. */
     timeout?: number;
+    /** Bound the DSH skill-filesystem watch cache so finished agents are released. */
+    skillWatchMaxProjects?: number;
 }
 export declare const name = "@dsh-studio/plugin-question-timeout";
 /**
@@ -16,6 +18,7 @@ export declare const inject: string[];
 export interface Options {
     readonly timed: boolean;
     readonly timeout: number;
+    readonly skillWatchMaxProjects: number;
 }
 /** One editable preset entry as the Host config editor reports it. */
 export interface PresetConfiguration {
@@ -41,6 +44,7 @@ export interface Owned {
 export interface SettingsFile {
     timed?: boolean;
     timeout?: number;
+    skillWatchMaxProjects?: number;
     managed?: Record<string, Owned>;
 }
 /** Resolve options with their documented defaults. */
@@ -55,6 +59,13 @@ export declare function serializeSettings(value: SettingsFile): string;
 export declare function writeSettings(directory: string, value: SettingsFile): boolean;
 /** The child list with the ask-user row set for the options, or undefined when it has no such row. */
 export declare function timedPlugins(plugins: unknown, options: Options): unknown[] | undefined;
+/**
+ * The child list with the skill-filesystem watcher cache bounded. DSH's
+ * filesystem skill watchers capture the creating agent's async context; the
+ * default cache of 128 watched projects retains finished subtree agents (and
+ * their session streams) long enough to exhaust the host heap during reviews.
+ */
+export declare function boundedSkillPlugins(plugins: unknown, options: Options): unknown[] | undefined;
 /**
  * The declaration the plugin wants: the installed one with the ask row timed, or the installed one
  * unchanged when timed is off. Returns undefined when the declaration carries no question row.

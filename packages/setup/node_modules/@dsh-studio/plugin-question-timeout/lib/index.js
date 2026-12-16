@@ -10,8 +10,10 @@ export const name = '@dsh-studio/plugin-question-timeout';
  */
 export const inject = ['configEditor', 'profileContext'];
 const ASK_TOOL = 'tool-ask-user';
+const SKILL_FILESYSTEM = 'skill-filesystem';
 const PRESET_PREFIX = 'preset-';
 const DEFAULT_TIMEOUT = 300;
+const DEFAULT_SKILL_WATCH_MAX_PROJECTS = 4;
 // shortcut: the settings file keeps the pre-rebrand spelling so existing owner settings survive;
 // rename it only together with a migration that rewrites the persisted file.
 const FILE = '.dsh-setup-question-timeout.json';
@@ -19,9 +21,13 @@ const LOGGER = 'dsh-studio-question-timeout';
 /** Resolve options with their documented defaults. */
 export function resolveOptions(config = {}) {
     const timeout = config.timeout;
+    const skillWatchMaxProjects = config.skillWatchMaxProjects;
     return {
         timed: config.timed ?? true,
         timeout: Number.isInteger(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT,
+        skillWatchMaxProjects: Number.isInteger(skillWatchMaxProjects) && skillWatchMaxProjects > 0
+            ? skillWatchMaxProjects
+            : DEFAULT_SKILL_WATCH_MAX_PROJECTS,
     };
 }
 function isRecord(value) {
@@ -81,12 +87,40 @@ export function timedPlugins(plugins, options) {
     });
 }
 /**
+ * The child list with the skill-filesystem watcher cache bounded. DSH's
+ * filesystem skill watchers capture the creating agent's async context; the
+ * default cache of 128 watched projects retains finished subtree agents (and
+ * their session streams) long enough to exhaust the host heap during reviews.
+ */
+export function boundedSkillPlugins(plugins, options) {
+    if (!Array.isArray(plugins))
+        return undefined;
+    let changed = false;
+    const limit = options.skillWatchMaxProjects ?? DEFAULT_SKILL_WATCH_MAX_PROJECTS;
+    const rows = plugins.map((row) => {
+        if (!isRecord(row) || row.id !== SKILL_FILESYSTEM)
+            return row;
+        const config = isRecord(row.config) ? row.config : {};
+        if (config.watchMaxProjects === limit)
+            return row;
+        changed = true;
+        return { ...row, config: { ...config, watchMaxProjects: limit } };
+    });
+    return changed ? rows : undefined;
+}
+/**
  * The declaration the plugin wants: the installed one with the ask row timed, or the installed one
  * unchanged when timed is off. Returns undefined when the declaration carries no question row.
  */
 export function derivedConfig(inherited, options) {
-    const plugins = timedPlugins(inherited.plugins, options);
-    return plugins === undefined ? undefined : { ...inherited, plugins };
+    const timed = timedPlugins(inherited.plugins, options);
+    const base = timed ?? (Array.isArray(inherited.plugins) ? inherited.plugins : undefined);
+    if (base === undefined)
+        return undefined;
+    const bounded = boundedSkillPlugins(base, options);
+    if (bounded !== undefined)
+        return { ...inherited, plugins: bounded };
+    return timed === undefined ? undefined : { ...inherited, plugins: timed };
 }
 /** Whether the plugin may rewrite the config a preset currently shows. */
 export function owned(current, inherited, managed, id) {
@@ -187,6 +221,7 @@ export function optionsFrom(settings, config = {}) {
     return resolveOptions({
         timed: settings.timed ?? config.timed,
         timeout: settings.timeout ?? config.timeout,
+        skillWatchMaxProjects: settings.skillWatchMaxProjects ?? config.skillWatchMaxProjects,
     });
 }
 /** Derive the timed row of every preset and follow the settings file for later changes. */
@@ -220,6 +255,7 @@ export function apply(ctx, config = {}) {
         const value = {
             timed: current.timed ?? resolved.timed,
             timeout: current.timeout ?? resolved.timeout,
+            skillWatchMaxProjects: current.skillWatchMaxProjects ?? resolved.skillWatchMaxProjects,
             managed,
         };
         const written = serializeSettings(value);
@@ -227,7 +263,9 @@ export function apply(ctx, config = {}) {
         if (ok) {
             lastWritten = written;
             // A save that landed while this run was in flight is not applied yet.
-            if (resolved.timed !== applied.timed || resolved.timeout !== applied.timeout)
+            if (resolved.timed !== applied.timed ||
+                resolved.timeout !== applied.timeout ||
+                resolved.skillWatchMaxProjects !== applied.skillWatchMaxProjects)
                 stale = true;
         }
         return ok;
