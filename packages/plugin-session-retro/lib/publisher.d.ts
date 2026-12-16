@@ -134,11 +134,7 @@ export type PositionsReader = (file: string) => string;
 export declare function lockFile(root: string): string;
 /** Absolute default plan path under one checkout. */
 export declare function defaultPlanFile(root: string): string;
-/**
- * The previous saved plan, kept while the Host hands a submitted plan to the
- * publisher before it mints the installation token. The publisher restores it
- * when it refuses the submitted plan and removes it once that plan is accepted.
- */
+/** Legacy stash path from older builds; current publications never write it. */
 export declare function recoveryStashFile(savedPlan: string): string;
 /**
  * The configured retro job cap, lowered by the global ceiling of three. The

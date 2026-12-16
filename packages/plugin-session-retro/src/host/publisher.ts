@@ -349,11 +349,7 @@ export function defaultPlanFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'plan.json')
 }
 
-/**
- * The previous saved plan, kept while the Host hands a submitted plan to the
- * publisher before it mints the installation token. The publisher restores it
- * when it refuses the submitted plan and removes it once that plan is accepted.
- */
+/** Legacy stash path from older builds; current publications never write it. */
 export function recoveryStashFile(savedPlan: string): string {
   return `${savedPlan}.previous`
 }
