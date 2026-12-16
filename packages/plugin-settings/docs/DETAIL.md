@@ -246,6 +246,21 @@ https://github.com/sergey-akhalkov/dsh-studio/issues/29 and are removed when a
 supported Host preserves ancestor secret roles and untouched sibling properties
 respectively.
 
+Why no plugin change can close them on DSH 0.2.2-rc.5: in the upstream
+`@deepseek-ai/dsh-settings` package, `volatileForm` rebuilds each non-volatile
+ancestor as a fresh plain `z.object(dict)` without its metadata, so
+`role: secret` is lost before the Host redacts and sends the schema and values
+to `configForms`; the client never receives the original role. `SettingsForms.write`
+(shared by the remote `mutate`, `update`, and `replace` operations) projects
+the raw config with `projectForm`, which keeps only declared `dict` keys, so
+undeclared properties of a volatile object are gone before the write is merged
+back. That same `write` validates every entry of the resulting `next` object,
+not just the requested paths, so an untouched `__jsExpr` marker under a
+non-volatile object that holds volatile children is rejected as a non-volatile
+field. The only client write face is the path-addressed `configForms.mutate`;
+a sparse replacement that omits the marker merges inherited base fields into
+the expression object and corrupts it instead.
+
 Imported values can change destructive behavior: worktree cleanup
 (`staleDays`, `autoRemove`), review retry budgets, and checkpoint limits are
 real configuration. Treat the file as untrusted input even when it is
