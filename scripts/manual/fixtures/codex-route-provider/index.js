@@ -16,7 +16,9 @@
  * Every later request answers `done`, and lifecycle events plus the public
  * `codex-cli` catalog are appended as JSONL to `DSH_ACCEPT_LOG`.
  */
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 export const name = 'dsh-accept-codex-route-provider'
 export const inject = ['llm', 'subagents']
@@ -32,8 +34,9 @@ const commandMarker = process.env.DSH_ACCEPT_COMMAND_MARKER ?? 'CODEX-COMMAND-MA
 const stopMarker = process.env.DSH_ACCEPT_STOP_MARKER ?? 'CODEX-STOP-MARKER-39'
 const writeFile = process.env.DSH_ACCEPT_WRITE_FILE ?? 'codex-write-refusal-marker.txt'
 const token = 'ORCHID-7'
-/** Let the child's app-server start and accept the turn before Stop arrives. */
-const interruptDelayMs = 20_000
+/** Stop after the streamed marker arrives; bound the wait if it never does. */
+const stopDeadlineMs = 120_000
+const stopSettleMs = 1_500
 const startedAt = new Map()
 let llmRuntime
 let catalogLogged = false
@@ -75,7 +78,7 @@ function toolCall() {
       prompt:
         scenario === 'stop'
           ? `First reply with a short commentary message containing exactly this line: ${stopMarker}\nThen run this shell command and wait for it to exit before answering: node -e "setTimeout(() => {}, 120000)". Then reply with exactly STOPPED-TOO-LATE.`
-          : `First run this shell command and capture its output: node -e "console.log('${commandMarker}')". Then reply with exactly the token ${token} and nothing else.`,
+          : `First run this shell command: node -e "console.log('${commandMarker}')". Treat its stdout as scratch data: never quote, repeat, or mention the command output or the marker (${commandMarker}) anywhere in your reply. Then reply with exactly the token ${token} and nothing else. In any required Output section, write only "Output: command completed", never the command's stdout.`,
       description: 'codex route acceptance',
       ...(childCwd === undefined || childCwd === '' ? {} : { cwd: childCwd }),
     }),
@@ -194,6 +197,103 @@ export function apply(ctx) {
   ctx.llm.registerAdapter(['local-test'], new ScriptedAdapter())
   let stopChildId
   let interrupted = false
+  let stopTimer
+  let stopPoll
+  let stopRolloutPath
+  let stopMarkerSeenAt
+
+  const readStopThreadId = (sessionId) => {
+    if (childCwd === undefined || childCwd === '') return undefined
+    const store = join(childCwd, '.dsh', 'delegation', 'codex-visible-threads.json')
+    if (!existsSync(store)) return undefined
+    try {
+      const data = JSON.parse(readFileSync(store, 'utf8'))
+      const entry = data?.threads?.find?.((item) => item?.sessionId === sessionId)
+      return typeof entry?.threadId === 'string' ? entry.threadId : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const findStopRollout = (threadId) => {
+    const root = join(homedir(), '.codex')
+    if (!existsSync(root)) return undefined
+    let found
+    const walk = (directory) => {
+      if (found !== undefined) return
+      let entries
+      try {
+        entries = readdirSync(directory, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (found !== undefined) return
+        const path = join(directory, entry.name)
+        if (entry.isDirectory()) walk(path)
+        else if (entry.name.startsWith('rollout-') && entry.name.endsWith(`${threadId}.jsonl`)) {
+          found = path
+          return
+        }
+      }
+    }
+    walk(root)
+    return found
+  }
+
+  const rolloutHasStopMarker = (path) => {
+    try {
+      return readFileSync(path, 'utf8')
+        .split('\n')
+        .filter((line) => line.trim() !== '')
+        .some((line) => {
+          try {
+            const record = JSON.parse(line)
+            if (
+              record?.type !== 'response_item' ||
+              record?.payload?.type !== 'message' ||
+              record?.payload?.role !== 'assistant'
+            ) {
+              return false
+            }
+            const text = (record.payload.content ?? [])
+              .map((block) => (typeof block?.text === 'string' ? block.text : ''))
+              .join('')
+            return text.includes(stopMarker)
+          } catch {
+            return false
+          }
+        })
+    } catch {
+      return false
+    }
+  }
+
+  const interruptStopChild = () => {
+    if (interrupted || stopChildId === undefined) return
+    interrupted = true
+    if (stopTimer !== undefined) clearTimeout(stopTimer)
+    if (stopPoll !== undefined) clearInterval(stopPoll)
+    const at = Date.now()
+    try {
+      const receipt = ctx.subagents.interruptByUser(stopChildId)
+      log({
+        type: 'subagent/interrupt',
+        at,
+        id: stopChildId,
+        accepted: receipt?.accepted === true,
+        receipt,
+      })
+    } catch (error) {
+      log({
+        type: 'subagent/interrupt',
+        at,
+        id: stopChildId,
+        accepted: false,
+        error: String(error),
+      })
+    }
+  }
   ctx.on('subagent/start', (info) => {
     startedAt.set(String(info.runId), Date.now())
     if (scenario === 'stop') stopChildId = String(info.id)
@@ -225,27 +325,17 @@ export function apply(ctx) {
   ctx.on('session/event', (session, event) => {
     if (scenario !== 'stop' || interrupted || stopChildId === undefined) return
     if (event.type !== 'turn/start' || String(session.header.id) !== stopChildId) return
-    interrupted = true
-    setTimeout(() => {
-      const at = Date.now()
-      try {
-        const receipt = ctx.subagents.interruptByUser(stopChildId)
-        log({
-          type: 'subagent/interrupt',
-          at,
-          id: stopChildId,
-          accepted: receipt?.accepted === true,
-          receipt,
-        })
-      } catch (error) {
-        log({
-          type: 'subagent/interrupt',
-          at,
-          id: stopChildId,
-          accepted: false,
-          error: String(error),
-        })
+    stopTimer = setTimeout(interruptStopChild, stopDeadlineMs)
+    stopPoll = setInterval(() => {
+      const threadId = readStopThreadId(stopChildId)
+      if (threadId === undefined) return
+      if (stopRolloutPath === undefined) stopRolloutPath = findStopRollout(threadId)
+      if (stopRolloutPath === undefined) return
+      if (stopMarkerSeenAt === undefined) {
+        if (rolloutHasStopMarker(stopRolloutPath)) stopMarkerSeenAt = Date.now()
+        return
       }
-    }, interruptDelayMs)
+      if (Date.now() - stopMarkerSeenAt >= stopSettleMs) interruptStopChild()
+    }, 500)
   })
 }

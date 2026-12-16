@@ -2540,6 +2540,78 @@ describe('codex-cli LLM adapter stream', () => {
     })
   })
 
+  it('sends only the latest relayed agent follow-up as the second turn payload', async () => {
+    const { adapter, spawn } = await adapterFor(['success', 'success'])
+    const first = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+    expect(finishOf(first).reason).toEqual({ kind: 'stop' })
+    const second = await collectAdapterChunks(
+      adapter.stream(
+        createAdapterRequest({
+          messages: [
+            {
+              id: 'system-message',
+              role: 'system',
+              source: { kind: 'system-prompt' },
+              content: [{ type: 'text', text: 'You are a child agent.' }],
+            },
+            {
+              id: 'task-message',
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'Do the task.' }],
+            },
+            {
+              id: 'assistant-message',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Task done.' }],
+            },
+            {
+              id: 'follow-up-message',
+              role: 'user',
+              source: { kind: 'agent-message', form: 'relay', senderSessionId: 'session-parent' },
+              content: [
+                { type: 'text', text: 'Agent lead sent a message: ' },
+                { type: 'text', text: 'Do the follow-up.' },
+              ],
+            },
+            {
+              id: 'runtime-context-message',
+              role: 'user',
+              source: { kind: 'runtime-context', form: 'snapshot' },
+              content: [{ type: 'text', text: 'Current working directory: /workspace' }],
+            },
+            {
+              id: 'skill-catalog-message',
+              role: 'user',
+              source: { kind: 'skill-catalog', form: 'catalog' },
+              content: [{ type: 'text', text: '<available_skills></available_skills>' }],
+            },
+          ],
+        }),
+      ),
+    )
+    expect(finishOf(second).reason).toEqual({ kind: 'stop' })
+    expect(spawn.appServers).toHaveLength(2)
+    expect(
+      spawn.appServers[0]?.requests.find((request) => request.method === 'turn/start')?.params,
+    ).toEqual({
+      threadId: 'thread-1',
+      input: [{ type: 'text', text: 'Explain the change.', text_elements: [] }],
+    })
+    const followUpServer = spawn.appServers[1]
+    if (followUpServer === undefined) throw new Error('follow-up app-server missing')
+    expect(followUpServer.requests.some((request) => request.method === 'thread/start')).toBe(false)
+    expect(
+      followUpServer.requests.find((request) => request.method === 'thread/resume')?.params,
+    ).toMatchObject({ threadId: 'thread-1' })
+    expect(
+      followUpServer.requests.find((request) => request.method === 'turn/start')?.params,
+    ).toEqual({
+      threadId: 'thread-1',
+      input: [{ type: 'text', text: 'Do the follow-up.', text_elements: [] }],
+    })
+  })
+
   it('cold-resumes a matching thread from a separate plugin instance without crossing children', async () => {
     const childCwd = temporaryDirectory()
     const statePath = join(childCwd, '.dsh', 'delegation', 'codex-visible-threads.json')
