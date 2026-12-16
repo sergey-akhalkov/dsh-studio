@@ -289,6 +289,14 @@ function parseCanonicalTitle(
   }
 }
 
+function carriesOwnTokenomicsMarker(body: unknown, fingerprint: string): boolean {
+  if (typeof body !== 'string') return false
+  const marker = /<!--\s*dsh-studio:backlog job=([^ ]+) fingerprint=([0-9a-f]+) -->/gu
+  return [...body.matchAll(marker)].some(
+    (match) => match[1] === TOKENOMICS_JOB && match[2] === fingerprint,
+  )
+}
+
 function criteriaMatch(
   entry: { readonly interval?: string; readonly acceptance?: readonly string[] },
   candidate: TokenomicsCandidate,
@@ -454,6 +462,22 @@ export function reconcileExistingWork(
         ...relatedFields,
       }
     }
+    if (
+      parsed === undefined ||
+      tokenomicsFingerprint(issue.title) !== candidateFingerprint ||
+      !carriesOwnTokenomicsMarker(issue.body, candidateFingerprint)
+    ) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'full',
+        action: 'none',
+        coverage: 'full',
+        reason: `issue #${String(issue.number)} is not confirmed as this finding's canonical app-authored publication (canonical title and publisher marker); keep the association private`,
+        references: refs,
+        ...relatedFields,
+      }
+    }
     if (issue.coverage === 'partial') {
       const remainder = issue.remainder
       if (
@@ -534,16 +558,96 @@ export function reconcileExistingWork(
       ...relatedFields,
     }
   }
+  // Implemented work in a pull request, active change, or private record wins over
+  // commenting on or reopening an older canonical issue.
+  const changeMatches = (entry: TokenomicsExistingChange): boolean =>
+    (entry.type === undefined || entry.type === candidate.type) &&
+    (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
+    (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
+    criteriaMatch(entry, candidate)
+  for (const change of existing.activeChanges ?? []) {
+    if (
+      change.association !== 'uncertain' &&
+      change.coverage === 'full' &&
+      (change.implemented === true || change.archived === true) &&
+      changeMatches(change)
+    ) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'implemented',
+        action: 'none',
+        coverage: 'full',
+        reason: `active change ${change.name} implements the finding; follow-up verification stays pending`,
+        references: [`change:${change.name}`],
+        ...relatedFields,
+      }
+    }
+  }
+  for (const pull of existing.pullRequests ?? []) {
+    if (pull.association === 'uncertain' || (pull.merged !== true && pull.implemented !== true)) {
+      continue
+    }
+    const text = `${pull.title}\n${pull.body ?? ''}`
+    const parsed = parseCanonicalTitle(pull.title)
+    const type = parsed?.type ?? pull.type
+    const pullComponent =
+      parsed?.component ??
+      (pull.component === undefined ? undefined : normalizeIdentityPart(pull.component))
+    const pullMechanism =
+      parsed?.mechanism ??
+      (pull.mechanism === undefined ? undefined : normalizeIdentityPart(pull.mechanism))
+    const matches =
+      (type === candidate.type &&
+        pullComponent === component &&
+        pullMechanism !== undefined &&
+        mechanismsEquivalent(pullMechanism, normalizedPart) &&
+        criteriaMatch(pull, candidate)) ||
+      (pull.type === undefined &&
+        mentions(text, candidate.component) &&
+        mentions(text, part) &&
+        (candidate.type === 'optimization' ? /optimi[sz]/iu : /measur/iu).test(text))
+    if (matches) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'implemented',
+        action: 'none',
+        coverage: 'full',
+        reason: `pull request #${String(pull.number)} implements the finding; verification is pending`,
+        references: [`pr:#${String(pull.number)}`],
+        ...relatedFields,
+      }
+    }
+  }
+  for (const record of existing.privateRecords ?? []) {
+    if (
+      record.association !== 'uncertain' &&
+      record.implemented === true &&
+      (record.type === undefined || record.type === candidate.type) &&
+      normalizeIdentityPart(record.component) === component &&
+      normalizeIdentityPart(record.mechanism) === normalizedPart &&
+      criteriaMatch(record, candidate)
+    ) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'implemented',
+        action: 'none',
+        coverage: 'full',
+        ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
+        reason: `private record ${record.id} marks the finding implemented; verify follow-up privately`,
+        references: [`private:${record.id}`],
+        ...relatedFields,
+      }
+    }
+  }
   for (const issue of issues) {
     if (!issueMatches(issue)) continue
     const result = matchIssue(issue, [`issue:#${String(issue.number)}`])
     if (result !== undefined) return result
   }
-  const matchChange = (entry: TokenomicsExistingChange): boolean =>
-    (entry.type === undefined || entry.type === candidate.type) &&
-    (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
-    (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
-    criteriaMatch(entry, candidate)
+  const matchChange = changeMatches
   for (const change of existing.activeChanges ?? []) {
     if (!matchChange(change)) continue
     if (change.association === 'uncertain') {
@@ -862,7 +966,12 @@ export function selectNextEligible(
   const byReconciliation = new Map(
     reconciliations.map((entry) => [entry.candidateId, entry] as const),
   )
-  for (const entry of ranking.order) {
+  if (ranking.withheldGlobalWinner === true || ranking.globalWinner === undefined) return undefined
+  const winnerGroup = ranking.groups.find((group) =>
+    group.order.some((entry) => entry.id === ranking.globalWinner?.id),
+  )
+  const order = winnerGroup?.order ?? ranking.order
+  for (const entry of order) {
     if (entry.type !== 'optimization' || entry.level !== 'verified' || entry.gates.length > 0)
       continue
     if (entry.covered === true) continue
@@ -877,6 +986,9 @@ export function selectNextEligible(
     ) {
       continue
     }
+    // An uncovered remainder needs its own measurements and qualification; the source
+    // candidate's saving and rank can never be inherited by a different mechanism.
+    if (reconciliation.uncoveredRemainder !== undefined) continue
     const mechanism = reconciliation.uncoveredRemainder?.mechanism ?? candidate.mechanism
     const title =
       reconciliation.uncoveredRemainder === undefined && reconciliation.canonicalTitle !== undefined

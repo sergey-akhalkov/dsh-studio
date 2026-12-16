@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import {
   collectTokenomicsEvidence,
   type ProjectUsageEvidenceShape,
@@ -200,6 +201,20 @@ describe('tokenomics evidence authorization and refusal order', () => {
       [{}, { root: '/unrelated-root' }, 'unrelated-root'],
       [{}, { window: 'yesterday' }, 'unsupported-window'],
       [{ source: undefined }, {}, 'required-source'],
+      [
+        {
+          callerPrompt: `Task ${backlogTaskMarker('tokenomics', AUTOMATION_CHECKOUT, 'other-registry')}`,
+        },
+        {},
+        'caller',
+      ],
+      [
+        {
+          callerPrompt: `Task ${backlogTaskMarker('tokenomics', '/other-checkout', registryIdOf(BOUND_ROOT))}`,
+        },
+        {},
+        'caller',
+      ],
     ]
     for (const [overrides, request, expected] of cases) {
       const { deps, sourceCalls, tariffCalls } = baseDeps(overrides)
@@ -904,5 +919,99 @@ describe('cost per verified result basis completeness', () => {
       verifiedResults: 3,
     })
     expect((result.effectiveness as Record<string, unknown>).reason).toMatch(/coverage/iu)
+  })
+})
+
+describe('tokenomics evidence hardening regressions', () => {
+  it('counts independent attempts once in resource totals, marks attempts monetary pricing unknown, and never leaks source paths', async () => {
+    const base = syntheticEvidence()
+    const attemptUsage = totals({
+      inputTokens: 60,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalTokens: 60,
+    })
+    const evidence = {
+      ...base,
+      usage: {
+        ...base.usage,
+        attempts: { ...base.usage.attempts, attributed: attemptUsage },
+      },
+      routes: [route('synthetic-provider', 'synthetic-model', base.usage.attributed)],
+    }
+    const { deps } = baseDeps({
+      source: { collectProjectUsageEvidence: async () => ({ ok: true, evidence }) },
+      loadTariffs: async () => ({
+        ok: true,
+        present: true,
+        entries: SYNTHETIC_TARIFFS,
+        diagnostics: [],
+      }),
+    })
+    const result = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const cost = result.cost as {
+      totals: Array<{ mode: string; unit: string; amount: number }>
+      entries: Array<{ mode: string; status: string; population?: string }>
+    }
+    const resourceTotal = cost.totals.find(
+      (entry) => entry.mode === 'resource' && entry.unit === 'tokens',
+    )
+    expect(resourceTotal?.amount).toBe(160 + 60)
+    expect(cost.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ mode: 'estimated', status: 'unknown', population: 'attempts' }),
+      ]),
+    )
+    const failing = baseDeps({
+      source: {
+        collectProjectUsageEvidence: async () => {
+          throw new Error('ENOENT: private synthetic path C:/Users/owner/session.jsonl')
+        },
+      },
+    })
+    const failed = await collectTokenomicsEvidence({}, failing.deps)
+    expect(failed).toMatchObject({ ok: false, reason: 'required-source' })
+    expect(JSON.stringify(failed)).not.toContain('ENOENT')
+    expect(JSON.stringify(failed)).not.toContain('private synthetic path')
+  })
+
+  it('reports unknown token percentiles and no supported resource total when no assistant message has usage', async () => {
+    const base = syntheticEvidence()
+    const zero = totals({
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      messages: 0,
+      messagesWithUsage: 0,
+      completeMessages: 0,
+    })
+    const evidence = {
+      ...base,
+      episodes: [episode('episode-no-usage', { usage: totals({ messagesWithUsage: 0 }) })],
+      usage: {
+        ...base.usage,
+        attributed: totals({ messages: 1, messagesWithUsage: 0, completeMessages: 0 }),
+      },
+      routes: [route('synthetic-provider', 'synthetic-model', zero)],
+    }
+    const { deps } = baseDeps({
+      source: { collectProjectUsageEvidence: async () => ({ ok: true, evidence }) },
+    })
+    const result = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const outcomes = result.outcomes as {
+      percentiles: { tokensPerEpisode: { n: number; p50?: number } }
+    }
+    expect(outcomes.percentiles.tokensPerEpisode).toEqual({ n: 0 })
+    const cost = result.cost as { totals: Array<{ mode: string; unit: string }> }
+    expect(cost.totals.some((entry) => entry.mode === 'resource' && entry.unit === 'tokens')).toBe(
+      false,
+    )
   })
 })

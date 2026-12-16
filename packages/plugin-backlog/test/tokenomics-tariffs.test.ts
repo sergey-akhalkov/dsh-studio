@@ -336,6 +336,17 @@ describe('subscription allocation from owner tariff configuration', () => {
       ok: false,
       reason: 'incompatible-allocation-units',
     })
+    expect(allocateSubscription({ ...input, taskBasis: undefined })).toMatchObject({
+      ok: false,
+      reason: 'incompatible-allocation-basis',
+    })
+    expect(allocateSubscription({ ...input, taskUnit: undefined })).toMatchObject({
+      ok: false,
+      reason: 'incompatible-allocation-units',
+    })
+    expect(
+      allocateSubscription({ ...input, billingPeriodFrom: '2026-02-31T00:00:00Z' }),
+    ).toMatchObject({ ok: false, reason: 'missing-or-invalid-billing-period' })
   })
 
   it('never turns a quota reduction into a confirmed fixed-payment saving', () => {
@@ -348,5 +359,33 @@ describe('subscription allocation from owner tariff configuration', () => {
     })
     expect(JSON.stringify(reduced)).not.toContain('paymentSaved')
     expect(input.subscriptionAmount).toBe(100)
+  })
+})
+
+describe('calendar validation for tariff intervals', () => {
+  it('rejects nonexistent calendar dates while accepting a real leap day', () => {
+    const base = {
+      provider: 'synthetic-provider',
+      model: 'synthetic-model',
+      billingMode: 'metered',
+      currency: 'SYN',
+      inputPerMillion: 1,
+    }
+    for (const effectiveFrom of [
+      '2026-02-31T00:00:00Z',
+      '2026-02-29T00:00:00Z',
+      '2026-04-31T00:00:00Z',
+      '2026-13-01T00:00:00Z',
+      '2026-12-01T24:00:00Z',
+    ]) {
+      expect(
+        parseTokenomicsConfig(JSON.stringify({ tariffs: [{ ...base, effectiveFrom }] })).ok,
+      ).toBe(false)
+    }
+    expect(
+      parseTokenomicsConfig(
+        JSON.stringify({ tariffs: [{ ...base, effectiveFrom: '2024-02-29T00:00:00Z' }] }),
+      ).ok,
+    ).toBe(true)
   })
 })

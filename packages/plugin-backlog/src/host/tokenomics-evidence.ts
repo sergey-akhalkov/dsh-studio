@@ -289,13 +289,15 @@ function outcomeSummary(evidence: ProjectUsageEvidenceShape) {
       activeMinutes: metric(evidence.episodes.map((episode) => episode.activeMs / 60_000)),
       durationMinutes: metric(evidence.episodes.map((episode) => episode.durationMs / 60_000)),
       tokensPerEpisode: metric(
-        evidence.episodes.map(
-          (episode) =>
-            episode.usage.inputTokens +
-            episode.usage.cacheReadTokens +
-            episode.usage.cacheWriteTokens +
-            episode.usage.outputTokens,
-        ),
+        evidence.episodes
+          .filter((episode) => episode.usage.messagesWithUsage > 0)
+          .map(
+            (episode) =>
+              episode.usage.inputTokens +
+              episode.usage.cacheReadTokens +
+              episode.usage.cacheWriteTokens +
+              episode.usage.outputTokens,
+          ),
       ),
     },
   }
@@ -393,16 +395,32 @@ function costSummary(input: {
     })
   }
   const resourceUnit = 'tokens'
-  resource.push({
-    amount:
-      evidence.usage.attributed.inputTokens +
-      evidence.usage.attributed.cacheReadTokens +
-      evidence.usage.attributed.cacheWriteTokens +
-      evidence.usage.attributed.outputTokens,
-    unit: resourceUnit,
-    population: 'workload',
-    kind: 'tokens' as const,
-  })
+  const attemptUsage = evidence.usage.attempts.attributed
+  const attemptTokens =
+    attemptUsage.inputTokens +
+    attemptUsage.cacheReadTokens +
+    attemptUsage.cacheWriteTokens +
+    attemptUsage.outputTokens
+  if (attemptTokens > 0) {
+    estimated.push({
+      population: 'attempts',
+      complete: false,
+      reason: 'independent attempt usage has no resolved execution route',
+    })
+  }
+  if (evidence.usage.attributed.messagesWithUsage > 0 || attemptTokens > 0) {
+    resource.push({
+      amount:
+        evidence.usage.attributed.inputTokens +
+        evidence.usage.attributed.cacheReadTokens +
+        evidence.usage.attributed.cacheWriteTokens +
+        evidence.usage.attributed.outputTokens +
+        attemptTokens,
+      unit: resourceUnit,
+      population: 'workload',
+      kind: 'tokens' as const,
+    })
+  }
   const accounted = accountModes({
     ...(input.billed === undefined ? {} : { billed: input.billed }),
     estimated,
@@ -426,7 +444,17 @@ function costSummary(input: {
         attributedTokens: resource[0]?.amount ?? 0,
         components: evidence.usage.attributed,
       },
-      billingCoverage: (input.billed ?? []).length > 0 ? 1 : 0,
+      billingCoverage:
+        (input.billed ?? []).length === 0
+          ? 0
+          : (input.billed ?? []).filter(
+              (charge) =>
+                charge.attributable === true &&
+                charge.confirmed === true &&
+                Number.isFinite(charge.amount) &&
+                charge.amount >= 0 &&
+                charge.currency.trim() !== '',
+            ).length / (input.billed ?? []).length,
       routeCoverage,
     },
   }
@@ -447,9 +475,10 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
       blockedDecision:
         'decide whether unlinked child consumption is recoverable without inventing ownership',
       observedExposure: unlinkedTokens,
+      currentExposure: unlinkedTokens,
       unit: 'tokens',
       coverage: evidence.coverage.routeCoverage,
-      checkedSources: ['sessions', 'parent links', 'episode boundaries', 'workflow evidence'],
+      checkedSources: ['sessions', 'parent links', 'episode boundaries'],
       acceptance: [
         'attribute child work across an idle gap and a resumed execution',
         'attribute parallel children independently and exclude inherited prefixes',
@@ -493,6 +522,7 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
         blockedDecision:
           'decide whether ambiguous attempt usage is independent, cumulative, or already represented',
         observedExposure: tokens,
+        currentExposure: tokens,
         unit: 'tokens',
         coverage: evidence.coverage.attemptCoverage,
         checkedSources: ['sessions', 'assistant/attempt', 'committed assistant messages'],
@@ -609,12 +639,10 @@ export async function collectTokenomicsEvidence(
     researchSessions = deps.loadResearchSessions
       ? await deps.loadResearchSessions()
       : (deps.researchSessions ??
-        records
-          .filter((record) => record.instant === derivation.instant)
-          .flatMap((record) => [
-            ...(record.researchSessions ?? []),
-            ...(record.owner?.sessionId === undefined ? [] : [record.owner.sessionId]),
-          ]))
+        records.flatMap((record) => [
+          ...(record.researchSessions ?? []),
+          ...(record.owner?.sessionId === undefined ? [] : [record.owner.sessionId]),
+        ]))
   } catch {
     return failure(
       'research-exclusions',
@@ -637,10 +665,10 @@ export async function collectTokenomicsEvidence(
       exclude,
       kind: 'workload',
     })
-  } catch (error) {
+  } catch {
     return failure(
       'required-source',
-      `The observability evidence source failed (${error instanceof Error ? error.message : String(error)}); restore it and retry`,
+      'The observability evidence source failed; restore it and retry',
     )
   }
   if (!workload.ok) {
@@ -652,7 +680,14 @@ export async function collectTokenomicsEvidence(
   const evidence = workload.evidence
   const researchIds = [
     ...new Set([
-      ...researchSessions,
+      ...(deps.loadResearchSessions !== undefined || deps.researchSessions !== undefined
+        ? researchSessions
+        : records
+            .filter((record) => record.instant === derivation.instant)
+            .flatMap((record) => [
+              ...(record.researchSessions ?? []),
+              ...(record.owner?.sessionId === undefined ? [] : [record.owner.sessionId]),
+            ])),
       ...(deps.callerSessionId === undefined ? [] : [deps.callerSessionId]),
     ]),
   ]
@@ -759,6 +794,7 @@ export async function collectTokenomicsEvidence(
   // complete cost per verified result for the whole cohort.
   const estimatedComplete =
     !cost.entries.some((entry) => entry.mode === 'billed') &&
+    evidence.unlinkedChildren === 0 &&
     cost.compatible &&
     estimatedEntries.length > 0 &&
     estimatedTotals.length > 0 &&
@@ -775,8 +811,12 @@ export async function collectTokenomicsEvidence(
   const resourceTotal = cost.totals.find(
     (entry) => entry.mode === 'resource' && entry.unit === 'tokens',
   )
+  const cohortComplete =
+    evidence.omittedEpisodes === 0 &&
+    evidence.episodes.every((episode) => episode.start >= bounds.from && episode.start < bounds.to)
   const resourceComplete =
     resourceTotal !== undefined &&
+    cohortComplete &&
     evidence.coverage.componentCoverage >= TOKENOMICS_POLICY.coverage &&
     evidence.unlinkedChildren === 0
   const basis =
@@ -790,7 +830,10 @@ export async function collectTokenomicsEvidence(
         ? { mode: 'resource' as const, unit: 'tokens', amount: resourceTotal.amount }
         : undefined
   const effectivenessValue =
-    basis !== undefined && outcomes.verifiedResult >= minimumVerified && effectivenessApplicable
+    basis !== undefined &&
+    cohortComplete &&
+    outcomes.verifiedResult >= minimumVerified &&
+    effectivenessApplicable
       ? basis.amount / outcomes.verifiedResult
       : undefined
   const effectiveness = {
@@ -927,12 +970,32 @@ export async function collectTokenomicsEvidence(
   }
   const maxBytes = deps.maxBytes ?? 64 * 1024
   let kept: TokenomicsCandidate[] = []
+  const withOmissionMetadata = (keptCount: number) => {
+    const omittedCount = candidates.length - keptCount
+    return {
+      missing:
+        omittedCount === 0
+          ? missing
+          : [
+              ...missing,
+              {
+                area: 'candidate-bundle',
+                reason: `${String(omittedCount)} candidate(s) omitted at the response size cap`,
+              },
+            ],
+      coverage: {
+        ...responseWithoutCandidates.coverage,
+        ...(candidates.length === 0 ? {} : { candidateCoverage: keptCount / candidates.length }),
+      },
+    }
+  }
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index]
     if (candidate === undefined) continue
     const trial = [...kept, candidate]
     const trialResponse = {
       ...responseWithoutCandidates,
+      ...withOmissionMetadata(trial.length),
       candidates: trial,
       omitted: { candidates: candidates.length - trial.length, episodes: evidence.omittedEpisodes },
     }
@@ -941,6 +1004,7 @@ export async function collectTokenomicsEvidence(
   }
   let result: TokenomicsEvidenceResult = {
     ...responseWithoutCandidates,
+    ...withOmissionMetadata(kept.length),
     candidates: kept,
     omitted: { candidates: candidates.length - kept.length, episodes: evidence.omittedEpisodes },
   }
@@ -974,9 +1038,10 @@ export async function collectTokenomicsEvidence(
         attemptCoverage: evidence.coverage.attemptCoverage,
         outcomeCoverage: evidence.coverage.outcomeCoverage,
         tariffCoverage: cost.tariffCoverage,
+        ...(candidates.length === 0 ? {} : { candidateCoverage: 0 }),
       },
       usage: {
-        components: zeroUsage(),
+        components: evidence.usage.attributed,
         byRoute: [],
         routes: [],
         attempts: evidence.usage.attempts,
@@ -1004,25 +1069,16 @@ export async function collectTokenomicsEvidence(
           area: 'response-size',
           reason: 'full aggregate exceeded the size cap; narrow the window or exclusions',
         },
+        ...(kept.length < candidates.length
+          ? [
+              {
+                area: 'candidate-bundle',
+                reason: `${String(candidates.length - kept.length)} candidate(s) omitted at the response size cap`,
+              },
+            ]
+          : []),
       ],
       omitted: { candidates: candidates.length, episodes: evidence.omittedEpisodes },
-    }
-  }
-  if (kept.length < candidates.length) {
-    const omittedCount = candidates.length - kept.length
-    result = {
-      ...result,
-      missing: [
-        ...((result.missing as readonly { area: string; reason: string }[]) ?? []),
-        {
-          area: 'candidate-bundle',
-          reason: `${String(omittedCount)} candidate(s) omitted at the response size cap`,
-        },
-      ],
-      coverage: {
-        ...(result.coverage as Record<string, unknown>),
-        candidateCoverage: candidates.length === 0 ? 1 : kept.length / candidates.length,
-      },
     }
   }
   return result

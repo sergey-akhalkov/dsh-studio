@@ -36,6 +36,7 @@ import {
   BOUND_ROOT,
   DAY,
   frozenTokenomicsIntent,
+  preservedGuardrails,
   T,
   TOKENOMICS_CONFIG,
   tokenomicsCandidate,
@@ -142,7 +143,7 @@ describe('canonical identity and existing-work reconciliation', () => {
     const baseIssue = {
       number: 10,
       title,
-      body: 'Synthetic issue body',
+      body: `Synthetic issue body\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(title)} -->`,
       appAuthor: true,
       labels: ['tokenomics'],
       state: 'OPEN' as const,
@@ -267,6 +268,7 @@ describe('canonical identity and existing-work reconciliation', () => {
     const measurementIssue = {
       number: 9,
       title: measureTitle,
+      body: `Synthetic measurement body\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(measureTitle)} -->`,
       appAuthor: true,
       state: 'OPEN' as const,
     }
@@ -291,6 +293,13 @@ describe('canonical identity and existing-work reconciliation', () => {
         component: 'Workflows',
         mechanism: 'avoid repeated work c1',
       }),
+      body: `Synthetic optimization body\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(
+        canonicalTitleFor({
+          type: 'optimization',
+          component: 'Workflows',
+          mechanism: 'avoid repeated work c1',
+        }),
+      )} -->`,
       appAuthor: true,
       state: 'OPEN' as const,
     }
@@ -340,6 +349,63 @@ describe('canonical identity and existing-work reconciliation', () => {
     expect(selected).toMatchObject({ rank: 2, candidate: { id: 'next' } })
     expect(selected?.title).toContain('[Tokenomics][Optimize]')
   })
+
+  it('refuses to comment on unmarked or non-canonical issues and prefers implemented work over an older canonical issue', () => {
+    const candidate = tokenomicsCandidate({
+      id: 'c1',
+      component: 'Workflows',
+      mechanism: 'avoid repeated work c1',
+    })
+    const title = canonicalTitleFor({
+      type: 'optimization',
+      component: 'Workflows',
+      mechanism: 'avoid repeated work c1',
+    })
+    const marker = `<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(title)} -->`
+    const markedIssue = {
+      number: 20,
+      title,
+      body: `Canonical body\n\n${marker}`,
+      appAuthor: true,
+      state: 'OPEN' as const,
+      labels: ['tokenomics'],
+    }
+    const unmarked = reconcileExistingWork(candidate, {
+      issues: [{ number: 21, title, body: 'No publisher marker', appAuthor: true, state: 'OPEN' }],
+    })
+    expect(unmarked).toMatchObject({ action: 'none', status: 'full', coverage: 'full' })
+    const nonCanonical = reconcileExistingWork(candidate, {
+      issues: [
+        {
+          number: 22,
+          title: 'Avoid repeated work c1 in Workflows',
+          body: 'mentions workflows and avoid repeated work c1',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(nonCanonical).toMatchObject({ action: 'none', status: 'full', coverage: 'full' })
+    expect(
+      reconcileExistingWork(candidate, {
+        issues: [markedIssue],
+        pullRequests: [{ number: 30, title: `Fix ${title}`, merged: true }],
+      }),
+    ).toMatchObject({ status: 'implemented', action: 'none' })
+    expect(
+      reconcileExistingWork(candidate, {
+        issues: [markedIssue],
+        privateRecords: [
+          {
+            id: 'impl-private',
+            component: 'Workflows',
+            mechanism: 'avoid repeated work c1',
+            implemented: true,
+          },
+        ],
+      }),
+    ).toMatchObject({ status: 'implemented', action: 'none' })
+  })
 })
 
 describe('partial performance finding reconciliation', () => {
@@ -385,6 +451,9 @@ describe('partial performance finding reconciliation', () => {
     })
     expect(unproven).toMatchObject({ status: 'partial', action: 'none', coverage: 'partial' })
     expect(title).toContain('[Tokenomics][Optimize]')
+    // A proven remainder without its own measurements cannot inherit the source saving or rank.
+    const ranking = rankCandidates([candidate])
+    expect(selectNextEligible(ranking, [candidate], [partial])).toBeUndefined()
   })
 })
 
@@ -813,8 +882,22 @@ describe('frozen selection guard and pre-send rejection', () => {
 
   it('re-exports private follow-up verification and never closes or grants approval', async () => {
     const result = verifyTokenomicsFollowUp(
-      { candidateId: 'c1', baselineCost: 100, targetCost: 80, unit: 'tokens', mode: 'resource' },
-      { comparable: true, observedCost: 70, samples: 3, unit: 'tokens', mode: 'resource' },
+      {
+        candidateId: 'c1',
+        baselineCost: 100,
+        targetCost: 80,
+        unit: 'tokens',
+        mode: 'resource',
+        guardrails: preservedGuardrails(),
+      },
+      {
+        comparable: true,
+        observedCost: 70,
+        samples: 3,
+        unit: 'tokens',
+        mode: 'resource',
+        guardrails: preservedGuardrails(),
+      },
     )
     expect(result).toMatchObject({
       status: 'improved',

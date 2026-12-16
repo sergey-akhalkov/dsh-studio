@@ -1489,6 +1489,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       targetCost: 80,
       unit: 'tokens',
       mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
     }
     const improved = verifyTokenomicsFollowUp(followTarget, {
       comparable: true,
@@ -1496,6 +1497,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       samples: 3,
       unit: 'tokens',
       mode: 'resource',
+      guardrails: preservedGuardrails(),
     })
     expect(improved).toMatchObject({
       status: 'improved',
@@ -1510,6 +1512,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
         samples: 3,
         unit: 'tokens',
         mode: 'resource',
+        guardrails: preservedGuardrails(),
       }),
     ).toMatchObject({ status: 'missed-target', stopRecurrence: false })
     expect(
