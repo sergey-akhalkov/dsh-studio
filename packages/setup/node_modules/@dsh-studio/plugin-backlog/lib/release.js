@@ -493,7 +493,29 @@ export async function planReleaseWindow(input) {
     const windowShas = new Set(rawLog.map((record) => record.sha));
     const inWindow = mergedPullRequests.filter((entry) => entry.mergeCommit !== undefined && windowShas.has(entry.mergeCommit));
     const dependencyMerges = inWindow.filter((entry) => entry.headRefName.startsWith('automation/dependencies/'));
-    const dependencyShas = new Set(dependencyMerges.flatMap((entry) => entry.mergeCommit === undefined ? [] : [entry.mergeCommit]));
+    const dependencyShas = new Set();
+    for (const entry of dependencyMerges) {
+        if (entry.mergeCommit === undefined)
+            continue;
+        const merge = entry.mergeCommit;
+        dependencyShas.add(merge);
+        // A dependency PR merged with --merge brings its own branch commits into
+        // the first-parent history; excluding only the merge tip would classify
+        // them as direct main-branch changes and trigger a release.
+        const branch = await input.git.run('git', ['rev-list', `${merge}^2`, '--not', `${merge}^1`], options);
+        if (branch.exitCode !== 0) {
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason: `the dependency merge ${merge} could not be resolved to its branch commits; the release window cannot be classified`,
+            });
+        }
+        for (const line of branch.stdout.split(/\r?\n/u)) {
+            const sha = line.trim();
+            if (sha !== '')
+                dependencyShas.add(sha);
+        }
+    }
     const commitLog = rawLog.filter((record) => !dependencyShas.has(record.sha));
     const mergedByCommit = new Map();
     for (const entry of inWindow) {

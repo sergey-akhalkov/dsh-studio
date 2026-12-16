@@ -19,6 +19,8 @@ import { validVersionText } from './version.js';
 export const name = '@dsh-studio/plugin-dependencies';
 /** The shared read-only check contract and its per-row outcome types. */
 export { checkInventory } from './check.js';
+/** The shared inventory structure validation and normalization. */
+export { readInventory } from './inventory.js';
 /**
  * Run the shared check over a parsed target-checkout inventory with the real
  * request budget, runtime versions, and machine presence environment.
