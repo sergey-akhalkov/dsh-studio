@@ -253,11 +253,13 @@ One bundled entry point owns every public write:
 session_retro_publish(action: "publish", root: <main checkout>, plan: <the complete plan JSON>)
 ```
 
-The tool writes the plan to the private `.dsh/session-retro/plan.json` and the publisher consumes it.
-Write the plan with the JSON shape the publisher documents. Every public create, comment, label,
-close, and reopen goes through this publisher; never call `gh issue create`, `gh issue comment`,
-`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. The evidence tool stored this
-window's event positions privately; publication reads them, so the plan needs no `processed` map.
+The tool stages the plan privately and the publisher consumes it; the last accepted plan for a
+pending window stays in `.dsh/session-retro/plan.json` while a retry is reconciled. Write the plan
+with the JSON shape the publisher documents. Every public create, comment, label, close, and reopen
+goes through this publisher; never call `gh issue create`, `gh issue comment`, `gh issue edit`,
+`gh issue close`, or `gh issue reopen` yourself. The evidence tool stored this window's event
+positions privately; publication reads them, so the plan needs no `processed` map. A repeat
+collection that loses unpublished events drops their positions and marks the window incomplete.
 
 The publisher refuses a create whose body lacks a non-empty What, Evidence, Proposed change,
 Acceptance, or Environment section, re-runs preflight, re-reads the whole inventory and active
@@ -304,16 +306,18 @@ issue with one comment containing `retro:one-off` and records the quiet state pr
 - Only a successful window with `fullyObserved: true` can establish a quiet absence.
 - An empty successful window counts as quiet when the digest is complete.
 - An interrupted run, a coverage gap, a missed scheduled invocation, or a window with incomplete
-  coverage cannot close an issue and does not count as a quiet window.
+  coverage (including positions lost by a repeat collection) cannot close an issue and does not
+  count as a quiet window.
 - Replaying a window preserves its counts; it does not add another `retro:one-off` comment.
 
 ## The cap and overflow
 
 At most the configured job cap of new issues per window, and never more than three, including
 retries: the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global
-ceiling. Count issues already created in the pending window against the cap. Process recurrences and
-lifecycle updates first, then the highest-ranked new ideas. Report every remaining candidate
-privately; never exceed the cap and never publish an overflow report.
+ceiling. The cap is frozen with the pending window at preflight, so an edit during the run applies
+only to the next window. Count issues already created in the pending window against the cap. Process
+recurrences and lifecycle updates first, then the highest-ranked new ideas. Report every remaining
+candidate privately; never exceed the cap and never publish an overflow report.
 
 ## Report
 

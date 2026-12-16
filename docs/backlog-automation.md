@@ -505,7 +505,9 @@ checkout. The checked publisher ships in the `plugin-session-retro` bundle as th
 not a repository-local script.
 
 The old weekly retrospective task is the owner's; the automation never edits it. Before the first
-daily run the owner disables it. The first scheduled run then resumes the existing progress: a
+daily run the owner disables it. Only an active weekly task that explicitly invokes the method or
+carries the old task's `session-retro` title withholds the new daily task; a foreign schedule that
+only mentions the package does not. The first scheduled run then resumes the existing progress: a
 completed window starts at the saved cutoff without reopening the retained history, and a pending
 retry reuses its pending window without moving the cutoff. No second publisher state is created.
 

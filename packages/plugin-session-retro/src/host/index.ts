@@ -186,13 +186,10 @@ function storePositions(
 ): void {
   const relative = positionsFile(window)
   const file = join(root, relative)
-  const merged: Record<string, number> = { ...processed }
-  // A re-collection of the same pending window must not lower a position its
-  // earlier collection recorded: the next digest would repeat events already
-  // published. Merge by the maximum seq of each session. Only an absent file is
-  // a first collection: any other read or parse failure keeps the existing file
-  // untouched and stops the collection, or one transient error would erase
-  // positions a pending publication still needs.
+  // A re-collection keeps the positions a saved recovery plan already covers;
+  // without such a plan they belong only to the collection that examined the
+  // events. If a repeat collection lost them, drop them from the committed
+  // positions and mark the window incomplete so it cannot count as quiet.
   let raw: string | undefined
   try {
     raw = readFileSync(file, 'utf8')
@@ -203,6 +200,8 @@ function storePositions(
       )
     }
   }
+  const existingProcessed: Record<string, number> = {}
+  let incomplete = false
   if (raw !== undefined) {
     let existing: unknown
     try {
@@ -215,9 +214,33 @@ function storePositions(
     if (isRecord(existing) && isRecord(existing.processed)) {
       for (const [session, seq] of Object.entries(existing.processed)) {
         if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) continue
-        const current = merged[session]
-        merged[session] = current === undefined ? seq : Math.max(current, seq)
+        existingProcessed[session] = seq
       }
+    }
+    if (isRecord(existing) && existing.incomplete === true) incomplete = true
+  }
+  const lost = Object.entries(existingProcessed).some(
+    ([session, seq]) => seq > (processed[session] ?? -1),
+  )
+  const merged: Record<string, number> = { ...processed }
+  let covered = false
+  if (lost) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(defaultPlanFile(root), 'utf8'))
+      covered =
+        isRecord(parsed) &&
+        isRecord(parsed.window) &&
+        (parsed.window.from ?? null) === window.from &&
+        parsed.window.to === window.to
+    } catch {
+      covered = false
+    }
+    if (!covered) incomplete = true
+  }
+  if (!lost || covered) {
+    for (const [session, seq] of Object.entries(existingProcessed)) {
+      const current = merged[session]
+      merged[session] = current === undefined ? seq : Math.max(current, seq)
     }
   }
   try {
@@ -225,7 +248,16 @@ function storePositions(
     const temporary = `${file}.${String(process.pid)}.tmp`
     writeFileSync(
       temporary,
-      `${JSON.stringify({ from: window.from, to: window.to, processed: merged }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          from: window.from,
+          to: window.to,
+          processed: merged,
+          ...(incomplete ? { incomplete: true } : {}),
+        },
+        null,
+        2,
+      )}\n`,
       'utf8',
     )
     renameSync(temporary, file)

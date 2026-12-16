@@ -2997,6 +2997,82 @@ describe('session-retro evidence positions sidecar', () => {
     expect(committed.recentWindows.at(-1)?.plan).toBe(stamped.plan)
     expect(existsSync(file)).toBe(false)
   })
+
+  it('drops unpublished positions lost by a retry collection and does not count a quiet window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const issue = fake.seed({
+      number: 11,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=quiet-observation-11 -->',
+    })
+    const events = [
+      ownerText('The repeat observation was in the first digest.', cutoff - 2 * HOUR),
+      turnEndEvent(cutoff - HOUR),
+    ]
+    let query = completedSessionsQuery(root, [{ id: 'ownerA', events }])
+    const evidenceTool = buildEvidenceTool(() => query)
+    const exec = { agent: { session: { header: { cwd: root } } } } as never
+    const first = (await evidenceTool.execute({ until: window.to, root }, exec)) as {
+      processed: string
+    }
+    expect(JSON.parse(first.processed)).toEqual({ ownerA: 2 })
+
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    // The first inventory fails before any publish attempt saves a plan.
+    fake.apiFailure = true
+    await expect(tool.execute({ action: 'inventory', root }, {} as never)).rejects.toThrow(
+      /inventory is incomplete/u,
+    )
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+
+    // The owner session resumes after the frozen window, so a repeat full
+    // collection for this window no longer sees the earlier observation.
+    query = completedSessionsQuery(root, [
+      {
+        id: 'ownerA',
+        events: [
+          ...events,
+          ownerText('The session resumed after the frozen window.', cutoff + HOUR),
+          turnEndEvent(cutoff + 2 * HOUR),
+        ],
+      },
+    ])
+    const second = (await evidenceTool.execute({ until: window.to, root }, exec)) as {
+      processed: string
+      digest: string
+    }
+    expect(JSON.parse(second.processed)).toEqual({})
+    expect((JSON.parse(second.digest) as { ownerFeedback: unknown[] }).ownerFeedback).toEqual([])
+    const sidecar = positionsPath(root, positionsFileName(window))
+    expect(
+      (JSON.parse(readFileSync(sidecar, 'utf8')) as { processed: Record<string, number> })
+        .processed,
+    ).toEqual({})
+
+    fake.apiFailure = false
+    quietProgress(root, window)
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const published = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { closed: number[]; fullyObserved: boolean }
+    expect(published.closed).toEqual([])
+    expect(published.fullyObserved).toBe(false)
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+    const committed = loadProgress(progressFile(root))
+    expect(committed.processed).toEqual({})
+    expect(committed.quiet['11']?.windows).toEqual([])
+    expect(committed.recentWindows.at(-1)?.fullyObserved).toBe(false)
+  })
 })
 
 describe('session_retro_publish tool', () => {

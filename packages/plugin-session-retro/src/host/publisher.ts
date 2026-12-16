@@ -39,10 +39,13 @@
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
  *
- * The Host persists a submitted plan at the recovery location before it mints
- * the installation token, so a failed mint cannot lose it; it keeps the plan it
- * replaced beside that file, and the publisher rolls back to it when it refuses
- * the submission. The publisher removes the kept copy once the plan is accepted.
+ * The Host keeps a new submission separate from the last accepted plan for the
+ * same window. A failed token mint preserves both; a rejected submission rolls
+ * back to the last accepted plan, and a first submission is removed when
+ * validation refuses it. A reconciled addition to an accepted plan becomes the
+ * saved copy only after validation passes. Positions lost by a repeat evidence
+ * collection are excluded from the committed map and make the window incomplete
+ * when no saved plan covers them.
  *
  * Identity
  * --------
@@ -327,6 +330,8 @@ export interface StoredPositions {
   readonly processed: Record<string, number>
   /** The plan the positions were last bound to, when a publication stamped them. */
   readonly plan?: string
+  /** A repeat collection lost events not covered by a saved plan. */
+  readonly incomplete?: boolean
 }
 
 /** Read one stored positions file; overridable so a test can inject a read failure. */
@@ -695,7 +700,17 @@ export function readStoredPositions(
     }
     plan = parsed.plan
   }
-  return { file, processed, ...(plan === undefined ? {} : { plan }) }
+  if (parsed.incomplete !== undefined && typeof parsed.incomplete !== 'boolean') {
+    throw new RetroError(
+      `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+    )
+  }
+  return {
+    file,
+    processed,
+    ...(plan === undefined ? {} : { plan }),
+    ...(parsed.incomplete === true ? { incomplete: true } : {}),
+  }
 }
 
 /**
@@ -1960,6 +1975,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const { window, progress } = freezeWindow(options.root, options.now)
     const savedPlan = defaultPlanFile(options.root)
     const replacesSaved = resolve(options.planFile) !== resolve(savedPlan)
+    const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
     // The saved plan is the last verified copy for this window; the Host keeps
     // a new submission outside this path. A first submission is only
     // provisional until content validation accepts it.
@@ -2004,7 +2020,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
       progress.pending === undefined || !existsSync(savedPlan)
         ? undefined
         : readRecoveryPlan(savedPlan)
-    let reconciled = false
     const hasRecovery =
       recovery !== undefined &&
       recovery.window.from === window.from &&
@@ -2012,10 +2027,14 @@ export function publishPlan(options: PublishOptions): PublishResult {
     try {
       if (hasRecovery) {
         plan = reconcilePlans(recovery, plan)
-        reconciled = true
       }
     } catch (error) {
       rollback(error)
+    }
+    let coverageAdjusted = false
+    if (storedPositions.incomplete === true && plan.fullyObserved) {
+      plan = { ...plan, fullyObserved: false }
+      coverageAdjusted = true
     }
     const planId = planIdentity(plan)
     const savedApplied = hasRecovery && planIdentity(recovery) === planId
@@ -2027,14 +2046,13 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // when that check would reject it; stage it separately if crash-safe
     // predecessor retention is required.
     if (replacesSaved && !hasRecovery) {
-      persistPlan(savedPlan, planText)
+      persistPlan(savedPlan, coverageAdjusted ? `${JSON.stringify(plan, null, 2)}\n` : planText)
     }
 
     const check = checkPrerequisites(options.command)
     if (check.ok === false) throw new RetroError(check.remedy, 2)
     const repository = check.repository
     const cap = progress.cap ?? retroJobCap(options.root)
-    const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
     const changes = readActiveChanges(options.command, options.root)
     const tracked = readTrackedFiles(options.command)
 
