@@ -116,7 +116,7 @@ jobs:
         run: pnpm lint
 
       - name: Unit tests
-        if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release): 7.0.0-rc7')) }}"
+        if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release): 7.0.0-rc8')) }}"
         run: pnpm test
 
       - name: Validate repository manifests and scans
