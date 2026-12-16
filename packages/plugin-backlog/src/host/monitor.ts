@@ -1,6 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
+import { dependencyMergeGate } from './dependency.js'
 import { appTokenEnv, type GithubApi, isAppLogin } from './github.js'
 import {
   type AutomationReceiptApi,
@@ -109,6 +110,8 @@ export interface MonitorEntry {
   readonly monitor?: MonitorRecord
   /** Whether the workflows receipt check accepts the change's receipt. */
   readonly receipt: 'match' | 'mismatch' | 'missing'
+  /** Whether the saved dependency assessments cover this pull request head and updates. */
+  readonly dependencyAssessment?: { readonly ok: boolean; readonly reason?: string }
   /** Whether the current integration review PASS exists for the change. */
   readonly integration: boolean
   /** The shared readiness and merge-state decision when the workflows service exposes it. */
@@ -686,7 +689,20 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
   }
   if (kind.kind === 'dependency') {
     // The dependency branch carries no plan, receipt, or archive: the owner's
-    // APPROVED review on the presented head plus green checks merge it directly.
+    // APPROVED review on the presented head plus green checks and current
+    // saved assessments merge it directly.
+    const assessments = entry.dependencyAssessment
+    if (assessments === undefined || !assessments.ok) {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: [
+          assessments?.reason ??
+            'no current dependency assessment evidence is bound to this pull request head; merge is blocked',
+        ],
+        ignored,
+      }
+    }
     return {
       ...base,
       action: 'merge',
@@ -1221,6 +1237,7 @@ async function readEntry(
   let receipt: MonitorEntry['receipt'] = 'missing'
   let integration = false
   let integrationStatus: MonitorEntry['integrationStatus']
+  let dependencyAssessment: MonitorEntry['dependencyAssessment']
   if (split !== undefined && split.kind !== 'dependency') {
     const receipts = deps.receipts()
     if (receipts !== undefined) {
@@ -1255,6 +1272,11 @@ async function readEntry(
         .integrationStatus(changeWorkspace, split.change)
         .catch(() => undefined)
     }
+  } else if (split?.kind === 'dependency') {
+    dependencyAssessment = await dependencyMergeGate(root, {
+      number: pullRequest.number,
+      headRefOid: pullRequest.headRefOid,
+    })
   }
   return {
     pullRequest: {
@@ -1275,6 +1297,7 @@ async function readEntry(
     ...(monitor === undefined ? {} : { monitor }),
     receipt,
     integration,
+    ...(dependencyAssessment === undefined ? {} : { dependencyAssessment }),
     ...(integrationStatus === undefined ? {} : { integrationStatus }),
   }
 }

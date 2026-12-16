@@ -245,6 +245,8 @@ interface DependencyReport {
   readonly machineActions?: readonly MachineActionRecord[]
   readonly ownerActions?: readonly OwnerActionRecord[]
   readonly pullRequest: number | null
+  /** The published branch head the assessments and preparation belong to. */
+  readonly head?: string
   readonly completedAt?: string
 }
 
@@ -2375,6 +2377,91 @@ function storedAssessments(report: DependencyReport): string | undefined {
 }
 
 /**
+ * The monitor's merge gate: saved assessments must belong to this pull
+ * request, its source revision, its published head, and every applied and
+ * selected routine row. Missing, incomplete, or stale evidence blocks merge.
+ */
+export async function dependencyMergeGate(
+  root: string,
+  pullRequest: { readonly number: number; readonly headRefOid: string },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  let report: DependencyReport | undefined
+  try {
+    report = await readReport(root)
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the saved dependency report is unreadable: ${messageOf(error)}; merge is blocked`,
+    }
+  }
+  if (report === undefined) {
+    return {
+      ok: false,
+      reason:
+        'no saved dependency report exists in this checkout; merge is blocked until the dependency check, assessments, and publication are current',
+    }
+  }
+  if (report.pullRequest !== pullRequest.number) {
+    return {
+      ok: false,
+      reason: `the saved dependency report belongs to pull request ${String(report.pullRequest ?? 'none')} rather than #${String(pullRequest.number)}; merge is blocked`,
+    }
+  }
+  if (!COMMIT.test(report.sha)) {
+    return {
+      ok: false,
+      reason: 'the saved dependency report carries no readable source revision; merge is blocked',
+    }
+  }
+  if (report.head === undefined || report.head !== pullRequest.headRefOid) {
+    return {
+      ok: false,
+      reason: `the saved dependency report binds head ${String(report.head ?? 'none')} but the pull request head is ${pullRequest.headRefOid}; fresh research and publication are required before merge`,
+    }
+  }
+  if (report.procedures.length === 0) {
+    return {
+      ok: false,
+      reason:
+        'the saved dependency report carries no applied update for this pull request; merge is blocked',
+    }
+  }
+  const assessment = storedAssessments(report)
+  if (assessment !== undefined) return { ok: false, reason: assessment }
+  const applied = new Set(report.procedures.map((procedure) => procedure.row))
+  for (const procedure of report.procedures) {
+    const row = report.rows.find((entry) => entry.id === procedure.row)
+    if (row === undefined || row.current === null || row.target !== procedure.target) {
+      return {
+        ok: false,
+        reason: `the saved dependency report has no checked update pair for applied row "${procedure.row}"; merge is blocked`,
+      }
+    }
+    const record = report.assessments.find((entry) => entry.row === procedure.row)
+    if (
+      record === undefined ||
+      record.sha !== report.sha ||
+      record.current !== row.current ||
+      record.target !== procedure.target
+    ) {
+      return {
+        ok: false,
+        reason: `row "${procedure.row}" has no current assessment for ${row.current} -> ${procedure.target} on the saved head; merge is blocked`,
+      }
+    }
+  }
+  const deferred = deferredRowIds(report.deferred)
+  const unapplied = report.selected.find((id) => !deferred.has(id) && !applied.has(id))
+  if (unapplied !== undefined) {
+    return {
+      ok: false,
+      reason: `selected row "${unapplied}" has no applied update in the saved report; merge is blocked`,
+    }
+  }
+  return { ok: true }
+}
+
+/**
  * The open dependency pull request, if one already exists. Its branch prefix
  * identifies it, never a label: renaming `labels.dependencies` must not hide an
  * open pull request. `gh` pages the list itself up to the limit.
@@ -3340,16 +3427,14 @@ async function openAction(
   }
   const pullRequestNumber: number | null = created
   if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
-  const finalLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, {
-    ...persisted,
-    pullRequest: pullRequestNumber,
-  })
-  if (finalLost !== undefined) return finalLost
-  if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
   const finalReport: DependencyReport = {
     ...persisted,
     pullRequest: pullRequestNumber,
+    ...(pullRequestNumber === null ? {} : { head: publishedHead }),
   }
+  const finalLost = await ownedReportWrite(root, seams, ownership, 'open', persisted, finalReport)
+  if (finalLost !== undefined) return finalLost
+  if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
   await journalBatch(
     root,
     await handedOff(root, finalReport, ownership),

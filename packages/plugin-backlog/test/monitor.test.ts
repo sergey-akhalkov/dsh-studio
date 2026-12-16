@@ -3080,6 +3080,7 @@ describe('dependency approval', () => {
       },
       receipt: 'missing',
       integration: false,
+      dependencyAssessment: { ok: true },
       ...overrides,
     })
   const decide = (entryValue: MonitorEntry) =>
@@ -3134,6 +3135,53 @@ describe('dependency approval', () => {
 
   it('merges the dependency pull request with the app token after live re-read', async () => {
     const current = await harness({ headRefName: 'automation/dependencies/2026-12-14' })
+    await mkdir(join(current.root, '.dsh', 'backlog', 'dependency'), { recursive: true })
+    await writeFile(
+      join(current.root, '.dsh', 'backlog', 'dependency', 'report.json'),
+      JSON.stringify({
+        runId: 'run-1',
+        fetchedAt: PRESENTED_AT,
+        date: '2026-12-14',
+        sha: HEAD,
+        checkedAt: PRESENTED_AT,
+        rows: [
+          {
+            id: 'mcp-client',
+            state: 'update',
+            current: '2.2.0',
+            target: '2.3.0',
+            latest: '2.3.0',
+            detail: 'Update.',
+            releaseAvailable: true,
+          },
+        ],
+        selected: ['mcp-client'],
+        skipped: [],
+        assessments: [
+          {
+            row: 'mcp-client',
+            sha: HEAD,
+            current: '2.2.0',
+            target: '2.3.0',
+            sources: ['https://example.test/releases'],
+            comparison: 'no-overlap',
+            findings: [],
+          },
+        ],
+        deferred: [],
+        procedures: [
+          {
+            row: 'mcp-client',
+            target: '2.3.0',
+            documents: ['packages/plugin-mcp-lazy/package.json'],
+            commands: [],
+          },
+        ],
+        gates: [],
+        pullRequest: 5,
+        head: HEAD,
+      }),
+    )
     await writePresentation(current.root, 5, {
       headSha: HEAD,
       presentedAt: PRESENTED_AT,
@@ -3149,5 +3197,86 @@ describe('dependency approval', () => {
     )
     expect(mergeCall?.args).toEqual(['pr', 'merge', '5', '--merge', '--match-head-commit', HEAD])
     expect(current.receipts.issued).toHaveLength(0)
+  })
+
+  it('blocks the dependency merge without current saved assessments for this pull request and head', async () => {
+    const valid = {
+      runId: 'run-1',
+      fetchedAt: PRESENTED_AT,
+      date: '2026-12-14',
+      sha: HEAD,
+      checkedAt: PRESENTED_AT,
+      rows: [
+        {
+          id: 'mcp-client',
+          state: 'update',
+          current: '2.2.0',
+          target: '2.3.0',
+          latest: '2.3.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+      selected: ['mcp-client'],
+      skipped: [],
+      assessments: [
+        {
+          row: 'mcp-client',
+          sha: HEAD,
+          current: '2.2.0',
+          target: '2.3.0',
+          sources: ['https://example.test/releases'],
+          comparison: 'no-overlap',
+          findings: [],
+        },
+      ],
+      deferred: [],
+      procedures: [
+        {
+          row: 'mcp-client',
+          target: '2.3.0',
+          documents: ['packages/plugin-mcp-lazy/package.json'],
+          commands: [],
+        },
+      ],
+      gates: [],
+      pullRequest: 5,
+      head: HEAD,
+    }
+    const cases: Array<Record<string, unknown> | undefined> = [
+      undefined,
+      { ...valid, assessments: [] },
+      { ...valid, assessments: [{ ...valid.assessments[0], sha: NEXT }] },
+      { ...valid, head: NEXT },
+      { ...valid, pullRequest: 9 },
+      { ...valid, procedures: [] },
+    ]
+    for (const report of cases) {
+      const current = await harness({ headRefName: 'automation/dependencies/2026-12-14' })
+      if (report !== undefined) {
+        await mkdir(join(current.root, '.dsh', 'backlog', 'dependency'), { recursive: true })
+        await writeFile(
+          join(current.root, '.dsh', 'backlog', 'dependency', 'report.json'),
+          JSON.stringify(report),
+        )
+      }
+      await writePresentation(current.root, 5, {
+        headSha: HEAD,
+        presentedAt: PRESENTED_AT,
+        commentId: 1,
+      })
+      const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+        ok: boolean
+      }
+      expect(merged.ok).toBe(false)
+      expect(
+        current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge'),
+      ).toBe(false)
+      const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+        decisions: Array<{ action: string; reasons?: string[] }>
+      }
+      expect(scanned.decisions[0]?.action).toBe('wait')
+      expect(scanned.decisions[0]?.reasons?.join(' ')).toMatch(/assessment|report|blocked/u)
+    }
   })
 })
