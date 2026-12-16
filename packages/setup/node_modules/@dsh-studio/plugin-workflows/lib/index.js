@@ -4688,19 +4688,23 @@ export function apply(ctx, config = {}, observers) {
                             return delegate();
                         }
                         const intentAuth = storedAuth;
-                        let intentRuns = [];
-                        let intentComplete = true;
-                        if (intentAuth !== undefined) {
+                        const prepareIntentHistory = async () => {
+                            if (intentAuth === undefined)
+                                return { runs: [], complete: true };
                             const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted);
-                            intentRuns = [...snapshot.runs];
-                            intentComplete = snapshot.stable;
-                        }
+                            return {
+                                runs: [...snapshot.runs],
+                                complete: snapshot.stable && snapshot.revision !== undefined,
+                                ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+                            };
+                        };
+                        let intentHistory = await prepareIntentHistory();
                         if (intentAborted()) {
                             trace.end('intent');
                             return delegate();
                         }
                         const intentWait = trace?.begin('shared-wait');
-                        const releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
+                        let releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                             session: sessionId,
                             turn: payload.turn,
                             ...(payload.signal === undefined ? {} : { signal: payload.signal }),
@@ -4712,6 +4716,56 @@ export function apply(ctx, config = {}, observers) {
                             trace.end('intent');
                             return delegate();
                         }
+                        const intentRevisionIsCurrent = async () => {
+                            if (intentAuth === undefined)
+                                return true;
+                            const expected = intentHistory.revision;
+                            if (intentHistory.complete !== true || expected === undefined)
+                                return false;
+                            try {
+                                const proof = await readRunStoreProof(activeWorkspace, intentAborted);
+                                return proof.complete && proof.revision === expected;
+                            }
+                            catch {
+                                return false;
+                            }
+                        };
+                        let intentComplete = intentHistory.complete;
+                        if (intentAuth !== undefined) {
+                            for (let attempt = 0; attempt < 64 && intentComplete; attempt += 1) {
+                                if (await intentRevisionIsCurrent())
+                                    break;
+                                await releaseIntentAdmission();
+                                if (intentAborted()) {
+                                    trace.end('intent');
+                                    return delegate();
+                                }
+                                const revisionBefore = runStoreRevision(activeWorkspace);
+                                intentHistory = await prepareIntentHistory();
+                                const revisionAfter = runStoreRevision(activeWorkspace);
+                                intentComplete = intentHistory.complete && revisionBefore === revisionAfter;
+                                if (intentAborted()) {
+                                    trace.end('intent');
+                                    return delegate();
+                                }
+                                const refreshedWait = trace?.begin('shared-wait');
+                                releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
+                                    session: sessionId,
+                                    turn: payload.turn,
+                                    ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+                                });
+                                if (refreshedWait !== undefined)
+                                    trace?.end(refreshedWait);
+                                if (intentAborted()) {
+                                    await releaseIntentAdmission();
+                                    trace.end('intent');
+                                    return delegate();
+                                }
+                            }
+                            if (intentComplete && !(await intentRevisionIsCurrent()))
+                                intentComplete = false;
+                        }
+                        const intentRuns = [...intentHistory.runs];
                         const intentHold = trace?.begin('shared-hold');
                         try {
                             const intentFull = !intentComplete ||
@@ -11355,8 +11409,46 @@ export function apply(ctx, config = {}, observers) {
                     await ensureDueLoaded(workspace);
                     // Serialize the final live-coverage decision and the start commit with
                     // the tool and pre-execute starts, so two callers cannot persist two
-                    // runs for one unit.
-                    const releaseAdmission = await acquireAdmission(workspace);
+                    // runs for one unit. Prepare history outside the hold and prove it
+                    // current inside; a store move refreshes outside before dispatch.
+                    let prepared = await stableRunsCached(workspace, auth, stopped);
+                    let releaseAdmission = async () => undefined;
+                    let fresh = false;
+                    for (let attempt = 0; attempt < 64; attempt += 1) {
+                        releaseAdmission = await acquireAdmission(workspace, {
+                            session: sessionId,
+                            turn: payload.turn,
+                            ...(stopSignal === undefined ? {} : { signal: stopSignal }),
+                        });
+                        if (stopped()) {
+                            await releaseAdmission();
+                            return;
+                        }
+                        const expected = prepared.revision;
+                        let current = false;
+                        if (prepared.stable && expected !== undefined) {
+                            try {
+                                const proof = await readRunStoreProof(workspace, stopped);
+                                current = proof.complete && proof.revision === expected;
+                            }
+                            catch {
+                                current = false;
+                            }
+                        }
+                        if (current) {
+                            fresh = true;
+                            break;
+                        }
+                        await releaseAdmission();
+                        if (stopped())
+                            return;
+                        prepared = await stableRunsCached(workspace, auth, stopped);
+                    }
+                    if (!fresh) {
+                        await releaseAdmission();
+                        throw new Error('the run history changed while it was being verified, so no review was started; retry');
+                    }
+                    runs.splice(0, runs.length, ...prepared.runs);
                     try {
                         // The close re-evaluates every involved change's task lanes: replace
                         // their due rows first so a lane settled since the last close does

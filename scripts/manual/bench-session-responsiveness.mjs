@@ -96,23 +96,31 @@ function percentiles(values) {
 async function createWorkspace(label, count, auth) {
   const workspace = await mkdtemp(join(tmpdir(), `workflows-bench-${label}-`))
   const base = 1_700_000_000_000
-  for (let index = 0; index < count; index += 1) {
-    const id = `run-bench-${String(index).padStart(6, '0')}`
-    let run = runs.createRun({
-      definition: 'change-intake',
-      trigger: 'tool.pre-execute',
-      session: `bench-${String(index % 8)}`,
-      workspace,
-      context: { name: `change-${String(index % 97)}` },
-      steps: ['requirements', 'approval'],
-      now: base + index,
-      id,
-    })
-    run = runs.settleStep(run, 'requirements', 'done', { at: base + index + 1 })
-    run = runs.settleStep(run, 'approval', 'done', { at: base + index + 2 })
-    run = runs.setRunStatus(run, 'completed', base + index + 3)
-    await runs.writeRun(workspace, run, auth)
+  let nextIndex = 0
+  const createNext = async () => {
+    for (;;) {
+      const index = nextIndex
+      nextIndex += 1
+      if (index >= count) return
+      const id = `run-bench-${String(index).padStart(6, '0')}`
+      let run = runs.createRun({
+        definition: 'change-intake',
+        trigger: 'tool.pre-execute',
+        session: `bench-${String(index % 8)}`,
+        workspace,
+        context: { name: `change-${String(index % 97)}` },
+        steps: ['requirements', 'approval'],
+        now: base + index,
+        id,
+      })
+      run = runs.settleStep(run, 'requirements', 'done', { at: base + index + 1 })
+      run = runs.settleStep(run, 'approval', 'done', { at: base + index + 2 })
+      run = runs.setRunStatus(run, 'completed', base + index + 3)
+      await runs.writeRun(workspace, run, auth)
+    }
   }
+  const workers = Array.from({ length: Math.min(32, Math.max(1, count)) }, () => createNext())
+  await Promise.all(workers)
   return workspace
 }
 
