@@ -7,6 +7,7 @@ import type { Evidence } from '../src/host/definitions.ts'
 import {
   currentSpecDigest,
   describeEvidence,
+  reviewDigest,
   type ShellResultObservation,
   scopedCurrentWorktreeDigest,
   type ToolCallObservation,
@@ -1410,5 +1411,71 @@ describe('reviewed revision evidence', () => {
         })
       ).ok,
     ).toBe(true)
+  })
+
+  it('keeps current approvals when P1 observations stay in local records, and rejects an active issues edit', async () => {
+    const { root, digest } = await fixture()
+    const spec = await currentSpecDigest(root, 'auth')
+    if (spec === undefined) throw new Error('the spec digest is unavailable')
+    const worktree = await scopedCurrentWorktreeDigest(root, 'auth', spec, defaultGit)
+    expect(worktree).toBe(digest)
+    const wholeSpecDigest = reviewDigest({ scope: 'whole', specDigest: spec })
+    const localRecord = `${JSON.stringify({
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest,
+      verdict: 'PASS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'missing-test',
+          title: 'deferred observation',
+          evidence: 'local review record',
+          fix: 'schedule it',
+        },
+      ],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    })}\n`
+    await writeArtifact(
+      root,
+      '.dsh/workflows/records/task-review/auth/tasks/0123456789abcdef.json',
+      localRecord,
+    )
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/reviews/0123456789abcdef.json',
+      `${JSON.stringify({ verdict: 'PASS', findings: [] })}\n`,
+    )
+    expect(await currentSpecDigest(root, 'auth')).toBe(spec)
+    expect(reviewDigest({ scope: 'whole', specDigest: spec })).toBe(wholeSpecDigest)
+    expect(await scopedCurrentWorktreeDigest(root, 'auth', spec, defaultGit)).toBe(digest)
+    expect(
+      (
+        await verifyEvidence(integrationEvidence, {
+          workspace: root,
+          values,
+          runGit: defaultGit,
+        })
+      ).ok,
+    ).toBe(true)
+
+    await writeArtifact(root, 'openspec/changes/auth/issues.md', 'Deferred P1 observations\n')
+    const changedSpec = await currentSpecDigest(root, 'auth')
+    expect(changedSpec).not.toBe(spec)
+    expect(reviewDigest({ scope: 'whole', specDigest: changedSpec ?? '' })).not.toBe(
+      wholeSpecDigest,
+    )
+    expect(
+      (
+        await verifyEvidence(integrationEvidence, {
+          workspace: root,
+          values,
+          runGit: defaultGit,
+        })
+      ).ok,
+    ).toBe(false)
   })
 })

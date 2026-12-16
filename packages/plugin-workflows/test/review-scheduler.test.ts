@@ -1952,6 +1952,10 @@ describe('review scheduler retries and publication', () => {
     const step = run.steps.find((entry) => entry.id === 'review')
     expect(step?.state).toBe('blocked')
     expect(step?.reason).toContain(`task: "${TASK_ID}"`)
+    expect(step?.reason).toContain(
+      'fix reproduced P0 blockers and defer P1 observations in local review records',
+    )
+    expect(step?.reason).not.toContain('fix the findings')
     expect(step?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 1 })
     // Re-advancing the identical record keeps the reason and timestamp.
     const settled = await readSettledReviewRound({

@@ -26,6 +26,7 @@ import { isInside } from './fs-change.js'
 import { defaultGit, type GitRunner, repositoryRoot, worktreeDigest } from './git.js'
 import { reconcileConflictObligation } from './merge-authorization.js'
 import { localRecordError } from './projection.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { classifyFailure, type FailureClass } from './review-queue.js'
 import { reviewInputTree } from './review-snapshot.js'
 import { type StepSettlement, setRunStatus, settleStep, type WorkflowRun } from './runs.js'
@@ -184,6 +185,12 @@ export interface ReviewConfirmation {
   readonly status: 'closed' | 'open'
   /** Severity of the prior finding: an open P1 may stay open on a PASS. */
   readonly severity?: 'P0' | 'P1'
+}
+
+/** One prior finding's stable id and authoritative recorded severity. */
+export interface ReviewPriorFinding {
+  readonly id: string
+  readonly severity: 'P0' | 'P1'
 }
 
 export type ReviewVerdict = 'PASS' | 'FINDINGS' | 'ERROR'
@@ -742,7 +749,7 @@ function balancedObjectEnd(text: string, start: number): number {
 export function parseReviewVerdict(
   text: string,
   expectedDigest: string,
-  priorIds?: readonly string[],
+  prior?: readonly (string | ReviewPriorFinding)[],
 ): ParsedVerdict {
   const blocks: string[] = []
   // Every fenced block counts, whatever its language: one verdict, no extras.
@@ -812,7 +819,13 @@ export function parseReviewVerdict(
     })
   }
   let previous: ReviewConfirmation[] | undefined
-  if (priorIds !== undefined) {
+  if (prior !== undefined) {
+    const priorSeverities = new Map<string, 'P0' | 'P1' | undefined>()
+    for (const entry of prior) {
+      if (typeof entry === 'string') priorSeverities.set(entry, undefined)
+      else priorSeverities.set(entry.id, entry.severity)
+    }
+    const priorOrder = [...priorSeverities.keys()]
     const rawPrevious = value.previous
     if (!Array.isArray(rawPrevious)) {
       return {
@@ -821,7 +834,7 @@ export function parseReviewVerdict(
           'a focused re-review verdict needs a "previous" list with exactly one confirmation per prior finding id',
       }
     }
-    const known = new Set(priorIds)
+    const known = new Set(priorOrder)
     const open = new Set<string>()
     const seen = new Set<string>()
     previous = []
@@ -857,25 +870,14 @@ export function parseReviewVerdict(
         ...(raw.severity === undefined ? {} : { severity: raw.severity }),
       })
     }
-    const missing = priorIds.filter((id) => !seen.has(id))
+    const missing = priorOrder.filter((id) => !seen.has(id))
     if (missing.length > 0) {
       return {
         ok: false,
         error: `the verdict omits prior finding id(s) ${missing.join(', ')}; exactly one confirmation per prior id is required`,
       }
     }
-    // An open P1 does not block a PASS; an open P0 (or one without a declared
-    // severity) still does, so the review threshold and the validator agree.
     const confirmed = previous ?? []
-    const blockingOpen = [...open].filter(
-      (id) => (confirmed.find((entry) => entry.id === id)?.severity ?? 'P0') !== 'P1',
-    )
-    if (verdict === 'PASS' && blockingOpen.length > 0) {
-      return {
-        ok: false,
-        error: 'verdict PASS requires every open prior finding to be severity "P1"',
-      }
-    }
     const named = new Map<string, number>()
     for (const [index, raw] of rawFindings.entries()) {
       const position = `finding #${String(index + 1)}`
@@ -907,6 +909,45 @@ export function parseReviewVerdict(
             count === 0
               ? `the open prior finding "${id}" is not named by a finding; add previousId "${id}" to exactly one finding`
               : `the open prior finding "${id}" is named by ${String(count)} findings; exactly one finding may carry previousId "${id}"`,
+        }
+      }
+      const confirmation = confirmed.find((entry) => entry.id === id)
+      const finding = findings.find((entry) => entry.previousId === id)
+      const original = priorSeverities.get(id)
+      if (confirmation === undefined || finding === undefined) {
+        return { ok: false, error: `the open prior finding "${id}" has no linked confirmation` }
+      }
+      if (original !== undefined) {
+        if (confirmation.severity !== undefined && confirmation.severity !== original) {
+          return {
+            ok: false,
+            error: `prior finding "${id}" is recorded as ${original}, but its confirmation declares ${confirmation.severity}; preserve the recorded severity`,
+          }
+        }
+        if (finding.severity !== original) {
+          return {
+            ok: false,
+            error: `prior finding "${id}" is recorded as ${original}, but its linked finding declares ${finding.severity}; preserve the recorded severity`,
+          }
+        }
+      } else if (
+        confirmation.severity !== undefined &&
+        finding.severity !== confirmation.severity
+      ) {
+        return {
+          ok: false,
+          error: `the open prior finding "${id}" confirmation and linked finding disagree on severity`,
+        }
+      }
+      if (
+        verdict === 'PASS' &&
+        ((original ?? confirmation.severity ?? finding.severity) !== 'P1' ||
+          confirmation.severity !== 'P1' ||
+          finding.severity !== 'P1')
+      ) {
+        return {
+          ok: false,
+          error: 'verdict PASS requires every open prior finding to be severity "P1"',
         }
       }
     }
@@ -991,8 +1032,6 @@ export interface FocusedReviewContext {
   readonly changes?: ReviewChangeSet
   /** Why the diff is unavailable, named in the prompt. */
   readonly diffUnavailable?: string
-  /** A whole-scope integration round: its PASS contract is stricter than the shared one. */
-  readonly integration?: boolean
   /** The outstanding conflict resolution this round exists to review. */
   readonly conflict?: {
     readonly baseHead: string
@@ -1190,21 +1229,15 @@ export function renderReviewPrompt(input: ReviewPromptInput): string {
   }
   lines.push(
     '',
-    "- Severity rubric. P0 (blocks) only with a reproducible test or a probe on the shipped code showing: lost or corrupted persisted state (run, approval, record), a gate or security bypass, a reviewer activation that contradicts a stop recorded in this process, or a crash on the main path. Anything else is at most P1 (limited blast radius, no data loss, no gate bypass). A theoretical interleaving without a reproduction is hardening, not a finding: mention it in prose. After a unit's third round only a new P0 with a reproduction blocks. If every finding is P1, return PASS and record those findings: FINDINGS is reserved for a P0.",
+    '- Severity rubric. P0 (blocks) only with a reproducible test or a probe on the shipped code showing: lost or corrupted persisted state (run, approval, record), a gate or security bypass, a reviewer activation that contradicts a stop recorded in this process, or a crash on the main path. Anything else is at most P1 (limited blast radius, no data loss, no gate bypass). A theoretical interleaving without a reproduction is hardening, not a finding: mention it in prose. The working budget is one initial review plus one repair and re-review; after that only a new reproduced in-envelope P0 blocks, and remaining P1 observations are deferred. If every finding is P1, return PASS and record those findings: FINDINGS is reserved for a P0. Prefer removing an unnecessary path, state, or ambiguous input over adding another guard; keep optional simplification advice outside the verdict.',
     '',
     'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.',
   )
   if (input.focused !== undefined) {
     lines.push(
       '',
-      'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none), and repeat each `open` prior id by exactly one finding carrying `previousId` with that id. A `closed` prior id must not be named by a finding.',
+      'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Open confirmations carry the recorded severity, and each `open` prior id is repeated by exactly one finding carrying `previousId` with that id. Preserve the recorded prior severity in both the confirmation and the linked finding on PASS and FINDINGS. On PASS, every open confirmation and linked finding must be P1; an open prior P0 blocks. A `closed` prior id must not be named by a finding.',
     )
-    if (input.focused.integration === true) {
-      lines.push(
-        '',
-        'This focused integration round is stricter than the shared rubric: return `PASS` only when every prior id is `closed` and `findings` is empty, including P1 observations. When a prior finding is still open or any new P0/P1 exists, return `FINDINGS` naming each open prior id or new finding. A `PASS` that leaves a prior id open or carries any finding is invalid output and writes no `PASS`.',
-      )
-    }
   }
   return lines.join('\n')
 }
@@ -2080,7 +2113,7 @@ async function settleFromRecord(
   }
   const reason =
     record.verdict === 'FINDINGS'
-      ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; fix them and re-run the review`
+      ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-run the review`
       : !check.ok
         ? `the review record at ${recordPath} does not satisfy the step: ${check.failure.detail}`
         : `the verified evidence is not the record this review wrote at ${recordPath}; the step stays open`
@@ -2412,13 +2445,15 @@ export async function settleStoredReviewRound(input: {
   }
   // The remedy names the settled unit, so following it retries this section or
   // task instead of the first unapproved unit a bare change start would pick.
-  const remedy = `fix the findings so the reviewed digest moves, or ${reviewFreshRoundCommand({
+  const freshRound = reviewFreshRoundCommand({
     definition: input.definition,
     run: input.run,
     change: settled.record.change,
     ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
     ...(settled.record.taskId === undefined ? {} : { taskId: settled.record.taskId }),
-  })}`
+  })
+  const remedy = `fix the findings so the reviewed digest moves, or ${freshRound}`
+  const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
   if (settled.verdict === 'FINDINGS') {
     const classSummary = concentratedClassSuffix(settled.record.findings)
     // An unchanged record keeps its state, reason, and timestamp even when a
@@ -2430,7 +2465,7 @@ export async function settleStoredReviewRound(input: {
     return withFrozenReviewEvidence(
       settleStep(run, step.id, 'blocked', {
         at: input.now,
-        reason: `the review settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${classSummary}; ${remedy}`,
+        reason: `the review settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${classSummary}; ${findingsRemedy}`,
         evidence,
         settlement: signature,
       }),
@@ -2777,7 +2812,7 @@ async function changesSince(
 
 interface FocusedAttempt {
   readonly context: FocusedReviewContext
-  readonly ids: readonly string[]
+  readonly prior: readonly ReviewPriorFinding[]
 }
 
 /**
@@ -2835,11 +2870,10 @@ async function focusedAttempt(
       finding,
     }))
     return {
-      ids: previous.map((entry) => entry.id),
+      prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
       context: {
         previous,
         changes: built.changes,
-        integration: true,
         ...(requiredConflict === undefined
           ? {}
           : {
@@ -2878,7 +2912,7 @@ async function focusedAttempt(
   }))
   const built = await changesSince(input, prior.reviewedTree)
   return {
-    ids: previous.map((entry) => entry.id),
+    prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
     context: {
       previous,
       ...(built.changes === undefined ? {} : { changes: built.changes }),
@@ -2897,8 +2931,7 @@ async function prepareAttempt(
       record: ReviewRecordBase
       prompt: string
       preview: string
-      priorIds?: readonly string[]
-      focusedIntegration?: boolean
+      prior?: readonly ReviewPriorFinding[]
     }
   | { kind: 'failed'; outcome: ReviewAttemptOutcome }
 > {
@@ -2970,12 +3003,7 @@ async function prepareAttempt(
       record,
       prompt,
       preview,
-      ...(focused === undefined
-        ? {}
-        : {
-            priorIds: focused.ids,
-            focusedIntegration: focused.context.integration === true,
-          }),
+      ...(focused === undefined ? {} : { prior: focused.prior }),
     }
   } catch (error) {
     return {
@@ -3006,8 +3034,7 @@ async function executeAttempt(
   input: ReviewRunInput,
   record: ReviewRecordBase,
   prompt: string,
-  priorIds: readonly string[] | undefined,
-  focusedIntegration: boolean,
+  prior: readonly ReviewPriorFinding[] | undefined,
   controller: AbortController,
   stopped: Promise<never>,
 ): Promise<ReviewAttemptOutcome> {
@@ -3116,7 +3143,7 @@ async function executeAttempt(
       },
     })
   }
-  const parsed = parseReviewVerdict(child.text, record.digest, priorIds)
+  const parsed = parseReviewVerdict(child.text, record.digest, prior)
   if (!parsed.ok) {
     return withThread({
       record,
@@ -3127,26 +3154,6 @@ async function executeAttempt(
         transient: false,
       },
     })
-  }
-  // The shared parser permits a PASS with P1 observations and an open P1. A
-  // focused integration PASS must bind the new digest with every prior finding
-  // closed and zero findings; anything else is invalid output, never a PASS.
-  if (focusedIntegration && parsed.verdict === 'PASS') {
-    const open = (parsed.previous ?? []).filter((entry) => entry.status === 'open')
-    if (open.length > 0 || parsed.findings.length > 0) {
-      const named = open.map((entry) => entry.id)
-      return withThread({
-        record,
-        result: {
-          kind: 'failure',
-          error: `a focused integration PASS requires every prior finding closed and zero findings${
-            named.length === 0 ? '' : `; prior finding(s) ${named.join(', ')} stayed open`
-          }; return FINDINGS naming each open prior id or new finding, then re-run the review on the current digest`,
-          failureClass: 'invalid-output',
-          transient: false,
-        },
-      })
-    }
   }
   // A frozen snapshot is authoritative: a write during the run belongs to the
   // next round and makes the record stale, never discards this verdict. The
@@ -3240,8 +3247,7 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
     input,
     prepared.record,
     prepared.prompt,
-    prepared.priorIds,
-    prepared.focusedIntegration === true,
+    prepared.prior,
     controller,
     stopped,
   )

@@ -424,7 +424,10 @@ describe('review recovery classes', { timeout: 300_000 }, () => {
     expect(review?.settlement?.verdict).toBe('FINDINGS')
     expect(settled.reason).toContain(`section: "id:${sectionRecordId('1')}"`)
     expect(settled.reason).toContain('state-persistence (2)')
-    expect(settled.reason).toContain('fix the findings so the reviewed digest moves')
+    expect(settled.reason).toContain(
+      'fix reproduced P0 blockers and defer P1 observations in local review records',
+    )
+    expect(settled.reason).toContain('then re-review the repaired unit')
     // The run belongs to the crashed session; its owning-session close must
     // exercise the ordinary advance branch, not a foreign-session refusal.
     const ownerAgent = {

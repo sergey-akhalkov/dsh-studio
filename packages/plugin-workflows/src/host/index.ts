@@ -241,6 +241,7 @@ import {
   settleStoredReviewRound,
   TASK_ID_PATTERN,
 } from './review.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js'
 import {
   publishedReviewRunId,
@@ -1276,7 +1277,11 @@ function settledWholeScopeText(
   change: string,
   settled: SettledReviewRound,
 ): string {
-  const remedy = `fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
+  const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
+  const remedy =
+    settled.verdict === 'FINDINGS'
+      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+      : `fix the findings so the reviewed digest moves, or ${freshRound}`
   if (settled.verdict === 'FINDINGS') {
     return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
   }
@@ -1298,7 +1303,11 @@ function settledWholeScopeSuppression(
   // `digest: <hash>` keeps the journal's credential-shape scanner from reading
   // the verdict line as an HTTP Digest credential and redacting the whole row;
   // "digest <word>" would match it, so the remedy does not repeat that shape.
-  return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); fix the findings and re-review, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
+  const remedy =
+    settled.verdict === 'FINDINGS'
+      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+      : 'fix the findings and re-review'
+  return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
 }
 
 /**
@@ -3081,17 +3090,19 @@ export function apply(
             verdict === 'PASS'
               ? stored.reason
               : (() => {
-                  const remedy = `fix the findings so the reviewed digest moves, or ${reviewFreshRoundCommand(
-                    {
-                      definition,
-                      run,
-                      change,
-                      ...(typeof run.context.section === 'string' && run.context.section !== ''
-                        ? { section: run.context.section }
-                        : {}),
-                      ...(recordId === undefined ? {} : { taskId: recordId }),
-                    },
-                  )}`
+                  const freshRound = reviewFreshRoundCommand({
+                    definition,
+                    run,
+                    change,
+                    ...(typeof run.context.section === 'string' && run.context.section !== ''
+                      ? { section: run.context.section }
+                      : {}),
+                    ...(recordId === undefined ? {} : { taskId: recordId }),
+                  })
+                  const remedy =
+                    verdict === 'FINDINGS'
+                      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+                      : `fix the findings so the reviewed digest moves, or ${freshRound}`
                   const classSummary = concentratedClassSuffix(recordFindings)
                   const detail =
                     verdict === 'ERROR' && typeof record.error === 'string'
@@ -3205,7 +3216,7 @@ export function apply(
             ? (record.findings as Array<{ class?: unknown }>)
             : []
           const findings = recordFindings.length
-          const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
+          const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
           return setRunStatus(
             settleStep(run, reviewStep.id, 'blocked', {
               at: journal.time(),

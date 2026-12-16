@@ -15,6 +15,7 @@ import {
 import { readMergeState } from './merge-authorization.js'
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js'
 import { localRecordError, portableRecordError } from './projection.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { numberedTasks } from './tasks.js'
 
@@ -344,7 +345,9 @@ export async function evaluateIntegrationReadiness(
   if (firstSettled !== undefined) {
     return incomplete(
       `the current task review settled ${firstSettled.verdict} for change "${change}"`,
-      `fix the findings and run the task review again before integration review`,
+      firstSettled.verdict === 'FINDINGS'
+        ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
+        : `fix the findings and run the task review again before integration review`,
     )
   }
   const spec = await specPassDigest(workspace, change)

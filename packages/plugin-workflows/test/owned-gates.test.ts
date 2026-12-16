@@ -1655,6 +1655,7 @@ describe('the review unit steer', () => {
       'record .dsh/workflows/records/task-review/change-a/tasks/0123456789abcdef.json',
     )
     expect(text).toContain('start a fresh round')
+    expect(text).toContain('fix reproduced P0 blockers and defer P1 observations')
     expect(text.length).toBeLessThanOrEqual(900)
   })
 

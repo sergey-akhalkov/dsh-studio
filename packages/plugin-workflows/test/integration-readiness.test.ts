@@ -312,7 +312,13 @@ describe('integration readiness', () => {
       runGit: defaultGit,
       settled: [settledEntry()],
     })
-    expect(settled).toMatchObject({ ready: false, detail: expect.stringContaining('FINDINGS') })
+    expect(settled).toMatchObject({
+      ready: false,
+      detail: expect.stringContaining('FINDINGS'),
+      remedy: expect.stringContaining(
+        'fix reproduced P0 blockers and defer P1 observations in local review records',
+      ),
+    })
     // The same settlement for another change does not block this one.
     expect(
       await evaluateIntegrationReadiness({

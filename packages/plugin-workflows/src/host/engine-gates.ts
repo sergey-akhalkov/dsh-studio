@@ -36,6 +36,7 @@ import {
   taskReviewCoverage,
 } from './parity.js'
 import { concentratedClassText } from './review.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { reviewContextWithinBound } from './runs.js'
 import {
   checkedTaskIds,
@@ -519,12 +520,18 @@ export function reviewUnitText(
     (run) => run.change === change && coversUnit(run, unit),
   )
   const names = pending.map((run) => `"${run.id}"`).join(', ')
-  const action = (selector: string): string =>
-    settled !== undefined
-      ? `; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
-      : pending.length === 0
-        ? `; start it with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
-        : `; the live review run${pending.length === 1 ? '' : 's'} ${names} cover${pending.length === 1 ? 's' : ''} it, so continue ${pending.length === 1 ? 'that run' : 'those runs'} instead of a new start`
+  const action = (selector: string): string => {
+    if (settled !== undefined) {
+      const remedy =
+        settled.verdict === 'FINDINGS'
+          ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+          : 'fix the findings so the reviewed digest moves'
+      return `; ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
+    }
+    return pending.length === 0
+      ? `; start it with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
+      : `; the live review run${pending.length === 1 ? '' : 's'} ${names} cover${pending.length === 1 ? 's' : ''} it, so continue ${pending.length === 1 ? 'that run' : 'those runs'} instead of a new start`
+  }
   const section = unit.section
   const settledNote =
     settled === undefined

@@ -13,6 +13,7 @@ import {
   validateDefinition,
   withSource,
 } from '../src/host/definitions.ts'
+import { reviewUnits } from '../src/host/engine-gates.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import type { SubagentRunner, SubagentRunResult } from '../src/host/executors.ts'
 import { defaultGit, type GitRunner } from '../src/host/git.ts'
@@ -3041,7 +3042,7 @@ describe('integration review worktree binding', () => {
     expect(result.error).toContain('prior-finding inventory')
   })
 
-  it('rejects a focused PASS with an open prior P1 or any new finding', async () => {
+  it('accepts a focused PASS with an open prior P1 or a new P1 observation', async () => {
     const root = await workspace()
     roots.push(root)
     await writeIntegrationPrior(root, {
@@ -3064,19 +3065,14 @@ describe('integration review worktree binding', () => {
         },
       ],
     })
-    // The shared parser still permits a PASS with an open P1 observation; only
-    // the focused integration contract rejects it.
     expect(parseReviewVerdict(openText, digest, ['f1']).ok).toBe(true)
     const open = await integrationAttempt(root, focusedPrepared(), {
       text: openText,
       runGit: fakeGit().runGit,
     })
-    expect(open.outcome.result).toMatchObject({ kind: 'failure', failureClass: 'invalid-output' })
-    if (open.outcome.result.kind === 'failure') {
-      expect(open.outcome.result.error).toContain('focused integration PASS')
-    }
+    expect(open.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
 
-    // A clean baseline cannot carry a new P1 observation on a focused PASS either.
+    // A clean baseline may carry a new P1 observation on a focused PASS.
     const cleanRoot = await workspace()
     roots.push(cleanRoot)
     await writeIntegrationPrior(cleanRoot, { verdict: 'PASS' })
@@ -3099,7 +3095,94 @@ describe('integration review worktree binding', () => {
       text: newText,
       runGit: fakeGit().runGit,
     })
-    expect(fresh.outcome.result).toMatchObject({ kind: 'failure', failureClass: 'invalid-output' })
+    expect(fresh.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+  })
+
+  it('rejects a focused PASS with a new P0 or an attempted P0 severity downgrade', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, { verdict: 'PASS' })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const newP0 = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'PASS',
+        previous: [],
+        findings: [
+          testFinding({ severity: 'P0', title: 'New blocker', class: 'state-persistence' }),
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(newP0.outcome.result).toMatchObject({
+      kind: 'failure',
+      failureClass: 'invalid-output',
+    })
+
+    const downgradeRoot = await workspace()
+    roots.push(downgradeRoot)
+    await writeIntegrationPrior(downgradeRoot, {
+      verdict: 'FINDINGS',
+      findings: [testFinding({ severity: 'P0', title: 'Original blocker' })],
+    })
+    const downgrade = await integrationAttempt(downgradeRoot, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Relabelled blocker',
+            evidence: 'the finding is still open',
+            fix: 'preserve P0',
+            previousId: 'f1',
+          },
+          testFinding({ severity: 'P0', title: 'Another blocker', class: 'state-persistence' }),
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(downgrade.outcome.result).toMatchObject({
+      kind: 'failure',
+      failureClass: 'invalid-output',
+    })
+  })
+
+  it('accepts a focused PASS that closes a prior P0 and retains an open P1', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, {
+      verdict: 'FINDINGS',
+      findings: [
+        testFinding({ severity: 'P0', title: 'Closed blocker' }),
+        testFinding({ severity: 'P1', title: 'Remaining observation' }),
+      ],
+    })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const { outcome } = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'PASS',
+        previous: [
+          { id: 'f1', status: 'closed' },
+          { id: 'f2', status: 'open', severity: 'P1' },
+        ],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Remaining observation',
+            evidence: 'the observation still holds',
+            fix: 'defer it in the local review record',
+            previousId: 'f2',
+          },
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
   })
 
   it('settles FINDINGS when the prior P1 stays open', async () => {
@@ -3215,7 +3298,8 @@ describe('integration review worktree binding', () => {
     expect(prompt).toContain('## Previous findings')
     expect(prompt).toContain('(none)')
     expect(prompt).toContain(`The prior reviewed tree is \`${treeBefore}\``)
-    expect(prompt).toContain('This focused integration round is stricter')
+    expect(prompt).toContain('Preserve the recorded prior severity')
+    expect(prompt).not.toContain('This focused integration round is stricter')
     // An integration round publishes no portable task approval.
     await expect(readdir(join(root, 'openspec', 'changes', 'auth', 'reviews'))).rejects.toThrow()
 
@@ -3257,7 +3341,8 @@ describe('integration review worktree binding', () => {
     expect(prompt).toContain(conflict.branchHead)
     expect(prompt).toContain('## Changes since the last review')
     expect(prompt).toContain('Changed paths (0):')
-    expect(prompt).toContain('This focused integration round is stricter')
+    expect(prompt).toContain('Preserve the recorded prior severity')
+    expect(prompt).not.toContain('This focused integration round is stricter')
     expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
   })
 
@@ -4156,6 +4241,10 @@ describe('stored verdict settlement', () => {
     expect(stored).toMatchObject({ state: 'blocked', evidence: { path: taskRecordPath() } })
     expect(stored?.reason).toContain('FINDINGS')
     expect(stored?.reason).toContain('start a fresh round')
+    expect(stored?.reason).toContain(
+      'fix reproduced P0 blockers and defer P1 observations in local review records',
+    )
+    expect(stored?.reason).toContain('then re-review the repaired unit')
     expect(stored?.reason).toContain('concentrated classes: path-boundary (2)')
     expect(stored?.reason).toContain('design change')
     expect(stored?.reason).toContain('owner decision')
@@ -4625,15 +4714,22 @@ describe('thread evidence on publication failure', () => {
 
 describe('focused re-review threshold', () => {
   const digest = 'a'.repeat(64)
-  const verdict = (severity?: string): string =>
+  const verdict = (
+    verdictKind: 'PASS' | 'FINDINGS',
+    confirmationSeverity: string | undefined,
+    findingSeverity: string,
+    prior: unknown = confirmationSeverity === undefined
+      ? [{ id: 'f1', status: 'open' }]
+      : [{ id: 'f1', status: 'open', severity: confirmationSeverity }],
+  ): string =>
     '```json\n' +
     JSON.stringify({
       digest,
-      verdict: 'PASS',
+      verdict: verdictKind,
       findings: [
         {
           id: 'f2',
-          severity: 'P1',
+          severity: findingSeverity,
           class: 'api-contract',
           title: 'deferred observation',
           evidence: 'file:line',
@@ -4641,13 +4737,143 @@ describe('focused re-review threshold', () => {
           previousId: 'f1',
         },
       ],
-      previous: [{ id: 'f1', status: 'open', ...(severity === undefined ? {} : { severity }) }],
+      previous: prior,
     }) +
     '\n```'
 
   it('accepts PASS with an open P1 and refuses an open P0 or an unclassified prior finding', () => {
-    expect(parseReviewVerdict(verdict('P1'), digest, ['f1']).ok).toBe(true)
-    expect(parseReviewVerdict(verdict('P0'), digest, ['f1']).ok).toBe(false)
-    expect(parseReviewVerdict(verdict(), digest, ['f1']).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('PASS', 'P1', 'P1'), digest, ['f1']).ok).toBe(true)
+    expect(parseReviewVerdict(verdict('PASS', 'P0', 'P0'), digest, ['f1']).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('PASS', undefined, 'P1'), digest, ['f1']).ok).toBe(false)
+  })
+
+  it('preserves recorded prior severity on every FINDINGS and PASS transition', () => {
+    const priorP0 = [{ id: 'f1', severity: 'P0' }] as const
+    const priorP1 = [{ id: 'f1', severity: 'P1' }] as const
+    expect(parseReviewVerdict(verdict('FINDINGS', 'P0', 'P0'), digest, priorP0).ok).toBe(true)
+    expect(parseReviewVerdict(verdict('FINDINGS', undefined, 'P0'), digest, priorP0).ok).toBe(true)
+    expect(parseReviewVerdict(verdict('FINDINGS', 'P1', 'P1'), digest, priorP0).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('FINDINGS', 'P0', 'P1'), digest, priorP0).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('FINDINGS', undefined, 'P1'), digest, priorP0).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('PASS', 'P1', 'P1'), digest, priorP0).ok).toBe(false)
+    expect(parseReviewVerdict(verdict('PASS', 'P1', 'P1'), digest, priorP1).ok).toBe(true)
+    expect(parseReviewVerdict(verdict('PASS', undefined, 'P1'), digest, priorP1).ok).toBe(false)
+  })
+
+  it('does not depend on finding order or record ids for a prior P0', () => {
+    const prior = [
+      { id: 'f1', severity: 'P0' },
+      { id: 'f2', severity: 'P1' },
+    ] as const
+    const reordered = fenced({
+      digest,
+      verdict: 'FINDINGS',
+      previous: [
+        { id: 'f2', status: 'closed' },
+        { id: 'f1', status: 'open', severity: 'P0' },
+      ],
+      findings: [
+        testFinding({ severity: 'P1', title: 'New observation', class: 'docs-drift' }),
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Still blocking',
+          evidence: 'file:line',
+          fix: 'repair the state',
+          previousId: 'f1',
+        },
+      ],
+    })
+    expect(parseReviewVerdict(reordered, digest, prior).ok).toBe(true)
+    const downgraded = reordered.replace('"severity": "P0"', '"severity": "P1"')
+    expect(parseReviewVerdict(downgraded, digest, prior).ok).toBe(false)
+  })
+})
+
+describe('focused finding severity sequence', () => {
+  it('rejects an intermediate downgrade and keeps the checked task due', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const taskText = 'Do the thing'
+    const taskId = taskIdOf(taskText)
+    await writeFile(
+      join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n- [x] 1.1 ${taskText}\n`,
+      'utf8',
+    )
+    const definition = taskDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('test step missing')
+    const runRound = (tree: string, text: string) =>
+      runReviewStep({
+        run: createRun({
+          definition: definition.id,
+          trigger: 'turn.stopping',
+          session: 'session-1',
+          workspace: root,
+          context: { name: 'auth', taskId },
+          steps: ['review'],
+          now: 1_000,
+        }),
+        definition,
+        step,
+        reviewer: reviewer(),
+        runner: runnerFor(text),
+        context: { workspace: root, values: { name: 'auth', taskId } },
+        change: 'auth',
+        task: { id: taskId, number: '1.1', text: taskText },
+        prepared: { specDigest: DIGEST, tree },
+        timeoutMs: 5_000,
+        session: 'session-1',
+        now: 2_000,
+        runGit: fakeGit().runGit,
+        renderPrompt: renderReviewPrompt,
+      })
+    const firstdigest = reviewDigest({ scope: 'task', specDigest: DIGEST, tree: TREE_BEFORE })
+    const first = await runRound(
+      TREE_BEFORE,
+      fenced({
+        digest: firstdigest,
+        verdict: 'FINDINGS',
+        findings: [testFinding({ severity: 'P0', title: 'Original blocker' })],
+      }),
+    )
+    expect(first.record?.verdict).toBe('FINDINGS')
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
+
+    const secondDigest = reviewDigest({ scope: 'task', specDigest: DIGEST, tree: TREE_AFTER })
+    const second = await runRound(
+      TREE_AFTER,
+      fenced({
+        digest: secondDigest,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Downgraded blocker',
+            evidence: 'the original blocker is still open',
+            fix: 'preserve P0',
+            previousId: 'f1',
+          },
+          testFinding({ severity: 'P0', title: 'Second blocker', class: 'state-persistence' }),
+        ],
+      }),
+    )
+    expect(second.record?.verdict).toBe('ERROR')
+    expect(second.record?.failureClass).toBe('invalid-output')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
   })
 })
