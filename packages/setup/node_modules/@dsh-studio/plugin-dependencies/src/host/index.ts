@@ -30,6 +30,8 @@ export const name = '@dsh-studio/plugin-dependencies'
 export type { CheckOutcome, CheckRow, InventoryCheckOptions } from './check.js'
 /** The shared read-only check contract and its per-row outcome types. */
 export { checkInventory } from './check.js'
+/** The shared inventory structure validation and normalization. */
+export { readInventory } from './inventory.js'
 
 /** One target-checkout check over a parsed inventory document. */
 export interface CheckCheckoutInput {

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CODEX_FORK_FILES, updateCodexFork } from '../update-codex-fork.ts'
+import { CODEX_FORK_FILES, runCli, updateCodexFork } from '../update-codex-fork.ts'
 
 const roots: string[] = []
 
@@ -129,5 +129,10 @@ describe('update-codex-fork', () => {
     })
     expect(failed).toMatchObject({ ok: false, testExitCode: 1 })
     expect(await snapshot()).toEqual(before)
+  })
+
+  it('spawns the npm and pnpm CLI shims on every platform', () => {
+    expect(runCli('npm', ['--version'], { encoding: 'utf8' })).toMatch(/^\d+\.\d+\.\d+/u)
+    expect(runCli('pnpm', ['--version'], { encoding: 'utf8' })).toMatch(/^\d+\.\d+\.\d+/u)
   })
 })

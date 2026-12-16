@@ -57,6 +57,20 @@ export declare function dependencyProcedureRows(): readonly string[];
 /** The report file of one checkout. */
 export declare function dependencyReportFile(root: string): string;
 /**
+ * The monitor's merge gate: saved assessments must belong to this pull
+ * request, its source revision, its published head, and every applied and
+ * selected routine row. Missing, incomplete, or stale evidence blocks merge.
+ */
+export declare function dependencyMergeGate(root: string, pullRequest: {
+    readonly number: number;
+    readonly headRefOid: string;
+}): Promise<{
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
+/**
  * Build the `backlog_dependency` tool. Every action holds the dependency lease
  * and the one checkout lock; nothing runs at registration.
  */

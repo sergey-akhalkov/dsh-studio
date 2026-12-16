@@ -1,4 +1,5 @@
 import { readBacklogConfig } from './config.js';
+import { dependencyMergeGate } from './dependency.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, resolveChangeWorkspace, unarchiveChange, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
@@ -434,7 +435,20 @@ function decideEntry(entry, input) {
     }
     if (kind.kind === 'dependency') {
         // The dependency branch carries no plan, receipt, or archive: the owner's
-        // APPROVED review on the presented head plus green checks merge it directly.
+        // APPROVED review on the presented head plus green checks and current
+        // saved assessments merge it directly.
+        const assessments = entry.dependencyAssessment;
+        if (assessments === undefined || !assessments.ok) {
+            return {
+                ...base,
+                action: 'wait',
+                reasons: [
+                    assessments?.reason ??
+                        'no current dependency assessment evidence is bound to this pull request head; merge is blocked',
+                ],
+                ignored,
+            };
+        }
         return {
             ...base,
             action: 'merge',
@@ -874,6 +888,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
     let receipt = 'missing';
     let integration = false;
     let integrationStatus;
+    let dependencyAssessment;
     if (split !== undefined && split.kind !== 'dependency') {
         const receipts = deps.receipts();
         if (receipts !== undefined) {
@@ -908,6 +923,12 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
                 .catch(() => undefined);
         }
     }
+    else if (split?.kind === 'dependency') {
+        dependencyAssessment = await dependencyMergeGate(root, {
+            number: pullRequest.number,
+            headRefOid: pullRequest.headRefOid,
+        });
+    }
     return {
         pullRequest: {
             number: pullRequest.number,
@@ -927,6 +948,7 @@ async function readEntry(deps, root, repository, token, pullRequest, signal) {
         ...(monitor === undefined ? {} : { monitor }),
         receipt,
         integration,
+        ...(dependencyAssessment === undefined ? {} : { dependencyAssessment }),
         ...(integrationStatus === undefined ? {} : { integrationStatus }),
     };
 }

@@ -5,6 +5,22 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { valid } from 'semver'
 
+/** Run one CLI, routing Windows `.cmd` shims through `cmd.exe /c`. */
+export function runCli(
+  command: string,
+  args: readonly string[],
+  options: Parameters<typeof execFileSync>[2],
+): string {
+  if (process.platform !== 'win32') {
+    return execFileSync(command, [...args], options) as string
+  }
+  const line = `${command} ${args.map((arg) => `"${arg.replaceAll('"', '""')}"`).join(' ')}`
+  return execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', line], {
+    ...options,
+    windowsVerbatimArguments: true,
+  }) as string
+}
+
 /** Upstream files the fork patches; every one is three-way merged before any write. */
 export const CODEX_FORK_FILES = [
   'lib/index.js',
@@ -47,12 +63,13 @@ async function packUpstream(
   const directory = mkdtempSync(join(tmpdir(), 'codex-fork-'))
   try {
     const spec = `@deepseek-ai/dsh-subagent-codex@${version}`
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const tarball = execFileSync(npm, ['pack', spec, '--pack-destination', directory], {
-      encoding: 'utf8',
-      cwd: directory,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const tarball = String(
+      runCli('npm', ['pack', spec, '--pack-destination', directory], {
+        encoding: 'utf8',
+        cwd: directory,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    )
       .trim()
       .split(/\r?\n/u)
       .at(-1)
@@ -209,11 +226,10 @@ export async function updateCodexFork(input: UpdateCodexForkInput): Promise<Upda
 
 async function runForkTests(root: string): Promise<number> {
   try {
-    execFileSync(
-      process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
-      ['exec', 'vitest', 'run', 'packages/plugin-codex-subagent/test'],
-      { cwd: root, stdio: 'inherit' },
-    )
+    runCli('pnpm', ['exec', 'vitest', 'run', 'packages/plugin-codex-subagent/test'], {
+      cwd: root,
+      stdio: 'inherit',
+    })
     return 0
   } catch (error) {
     const status = (error as { status?: unknown }).status

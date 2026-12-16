@@ -64,6 +64,11 @@ export interface MonitorEntry {
     readonly monitor?: MonitorRecord;
     /** Whether the workflows receipt check accepts the change's receipt. */
     readonly receipt: 'match' | 'mismatch' | 'missing';
+    /** Whether the saved dependency assessments cover this pull request head and updates. */
+    readonly dependencyAssessment?: {
+        readonly ok: boolean;
+        readonly reason?: string;
+    };
     /** Whether the current integration review PASS exists for the change. */
     readonly integration: boolean;
     /** The shared readiness and merge-state decision when the workflows service exposes it. */

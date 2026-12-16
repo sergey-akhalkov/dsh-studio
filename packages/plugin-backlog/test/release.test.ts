@@ -67,6 +67,7 @@ interface Scenario {
   readonly headEqualsTag?: boolean
   readonly ancestor?: boolean
   readonly commits?: ReadonlyArray<{ sha: string; subject: string; body?: string }>
+  readonly revLists?: Readonly<Record<string, readonly string[]>>
   readonly archived?: readonly ArchivedFixture[]
   readonly files?: readonly string[]
   readonly releases?: readonly unknown[]
@@ -159,6 +160,10 @@ function scenarioFixture(input: Scenario): {
       )
     }
     if (sub === 'diff') return ok(input.files?.map((file) => `${file}\n`).join('') ?? '')
+    if (sub === 'rev-list') {
+      const commits = input.revLists?.[args[1] ?? ''] ?? []
+      return ok(commits.map((commit) => `${commit}\n`).join(''))
+    }
     return failed(`unexpected git ${sub ?? ''}`)
   })
   const gh = new Stub((command, args) => {
@@ -367,6 +372,94 @@ describe('release window planning', () => {
     expect(plan.decision).toBe('no_changes')
     expect(plan.commits).toEqual([])
     expect(plan.pullRequests).toEqual([])
+  })
+
+  it('excludes the branch commits of a real dependency merge commit and keeps mixed main/implementation changes', async () => {
+    const dependencyMerge = 'e6'.repeat(20)
+    const dependencyBranch = 'a7'.repeat(20)
+    const mainDirect = 'f7'.repeat(20)
+    const only = scenarioFixture({
+      commits: [
+        {
+          sha: dependencyMerge,
+          subject: 'Merge pull request #42 from automation/dependencies/2026-12-14',
+        },
+        { sha: dependencyBranch, subject: 'chore(deps): update plugin dependencies — 2026-12-14' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependencyMerge },
+          title: 'chore(deps): update plugin dependencies — 2026-12-14',
+          body: '',
+        },
+      ],
+      revLists: { [`${dependencyMerge}^2`]: [dependencyBranch] },
+    })
+    const onlyPlan = await planReleaseWindow({
+      root: ROOT,
+      git: only.git,
+      gh: only.gh,
+      runner: only.runner,
+      token: 'token',
+    })
+    expect(onlyPlan.decision).toBe('no_changes')
+    expect(onlyPlan.commits).toEqual([])
+
+    const automation = 'e5'.repeat(20)
+    const mixed = scenarioFixture({
+      commits: [
+        {
+          sha: dependencyMerge,
+          subject: 'Merge pull request #42 from automation/dependencies/2026-12-14',
+        },
+        { sha: dependencyBranch, subject: 'chore(deps): update plugin dependencies — 2026-12-14' },
+        { sha: mainDirect, subject: 'docs: describe the release' },
+        { sha: automation, subject: 'Implement alpha' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependencyMerge },
+          title: 'chore(deps): update plugin dependencies — 2026-12-14',
+          body: '',
+        },
+        {
+          number: 43,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: automation },
+          title: 'Implement alpha',
+          body: 'Refs #7\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a requirement\n' },
+        },
+      ],
+      revLists: { [`${dependencyMerge}^2`]: [dependencyBranch] },
+      files: ['packages/plugin-dependencies/dependencies.yml', 'pnpm-lock.yaml'],
+    })
+    const mixedPlan = await planReleaseWindow({
+      root: ROOT,
+      git: mixed.git,
+      gh: mixed.gh,
+      runner: mixed.runner,
+      token: 'token',
+    })
+    expect(mixedPlan.decision).toBe('planned')
+    expect(mixedPlan.commits.map((commit) => [commit.sha, commit.path])).toEqual([
+      [mainDirect, 'direct'],
+      [automation, 'automation'],
+    ])
+    expect(mixedPlan.pullRequests).toEqual([
+      { number: 43, title: 'Implement alpha', automation: true, change: 'alpha' },
+    ])
   })
 
   it('treats an empty capability template as maintenance', async () => {
