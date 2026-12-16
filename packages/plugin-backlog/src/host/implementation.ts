@@ -277,24 +277,26 @@ export function ownerApprovalOnHead(input: {
   }
   if (!COMMIT.test(presentation.headSha)) return undefined
   const presentedAt = reviewTime(presentation.presentedAt)
-  let accepted: OwnerReview | undefined
-  for (const review of input.reviews) {
-    if (isAppLogin(review.login, app)) continue
-    if (review.state !== 'APPROVED' || review.login !== owner) continue
-    if (review.commitId !== presentation.headSha) continue
-    if (reviewTime(review.submittedAt) < presentedAt) continue
-    // Recency comes from the submission time, never from the review id: the
-    // REST API numbers reviews while the GitHub CLI reports a string id, and a
-    // string comparison would silently pick the wrong approval.
-    if (
-      accepted === undefined ||
-      reviewTime(review.submittedAt) > reviewTime(accepted.submittedAt)
-    ) {
-      accepted = review
-    }
+  const authStates = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'])
+  const ownerReviews = input.reviews
+    .map((review, index) => ({ review, index, at: reviewTime(review.submittedAt) }))
+    .filter(({ review, at }) => at > 0 && review.login === owner && !isAppLogin(review.login, app))
+  const onHead = ownerReviews
+    .filter(
+      ({ review }) =>
+        review.commitId === presentation.headSha &&
+        authStates.has(review.state) &&
+        reviewTime(review.submittedAt) > presentedAt,
+    )
+    .sort((left, right) => left.at - right.at || left.index - right.index)
+  const latest = onHead[onHead.length - 1]
+  if (latest === undefined || latest.review.state !== 'APPROVED') return undefined
+  if (
+    ownerReviews.some(({ review, at }) => review.state === 'CHANGES_REQUESTED' && at >= latest.at)
+  ) {
+    return undefined
   }
-  if (accepted === undefined) return undefined
-  return accepted
+  return latest.review
 }
 
 /** One file of a change read from the target tree. */
@@ -2659,6 +2661,7 @@ async function confirmArchiveHead(
       readonly head: string
       readonly issued?: boolean
       readonly liveHead?: string
+      readonly digest?: string
     }
   | { readonly ok: false; readonly reason: string }
 > {
@@ -2761,6 +2764,15 @@ async function confirmArchiveHead(
       reason: `the owner has no standing APPROVED review on h1 ${input.h1}; a dismissed, moved, or superseded review archives nothing`,
     }
   }
+  if (
+    String(standing.id) !== String(approval.reviewId) ||
+    standing.commitId !== approval.commitSha
+  ) {
+    return {
+      ok: false,
+      reason: `the live owner approval does not match the recorded H1 review ${String(approval.reviewId)}; archive nothing`,
+    }
+  }
   // A changes-requested review after the approval supersedes it even when the
   // earlier APPROVED row is still listed; GitHub only rewrites a dismissed one.
   if (
@@ -2818,9 +2830,15 @@ async function confirmArchiveHead(
         runId: input.runId,
       },
     })
-    return { ok: true, head: input.h1, issued: true, liveHead: live.headRefOid }
+    return {
+      ok: true,
+      head: input.h1,
+      issued: true,
+      liveHead: live.headRefOid,
+      digest: issued.digest,
+    }
   }
-  return { ok: true, head: input.h1, liveHead: live.headRefOid }
+  return { ok: true, head: input.h1, liveHead: live.headRefOid, digest: receipt.digest }
 }
 
 /**
@@ -3200,13 +3218,15 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       ...publication,
     })
   }
-  const record: ArchiveRecord = {
+  const record = {
     change: input.change,
     pullRequest: input.pullRequest,
     h1: input.h1,
     h2,
     archivedAt: new Date(input.now ?? Date.now()).toISOString(),
-  }
+    verified: true,
+    ...(confirmed.digest === undefined ? {} : { planDigest: confirmed.digest }),
+  } as ArchiveRecord
   const previous = await readMonitorRecord(input.root, input.pullRequest)
   await writeMonitorRecord(input.root, input.pullRequest, {
     ...previous,
