@@ -19,6 +19,7 @@ import {
   type ClaimRecord,
   consumeReviewEvidence,
   type JournalEntry,
+  type JournalValue,
   listClaimRecords,
   listIssueBindings,
   type MonitorRecord,
@@ -1892,6 +1893,7 @@ async function confirmPublication(
     readonly number?: number
     readonly url?: string
     readonly issues?: readonly number[]
+    readonly meta?: Readonly<Record<string, JournalValue>>
   } & Publication,
 ): Promise<void> {
   await appendJournalEntry(root, {
@@ -1909,6 +1911,7 @@ async function confirmPublication(
       ...(input.number === undefined ? {} : { number: input.number }),
       ...(input.url === undefined ? {} : { url: input.url }),
       ...(input.issues === undefined ? {} : { issues: [...input.issues] }),
+      ...(input.meta ?? {}),
     },
   })
 }
@@ -4537,6 +4540,7 @@ export interface ReleasePlan {
   readonly action: 'none' | 'open' | 'update' | 'stop'
   readonly reason: string
   readonly merged: readonly number[]
+  readonly head?: string
   readonly bump?: ReleaseBump
   readonly version?: string
   readonly major?: string
@@ -4561,11 +4565,14 @@ export interface ReleaseInput {
  * release pull request is updated in place by the owner-controlled path.
  */
 export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
+  const identity = await readIdentity(input.root)
   const window = await planReleaseWindow({
     root: input.root,
     git: input.git,
     gh: input.gh,
     token: input.token,
+    appLogin: identity?.appLogin ?? '',
+    ...(identity?.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
     runner: input.runner ?? input.git,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
@@ -4573,13 +4580,14 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     .filter((pullRequest) => pullRequest.automation)
     .map((pullRequest) => pullRequest.number)
   if (window.decision === 'no_changes') {
-    return { action: 'none', reason: window.reason, merged: [] }
+    return { action: 'none', reason: window.reason, merged: [], head: window.head }
   }
   if (window.decision === 'blocked') {
     return {
       action: 'stop',
       reason: window.reason,
       merged,
+      head: window.head,
       ...(window.classification === 'breaking' && window.blockers.length > 0
         ? { major: window.blockers.join('; ') }
         : {}),
@@ -4589,6 +4597,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     action: window.competingReleasePullRequest === undefined ? 'open' : 'update',
     reason: window.reason,
     merged,
+    head: window.head,
     ...(window.bump === undefined ? {} : { bump: window.bump }),
     ...(window.version === undefined ? {} : { version: window.version }),
     ...(window.deferred ? { deferred: true } : {}),
@@ -4606,9 +4615,11 @@ export interface ReleasePullRequestInput extends ReleaseInput {
   readonly runId: string
   /** The live clock every pre-write lock check reads; never the pinned `now`. */
   readonly clock?: Clock
+  /** Fresh token provider; every external write asks it again. */
+  readonly tokenProvider?: () => Promise<string>
 }
 
-/** Open the one app-authored release pull request; the owner merges it. */
+/** Open or update the one app-authored release pull request; the owner merges it. */
 export async function openReleasePullRequest(
   input: ReleasePullRequestInput,
 ): Promise<{ readonly ok: boolean; readonly reason?: string; readonly number?: number }> {
@@ -4629,7 +4640,9 @@ export async function openReleasePullRequest(
       reason: 'the release pull request needs the run that holds the checkout lock',
     }
   }
-  const branch = `${RELEASE_PREFIX}${input.version}`
+  const currentToken = async (): Promise<string> =>
+    input.tokenProvider === undefined ? input.token : input.tokenProvider()
+  const signal = input.signal === undefined ? {} : { signal: input.signal }
   const releaseRefusal = (expected?: {
     readonly branch: string
     readonly revision: string
@@ -4644,57 +4657,201 @@ export async function openReleasePullRequest(
         ? {}
         : { expectedBranch: expected.branch, expectedRevision: expected.revision }),
       clock: input.clock,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...signal,
     })
   const refused = await releaseRefusal()
   if (refused !== undefined) return { ok: false, reason: refused }
-  // Recompute and write the shared version through the repository's own
-  // release preparation (which regenerates the setup bundle), then commit the
-  // prepared files on this release branch before publishing or updating the PR.
-  const prepared = await input.git.run(
-    process.execPath,
-    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version],
-    {
-      cwd: input.root,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    },
-  )
-  if (prepared.exitCode !== 0) {
+  const identity = await readIdentity(input.root)
+  const appLogin = identity?.appLogin.trim() ?? ''
+  if (identity === undefined || appLogin === '') {
     return {
       ok: false,
-      reason: `the release preparation failed: ${firstLine(prepared.stderr)}`,
+      reason:
+        'the app identity is not recorded in this checkout; the release pull request is not opened',
     }
   }
-  const preparedStatus = await input.git.run('git', ['status', '--porcelain'], {
+
+  // Classify and confirm the release decision before preparing the tree: a
+  // removed requirement stops before any version edit, and an owner release PR
+  // requires at least one confirmed app-authored implementation merge.
+  const plan = await planRelease({ ...input, token: await currentToken(), ...signal })
+  if (plan.action === 'none' || plan.action === 'stop') {
+    return {
+      ok: false,
+      reason: `the current release plan is "${plan.action}"${plan.reason === '' ? '' : ` (${plan.reason})`}; no release pull request was published`,
+    }
+  }
+  if (plan.merged.length === 0) {
+    return {
+      ok: false,
+      reason:
+        'no confirmed app-authored implementation merge exists after the last release; the owner release pull request is not opened',
+    }
+  }
+  if (plan.version !== input.version) {
+    return {
+      ok: false,
+      reason: `the current release plan version is ${plan.version ?? ''}, not the prepared ${input.version}; prepare the release again before publishing`,
+    }
+  }
+  const action = plan.action
+  const readerToken = await currentToken()
+  const repository = await input.gh.run('gh', ['repo', 'view', '--json', 'nameWithOwner'], {
     cwd: input.root,
+    env: appTokenEnv(readerToken),
+    ...signal,
   })
-  if (preparedStatus.stdout.trim() !== '') {
-    const staged = await input.git.run('git', ['add', '-A'], { cwd: input.root })
-    if (staged.exitCode !== 0) {
-      return {
-        ok: false,
-        reason: `the prepared release files could not be staged: ${firstLine(staged.stderr)}`,
-      }
+  const parsedRepository =
+    repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined
+  const repositoryName =
+    isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
+      ? parsedRepository.nameWithOwner
+      : ''
+  if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
+    return {
+      ok: false,
+      reason: 'the repository identity could not be read; no release pull request was published',
     }
-    const committed = await input.git.run('git', ['commit', '-m', `Release v${input.version}`], {
-      cwd: input.root,
-    })
-    if (committed.exitCode !== 0) {
-      return {
-        ok: false,
-        reason: `the prepared release files could not be committed: ${firstLine(committed.stderr)}`,
-      }
-    }
-    const afterPrepare = await releaseRefusal()
-    if (afterPrepare !== undefined) return { ok: false, reason: afterPrepare }
   }
-  // The release head the operation publishes is read once here and verified
-  // again before each external write, never re-read at the write itself.
-  const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root })
+  const repositoryOwner = repositoryName.split('/')[0] as string
+  const authoredByApp = (pr: Record<string, unknown>): boolean => {
+    if (!isRecord(pr.author) || typeof pr.author.login !== 'string') return false
+    if (!isAppLogin(pr.author.login, appLogin)) return false
+    if (
+      identity.appAccountId !== undefined &&
+      pr.author.id !== undefined &&
+      pr.author.id !== null &&
+      String(pr.author.id) !== String(identity.appAccountId)
+    ) {
+      return false
+    }
+    return true
+  }
+  const open = await input.gh.run(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--limit',
+      '100',
+      '--json',
+      'number,headRefName,baseRefName,author,state,url,headRepositoryOwner,headRefOid,title,body',
+    ],
+    { cwd: input.root, env: appTokenEnv(readerToken), ...signal },
+  )
+  if (open.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the open release pull request could not be listed: ${firstLine(open.stderr)}`,
+    }
+  }
+  const openList = parseJson(open.stdout, 'gh pr list')
+  if (!Array.isArray(openList)) {
+    return { ok: false, reason: 'the open release pull request list is unreadable' }
+  }
+  const releasePullRequests = openList.filter(
+    (entry): entry is Record<string, unknown> =>
+      isRecord(entry) &&
+      typeof entry.headRefName === 'string' &&
+      entry.headRefName.startsWith(RELEASE_PREFIX),
+  )
+  const checkReleasePr = (
+    pr: Record<string, unknown>,
+    options: {
+      readonly number?: number
+      readonly branch?: string
+      readonly head?: string
+      readonly title?: string
+      readonly body?: string
+    },
+  ): string | undefined => {
+    if (typeof pr.number !== 'number' || pr.number <= 0)
+      return 'the pull request number is unreadable'
+    if (options.number !== undefined && pr.number !== options.number)
+      return 'the pull request number differs'
+    if (pr.state !== 'OPEN') return 'the pull request is not open'
+    if (pr.baseRefName !== TARGET_BRANCH)
+      return `the pull request base is ${String(pr.baseRefName ?? '')}, not ${TARGET_BRANCH}`
+    if (typeof pr.headRefName !== 'string' || !pr.headRefName.startsWith(RELEASE_PREFIX))
+      return 'the pull request head is not a release branch'
+    if (options.branch !== undefined && pr.headRefName !== options.branch)
+      return 'the pull request head branch differs'
+    const owner = isRecord(pr.headRepositoryOwner) ? pr.headRepositoryOwner.login : undefined
+    if (typeof owner !== 'string' || owner.toLowerCase() !== repositoryOwner.toLowerCase())
+      return 'the pull request comes from another repository'
+    if (!authoredByApp(pr)) return 'the pull request is not authored by the app'
+    if (options.head !== undefined && pr.headRefOid !== options.head)
+      return `the pull request head is ${String(pr.headRefOid ?? '')}, not ${options.head}`
+    if (options.title !== undefined && pr.title !== options.title)
+      return 'the pull request title differs'
+    if (options.body !== undefined && pr.body !== options.body)
+      return 'the pull request body differs'
+    return undefined
+  }
+  let existing: Record<string, unknown> | undefined
+  if (action === 'update') {
+    const wanted = plan.competingReleasePullRequest
+    existing = releasePullRequests.find((entry) => wanted === undefined || entry.number === wanted)
+    if (existing === undefined) {
+      return {
+        ok: false,
+        reason: 'the release plan expects an open release pull request, but none was found',
+      }
+    }
+    const invalid = checkReleasePr(existing, {})
+    if (invalid !== undefined) {
+      return {
+        ok: false,
+        reason: `release pull request #${String(existing.number)} ${invalid} and is left untouched`,
+      }
+    }
+  } else if (releasePullRequests.length > 0) {
+    return { ok: false, reason: 'a release pull request is already open; one release per batch' }
+  }
+  const branch =
+    action === 'update' && existing !== undefined
+      ? (existing.headRefName as string)
+      : `${RELEASE_PREFIX}${input.version}`
+  if (action === 'update' && branch !== `${RELEASE_PREFIX}${input.version}`) {
+    return {
+      ok: false,
+      reason: `release pull request #${String(existing?.number)} is on ${branch}, not ${RELEASE_PREFIX}${input.version}`,
+    }
+  }
+  const currentBranch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: input.root,
+    ...signal,
+  })
+  if (currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== branch) {
+    return {
+      ok: false,
+      reason: `the checkout is on "${currentBranch.stdout.trim()}", not the release branch ${branch}; nothing was prepared`,
+    }
+  }
+  const headRead = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: input.root, ...signal })
   if (headRead.exitCode !== 0) return { ok: false, reason: firstLine(headRead.stderr) }
-  const baseHead = headRead.stdout.trim()
-  if (!COMMIT.test(baseHead)) {
+  const initialHead = headRead.stdout.trim()
+  if (!COMMIT.test(initialHead)) {
     return { ok: false, reason: 'the release branch carries no commit to publish' }
+  }
+  const initialStatus = await input.git.run('git', ['status', '--porcelain'], {
+    cwd: input.root,
+    ...signal,
+  })
+  if (initialStatus.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the release branch status could not be read: ${firstLine(initialStatus.stderr)}; nothing was prepared`,
+    }
+  }
+  if (initialStatus.stdout.trim() !== '') {
+    return {
+      ok: false,
+      reason:
+        'the release branch has uncommitted files; commit them before preparing the release pull request',
+    }
   }
   const slot = `release-pr/${input.version}`
   const destination = `pr/release/${input.version}`
@@ -4702,95 +4859,189 @@ export async function openReleasePullRequest(
     runId,
     slot,
     destination,
-    revision: baseHead,
+    revision: initialHead,
     branch,
   })
   if (confirmed !== undefined) {
-    // A confirmed tuple never sends the external action again.
     const number = confirmed.data?.['number']
-    if (typeof number !== 'number') {
-      return {
-        ok: false,
-        reason: `the confirmed publication of "${destination}" at ${baseHead} carries no pull request number; inspect the journal`,
-      }
+    const recordedMerged = Array.isArray(confirmed.data?.['merged'])
+      ? confirmed.data['merged'].filter((entry): entry is number => typeof entry === 'number')
+      : []
+    const recordedHead = typeof confirmed.data?.['head'] === 'string' ? confirmed.data['head'] : ''
+    const sameMerges =
+      recordedMerged.length === plan.merged.length &&
+      recordedMerged.every((entry, index) => entry === plan.merged[index])
+    if (typeof number === 'number' && recordedHead === (plan.head ?? '') && sameMerges) {
+      return { ok: true, number }
     }
-    return { ok: true, number }
   }
-  // Publish only a decision that is still current: a merge landing after the
-  // caller's plan can turn open into stop (a removed requirement) or none.
-  const plan = await planRelease(input)
-  if (plan.action === 'update') {
-    if (plan.version !== input.version) {
+  const beforePrepare = await releaseRefusal({ branch, revision: initialHead })
+  if (beforePrepare !== undefined) return { ok: false, reason: beforePrepare }
+  // Recompute and write the shared version through the repository's own
+  // release preparation, then commit only its prepared files on this branch.
+  const prepared = await input.git.run(
+    process.execPath,
+    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version],
+    { cwd: input.root, ...signal },
+  )
+  if (prepared.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the release preparation failed: ${firstLine(prepared.stderr)}`,
+    }
+  }
+  const statusAfter = await input.git.run('git', ['status', '--porcelain'], {
+    cwd: input.root,
+    ...signal,
+  })
+  if (statusAfter.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the prepared release status could not be read: ${firstLine(statusAfter.stderr)}; nothing was committed`,
+    }
+  }
+  const changedPaths = statusPaths(statusAfter.stdout)
+  const allowedPrepared = (path: string): boolean =>
+    path === 'package.json' ||
+    path === 'pnpm-lock.yaml' ||
+    path === 'packages/setup/package.json' ||
+    path === 'packages/setup/cordis.patch.yml' ||
+    /^packages\/[^/]+\/package\.json$/u.test(path) ||
+    /^packages\/[^/]+\/cordis\.patch\.yml$/u.test(path) ||
+    path.startsWith('packages/setup/node_modules/')
+  const unexpected = changedPaths.find((path) => !allowedPrepared(path))
+  if (unexpected !== undefined) {
+    return {
+      ok: false,
+      reason: `the release preparation changed unrelated path ${unexpected}; nothing was committed`,
+    }
+  }
+  const validationInvocation = commandInvocation('pnpm', ['validate'])
+  const validated = await input.git.run(validationInvocation.command, validationInvocation.args, {
+    cwd: input.root,
+    ...signal,
+  })
+  if (validated.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the prepared release tree did not pass validation: ${firstLine(validated.stdout || validated.stderr)}; nothing was committed`,
+    }
+  }
+  const beforeStage = await releaseRefusal({ branch, revision: initialHead })
+  if (beforeStage !== undefined) return { ok: false, reason: beforeStage }
+  if (changedPaths.length > 0) {
+    const staged = await input.git.run('git', ['add', '--', ...changedPaths], {
+      cwd: input.root,
+      ...signal,
+    })
+    if (staged.exitCode !== 0) {
       return {
         ok: false,
-        reason: `the recomputed release version is ${plan.version ?? ''}, not the prepared ${input.version}; prepare the release again before updating the open pull request`,
+        reason: `the prepared release files could not be staged: ${firstLine(staged.stderr)}`,
       }
     }
-    const open = await input.gh.run(
-      'gh',
-      ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,author'],
-      { cwd: input.root, env: appTokenEnv(input.token) },
-    )
-    if (open.exitCode !== 0) {
+    const beforeCommit = await releaseRefusal({ branch, revision: initialHead })
+    if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
+    const committed = await input.git.run('git', ['commit', '-m', `Release v${input.version}`], {
+      cwd: input.root,
+      ...signal,
+    })
+    if (committed.exitCode !== 0) {
       return {
         ok: false,
-        reason: `the open release pull request could not be listed: ${firstLine(open.stderr)}`,
+        reason: `the prepared release files could not be committed: ${firstLine(committed.stderr)}`,
       }
     }
-    const openList = parseJson(open.stdout, 'gh pr list')
-    const existing = Array.isArray(openList)
-      ? openList.find(
-          (entry) =>
-            isRecord(entry) &&
-            typeof entry.number === 'number' &&
-            typeof entry.headRefName === 'string' &&
-            entry.headRefName.startsWith(RELEASE_PREFIX),
-        )
-      : undefined
-    if (
-      !isRecord(existing) ||
-      typeof existing.number !== 'number' ||
-      typeof existing.headRefName !== 'string'
-    ) {
+  }
+  const preparedHeadRead = await input.git.run('git', ['rev-parse', 'HEAD'], {
+    cwd: input.root,
+    ...signal,
+  })
+  const preparedHead = preparedHeadRead.stdout.trim()
+  if (preparedHeadRead.exitCode !== 0 || !COMMIT.test(preparedHead)) {
+    return { ok: false, reason: 'the prepared release branch carries no commit to publish' }
+  }
+  for (const manifest of ['package.json', 'packages/setup/package.json']) {
+    const shown = await input.git.run('git', ['show', `${preparedHead}:${manifest}`], {
+      cwd: input.root,
+      ...signal,
+    })
+    if (shown.exitCode !== 0) {
       return {
         ok: false,
-        reason: 'the release plan expects an open release pull request, but none was found',
+        reason: `the prepared release commit manifest ${manifest} could not be read: ${firstLine(shown.stderr)}; nothing was published`,
       }
     }
-    const identity = await readIdentity(input.root)
-    const author =
-      isRecord(existing.author) && typeof existing.author.login === 'string'
-        ? existing.author.login
-        : ''
-    if (author !== '' && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+    let version: unknown
+    try {
+      const parsed = JSON.parse(shown.stdout) as unknown
+      version = isRecord(parsed) ? parsed.version : undefined
+    } catch {
+      version = undefined
+    }
+    if (version !== input.version) {
       return {
         ok: false,
-        reason: `release pull request #${String(existing.number)} belongs to another author and is left untouched`,
+        reason: `the prepared release commit carries version ${String(version ?? 'none')} in ${manifest}, not ${input.version}; nothing was published`,
       }
     }
-    const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
-    if (status.stdout.trim() !== '') {
+  }
+  const finalStatus = await input.git.run('git', ['status', '--porcelain'], {
+    cwd: input.root,
+    ...signal,
+  })
+  if (finalStatus.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the release status could not be read: ${firstLine(finalStatus.stderr)}`,
+    }
+  }
+  if (finalStatus.stdout.trim() !== '') {
+    return {
+      ok: false,
+      reason: 'the release branch has uncommitted files after preparation; nothing was published',
+    }
+  }
+  const beforePublish = await releaseRefusal({ branch, revision: preparedHead })
+  if (beforePublish !== undefined) return { ok: false, reason: beforePublish }
+  // A target change during preparation invalidates the planned version and merge set.
+  const freshPlan = await planRelease({ ...input, token: await currentToken(), ...signal })
+  const sameMerges =
+    freshPlan.merged.length === plan.merged.length &&
+    freshPlan.merged.every((entry, index) => entry === plan.merged[index])
+  if (
+    freshPlan.action !== action ||
+    freshPlan.version !== input.version ||
+    freshPlan.head !== plan.head ||
+    freshPlan.merged.length === 0 ||
+    !sameMerges
+  ) {
+    return {
+      ok: false,
+      reason: `the release plan changed while preparing the release (${freshPlan.action}: ${freshPlan.reason}); nothing was published`,
+    }
+  }
+  if (action === 'update' && existing !== undefined) {
+    const number = existing.number as number
+    if (freshPlan.competingReleasePullRequest !== number) {
       return {
         ok: false,
-        reason:
-          'the release branch has uncommitted files; commit them before updating the open release pull request',
+        reason: `the competing release pull request changed to #${String(freshPlan.competingReleasePullRequest)}; the older pull request is not edited`,
       }
     }
-    const branch = existing.headRefName
     const publication = {
-      slot: `release-update/${String(existing.number)}/${input.version}`,
+      slot: `release-update/${String(number)}/${input.version}`,
       destination: `branch/release-update/${input.version}`,
-      revision: baseHead,
+      revision: preparedHead,
       branch,
     } as const
-    const beforePush = await releaseRefusal({ branch, revision: baseHead })
-    if (beforePush !== undefined) return { ok: false, reason: beforePush }
     const claim = await beginPublication(input.root, { runId, ...publication })
     if (claim.state === 'attempted') {
+      const token = await currentToken()
       const pushed = await input.git.run(
         'git',
         ['push', await appPushUrl(input), `HEAD:refs/heads/${branch}`],
-        { cwd: input.root, env: pushEnvironment(input.token) },
+        { cwd: input.root, env: pushEnvironment(token), ...signal },
       )
       if (pushed.exitCode !== 0) {
         return {
@@ -4798,16 +5049,29 @@ export async function openReleasePullRequest(
           reason: `the updated release branch could not be pushed: ${firstLine(pushed.stderr)}`,
         }
       }
-      await confirmPublication(input.root, { runId, attempt: claim.attempt, ...publication })
+    }
+    const observed = await remoteBranchHead({
+      root: input.root,
+      workspace: input.root,
+      git: input.git,
+      token: await currentToken(),
+      branch,
+      ...signal,
+    })
+    if (observed !== preparedHead) {
+      return {
+        ok: false,
+        reason: `the remote release branch ${branch} is ${observed ?? 'unreadable'}, not ${preparedHead}; the pull request was not updated`,
+      }
     }
     const title = `Release v${input.version}`
     const body = `${input.body.trim()}\n`
-    const beforeEdit = await releaseRefusal({ branch, revision: baseHead })
+    const beforeEdit = await releaseRefusal({ branch, revision: preparedHead })
     if (beforeEdit !== undefined) return { ok: false, reason: beforeEdit }
     const edited = await input.gh.run(
       'gh',
-      ['pr', 'edit', String(existing.number), '--title', title, '--body', body],
-      { cwd: input.root, env: appTokenEnv(input.token) },
+      ['pr', 'edit', String(number), '--title', title, '--body', body],
+      { cwd: input.root, env: appTokenEnv(await currentToken()), ...signal },
     )
     if (edited.exitCode !== 0) {
       return {
@@ -4817,70 +5081,59 @@ export async function openReleasePullRequest(
     }
     const verified = await input.gh.run(
       'gh',
-      ['pr', 'view', String(existing.number), '--json', 'number,title,body,state'],
-      { cwd: input.root, env: appTokenEnv(input.token) },
+      [
+        'pr',
+        'view',
+        String(number),
+        '--json',
+        'number,title,body,state,headRefName,baseRefName,author,headRepositoryOwner,headRefOid,url',
+      ],
+      { cwd: input.root, env: appTokenEnv(await currentToken()), ...signal },
     )
     const viewed = verified.exitCode === 0 ? parseJson(verified.stdout, 'gh pr view') : undefined
-    if (
-      !isRecord(viewed) ||
-      viewed.number !== existing.number ||
-      viewed.title !== title ||
-      viewed.body !== body ||
-      viewed.state !== 'OPEN'
-    ) {
+    const invalid = isRecord(viewed)
+      ? checkReleasePr(viewed, {
+          number,
+          branch,
+          head: preparedHead,
+          title,
+          body,
+        })
+      : 'the pull request could not be read back'
+    if (invalid !== undefined) {
       return {
         ok: false,
-        reason: `the updated release pull request #${String(existing.number)} could not be read back as current`,
+        reason: `the updated release pull request #${String(number)} could not be verified: ${invalid}`,
       }
     }
-    return { ok: true, number: existing.number }
-  }
-  if (plan.action !== 'open' || plan.version !== input.version) {
-    return {
-      ok: false,
-      reason:
-        plan.action === 'open'
-          ? `the current release plan is "${plan.action}" ${plan.version ?? ''}; the prepared version is ${input.version}, so nothing was published`
-          : `the current release plan is "${plan.action}"${plan.reason === '' ? '' : ` (${plan.reason})`}; no release pull request was published`,
+    if (claim.state === 'attempted') {
+      await confirmPublication(input.root, {
+        runId,
+        attempt: claim.attempt,
+        ...publication,
+        meta: {
+          merged: [...plan.merged],
+          head: plan.head ?? '',
+          number,
+          ...(isRecord(viewed) && typeof viewed.url === 'string' ? { url: viewed.url } : {}),
+        },
+      })
     }
+    return { ok: true, number }
   }
-  const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
-  if (status.stdout.trim() !== '') {
-    return { ok: false, reason: 'the release branch has uncommitted files; commit them first' }
-  }
-  const open = await input.gh.run(
-    'gh',
-    ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'],
-    { cwd: input.root, env: appTokenEnv(input.token) },
-  )
-  const openList = parseJson(open.stdout, 'gh pr list')
-  if (
-    Array.isArray(openList) &&
-    openList.some(
-      (entry) =>
-        isRecord(entry) &&
-        typeof entry.headRefName === 'string' &&
-        entry.headRefName.startsWith(RELEASE_PREFIX),
-    )
-  ) {
-    return { ok: false, reason: 'a release pull request is already open; one release per batch' }
-  }
-  // The release branch push is one publication of the head read above: the
-  // intent is journaled before it, and a confirmed tuple is never pushed again.
   const publication = {
     slot: `release/${input.version}`,
     destination: `branch/release/${input.version}`,
-    revision: baseHead,
+    revision: preparedHead,
     branch,
   } as const
-  const beforePush = await releaseRefusal({ branch, revision: baseHead })
-  if (beforePush !== undefined) return { ok: false, reason: beforePush }
   const pushedClaim = await beginPublication(input.root, { runId, ...publication })
   if (pushedClaim.state === 'attempted') {
+    const token = await currentToken()
     const pushed = await input.git.run(
       'git',
       ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`],
-      { cwd: input.root, env: pushEnvironment(input.token) },
+      { cwd: input.root, env: pushEnvironment(token), ...signal },
     )
     if (pushed.exitCode !== 0) {
       return {
@@ -4888,31 +5141,43 @@ export async function openReleasePullRequest(
         reason: `the release branch could not be pushed: ${firstLine(pushed.stderr)}`,
       }
     }
+  }
+  const observed = await remoteBranchHead({
+    root: input.root,
+    workspace: input.root,
+    git: input.git,
+    token: await currentToken(),
+    branch,
+    ...signal,
+  })
+  if (observed !== preparedHead) {
+    return {
+      ok: false,
+      reason: `the remote release branch ${branch} is ${observed ?? 'unreadable'}, not ${preparedHead}; the release pull request was not created`,
+    }
+  }
+  if (pushedClaim.state === 'attempted') {
     await confirmPublication(input.root, {
       runId,
       attempt: pushedClaim.attempt,
       ...publication,
+      meta: { merged: [...plan.merged], head: plan.head ?? '' },
     })
   }
   const title = `Release v${input.version}`
-  const beforeCreate = await releaseRefusal({ branch, revision: baseHead })
+  const body = `${input.body.trim()}\n`
+  const beforeCreate = await releaseRefusal({ branch, revision: preparedHead })
   if (beforeCreate !== undefined) return { ok: false, reason: beforeCreate }
   const prClaim = await beginPublication(input.root, {
     runId,
     slot,
     destination,
-    revision: baseHead,
+    revision: preparedHead,
     branch,
   })
   if (prClaim.state === 'confirmed') {
     const recorded = prClaim.entry.data?.['number']
-    if (typeof recorded !== 'number') {
-      return {
-        ok: false,
-        reason: `the confirmed publication of "${destination}" at ${baseHead} carries no pull request number; inspect the journal`,
-      }
-    }
-    return { ok: true, number: recorded }
+    if (typeof recorded === 'number') return { ok: true, number: recorded }
   }
   const created = await input.gh.run(
     'gh',
@@ -4926,11 +5191,11 @@ export async function openReleasePullRequest(
       '--title',
       title,
       '--body',
-      `${input.body.trim()}\n`,
+      body,
       '--label',
       input.config.labels.automation,
     ],
-    { cwd: input.root, env: appTokenEnv(input.token) },
+    { cwd: input.root, env: appTokenEnv(await currentToken()), ...signal },
   )
   if (created.exitCode !== 0) {
     return {
@@ -4939,15 +5204,47 @@ export async function openReleasePullRequest(
     }
   }
   const number = pullRequestNumber(created.stdout)
-  await confirmPublication(input.root, {
-    runId,
-    attempt: prClaim.attempt,
-    slot,
-    destination,
-    revision: baseHead,
-    branch,
-    number,
-  })
+  const verification = await input.gh.run(
+    'gh',
+    [
+      'pr',
+      'view',
+      String(number),
+      '--json',
+      'number,title,body,state,headRefName,baseRefName,author,headRepositoryOwner,headRefOid,url',
+    ],
+    { cwd: input.root, env: appTokenEnv(await currentToken()), ...signal },
+  )
+  const viewed =
+    verification.exitCode === 0 ? parseJson(verification.stdout, 'gh pr view') : undefined
+  const invalid = isRecord(viewed)
+    ? checkReleasePr(viewed, {
+        number,
+        branch,
+        head: preparedHead,
+        title,
+        body,
+      })
+    : 'the pull request could not be read back'
+  if (invalid !== undefined) {
+    return {
+      ok: false,
+      reason: `the created release pull request #${String(number)} could not be verified: ${invalid}`,
+    }
+  }
+  if (prClaim.state === 'attempted') {
+    await confirmPublication(input.root, {
+      runId,
+      attempt: prClaim.attempt,
+      slot,
+      destination,
+      revision: preparedHead,
+      branch,
+      number,
+      ...(isRecord(viewed) && typeof viewed.url === 'string' ? { url: viewed.url } : {}),
+      meta: { merged: [...plan.merged], head: plan.head ?? '' },
+    })
+  }
   return { ok: true, number }
 }
 
@@ -5269,6 +5566,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           git: deps.git,
           gh: deps.gh,
           token: await token(),
+          tokenProvider: token,
           runId,
           ...(deps.now === undefined ? {} : { now: deps.now() }),
           ...(deps.now === undefined ? {} : { clock: deps.now }),

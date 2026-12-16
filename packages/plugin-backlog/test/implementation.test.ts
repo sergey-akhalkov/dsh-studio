@@ -3954,14 +3954,24 @@ function releaseSharedStub(input: {
   readonly releases?: readonly unknown[]
   readonly labels?: readonly unknown[]
   readonly prepareResult?: CommandResult
+  readonly preparedStatus?: CommandResult
+  readonly preparedSetupVersion?: string
+  readonly validationResult?: CommandResult
 }): Stub {
   const base = 'b0'.repeat(20)
   const head = input.head ?? SHA
+  const committedHead = 'c3'.repeat(20)
   const baseVersion = input.baseVersion ?? '1.2.3'
   const headVersion = input.headVersion ?? '1.2.3'
   const archived = input.archived ?? []
   let prepared = false
   let dirty = false
+  let preparedVersion: string | undefined
+  let currentHead = head
+  let viewNumber = 45
+  let viewTitle = 'Release v1.2.4'
+  let viewBody = 'Release batch\n'
+  let viewBranch = 'automation/release/1.2.4'
   const changeName = (directory: string): string =>
     (directory.split('/').pop() ?? directory).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
   const fixesOf = (proposal: string): number[] => {
@@ -4004,25 +4014,49 @@ function releaseSharedStub(input: {
       if (args[0]?.replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) {
         prepared = true
         dirty = true
+        const versionIndex = args.indexOf('--version')
+        preparedVersion = versionIndex >= 0 ? args[versionIndex + 1] : undefined
         return input.prepareResult ?? ok()
       }
       return ok()
+    }
+    if (
+      command === 'pnpm' ||
+      command === 'pnpm.cmd' ||
+      (/cmd(?:\.exe)?$/iu.test(command) && args.join(' ').includes('validate'))
+    ) {
+      return input.validationResult ?? ok()
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       if (args.includes('merged')) return ok(JSON.stringify(input.merged ?? []))
       return ok(JSON.stringify(input.open ?? []))
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      viewNumber = 88
+      viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+      viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+      viewBranch = args[args.indexOf('--head') + 1] ?? viewBranch
       return ok('https://github.com/owner/repo/pull/88\n')
     }
-    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') return ok()
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') {
+      viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+      viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+      return ok()
+    }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      viewNumber = Number(args[2]) || viewNumber
       return ok(
         JSON.stringify({
-          number: 45,
-          title: 'Release v1.2.4',
-          body: 'Release batch\n',
+          number: viewNumber,
+          title: viewTitle,
+          body: viewBody,
           state: 'OPEN',
+          headRefName: viewBranch,
+          baseRefName: 'main',
+          author: { login: 'app/dsh-agent', id: 4242 },
+          headRepositoryOwner: { login: 'owner' },
+          headRefOid: currentHead,
+          url: `https://github.com/owner/repo/pull/${String(viewNumber)}`,
         }),
       )
     }
@@ -4059,9 +4093,9 @@ function releaseSharedStub(input: {
         return ok(`${input.headEqualsBase === true ? base : head}\n`)
       }
       if ((args[1] ?? '').startsWith('refs/tags/')) return ok(`${base}\n`)
-      if (args[1] === 'HEAD') return ok(`${head}\n`)
+      if (args[1] === 'HEAD') return ok(`${currentHead}\n`)
       if ((args[1] ?? '').endsWith('^{tree}')) return ok(`${'e7'.repeat(20)}\n`)
-      return ok(`${head}\n`)
+      return ok(`${currentHead}\n`)
     }
     if (command === 'git' && args[0] === 'merge-base') return ok()
     if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
@@ -4083,8 +4117,19 @@ function releaseSharedStub(input: {
       const revision = spec.slice(0, separator)
       const path = spec.slice(separator + 1)
       if (path === 'package.json' || path === 'packages/setup/package.json') {
-        return ok(JSON.stringify({ version: revision === base ? baseVersion : headVersion }))
+        const baselineRevision = revision === base || revision === 'v1.2.3'
+        const publishedHead = revision === head
+        const version = baselineRevision
+          ? baseVersion
+          : preparedVersion === undefined || publishedHead
+            ? headVersion
+            : path === 'packages/setup/package.json'
+              ? (input.preparedSetupVersion ?? preparedVersion)
+              : preparedVersion
+        return ok(JSON.stringify({ version }))
       }
+      if (path.endsWith('/design.md')) return ok('# Design\n')
+      if (path.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
       for (const entry of archived) {
         if (path === `${entry.directory}/proposal.md`) return ok(entry.proposal)
         for (const [name, body] of Object.entries(entry.specs ?? {})) {
@@ -4109,21 +4154,46 @@ function releaseSharedStub(input: {
     }
     if (command === 'git' && args[0] === 'diff') return ok('')
     if (command === 'git' && args[0] === 'status') {
+      if (prepared && input.preparedStatus !== undefined) return input.preparedStatus
       return ok(prepared && dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
     }
     if (command === 'git' && args[0] === 'add') return ok()
     if (command === 'git' && args[0] === 'commit') {
       dirty = false
       prepared = false
+      currentHead = committedHead
       return ok()
     }
     if (command === 'git' && args[0] === 'push') return ok()
+    if (command === 'git' && args[0] === 'ls-remote') {
+      return ok(`${currentHead}\trefs/heads/${viewBranch}\n`)
+    }
     if (command === 'git' && args[0] === 'grep') return failed()
     return ok()
   })
 }
 
 const RELEASE_DIRECT = { sha: 'd5'.repeat(20), subject: 'docs: describe the daily release' }
+
+const CONFIRMED_RELEASE_MERGE = {
+  number: 17,
+  headRefName: 'automation/impl/auth',
+  baseRefName: 'main',
+  mergeCommit: { oid: RELEASE_DIRECT.sha },
+  title: 'Implement auth',
+  body: '',
+  author: { login: 'app/dsh-agent', id: 4242 },
+  headRepositoryOwner: { login: 'owner' },
+}
+
+async function bindReleaseIdentity(root: string): Promise<void> {
+  await writeIdentity(root, {
+    appLogin: 'dsh-agent[bot]',
+    appAccountId: 4242,
+    ownerLogin: 'owner',
+    monitorLogin: 'dsh-agent[bot]',
+  })
+}
 
 describe('release planning', () => {
   it('uses the shared planner for planRelease and backlog_implementation release', async () => {
@@ -4303,8 +4373,12 @@ describe('release planning', () => {
 
   it('keeps the owner-controlled release pull request path while daily releases are disabled', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
-    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
+    const stub = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+    })
     const opened = await openReleasePullRequest({
       root,
       config: configAt(root),
@@ -4340,9 +4414,11 @@ describe('release planning', () => {
 
   it('refuses owner release preparation when scripts/release-prepare.ts fails', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
     const stub = releaseSharedStub({
       commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
       prepareResult: failed('release-prepare: invalid workspace state'),
     })
     const opened = await openReleasePullRequest({
@@ -4362,6 +4438,234 @@ describe('release planning', () => {
       /release preparation failed: release-prepare: invalid workspace state/u,
     )
     expect(stub.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('refuses the owner release path without a confirmed app-authored implementation merge', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const foreign = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [
+        {
+          ...CONFIRMED_RELEASE_MERGE,
+          author: { login: 'owner', id: 7 },
+        },
+      ],
+    })
+    const refused = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: foreign,
+      gh: foreign,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/no confirmed app-authored implementation merge/u)
+    expect(
+      foreign.calls.some(
+        (call) =>
+          (call.command === process.execPath &&
+            (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) ||
+          (call.command === 'git' && ['add', 'commit', 'push'].includes(call.args[0] ?? '')),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses to publish a prepared release whose setup version differs or validation fails', async () => {
+    const mismatchRoot = await tempRoot()
+    await bindReleaseIdentity(mismatchRoot)
+    await acquireRunLock(mismatchRoot, 'run-1')
+    const mismatch = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedSetupVersion: '1.2.3',
+    })
+    const wrongVersion = await openReleasePullRequest({
+      root: mismatchRoot,
+      config: configAt(mismatchRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: mismatch,
+      gh: mismatch,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(wrongVersion.ok).toBe(false)
+    expect(wrongVersion.reason).toMatch(/packages\/setup\/package\.json/u)
+    expect(
+      mismatch.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+
+    const invalidRoot = await tempRoot()
+    await bindReleaseIdentity(invalidRoot)
+    await acquireRunLock(invalidRoot, 'run-1')
+    const invalid = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      validationResult: failed('validation exploded'),
+    })
+    const refused = await openReleasePullRequest({
+      root: invalidRoot,
+      config: configAt(invalidRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: invalid,
+      gh: invalid,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/validation/u)
+    expect(invalid.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('stages only prepared release files and fails closed on an unreadable status', async () => {
+    const extraRoot = await tempRoot()
+    await bindReleaseIdentity(extraRoot)
+    await acquireRunLock(extraRoot, 'run-1')
+    const extra = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedStatus: ok(' M package.json\n M packages/setup/package.json\n?? unrelated.txt\n'),
+    })
+    const rejected = await openReleasePullRequest({
+      root: extraRoot,
+      config: configAt(extraRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: extra,
+      gh: extra,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(rejected.ok).toBe(false)
+    expect(rejected.reason).toMatch(/unrelated path unrelated\.txt/u)
+    expect(extra.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+
+    const brokenRoot = await tempRoot()
+    await bindReleaseIdentity(brokenRoot)
+    await acquireRunLock(brokenRoot, 'run-1')
+    const broken = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedStatus: failed('status exploded'),
+    })
+    const failedStatus = await openReleasePullRequest({
+      root: brokenRoot,
+      config: configAt(brokenRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: broken,
+      gh: broken,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(failedStatus.ok).toBe(false)
+    expect(failedStatus.reason).toMatch(/status could not be read/u)
+    expect(broken.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('stops a removed requirement or missing declared delta before preparing any version', async () => {
+    const removalRoot = await tempRoot()
+    await bindReleaseIdentity(removalRoot)
+    await acquireRunLock(removalRoot, 'run-1')
+    const removal = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #9\n',
+          specs: {
+            'specs/core/spec.md':
+              '## ADDED Requirements\n\n### Requirement: New\n\nText.\n\n## REMOVED Requirements\n\n',
+            'specs/other/spec.md': '## REMOVED Requirements\n\n### Requirement: Old\n\nRemoved.\n',
+          },
+        },
+      ],
+    })
+    const stopped = await openReleasePullRequest({
+      root: removalRoot,
+      config: configAt(removalRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: removal,
+      gh: removal,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(stopped.ok).toBe(false)
+    expect(stopped.reason).toMatch(/stop/u)
+    expect(
+      removal.calls.some(
+        (call) =>
+          call.command === process.execPath &&
+          (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+      ),
+    ).toBe(false)
+    expect(removal.calls.some((call) => call.args[0] === 'add' || call.args[0] === 'commit')).toBe(
+      false,
+    )
+
+    const incompleteRoot = await tempRoot()
+    await bindReleaseIdentity(incompleteRoot)
+    await acquireRunLock(incompleteRoot, 'run-1')
+    const incomplete = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\n### New Capabilities\n\n- `core`: new capability\n',
+          specs: {},
+        },
+      ],
+    })
+    const missingDelta = await openReleasePullRequest({
+      root: incompleteRoot,
+      config: configAt(incompleteRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: incomplete,
+      gh: incomplete,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(missingDelta.ok).toBe(false)
+    expect(missingDelta.reason).toMatch(/without a delta spec/u)
+    expect(
+      incomplete.calls.some(
+        (call) =>
+          call.command === process.execPath &&
+          (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+      ),
+    ).toBe(false)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {
@@ -4989,14 +5293,22 @@ describe('publication intent', () => {
 
   it('publishes the release branch and pull request once and journals both tuples', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
     await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
     const base = 'b0'.repeat(20)
     const head = SHA
+    const committedHead = 'c3'.repeat(20)
+    let currentHead = head
     let pushes = 0
     let creates = 0
     let prepared = false
     let dirty = false
+    let preparedVersion: string | undefined
+    let viewTitle = 'Release v1.2.4'
+    let viewBody = 'The releases.\n'
+    let viewBranch = 'automation/release/1.2.4'
+    let viewNumber = 88
     const stub = new Stub((command, args) => {
       if (command === process.execPath) {
         if ((args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-window.ts')) {
@@ -5007,16 +5319,41 @@ describe('publication intent', () => {
             prepared = true
             dirty = true
           }
+          const versionIndex = args.indexOf('--version')
+          preparedVersion = versionIndex >= 0 ? args[versionIndex + 1] : preparedVersion
           return ok()
         }
         return ok()
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
         creates += 1
+        viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+        viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+        viewBranch = args[args.indexOf('--head') + 1] ?? viewBranch
+        viewNumber = 88
         return ok('https://github.com/owner/repo/pull/88\n')
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok('[]')
+        return ok(JSON.stringify(args.includes('merged') ? [CONFIRMED_RELEASE_MERGE] : []))
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            number: viewNumber,
+            title: viewTitle,
+            body: viewBody,
+            state: 'OPEN',
+            headRefName: viewBranch,
+            baseRefName: 'main',
+            author: { login: 'app/dsh-agent', id: 4242 },
+            headRepositoryOwner: { login: 'owner' },
+            headRefOid: currentHead,
+            url: `https://github.com/owner/repo/pull/${String(viewNumber)}`,
+          }),
+        )
+      }
+      if (command === 'gh' && args[0] === 'repo' && args[1] === 'view') {
+        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
       }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'list') {
         return ok(
@@ -5049,7 +5386,7 @@ describe('publication intent', () => {
       ) {
         return ok(`${base}\n`)
       }
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${head}\n`)
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${currentHead}\n`)
       if (command === 'git' && args[0] === 'merge-base') return ok()
       if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
       if (command === 'git' && args[0] === 'status') {
@@ -5058,22 +5395,36 @@ describe('publication intent', () => {
       if (command === 'git' && args[0] === 'add') return ok()
       if (command === 'git' && args[0] === 'commit') {
         dirty = false
+        currentHead = committedHead
         return ok()
       }
       if (command === 'git' && args[0] === 'push') {
         pushes += 1
         return ok()
       }
+      if (command === 'git' && args[0] === 'ls-remote') {
+        return ok(`${currentHead}\trefs/heads/${viewBranch}\n`)
+      }
       if (command === 'git' && args[0] === 'ls-tree') {
         return ok('')
       }
       if (command === 'git' && args[0] === 'show') {
         if (args[1]?.endsWith('package.json')) {
-          return ok(JSON.stringify({ version: '1.2.3' }))
+          return ok(
+            JSON.stringify({
+              version: args[1]?.startsWith(`${committedHead}:`)
+                ? (preparedVersion ?? '1.2.4')
+                : '1.2.3',
+            }),
+          )
         }
         return failed('missing')
       }
-      if (command === 'git' && args[0] === 'log') return ok('')
+      if (command === 'git' && args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok('')
+        const withBody = (args[1] ?? '').includes('%b')
+        return ok(`${RELEASE_DIRECT.sha}\u001f${withBody ? '' : 'chore: release batch'}\u001e\n`)
+      }
       if (command === 'git' && args[0] === 'diff') return ok('')
       if (command === 'git' && args[0] === 'grep') return failed()
       return ok()
@@ -5093,7 +5444,7 @@ describe('publication intent', () => {
       'branch/release/1.2.4',
       'pr/release/1.2.4',
     ])
-    expect(confirmed.every((entry) => entry.data?.['revision'] === SHA)).toBe(true)
+    expect(confirmed.every((entry) => entry.data?.['revision'] === committedHead)).toBe(true)
     // The confirmed release pull request is not created again.
     expect(await release()).toMatchObject({ ok: true, number: 88 })
     expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })

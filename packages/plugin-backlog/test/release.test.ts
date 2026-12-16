@@ -126,6 +126,8 @@ function scenarioFixture(input: Scenario): {
       }
       const proposal = archived.find((entry) => path === `${entry.directory}/proposal.md`)
       if (proposal !== undefined) return ok(proposal.proposal)
+      if (path.endsWith('/design.md')) return ok('# Design\n')
+      if (path.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
       for (const entry of archived) {
         for (const [name, text] of Object.entries(entry.specs ?? {})) {
           if (path === `${entry.directory}/${name}`) return ok(text)
@@ -181,7 +183,25 @@ function scenarioFixture(input: Scenario): {
     if (args[0] === 'pr' && args[1] === 'list') {
       if (args.includes('merged') && input.mergedRaw !== undefined) return ok(input.mergedRaw)
       if (!args.includes('merged') && input.openRaw !== undefined) return ok(input.openRaw)
-      return ok(JSON.stringify(args.includes('merged') ? (input.merged ?? []) : (input.open ?? [])))
+      const normalize = (entry: unknown): unknown =>
+        typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+          ? {
+              baseRefName: 'main',
+              author: { login: 'app/dsh-agent', id: 4242 },
+              headRepositoryOwner: { login: 'owner' },
+              ...(entry as Record<string, unknown>),
+            }
+          : entry
+      return ok(
+        JSON.stringify(
+          args.includes('merged')
+            ? (input.merged ?? []).map(normalize)
+            : (input.open ?? []).map(normalize),
+        ),
+      )
+    }
+    if (args[0] === 'repo' && args[1] === 'view') {
+      return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
     }
     if (args[0] === 'issue' && args[1] === 'list') {
       if (input.issuesRaw !== undefined) return ok(input.issuesRaw)
@@ -233,6 +253,8 @@ describe('release window planning', () => {
   it('returns no_changes when remote main equals the published release', async () => {
     const fixture = scenarioFixture({ headEqualsTag: true })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -256,6 +278,8 @@ describe('release window planning', () => {
       files: ['docs/releasing.md', 'scripts/test/close-issues.test.ts'],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -311,6 +335,8 @@ describe('release window planning', () => {
       ],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -358,6 +384,8 @@ describe('release window planning', () => {
       files: ['packages/plugin-dependencies/dependencies.yml', 'pnpm-lock.yaml'],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -381,6 +409,8 @@ describe('release window planning', () => {
       ],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -397,6 +427,8 @@ describe('release window planning', () => {
       commits: [{ sha: DIRECT, subject: 'feat(release): prepare the notes automatically' }],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -431,6 +463,8 @@ describe('release window planning', () => {
       archived: [{ directory, ...content }],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -455,6 +489,8 @@ describe('release window planning', () => {
   ])('blocks a breaking declaration in %s', async (_label, subject, body) => {
     const fixture = scenarioFixture({ commits: [{ sha: DIRECT, subject, body }] })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -469,6 +505,8 @@ describe('release window planning', () => {
   it('blocks while a compatibility concern is unresolved', async () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -500,6 +538,8 @@ describe('release window planning', () => {
   it.each(inconsistentBaselines)('blocks when %s', async (_label, overrides, expected) => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT, ...overrides })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -514,6 +554,8 @@ describe('release window planning', () => {
   it('blocks when the release tag is not on the remote history', async () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT, ancestor: false })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -541,6 +583,8 @@ describe('release window planning', () => {
       ],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -576,6 +620,8 @@ describe('release window planning', () => {
       ],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -597,6 +643,8 @@ describe('release window planning', () => {
       ],
     })
     const pending = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -612,6 +660,8 @@ describe('release window planning', () => {
       open: [{ number: 52, headRefName: 'automation/release/6.1.1' }],
     })
     const deferred = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: competing.git,
       gh: competing.gh,
@@ -630,6 +680,8 @@ describe('release window planning', () => {
       open: [{ number: 60, headRefName: 'automation/impl/beta' }],
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -648,6 +700,8 @@ describe('release window planning', () => {
   it('plans without a GitHub CLI from the latest stable tag', async () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       runner: fixture.runner,
@@ -665,6 +719,8 @@ describe('release window planning', () => {
       script: failed('scripts/release-window.ts is missing'),
     })
     const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -688,6 +744,8 @@ describe('release window planning', () => {
       ],
     })
     await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
       root: ROOT,
       git: fixture.git,
       gh: fixture.gh,
@@ -708,6 +766,10 @@ describe('release window planning', () => {
       expect(allowed.has(call.args[0] ?? '')).toBe(true)
     }
     for (const call of fixture.gh.calls) {
+      if (call.args[0] === 'repo') {
+        expect(call.args[1]).toBe('view')
+        continue
+      }
       expect(['release', 'pr', 'issue'].includes(call.args[0] ?? '')).toBe(true)
       expect(call.args[1]).toBe('list')
     }
@@ -717,6 +779,8 @@ describe('release window planning', () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT, bodiesError: true })
     await expect(
       planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
         root: ROOT,
         git: fixture.git,
         gh: fixture.gh,
@@ -740,6 +804,8 @@ describe('release window planning', () => {
     })
     await expect(
       planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
         root: ROOT,
         git: fixture.git,
         gh: fixture.gh,
@@ -768,6 +834,8 @@ describe('release window planning', () => {
     })
     await expect(
       planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
         root: ROOT,
         git: fixture.git,
         gh: fixture.gh,
@@ -787,6 +855,8 @@ describe('release window planning', () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT, releases })
     await expect(
       planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
         root: ROOT,
         git: fixture.git,
         gh: fixture.gh,

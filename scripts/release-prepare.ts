@@ -102,6 +102,13 @@ function main(): number {
     cwd: rootDir,
     stdio: 'inherit',
   })
+  if (existsSync(join(rootDir, 'scripts', 'validate-repo.ts'))) {
+    execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['validate'], {
+      cwd: rootDir,
+      stdio: 'inherit',
+      shell: process.platform === 'win32',
+    })
+  }
 
   console.log(`release-prepare: all packages now at ${version}`)
   try {
@@ -113,9 +120,7 @@ function main(): number {
       `release-prepare: the release closeout plan could not be computed (${error instanceof Error ? error.message : String(error)}); run pnpm issues:close`,
     )
   }
-  console.log(
-    `next: stage the prepared tree; pnpm build && pnpm validate; commit and push main (CI tags v${version})`,
-  )
+  console.log(`next: stage the prepared tree; commit and push main (CI tags v${version})`)
   return 0
 }
 

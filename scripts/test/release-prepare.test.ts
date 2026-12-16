@@ -38,8 +38,7 @@ describe('release-prepare closeout preview', () => {
       const output = log.mock.calls.flat().join('\n')
       expect(output).toContain('release closeout plan (previous tag .. HEAD):')
       expect(output).toContain('no issues to close')
-      const hint =
-        'next: stage the prepared tree; pnpm build && pnpm validate; commit and push main (CI tags v9.9.9)'
+      const hint = 'next: stage the prepared tree; commit and push main (CI tags v9.9.9)'
       expect(output).toContain(hint)
       expect(output).not.toContain('commit and tag v')
       expect(releaseWindow.previousTag).toHaveBeenCalledWith(root, 'HEAD')
