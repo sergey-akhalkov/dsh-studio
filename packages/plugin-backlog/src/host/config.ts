@@ -504,6 +504,15 @@ export function readBacklogConfig(root: string): BacklogConfig {
 }
 
 /**
+ * The one remedy line when the configured tracker has no adapter. The tracker
+ * boundary is checked before any token mint or tracker call.
+ */
+export function trackerBoundaryError(config: Pick<BacklogConfig, 'tracker'>): string | undefined {
+  if (config.tracker === 'github') return undefined
+  return `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`
+}
+
+/**
  * Copy the machine-local registry into the automation checkout, whose `.dsh/`
  * is not tracked and so is not cloned. The copy is private runtime data; the
  * main checkout stays the place the owner edits. Returns whether a copy exists.

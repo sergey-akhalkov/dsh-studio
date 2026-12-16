@@ -426,4 +426,32 @@ describe('owner board', () => {
     ])
     expect(calls).toHaveLength(1)
   })
+
+  it('stops an unsupported tracker before minting a token or calling GitHub', async () => {
+    const root = await tempRoot()
+    let minted = 0
+    let called = 0
+    const tool = buildBoardTool({
+      resolveRoot: () => root,
+      gh: {
+        run: () => {
+          called += 1
+          return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+        },
+      },
+      token: () => {
+        minted += 1
+        return Promise.resolve('token')
+      },
+      readConfig: () => ({
+        ...parseBacklogConfig(JSON.stringify({ tracker: 'onedev' }), root),
+        checkoutPath: root,
+      }),
+    })
+    await expect(tool.execute({}, {} as ToolRunContext)).rejects.toThrow(
+      /tracker "github".*onedev/u,
+    )
+    expect(minted).toBe(0)
+    expect(called).toBe(0)
+  })
 })

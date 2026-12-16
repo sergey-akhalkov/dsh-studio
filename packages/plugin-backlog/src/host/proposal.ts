@@ -3,11 +3,12 @@ import { join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
-import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
+import { type BacklogConfig, jobById, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { appTokenEnv, isAppLogin } from './github.js'
 import { transitionIssueLabels } from './publisher.js'
 import {
   type IdentityRecord,
+  listIssueBindings,
   type PendingProposalPublication,
   type ProposalRunRecord,
   readCheckoutLock,
@@ -71,6 +72,7 @@ export type ProposalSkipReason =
   | 'already proposed'
   | 'owner authorization'
   | 'explicit request'
+  | 'label-driven wait'
 
 export interface ProposalCandidate {
   readonly issue: number
@@ -489,6 +491,9 @@ export async function selectProposalCandidates(input: SelectionInput): Promise<P
     readLiveProposals(input),
     readTargetChanges(input.git, input.root, TARGET_BRANCH, input.signal),
   ])
+  const bindings = new Map(
+    (await listIssueBindings(input.root)).map((binding) => [binding.issue, binding]),
+  )
   const usage = await readProposalRun(input.root, runId)
   const used = new Set(usage?.used ?? [])
   const candidates: ProposalCandidate[] = []
@@ -517,6 +522,15 @@ export async function selectProposalCandidates(input: SelectionInput): Promise<P
     }
     if (!approved && explicit === undefined) {
       skipped.push({ issue: issue.number, title: issue.title, reason: 'approval' })
+      continue
+    }
+    if (explicit === undefined && bindings.get(issue.number)?.participation === 'label-driven') {
+      skipped.push({
+        issue: issue.number,
+        title: issue.title,
+        reason: 'label-driven wait',
+        detail: `issue #${String(issue.number)} awaits the owner's next explicit stage request`,
+      })
       continue
     }
     const livePullRequest = live.get(issue.number)
@@ -983,6 +997,15 @@ async function requireRunAuthority(
       .map(([issue]) => Number(issue)),
   )
   for (const issue of extraExplicit) explicitRequests.add(issue)
+  for (const issue of new Set(issues)) {
+    if (explicitRequests.has(issue)) continue
+    const binding = await readIssueBinding(run.root, issue)
+    if (binding?.participation === 'label-driven') {
+      fail(
+        `issue #${String(issue)} awaits the owner's explicit OpenSpec stage request; the nightly proposal job leaves its label-driven wait unchanged`,
+      )
+    }
+  }
   await requireCurrentApproval(run, issues, explicitRequests)
   if (issues.length > 0) await requireUnownedIssues(run, issues)
   // The approval and ownership checks are GitHub reads; the lock can expire
@@ -1782,6 +1805,8 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
       }
       const root = deps.resolveRoot(exec)
       const config = readConfig(root)
+      const trackerError = trackerBoundaryError(config)
+      if (trackerError !== undefined) throw new Error(trackerError)
       const signal = exec.signal
       const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
       if (runId === '') {

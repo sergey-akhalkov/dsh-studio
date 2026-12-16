@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
-import { type BacklogConfig, readBacklogConfig } from './config.js'
+import { type BacklogConfig, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { appTokenEnv, isAppLogin } from './github.js'
 import {
   type ApprovalRecord,
@@ -412,7 +412,10 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
       const root = deps.resolveRoot(exec)
       // The approval and claim records belong to the dedicated checkout, even
       // when this call arrives from the main checkout without an agent session.
-      const configured = readConfig(root).checkoutPath
+      const config = readConfig(root)
+      const trackerError = trackerBoundaryError(config)
+      if (trackerError !== undefined) throw new Error(trackerError)
+      const configured = config.checkoutPath
       const stateRoot = existsSync(configured) ? configured : root
       const token = await deps.token(root, exec.signal)
       const listed = await deps.gh.run(

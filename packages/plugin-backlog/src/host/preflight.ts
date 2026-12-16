@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CommandRunner } from './command.js'
 import { commandInvocation } from './command.js'
-import type { BacklogConfig } from './config.js'
+import { type BacklogConfig, trackerBoundaryError } from './config.js'
 import {
   appAccountOf,
   appTokenEnv,
@@ -73,11 +73,8 @@ const DEPENDENCY_INVENTORY = 'packages/plugin-dependencies/dependencies.yml'
 export async function runPreflight(input: PreflightInput): Promise<PreflightResult> {
   const signal = input.signal
 
-  if (input.config.tracker !== 'github') {
-    return failure(
-      `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${input.config.tracker}"`,
-    )
-  }
+  const trackerError = trackerBoundaryError(input.config)
+  if (trackerError !== undefined) return failure(trackerError)
   // The approval-label collision is a configuration error: fail before any gh
   // inventory call or label suggestion.
   const labelConflict = performanceLabelConflict(input.config)
