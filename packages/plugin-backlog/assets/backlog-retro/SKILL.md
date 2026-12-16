@@ -19,11 +19,13 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
 
 ## Run order
 
-1. **Check the migration gate.** List the active schedules. When an active task other than
-   `Backlog: retro` still names the `session-retro` method (the owner's old weekly task), stop before
-   any publisher call: report the task and its title once, and say the owner must disable it. Never
-   disable, edit, or delete that task yourself. Continue with the window only when no such task is
-   active; an already-disabled old task is not a blocker.
+1. **Check the migration gate.** List the active schedules. When an active weekly task other than
+   `Backlog: retro` explicitly invokes the `session-retro` method or carries `session-retro` /
+   `Weekly session-retro` as its title (the owner's old task), stop before any publisher call: report
+   the task and its title once, and say the owner must disable it. A task that merely mentions the
+   `plugin-session-retro` package or the method in passing is not the old task. Never disable, edit,
+   or delete that task yourself. Continue with the window only when no such task is active; an
+   already-disabled old task is not a blocker.
 2. **Load the method.** Read the `session-retro` skill and follow it; this skill only supplies the
    job's root, cadence, and migration rules. Do not invent a second retrospective implementation.
 3. **Use the main checkout everywhere.** Pass the evidence root the task prompt names as `root` to
