@@ -162,7 +162,9 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     /**
      * Pre-write enforcement for an active managed execution: direct writes must
      * land inside the accepted write scope, and opaque or delegated mutation
-     * channels are refused because their destination cannot be verified.
+     * channels are refused because their destination cannot be verified. Workers
+     * are confined to their confirmed assignment scope; root writes need a
+     * registered scope and an unresolved intake withholds them.
      */
     executionWriteDecision(workspace: string, sessionId: string, exec: {
         readonly name: string;
