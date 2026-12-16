@@ -99,10 +99,10 @@ separate from this representative acceptance workload.
   `077b7f0aa` source switched in temporarily, so it is not introduced by this lane; the remaining
   8 files and all other review-host cases pass. `review-restart`, `review-resume`, `evidence`,
   `client-reviews-panel`, `redact`, and `no-side-effects` together passed 131/131 tests.
-- `pnpm typecheck` — `packages/plugin-workflows` has no errors; the repository-wide command still
-  reports pre-existing errors in `packages/plugin-notifications/src/client/engine.ts:207`
-  (unrelated to this change). The final full `pnpm check` (task 1.45) and review/archive work are
-  intentionally left to the lead after live reviews settle.
+- `pnpm typecheck` — exit 0, no errors on the integrated tree; an earlier lane run observed a
+  pre-existing error in `packages/plugin-notifications/src/client/engine.ts:207`, since fixed on
+  main. The final full `pnpm check` (task 1.45) and review/archive work are intentionally left to
+  the lead after live reviews settle.
 - Post-review hardening: the joint task 1.40 nine-file suite passed **9 files, 524 tests** (exit 0)
   after the fixes; build/gen/gen:check/validate:repo and strict OpenSpec validation are green on
   the same tree. Admission measurement repeat: small 1 record 60 ms, large 1,554 records 5,073 ms.

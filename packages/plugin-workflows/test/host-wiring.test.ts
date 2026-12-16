@@ -18395,6 +18395,111 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 
+  it('keeps workflows status observational when a recovery write failed', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const taskId = taskIdOf('Task')
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    await mkdir(join(changeDir, 'reviews'), { recursive: true })
+    await writeFile(
+      join(changeDir, 'reviews', `${taskId}.json`),
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-11-19T09:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-qm', 'approval'], { cwd: dir, stdio: 'ignore' })
+    const run = runs.createRun({
+      definition: { id: 'task-review', name: 'Task review', version: 1 },
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace: dir,
+      context: {
+        name: 'auth',
+        section: '1',
+        sectionTitle: '1. Engine',
+        taskId: sectionRecordId('1'),
+        taskIds: [taskId],
+      },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    await runs.writeRun(dir, runs.settleStep(run, 'review', 'done', { at: 1_100 }), auth)
+    runStoreFaults.writeFile = 'EACCES'
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const before = await readFile(runs.runPath(dir, run.id), 'utf8')
+      expect((await runs.readAuthenticatedRun(dir, run.id, auth))?.status).toBe('running')
+
+      // The failed startup recovery is eligible for a retry; a status call
+      // must leave the retry and the durable bytes for the next engine event.
+      runStoreFaults.writeFile = undefined
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: unknown,
+              exec: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text: string }>
+          }
+        | undefined
+      if (tool === undefined) throw new Error('the workflows tool is missing')
+      const args = { action: 'status', runId: run.id }
+      const decision = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: 'status-call', name: 'workflows', arguments: args },
+        async () => ({ kind: 'continue' }),
+      )
+      expect(decision).toEqual({ kind: 'continue' })
+      const status = await tool.execute(args, { agent: host.agent })
+      expect(status.text).toContain(`run ${run.id}`)
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'status-call', name: 'workflows', arguments: args },
+        { isError: false, content: [{ type: 'text', text: status.text }] },
+      )
+      await waitFor(async () =>
+        (
+          await readFile(join(dir, '.dsh', 'workflows', 'events', 'session-1.jsonl'), 'utf8').catch(
+            () => '',
+          )
+        ).includes('status-call'),
+      )
+      expect(await readFile(runs.runPath(dir, run.id), 'utf8')).toBe(before)
+      expect((await runs.readAuthenticatedRun(dir, run.id, auth))?.status).toBe('running')
+      expect(stub.prompts).toHaveLength(0)
+
+      // The next eligible engine event still performs the outstanding recovery.
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      await waitFor(
+        async () => (await runs.readAuthenticatedRun(dir, run.id, auth))?.status === 'completed',
+        10_000,
+      )
+      const settled = await runs.readAuthenticatedRun(dir, run.id, auth)
+      expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+      expect(stub.prompts).toHaveLength(0)
+    } finally {
+      runStoreFaults.writeFile = undefined
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
   it('starts every due review unit concurrently in one batch call', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const { dir } = await reviewWorkspace()

@@ -837,6 +837,27 @@ function settledEnd(steps: readonly unknown[], terminal: boolean): number | unde
 }
 
 /**
+ * The reviewed identity a projected run must share with its signed original
+ * before diagnostics can be attached: change, section/task unit key, covered
+ * task set, and any conflict identity. A modified copy carrying the same run id
+ * must not borrow another unit's measurements.
+ */
+function reviewContextIdentity(value: unknown): string {
+  const context = isRecord(value) ? value : {}
+  const taskIds =
+    Array.isArray(context.taskIds) && context.taskIds.every((id) => typeof id === 'string')
+      ? [...context.taskIds].sort()
+      : null
+  return JSON.stringify([
+    context.name ?? null,
+    context.section ?? null,
+    context.taskId ?? null,
+    taskIds,
+    context.resolutionConflict ?? null,
+  ])
+}
+
+/**
  * Engine obligation runs from `.dsh/workflows/runs/`. They are display-only
  * here; authority reads authenticate them separately. A malformed or unsigned
  * file is shown as an unreadable row, never silently dropped.
@@ -909,7 +930,8 @@ export async function engineRuns(
       trusted !== undefined &&
       trusted.id === rawRunId &&
       trusted.definition.id === definitionRef.id &&
-      trusted.session === session
+      trusted.session === session &&
+      reviewContextIdentity(record.context) === reviewContextIdentity(trusted.context)
         ? trusted
         : undefined
     const coverageObligation =

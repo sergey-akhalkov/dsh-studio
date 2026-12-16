@@ -751,8 +751,10 @@ function stepDiagnostics(step, definition) {
 }
 function reviewStepFor(definition, unit, run) {
     const steps = definition.steps.filter((step) => step.executor === 'review' && unitOf(step) === unit);
-    if (steps.length <= 1)
-        return steps[0] ?? definition.steps.find((step) => step.executor === 'review');
+    if (steps.length === 0)
+        return undefined;
+    if (steps.length === 1)
+        return steps[0];
     // A run with several steps of the same unit: the pending one is executing,
     // otherwise the one whose stored step carries diagnostics.
     return (steps.find((step) => {
