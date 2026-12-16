@@ -852,7 +852,19 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
       if ($SetupVersion) {
         $versions = @($versions | Where-Object { $_.version -ceq $SetupVersion })
       }
-      $selected = $versions | Select-Object -First 1
+      $selected = $null
+      foreach ($candidate in $versions) {
+        if ($null -eq $selected) { $selected = $candidate; continue }
+        $candidateStamp = [long]$candidate.publishTimestamp
+        $selectedStamp = [long]$selected.publishTimestamp
+        if (
+          $candidateStamp -gt $selectedStamp -or
+          ($candidateStamp -eq $selectedStamp -and
+            (Compare-DshVersion ([string]$candidate.version) ([string]$selected.version)) -gt 0)
+        ) {
+          $selected = $candidate
+        }
+      }
       if ($null -ne $selected) {
         $selectedVersion = [string]$selected.version
         Assert-SetupVersionFloor $selectedVersion "index entry '$SetupPackage'"
