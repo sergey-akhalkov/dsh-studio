@@ -156,6 +156,12 @@ describe('episode calculations', () => {
     const query = new FixtureQuery(parallelChildren(INSTANT - 2 * HOUR))
     const evidence = await evidenceOf(query)
     expect(evidence.sessions).toBe(3)
+    expect(evidence.executions).toBe(1)
+    expect(evidence.episodeStarts).toBe(1)
+    expect(evidence.measuredDurationMs).toBe(30 * MINUTE)
+    expect(evidence.measuredActiveMs).toBe(30 * MINUTE)
+    expect(evidence.metricCoverage.duration).toBe(1)
+    expect(evidence.metricCoverage.resources).toBe(0)
     expect(evidence.episodes).toHaveLength(1)
     expect(evidence.episodes[0]).toMatchObject({
       id: 'parent#1',
@@ -172,6 +178,17 @@ describe('episode calculations', () => {
     const after = await evidenceOf(query, { from: midnight, to: midnight + DAY })
     expect(before.episodes).toHaveLength(1)
     expect(after.episodes).toHaveLength(1)
+    expect(before.executions).toBe(1)
+    expect(after.executions).toBe(1)
+    expect(before.episodeStarts).toBe(1)
+    expect(after.episodeStarts).toBe(0)
+    expect(before.measuredDurationMs).toBe(10 * MINUTE)
+    expect(after.measuredDurationMs).toBe(10 * MINUTE)
+    expect(before.measuredActiveMs).toBe(10 * MINUTE)
+    expect(after.measuredActiveMs).toBe(10 * MINUTE)
+    expect(before.metricCoverage.duration).toBe(1)
+    expect(after.metricCoverage.duration).toBe(1)
+    expect(before.metricCoverage.resources).toBe(0)
     // The 20-minute step from 23:50 to 00:10 contributes ten minutes to each
     // window and is counted once in total, never clipped by local day buckets.
     expect(before.episodes[0]?.activeMs).toBe(10 * MINUTE)

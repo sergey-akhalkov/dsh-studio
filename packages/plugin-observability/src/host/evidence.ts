@@ -143,6 +143,25 @@ export interface ProjectEvidence {
   readonly toolCallsPerEpisode: EvidenceDistribution
   /** Usage coverage of the in-window records behind the measurements. */
   readonly coverage: UsageCoverage
+  /** Independent root/episode executions after joining child work; one result with children counts once. */
+  readonly executions: number
+  /** Episodes whose own start lies in the half-open window. */
+  readonly episodeStarts: number
+  /** Exact sum of clipped measured episode spans; available even when the sample list is bounded. */
+  readonly measuredDurationMs: number
+  /** Exact sum of clipped measured active time. */
+  readonly measuredActiveMs: number
+  /** Whether every in-window episode contributed a measured duration. */
+  readonly durationComplete: boolean
+  /** Whether every in-window episode contributed a measured active duration. */
+  readonly activeComplete: boolean
+  /** Coverage independent of token usage: temporal durations/activity, resources, tool calls. */
+  readonly metricCoverage: {
+    readonly duration: number
+    readonly active: number
+    readonly resources: number
+    readonly toolCalls: number
+  }
 }
 
 /** Why a collection was refused; the reason names no session population. */
@@ -344,6 +363,26 @@ export async function collectProjectEvidence(
     tokensPerEpisode: evidenceDistribution(measuredUsage.map((entry) => entry.usage.total)),
     toolCallsPerEpisode: evidenceDistribution(work.map((entry) => entry.toolCalls)),
     coverage: usageCoverage(attributed, window),
+    executions: work.length,
+    episodeStarts: work.filter((entry) => entry.episode.start >= from && entry.episode.start < to)
+      .length,
+    measuredDurationMs: work.reduce((sum, entry) => sum + clippedSpanMs(entry.episode, window), 0),
+    measuredActiveMs: work.reduce((sum, entry) => sum + entry.activeMs, 0),
+    durationComplete:
+      work.length > 0 &&
+      work.filter((entry) => clippedSpanMs(entry.episode, window) > 0).length === work.length,
+    activeComplete:
+      work.length > 0 &&
+      work.every((entry) => Number.isFinite(entry.activeMs) && entry.activeMs >= 0),
+    metricCoverage: {
+      duration:
+        work.length === 0
+          ? 0
+          : work.filter((entry) => clippedSpanMs(entry.episode, window) > 0).length / work.length,
+      active: work.length > 0 && work.every((entry) => entry.activeMs >= 0) ? 1 : 0,
+      resources: usageCoverage(attributed, window).coverage,
+      toolCalls: work.length > 0 && work.every((entry) => entry.toolCalls >= 0) ? 1 : 0,
+    },
   }
   return { ok: true, evidence }
 }

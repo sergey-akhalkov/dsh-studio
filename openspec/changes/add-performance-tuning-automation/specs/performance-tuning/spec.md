@@ -274,7 +274,7 @@ Before ranking, the Host SHALL assess raw production observations. Repeated raw 
 
 #### Scenario: Confirmed optimization needs a proven critical-path lowering
 
-- **WHEN** a confirmation supplies owner waits and baseline but its dependency graph is unsupported or a mandatory parallel operation makes engineering impact zero
+- **WHEN** a confirmation supplies owner waits and baseline but its dependency graph is missing, empty, or unsupported, or a mandatory parallel operation makes engineering impact zero
 - **THEN** the registered tool returns the candidate as measured with `critical-path-unproven` and selection is quiet, never verified/optimization
 
 #### Scenario: Confirmed criteria merge and conflicts stay explicit

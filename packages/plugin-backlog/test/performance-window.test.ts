@@ -344,6 +344,35 @@ describe('missed-period recovery', () => {
     expect(published).toMatchObject({ ok: true, record: { state: 'published', instant: T } })
   })
 
+  it('recovers each missed DAILY occurrence on the following day before claiming the new instant', async () => {
+    const directory = join(root, '.dsh', 'backlog', 'performance')
+    await mkdir(directory, { recursive: true })
+    await writeFile(
+      performanceWindowFile(root, T - 3 * DAY),
+      `${JSON.stringify(publishedAt(T - 3 * DAY))}\n`,
+    )
+    const firstRecovery = await executePerformanceWindow({ action: 'recover' }, context())
+    expect(firstRecovery).toMatchObject({ ok: true, discarded: [T - 2 * DAY, T - DAY] })
+    now = T + DAY + 17 * MINUTE
+    const blocked = await executePerformanceWindow(
+      { action: 'claim', runId: 'run-next' },
+      context(),
+    )
+    expect(blocked).toMatchObject({ ok: false, reason: 'window-ambiguous' })
+    const secondRecovery = await executePerformanceWindow({ action: 'recover' }, context())
+    expect(secondRecovery).toMatchObject({ ok: true, discarded: [T] })
+    const records = await readPerformanceWindowRecords(root)
+    expect(
+      records.filter((record) => record.state === 'discarded').map((record) => record.instant),
+    ).toEqual([T - 2 * DAY, T - DAY, T])
+    expect(records.find((record) => record.instant === T - 3 * DAY)).toMatchObject({
+      state: 'published',
+      outcome: 'published',
+    })
+    const next = await claim('run-next', 'n1')
+    expect(next).toMatchObject({ ok: true, record: { instant: T + DAY, state: 'claimed' } })
+  })
+
   it('refuses recovery with an unfinished window or an ambiguous journal and writes nothing', async () => {
     await claim('run-a', 'a1')
     const before = readdirSync(join(root, '.dsh', 'backlog', 'performance')).sort()

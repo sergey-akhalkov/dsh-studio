@@ -699,11 +699,12 @@ registry additions before applying the complete modified requirements.
   write. The tool guard also evaluates `now()` on entry; direct `publishDraft` callers default to the real
   clock. Deterministic tests advance a mutable clock through fake reads.
 - **D3/D8 confirmed critical path and criteria**: confirmations supply evidence fragments, and the Host
-  gates an optimization as `critical-path-unproven` when its dependency graph is unsupported or its
+  gates an optimization as `critical-path-unproven` when its dependency graph is missing, empty, or unsupported, or its
   computed engineering impact is zero (for example a mandatory parallel operation dominates); such a
   candidate stays measured/quiet even with positive owner wait. Confirmation interval/acceptance are
-  merged (first defined value preserved) and differing values from another observation add explicit
-  interval/acceptance conflicts and the `criteria-conflict` gate. Measurement-gap confirmations cannot
+  merged so the confirmation's interval/acceptance values are preserved, and differing values from another
+  observation add explicit interval/acceptance conflicts and the `criteria-conflict` gate.
+  Measurement-gap confirmations cannot
   supply trusted exposure numbers: `exposureMs`/`knownDurationsMs` from a confirmation are reset to zero
   and only measured durations may replace them by their sum; with no measured sum the gap is rejected.
 - **D3 current-window repeats and clipping**: a confirmed baseline is also the baseline against which

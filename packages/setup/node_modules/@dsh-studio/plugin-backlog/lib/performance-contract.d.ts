@@ -288,6 +288,9 @@ export interface RankedMeasurementGap {
     readonly basis: 'duration-weighted' | 'count-known-durations';
     readonly missingMeasurement?: string;
     readonly acceptance?: readonly string[];
+    /** Observed exposure of the selected or merged gap, when available. */
+    readonly exposureMs?: number;
+    readonly knownDurationsMs?: number;
 }
 /** A candidate with its register level and gate reasons. */
 export interface CandidateEvidence extends Candidate {
@@ -411,6 +414,22 @@ export interface ProjectEvidenceMeasurement {
     readonly unlinkedChildren: number;
     readonly episodes: readonly ProjectEvidenceEpisode[];
     readonly omittedEpisodes: number;
+    /** Independent execution samples after joining child work; absent on legacy fixtures. */
+    readonly executions?: number;
+    /** Episodes that start inside the half-open window. */
+    readonly episodeStarts?: number;
+    /** Exact measured sums provided by observability; never inferred from percentiles. */
+    readonly measuredDurationMs?: number;
+    readonly measuredActiveMs?: number;
+    readonly durationComplete?: boolean;
+    readonly activeComplete?: boolean;
+    /** Per-metric coverage (usage coverage gates token resources, not temporal durations). */
+    readonly metricCoverage?: {
+        readonly duration: number;
+        readonly active: number;
+        readonly resources: number;
+        readonly toolCalls: number;
+    };
     readonly activeMinutes: ProjectEvidenceDistribution;
     readonly durationMinutes: ProjectEvidenceDistribution;
     readonly tokensPerEpisode: ProjectEvidenceDistribution;

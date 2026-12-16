@@ -2306,7 +2306,7 @@ describe('issue publisher', () => {
     expect(record?.pending).toBeUndefined()
   })
 
-  it('clears the pending note only after a complete labelled list proves the issue absent', async () => {
+  it('clears the pending note only after a complete unlabelled marker search proves the issue absent', async () => {
     const { root, github, config } = await setup()
     const call = input(root, github, config, { occurrence: 'window-1' })
     const fingerprint = fingerprintOf('exploratory', call.title)

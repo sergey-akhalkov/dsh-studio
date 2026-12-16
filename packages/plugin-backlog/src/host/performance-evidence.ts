@@ -604,9 +604,19 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
   const confirmed = merged.conflictConfirmed
     ? undefined
     : scaledRange(observedConfirmed ?? merged.ownerImpact?.confirmed, perDay)
-  const estimated = merged.conflictEstimated
+  const estimatedRange = merged.conflictEstimated
     ? undefined
     : scaledRange(observedEstimated ?? merged.ownerImpact?.estimated, perDay)
+  // A waiting estimate cannot exceed the proven reduction in time to the result.
+  const engineeringPerDay =
+    engineering.engineeringMs === undefined ? undefined : engineering.engineeringMs * perDay
+  const estimated =
+    estimatedRange === undefined || engineeringPerDay === undefined
+      ? estimatedRange
+      : {
+          lowerMs: Math.min(estimatedRange.lowerMs, engineeringPerDay),
+          upperMs: Math.min(estimatedRange.upperMs, engineeringPerDay),
+        }
   const unknown = [
     ...engineering.unknown,
     ...(merged.conflictConfirmed ? ['owner-impact-conflict:confirmed'] : []),
@@ -1036,12 +1046,22 @@ export async function collectPerformanceEvidence(
         confirmationObservation === undefined
           ? undefined
           : clipObservation(confirmationObservation, bounds)
-      const candidate = candidateOf(
+      const computed = candidateOf(
         mergeObservations(
           clippedConfirmation === undefined ? group : [...group, clippedConfirmation],
         ),
         windowDays,
       )
+      const candidate =
+        confirmation === undefined
+          ? computed
+          : {
+              ...computed,
+              ...(confirmation.interval === undefined ? {} : { interval: confirmation.interval }),
+              ...(confirmation.acceptance === undefined
+                ? {}
+                : { acceptance: confirmation.acceptance }),
+            }
       if (candidate.claim !== 'direct') return candidate
       const repeated = repeatGroups.get(id) ?? []
       const confirmedBaseline = confirmation?.baseline ?? clippedConfirmation?.baseline

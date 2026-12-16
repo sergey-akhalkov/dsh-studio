@@ -183,7 +183,7 @@ export function evaluateCandidate(candidate: Candidate): CandidateEntry {
         reason === 'dependency-graph-unsupported' ||
         reason === 'engineering-impact-unsupported',
     )
-    if (unknownEngineering || (engineering !== undefined && engineering <= 0)) {
+    if (unknownEngineering || engineering === undefined || engineering <= 0) {
       gate.push('critical-path-unproven')
     }
   }

@@ -114,6 +114,11 @@ export interface ExistingChange {
         readonly mechanism: string;
         readonly acceptance: readonly string[];
         readonly verified: boolean;
+        /** Confirmed observed cost of the remainder measurement itself. */
+        readonly exposureMs?: number;
+        readonly knownDurationsMs?: number;
+        readonly blockedDecision?: string;
+        readonly checkedSources?: readonly string[];
     };
 }
 export interface ExistingPullRequest {
@@ -141,6 +146,11 @@ export interface ExistingPrivateRecord {
         readonly mechanism: string;
         readonly acceptance: readonly string[];
         readonly verified: boolean;
+        /** Confirmed observed cost of the remainder measurement itself. */
+        readonly exposureMs?: number;
+        readonly knownDurationsMs?: number;
+        readonly blockedDecision?: string;
+        readonly checkedSources?: readonly string[];
     };
 }
 export interface ExistingWork {
@@ -166,6 +176,10 @@ export interface ReconciliationResult {
     readonly uncoveredRemainder?: {
         readonly mechanism: string;
         readonly acceptance: readonly string[];
+        readonly exposureMs?: number;
+        readonly knownDurationsMs?: number;
+        readonly blockedDecision?: string;
+        readonly checkedSources?: readonly string[];
     };
 }
 /**
@@ -195,6 +209,7 @@ export interface PublicationSelection {
     readonly missingMeasurement?: string;
     readonly mechanism?: string;
     readonly acceptance?: readonly string[];
+    readonly exposureMs?: number;
 }
 /**
  * Select the highest-ranked eligible verified optimization, otherwise the

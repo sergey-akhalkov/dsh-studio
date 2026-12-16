@@ -180,8 +180,8 @@ in the same section order.
 
 - `PublishInput.guardNow` is a `() => number` clock function (not a number); `authorizeWrite` evaluates it
   for every operation, and `PublishToolDeps.now` supplies the same function to the tool guard.
-- `InvestigationConfirmation` interval/acceptance merge into the candidate with explicit conflict
-  unknowns/gates; confirmation owner waits are clipped to the window; confirmation gap
+- `InvestigationConfirmation` interval/acceptance merge into the candidate, retaining the confirmation's
+  values with explicit conflict unknowns/gates; confirmation owner waits are clipped to the window; confirmation gap
   exposure/known-duration numbers are discarded (0) and replaced only by the measured duration sum when
   present. A dependency-unsupported/zero-engineering impact gates optimization as
   `critical-path-unproven`; `impact.unknown` carries interval-conflict/acceptance-conflict and gate

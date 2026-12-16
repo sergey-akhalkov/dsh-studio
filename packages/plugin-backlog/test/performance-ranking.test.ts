@@ -346,9 +346,16 @@ describe('performance ranking', () => {
   it('refuses an optimization when the selected estimated range breaks the uncertainty gate', () => {
     const wide = candidate({
       id: 'wide',
-      impact: { confirmed: range(10, 10), estimated: range(10, 110) },
+      impact: {
+        confirmed: range(10, 10),
+        estimated: range(10, 110),
+        engineeringMs: 200 * MINUTE,
+      },
     })
-    const narrow = candidate({ id: 'narrow', impact: { estimated: range(9, 11) } })
+    const narrow = candidate({
+      id: 'narrow',
+      impact: { estimated: range(9, 11), engineeringMs: 200 * MINUTE },
+    })
     const entries = register([wide, narrow])
     const ranking = rankCandidates(entries)
     expect(ranking.mode).toBe('estimated')

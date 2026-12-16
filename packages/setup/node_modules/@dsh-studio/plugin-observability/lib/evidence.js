@@ -177,6 +177,23 @@ export async function collectProjectEvidence(options) {
         tokensPerEpisode: evidenceDistribution(measuredUsage.map((entry) => entry.usage.total)),
         toolCallsPerEpisode: evidenceDistribution(work.map((entry) => entry.toolCalls)),
         coverage: usageCoverage(attributed, window),
+        executions: work.length,
+        episodeStarts: work.filter((entry) => entry.episode.start >= from && entry.episode.start < to)
+            .length,
+        measuredDurationMs: work.reduce((sum, entry) => sum + clippedSpanMs(entry.episode, window), 0),
+        measuredActiveMs: work.reduce((sum, entry) => sum + entry.activeMs, 0),
+        durationComplete: work.length > 0 &&
+            work.filter((entry) => clippedSpanMs(entry.episode, window) > 0).length === work.length,
+        activeComplete: work.length > 0 &&
+            work.every((entry) => Number.isFinite(entry.activeMs) && entry.activeMs >= 0),
+        metricCoverage: {
+            duration: work.length === 0
+                ? 0
+                : work.filter((entry) => clippedSpanMs(entry.episode, window) > 0).length / work.length,
+            active: work.length > 0 && work.every((entry) => entry.activeMs >= 0) ? 1 : 0,
+            resources: usageCoverage(attributed, window).coverage,
+            toolCalls: work.length > 0 && work.every((entry) => entry.toolCalls >= 0) ? 1 : 0,
+        },
     };
     return { ok: true, evidence };
 }

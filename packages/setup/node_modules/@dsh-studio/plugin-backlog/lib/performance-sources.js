@@ -136,7 +136,7 @@ export function createPerformanceSources(apis) {
                 };
             };
             const diagnostics = [];
-            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref, unit) => {
+            const makeObservation = (id, mechanism, lossClass, distribution, scale, ref, unit, coverage, durations) => {
                 const percentiles = toPercentiles(distribution, scale);
                 if (distribution.n === 0 || percentiles === undefined) {
                     diagnostics.push({
@@ -154,20 +154,30 @@ export function createPerformanceSources(apis) {
                     mechanism,
                     source: 'sessions',
                     unit,
-                    durations: [],
+                    durations: [...durations],
                     percentiles,
-                    occurrences: distribution.n,
-                    samples: evidence.sessions,
-                    coverage: evidence.coverage.coverage,
+                    occurrences: evidence.episodeStarts ?? distribution.n,
+                    samples: evidence.executions ?? evidence.episodes?.length ?? evidence.sessions,
+                    coverage,
                     ...(limitations.length === 0 ? {} : { limitations }),
                     refs: ['sessions:full-distribution', 'sessions:coverage', ref],
                 };
             };
+            const durationCoverage = evidence.metricCoverage?.duration ?? 1;
+            const activeCoverage = evidence.metricCoverage?.active ?? 1;
+            const resourceCoverage = evidence.metricCoverage?.resources ?? evidence.coverage.coverage;
+            const toolCoverage = evidence.metricCoverage?.toolCalls ?? 1;
+            const measuredDurations = evidence.measuredDurationMs !== undefined && evidence.durationComplete !== false
+                ? [evidence.measuredDurationMs]
+                : [];
+            const measuredActive = evidence.measuredActiveMs !== undefined && evidence.activeComplete !== false
+                ? [evidence.measuredActiveMs]
+                : [];
             const observations = [
-                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes', 'ms'),
-                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes', 'ms'),
-                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode', 'tokens'),
-                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode', 'calls'),
+                makeObservation('sessions:episode-duration', 'episode-duration', 'session-activity', evidence.durationMinutes, 60_000, 'sessions:durationMinutes', 'ms', durationCoverage, measuredDurations),
+                makeObservation('sessions:episode-active', 'episode-active-duration', 'session-activity', evidence.activeMinutes, 60_000, 'sessions:activeMinutes', 'ms', activeCoverage, measuredActive),
+                makeObservation('sessions:episode-tokens', 'episode-tokens', 'session-resource', evidence.tokensPerEpisode, 1, 'sessions:tokensPerEpisode', 'tokens', resourceCoverage, []),
+                makeObservation('sessions:episode-tool-calls', 'episode-tool-calls', 'session-activity', evidence.toolCallsPerEpisode, 1, 'sessions:toolCallsPerEpisode', 'calls', toolCoverage, []),
             ].filter((observation) => observation !== undefined);
             return {
                 ok: true,
