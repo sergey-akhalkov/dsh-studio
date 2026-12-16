@@ -324,9 +324,11 @@ The live acceptance has two paths, neither part of `pnpm test` or CI:
   child Session's `assistant/message` source (`provider: "codex-cli"`, `model: "codex-default"`)
   with a completed `turn/end`, the retained answer in the parent's native `subagent-settled` notice,
   and the Codex thread rollout recording the child working directory `thread/start` received. The
-  report also records the native catalog row, the descriptor route, the child request header, the
-  `subagent/start`/`subagent/end` lifecycle (`local: true`, `stopReason: "completed"`, duration),
-  token usage, and the Codex thread-store record. Its stop phase also checks a live reasoning marker
+  report also records the native catalog row, the descriptor's continuable mode and hidden route
+  (from the descriptor where the host reports route fields, otherwise the exact child request
+  header), the `subagent/start`/`subagent/end` lifecycle (`local: true`, `stopReason: "completed"`,
+  duration), token usage, and the Codex thread-store record. Its stop phase waits for the streamed
+  assistant marker and then checks that the live reasoning marker
   persisted in the stopped child Session; its write-refusal phase asks Codex to write a marker file
   in a throwaway workspace, checks the marker and workspace are unchanged, and requires
   refusal/failure evidence in the child Session; headless checks cover the empty public `codex-cli`

@@ -661,12 +661,6 @@ async function main() {
   const descriptor = payload(child.records, 'subagent/descriptor')
   report.descriptor = descriptor ?? null
   check('descriptor is continuable', descriptor?.mode === 'continuable', descriptor?.mode)
-  check(
-    'descriptor carries the exact hidden route',
-    descriptor?.agentProvider === DEFAULT_ROUTE.provider &&
-      descriptor?.agentModel === DEFAULT_ROUTE.model,
-    `${String(descriptor?.agentProvider)}/${String(descriptor?.agentModel)}`,
-  )
 
   const requestHeader = payload(child.records, 'request/header')?.header
   report.requestHeader = requestHeader?.config ?? null
@@ -675,6 +669,19 @@ async function main() {
     requestHeader?.config?.provider === DEFAULT_ROUTE.provider &&
       requestHeader?.config?.model === DEFAULT_ROUTE.model,
     `${String(requestHeader?.config?.provider)}/${String(requestHeader?.config?.model)}`,
+  )
+  // DSH 0.3 descriptor v3 omits route fields; fall back to the child request header.
+  const descriptorRoute = {
+    provider: descriptor?.agentProvider ?? requestHeader?.config?.provider ?? null,
+    model: descriptor?.agentModel ?? requestHeader?.config?.model ?? null,
+    source: descriptor?.agentProvider === undefined ? 'child request header' : 'child descriptor',
+  }
+  report.descriptorRoute = descriptorRoute
+  check(
+    'descriptor or child request header carries the exact hidden route',
+    descriptorRoute.provider === DEFAULT_ROUTE.provider &&
+      descriptorRoute.model === DEFAULT_ROUTE.model,
+    `${descriptorRoute.source}: ${String(descriptorRoute.provider)}/${String(descriptorRoute.model)}`,
   )
 
   const assistants = payloads(child.records, 'assistant/message')
@@ -736,10 +743,7 @@ async function main() {
   )
   report.rootPicker = {
     catalog: catalogEntry ?? null,
-    descriptorRoute: {
-      provider: descriptor?.agentProvider ?? null,
-      model: descriptor?.agentModel ?? null,
-    },
+    descriptorRoute,
   }
   check(
     'root public catalog advertises no codex-cli models',
@@ -749,10 +753,10 @@ async function main() {
     catalogEntry ?? 'no codex-cli catalog observation',
   )
   check(
-    'child descriptor keeps the hidden route for picker absence',
-    descriptor?.agentProvider === DEFAULT_ROUTE.provider &&
-      descriptor?.agentModel === DEFAULT_ROUTE.model,
-    `${String(descriptor?.agentProvider)}/${String(descriptor?.agentModel)}`,
+    'child route stays hidden from the root picker',
+    descriptorRoute.provider === DEFAULT_ROUTE.provider &&
+      descriptorRoute.model === DEFAULT_ROUTE.model,
+    `${descriptorRoute.source}: ${String(descriptorRoute.provider)}/${String(descriptorRoute.model)}`,
   )
   const start = baselineObserver.find(
     (entry) => entry.type === 'subagent/start' && entry.id === childId,
