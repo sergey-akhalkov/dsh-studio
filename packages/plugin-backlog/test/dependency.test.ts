@@ -3866,4 +3866,42 @@ describe('dependency code P1 regressions', () => {
     const add = harnessed.gitCalls.find((args) => args[0] === 'add')
     expect(add).toContain(generated)
   })
+
+  it('completes a machine-only batch after the command and individual verification succeed', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [{ id: 'uv', shape: 'presence', pinned: null }],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'uv',
+          state: 'update',
+          current: '0.1.0',
+          target: '0.2.0',
+          latest: '0.2.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment('uv', '0.1.0', '0.2.0')],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: 'uv' }] })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      ready: true,
+      pullRequest: null,
+    })
+    expect(harnessed.calls.some((line) => line.includes('uv') && line.includes('--version'))).toBe(
+      true,
+    )
+  })
 })
