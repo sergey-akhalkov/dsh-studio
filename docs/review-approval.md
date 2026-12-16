@@ -12,6 +12,11 @@ that produces and evaluates the records is described in
   `taskId`, and `verdict` match and whose findings are empty.
 - `ERROR`, `FINDINGS`, a missing or malformed record, and a checked line that is not a numbered task
   are not approval. Unchecked tasks are reported but not required.
+- Acceptance is P0-only on every round and scope: only a reproduced in-envelope P0 blocks, and a
+  `PASS` may carry P1 observations retained in the local review record. A focused `PASS` must close
+  every prior P0 and add no new P0; open and new P1 observations are permitted. Every open prior
+  finding preserves its recorded severity through intermediate `FINDINGS` and `PASS`, and a
+  severity mismatch is invalid output with no approval.
 - The task id is `sha256(<whitespace-normalized task text>)` truncated to 16 hex characters, so
   editing a checked task's text loses its approval and requires a re-review.
 - The engine computes approval from the change, independent of which session ticked a task. A
@@ -91,6 +96,29 @@ Integration records may carry optional `reviewedHead`, `baseRef`, `baseHead`, an
 `resolutionRevision` fields. Older records without them stay readable and keep their original
 whole-worktree comparison, but a managed merge requires the reviewed revision and its committed
 inputs to be established unambiguously; otherwise it refuses and asks for a fresh review.
+
+## Deferred P1 observations
+
+A current `PASS` may carry P1 observations; they never block approval and stay out of portable task
+approvals, whose `findings` array remains empty. Before archive, the lead defers a P1 by keeping it
+in the existing local review record under `.dsh/workflows/records/` and leaving the reviewed inputs
+unchanged; no additional write is required. Do not create or edit the active change's `issues.md`
+(or any other reviewed file) to record a deferral: the artifact and worktree digests bind those
+inputs, so the edit invalidates the whole-spec and integration evidence, and no digest exclusion
+applies.
+
+When a local record containing deferred observations is about to be superseded or its lane
+worktree retired, the lead collects the unresolved observations through the existing lane handoff
+first. Neither review records nor deferred findings are copied into a portable approval.
+
+The standard archive transition moves the reviewed change unchanged and synchronizes exactly the
+reviewed delta specifications; it adds no deferral edit, and the archive continuity and managed
+merge checks keep their full force. Only after the standard archive and any managed merge relying
+on that integration evidence have completed does the lead consolidate the remaining observations
+into the archived change's `issues.md` as a separate documentation follow-up under the existing
+archive audit rules, preserving existing entries and avoiding duplicates. If the change is parked
+or the archive or dependent managed merge is incomplete, the deferrals stay in local records and
+handoffs and the archived documentation update is postponed.
 
 ## Archive continuity and clean transitions
 

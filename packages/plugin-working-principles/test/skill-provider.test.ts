@@ -219,6 +219,45 @@ describe('working-principles plugin', () => {
     expect(definition?.content).toContain('first-party guidance adapted for this Harness')
   })
 
+  it('loads review guidance with the repair order, bounded budget, and deferral timing', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
+    expect(provider).toBeDefined()
+    expect(candidate).toBeDefined()
+    if (provider === undefined || candidate === undefined) return
+
+    const definition = await provider.get(candidate, {})
+    expect(definition?.name).toBe('working-principles')
+    const guidance = collapse(definition?.content ?? '')
+    const repairedInOrder = [
+      'remove the unnecessary path',
+      'eliminate the state that permits the failure',
+      'simplify or tighten the contract',
+      'reuse or consolidate an existing mechanism',
+      'repair the shared root cause',
+      'add a local guard only when the earlier options cannot satisfy the approved contract',
+    ]
+    const positions = repairedInOrder.map((step) => guidance.toLowerCase().indexOf(step))
+    expect(positions.every((position) => position >= 0)).toBe(true)
+    expect(positions).toEqual([...positions].sort((left, right) => left - right))
+
+    expect(guidance).toContain('one initial review and at most one repair and re-review')
+    expect(guidance).toContain('only a current `PASS` ends the obligation')
+    expect(guidance).toContain('send the work back to design or park the change')
+    expect(guidance).toContain("never edit the active change's `issues.md` to record a deferral")
+    expect(guidance).toContain('before archive without editing the reviewed inputs')
+    expect(guidance).toContain(
+      'After the standard archive and any managed merge relying on that integration evidence have completed',
+    )
+    expect(guidance).toContain("archived change's `issues.md`")
+    expect(guidance).toContain('preserving existing entries and avoiding duplicates')
+    expect(guidance).not.toContain('Three rounds is enough')
+    expect(guidance).not.toContain("deferred to the change's `issues.md`")
+  })
+
   it('returns nothing for a name it does not ship', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()

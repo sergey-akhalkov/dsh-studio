@@ -2,7 +2,7 @@
 
 This page carries the repository detail that [AGENTS.md](../AGENTS.md) summarizes. The fast path is
 capped at 16,000 bytes by `scripts/lib/workspace.ts` and enforced by `pnpm validate:repo`;
-`AGENTS.md` currently measures 15,995 bytes. Put new repository-wide detail here (or in an
+`AGENTS.md` currently measures 15,973 bytes. Put new repository-wide detail here (or in an
 existing page) rather than in `AGENTS.md`.
 
 ## Repository map: handwritten vs generated
@@ -427,6 +427,26 @@ the OpenSpec panel's Archive button then works without a blocker. A green code g
 alone, or a fully checked task list alone is not completion. The click remains the owner's final
 authorization, but an agent does not report a change as ready from a subset of that evidence.
 
+Review acceptance is P0-only on every round and scope: only a reproduced in-envelope P0 blocks a
+unit, a `PASS` may carry P1 observations retained in the local record, and a focused `PASS` closes
+every prior P0 with no new P0 while permitting open and new P1 observations. A repair round takes
+the first sufficient in-scope fix in the shared repair order
+([docs/workflows.md](workflows.md#review-severity-rubric)), keeps required validation, error
+handling, and safety checks, adds a regression at the affected boundary, and does not add scenarios
+outside the approved plan. Each review unit gets one initial review plus at most one repair and
+re-review; a P0 that survives sends the work back to design or parks the change. The budget grants
+no approval, engine review eligibility stays uncapped, and only a current `PASS` ends the unit.
+
+Deferring a P1 before archive means retaining it in the existing local review record and leaving
+the reviewed inputs unchanged; never edit the active change's `issues.md` or any reviewed file for
+a deferral, because the artifact digest binds it and would invalidate whole-spec and integration
+evidence. Collect unresolved observations through lane handoffs before a record is superseded or a
+worktree retired, and never copy them into portable approvals. The standard archive stays
+byte-identical; after archive and any dependent managed merge complete, consolidate the remaining
+observations into the archived change's `issues.md` as a separate documentation follow-up under the
+existing archive audit rules, preserving entries and avoiding duplicates. A parked or incomplete
+transition keeps the local deferrals.
+
 This repository opts in with `openspec/review-approval.json` (`archiveGate: true`, `taskRule:
 task-review`, the `v0.12.0` cutoff, and the grandfathered changes). With the marker, the workflows
 pre-execute archive gate refuses `openspec archive` and `mv`/`Move-Item`/`git mv` from
@@ -582,6 +602,10 @@ pnpm test:watch                                      # watch
 repository scans, and the workspace instruction-file budget. Tests that load built `lib/**` output
 need `pnpm build` first (or `pnpm check`, which builds before testing). Tests that need machine-path
 fixtures compose them at runtime so `validate:repo` does not flag the test file.
+
+A live acceptance runs locally in a throwaway `DSH_HOME` with a fake change; never ask the owner to
+drive it. Check Workflows in Chromium through built-in DSH Computer use's accessibility tree on a
+throwaway Web host, never reporting it unavailable.
 
 ## CI gate (what blocks a merge)
 
@@ -856,7 +880,9 @@ eligible due row and explicit start without launching a reviewer. After the firs
 focused re-review is used when the latest authoritative PASS/FINDINGS baseline covers the same
 frozen plan and the complete comparison from its reviewed tree fits 200 paths, 400 lines, and
 32 KiB (an empty verified diff is eligible for a post-conflict round); otherwise the full prompt
-is used. A focused PASS must close every prior finding and have zero findings.
+is used. Focused review uses the same P0-only acceptance: a focused PASS must close every prior P0
+and contain no new P0, while open and new P1 observations are permitted and recorded, and every open
+prior finding retains its original recorded severity through `FINDINGS` and `PASS`.
 
 Verified clean automatic merges, base updates, and the standard archive preserve the integration
 PASS; unreviewed commits, edits hidden in administrative commits, and unverifiable transitions

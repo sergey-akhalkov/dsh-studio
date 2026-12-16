@@ -66,10 +66,8 @@ Path-by-path table:
 
 ## 4. Create a new plugin package
 
-Name it `packages/plugin-<name>`, package name `@dsh-studio/plugin-<name>`. Start from the closest
-existing package shape (`packages/plugin-rust` is Host-only); a bundle that only connects an external
-MCP server can skip the TypeScript project. The full checklist — manifest, fragment, Host/Client
-halves, metadata, tsconfig reference, tests, regeneration, README row, definition of done — is
+Name it `packages/plugin-<name>`, package name `@dsh-studio/plugin-<name>`; start from the closest
+existing package shape (`packages/plugin-rust` is Host-only). The full checklist is
 [docs/contributing.md](docs/contributing.md#create-a-new-plugin-package-the-main-task).
 
 ## 5. OpenSpec workflow (requirements are spec-driven)
@@ -92,9 +90,13 @@ live worktree, restore snapshots or defer writes; a user stop wins over every ga
 and revokes its gate messages. Stop mid-task with a `workflows` `note`, not a tick; a code-changing
 turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
 
-**Review threshold.** P0 blocks only with a reproduction of a rubric class
-([docs/workflows.md](docs/workflows.md#review-severity-rubric)); the rest is P1/hardening, and after
-a unit's third round only a new P0 blocks.
+**Review threshold.** Only a reproduced in-envelope P0 blocks, on every round and scope; P1
+observations never block a `PASS`. Each unit gets one initial review plus at most one repair and
+re-review: fix P0s in the shared repair order, defer P1s in local records without editing reviewed
+inputs, and send a surviving P0 back to design or park the change. Only a current `PASS` approves
+and engine eligibility stays uncapped. Defer P1s locally without editing inputs; move them to the
+archived change's `issues.md` only after archive and any dependent managed merge.
+Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
 
 **Review and gate ownership.** `workflows` owns every review and gate close; `goal-continuity` keeps
 its row and checkpoint legacy source, and a legacy behavior moves to `own` only after the tracked
@@ -127,8 +129,8 @@ the owner explicitly asks for local scope.
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
 the client devDependencies together, then `pnpm gen`, scoped checks, and release. The range is the
-installer's only allowlist; CI tests the newest published version matching it, so an in-range DSH
-update needs no `dsh.json`/`install.ps1` edit.
+installer's only allowlist; in-range updates need no list edit.
+Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 
@@ -142,10 +144,8 @@ Detail: [docs/releasing.md](docs/releasing.md).
 
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
-output need `pnpm build` first. A live acceptance runs locally in a throwaway `DSH_HOME` with a fake
-change; never ask the owner to drive it. Check Workflows in Chromium via built-in DSH Computer use's
-accessibility tree on a throwaway Web host; never report it unavailable.
-Detail: [docs/contributing.md](docs/contributing.md#tests).
+output need `pnpm build` first. Detail, including local live acceptance and Workflows-view checks:
+[docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
 
@@ -179,8 +179,7 @@ Matrix, step list, and local reproduction:
   provenance tests pin sizes and SHA-256.
 - **`packages/setup` is outside the pnpm workspace on purpose.** Never add it or run installs inside
   it: pnpm would prune the tracked vendored `node_modules` tree.
-- **No install-time scripts** in any published manifest; prebuilt `lib/` ships so git installs and
-  the market need no build approval.
+- **No install-time scripts** in any published manifest; prebuilt `lib/` ships.
 - **`engines.dsh` must be byte-identical to `dsh.json` -> `enginesDsh`**, and `install.ps1`'s
   `$DshEngineRange` plus both bundle lists stay in sync with `dsh.json`; `validate:repo` enforces it.
   The engines range is the installer's only version allowlist.
