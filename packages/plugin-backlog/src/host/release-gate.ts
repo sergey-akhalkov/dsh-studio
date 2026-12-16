@@ -95,11 +95,16 @@ export async function runReleaseGate(input: {
   readonly root: string
   readonly runner: CommandRunner
   readonly expectedIssues?: readonly number[]
+  readonly baselineTag?: string
   readonly signal?: AbortSignal
 }): Promise<ReleaseGateResult> {
   const stages: ReleaseGateStage[] = []
   for (const step of RELEASE_GATE_COMMANDS) {
-    const invocation = commandInvocation('pnpm', step.args)
+    const args =
+      step.name === 'pnpm issues:close' && input.baselineTag !== undefined
+        ? [...step.args, '--from', input.baselineTag]
+        : step.args
+    const invocation = commandInvocation('pnpm', args)
     const result = await input.runner.run(invocation.command, invocation.args, {
       cwd: input.root,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -672,6 +677,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       root: input.root,
       runner: input.runner,
       expectedIssues: plan.issues,
+      baselineTag: plan.baseline.tag,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (!gate.ok) {

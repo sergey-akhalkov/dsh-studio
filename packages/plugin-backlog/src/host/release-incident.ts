@@ -16,7 +16,7 @@ import type { ReleaseState } from './release-state.js'
  */
 
 export function releaseIdentityOf(state: ReleaseState): string {
-  return `${state.runId}/${state.baseline?.tag ?? 'untagged'}/${state.version}/${state.head}`
+  return `${state.baseline?.tag ?? 'untagged'}/${state.version}/${state.head}`
 }
 
 /** The stable hidden marker of one repository's release incident. */

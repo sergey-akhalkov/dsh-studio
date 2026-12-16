@@ -41,6 +41,7 @@ export declare function runReleaseGate(input: {
     readonly root: string;
     readonly runner: CommandRunner;
     readonly expectedIssues?: readonly number[];
+    readonly baselineTag?: string;
     readonly signal?: AbortSignal;
 }): Promise<ReleaseGateResult>;
 /** The read-only live-review service the release preparation consults. */

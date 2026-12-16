@@ -120,6 +120,22 @@ describe('close-issues planner', () => {
     expect(defaultLines).toEqual(['#9 mid', '#12 mid'])
   })
 
+  it('uses the previous stable release tag as the default closeout window across prerelease tags', async () => {
+    const root = await gitRepo()
+    await commitArchive(root, '2026-11-01-old', '# Proposal\n\nFixes #4\n')
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(root, '2026-11-20-mid', '# Proposal\n\nFixes #9\n')
+    git(root, ['tag', 'v1.1.0-rc.1'])
+    await writeFile(join(root, 'README.md'), '# released\n', 'utf8')
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-q', '-m', 'release v1.1.0'])
+    git(root, ['tag', 'v1.1.0'])
+
+    const lines: string[] = []
+    expect(main(['--version', 'v1.1.0'], { root, out: (line) => lines.push(line) })).toBe(0)
+    expect(lines).toEqual(['#9 mid'])
+  })
+
   it('plans the fixture window with the earliest change winning and a Refs-only change ignored', () => {
     const plan = planFromChanges([
       {

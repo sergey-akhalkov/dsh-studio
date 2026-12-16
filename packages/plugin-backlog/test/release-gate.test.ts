@@ -148,6 +148,21 @@ describe('complete local release gate', () => {
     expect(bad.failedStage).toBe('closeout')
     expect(bad.reason).toContain('unreadable JSON')
   })
+
+  it('runs the closeout dry run against the planned release baseline tag', async () => {
+    const runner = gateRunner({ closeout: '[{"issue":7}]' })
+    const result = await runReleaseGate({
+      root: '/automation',
+      runner,
+      expectedIssues: [7],
+      baselineTag: 'v6.1.0',
+    })
+    expect(result.ok).toBe(true)
+    const last = runner.calls.at(-1)
+    expect(last?.args).toEqual(
+      commandInvocation('pnpm', ['run', 'issues:close', '--', '--json', '--from', 'v6.1.0']).args,
+    )
+  })
 })
 
 describe('isolated release preparation preflight', () => {

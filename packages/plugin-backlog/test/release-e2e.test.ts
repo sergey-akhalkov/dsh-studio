@@ -145,9 +145,12 @@ function localRemoteWrapper(remote: string): CommandRunner {
         return defaultCommandRunner.run('git', ['ls-remote', remote, ...args.slice(2)], options)
       }
       if (command === 'git' && args[0] === '-c' && args[2] === 'push') {
+        const forwarded = args
+          .slice(3)
+          .map((arg) => (arg === 'https://github.com/owner/repo.git' ? remote : arg))
         return defaultCommandRunner.run(
           'git',
-          ['-c', args[1] ?? 'push.followTags=false', 'push', remote, args[4] ?? ''],
+          ['-c', args[1] ?? 'push.followTags=false', 'push', ...forwarded],
           {
             ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
             ...(options?.signal === undefined ? {} : { signal: options.signal }),

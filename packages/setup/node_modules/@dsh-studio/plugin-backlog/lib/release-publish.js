@@ -421,7 +421,14 @@ export async function publishPreparedRelease(input) {
                 state: saved,
             };
         }
-        const pushed = await input.git.run('git', ['-c', 'push.followTags=false', 'push', url, `${commit}:refs/heads/main`], {
+        const pushed = await input.git.run('git', [
+            '-c',
+            'push.followTags=false',
+            'push',
+            `--force-with-lease=refs/heads/main:${head}`,
+            url,
+            `${commit}:refs/heads/main`,
+        ], {
             cwd: input.root,
             env: pushEnvironment(input.token),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
