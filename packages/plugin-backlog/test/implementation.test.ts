@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -110,14 +111,35 @@ class Stub implements CommandRunner {
     args: readonly string[],
     options?: { readonly env?: NodeJS.ProcessEnv },
   ): Promise<CommandResult> {
+    let result = this.handle(command, args)
+    if (
+      command === 'git' &&
+      args[0] === 'show' &&
+      result.exitCode === 0 &&
+      result.stdout.trim() === ''
+    ) {
+      const match = /^[0-9a-f]{40}:openspec\/changes\/([^/]+)\/tasks\.md$/u.exec(args[1] ?? '')
+      const root = match?.[1] === undefined ? undefined : latestPlanRoots.get(match[1])
+      if (root !== undefined) {
+        try {
+          result = ok(
+            readFileSync(join(root, 'openspec', 'changes', match?.[1] ?? '', 'tasks.md'), 'utf8'),
+          )
+        } catch {
+          // Leave the handler's result unchanged when no plan file exists.
+        }
+      }
+    }
     this.calls.push({
       command,
       args: [...args],
       ...(options?.env === undefined ? {} : { env: options.env }),
     })
-    return Promise.resolve(this.handle(command, args))
+    return Promise.resolve(result)
   }
 }
+
+const latestPlanRoots = new Map<string, string>()
 
 function configAt(directory: string): ReturnType<typeof parseBacklogConfig> {
   return parseBacklogConfig(undefined, directory)
@@ -190,16 +212,28 @@ function laneStatusApi(
 ): ReviewStatusApi {
   return {
     summaries: () => Promise.resolve({}),
-    sectionVerdicts: (workspace, _change, sections) => {
+    assignmentStatus: (workspace, request) => {
       const lane = /-lane-[a-z0-9-]+-(\d+)$/u.exec(workspace)
       const verdicts = lane?.[1] === undefined ? undefined : lanes[Number(lane[1])]
-      if (verdicts === undefined) return Promise.resolve({})
-      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
-      for (const section of sections) {
-        const verdict = verdicts[section]
-        if (verdict !== undefined) found[section] = verdict
-      }
-      return Promise.resolve(found)
+      const unit = request.kind === 'task' ? 'the change' : (request.sectionKey ?? '')
+      const verdict = verdicts?.[unit]
+      const checkedTaskIds = request.assignedTaskIds ?? []
+      return Promise.resolve({
+        status:
+          verdict === 'PASS'
+            ? ('current-pass' as const)
+            : verdict === 'FINDINGS'
+              ? ('current-findings' as const)
+              : verdict === 'ERROR'
+                ? ('current-error' as const)
+                : ('pending' as const),
+        current: verdict === 'PASS',
+        kind: request.kind,
+        change: request.change,
+        worktree: workspace,
+        checkedTaskIds,
+        reason: 'test lane status',
+      })
     },
   }
 }
@@ -281,7 +315,8 @@ const WRITE_COMMANDS: ReadonlySet<string> = new Set([
 function writtenCalls(stub: Stub): RecordedCall[] {
   return stub.calls.filter(
     (call) =>
-      WRITE_COMMANDS.has(call.args[0] ?? '') ||
+      (WRITE_COMMANDS.has(call.args[0] ?? '') &&
+        (call.args[0] !== 'worktree' || call.args[1] !== 'list')) ||
       (call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create'),
   )
 }
@@ -298,6 +333,7 @@ async function writePlan(
     readonly files?: Readonly<Record<string, string>>
   } = {},
 ): Promise<void> {
+  latestPlanRoots.set(change, root)
   const files = options.files ?? {
     'proposal.md': `Fixes #${String(change.length)}\n`,
     'design.md': '# Design\n',
@@ -1603,13 +1639,25 @@ function taskReviewApi(
         }
   return {
     summaries: () => Promise.resolve(coverage),
-    sectionVerdicts: (_workspace, _change, sections) => {
-      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
-      for (const section of sections) {
-        const verdict = verdicts[section]
-        if (verdict !== undefined) found[section] = verdict
-      }
-      return Promise.resolve(found)
+    assignmentStatus: (workspace, request) => {
+      const unit = request.kind === 'task' ? 'the change' : (request.sectionKey ?? '')
+      const verdict = verdicts[unit]
+      return Promise.resolve({
+        status:
+          verdict === 'PASS'
+            ? ('current-pass' as const)
+            : verdict === 'FINDINGS'
+              ? ('current-findings' as const)
+              : verdict === 'ERROR'
+                ? ('current-error' as const)
+                : ('pending' as const),
+        current: verdict === 'PASS',
+        kind: request.kind,
+        change: request.change,
+        worktree: workspace,
+        checkedTaskIds: request.assignedTaskIds ?? [],
+        reason: 'test task status',
+      })
     },
   }
 }
@@ -1878,7 +1926,15 @@ describe('implementation pull request', () => {
         Promise.resolve({
           auth: { spec: null, tasks: { checked: 1, passed: 0, missing: ['1.1'] } },
         }),
-      sectionVerdicts: () => Promise.resolve({ 'the change': 'FINDINGS' }),
+      assignmentStatus: (workspace, request) =>
+        Promise.resolve({
+          status: 'current-findings' as const,
+          current: false,
+          kind: request.kind,
+          change: request.change,
+          worktree: workspace,
+          reason: 'test findings',
+        }),
     }
     const tool = implementationTool(root, { git: gh, gh, openspec: gh }, gate)
     const stopped = (await tool.execute(
@@ -1911,7 +1967,15 @@ describe('implementation pull request', () => {
             tasks: { checked: 1, passed: 1, missing: [], at: '2026-12-12T00:00:00.000Z' },
           },
         }),
-      sectionVerdicts: () => Promise.resolve({ 'the change': 'FINDINGS' }),
+      assignmentStatus: (workspace, request) =>
+        Promise.resolve({
+          status: 'current-findings' as const,
+          current: false,
+          kind: request.kind,
+          change: request.change,
+          worktree: workspace,
+          reason: 'test findings',
+        }),
     }
     const tool = implementationTool(root, { git: gh, gh, openspec: gh }, gate)
     await expect(
@@ -3394,8 +3458,40 @@ describe('lane status through the tool', () => {
     ]
     const reviewsWith = (entries: ReviewSettledEntry[]): ReviewStatusApi => ({
       summaries: () => Promise.resolve({}),
-      sectionVerdicts: (workspace, requestedChange, sections) =>
-        workflowsSectionVerdicts(workspace, requestedChange, sections, entries),
+      // Assignment-bound status: a PASS from an earlier checked set is stale
+      // once the section's checked task set differs from the reviewed one.
+      assignmentStatus: (workspace, request) => {
+        const markdown = readFileSync(
+          join(workspace, 'openspec', 'changes', change, 'tasks.md'),
+          'utf8',
+        )
+        let inSection = false
+        let unchecked = false
+        const checked: string[] = []
+        for (const line of markdown.split(/\r?\n/u)) {
+          if (/^##\s+/u.test(line)) {
+            inSection = line.trim() === '## 2. Second'
+            continue
+          }
+          if (!inSection) continue
+          const task = /^\s*[-*]\s*\[([ xX])\]\s+\d+(?:\.\d+)*\s+(\S.*?)\s*$/u.exec(line)
+          if (task?.[2] === undefined) continue
+          if (task[1]?.toLowerCase() === 'x') checked.push(taskIdOf(task[2]))
+          else unchecked = true
+        }
+        const covered = new Set(entries[0]?.covered ?? [])
+        const current =
+          !unchecked && checked.length === covered.size && checked.every((id) => covered.has(id))
+        return Promise.resolve({
+          status: current ? ('current-pass' as const) : ('stale' as const),
+          current,
+          kind: request.kind,
+          change,
+          worktree: workspace,
+          checkedTaskIds: checked,
+          reason: current ? 'current PASS' : 'the checked task set is stale',
+        })
+      },
     })
     const git = new Stub(() => ok())
     const earlier = implementationTool(
@@ -3435,6 +3531,21 @@ describe('lane status through the tool', () => {
     }
     expect(done.reviews).toEqual([{ change, unit: '2. Second', verdict: 'PASS' }])
     expect(done.advance.done).toBe(true)
+
+    // The old section-only verdict interface is never a fallback: without
+    // assignment-bound status the wait refuses instead of accepting an old PASS.
+    const fallback = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      {
+        summaries: () => Promise.resolve({}),
+        sectionVerdicts: () =>
+          Promise.resolve({ '2. Second': 'PASS' } as Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>),
+      },
+    )
+    await expect(fallback.execute({ action: 'status', change }, EXEC)).rejects.toThrow(
+      'assignment-bound verdicts',
+    )
   })
 
   it('binds the lane wait to the recorded dispatch tasks and assignment-aware review status', async () => {
@@ -3513,10 +3624,10 @@ describe('lane status through the tool', () => {
     expect(calls[0]).toMatchObject({
       change,
       worktree: laneWorkspace,
-      startingRevision: SHA,
       kind: 'section',
       sectionKey: '2. Second',
       headingOrdinal: 2,
+      assignedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma'), taskIdOf('Delta')],
     })
     // A current PASS that still omits the task assigned at dispatch cannot
     // complete the lane.

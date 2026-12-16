@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -419,23 +419,6 @@ function checkedTaskIds(markdown: string): string[] {
   return ids
 }
 
-/** The unchecked task numbers of one heading, or of the whole plan. */
-function uncheckedTaskIds(markdown: string, heading?: string): string[] {
-  const ids: string[] = []
-  let current: string | undefined
-  for (const line of markdown.split(/\r?\n/u)) {
-    const title = /^##\s+(.+?)\s*$/u.exec(line)
-    if (title?.[1] !== undefined) {
-      current = title[1]
-      continue
-    }
-    if (heading !== undefined && current !== heading) continue
-    const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+\S/u.exec(line)
-    if (task?.[1] !== undefined) ids.push(task[1])
-  }
-  return ids
-}
-
 function describeChange(change: string, files: ReadonlyMap<string, string>): TreeChange {
   const all = [...files.values()].join('\n')
   const capabilities = [...files.keys()].flatMap((path) => {
@@ -720,6 +703,24 @@ export async function selectEligibleChanges(
   )
   // The journal holds this run's confirmed selection: dispatch refuses a change
   // this run never selected, or one it selected at another commit.
+  const prior = await readJournal(input.root)
+  for (const entry of prior?.entries ?? []) {
+    if (
+      entry.kind === 'reservation' &&
+      entry.phase === 'confirmed' &&
+      entry.runId === input.runId &&
+      entry.change !== undefined
+    ) {
+      await appendJournalEntry(input.root, {
+        kind: 'reservation',
+        key: entry.key,
+        phase: 'released',
+        runId: input.runId,
+        change: entry.change,
+        data: { sha },
+      })
+    }
+  }
   for (const candidate of candidates) {
     await appendJournalEntry(input.root, {
       kind: 'reservation',
@@ -1112,6 +1113,9 @@ export interface LaneDispatch {
   /** The tagged worker name and its `lane-tag: <change>#<n>` description. */
   readonly worker: string
   readonly tag: string
+  /** A task outside every section is its own individual review unit. */
+  readonly kind?: 'section' | 'task'
+  readonly taskId?: string
 }
 
 export interface DispatchInput {
@@ -1154,6 +1158,42 @@ function assignmentKey(
   tasks: readonly string[],
 ): string {
   return `${change}/${sha}/${String(lane)}/${tasks.join('+')}`
+}
+
+/** The stable workflows task id of one task's normalized text. */
+function stableTaskId(text: string): string {
+  return createHash('sha256').update(text.replace(/\s+/gu, ' ').trim()).digest('hex').slice(0, 16)
+}
+
+interface PlanTask {
+  readonly number: string
+  readonly text: string
+  readonly id: string
+  readonly checked: boolean
+  readonly heading: string | undefined
+}
+
+/** Every numbered task of a fixed plan revision, with its section heading. */
+function planTasks(markdown: string): PlanTask[] {
+  const tasks: PlanTask[] = []
+  let heading: string | undefined
+  for (const line of markdown.split(/\r?\n/u)) {
+    const title = /^##\s+(.+?)\s*$/u.exec(line)
+    if (title?.[1] !== undefined) {
+      heading = title[1]
+      continue
+    }
+    const task = /^\s*[-*+]\s*\[([ xX])\]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line)
+    if (task?.[2] === undefined || task[3] === undefined) continue
+    tasks.push({
+      number: task[2],
+      text: task[3],
+      id: stableTaskId(task[3]),
+      checked: task[1]?.toLowerCase() === 'x',
+      heading,
+    })
+  }
+  return tasks
 }
 
 function laneAssignmentFile(root: string, change: string): string {
@@ -1220,13 +1260,20 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
   }
   // A claim reserves the change; only the run's confirmed selection authorizes
   // this exact revision. Another run's selection, or none, never dispatches.
-  const reservation = (await readJournal(input.root))?.entries.find(
-    (entry) =>
-      entry.kind === 'reservation' &&
-      entry.phase === 'confirmed' &&
-      entry.key === selectionKey(input.runId, input.change, input.sha),
-  )
-  if (reservation === undefined) {
+  const reservations = ((await readJournal(input.root))?.entries ?? [])
+    .filter(
+      (entry) =>
+        entry.kind === 'reservation' &&
+        entry.runId === input.runId &&
+        entry.change === input.change,
+    )
+    .sort((left, right) => left.seq - right.seq)
+  const reservation = reservations[reservations.length - 1]
+  if (
+    reservation === undefined ||
+    reservation.phase !== 'confirmed' ||
+    reservation.key !== selectionKey(input.runId, input.change, input.sha)
+  ) {
     fail(
       `the change "${input.change}" at ${input.sha} is not this run's confirmed selection; select the change for this run before dispatch`,
     )
@@ -1285,33 +1332,82 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       )
     }
   }
-  // The plan's heading position is the lane identity the workflows tag resolver
-  // reads; the dispatch's own list order is not that position when an earlier
-  // section was already checked.
-  const plan = await readFile(
-    join(input.root, 'openspec', 'changes', input.change, 'tasks.md'),
-    'utf8',
-  ).catch(() => undefined)
+  // The plan is read from the fixed starting revision: a working tasks.md edit
+  // at the same HEAD is never the plan this dispatch assigns.
+  const shownPlan = await input.git.run(
+    'git',
+    ['show', `${input.sha}:openspec/changes/${input.change}/tasks.md`],
+    options,
+  )
+  if (shownPlan.exitCode !== 0 || shownPlan.stdout.trim() === '') {
+    fail(
+      `the selected plan of "${input.change}" at ${input.sha} could not be read: ${firstLine(shownPlan.stderr) || 'empty tasks.md'}`,
+    )
+  }
+  const plan = shownPlan.stdout
+  const parsedTasks = planTasks(plan)
   const ordinals = new Map<string, number>()
-  if (plan !== undefined) {
-    let number = 0
-    for (const line of plan.split(/\r?\n/u)) {
-      const heading = /^##\s+(.+?)\s*$/u.exec(line)
-      if (heading?.[1] === undefined) continue
-      number += 1
-      ordinals.set(heading[1], number)
+  let ordinal = 0
+  for (const line of plan.split(/\r?\n/u)) {
+    const heading = /^##\s+(.+?)\s*$/u.exec(line)
+    if (heading?.[1] === undefined) continue
+    ordinal += 1
+    ordinals.set(heading[1], ordinal)
+  }
+  interface WorkUnit {
+    readonly lane: number
+    readonly title: string
+    readonly kind: 'section' | 'task'
+    readonly taskId?: string
+    readonly tasks: readonly PlanTask[]
+  }
+  let units: WorkUnit[]
+  if (input.lanes.length > 0) {
+    units = input.lanes.map((title) => {
+      const lane = ordinals.get(title)
+      if (lane === undefined) {
+        fail(
+          `the lane "${title}" is not a level-2 heading of ${input.change}/tasks.md; dispatch the titles the plan names`,
+        )
+      }
+      return {
+        lane,
+        title,
+        kind: 'section' as const,
+        tasks: parsedTasks.filter((task) => !task.checked && task.heading === title),
+      }
+    })
+  } else {
+    const loose = parsedTasks.filter((task) => !task.checked && task.heading === undefined)
+    if (loose.length > 0) {
+      units = loose.map((task, index) => ({
+        lane: index + 1,
+        title: `${task.number} ${task.text}`,
+        kind: 'task' as const,
+        taskId: task.id,
+        tasks: [task],
+      }))
+    } else {
+      const headings = [...ordinals.keys()].filter((title) =>
+        parsedTasks.some((task) => !task.checked && task.heading === title),
+      )
+      if (headings.length === 0) {
+        fail(
+          `no unchecked task or level-2 heading is recorded in ${input.change}/tasks.md at ${input.sha}; dispatch the titles the plan names`,
+        )
+      }
+      units = headings.map((title) => ({
+        lane: ordinals.get(title) ?? 0,
+        title,
+        kind: 'section' as const,
+        tasks: parsedTasks.filter((task) => !task.checked && task.heading === title),
+      }))
     }
   }
-  const titleList = input.lanes.length === 0 ? ['the change'] : input.lanes
   const dispatches: LaneDispatch[] = []
   const assignments: Array<{ lane: number; key: string }> = []
-  for (const title of titleList) {
-    const lane = input.lanes.length === 0 ? 1 : ordinals.get(title)
-    if (lane === undefined) {
-      fail(
-        `the lane "${title}" is not a level-2 heading of ${input.change}/tasks.md; dispatch the titles the plan names`,
-      )
-    }
+  for (const unit of units) {
+    const { lane, title, kind } = unit
     const worktree = worktreePath(input.root, input.change, lane)
     const laneBranchName = laneBranch(input.change, lane)
     await guardRefs('lane worktree creation')
@@ -1334,6 +1430,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
           )
         }
       } else {
+        await guardRefs('lane worktree creation')
         const added = await input.git.run(
           'git',
           ['worktree', 'add', worktree, laneBranchName],
@@ -1349,6 +1446,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
           `the worktree path ${worktree} exists without lane branch ${laneBranchName}; local work is preserved and the dispatch stops`,
         )
       }
+      await guardRefs('lane worktree creation')
       const added = await input.git.run(
         'git',
         ['worktree', 'add', '-b', laneBranchName, worktree, branch],
@@ -1358,9 +1456,14 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         fail(`lane ${String(lane)} worktree could not be created: ${firstLine(added.stderr)}`)
       }
     }
-    const tasks =
-      plan === undefined ? [] : uncheckedTaskIds(plan, input.lanes.length === 0 ? undefined : title)
+    const tasks = unit.tasks.map((task) => task.number)
+    const taskIds = unit.tasks.map((task) => task.id)
+    const expectedTaskIds =
+      kind === 'task'
+        ? taskIds
+        : parsedTasks.filter((task) => task.heading === title).map((task) => task.id)
     const key = assignmentKey(input.change, input.sha, lane, tasks)
+    await guardRefs('assignment recording')
     await appendJournalEntry(input.root, {
       kind: 'assignment',
       key,
@@ -1372,6 +1475,10 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         heading: title,
         worktree,
         tasks,
+        taskIds,
+        expectedTaskIds,
+        kind,
+        ...(unit.taskId === undefined ? {} : { taskId: unit.taskId }),
         revision: input.sha,
         branch: laneBranchName,
         worker: `lane-${input.change}-${String(lane)}`,
@@ -1387,6 +1494,8 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       worktree,
       worker: `lane-${input.change}-${String(lane)}`,
       tag: `${input.change}#${String(lane)}`,
+      kind,
+      ...(unit.taskId === undefined ? {} : { taskId: unit.taskId }),
     })
   }
   // The review wait reads this assignment: the list index is not the heading
@@ -1417,13 +1526,26 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
 export interface LaneReviewStart {
   readonly change: string
   readonly definition: 'task-review'
-  readonly section: string
+  readonly section?: string
+  readonly task?: string
 }
 
 /** The explicit review starts for a dispatched set of lanes. */
 export function laneReviewStarts(change: string, lanes: readonly string[]): LaneReviewStart[] {
   const titles = lanes.length === 0 ? ['the change'] : lanes
   return titles.map((section) => ({ change, definition: 'task-review' as const, section }))
+}
+
+/** Explicit review starts matching what dispatch actually assigned. */
+export function laneReviewStartsFor(
+  change: string,
+  dispatches: readonly LaneDispatch[],
+): LaneReviewStart[] {
+  return dispatches.map((dispatch) =>
+    dispatch.kind === 'task' && dispatch.taskId !== undefined
+      ? { change, definition: 'task-review' as const, task: dispatch.taskId }
+      : { change, definition: 'task-review' as const, section: dispatch.title },
+  )
 }
 
 export type LaneVerdict = 'PASS' | 'FINDINGS' | 'ERROR' | 'PENDING'
@@ -1464,11 +1586,10 @@ export async function laneReviews(input: {
   readonly change: string
   readonly reviews: ReviewStatusApi
 }): Promise<LaneReview[]> {
-  const sectionVerdicts = input.reviews.sectionVerdicts
   const assignmentStatus = input.reviews.assignmentStatus
-  if (sectionVerdicts === undefined && assignmentStatus === undefined) {
+  if (assignmentStatus === undefined) {
     fail(
-      'the workflows review status service cannot report section verdicts; update the dsh-studio-workflows row and start a fresh session',
+      'the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session',
     )
   }
   const assignment = await readStateJson<LaneAssignment>(
@@ -1483,7 +1604,7 @@ export async function laneReviews(input: {
       `no lane assignment is recorded for "${input.change}"; dispatch the change before reading its status`,
     )
   }
-  const journal = assignmentStatus === undefined ? undefined : await readJournal(input.root)
+  const journal = await readJournal(input.root)
   const verdictOf = (status: AssignmentReviewStatus['status']): LaneVerdict =>
     status === 'current-pass'
       ? 'PASS'
@@ -1502,71 +1623,80 @@ export async function laneReviews(input: {
     ) {
       fail(`the lane assignment of "${input.change}" is unreadable; dispatch the change again`)
     }
-    if (assignmentStatus !== undefined) {
-      // Bind the wait to the confirmed dispatch fact: the lane worktree and
-      // revision plus the task ids assigned to this dispatch. A stale PASS
-      // from earlier work or a moved worktree never completes it.
-      const bound = Array.isArray(assignment.assignments)
-        ? assignment.assignments.find((record) => isRecord(record) && record.lane === assigned.lane)
+    // Bind the wait to the confirmed dispatch fact: the lane worktree,
+    // revision and stable task ids assigned to this dispatch. A stale PASS
+    // from earlier work or a moved worktree never completes it.
+    const bound = Array.isArray(assignment.assignments)
+      ? assignment.assignments.find((record) => isRecord(record) && record.lane === assigned.lane)
+      : undefined
+    const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
+    const fact =
+      key === undefined
+        ? undefined
+        : journal?.entries.find(
+            (entry) =>
+              entry.kind === 'assignment' &&
+              entry.phase === 'confirmed' &&
+              entry.key === key &&
+              entry.change === input.change,
+          )
+    const data = fact?.data
+    const taskIds =
+      data !== undefined &&
+      Array.isArray(data['taskIds']) &&
+      data['taskIds'].length > 0 &&
+      data['taskIds'].every((task) => typeof task === 'string')
+        ? (data['taskIds'] as string[])
         : undefined
-      const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
-      const fact =
-        key === undefined
-          ? undefined
-          : journal?.entries.find(
-              (entry) =>
-                entry.kind === 'assignment' &&
-                entry.phase === 'confirmed' &&
-                entry.key === key &&
-                entry.change === input.change,
-            )
-      const data = fact?.data
-      const tasks =
-        data !== undefined &&
-        Array.isArray(data['tasks']) &&
-        data['tasks'].every((task) => typeof task === 'string')
-          ? (data['tasks'] as string[])
-          : undefined
-      if (
-        tasks === undefined ||
-        data?.['worktree'] !== assigned.worktree ||
-        data?.['revision'] !== assignment.sha ||
-        data?.['section'] !== assigned.lane ||
-        data?.['heading'] !== assigned.title
-      ) {
-        fail(
-          `the lane assignment of "${input.change}" (${assigned.title}) is not bound to its confirmed dispatch; dispatch the change again`,
-        )
-      }
-      const status = await assignmentStatus(assigned.worktree, {
-        change: input.change,
-        worktree: assigned.worktree,
-        startingRevision: assignment.sha,
-        kind: 'section',
-        sectionKey: assigned.title,
-        headingOrdinal,
-      })
-      const checked = status.checkedTaskIds ?? []
-      const verdict =
-        status.status === 'current-pass'
-          ? status.current && tasks.every((task) => checked.includes(task))
-            ? 'PASS'
-            : 'PENDING'
-          : verdictOf(status.status)
-      reviews.push({ change: input.change, unit: assigned.title, verdict })
-      continue
-    }
-    if (sectionVerdicts === undefined) {
+    const expectedTaskIds =
+      data !== undefined &&
+      Array.isArray(data['expectedTaskIds']) &&
+      data['expectedTaskIds'].length > 0 &&
+      data['expectedTaskIds'].every((task) => typeof task === 'string')
+        ? (data['expectedTaskIds'] as string[])
+        : undefined
+    const kind = assigned.kind === 'task' ? 'task' : 'section'
+    const taskId = typeof assigned.taskId === 'string' ? assigned.taskId : undefined
+    if (
+      taskIds === undefined ||
+      expectedTaskIds === undefined ||
+      data?.['worktree'] !== assigned.worktree ||
+      data?.['revision'] !== assignment.sha ||
+      data?.['section'] !== assigned.lane ||
+      data?.['heading'] !== assigned.title ||
+      (kind === 'task' && (taskId === undefined || !taskIds.includes(taskId)))
+    ) {
       fail(
-        'the workflows review status service cannot report section verdicts; update the dsh-studio-workflows row and start a fresh session',
+        `the lane assignment of "${input.change}" (${assigned.title}) is not bound to its confirmed dispatch; dispatch the change again`,
       )
     }
-    const verdicts = await sectionVerdicts(assigned.worktree, input.change, [assigned.title])
-    reviews.push({
-      change: input.change,
-      unit: assigned.title,
-      verdict: verdicts[assigned.title] ?? 'PENDING',
-    })
+    const status = await assignmentStatus(
+      assigned.worktree,
+      kind === 'task' && taskId !== undefined
+        ? {
+            change: input.change,
+            worktree: assigned.worktree,
+            kind: 'task',
+            taskId,
+            assignedTaskIds: [taskId],
+          }
+        : {
+            change: input.change,
+            worktree: assigned.worktree,
+            kind: 'section',
+            sectionKey: assigned.title,
+            headingOrdinal,
+            assignedTaskIds: expectedTaskIds,
+          },
+    )
+    const checked = status.checkedTaskIds ?? []
+    const verdict =
+      status.status === 'current-pass'
+        ? status.current && taskIds.every((task) => checked.includes(task))
+          ? 'PASS'
+          : 'PENDING'
+        : verdictOf(status.status)
+    reviews.push({ change: input.change, unit: assigned.title, verdict })
   }
   return reviews
 }
@@ -4147,7 +4277,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           change,
           sha,
           lanes: dispatches,
-          reviewStarts: laneReviewStarts(change, lanes),
+          reviewStarts: laneReviewStartsFor(change, dispatches),
         }
       }
       if (action === 'status') {
