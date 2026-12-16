@@ -889,7 +889,19 @@ describe('cost per verified result basis completeness', () => {
           end: T - index * MINUTE - 2 * MINUTE,
         }),
       ),
-      coverage: { componentCoverage: 0.5 },
+      coverage: {
+        steps: 2,
+        stepsWithUsage: 1,
+        messages: 2,
+        messagesWithUsage: 1,
+        stepCoverage: 0.5,
+        messageCoverage: 0.5,
+        componentCoverage: 0.5,
+        routeCoverage: 0.5,
+        attemptCoverage: 0.5,
+        outcomeCoverage: 0.5,
+        coverage: 0.5,
+      },
     })
     const { deps } = baseDeps({
       loadTariffs: async () => ({ ok: true, present: true, entries: [], diagnostics: [] }),

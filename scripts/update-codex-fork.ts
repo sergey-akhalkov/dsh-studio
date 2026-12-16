@@ -15,10 +15,17 @@ export function runCli(
     return execFileSync(command, [...args], options) as string
   }
   const line = `${command} ${args.map((arg) => `"${arg.replaceAll('"', '""')}"`).join(' ')}`
-  return execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', line], {
+  const windowsOptions: Parameters<typeof execFileSync>[2] & {
+    windowsVerbatimArguments: boolean
+  } = {
     ...options,
     windowsVerbatimArguments: true,
-  }) as string
+  }
+  return execFileSync(
+    process.env.ComSpec ?? 'cmd.exe',
+    ['/d', '/s', '/c', line],
+    windowsOptions,
+  ) as string
 }
 
 /** Upstream files the fork patches; every one is three-way merged before any write. */
