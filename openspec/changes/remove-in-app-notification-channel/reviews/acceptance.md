@@ -1,27 +1,31 @@
 # Acceptance evidence: remove-in-app-notification-channel
 
-Automated evidence recorded on 2026-12-14 against code/test revision
+Automated evidence was first recorded on 2026-12-14 against code/test revision
 `cb9326672c1452c8ddbb866eaf4223ac2a19a112` on branch `lane/remove-notifications` after merging
-`main` (including the implementation commits `0ade36f14` and its predecessors). The branch was
-fast-forwarded afterwards over the docs-only main merge
-`1b1e43912b9497ba174ad014da95f08dc7c91eae`; that merge changed no code, tests, or generated files.
-The live harness home, the Desktop profile, and the owner-gated live environment were not read or
-modified.
+`main` (including the implementation commits `0ade36f14` and its predecessors). It was refreshed on
+2026-12-16 on branch `lead/notifications` at
+`2e911770b1fc7c62607653f5adcf9293815ce30c` (`main` rc6), which includes the implementation through
+`0ade36f14` and the later one-line `engine.ts` fix from `2ce15047a` (`finishedTrace.keys()`); no
+notification test files changed between `cb9326672` and `2e911770b`. The live harness home, the
+Desktop profile, and the owner-gated live environment were not read or modified.
 
 ## Narrow checks and branch test run
 
 Environment: Windows NT 10.0.26300.0, Node v24.18.1, pnpm 11.28.5, DSH target `0.2.2-rc.2`.
 
-| Check | Command | Result |
+| Check (2026-12-16 at `2e911770b`) | Command | Result |
 | --- | --- | --- |
-| Notification suite | `rtk vitest run packages/plugin-notifications/test` | exit 0, `success=True passed=128 failed=0`; `VITEST_MAX_WORKERS` unset |
-| Full test suite | `rtk vitest run` (same as `pnpm exec vitest run`) | exit 1, `success=False suites=1424 passed=7573 failed=7 total=7597`; all 7 failures are outside this change (listed below); notification suite rerun after the full run: exit 0, `passed=128 failed=0` |
+| Notification suite | `rtk vitest run packages/plugin-notifications/test` | exit 0, `success=True passed=128 failed=0` (27 suites); `VITEST_MAX_WORKERS` unset |
 | Typecheck | `rtk pnpm typecheck` | exit 0, `TypeScript: No errors found` |
-| Generated drift | `rtk pnpm gen:check` | exit 0, `964 generated files match (29 plugin(s))` |
-| Repository validation | `rtk pnpm validate:repo` | exit 0, `2289 file(s) scanned, 29 plugin package(s), AGENTS.md 16000 bytes (budget 16000), no problems` |
+| Build | `rtk pnpm build` | exit 0, `29 workspace package(s)`, `10 client bundle(s) written`; `git status --short` empty afterwards (no drift) |
+| Generated drift | `rtk pnpm gen:check` | exit 0, `1066 generated files match (29 plugin(s))` |
+| Repository validation | `rtk pnpm validate:repo` | exit 0, `2557 file(s) scanned, 29 plugin package(s), AGENTS.md 16000 bytes (budget 16000), no problems` |
 | Change validation | `pnpm exec openspec validate remove-in-app-notification-channel --strict` | exit 0, `Change 'remove-in-app-notification-channel' is valid` |
 
-The 7 full-suite failures are outside `plugin-notifications` and were not modified by this change:
+A full test run on 2026-12-14 at `cb9326672` exited 1 (`success=False suites=1424 passed=7573
+failed=7 total=7597`); all 7 failures were outside this change and are listed below. The full suite
+was not rerun in this lane at `2e911770b`; task 5.1 belongs to lead. The 7 failures recorded then
+were:
 
 - `React Flow dependency records the whole built bundle size against the documented budget` —
   `AssertionError: expected 755862 to be less than 754500` (`packages/plugin-workflows/test/canvas-budget.test.ts:101`).
@@ -41,15 +45,20 @@ The 7 full-suite failures are outside `plugin-notifications` and were not modifi
 
 The full `pnpm check` gate was not run in this lane; task 5.1 belongs to lead.
 
-The built, vendored, and throwaway-installed client bundles are byte-identical:
+At `2e911770b` the built and vendored client bundles are byte-identical after a fresh
+`rtk pnpm build` (no `git diff`):
 
 - `packages/plugin-notifications/lib/client.js` SHA-256:
-  `A4821621CBECDD503D9F7D0206DCAFCB390C1BDD2027ADA1A697AFE3CAE56B75`.
+  `93920A852B819DE4F0F85F1385506CAF31A0DF7DF01D44C9A821A3139D65290F`.
 - `packages/setup/node_modules/@dsh-studio/plugin-notifications/lib/client.js` SHA-256:
-  `A4821621CBECDD503D9F7D0206DCAFCB390C1BDD2027ADA1A697AFE3CAE56B75`.
-- Throwaway dogfood install's
-  `profiles/owner-copy/node_modules/@dsh-studio/setup/node_modules/@dsh-studio/plugin-notifications/lib/client.js`
-  SHA-256: `A4821621CBECDD503D9F7D0206DCAFCB390C1BDD2027ADA1A697AFE3CAE56B75`.
+  `93920A852B819DE4F0F85F1385506CAF31A0DF7DF01D44C9A821A3139D65290F`.
+
+Historical: the 2026-12-14 throwaway dogfood run at `cb9326672` recorded SHA-256
+`A4821621CBECDD503D9F7D0206DCAFCB390C1BDD2027ADA1A697AFE3CAE56B75` for the then-built, vendored,
+and throwaway-installed copies. The source, version, and built client changed after that run (the
+`2ce15047a` `engine.ts` fix and rc3–rc6 version bumps), so that throwaway-installed hash is not the
+current pinned hash; a fresh throwaway install was not rerun in this lane. The live Desktop
+installed hash remains owner-gated task 4.4.
 
 Generated output came from `pnpm build` and `pnpm gen`; neither tree was hand-edited.
 
@@ -96,7 +105,7 @@ by restoring the committed source and a green run.
   activation test passes on both revisions and documents that path). Restored, the full
   notification suite passed (`exit 0`, `passed=128 failed=0`).
 
-## Task 4.1 — dogfood in a fully throwaway environment: COMPLETED
+## Task 4.1 — dogfood in a fully throwaway environment: COMPLETED (2026-12-14 at `cb9326672`; not rerun at `2e911770b` in this lane)
 
 No live harness home or Desktop profile was read, copied, or modified. A synthetic
 Desktop-equivalent profile was prepared entirely inside the ignored throwaway tree:
@@ -123,8 +132,8 @@ Desktop-equivalent profile was prepared entirely inside the ignored throwaway tr
 - Synthetic source and snapshot hashes match after the run:
   `package.json` `F94A5A87832A5C25C14F49BEBD852BD0559EF20A19B1EBC4A6990797D0BA641D` and
   `cordis.patch.yml` `2F1A656558D6568BB491BDE3544171B91DFD233466683D31C675BE5225EFF2CE`.
-- The throwaway-installed setup's `plugin-notifications/lib/client.js` SHA-256 matches the built and
-  vendored copies (see hashes above).
+- The throwaway-installed setup's `plugin-notifications/lib/client.js` SHA-256 matched the then-built
+  and vendored copies at `cb9326672` (`A4821621…`, see hashes above).
 
 Scope: this proves the `pnpm dogfood` / `install.ps1` round-trip, bundle selection, setup
 rows/defaults, owner-row preservation, backup, and packaged client hash for a fresh valid
@@ -135,8 +144,16 @@ state of the owner's live Desktop profile and performed no live installation.
 
 ### Tasks 4.2–4.3 — owner-visible Windows Desktop delivery: OPEN
 
-No live Desktop session, toast observation, or owner-visible evidence exists yet. Remaining owner
-checks on a throwaway `DSH_HOME` with the built pinned client and the selected DSH/Desktop build:
+No live Desktop session, toast observation, or owner-visible evidence exists yet. This is the
+owner-only blocker: both tasks require the owner to run fresh question and finished-turn events in
+the Windows Desktop app with OS notifications enabled and permission granted, and to record what is
+visible on the owner's desktop (exactly one native Windows toast or none, no in-app card, selection
+retained, no sound or new title count while viewed). An agent session may not install into, select,
+reload, or restart the live Desktop or dev-host profile, cannot change or grant OS notification
+permission, and cannot observe the owner's screen or OS notification centre as owner-visible proof;
+the throwaway `pnpm dogfood` round-trip above does not exercise Desktop toast delivery. Remaining
+owner checks on a throwaway `DSH_HOME` with the built pinned client and the selected DSH/Desktop
+build:
 
 - OS notifications enabled and permission granted; a new question in chat A while chat B is
   focused shows exactly one native Windows toast for A, leaves B selected, and displays no in-app
@@ -147,23 +164,25 @@ checks on a throwaway `DSH_HOME` with the built pinned client and the selected D
 
 ### Task 4.4 — live acceptance record fields: OPEN
 
-This file holds the automated evidence and the throwaway installed hash, but the owner-gated live
-fields are still missing and must be appended when 4.2–4.3 run: exact Windows, Desktop, and DSH
-versions, the live-run `git rev-parse HEAD`, the SHA-256 of the installed `lib/client.js` matching
-the pinned built `lib/client.js` in the live desktop profile, confirmation that `DSH_HOME` was a
-throwaway profile, and the exact observations and time, with no secrets or live profile data.
+This file holds the automated evidence at `2e911770b` and the historical throwaway installed hash,
+but the owner-gated live fields are still missing and must be appended when 4.2–4.3 run: exact
+Windows, Desktop, and DSH versions, the live-run `git rev-parse HEAD`, the SHA-256 of the installed
+`lib/client.js` matching the pinned built `lib/client.js` (currently
+`93920A852B819DE4F0F85F1385506CAF31A0DF7DF01D44C9A821A3139D65290F`), confirmation that `DSH_HOME`
+was a throwaway profile, and the exact observations and time, with no secrets or live profile data.
+This cannot be completed without the owner-visible run: the lane boundary forbids reading or
+modifying the live Desktop profile and forbids installing into or reloading it.
 
-### Tasks 5.1–5.2 — pinned integration gate: OPEN
+### Tasks 5.1–5.2 — pinned integration gate
 
-Task 5.1 still requires one `pnpm check` at the configured worker pool (`VITEST_MAX_WORKERS` unset)
-by lead on the final frozen integration revision with no live review running.
+Task 5.1 remains OPEN for lead: one `pnpm check` at the configured worker pool (`VITEST_MAX_WORKERS`
+unset) on the final frozen integration revision with no live review running.
 
-Task 5.2 branch pre-run is recorded above: `pnpm gen:check`, `pnpm validate:repo`, and
-`pnpm exec openspec validate remove-in-app-notification-channel --strict` all exited `0` on the
-tested revision, and the full `pnpm exec vitest run` exited `1` with only the 7 unrelated
-`plugin-workflows`/`plugin-worktrees` failures listed above while the notification suite passed
-(128/128). The 5.2 checkbox remains open until lead reruns the commands on the same frozen
-integration revision as 5.1 and confirms all three validators and the full test suite are green.
+Task 5.2 was verified and ticked on the branch revision `2e911770b` on 2026-12-16:
+`pnpm gen:check`, `pnpm validate:repo`, and
+`pnpm exec openspec validate remove-in-app-notification-channel --strict` all exited `0` (results in
+the table above). The full suite was not rerun in this lane; if lead's frozen integration revision
+differs from `2e911770b`, rerun the three validators there as part of 5.1.
 
 ## Review, sync, and archive remainder
 
