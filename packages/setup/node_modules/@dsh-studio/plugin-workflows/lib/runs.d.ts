@@ -115,6 +115,21 @@ export interface RunStep {
     readonly failureClass?: string;
     /** The structured review settlement this step was last written from. */
     readonly settlement?: StepSettlement;
+    /** The per-run frozen review evidence, preserved when a later review replaces the record. */
+    readonly reviewEvidence?: {
+        readonly workspace?: string;
+        readonly reviewedWorktree?: string;
+        readonly reviewedRevision?: string;
+        readonly headingOrdinal?: number;
+        readonly reviewedTasks?: readonly {
+            readonly id: string;
+            readonly number: string;
+            readonly text: string;
+        }[];
+        readonly reviewedHead?: string;
+        readonly scopeDigest?: string;
+        readonly worktreeDigest?: string;
+    };
 }
 /** The review verdict/findings identity of a settlement, free of rendered text. */
 export interface StepSettlement {

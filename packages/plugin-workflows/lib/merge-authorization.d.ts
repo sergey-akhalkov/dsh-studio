@@ -62,6 +62,20 @@ export declare function writeMergeState(workspace: string, change: string, state
  */
 export declare function updateMergeState(workspace: string, change: string, update: (current: MergeState | undefined) => MergeState | undefined): Promise<MergeStateUpdate>;
 /**
+ * Read-only conflict coverage: whether the outstanding obligation still exists
+ * and whether the current integration PASS covers it. Never writes the state.
+ */
+export declare function conflictObligationStatus(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly conflict: boolean;
+    readonly covered: boolean;
+    readonly reason?: string;
+}>;
+/**
  * Reconcile an outstanding conflict obligation against the authoritative
  * integration PASS. The state is cleared only when the PASS binds the exact
  * recorded conflict and resolved revision, covers the attempted pair, and the

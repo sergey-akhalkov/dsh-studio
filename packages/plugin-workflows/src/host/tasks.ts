@@ -571,6 +571,16 @@ export function sectionCoverage(
     }
     covered.push(task)
   }
+  const checked = section.covered.map((task) => task.id)
+  if (
+    new Set(taskIds).size !== taskIds.length ||
+    taskIds.length !== checked.length ||
+    !checked.every((id) => taskIds.includes(id))
+  ) {
+    return {
+      error: `the covered task set differs from the checked task set of section "${key}"`,
+    }
+  }
   return { section, covered }
 }
 

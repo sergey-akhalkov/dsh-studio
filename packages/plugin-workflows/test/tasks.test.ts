@@ -97,6 +97,15 @@ describe('section selectors', () => {
     const moved = sectionCoverage(unchecked, '1', ids)
     expect('error' in moved && moved.error).toMatch(/is not checked in section "1"/u)
   })
+
+  it('rejects a frozen section submission that omits a checked task or repeats one', () => {
+    const covered = resolveTaskSection(SECTIONS, '1', 'auth').covered
+    const first = covered[0] as (typeof covered)[number]
+    const omitted = sectionCoverage(SECTIONS, '1', [first.id])
+    expect('error' in omitted && omitted.error).toMatch(/covered task set differs/u)
+    const repeated = sectionCoverage(SECTIONS, '1', [first.id, first.id])
+    expect('error' in repeated).toBe(true)
+  })
 })
 
 describe('task ids', () => {

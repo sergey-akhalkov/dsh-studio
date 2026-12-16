@@ -2,9 +2,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Definition, validateDefinition } from '../src/host/definitions.ts'
+import {
+  type Definition,
+  loadShippedDefinitions,
+  validateDefinition,
+} from '../src/host/definitions.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import type { SubagentRunner } from '../src/host/executors.ts'
+import { HostAuth } from '../src/host/host-auth.ts'
 import { localRecordError } from '../src/host/projection.ts'
 import * as review from '../src/host/review.ts'
 import {
@@ -19,7 +24,8 @@ import {
 import { ReviewScheduler as RealReviewScheduler } from '../src/host/review-scheduler.ts'
 import * as reviewSnapshot from '../src/host/review-snapshot.ts'
 import { mergeReviewThread, readReviewThreadSequence } from '../src/host/review-snapshot.ts'
-import { createRun, type WorkflowRun } from '../src/host/runs.ts'
+import { createRun, readAuthenticatedRun, type WorkflowRun, writeRun } from '../src/host/runs.ts'
+import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
 
 type SchedulerArgs = ConstructorParameters<typeof RealReviewScheduler>
@@ -1132,6 +1138,79 @@ describe('thread record evidence', () => {
       threadId: 'thread-confirmed',
       threadReuse: 'created',
     })
+  })
+
+  it('preserves each run frozen section evidence after a later review replaces the section record', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = loadShippedDefinitions().find((entry) => entry.id === 'task-review')
+    const step = def?.steps.find((entry) => entry.executor === 'review')
+    if (def === undefined || step === undefined) throw new Error('task-review definition missing')
+    const section = {
+      key: 'Runtime',
+      title: 'Runtime',
+      headingOrdinal: 1,
+      recordId: sectionRecordId('Runtime'),
+      covered: [{ id: taskIdOf('One'), number: '1.1', text: 'One' }],
+      unchecked: [],
+    }
+    const makeRun = (id: string, now: number): WorkflowRun =>
+      createRun({
+        definition: { id: def.id, name: def.name, version: def.version },
+        trigger: def.trigger.kind,
+        session: 'session-1',
+        workspace: root,
+        context: {
+          name: 'auth',
+          taskId: section.recordId,
+          section: 'Runtime',
+          sectionTitle: 'Runtime',
+          taskIds: [taskIdOf('One')],
+        },
+        steps: def.steps.map((entry) => entry.id),
+        now,
+        id,
+      })
+    const tree1 = 'a'.repeat(40)
+    const tree2 = 'b'.repeat(40)
+    const failure = (run: WorkflowRun, tree: string, now: number) =>
+      recordReviewFailure({
+        run,
+        definition: def,
+        step,
+        reviewer: reviewers(),
+        context: { workspace: root, values: { name: 'auth' } },
+        change: 'auth',
+        prepared: {
+          specDigest: digest,
+          artifactDigest: digest,
+          tree,
+          reviewCwd: root,
+          section,
+        },
+        session: 'session-1',
+        error: `the review failed on tree ${tree.slice(0, 4)}`,
+        failureClass: 'reviewed-inputs-changed',
+        now,
+        publishedAt: now,
+      })
+    const first = await failure(makeRun('run-1-00000001', 1_000), tree1, 1_000)
+    const second = await failure(makeRun('run-2-00000002', 2_000), tree2, 2_000)
+    const auth = HostAuth.fromKey('test-frozen-evidence-key-0123456789')
+    await writeRun(root, first.run, auth)
+    await writeRun(root, second.run, auth)
+    const expected = (tree: string) => ({
+      workspace: root,
+      reviewedWorktree: root,
+      reviewedRevision: tree,
+      headingOrdinal: 1,
+      reviewedTasks: [{ id: taskIdOf('One'), number: '1.1', text: 'One' }],
+    })
+    expect(
+      (await readAuthenticatedRun(root, 'run-1-00000001', auth))?.steps[0]?.reviewEvidence,
+    ).toMatchObject(expected(tree1))
+    expect(
+      (await readAuthenticatedRun(root, 'run-2-00000002', auth))?.steps[0]?.reviewEvidence,
+    ).toMatchObject(expected(tree2))
   })
 
   it('uses a unique settlement token per provider attempt', async () => {

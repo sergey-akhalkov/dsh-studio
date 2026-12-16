@@ -12,6 +12,8 @@ import {
 } from '../src/host/definitions.ts'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
+import { HostAuth } from '../src/host/host-auth.ts'
+import { sectionReviewDigest } from '../src/host/review.ts'
 import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
   assignmentReviewStatus,
@@ -42,8 +44,14 @@ import {
   summaries,
   uncoveredDueReviews,
 } from '../src/host/review-status.ts'
-import { createRun, type RunStep, type WorkflowRun } from '../src/host/runs.ts'
-import { reviewOwnedPaths, sectionRecordId } from '../src/host/tasks.ts'
+import {
+  createRun,
+  type RunStep,
+  readAuthenticatedRun,
+  type WorkflowRun,
+  writeRun,
+} from '../src/host/runs.ts'
+import { resolveTaskSection, reviewOwnedPaths, sectionRecordId } from '../src/host/tasks.ts'
 
 /**
  * The review read model: the whole-spec record at its digest and the portable
@@ -63,14 +71,53 @@ afterEach(async () => {
 })
 
 describe('assignment-aware review status', () => {
-  const head = 'a'.repeat(40)
-  const gitAt = (revision = head) =>
-    ((args: readonly string[]) =>
-      Promise.resolve(Buffer.from(args[0] === 'rev-parse' ? `${revision}\n` : ''))) as never
+  const headOf = (workspace: string): string =>
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim()
+  const sectionOf = (markdown: string) => {
+    const parsed = resolveTaskSection(markdown, 'Runtime', CHANGE)
+    return {
+      key: parsed.key,
+      title: parsed.title,
+      headingOrdinal: parsed.headingOrdinal,
+      recordId: sectionRecordId(parsed.key),
+      covered: parsed.covered.map((task) => ({
+        id: task.id,
+        number: task.number,
+        text: task.text,
+      })),
+      unchecked: parsed.unchecked.map((task) => ({
+        id: task.id,
+        number: task.number,
+        text: task.text,
+      })),
+    }
+  }
+  const sectionDigest = async (workspace: string, markdown: string) => {
+    const specDigest = (await currentSpecDigest(workspace, CHANGE)) as string
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: join(workspace, 'openspec', 'changes', CHANGE) },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    return sectionReviewDigest(sectionOf(markdown), specDigest, tree)
+  }
+  const taskDigest = async (workspace: string) => {
+    const specDigest = (await currentSpecDigest(workspace, CHANGE)) as string
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: join(workspace, 'openspec', 'changes', CHANGE) },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    return reviewDigest({ scope: 'task', specDigest, tree, artifactDigest: specDigest })
+  }
   const sectionRecord = async (
     workspace: string,
+    digest: string,
     verdict: 'PASS' | 'FINDINGS' | 'ERROR' = 'PASS',
     covered: readonly string[] = [taskId('One')],
+    overrides: Record<string, unknown> = {},
   ) => {
     await writeJson(
       workspace,
@@ -84,8 +131,13 @@ describe('assignment-aware review status', () => {
         taskId: sectionRecordId('Runtime'),
         section: 'Runtime',
         sectionTitle: 'Runtime',
+        headingOrdinal: 1,
         taskIds: covered,
-        digest: 'c'.repeat(64),
+        reviewedTasks: covered.map((id) => ({ id, number: '1.1', text: 'One' })),
+        workspace,
+        reviewedWorktree: workspace,
+        reviewedRevision: digest,
+        digest,
         verdict,
         findings:
           verdict === 'PASS'
@@ -96,13 +148,18 @@ describe('assignment-aware review status', () => {
         session: 'session-1',
         runId: runIdFor(1),
         time: '2026-01-01T00:00:00.000Z',
+        ...overrides,
       },
     )
   }
   it('binds a section assignment to its worktree, revision, section identity, run, digest and complete checked set', async () => {
     const workspace = await tempWorkspace()
-    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n\n## Tests\n\n- [x] 2.1 Two\n')
-    await sectionRecord(workspace)
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n\n## Tests\n\n- [x] 2.1 Two\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest)
+    const head = headOf(workspace)
     const request = {
       change: CHANGE,
       startingRevision: head,
@@ -111,9 +168,9 @@ describe('assignment-aware review status', () => {
       headingOrdinal: 1,
       assignedTaskIds: [taskId('One')],
       runId: runIdFor(1),
-      reviewedInputsDigest: 'c'.repeat(64),
+      reviewedInputsDigest: digest,
     }
-    const options = { runGit: gitAt(), definitions: shipped }
+    const options = { runGit: defaultGit, definitions: shipped }
     const status = await assignmentReviewStatus(workspace, request, options)
     expect(status).toMatchObject({
       status: 'current-pass',
@@ -123,6 +180,7 @@ describe('assignment-aware review status', () => {
       headingOrdinal: 1,
       checkedTaskIds: [taskId('One')],
       runId: runIdFor(1),
+      digest,
     })
     // Repeated reads return the same observation and never write evidence.
     expect(await assignmentReviewStatus(workspace, request, options)).toEqual(status)
@@ -130,11 +188,11 @@ describe('assignment-aware review status', () => {
     expect(
       (
         await assignmentReviewStatus(wrongWorktree, request, {
-          runGit: gitAt(),
+          runGit: defaultGit,
           definitions: shipped,
         })
       ).status,
-    ).toBe('missing')
+    ).toBe('stale')
     expect(
       (
         await assignmentReviewStatus(
@@ -160,17 +218,263 @@ describe('assignment-aware review status', () => {
     await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n- [x] 1.2 Three\n')
     expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('stale')
     await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n')
-    await sectionRecord(workspace, 'FINDINGS')
-    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe(
+    const restoredDigest = await sectionDigest(workspace, '## Runtime\n\n- [x] 1.1 One\n')
+    await sectionRecord(workspace, restoredDigest, 'FINDINGS')
+    const restoredRequest = { ...request, reviewedInputsDigest: restoredDigest }
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('stale')
+    expect((await assignmentReviewStatus(workspace, restoredRequest, options)).status).toBe(
       'current-findings',
     )
-    await sectionRecord(workspace, 'ERROR')
+    await sectionRecord(workspace, restoredDigest, 'ERROR')
+    expect((await assignmentReviewStatus(workspace, restoredRequest, options)).status).toBe(
+      'current-error',
+    )
+  }, 120_000)
+  it('never reports a section or task PASS after reviewed artifacts or code changed', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan\n')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    gitRepo(workspace)
+    const sectionValue = await sectionDigest(workspace, markdown)
+    const taskValue = await taskDigest(workspace)
+    await sectionRecord(workspace, sectionValue)
+    await writeJson(
+      workspace,
+      `.dsh/workflows/records/task-review/${CHANGE}/tasks/${taskId('One')}.json`,
+      {
+        definition: 'task-review',
+        rule: 'task-review',
+        change: CHANGE,
+        phase: 'task',
+        scope: 'task',
+        taskId: taskId('One'),
+        digest: taskValue,
+        verdict: 'PASS',
+        findings: [],
+        workspace,
+        reviewedWorktree: workspace,
+        reviewedRevision: taskValue,
+        target: { provider: 'codex-subagent' },
+        reviewer: 'reviewer',
+        session: 'session-1',
+        runId: runIdFor(2),
+        time: '2026-01-01T00:00:00.000Z',
+      },
+    )
+    const options = { runGit: defaultGit, definitions: shipped }
+    const sectionRequest = {
+      change: CHANGE,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      runId: runIdFor(1),
+      reviewedInputsDigest: sectionValue,
+    }
+    const taskRequest = {
+      change: CHANGE,
+      kind: 'task' as const,
+      taskId: taskId('One'),
+      assignedTaskIds: [taskId('One')],
+      runId: runIdFor(2),
+      reviewedInputsDigest: taskValue,
+    }
+    expect((await assignmentReviewStatus(workspace, sectionRequest, options)).status).toBe(
+      'current-pass',
+    )
+    expect((await assignmentReviewStatus(workspace, taskRequest, options)).status).toBe(
+      'current-pass',
+    )
+    // The task ids and checkboxes are unchanged; a reviewed artifact moved.
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan changed\n')
+    expect((await assignmentReviewStatus(workspace, sectionRequest, options)).status).toBe('stale')
+    expect((await assignmentReviewStatus(workspace, taskRequest, options)).status).toBe('stale')
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan\n')
+    // Artifacts restored; the reviewed implementation code moved.
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 2\n')
+    const movedSection = {
+      ...sectionRequest,
+      reviewedInputsDigest: await sectionDigest(workspace, markdown),
+    }
+    const movedTask = { ...taskRequest, reviewedInputsDigest: await taskDigest(workspace) }
+    expect((await assignmentReviewStatus(workspace, movedSection, options)).status).toBe('stale')
+    expect((await assignmentReviewStatus(workspace, movedTask, options)).status).toBe('stale')
+  }, 120_000)
+  it('lets a newer applicable review run supersede an older PASS', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(1) })
+    const auth = HostAuth.fromKey('test-review-status-run-key-0123456789')
+    const context = {
+      name: CHANGE,
+      taskId: sectionRecordId('Runtime'),
+      section: 'Runtime',
+      sectionTitle: 'Runtime',
+      taskIds: [taskId('One')],
+    }
+    const first = createRun({
+      definition: { id: 'task-review', name: 'Task review', version: 1 },
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context,
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      id: runIdFor(1),
+    })
+    await writeRun(
+      workspace,
+      {
+        ...first,
+        status: 'completed',
+        steps: first.steps.map((step) => ({ ...step, state: 'done' })),
+      },
+      auth,
+    )
+    const second = createRun({
+      definition: { id: 'task-review', name: 'Task review', version: 1 },
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context,
+      steps: ['review', 'complete-review'],
+      now: 2_000,
+      id: runIdFor(2),
+    })
+    await writeRun(workspace, second, auth)
+    const options = {
+      runGit: defaultGit,
+      definitions: shipped,
+      authenticatedRun: async (target: string, runId: string) =>
+        readAuthenticatedRun(target, runId, auth),
+    }
+    const request = {
+      change: CHANGE,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      reviewedInputsDigest: digest,
+    }
+    const pending = await assignmentReviewStatus(workspace, request, options)
+    expect(pending).toMatchObject({ status: 'pending', runId: runIdFor(2) })
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(2) }, options)).status,
+    ).toBe('pending')
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(1) }, options)).status,
+    ).toBe('pending')
+    await sectionRecord(workspace, digest, 'FINDINGS', [taskId('One')], { runId: runIdFor(2) })
+    for (const runId of [undefined, runIdFor(1), runIdFor(2)]) {
+      const status = await assignmentReviewStatus(
+        workspace,
+        { ...request, ...(runId === undefined ? {} : { runId }) },
+        options,
+      )
+      expect(status).toMatchObject({
+        status: 'current-findings',
+        runId: runIdFor(2),
+        digest,
+      })
+    }
+    await sectionRecord(workspace, digest, 'ERROR', [taskId('One')], { runId: runIdFor(2) })
     expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('current-error')
-  })
+  }, 120_000)
+  it('binds the record to the worktree and ordinal and verifies new commits descend from the start', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    gitRepo(workspace)
+    const start = headOf(workspace)
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 2\n')
+    const committed = execFileSync('git', ['add', '-A'], { cwd: workspace, encoding: 'utf8' })
+    void committed
+    execFileSync('git', ['commit', '-m', 'implementation'], { cwd: workspace, stdio: 'ignore' })
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(1) })
+    const options = { runGit: defaultGit, definitions: shipped }
+    const request = {
+      change: CHANGE,
+      startingRevision: start,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      runId: runIdFor(1),
+      reviewedInputsDigest: digest,
+    }
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('current-pass')
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], {
+      workspace: join(workspace, 'other-workspace'),
+    })
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('stale')
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { headingOrdinal: 2 })
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('stale')
+    await sectionRecord(workspace, digest)
+    const unreadableHistory = (async () => {
+      throw new Error('git unavailable')
+    }) as never
+    expect(
+      (
+        await assignmentReviewStatus(workspace, request, {
+          ...options,
+          runGit: unreadableHistory,
+        })
+      ).status,
+    ).toBe('stale')
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, startingRevision: 'bad0000000000000000000000000000000000000' },
+          options,
+        )
+      ).status,
+    ).toBe('stale')
+  }, 120_000)
+  it('accepts assigned subsets of the current checked set and excludes unchecked non-assigned tasks', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 Earlier\n- [x] 1.2 One\n- [ ] 1.3 Later\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest, 'PASS', [taskId('Earlier'), taskId('One')])
+    const options = { runGit: defaultGit, definitions: shipped }
+    const request = {
+      change: CHANGE,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      runId: runIdFor(1),
+      reviewedInputsDigest: digest,
+    }
+    const status = await assignmentReviewStatus(workspace, request, options)
+    expect(status).toMatchObject({
+      status: 'current-pass',
+      checkedTaskIds: [taskId('Earlier'), taskId('One')],
+    })
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, assignedTaskIds: [taskId('One'), taskId('Later')] },
+          options,
+        )
+      ).status,
+    ).toBe('stale')
+  }, 120_000)
   it('checks whole-spec, individual-task and integration assignments against current inputs', async () => {
     const workspace = await tempWorkspace()
     await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n')
     await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan\n')
+    gitRepo(workspace)
     const digest = (await currentSpecDigest(workspace, CHANGE)) as string
     await writeJson(workspace, `.dsh/workflows/records/spec-review/${CHANGE}/spec.json`, {
       rule: 'spec-review',
@@ -179,11 +483,14 @@ describe('assignment-aware review status', () => {
       scope: 'whole',
       verdict: 'PASS',
       findings: [],
+      workspace,
+      reviewedWorktree: workspace,
+      reviewedRevision: digest,
       digest,
       time: '2026-01-01T00:00:00.000Z',
       target: { provider: 'codex-subagent' },
     })
-    const options = { runGit: gitAt(), definitions: shipped }
+    const options = { runGit: defaultGit, definitions: shipped }
     expect(
       (
         await assignmentReviewStatus(
@@ -198,6 +505,14 @@ describe('assignment-aware review status', () => {
       (await assignmentReviewStatus(workspace, { change: CHANGE, kind: 'whole-spec' }, options))
         .status,
     ).toBe('stale')
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan\n')
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: join(workspace, 'openspec', 'changes', CHANGE) },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const integrationDigest = reviewDigest({ scope: 'whole', specDigest: digest, tree })
     await writeJson(
       workspace,
       `.dsh/workflows/records/integration-review/${CHANGE}/integration.json`,
@@ -208,17 +523,37 @@ describe('assignment-aware review status', () => {
         scope: 'whole',
         verdict: 'PASS',
         findings: [],
-        digest: 'd'.repeat(64),
+        workspace,
+        reviewedWorktree: workspace,
+        reviewedRevision: integrationDigest,
+        digest: integrationDigest,
+        runId: runIdFor(3),
         time: '2026-01-01T00:00:00.000Z',
         target: { provider: 'codex-subagent' },
       },
     )
     const integration = await assignmentReviewStatus(
       workspace,
-      { change: CHANGE, kind: 'integration' },
+      { change: CHANGE, kind: 'integration', reviewedInputsDigest: integrationDigest },
       options,
     )
-    expect(['missing', 'stale', 'current-pass']).toContain(integration.status)
+    expect(integration).toMatchObject({
+      status: 'current-pass',
+      current: true,
+      digest: integrationDigest,
+      runId: runIdFor(3),
+    })
+    // The plan digest is not the integration review digest.
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { change: CHANGE, kind: 'integration', reviewedInputsDigest: digest },
+          options,
+        )
+      ).status,
+    ).toBe('stale')
+    const taskValue = await taskDigest(workspace)
     await writeJson(
       workspace,
       `.dsh/workflows/records/task-review/${CHANGE}/tasks/${taskId('One')}.json`,
@@ -229,9 +564,12 @@ describe('assignment-aware review status', () => {
         phase: 'task',
         scope: 'task',
         taskId: taskId('One'),
-        digest: 'e'.repeat(64),
+        digest: taskValue,
         verdict: 'PASS',
         findings: [],
+        workspace,
+        reviewedWorktree: workspace,
+        reviewedRevision: taskValue,
         target: { provider: 'codex-subagent' },
         reviewer: 'reviewer',
         session: 'session-1',
@@ -247,13 +585,14 @@ describe('assignment-aware review status', () => {
         taskId: taskId('One'),
         assignedTaskIds: [taskId('One')],
         runId: runIdFor(2),
-        reviewedInputsDigest: 'e'.repeat(64),
+        reviewedInputsDigest: taskValue,
       },
       options,
     )
     expect(task.status).toBe('current-pass')
     expect(task.checkedTaskIds).toEqual([taskId('One')])
-  })
+    expect(task.digest).toBe(taskValue)
+  }, 120_000)
 })
 
 async function tempWorkspace(): Promise<string> {

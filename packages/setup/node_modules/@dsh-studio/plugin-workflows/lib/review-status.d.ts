@@ -19,6 +19,10 @@ export interface ChangeReviewSummary {
         readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR';
         /** The record digest equals the current change-artifact digest. */
         readonly current: boolean;
+        /** The reviewed digest recorded by the record itself. */
+        readonly digest?: string;
+        /** The signed run identity recorded by the record, when it carries one. */
+        readonly runId?: string;
         /** ISO timestamp of the record. */
         readonly at: string;
         readonly findings: number;
@@ -34,6 +38,10 @@ export interface ChangeReviewSummary {
         readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR';
         /** The record binds the current scoped or full reviewed-input tree digest. */
         readonly current: boolean;
+        /** The reviewed digest recorded by the record itself. */
+        readonly digest?: string;
+        /** The signed run identity recorded by the record, when it carries one. */
+        readonly runId?: string;
         /** ISO timestamp of the record. */
         readonly at: string;
         readonly findings: number;

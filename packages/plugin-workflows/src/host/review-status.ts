@@ -6,6 +6,7 @@ import {
   type Definition,
   type RecordEvidence,
   resolveOwnership,
+  reviewIdentityOf,
   reviewStoreOf,
   type Step,
 } from './definitions.js'
@@ -32,7 +33,14 @@ import {
   type TaskLine,
 } from './parity.js'
 import { localRecordError } from './projection.js'
-import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js'
+import {
+  concentratedFindingClasses,
+  currentReviewUnitDigests,
+  localReviewRecordPath,
+  type SectionReview,
+  sanitizeReviewText,
+  workspacePattern,
+} from './review.js'
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,
@@ -43,9 +51,16 @@ import {
   RUN_ID,
   type RunStep,
   reviewDurationsView,
+  sameWorkspace,
   type WorkflowRun,
 } from './runs.js'
-import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf } from './tasks.js'
+import {
+  numberedTasks,
+  resolveTaskSection,
+  sectionRecordId,
+  type TaskSection,
+  taskOf,
+} from './tasks.js'
 import type { ReviewLiveness } from './tools.js'
 
 /**
@@ -63,6 +78,10 @@ export interface ChangeReviewSummary {
     readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR'
     /** The record digest equals the current change-artifact digest. */
     readonly current: boolean
+    /** The reviewed digest recorded by the record itself. */
+    readonly digest?: string
+    /** The signed run identity recorded by the record, when it carries one. */
+    readonly runId?: string
     /** ISO timestamp of the record. */
     readonly at: string
     readonly findings: number
@@ -78,6 +97,10 @@ export interface ChangeReviewSummary {
     readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR'
     /** The record binds the current scoped or full reviewed-input tree digest. */
     readonly current: boolean
+    /** The reviewed digest recorded by the record itself. */
+    readonly digest?: string
+    /** The signed run identity recorded by the record, when it carries one. */
+    readonly runId?: string
     /** ISO timestamp of the record. */
     readonly at: string
     readonly findings: number
@@ -608,6 +631,8 @@ async function readSpecState(
   return {
     verdict: raw.verdict as ReviewUnitState['verdict'],
     current: currentDigest !== undefined && raw.digest === currentDigest,
+    digest: raw.digest as string,
+    ...(typeof raw.runId === 'string' && RUN_ID.test(raw.runId) ? { runId: raw.runId } : {}),
     at: String(raw.time),
     findings: Array.isArray(raw.findings) ? raw.findings.length : 0,
     reviewer: nonEmpty(raw.reviewer) ?? nonEmpty(target.provider) ?? 'reviewer',
@@ -719,6 +744,8 @@ async function readIntegrationState(
   return {
     verdict: raw.verdict as ReviewUnitState['verdict'],
     current,
+    digest: raw.digest as string,
+    ...(typeof raw.runId === 'string' && RUN_ID.test(raw.runId) ? { runId: raw.runId } : {}),
     at: String(raw.time),
     findings: Array.isArray(raw.findings) ? raw.findings.length : 0,
     reviewer: nonEmpty(raw.reviewer) ?? nonEmpty(target.provider) ?? 'reviewer',
@@ -955,6 +982,142 @@ export interface AssignmentReviewStatus {
   readonly reason: string
 }
 
+function sectionReviewOfTaskSection(section: TaskSection): SectionReview {
+  return {
+    key: section.key,
+    title: section.title,
+    headingOrdinal: section.headingOrdinal,
+    recordId: sectionRecordId(section.key),
+    covered: section.covered.map((task) => ({
+      id: task.id,
+      number: task.number,
+      text: task.text,
+    })),
+    unchecked: section.unchecked.map((task) => ({
+      id: task.id,
+      number: task.number,
+      text: task.text,
+    })),
+  }
+}
+
+function reviewStepOfDefinition(
+  definitions: readonly Definition[],
+  id: string,
+): { readonly definition: Definition; readonly step: Step } | undefined {
+  const definition = definitions.find(
+    (entry) => entry.id === id || entry.settings.gateIdentity === id,
+  )
+  const step = definition?.steps.find((entry) => entry.executor === 'review')
+  return definition === undefined || step === undefined ? undefined : { definition, step }
+}
+
+/** The assignment kind a signed review run belongs to, and its stable unit key. */
+function assignmentKindOfRun(
+  run: WorkflowRun,
+  definitions: readonly Definition[],
+): { readonly kind: AssignmentReviewKind; readonly unitKey?: string } | undefined {
+  const definition = definitions.find((entry) => entry.id === run.definition.id)
+  const step = definition?.steps.find((entry) => entry.executor === 'review')
+  const rule =
+    run.reviewRule ??
+    (typeof run.context.reviewRule === 'string' ? run.context.reviewRule : undefined) ??
+    run.definition.id
+  const taskScoped =
+    step?.review?.scope === 'task' ||
+    rule === 'task-review' ||
+    run.reviewRule === 'task-review' ||
+    run.reviewStore === 'task-review' ||
+    run.definition.id === 'task-review'
+  if (taskScoped) {
+    if (typeof run.context.section === 'string' && run.context.section !== '') {
+      return {
+        kind: 'section',
+        unitKey: `section:${sectionRecordId(run.context.section)}`,
+      }
+    }
+    if (typeof run.context.taskId === 'string' && run.context.taskId !== '') {
+      return { kind: 'task', unitKey: `task:${run.context.taskId}` }
+    }
+    return undefined
+  }
+  const integration =
+    step?.review?.phase === 'integration' ||
+    rule === 'integration-review' ||
+    run.reviewRule === 'integration-review' ||
+    run.reviewStore === 'integration-review' ||
+    run.definition.id === 'integration-review'
+  return { kind: integration ? 'integration' : 'whole-spec' }
+}
+
+function reviewRunStep(run: WorkflowRun, definitions: readonly Definition[]): RunStep | undefined {
+  const definition = definitions.find((entry) => entry.id === run.definition.id)
+  const declared = definition?.steps.find((entry) => entry.executor === 'review')
+  return (
+    (declared === undefined ? undefined : run.steps.find((entry) => entry.id === declared.id)) ??
+    run.steps.find((entry) => entry.settlement !== undefined) ??
+    run.steps.find((entry) => entry.state === 'failed' || entry.state === 'blocked') ??
+    run.steps[0]
+  )
+}
+
+function runOrder(run: WorkflowRun): readonly [number, number] {
+  const created = Number.isFinite(run.createdAt) ? run.createdAt : 0
+  const updated = Number.isFinite(run.updatedAt) ? run.updatedAt : created
+  return [created, updated]
+}
+
+function compareOrder(left: readonly [number, number], right: readonly [number, number]): number {
+  return left[0] !== right[0] ? left[0] - right[0] : left[1] - right[1]
+}
+
+function rowOrder(
+  row: ReviewSettledEntry,
+  runs: ReadonlyMap<string, WorkflowRun>,
+): readonly [number, number] {
+  const run = runs.get(row.runId)
+  if (run !== undefined) return runOrder(run)
+  const match = /^run-([0-9a-z]+)-[0-9a-f]{8}$/u.exec(row.runId)
+  if (match?.[1] !== undefined) {
+    const created = Number.parseInt(match[1], 36)
+    if (Number.isFinite(created)) return [created, created]
+  }
+  const settled = Date.parse(row.settledAt)
+  return [Number.isFinite(settled) ? settled : 0, 0]
+}
+
+function isActiveReviewRun(run: WorkflowRun): boolean {
+  if (run.status === 'cancelled' || run.status === 'interrupted') return false
+  return true
+}
+
+/** Validate the assignment binding fields every producer-written record carries. */
+function assignmentBindingError(
+  record: Readonly<Record<string, unknown>>,
+  worktree: string,
+  headingOrdinal?: number,
+): string | undefined {
+  if (typeof record.workspace !== 'string' || !sameWorkspace(record.workspace, worktree)) {
+    return 'the review record belongs to another workspace'
+  }
+  const reviewedWorktree = record.reviewedWorktree
+  if (typeof reviewedWorktree !== 'string' || reviewedWorktree.trim() === '') {
+    return 'the review record names no reviewed worktree'
+  }
+  const root = worktree.replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase()
+  const reviewed = reviewedWorktree.replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase()
+  if (reviewed !== root && !reviewed.startsWith(`${root}/`)) {
+    return 'the review record was produced in another worktree'
+  }
+  if (typeof record.reviewedRevision !== 'string' || record.reviewedRevision.trim() === '') {
+    return 'the review record names no reviewed revision'
+  }
+  if (headingOrdinal !== undefined && record.headingOrdinal !== headingOrdinal) {
+    return 'the review record heading ordinal differs from the assignment'
+  }
+  return undefined
+}
+
 /**
  * Assignment-aware read-only review status. It binds the actual dispatch
  * worktree and starting revision to the recorded review run, reviewed inputs
@@ -990,28 +1153,81 @@ export async function assignmentReviewStatus(
     return result('missing', `the assigned worktree ${worktree} does not exist`)
   }
   const git = options.runGit ?? defaultGit
+  const definitions = options.definitions ?? []
   const revision = await git(['rev-parse', 'HEAD'], worktree)
     .then((raw) => raw.toString('utf8').trim())
     .catch(() => undefined)
-  if (
-    request.startingRevision !== undefined &&
-    revision !== undefined &&
-    revision !== request.startingRevision
-  ) {
-    return result(
-      'stale',
-      `the worktree is at ${revision}, not the assigned starting revision ${request.startingRevision}`,
-      { revision },
-    )
+  const revisionExtra = revision === undefined ? {} : { revision }
+  if (request.startingRevision !== undefined) {
+    if (revision === undefined) {
+      return result(
+        'stale',
+        'the worktree revision cannot be verified against the assigned starting revision',
+      )
+    }
+    if (revision !== request.startingRevision) {
+      const descends = await git(
+        ['merge-base', '--is-ancestor', request.startingRevision, revision],
+        worktree,
+      )
+        .then(() => true)
+        .catch(() => false)
+      if (!descends) {
+        return result(
+          'stale',
+          `the worktree is at ${revision}, which cannot be verified as containing the assigned starting revision ${request.startingRevision}`,
+          { revision },
+        )
+      }
+    }
   }
-  const digest = await currentSpecDigest(worktree, request.change).catch(() => undefined)
-  const settled = await settledFromRecords(
-    worktree,
-    options.definitions ?? [],
-    options.authenticatedRun,
-  )
+  const settled = await settledFromRecords(worktree, definitions, options.authenticatedRun)
+  // Authenticated review runs are the per-run authority: an older published
+  // PASS never hides a newer applicable run of the same unit.
+  const runsById = new Map<string, WorkflowRun>()
+  if (options.authenticatedRun !== undefined) {
+    const reader = options.authenticatedRun
+    const readRun = async (runId: string): Promise<void> => {
+      if (runsById.has(runId) || !RUN_ID.test(runId)) return
+      const run = await reader(worktree, runId).catch(() => undefined)
+      if (run !== undefined && sameWorkspace(run.workspaceKey, worktree)) {
+        runsById.set(run.id, run)
+      }
+    }
+    if (request.runId !== undefined) await readRun(request.runId)
+    const names = await readdir(join(worktree, '.dsh', 'workflows', 'runs')).catch(() => [])
+    for (const name of names.sort()) {
+      if (name.endsWith('.json')) await readRun(name.slice(0, -'.json'.length))
+    }
+  }
+  const applicableRuns: Array<{ readonly run: WorkflowRun; readonly unitKey?: string }> = []
+  for (const run of runsById.values()) {
+    if (!isActiveReviewRun(run)) continue
+    if (typeof run.context.name !== 'string' || run.context.name !== request.change) continue
+    const kind = assignmentKindOfRun(run, definitions)
+    if (kind === undefined || kind.kind !== request.kind) continue
+    if (request.kind === 'section' && kind.unitKey === undefined) continue
+    if (request.kind === 'task' && kind.unitKey !== `task:${request.taskId ?? ''}`) continue
+    applicableRuns.push({
+      run,
+      ...(kind.unitKey === undefined ? {} : { unitKey: kind.unitKey }),
+    })
+  }
+  applicableRuns.sort((left, right) => compareOrder(runOrder(right.run), runOrder(left.run)))
+  const newestRun = applicableRuns[0]?.run
+  const requestedRunIsApplicable =
+    request.runId !== undefined && applicableRuns.some((entry) => entry.run.id === request.runId)
+  const runIsIssuedForRequested =
+    newestRun !== undefined &&
+    (request.runId === undefined || request.runId === newestRun.id || requestedRunIsApplicable)
+  const rejectUnknownRun = (
+    extra: Partial<AssignmentReviewStatus>,
+  ): AssignmentReviewStatus | undefined => {
+    if (request.runId === undefined || requestedRunIsApplicable) return undefined
+    return result('stale', `no recorded review run ${request.runId} matches this assignment`, extra)
+  }
+
   if (request.kind === 'whole-spec' || request.kind === 'integration') {
-    const definitions = options.definitions ?? []
     const integration =
       definitions.length === 0
         ? undefined
@@ -1024,38 +1240,141 @@ export async function assignmentReviewStatus(
       ...(integration === undefined ? {} : { integration }),
     }).catch(() => undefined)
     const unit = request.kind === 'integration' ? summary?.integration : summary?.spec
-    if (unit === undefined || unit === null) {
-      return result('missing', `no ${request.kind} review record exists in the assigned worktree`, {
-        ...(revision === undefined ? {} : { revision }),
-        ...(digest === undefined ? {} : { digest }),
-      })
-    }
-    if (request.runId !== undefined) {
-      const unitKind = request.kind === 'integration' ? 'integration' : 'spec'
-      const row = settled.find(
+    const unitKind = request.kind === 'integration' ? 'integration' : 'spec'
+    const expectedStore = request.kind === 'integration' ? 'integration-review' : 'spec-review'
+    const rows = settled
+      .filter(
         (entry) =>
           entry.change === request.change &&
           entry.unit === unitKind &&
-          entry.runId === request.runId,
+          entry.store === expectedStore,
       )
-      if (row === undefined) {
+      .sort((left, right) => compareOrder(rowOrder(right, runsById), rowOrder(left, runsById)))
+    if (unit === undefined || unit === null) {
+      if (runIsIssuedForRequested && newestRun !== undefined) {
+        const step = reviewRunStep(newestRun, definitions)
+        if (newestRun.status === 'running' || step?.state === 'open' || step?.state === 'blocked') {
+          return result(
+            'pending',
+            `the newer ${request.kind} review run ${newestRun.id} is still running`,
+            {
+              ...revisionExtra,
+              runId: newestRun.id,
+            },
+          )
+        }
+      }
+      return result('missing', `no ${request.kind} review record exists in the assigned worktree`, {
+        ...revisionExtra,
+      })
+    }
+    const newestRow = rows[0]
+    if (
+      newestRun !== undefined &&
+      newestRun.id !== newestRow?.runId &&
+      (newestRow === undefined ||
+        compareOrder(runOrder(newestRun), rowOrder(newestRow, runsById)) > 0)
+    ) {
+      const rejected = rejectUnknownRun({ ...revisionExtra })
+      if (rejected !== undefined) return rejected
+      const step = reviewRunStep(newestRun, definitions)
+      const verdict = step?.settlement?.verdict
+      const runDigest = step?.evidence?.digest
+      const runExtra = {
+        ...revisionExtra,
+        runId: newestRun.id,
+        ...(runDigest === undefined ? {} : { digest: runDigest }),
+      }
+      if (verdict === 'FINDINGS' || verdict === 'ERROR') {
+        return result(
+          verdict === 'FINDINGS' ? 'current-findings' : 'current-error',
+          `the newer ${request.kind} review run ${newestRun.id} settled on ${verdict}`,
+          runExtra,
+        )
+      }
+      if (newestRun.status === 'running' || step?.state === 'open' || step?.state === 'blocked') {
+        return result(
+          'pending',
+          `the newer ${request.kind} review run ${newestRun.id} is still running`,
+          { ...revisionExtra, runId: newestRun.id },
+        )
+      }
+      if (newestRun.status === 'failed') {
+        return result(
+          'current-error',
+          `the newer ${request.kind} review run ${newestRun.id} failed without a current PASS`,
+          runExtra,
+        )
+      }
+      return result(
+        'stale',
+        `the newer ${request.kind} review run ${newestRun.id} has no current verified PASS record`,
+        runExtra,
+      )
+    }
+    const row = newestRow ?? {
+      runId: unit.runId,
+      digest: unit.digest,
+      verdict: unit.verdict,
+      settledAt: unit.at,
+    }
+    if (request.runId !== undefined && row.runId !== undefined && row.runId !== request.runId) {
+      if (newestRun !== undefined && request.runId === newestRun.id) {
+        // The requested run has not published its own record yet.
+        return result('pending', `the review run ${request.runId} has no published record yet`, {
+          ...revisionExtra,
+          runId: request.runId,
+        })
+      }
+      if (!requestedRunIsApplicable) {
         return result('stale', `no recorded review run ${request.runId} matches this assignment`, {
-          ...(revision === undefined ? {} : { revision }),
+          ...revisionExtra,
         })
       }
     }
-    if (request.reviewedInputsDigest !== undefined && digest !== request.reviewedInputsDigest) {
+    if (
+      request.reviewedInputsDigest !== undefined &&
+      unit.digest !== request.reviewedInputsDigest
+    ) {
       return result('stale', 'the reviewed inputs digest differs from the current inputs', {
-        ...(revision === undefined ? {} : { revision }),
-        ...(digest === undefined ? {} : { digest }),
+        ...revisionExtra,
+        ...(unit.digest === undefined ? {} : { digest: unit.digest }),
       })
     }
     if (!unit.current) {
       return result('stale', `the ${request.kind} review evidence is for another input digest`, {
-        ...(revision === undefined ? {} : { revision }),
-        ...(digest === undefined ? {} : { digest }),
+        ...revisionExtra,
+        ...(unit.digest === undefined ? {} : { digest: unit.digest }),
       })
     }
+    const recordPath = localReviewRecordPath({
+      definition: expectedStore,
+      change: request.change,
+      scope: 'whole',
+      ...(request.kind === 'integration' ? { phase: 'integration' } : { phase: 'spec' }),
+    })
+    const read = await readWorkspaceFile(worktree, recordPath, MAX_REVIEW_RECORD_BYTES)
+    let raw: unknown
+    try {
+      raw = read === undefined ? undefined : JSON.parse(read.text)
+    } catch {
+      raw = undefined
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined) {
+      return result('stale', 'the current review record is unreadable or invalid', revisionExtra)
+    }
+    if (
+      raw.change !== request.change ||
+      raw.scope !== 'whole' ||
+      raw.phase !== (request.kind === 'integration' ? 'integration' : 'spec') ||
+      raw.rule !== expectedStore ||
+      raw.digest !== unit.digest ||
+      raw.verdict !== unit.verdict
+    ) {
+      return result('stale', 'the review record does not match the verified unit', revisionExtra)
+    }
+    const binding = assignmentBindingError(raw, worktree)
+    if (binding !== undefined) return result('stale', binding, revisionExtra)
     const status =
       unit.verdict === 'PASS'
         ? 'current-pass'
@@ -1063,8 +1382,9 @@ export async function assignmentReviewStatus(
           ? 'current-findings'
           : 'current-error'
     return result(status, `current ${request.kind} ${unit.verdict} on the reviewed inputs`, {
-      ...(revision === undefined ? {} : { revision }),
-      ...(digest === undefined ? {} : { digest }),
+      ...revisionExtra,
+      ...(unit.digest === undefined ? {} : { digest: unit.digest }),
+      ...(typeof raw.runId === 'string' && RUN_ID.test(raw.runId) ? { runId: raw.runId } : {}),
     })
   }
   let markdown: string
@@ -1087,7 +1407,7 @@ export async function assignmentReviewStatus(
     }
     const checked = section.covered.map((task) => task.id)
     const extra = {
-      ...(revision === undefined ? {} : { revision }),
+      ...revisionExtra,
       sectionKey: section.key,
       headingOrdinal: section.headingOrdinal,
       checkedTaskIds: checked,
@@ -1100,55 +1420,31 @@ export async function assignmentReviewStatus(
       )
     }
     if (
-      section.unchecked.length > 0 ||
-      (request.assignedTaskIds !== undefined &&
-        (request.assignedTaskIds.length !== checked.length ||
-          !checked.every((id) => request.assignedTaskIds?.includes(id))))
+      request.assignedTaskIds !== undefined &&
+      !request.assignedTaskIds.every((id) => checked.includes(id))
     ) {
-      return result(
-        'stale',
-        'the section checked set differs from the assigned ids or still has unchecked tasks',
-        extra,
-      )
+      return result('stale', 'the section checked set does not include every assigned task', extra)
     }
     const unitKey = `section:${sectionRecordId(section.key)}`
-    const rows = settled.filter(
-      (entry) =>
-        entry.change === request.change && entry.unit === 'tasks' && entry.unitKey === unitKey,
-    )
-    if (rows.length === 0)
-      return result('pending', 'no settled section review covers this assignment', extra)
-    const row = rows[0] as ReviewSettledEntry
-    if (request.runId !== undefined && row.runId !== request.runId) {
-      return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
-        ...extra,
-        runId: row.runId,
-      })
-    }
-    const covered = new Set(row.covered ?? [])
-    if (covered.size !== checked.length || !checked.every((id) => covered.has(id))) {
-      return result('stale', 'the settled section review covered another checked task set', {
-        ...extra,
-        runId: row.runId,
-      })
-    }
-    if (request.reviewedInputsDigest !== undefined && row.digest !== request.reviewedInputsDigest) {
-      return result('stale', 'the recorded section review bound another reviewed inputs digest', {
-        ...extra,
-        runId: row.runId,
-        ...(row.digest === undefined ? {} : { digest: row.digest }),
-      })
-    }
-    const status =
-      row.verdict === 'PASS'
-        ? 'current-pass'
-        : row.verdict === 'FINDINGS'
-          ? 'current-findings'
-          : 'current-error'
-    return result(status, `current section ${row.verdict} for the assigned checked set`, {
-      ...extra,
-      runId: row.runId,
-      ...(row.digest === undefined ? {} : { digest: row.digest }),
+    return await taskAssignmentStatus({
+      request,
+      result,
+      worktree,
+      git,
+      definitions,
+      unitKind: 'tasks',
+      unitKey,
+      recordId: sectionRecordId(section.key),
+      checked,
+      section: sectionReviewOfTaskSection(section),
+      headingOrdinal: section.headingOrdinal,
+      settled,
+      runsById,
+      applicableRuns,
+      newestRun,
+      requestedRunIsApplicable,
+      revisionExtra,
+      baseExtra: extra,
     })
   }
   if (request.taskId === undefined) return result('missing', 'a task assignment needs its task id')
@@ -1157,7 +1453,7 @@ export async function assignmentReviewStatus(
     .filter((entry) => entry.checked)
     .map((entry) => entry.id)
   const extra = {
-    ...(revision === undefined ? {} : { revision }),
+    ...revisionExtra,
     checkedTaskIds: checked,
   }
   if (task === undefined || !checked.includes(request.taskId)) {
@@ -1165,31 +1461,234 @@ export async function assignmentReviewStatus(
   }
   if (
     request.assignedTaskIds !== undefined &&
-    (request.assignedTaskIds.length !== 1 || request.assignedTaskIds[0] !== request.taskId)
+    (!request.assignedTaskIds.includes(request.taskId) ||
+      !request.assignedTaskIds.every((id) => checked.includes(id)))
   ) {
     return result('stale', 'the task assignment names another assigned id', extra)
   }
-  const rows = settled.filter(
-    (entry) =>
-      entry.change === request.change &&
-      entry.unit === 'tasks' &&
-      entry.unitKey === `task:${request.taskId}`,
-  )
-  if (rows.length === 0)
-    return result('pending', 'no settled task review covers this assignment', extra)
-  const row = rows[0] as ReviewSettledEntry
+  return await taskAssignmentStatus({
+    request,
+    result,
+    worktree,
+    git,
+    definitions,
+    unitKind: 'tasks',
+    unitKey: `task:${request.taskId}`,
+    recordId: request.taskId,
+    checked: [request.taskId],
+    settled,
+    runsById,
+    applicableRuns,
+    newestRun,
+    requestedRunIsApplicable,
+    revisionExtra,
+    baseExtra: extra,
+  })
+}
+
+interface TaskAssignmentInput {
+  readonly request: AssignmentReviewRequest
+  readonly result: (
+    status: AssignmentReviewStatus['status'],
+    reason: string,
+    extra?: Partial<AssignmentReviewStatus>,
+  ) => AssignmentReviewStatus
+  readonly worktree: string
+  readonly git: GitRunner
+  readonly definitions: readonly Definition[]
+  readonly unitKind: 'tasks'
+  readonly unitKey: string
+  readonly recordId: string
+  readonly checked: readonly string[]
+  readonly section?: SectionReview
+  readonly headingOrdinal?: number
+  readonly settled: readonly ReviewSettledEntry[]
+  readonly runsById: ReadonlyMap<string, WorkflowRun>
+  readonly applicableRuns: readonly { readonly run: WorkflowRun; readonly unitKey?: string }[]
+  readonly newestRun: WorkflowRun | undefined
+  readonly requestedRunIsApplicable: boolean
+  readonly revisionExtra: Partial<AssignmentReviewStatus>
+  readonly baseExtra: Partial<AssignmentReviewStatus>
+}
+
+async function taskAssignmentStatus(input: TaskAssignmentInput): Promise<AssignmentReviewStatus> {
+  const { request, result, worktree, git, definitions, baseExtra } = input
+  const review = reviewStepOfDefinition(definitions, 'task-review')
+  if (review === undefined) {
+    return result(
+      'stale',
+      'the task-review definition is unavailable, so current inputs cannot be verified',
+      baseExtra,
+    )
+  }
+  const currentDigests: readonly string[] = await currentReviewUnitDigests({
+    workspace: worktree,
+    change: request.change,
+    step: review.step,
+    ...(input.section === undefined ? {} : { section: input.section }),
+    runGit: git,
+  }).catch((): readonly string[] => [])
+  const rows = input.settled
+    .filter(
+      (entry) =>
+        entry.change === request.change &&
+        entry.unit === input.unitKind &&
+        entry.unitKey === input.unitKey,
+    )
+    .sort((left, right) =>
+      compareOrder(rowOrder(right, input.runsById), rowOrder(left, input.runsById)),
+    )
+  const newestRow = rows[0]
+  const newestRun = input.newestRun
+  const rejectUnknownRun = (): AssignmentReviewStatus | undefined => {
+    if (request.runId === undefined || input.requestedRunIsApplicable) return undefined
+    return result('stale', `no recorded review run ${request.runId} matches this assignment`, {
+      ...baseExtra,
+    })
+  }
+  if (
+    newestRun !== undefined &&
+    newestRun.id !== newestRow?.runId &&
+    (newestRow === undefined ||
+      compareOrder(runOrder(newestRun), rowOrder(newestRow, input.runsById)) > 0)
+  ) {
+    const rejected = rejectUnknownRun()
+    if (rejected !== undefined) return rejected
+    const step = reviewRunStep(newestRun, definitions)
+    const verdict = step?.settlement?.verdict
+    const runDigest = step?.evidence?.digest
+    const runExtra: Partial<AssignmentReviewStatus> = {
+      ...baseExtra,
+      runId: newestRun.id,
+      ...(runDigest === undefined ? {} : { digest: runDigest }),
+    }
+    if (verdict === 'FINDINGS' || verdict === 'ERROR') {
+      if (runDigest !== undefined && !currentDigests.includes(runDigest)) {
+        return result(
+          'stale',
+          'the newer review run verdict is for another reviewed inputs digest',
+          runExtra,
+        )
+      }
+      if (runDigest === undefined && currentDigests.length === 0) {
+        return result(
+          'stale',
+          'the current reviewed inputs cannot be computed for the newer review run verdict',
+          runExtra,
+        )
+      }
+      return result(
+        verdict === 'FINDINGS' ? 'current-findings' : 'current-error',
+        `the newer ${request.kind} review run ${newestRun.id} settled on ${verdict}`,
+        runExtra,
+      )
+    }
+    if (newestRun.status === 'running' || step?.state === 'open' || step?.state === 'blocked') {
+      return result('pending', `the newer review run ${newestRun.id} is still running`, {
+        ...baseExtra,
+        runId: newestRun.id,
+      })
+    }
+    if (newestRun.status === 'failed') {
+      return result('current-error', `the newer review run ${newestRun.id} failed`, runExtra)
+    }
+    return result(
+      'stale',
+      `the newer review run ${newestRun.id} has no current verified PASS record`,
+      runExtra,
+    )
+  }
+  if (newestRow === undefined) {
+    if (newestRun !== undefined && newestRun.status === 'running') {
+      const rejected = rejectUnknownRun()
+      if (rejected !== undefined) return rejected
+      return result('pending', `the review run ${newestRun.id} is still running`, {
+        ...baseExtra,
+        runId: newestRun.id,
+      })
+    }
+    if (rows.length === 0) {
+      return result(
+        'pending',
+        `no settled ${request.kind} review covers this assignment`,
+        baseExtra,
+      )
+    }
+  }
+  const row = newestRow as ReviewSettledEntry
   if (request.runId !== undefined && row.runId !== request.runId) {
-    return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
-      ...extra,
+    if (!input.requestedRunIsApplicable) {
+      return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
+        ...baseExtra,
+        runId: row.runId,
+      })
+    }
+  }
+  const covered = new Set(row.covered ?? [])
+  if (covered.size !== input.checked.length || !input.checked.every((id) => covered.has(id))) {
+    return result('stale', 'the settled review covered another checked task set', {
+      ...baseExtra,
       runId: row.runId,
     })
   }
-  if (request.reviewedInputsDigest !== undefined && row.digest !== request.reviewedInputsDigest) {
-    return result('stale', 'the recorded task review bound another reviewed inputs digest', {
-      ...extra,
+  if (currentDigests.length === 0) {
+    return result(
+      'stale',
+      'the current reviewed inputs cannot be computed, so the review cannot be verified',
+      { ...baseExtra, runId: row.runId },
+    )
+  }
+  if (row.digest === undefined || !currentDigests.includes(row.digest)) {
+    return result('stale', 'the settled review digest does not match the current reviewed inputs', {
+      ...baseExtra,
       runId: row.runId,
       ...(row.digest === undefined ? {} : { digest: row.digest }),
     })
+  }
+  if (request.reviewedInputsDigest !== undefined && row.digest !== request.reviewedInputsDigest) {
+    return result('stale', 'the recorded review bound another reviewed inputs digest', {
+      ...baseExtra,
+      runId: row.runId,
+      digest: row.digest,
+    })
+  }
+  const recordPath = localReviewRecordPath({
+    definition: row.store ?? 'task-review',
+    change: request.change,
+    scope: 'task',
+    taskId: input.recordId,
+  })
+  const read = await readWorkspaceFile(worktree, recordPath, MAX_REVIEW_RECORD_BYTES)
+  let raw: unknown
+  try {
+    raw = read === undefined ? undefined : JSON.parse(read.text)
+  } catch {
+    raw = undefined
+  }
+  if (!isRecord(raw) || localRecordError(raw) !== undefined) {
+    return result('stale', 'the current review record is unreadable or invalid', {
+      ...baseExtra,
+      runId: row.runId,
+    })
+  }
+  const expectedRule = reviewIdentityOf(review.definition, review.step)
+  if (
+    raw.rule !== expectedRule ||
+    raw.change !== request.change ||
+    raw.scope !== 'task' ||
+    raw.phase !== 'task' ||
+    raw.taskId !== input.recordId ||
+    raw.digest !== row.digest ||
+    raw.verdict !== row.verdict
+  ) {
+    return result('stale', 'the review record does not match the verified unit', {
+      ...baseExtra,
+      runId: row.runId,
+    })
+  }
+  const binding = assignmentBindingError(raw, worktree, input.headingOrdinal)
+  if (binding !== undefined) {
+    return result('stale', binding, { ...baseExtra, runId: row.runId })
   }
   const status =
     row.verdict === 'PASS'
@@ -1197,10 +1696,10 @@ export async function assignmentReviewStatus(
       : row.verdict === 'FINDINGS'
         ? 'current-findings'
         : 'current-error'
-  return result(status, `current task ${row.verdict} for the assigned task`, {
-    ...extra,
+  return result(status, `current ${request.kind} ${row.verdict} for the assigned checked set`, {
+    ...baseExtra,
     runId: row.runId,
-    ...(row.digest === undefined ? {} : { digest: row.digest }),
+    digest: row.digest,
   })
 }
 

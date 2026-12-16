@@ -1,9 +1,16 @@
+import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { loadShippedDefinitions } from '../../plugin-workflows/src/host/definitions.ts'
+import { currentSpecDigest } from '../../plugin-workflows/src/host/evidence.ts'
+import { defaultGit } from '../../plugin-workflows/src/host/git.ts'
+import { sectionReviewDigest } from '../../plugin-workflows/src/host/review.ts'
+import { reviewInputTree } from '../../plugin-workflows/src/host/review-snapshot.ts'
 import {
+  assignmentReviewStatus,
   type ReviewSettledEntry,
   sectionVerdicts as workflowsSectionVerdicts,
 } from '../../plugin-workflows/src/host/review-status.ts'
@@ -43,11 +50,13 @@ import {
   appendJournalEntry,
   clearClaimRecord,
   consumeReviewEvidence,
+  journalFile,
   readCheckoutLock,
   readClaimRecord,
   readJournal,
   readMonitorRecord,
   releaseCheckoutLock,
+  stateDirectory,
   writeApproval,
   writeClaimRecord,
   writeIdentity,
@@ -3540,6 +3549,145 @@ describe('lane status through the tool', () => {
       }),
     ).toEqual([{ change, unit: '2. Second', verdict: 'PENDING' }])
   })
+
+  it('completes a lane with the real assignment status using the assigned task text ids', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const change = 'auth'
+    const planned = ['## 1. First', '', '- [ ] 1.1 One', ''].join('\n')
+    await claimChange(root, change, SHA)
+    await writePlan(root, change, {
+      files: {
+        'proposal.md': 'Fixes #7\n',
+        'design.md': '# Design\n',
+        'tasks.md': planned,
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
+    const dispatchGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      return ok()
+    })
+    await selectForDispatch(root, change, SHA)
+    await dispatchLanes({
+      root,
+      change,
+      git: dispatchGit,
+      sha: SHA,
+      lanes: ['1. First'],
+      runId: 'run-1',
+      receipts: receiptApi(),
+      now: NOW,
+      clock: CLOCK,
+    })
+    const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-1`)
+    cleanups.push(async () => {
+      await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    await mkdir(join(laneWorkspace, 'openspec', 'changes', change), { recursive: true })
+    const checkedPlan = ['## 1. First', '', '- [x] 1.1 One', ''].join('\n')
+    await writeFile(
+      join(laneWorkspace, 'openspec', 'changes', change, 'tasks.md'),
+      checkedPlan,
+      'utf8',
+    )
+    await writeFile(
+      join(laneWorkspace, 'openspec', 'changes', change, 'proposal.md'),
+      '# Proposal\n',
+      'utf8',
+    )
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: laneWorkspace, encoding: 'utf8' }).trim()
+    git('init')
+    git('config', 'user.name', 'lane-test')
+    git('config', 'user.email', 'lane-test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    // The dispatch stub pinned a synthetic target hash; bind the real lane
+    // history to the recorded assignment so the start revision is an ancestor.
+    const laneHead = git('rev-parse', 'HEAD')
+    for (const stateFile of [
+      journalFile(root),
+      join(stateDirectory(root), 'implementation', `${change}.json`),
+    ]) {
+      const text = await readFile(stateFile, 'utf8')
+      await writeFile(stateFile, text.replaceAll(SHA, laneHead), 'utf8')
+    }
+    const specDigest = (await currentSpecDigest(laneWorkspace, change)) as string
+    const tree = await reviewInputTree(
+      laneWorkspace,
+      { dir: join(laneWorkspace, 'openspec', 'changes', change) },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const section = {
+      key: '1',
+      title: '1. First',
+      headingOrdinal: 1,
+      recordId: sectionRecordId('1'),
+      covered: [{ id: taskIdOf('One'), number: '1.1', text: 'One' }],
+      unchecked: [],
+    }
+    const digest = sectionReviewDigest(section, specDigest, tree)
+    const recordPath = join(
+      laneWorkspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      change,
+      'tasks',
+      `${section.recordId}.json`,
+    )
+    await mkdir(join(recordPath, '..'), { recursive: true })
+    await writeFile(
+      recordPath,
+      `${JSON.stringify(
+        {
+          definition: 'task-review',
+          rule: 'task-review',
+          change,
+          phase: 'task',
+          scope: 'task',
+          taskId: section.recordId,
+          section: section.key,
+          sectionTitle: section.title,
+          headingOrdinal: 1,
+          taskIds: [taskIdOf('One')],
+          reviewedTasks: section.covered,
+          workspace: laneWorkspace,
+          reviewedWorktree: laneWorkspace,
+          reviewedRevision: digest,
+          digest,
+          verdict: 'PASS',
+          findings: [],
+          target: { provider: 'codex-subagent' },
+          reviewer: 'reviewer',
+          session: 'session-1',
+          runId: 'run-a-0000000a',
+          time: '2026-01-01T00:00:00.000Z',
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    const definitions = loadShippedDefinitions()
+    const reviews: ReviewStatusApi = {
+      summaries: () => Promise.resolve({}),
+      sectionVerdicts: () => Promise.resolve({}),
+      assignmentStatus: (workspace, request) =>
+        assignmentReviewStatus(workspace, request, {
+          runGit: defaultGit,
+          definitions,
+        }),
+    }
+    expect(await laneReviews({ root, change, reviews })).toEqual([
+      { change, unit: '1. First', verdict: 'PASS' },
+    ])
+  }, 120_000)
 })
 
 // ---------------------------------------------------------------------------
