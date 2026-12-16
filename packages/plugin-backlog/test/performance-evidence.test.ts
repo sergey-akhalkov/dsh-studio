@@ -821,6 +821,20 @@ describe('review regressions', () => {
         confirmed: { lowerMs: 10 * MINUTE, upperMs: 10 * MINUTE },
         estimated: { lowerMs: 10 * MINUTE, upperMs: 110 * MINUTE },
       },
+      taskGraphs: [
+        {
+          id: 'task-wide',
+          operations: [
+            {
+              id: 'big',
+              durationMs: 200 * MINUTE,
+              dependsOn: [],
+              candidateId: 'candidate-1',
+              baselineMs: 0,
+            },
+          ],
+        },
+      ],
       samples: 3,
       runId: undefined,
     })

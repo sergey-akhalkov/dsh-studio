@@ -314,7 +314,7 @@ describe('round6 clock, evidence confirmations, and reconciliation regressions',
     )
     expect(conflict.ok).toBe(true)
     if (conflict.ok) {
-      expect(conflict.candidates[0]!.impact?.unknown).toEqual(
+      expect(conflict.candidates[0]?.impact?.unknown).toEqual(
         expect.arrayContaining(['interval-conflict', 'acceptance-conflict']),
       )
       expect(conflict.candidates[0]?.gate).toContain('criteria-conflict')
@@ -400,8 +400,8 @@ describe('round6 clock, evidence confirmations, and reconciliation regressions',
     )
     expect(previousOnly.ok).toBe(true)
     if (previousOnly.ok) {
-      expect(previousOnly.candidates[0]!.impact?.confirmed).toBeUndefined()
-      expect(previousOnly.candidates[0]!.impact?.estimated).toBeUndefined()
+      expect(previousOnly.candidates[0]?.impact?.confirmed).toBeUndefined()
+      expect(previousOnly.candidates[0]?.impact?.estimated).toBeUndefined()
     }
     // An intersecting wait is clipped at the current-window start.
     const partial = await collectPerformanceEvidence(
@@ -425,7 +425,7 @@ describe('round6 clock, evidence confirmations, and reconciliation regressions',
     )
     expect(partial.ok).toBe(true)
     if (partial.ok) {
-      expect(partial.candidates[0]!.impact?.confirmed).toEqual({
+      expect(partial.candidates[0]?.impact?.confirmed).toEqual({
         lowerMs: 5 * MINUTE,
         upperMs: 5 * MINUTE,
       })
@@ -609,6 +609,8 @@ describe('round6 clock, evidence confirmations, and reconciliation regressions',
         mechanism: 'queue scheduling wait',
         acceptance: ['queue wait below 1 minute'],
         verified: true,
+        exposureMs: 10 * MINUTE,
+        knownDurationsMs: 10 * MINUTE,
       },
     }
     const originalIssue: ExistingIssue = {
@@ -680,16 +682,27 @@ describe('round6 clock, evidence confirmations, and reconciliation regressions',
         }),
       ).toMatchObject({ status: 'covered', action: 'none', coverage: 'partial' })
     }
-    const lowExposure = {
-      ...gapCandidate,
-      gap: { ...gapCandidate.gap!, exposureMs: MINUTE, knownDurationsMs: MINUTE },
+    const lowRemainder = {
+      ...partial,
+      remainder: { ...partial.remainder, exposureMs: MINUTE, knownDurationsMs: MINUTE },
     }
     expect(
-      reconcilePerformanceCandidate(lowExposure, {
-        activeChanges: [partial],
+      reconcilePerformanceCandidate(gapCandidate, {
+        activeChanges: [lowRemainder],
         issues: [remainderIssue],
       }),
     ).toMatchObject({ status: 'covered', action: 'none', coverage: 'partial' })
+    const originalGap = gapCandidate.gap
+    if (originalGap === undefined) throw new Error('missing original gap fixture')
+    const lowOriginal = {
+      ...gapCandidate,
+      gap: { ...originalGap, exposureMs: MINUTE, knownDurationsMs: MINUTE },
+    }
+    expect(
+      reconcilePerformanceCandidate(lowOriginal, {
+        activeChanges: [partial],
+      }),
+    ).toMatchObject({ status: 'uncovered-remainder', action: 'create' })
     expect(
       reconcilePerformanceCandidate(gapCandidate, {
         privateRecords: [

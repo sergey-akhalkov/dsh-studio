@@ -38,7 +38,7 @@ decide whether to approve an optimization or introduce a missing measurement.
 - Close the shared publication contract: the publisher already keeps the unfinished-create note on an
   indeterminate answer, so the change keeps it on every indeterminate result, lets the existing
   reconciliation confirm an accepted create on retry, and clears the note only by a confirmed create or
-  a complete labelled proof of absence. An occurrence comment is added only for a new unconfirmed
+  a complete unlabelled marker-only proof of absence. An occurrence comment is added only for a new unconfirmed
   occurrence, never for a confirmed or reconciled one.
 - Keep the owner approval boundary, existing backlog activation model, GitHub App identity, dedicated
   checkout, monitor, and publication sanitizer.

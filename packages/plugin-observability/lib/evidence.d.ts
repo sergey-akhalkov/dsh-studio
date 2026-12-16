@@ -78,6 +78,25 @@ export interface ProjectEvidence {
     readonly toolCallsPerEpisode: EvidenceDistribution;
     /** Usage coverage of the in-window records behind the measurements. */
     readonly coverage: UsageCoverage;
+    /** Independent root/episode executions after joining child work; one result with children counts once. */
+    readonly executions: number;
+    /** Episodes whose own start lies in the half-open window. */
+    readonly episodeStarts: number;
+    /** Exact sum of clipped measured episode spans; available even when the sample list is bounded. */
+    readonly measuredDurationMs: number;
+    /** Exact sum of clipped measured active time. */
+    readonly measuredActiveMs: number;
+    /** Whether every in-window episode contributed a measured duration. */
+    readonly durationComplete: boolean;
+    /** Whether every in-window episode contributed a measured active duration. */
+    readonly activeComplete: boolean;
+    /** Coverage independent of token usage: temporal durations/activity, resources, tool calls. */
+    readonly metricCoverage: {
+        readonly duration: number;
+        readonly active: number;
+        readonly resources: number;
+        readonly toolCalls: number;
+    };
 }
 /** Why a collection was refused; the reason names no session population. */
 export interface ProjectEvidenceRefusal {

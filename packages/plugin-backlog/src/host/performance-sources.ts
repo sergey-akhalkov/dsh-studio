@@ -250,6 +250,8 @@ export function createPerformanceSources(
         scale: number,
         ref: string,
         unit: PerformanceObservation['unit'],
+        coverage: number,
+        durations: readonly number[],
       ): PerformanceObservation | undefined => {
         const percentiles = toPercentiles(distribution, scale)
         if (distribution.n === 0 || percentiles === undefined) {
@@ -269,15 +271,27 @@ export function createPerformanceSources(
           mechanism,
           source: 'sessions',
           unit,
-          durations: [],
+          durations: [...durations],
           percentiles,
-          occurrences: distribution.n,
-          samples: evidence.sessions,
-          coverage: evidence.coverage.coverage,
+          occurrences: evidence.episodeStarts ?? distribution.n,
+          samples: evidence.executions ?? evidence.episodes?.length ?? evidence.sessions,
+          coverage,
           ...(limitations.length === 0 ? {} : { limitations }),
           refs: ['sessions:full-distribution', 'sessions:coverage', ref],
         }
       }
+      const durationCoverage = evidence.metricCoverage?.duration ?? 1
+      const activeCoverage = evidence.metricCoverage?.active ?? 1
+      const resourceCoverage = evidence.metricCoverage?.resources ?? evidence.coverage.coverage
+      const toolCoverage = evidence.metricCoverage?.toolCalls ?? 1
+      const measuredDurations =
+        evidence.measuredDurationMs !== undefined && evidence.durationComplete !== false
+          ? [evidence.measuredDurationMs]
+          : []
+      const measuredActive =
+        evidence.measuredActiveMs !== undefined && evidence.activeComplete !== false
+          ? [evidence.measuredActiveMs]
+          : []
       const observations = [
         makeObservation(
           'sessions:episode-duration',
@@ -287,6 +301,8 @@ export function createPerformanceSources(
           60_000,
           'sessions:durationMinutes',
           'ms',
+          durationCoverage,
+          measuredDurations,
         ),
         makeObservation(
           'sessions:episode-active',
@@ -296,6 +312,8 @@ export function createPerformanceSources(
           60_000,
           'sessions:activeMinutes',
           'ms',
+          activeCoverage,
+          measuredActive,
         ),
         makeObservation(
           'sessions:episode-tokens',
@@ -305,6 +323,8 @@ export function createPerformanceSources(
           1,
           'sessions:tokensPerEpisode',
           'tokens',
+          resourceCoverage,
+          [],
         ),
         makeObservation(
           'sessions:episode-tool-calls',
@@ -314,6 +334,8 @@ export function createPerformanceSources(
           1,
           'sessions:toolCallsPerEpisode',
           'calls',
+          toolCoverage,
+          [],
         ),
       ].filter((observation): observation is PerformanceObservation => observation !== undefined)
       return {

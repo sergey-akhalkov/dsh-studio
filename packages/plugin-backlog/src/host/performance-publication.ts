@@ -383,6 +383,11 @@ export interface ExistingChange {
     readonly mechanism: string
     readonly acceptance: readonly string[]
     readonly verified: boolean
+    /** Confirmed observed cost of the remainder measurement itself. */
+    readonly exposureMs?: number
+    readonly knownDurationsMs?: number
+    readonly blockedDecision?: string
+    readonly checkedSources?: readonly string[]
   }
 }
 
@@ -412,6 +417,11 @@ export interface ExistingPrivateRecord {
     readonly mechanism: string
     readonly acceptance: readonly string[]
     readonly verified: boolean
+    /** Confirmed observed cost of the remainder measurement itself. */
+    readonly exposureMs?: number
+    readonly knownDurationsMs?: number
+    readonly blockedDecision?: string
+    readonly checkedSources?: readonly string[]
   }
 }
 
@@ -445,6 +455,10 @@ export interface ReconciliationResult {
   readonly uncoveredRemainder?: {
     readonly mechanism: string
     readonly acceptance: readonly string[]
+    readonly exposureMs?: number
+    readonly knownDurationsMs?: number
+    readonly blockedDecision?: string
+    readonly checkedSources?: readonly string[]
   }
 }
 
@@ -920,6 +934,10 @@ export function reconcilePerformanceCandidate(
       readonly verified?: boolean
       readonly mechanism: string
       readonly acceptance: readonly string[]
+      readonly exposureMs?: number
+      readonly knownDurationsMs?: number
+      readonly blockedDecision?: string
+      readonly checkedSources?: readonly string[]
     },
     source: Candidate,
   ): boolean => {
@@ -933,8 +951,17 @@ export function reconcilePerformanceCandidate(
     }
     if (source.type !== 'measurement-gap') return true
     if (source.gap === undefined) return false
+    if (remainder.exposureMs === undefined) return false
     return measurementGapQualifies({
       ...source.gap,
+      exposureMs: remainder.exposureMs,
+      knownDurationsMs: remainder.knownDurationsMs ?? remainder.exposureMs,
+      ...(remainder.blockedDecision === undefined
+        ? {}
+        : { blockedDecision: remainder.blockedDecision }),
+      ...(remainder.checkedSources === undefined
+        ? {}
+        : { checkedSources: remainder.checkedSources }),
       missingMeasurement: remainder.mechanism,
       acceptance: [...remainder.acceptance],
     })
@@ -1166,6 +1193,16 @@ export function reconcilePerformanceCandidate(
         uncoveredRemainder: {
           mechanism: remainder.mechanism,
           acceptance: remainder.acceptance,
+          ...(remainder.exposureMs === undefined ? {} : { exposureMs: remainder.exposureMs }),
+          ...(remainder.knownDurationsMs === undefined
+            ? {}
+            : { knownDurationsMs: remainder.knownDurationsMs }),
+          ...(remainder.blockedDecision === undefined
+            ? {}
+            : { blockedDecision: remainder.blockedDecision }),
+          ...(remainder.checkedSources === undefined
+            ? {}
+            : { checkedSources: remainder.checkedSources }),
         },
       }
     }
@@ -1292,6 +1329,18 @@ export function reconcilePerformanceCandidate(
           uncoveredRemainder: {
             mechanism: record.remainder.mechanism,
             acceptance: record.remainder.acceptance,
+            ...(record.remainder.exposureMs === undefined
+              ? {}
+              : { exposureMs: record.remainder.exposureMs }),
+            ...(record.remainder.knownDurationsMs === undefined
+              ? {}
+              : { knownDurationsMs: record.remainder.knownDurationsMs }),
+            ...(record.remainder.blockedDecision === undefined
+              ? {}
+              : { blockedDecision: record.remainder.blockedDecision }),
+            ...(record.remainder.checkedSources === undefined
+              ? {}
+              : { checkedSources: record.remainder.checkedSources }),
           },
         }
       }
@@ -1339,6 +1388,7 @@ export interface PublicationSelection {
   readonly missingMeasurement?: string
   readonly mechanism?: string
   readonly acceptance?: readonly string[]
+  readonly exposureMs?: number
 }
 
 function publicAction(result: ReconciliationResult): boolean {
@@ -1431,7 +1481,36 @@ export function selectPerformanceFinding(input: {
   }
   const gapCandidates = input.entries
     .filter((entry) => entry.candidate.type === 'measurement-gap')
-    .map((entry) => entry.candidate)
+    .map((entry) => {
+      const candidate = entry.candidate
+      const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate)
+      const remainder = reconciled.uncoveredRemainder
+      if (
+        remainder === undefined ||
+        candidate.gap === undefined ||
+        candidate.type !== 'measurement-gap'
+      ) {
+        return candidate
+      }
+      const exposureMs = remainder.exposureMs ?? 0
+      return {
+        ...candidate,
+        mechanism: remainder.mechanism,
+        gap: {
+          ...candidate.gap,
+          missingMeasurement: remainder.mechanism,
+          acceptance: remainder.acceptance,
+          exposureMs,
+          knownDurationsMs: remainder.knownDurationsMs ?? exposureMs,
+          ...(remainder.blockedDecision === undefined
+            ? {}
+            : { blockedDecision: remainder.blockedDecision }),
+          ...(remainder.checkedSources === undefined
+            ? {}
+            : { checkedSources: remainder.checkedSources }),
+        },
+      }
+    })
   const rankedGaps = rankMeasurementGaps(
     gapCandidates.flatMap((candidate) => (candidate.gap === undefined ? [] : [candidate.gap])),
   )
@@ -1450,7 +1529,15 @@ export function selectPerformanceFinding(input: {
     if (!publicAction(reconciled)) continue
     const missing = reconciled.uncoveredRemainder?.mechanism ?? candidate.gap.missingMeasurement
     const acceptance = reconciled.uncoveredRemainder?.acceptance ?? candidate.gap.acceptance
-    const adjustedGap: RankedMeasurementGap = { ...gap, missingMeasurement: missing, acceptance }
+    const adjustedGap: RankedMeasurementGap = {
+      ...gap,
+      missingMeasurement: missing,
+      acceptance,
+      ...(candidate.gap.exposureMs === undefined ? {} : { exposureMs: candidate.gap.exposureMs }),
+      ...(candidate.gap.knownDurationsMs === undefined
+        ? {}
+        : { knownDurationsMs: candidate.gap.knownDurationsMs }),
+    }
     const title =
       reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
         ? reconciled.canonicalTitle
@@ -1484,6 +1571,7 @@ export function selectPerformanceFinding(input: {
       missingMeasurement: missing,
       mechanism: reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism,
       acceptance,
+      ...(adjustedGap.exposureMs === undefined ? {} : { exposureMs: adjustedGap.exposureMs }),
     }
   }
   return {

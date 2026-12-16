@@ -145,7 +145,7 @@ export function evaluateCandidate(candidate) {
         const unknownEngineering = (candidate.impact?.unknown ?? []).some((reason) => reason.startsWith('task:') ||
             reason === 'dependency-graph-unsupported' ||
             reason === 'engineering-impact-unsupported');
-        if (unknownEngineering || (engineering !== undefined && engineering <= 0)) {
+        if (unknownEngineering || engineering === undefined || engineering <= 0) {
             gate.push('critical-path-unproven');
         }
     }
