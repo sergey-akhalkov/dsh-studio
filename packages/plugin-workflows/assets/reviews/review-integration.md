@@ -64,7 +64,7 @@ round.
 
 ## Focused re-review
 
-When the prompt carries `## Previous findings` and `## Changes since the last review`, confirm
+When the prompt includes prior findings and the changes since the last review, confirm
 every prior finding by its stable id (`f1`..`fN`) in `previous`, with exactly one `closed` or
 `open` entry per prior id listed by the prompt (`[]` when it lists none). Include the complete
 `previous` list in both `PASS` and `FINDINGS`.
