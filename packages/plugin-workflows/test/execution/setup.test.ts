@@ -54,7 +54,7 @@ const EXPECTED_WORKFLOWS_CONFIG = {
   reviewAutostart: false,
   reviewQueue: { enabled: true, maxAttempts: 3, baseDelayMs: 5000, maxDelayMs: 60000 },
   timeouts: { review: 1800000 },
-  continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+  continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
 }
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
@@ -102,12 +102,12 @@ const EXPECTED_GOAL_CONTINUITY_CONFIG = {
 }
 
 describe('continuous execution setup defaults', () => {
-  it('stages the verified ceiling and interval with admission inactive pending rollout evidence', () => {
+  it('enables the verified ceiling and interval in the shipped setup', () => {
     const workflows = row('dsh-studio-workflows')
     const resolved = resolveContinuousExecutionConfig(workflows.continuousExecution)
     expect(resolved).toEqual({
       ok: true,
-      config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+      config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
     })
   })
 

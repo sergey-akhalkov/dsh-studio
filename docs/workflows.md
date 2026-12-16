@@ -278,12 +278,11 @@ cannot be verified.
 The Workflows Host rejects invalid values by their full field name (for example
 `continuousExecution.assessmentIntervalSeconds` for null, a string, zero, negative, fractional or
 above 900, and `continuousExecution.maxWriteLanes` for zero, negative or fractional) and rejects
-unknown fields. The shipped setup stages the verified `maxWriteLanes: 8` and
-`assessmentIntervalSeconds: 900` with `enabled: false`: the runtime capability probe and isolated
-generated-candidate acceptance evidence remain outstanding and are not claimed. Enable the flag
-only after positive capability and acceptance evidence, keeping every unrelated Workflows,
-reviewer, passive-autostart, checkpoint and goal-continuity setting unchanged; no setup row sets
-`maxActiveSubagents`, so the shared Team child pool stays at the runtime default of eight.
+unknown fields. The shipped setup enables continuous execution with the verified
+`maxWriteLanes: 8` and `assessmentIntervalSeconds: 900`. Disable
+`continuousExecution.enabled` to roll back to ordinary manual orchestration; keep every unrelated
+Workflows, reviewer, passive-autostart, checkpoint and goal-continuity setting unchanged. No setup
+row sets `maxActiveSubagents`, so the shared Team child pool stays at the runtime default of eight.
 
 The 900-second interval is the maximum quiet gap between semantic assessments of an active
 execution. Owner experience places drift toward serial work within roughly 15 minutes; session

@@ -389,7 +389,7 @@
     timeouts:
       review: 1800000
     continuousExecution:
-      enabled: false
+      enabled: true
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
 - id: dsh-studio-worktrees

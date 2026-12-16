@@ -280,13 +280,11 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
-    # Continuous execution is staged for rollout: the verified repository ceiling
-    # and assessment interval are present, but managed admission stays inactive
-    # while the capability probe and isolated acceptance evidence remain
-    # outstanding. Enable only after positive evidence; rollback disables this
-    # flag and keeps every other Workflows setting.
+    # Continuous execution is enabled setup-wide with the verified repository
+    # ceiling and assessment interval. Rollback disables this flag and keeps
+    # every other Workflows setting.
     continuousExecution:
-      enabled: false
+      enabled: true
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
 
