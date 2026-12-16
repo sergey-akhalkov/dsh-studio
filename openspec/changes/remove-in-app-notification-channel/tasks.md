@@ -37,7 +37,7 @@ Ownership: sections 1 and 2 both edit `src/client/runtime.ts` and `test/runtime.
 ## 5. Run the integration checks
 
 - [ ] 5.1 Run `pnpm check` once on the pinned integration revision at the configured worker count, with no live review running. Verify typecheck, lint, build, and tests pass.
-- [ ] 5.2 Verify `pnpm gen:check`, `pnpm validate:repo`, and `openspec validate remove-in-app-notification-channel --strict` all exit successfully on that revision.
+- [x] 5.2 Verify `pnpm gen:check`, `pnpm validate:repo`, and `openspec validate remove-in-app-notification-channel --strict` all exit successfully on that revision.
 
 ## Workflow follow-up
 
