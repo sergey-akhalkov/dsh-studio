@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -89,6 +89,91 @@ describe('workspace admission file lock', () => {
       }),
     ).rejects.toBeInstanceOf(AdmissionLockError)
     expect(Date.now() - started).toBeLessThan(500)
+  })
+
+  it('queues local contenders and removes a cancelled waiter without losing the turn', async () => {
+    const root = await workspace()
+    const first = await acquireFileLock(root, 'queue')
+    const order: string[] = []
+    const second = acquireFileLock(root, 'queue', { timeoutMs: 1_000, pollMs: 5 }).then(
+      async (release) => {
+        order.push('second')
+        await release()
+      },
+    )
+    const controller = new AbortController()
+    const cancelled = acquireFileLock(root, 'queue', {
+      timeoutMs: 1_000,
+      pollMs: 5,
+      signal: controller.signal,
+    })
+    const stopped = expect(cancelled).rejects.toBeInstanceOf(AdmissionLockError)
+    controller.abort()
+    await stopped
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(order).toEqual([])
+    await first()
+    await second
+    expect(order).toEqual(['second'])
+    await expect(stat(fileLockPath(root, 'queue'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('releases while a reader holds the owner record open and reclaims a missing record', async () => {
+    const root = await workspace()
+    const release = await acquireFileLock(root, 'readers')
+    const lock = fileLockPath(root, 'readers')
+    const ownerEntry = (await readdir(lock)).find((entry) => entry.startsWith('owner.'))
+    expect(ownerEntry).toBeDefined()
+    const reader = await open(join(lock, ownerEntry ?? ''), 'r')
+    await release()
+    await reader.close()
+    const next = await acquireFileLock(root, 'readers', { timeoutMs: 500, pollMs: 5 })
+    await next()
+    await expect(stat(lock)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    const orphan = fileLockPath(root, 'orphan')
+    await mkdir(orphan, { recursive: true })
+    const reclaimed = await acquireFileLock(root, 'orphan', { timeoutMs: 500, pollMs: 5 })
+    await reclaimed()
+    await expect(stat(orphan)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('never lets a late old release or a bad owner read remove a successor lock', async () => {
+    const root = await workspace()
+    const lock = fileLockPath(root, 'reused')
+    const first = await acquireFileLock(root, 'reused')
+    const firstEntry = (await readdir(lock)).find((entry) => entry.startsWith('owner.')) ?? ''
+    await rm(lock, { recursive: true, force: true })
+    await mkdir(lock)
+    const secondEntry = 'owner.successor.json'
+    await writeFile(
+      join(lock, secondEntry),
+      JSON.stringify({ token: 'successor', pid: process.pid, at: Date.now() }),
+    )
+    await first()
+    expect(await readdir(lock)).toEqual([secondEntry])
+    expect(secondEntry).not.toBe(firstEntry)
+    await rm(lock, { recursive: true, force: true })
+
+    const bad = fileLockPath(root, 'corrupt')
+    await mkdir(bad, { recursive: true })
+    await writeFile(join(bad, 'owner.json'), '{broken')
+    await expect(
+      acquireFileLock(root, 'corrupt', { timeoutMs: 60, pollMs: 5 }),
+    ).rejects.toBeInstanceOf(AdmissionLockError)
+
+    const marked = fileLockPath(root, 'marked')
+    await mkdir(marked)
+    await writeFile(
+      join(marked, 'owner.marked-holder.json'),
+      JSON.stringify({ token: 'marked-holder', pid: process.pid, at: Date.now() }),
+    )
+    const marker = `${marked}.released.marked-holder`
+    await writeFile(marker, '')
+    const reclaimed = await acquireFileLock(root, 'marked', { timeoutMs: 500, pollMs: 5 })
+    await reclaimed()
+    await expect(stat(marked)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('reclaims a hung owner lock after its stale bound even when the PID is alive', async () => {

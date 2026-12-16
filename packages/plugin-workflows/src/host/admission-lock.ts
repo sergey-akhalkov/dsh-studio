@@ -1,12 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import {
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 /**
  * Cross-process advisory file lock in one workspace's `.dsh/workflows` store.
- * The lock directory is published atomically together with its owner token;
- * only the token's owner releases it, and a dead owner is reclaimed only when
- * the OS proves its process is gone. Acquisition is bounded and honors a stop.
+ * The lock directory is published atomically with a token-named owner file;
+ * only that owner file is removed on release, so a concurrent reader cannot
+ * block release on Windows and a late release cannot touch a successor.
  */
 
 export class AdmissionLockError extends Error {
@@ -34,35 +44,150 @@ export function fileLockPath(workspace: string, name: string): string {
   return join(workspace, '.dsh', 'workflows', 'locks', `${name}.lock`)
 }
 
-async function ownerInfo(
-  lock: string,
-): Promise<{ readonly pid: number; readonly at?: number } | undefined> {
+interface OwnerRecord {
+  readonly entry: string
+  readonly pid: number
+  readonly at?: number
+  readonly token?: string
+}
+
+async function ownerInfo(lock: string): Promise<OwnerRecord | null | undefined> {
+  let entries: string[]
   try {
-    const parsed: unknown = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'))
+    entries = await readdir(lock)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    return undefined
+  }
+  const current = entries.filter((entry) => /^owner\..+\.json$/u.test(entry)).sort()
+  if (current.length > 1) return undefined
+  const entry = current[0] ?? (entries.includes('owner.json') ? 'owner.json' : undefined)
+  if (entry === undefined) return entries.length === 0 ? null : undefined
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(lock, entry), 'utf8'))
     if (typeof parsed !== 'object' || parsed === null) return undefined
-    const record = parsed as { pid?: unknown; at?: unknown }
+    const record = parsed as { pid?: unknown; at?: unknown; token?: unknown }
     const pid = record.pid
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
     return {
+      entry,
       pid,
       ...(typeof record.at === 'number' && Number.isFinite(record.at) ? { at: record.at } : {}),
+      ...(typeof record.token === 'string' && /^[A-Za-z0-9_-]+$/u.test(record.token)
+        ? { token: record.token }
+        : {}),
     }
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     return undefined
   }
 }
 
-/** True only when the recorded owner process is proven dead. */
-async function ownerIsDead(lock: string, staleMs: number): Promise<boolean> {
-  const owner = await ownerInfo(lock)
-  if (owner === undefined) return false
-  if (owner.at !== undefined && Date.now() - owner.at >= staleMs) return true
+async function removeEmptyLockDir(lock: string): Promise<boolean> {
   try {
-    process.kill(owner.pid, 0)
-    return false
+    await rmdir(lock)
+    return true
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
   }
+}
+
+async function markerExists(marker: string): Promise<boolean> {
+  try {
+    await access(marker)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Reclaim only the exact owner file proven dead; never a successor's file. */
+async function reclaimDeadLock(lock: string, staleMs: number): Promise<boolean> {
+  const owner = await ownerInfo(lock)
+  if (owner === null) return removeEmptyLockDir(lock)
+  if (owner === undefined) return false
+  const marker = owner.token === undefined ? undefined : `${lock}.released.${owner.token}`
+  let dead = marker !== undefined && (await markerExists(marker))
+  if (!dead && owner.at !== undefined && Date.now() - owner.at >= staleMs) dead = true
+  if (!dead) {
+    try {
+      process.kill(owner.pid, 0)
+    } catch (error) {
+      dead = (error as NodeJS.ErrnoException).code === 'ESRCH'
+    }
+  }
+  if (!dead) return false
+  try {
+    await unlink(join(lock, owner.entry))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
+  }
+  const removed = await removeEmptyLockDir(lock)
+  if (removed && marker !== undefined) await rm(marker, { force: true }).catch(() => undefined)
+  return removed
+}
+
+interface LocalQueue {
+  readonly waiters: Array<() => void>
+}
+
+const localQueues = new Map<string, LocalQueue>()
+
+function releaseLocalQueue(lock: string, queue: LocalQueue): void {
+  const next = queue.waiters.shift()
+  if (next !== undefined) {
+    next()
+    return
+  }
+  if (localQueues.get(lock) === queue) localQueues.delete(lock)
+}
+
+async function enterLocalQueue(
+  lock: string,
+  deadline: number,
+  cancelled: () => boolean,
+  pollMs: number,
+): Promise<() => void> {
+  if (cancelled()) throw new AdmissionLockError('the lock wait was stopped')
+  if (Date.now() >= deadline)
+    throw new AdmissionLockError('the workflow lock is held by another process')
+  const existing = localQueues.get(lock)
+  if (existing === undefined) {
+    const queue: LocalQueue = { waiters: [] }
+    localQueues.set(lock, queue)
+    return () => releaseLocalQueue(lock, queue)
+  }
+  const queue = existing
+  return await new Promise<() => void>((resolve, reject) => {
+    let settled = false
+    const waiter = (): void => {
+      if (settled) return
+      settled = true
+      clearInterval(timer)
+      resolve(() => releaseLocalQueue(lock, queue))
+    }
+    const timer = setInterval(
+      () => {
+        if (settled) return
+        const stopped = cancelled()
+        if (stopped || Date.now() >= deadline) {
+          settled = true
+          clearInterval(timer)
+          const index = queue.waiters.indexOf(waiter)
+          if (index !== -1) queue.waiters.splice(index, 1)
+          reject(
+            new AdmissionLockError(
+              stopped
+                ? 'the lock wait was stopped'
+                : 'the workflow lock is held by another process',
+            ),
+          )
+        }
+      },
+      Math.min(pollMs, 20),
+    )
+    queue.waiters.push(waiter)
+  })
 }
 
 export async function acquireFileLock(
@@ -75,83 +200,91 @@ export async function acquireFileLock(
   const staleMs = options.staleMs ?? DEFAULT_STALE_MS
   const lock = fileLockPath(workspace, name)
   const token = `${String(process.pid)}-${randomUUID()}`
+  const ownerEntry = `owner.${token}.json`
   const staged = `${lock}.${token}.tmp`
   const deadline = Date.now() + timeoutMs
+  const cancelled = (): boolean => options.signal?.aborted === true || options.stopped?.() === true
   await mkdir(dirname(lock), { recursive: true })
-  await mkdir(staged)
+  // Serialize local callers first: one waiter per process polls the file lock,
+  // and every waiter gets the workspace in FIFO order instead of starving.
+  const releaseLocal = await enterLocalQueue(lock, deadline, cancelled, pollMs)
   try {
+    await mkdir(staged)
     await writeFile(
-      join(staged, 'owner.json'),
+      join(staged, ownerEntry),
       JSON.stringify({ token, pid: process.pid, at: Date.now() }),
     )
-  } catch (error) {
-    await rm(staged, { recursive: true, force: true })
-    throw new AdmissionLockError(`the workflow lock owner could not be written: ${String(error)}`)
-  }
-  const cancelled = (): boolean => options.signal?.aborted === true || options.stopped?.() === true
-  const release = async (): Promise<void> => {
-    let owner: unknown
-    try {
-      owner = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'))
-    } catch {
-      return
-    }
-    if (
-      typeof owner !== 'object' ||
-      owner === null ||
-      (owner as { token?: unknown }).token !== token
-    ) {
-      return
-    }
-    const released = `${lock}.released.${token}`
-    for (let attempt = 0; attempt < 20; attempt += 1) {
+    const releaseFile = async (): Promise<void> => {
+      const ownerPath = join(lock, ownerEntry)
+      let owner: unknown
       try {
-        await rename(lock, released)
-        await rm(released, { recursive: true, force: true })
+        owner = JSON.parse(await readFile(ownerPath, 'utf8'))
+      } catch {
         return
+      }
+      if (
+        typeof owner !== 'object' ||
+        owner === null ||
+        (owner as { token?: unknown }).token !== token
+      ) {
+        return
+      }
+      let removed = false
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          await unlink(ownerPath)
+          removed = true
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === 'ENOENT') return
+          if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'ENOTEMPTY') {
+            // On Windows a transient handle can delay the owner-file removal.
+            await sleep(5)
+            continue
+          }
+          return
+        }
+      }
+      if (!removed) {
+        // A token-scoped marker outside the directory lets waiters reclaim this
+        // exact owner without touching a successor that may have taken the path.
+        await writeFile(`${lock}.released.${token}`, '').catch(() => undefined)
+        return
+      }
+      await removeEmptyLockDir(lock)
+    }
+    let released = false
+    const release = async (): Promise<void> => {
+      if (released) return
+      released = true
+      try {
+        await releaseFile()
+      } finally {
+        releaseLocal()
+      }
+    }
+    for (;;) {
+      if (cancelled()) throw new AdmissionLockError('the lock wait was stopped')
+      try {
+        await rename(staged, lock)
+        return release
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
-        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'ENOTEMPTY') {
-          // A concurrent attempt on the same directory is transient on Windows.
-          await sleep(5)
-          continue
+        if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'ENOTEMPTY' && code !== 'EACCES') {
+          throw new AdmissionLockError(`the workflow lock could not be taken: ${String(error)}`)
         }
-        // A successor already replaced the lock or the store moved; never remove it.
-        return
-      }
-    }
-  }
-  for (;;) {
-    if (cancelled()) {
-      await rm(staged, { recursive: true, force: true })
-      throw new AdmissionLockError('the lock wait was stopped')
-    }
-    try {
-      await rename(staged, lock)
-      return release
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'ENOTEMPTY' && code !== 'EACCES') {
-        await rm(staged, { recursive: true, force: true })
-        throw new AdmissionLockError(`the workflow lock could not be taken: ${String(error)}`)
-      }
-      if (await ownerIsDead(lock, staleMs)) {
-        // Move the dead lock aside atomically so a concurrent reclaimer never
-        // deletes the live lock another process just published.
-        const dead = `${lock}.dead.${token}`
-        try {
-          await rename(lock, dead)
-          await rm(dead, { recursive: true, force: true })
-          continue
-        } catch {
-          // Another process reclaimed or the owner changed; retry under bounds.
+        if (await reclaimDeadLock(lock, staleMs)) continue
+        if (Date.now() >= deadline) {
+          throw new AdmissionLockError('the workflow lock is held by another process')
         }
+        await sleep(pollMs)
       }
-      if (Date.now() >= deadline) {
-        await rm(staged, { recursive: true, force: true })
-        throw new AdmissionLockError('the workflow lock is held by another process')
-      }
-      await sleep(pollMs)
     }
+  } catch (error) {
+    await rm(staged, { recursive: true, force: true }).catch(() => undefined)
+    releaseLocal()
+    if (error instanceof AdmissionLockError) throw error
+    throw new AdmissionLockError(`the workflow lock owner could not be written: ${String(error)}`)
   }
 }
