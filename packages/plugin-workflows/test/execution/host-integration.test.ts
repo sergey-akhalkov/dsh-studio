@@ -612,7 +612,7 @@ describe('continuous execution Host integration', () => {
     expect(new Set(triggers?.map((trigger) => trigger.triggerId)).size).toBe(3)
   })
 
-  it('denies writes outside the authorized execution scope and opaque tools in tools/pre-execute', async () => {
+  it('denies writes outside the authorized execution scope and allows authorized root shell', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -632,8 +632,6 @@ describe('continuous execution Host integration', () => {
       ['write', { file_path: 'src/add-beta/a.md' }],
       ['edit', { file_path: 'src/add-beta/a.md' }],
       ['write', { path: 'src/add-alpha/../add-beta/a.md' }],
-      ['run_code', { code: 'require("fs").writeFileSync("x", "y")' }],
-      ['pwsh', { command: 'Set-Content src/add-beta/a.md x' }],
       ['subagent', { prompt: 'write outside', description: 'lane-tag: add-beta#1' }],
     ] as const) {
       let nextCalled = false
@@ -668,6 +666,27 @@ describe('continuous execution Host integration', () => {
       },
     )
     expect(allowedNext).toBe(true)
+    for (const [name, args] of [
+      ['run_code', { code: 'require("fs").readFileSync("x", "utf8")' }],
+      ['pwsh', { command: 'Get-ChildItem' }],
+    ] as const) {
+      let nextCalled = false
+      const decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-root-${name}`,
+          name,
+          arguments: args,
+        },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )) as { kind?: string; reason?: string } | undefined
+      expect(decision?.kind, name).toBe('continue')
+      expect(nextCalled, name).toBe(true)
+    }
   })
 
   it('withholds managed writes without a current scope or a verifiable registry', async () => {

@@ -314,8 +314,9 @@ until an accepted execution scope exists; an unresolved intake withholds them un
 clarification resolves the owner decision, and unreadable or unauthenticated execution state refuses
 writes instead of granting an exemption. Confirmed managed workers are confined to their assignment's
 write scope and read-only lanes cannot write; managed workers cannot start nested workers, and
-opaque shell or code-runner channels are refused in managed contexts because their destination
-cannot be verified.
+opaque shell or code-runner channels stay refused for managed workers because their destination
+cannot be verified. A root session with an accepted owner authorization may use shell, code-runner,
+and patch tools for verification and repository operations.
 
 ### Configuration and rollout
 
