@@ -40,6 +40,17 @@ guidance-only and configured `nuphus-mcp` and `serena` in the shipped lazy row: 
 large-file/cross-file refactors at 200 estimated tokens. Its live one-home guard check (task 6.4) is
 deferred to a future throwaway-profile session.
 
+The archived `2026-10-26-add-nuphus-mcp-plugin` (8/8 tasks) and
+`2026-10-28-lazy-only-mcp-servers` (25/26 tasks) entries above are historical records of what the
+setup shipped on those dates: a first-party Nuphus adapter and guidance bundle, then two lazy servers
+(`nuphus-mcp` and `serena`). Current setup behavior is Serena-only: the shipped lazy row configures
+just `serena`, and `dsh-studio-serena-guidance` is the only enabled guidance row. The active
+`remove-nuphus-mcp-plugin` change retires the `@dsh-studio/plugin-nuphus-mcp` package, its skill,
+the `nuphus-mcp` lazy server, its dependency-inventory coverage, and the Observability signal; the
+retired row and package ids remain only as narrowly scoped compatibility data for reconciliation and
+regression tests. Archive dates, recorded task counts, archived artifacts, historical review
+records, and published release notes are not rewritten.
+
 The latest archived changes on 2026-10-29 are `add-hindsight-memory`, which added the bundled Hindsight
 memory integration and the `hindsight-memory` spec, `add-goal-block-review`, which added the
 goal-continuity block-review gate, the read-only `goal-reviewer` preset, and the user-only blocker
