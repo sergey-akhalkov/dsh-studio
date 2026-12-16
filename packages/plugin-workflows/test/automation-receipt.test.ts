@@ -406,6 +406,60 @@ describe('read-only receipt verification', () => {
     })
     expect(verified.ok).toBe(false)
   })
+
+  it('refuses a whole-spec PASS record with missing required fields or an incompatible verdict', async () => {
+    const workspace = await tempWorkspace()
+    const digest = await writeChange(workspace)
+    await issueAdoptionReceipt(workspace, 'auth', digest, auth(), 1_000)
+    const record = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'spec-review',
+      'auth',
+      'spec.json',
+    )
+    const original = JSON.parse(await readFile(record, 'utf8')) as Record<string, unknown>
+    const invalid: readonly Record<string, unknown>[] = [
+      (() => {
+        const { findings: _findings, ...rest } = original
+        return rest
+      })(),
+      (() => {
+        const { target: _target, ...rest } = original
+        return rest
+      })(),
+      {
+        ...original,
+        findings: [{ severity: 'P0', class: 'stale-input', title: 't', evidence: 'e', fix: 'f' }],
+      },
+    ]
+    for (const value of invalid) {
+      await writeFile(record, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+      const verified = await verifyAutomationReceipt({
+        workspace,
+        change: 'auth',
+        auth: auth(),
+        commit: HEAD,
+        runGit: treeGit(),
+      })
+      expect(verified.ok).toBe(false)
+    }
+  })
+
+  it('refuses verification when no commit is supplied', async () => {
+    const workspace = await tempWorkspace()
+    const digest = await writeChange(workspace)
+    await issueAdoptionReceipt(workspace, 'auth', digest, auth(), 1_000)
+    const verified = await verifyAutomationReceipt({
+      workspace,
+      change: 'auth',
+      auth: auth(),
+      runGit: treeGit(),
+    })
+    expect(verified.ok).toBe(false)
+  })
 })
 
 describe('archive gate receipt digest comparison', () => {
