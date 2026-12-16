@@ -108,7 +108,7 @@ export interface AutomationReceiptApi {
         readonly workspace: string;
         readonly change: string;
         readonly digest?: string;
-        readonly commit?: string;
+        readonly commit: string;
         readonly signal?: AbortSignal;
     }): Promise<{
         readonly ok: true;

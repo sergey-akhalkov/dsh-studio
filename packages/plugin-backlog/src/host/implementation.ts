@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -163,7 +163,7 @@ export interface AutomationReceiptApi {
     readonly workspace: string
     readonly change: string
     readonly digest?: string
-    readonly commit?: string
+    readonly commit: string
     readonly signal?: AbortSignal
   }): Promise<
     | { readonly ok: true; readonly digest: string; readonly kind: string }
@@ -434,6 +434,28 @@ function uncheckedTaskIds(markdown: string, heading?: string): string[] {
     if (heading !== undefined && current !== heading) continue
     const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+\S/u.exec(line)
     if (task?.[1] !== undefined) ids.push(task[1])
+  }
+  return ids
+}
+
+/** Stable 16-hex id of one numbered task's whitespace-normalized text. */
+function taskTextId(text: string): string {
+  return createHash('sha256').update(text.replace(/\s+/gu, ' ').trim()).digest('hex').slice(0, 16)
+}
+
+/** The stable text ids of the unchecked tasks of one heading, or the whole plan. */
+function uncheckedTaskTextIds(markdown: string, heading?: string): string[] {
+  const ids: string[] = []
+  let current: string | undefined
+  for (const line of markdown.split(/\r?\n/u)) {
+    const title = /^##\s+(.+?)\s*$/u.exec(line)
+    if (title?.[1] !== undefined) {
+      current = title[1]
+      continue
+    }
+    if (heading !== undefined && current !== heading) continue
+    const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line)
+    if (task?.[2] !== undefined) ids.push(taskTextId(task[2]))
   }
   return ids
 }
@@ -1362,6 +1384,10 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     }
     const tasks =
       plan === undefined ? [] : uncheckedTaskIds(plan, input.lanes.length === 0 ? undefined : title)
+    const taskIds =
+      plan === undefined
+        ? []
+        : uncheckedTaskTextIds(plan, input.lanes.length === 0 ? undefined : title)
     const key = assignmentKey(input.change, input.sha, lane, tasks)
     await appendJournalEntry(input.root, {
       kind: 'assignment',
@@ -1374,6 +1400,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         heading: title,
         worktree,
         tasks,
+        taskIds,
         revision: input.sha,
         branch: laneBranchName,
         worker: `lane-${input.change}-${String(lane)}`,
@@ -1529,6 +1556,12 @@ export async function laneReviews(input: {
         data['tasks'].every((task) => typeof task === 'string')
           ? (data['tasks'] as string[])
           : undefined
+      const recordedTaskIds =
+        data !== undefined &&
+        Array.isArray(data['taskIds']) &&
+        data['taskIds'].every((task) => typeof task === 'string')
+          ? (data['taskIds'] as string[])
+          : tasks
       if (
         tasks === undefined ||
         data?.['worktree'] !== assigned.worktree ||
@@ -1547,11 +1580,12 @@ export async function laneReviews(input: {
         kind: 'section',
         sectionKey: assigned.title,
         headingOrdinal,
+        ...(recordedTaskIds === undefined ? {} : { assignedTaskIds: recordedTaskIds }),
       })
       const checked = status.checkedTaskIds ?? []
       const verdict =
         status.status === 'current-pass'
-          ? status.current && tasks.every((task) => checked.includes(task))
+          ? status.current && (recordedTaskIds ?? tasks).every((task) => checked.includes(task))
             ? 'PASS'
             : 'PENDING'
           : verdictOf(status.status)

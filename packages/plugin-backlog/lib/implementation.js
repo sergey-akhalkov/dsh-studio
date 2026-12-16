@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
@@ -216,6 +216,28 @@ function uncheckedTaskIds(markdown, heading) {
         const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+\S/u.exec(line);
         if (task?.[1] !== undefined)
             ids.push(task[1]);
+    }
+    return ids;
+}
+/** Stable 16-hex id of one numbered task's whitespace-normalized text. */
+function taskTextId(text) {
+    return createHash('sha256').update(text.replace(/\s+/gu, ' ').trim()).digest('hex').slice(0, 16);
+}
+/** The stable text ids of the unchecked tasks of one heading, or the whole plan. */
+function uncheckedTaskTextIds(markdown, heading) {
+    const ids = [];
+    let current;
+    for (const line of markdown.split(/\r?\n/u)) {
+        const title = /^##\s+(.+?)\s*$/u.exec(line);
+        if (title?.[1] !== undefined) {
+            current = title[1];
+            continue;
+        }
+        if (heading !== undefined && current !== heading)
+            continue;
+        const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/u.exec(line);
+        if (task?.[2] !== undefined)
+            ids.push(taskTextId(task[2]));
     }
     return ids;
 }
@@ -922,6 +944,9 @@ export async function dispatchLanes(input) {
             }
         }
         const tasks = plan === undefined ? [] : uncheckedTaskIds(plan, input.lanes.length === 0 ? undefined : title);
+        const taskIds = plan === undefined
+            ? []
+            : uncheckedTaskTextIds(plan, input.lanes.length === 0 ? undefined : title);
         const key = assignmentKey(input.change, input.sha, lane, tasks);
         await appendJournalEntry(input.root, {
             kind: 'assignment',
@@ -934,6 +959,7 @@ export async function dispatchLanes(input) {
                 heading: title,
                 worktree,
                 tasks,
+                taskIds,
                 revision: input.sha,
                 branch: laneBranchName,
                 worker: `lane-${input.change}-${String(lane)}`,
@@ -1045,6 +1071,11 @@ export async function laneReviews(input) {
                 data['tasks'].every((task) => typeof task === 'string')
                 ? data['tasks']
                 : undefined;
+            const recordedTaskIds = data !== undefined &&
+                Array.isArray(data['taskIds']) &&
+                data['taskIds'].every((task) => typeof task === 'string')
+                ? data['taskIds']
+                : tasks;
             if (tasks === undefined ||
                 data?.['worktree'] !== assigned.worktree ||
                 data?.['revision'] !== assignment.sha ||
@@ -1059,10 +1090,11 @@ export async function laneReviews(input) {
                 kind: 'section',
                 sectionKey: assigned.title,
                 headingOrdinal,
+                ...(recordedTaskIds === undefined ? {} : { assignedTaskIds: recordedTaskIds }),
             });
             const checked = status.checkedTaskIds ?? [];
             const verdict = status.status === 'current-pass'
-                ? status.current && tasks.every((task) => checked.includes(task))
+                ? status.current && (recordedTaskIds ?? tasks).every((task) => checked.includes(task))
                     ? 'PASS'
                     : 'PENDING'
                 : verdictOf(status.status);

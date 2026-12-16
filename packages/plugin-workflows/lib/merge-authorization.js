@@ -200,6 +200,35 @@ async function currentConflictCoverageError(workspace, change, record, state, ru
     return undefined;
 }
 /**
+ * Read-only conflict coverage: whether the outstanding obligation still exists
+ * and whether the current integration PASS covers it. Never writes the state.
+ */
+export async function conflictObligationStatus(input) {
+    const runGit = input.runGit ?? defaultGit;
+    if (!CHANGE_NAME.test(input.change))
+        return { conflict: false, covered: false };
+    const read = await readMergeState(input.workspace, input.change);
+    if (!read.ok)
+        return { conflict: false, covered: false, reason: read.reason };
+    if (read.state?.state !== 'review-required')
+        return { conflict: false, covered: true };
+    const recordRead = await integrationRecord(input.workspace, input.change);
+    if (recordRead.record === undefined || recordRead.record.verdict !== 'PASS') {
+        return {
+            conflict: true,
+            covered: false,
+            ...(recordRead.error === undefined ? {} : { reason: recordRead.error }),
+        };
+    }
+    const binding = integrationBindingError(recordRead.record, input.workspace);
+    if (binding !== undefined)
+        return { conflict: true, covered: false, reason: binding };
+    const coverage = await currentConflictCoverageError(input.workspace, input.change, recordRead.record, read.state, runGit, input.signal);
+    return coverage === undefined
+        ? { conflict: true, covered: true }
+        : { conflict: true, covered: false, reason: coverage };
+}
+/**
  * Reconcile an outstanding conflict obligation against the authoritative
  * integration PASS. The state is cleared only when the PASS binds the exact
  * recorded conflict and resolved revision, covers the attempted pair, and the
@@ -216,19 +245,15 @@ export async function reconcileConflictObligation(input) {
             return { cleared: false, reason: read.reason };
         if (read.state?.state !== 'review-required')
             return { cleared: false };
-        const recordRead = await integrationRecord(input.workspace, input.change);
-        if (recordRead.record === undefined || recordRead.record.verdict !== 'PASS') {
-            return {
-                cleared: false,
-                ...(recordRead.error === undefined ? {} : { reason: recordRead.error }),
-            };
+        const status = await conflictObligationStatus({
+            workspace: input.workspace,
+            change: input.change,
+            runGit,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (!status.covered) {
+            return { cleared: false, ...(status.reason === undefined ? {} : { reason: status.reason }) };
         }
-        const binding = integrationBindingError(recordRead.record, input.workspace);
-        if (binding !== undefined)
-            return { cleared: false, reason: binding };
-        const coverage = await currentConflictCoverageError(input.workspace, input.change, recordRead.record, read.state, runGit, input.signal);
-        if (coverage !== undefined)
-            return { cleared: false, reason: coverage };
         const latest = await readMergeState(input.workspace, input.change);
         if (!latest.ok ||
             latest.state?.state !== 'review-required' ||

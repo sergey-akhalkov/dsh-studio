@@ -1,11 +1,15 @@
 import { spawn } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import { verifyWholeSpecRecord } from './adoption.js'
 import { CHANGE_NAME } from './command-parse.js'
-import { declaresSkipSpecsText, hashSpecArtifactFiles } from './evidence.js'
+import {
+  declaresSkipSpecsText,
+  hashSpecArtifactFiles,
+  MAX_REVIEW_RECORD_BYTES,
+  readWorkspaceFile,
+} from './evidence.js'
 import type { GitRunner } from './git.js'
 import type { HostAuth } from './host-auth.js'
+import { localRecordError } from './projection.js'
 import { issueAdoptionReceipt, type ReceiptKind, readReceipt } from './receipts.js'
 import { containsHarnessState } from './review-snapshot.js'
 
@@ -208,23 +212,21 @@ export async function passRecordDigest(
   change: string,
 ): Promise<string | undefined> {
   if (!CHANGE_NAME.test(change)) return undefined
-  let raw: string
-  try {
-    raw = await readFile(
-      join(workspace, '.dsh', 'workflows', 'records', 'spec-review', change, 'spec.json'),
-      'utf8',
-    )
-  } catch {
-    return undefined
-  }
+  const read = await readWorkspaceFile(
+    workspace,
+    `.dsh/workflows/records/spec-review/${change}/spec.json`,
+    MAX_REVIEW_RECORD_BYTES,
+  )
+  if (read === undefined) return undefined
   let record: unknown
   try {
-    record = JSON.parse(raw)
+    record = JSON.parse(read.text)
   } catch {
     return undefined
   }
   if (typeof record !== 'object' || record === null || Array.isArray(record)) return undefined
   const value = record as Record<string, unknown>
+  if (localRecordError(value) !== undefined) return undefined
   if (
     value.rule !== 'spec-review' ||
     value.change !== change ||
@@ -446,6 +448,13 @@ export async function verifyAutomationReceipt(
       reason: `no valid host-signed receipt for "${input.change}" exists in this workspace`,
     }
   }
+  if (input.commit === undefined || !COMMIT.test(input.commit)) {
+    return {
+      ok: false,
+      reason:
+        'the receipt check needs the commit whose tree must carry the signed plan; the receipt authorizes nothing',
+    }
+  }
   if (input.digest !== undefined && receipt.digest !== input.digest) {
     return {
       ok: false,
@@ -453,26 +462,24 @@ export async function verifyAutomationReceipt(
         'the signed receipt is for another plan than the one the caller expects; it authorizes nothing',
     }
   }
-  if (input.commit !== undefined) {
-    const treeDigest = await planDigestAtCommit({
-      workspace: input.workspace,
-      change: input.change,
-      commit: input.commit,
-      runGit: input.runGit,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-    if (treeDigest === undefined) {
-      return {
-        ok: false,
-        reason: `the change's plan cannot be read from commit ${input.commit.slice(0, 12)}; the receipt authorizes nothing`,
-      }
+  const treeDigest = await planDigestAtCommit({
+    workspace: input.workspace,
+    change: input.change,
+    commit: input.commit,
+    runGit: input.runGit,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (treeDigest === undefined) {
+    return {
+      ok: false,
+      reason: `the change's plan cannot be read from commit ${input.commit.slice(0, 12)}; the receipt authorizes nothing`,
     }
-    if (treeDigest !== receipt.digest) {
-      return {
-        ok: false,
-        reason:
-          'the signed receipt is for another plan than the one on the commit tree; it authorizes nothing',
-      }
+  }
+  if (treeDigest !== receipt.digest) {
+    return {
+      ok: false,
+      reason:
+        'the signed receipt is for another plan than the one on the commit tree; it authorizes nothing',
     }
   }
   const pass = await passRecordDigest(input.workspace, input.change)

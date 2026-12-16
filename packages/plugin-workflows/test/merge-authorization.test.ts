@@ -7,7 +7,9 @@ import { currentSpecDigest, scopedCurrentWorktreeDigest } from '../src/host/evid
 import { defaultGit, type GitRunner } from '../src/host/git.ts'
 import {
   authorizeMerge,
+  conflictObligationStatus,
   mergeResolutionError,
+  mergeStatePath,
   readMergeState,
   reconcileConflictObligation,
   runManagedBaseUpdate,
@@ -630,6 +632,35 @@ describe('managed merge authorization', () => {
     if (!cleared.ok) throw new Error(cleared.reason)
     expect(cleared.state).toMatchObject({ state: 'ready' })
     expect(cleared.state?.conflictAt).toBeUndefined()
+  })
+
+  it('reports conflict coverage without mutating the merge state', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'notes/resolution.md', 'resolved\n')
+    const resolved = await commit(root, 'resolve conflict')
+    const conflict = { baseHead: head, branchHead: head }
+    await writeMergeState(root, 'auth', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: head,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    const statePath = join(root, ...mergeStatePath('auth').split('/'))
+    await integrationPass(root, resolved)
+    const uncovered = await conflictObligationStatus({ workspace: root, change: 'auth' })
+    expect(uncovered).toMatchObject({ conflict: true, covered: false })
+    const before = await readFile(statePath, 'utf8')
+    await integrationPass(root, resolved, {
+      resolutionRevision: { head: resolved, conflictAt: conflict },
+    })
+    const covered = await conflictObligationStatus({ workspace: root, change: 'auth' })
+    expect(covered).toEqual({ conflict: true, covered: true })
+    expect(await readFile(statePath, 'utf8')).toBe(before)
+    expect(JSON.parse(await readFile(statePath, 'utf8'))).toMatchObject({
+      state: 'review-required',
+    })
   })
 
   it('authorizes the reviewed pair and refuses missing evidence', async () => {

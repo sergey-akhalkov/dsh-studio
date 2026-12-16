@@ -163,12 +163,12 @@ import {
 } from './lane-roots.js'
 import {
   authorizeMerge,
+  conflictObligationStatus,
   type MergeAuthorization,
   type MergeAuthorizationInput,
   type MergeConflictIdentity,
   type MergeStateStatus,
   readMergeState,
-  reconcileConflictObligation,
   runManagedBaseUpdate,
   type WorkflowsMergeGateService,
 } from './merge-authorization.js'
@@ -2181,6 +2181,7 @@ export function apply(
         reviewStatusAssignmentStatus(workspace, request, {
           runGit: defaultGit,
           definitions: await definitionsFor(request.worktree ?? workspace),
+          authenticatedRun: authenticatedRunLookup,
         }),
     }
     ctx.provide('workflowsReviewStatus', reviewStatusService)
@@ -8909,10 +8910,6 @@ export function apply(
         newest.set(key, entry)
       }
     }
-    const reconciled = await reconcileConflictObligation({ workspace, change }).catch(
-      () => undefined,
-    )
-    void reconciled
     return evaluateIntegrationReadiness({
       workspace,
       change,
@@ -11548,9 +11545,8 @@ export function apply(
       return `the archive of "${change}" is refused: ${merge.reason}`
     }
     if (merge.state?.state === 'review-required') {
-      await reconcileConflictObligation({ workspace, change }).catch(() => undefined)
-      const latest = await readMergeState(workspace, change)
-      if (!latest.ok || latest.state?.state === 'review-required') {
+      const coverage = await conflictObligationStatus({ workspace, change }).catch(() => undefined)
+      if (coverage?.covered !== true) {
         return `the archive of "${change}" is refused: the recorded merge conflict still has no current integration-review PASS covering its resolved revision; resolve the conflict and run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`
       }
     }
