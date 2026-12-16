@@ -152,18 +152,25 @@ describe('GitHub App identity', () => {
   })
 
   it('resolves the app bot login from the authenticated app record', async () => {
-    const api = fakeApi([{ status: 200, data: { slug: 'dsh-agent' } }])
+    const api = fakeApi([
+      { status: 200, data: { slug: 'dsh-agent', id: 4242 } },
+      { status: 200, data: { id: 777, login: 'dsh-agent[bot]', type: 'Bot' } },
+    ])
     expect(await appLoginOf({ appId: '12345', privateKey: PRIVATE_PEM, api })).toBe(
       'dsh-agent[bot]',
     )
     expect(api.requests[0]).toMatchObject({ method: 'GET', path: '/app' })
+    expect(api.requests[1]).toMatchObject({ method: 'GET', path: '/users/dsh-agent%5Bbot%5D' })
   })
 
   it('resolves the stable app account id with its bot login', async () => {
-    const api = fakeApi([{ status: 200, data: { slug: 'dsh-agent', id: 4242 } }])
+    const api = fakeApi([
+      { status: 200, data: { slug: 'dsh-agent', id: 4242 } },
+      { status: 200, data: { id: 777, login: 'dsh-agent[bot]', type: 'Bot' } },
+    ])
     expect(await appAccountOf({ appId: '12345', privateKey: PRIVATE_PEM, api })).toEqual({
       login: 'dsh-agent[bot]',
-      id: 4242,
+      id: 777,
     })
   })
 

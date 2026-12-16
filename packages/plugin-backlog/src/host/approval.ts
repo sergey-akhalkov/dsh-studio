@@ -51,13 +51,20 @@ export function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undef
     if (review.commit_id !== input.presentation.headSha) continue
     if (input.processedReviewIds?.has(review.id) === true) continue
     const submittedAt = Date.parse(review.submitted_at)
-    if (Number.isNaN(submittedAt) || submittedAt < presentedAt) continue
+    if (Number.isNaN(submittedAt) || submittedAt <= presentedAt) continue
     // Recency comes from the submission time: a string review id has no order.
     if (accepted === undefined || submittedAt > Date.parse(accepted.submitted_at)) {
       accepted = review
     }
   }
-  return accepted
+  if (accepted === undefined) return undefined
+  const superseded = input.reviews.some(
+    (review) =>
+      review.user.login === input.ownerLogin &&
+      review.state === 'CHANGES_REQUESTED' &&
+      Date.parse(review.submitted_at) >= Date.parse(accepted.submitted_at),
+  )
+  return superseded ? undefined : accepted
 }
 
 /** Whether a review or comment was authored by the automation app itself. */

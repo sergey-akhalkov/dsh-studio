@@ -4528,6 +4528,12 @@ describe('publication intent', () => {
         if (request.path === '/app') {
           return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
         }
+        if (request.path.startsWith('/users/')) {
+          return Promise.resolve({
+            status: 200,
+            data: { id: 777, login: 'dsh-agent[bot]', type: 'Bot' } as T,
+          })
+        }
         if (request.method === 'POST' && request.path === '/repos/owner/name/git/refs') {
           return Promise.resolve({
             status: 201,

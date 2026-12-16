@@ -138,6 +138,12 @@ function fakeApi(
       if (request.path === '/app') {
         return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
       }
+      if (request.path.startsWith('/users/')) {
+        return Promise.resolve({
+          status: 200,
+          data: { id: 777, login: 'dsh-agent[bot]', type: 'Bot' } as T,
+        })
+      }
       if (request.path.startsWith('/installation/repositories')) {
         if (options.throwInstallation === true) {
           return Promise.reject(new TypeError('fetch failed'))
