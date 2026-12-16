@@ -2022,6 +2022,29 @@ async function prepareAction(
       deferredRows.add(item.row)
       for (const row of item.deferredRows) deferredRows.add(row)
       const key = retirementKey(item)
+      const existingIndex = deferred.findIndex((entry) => retirementKey(entry) === key)
+      if (known.has(key) && existingIndex !== -1) {
+        const prior = deferred[existingIndex]!
+        const change = item.change ?? prior.change
+        const pullRequest = item.pullRequest ?? prior.pullRequest
+        deferred[existingIndex] = {
+          ...prior,
+          ...item,
+          ...(change === undefined ? {} : { change }),
+          ...(pullRequest === undefined ? {} : { pullRequest }),
+          migration:
+            change === undefined
+              ? prior.migration
+              : `Retire \`${item.plugin}\` through the existing OpenSpec change \`${change}\`; no second change is created.`,
+          nextAction:
+            change === undefined
+              ? prior.nextAction
+              : `Use the existing OpenSpec change \`${change}\`; the dependency batch does not create another one.`,
+          status: 'pending',
+          deferredRows: [...new Set([...prior.deferredRows, ...item.deferredRows])],
+        }
+        continue
+      }
       if (known.has(key)) continue
       known.add(key)
       deferred.push(item)
@@ -2555,7 +2578,9 @@ function dependencyOwnedPath(report: DependencyReport, path: string): boolean {
     path === 'packages/setup/cordis.patch.yml' ||
     path.startsWith('packages/setup/node_modules/@dsh-studio/') ||
     path.startsWith('packages/setup/node_modules/@deepseek-ai/') ||
-    path === 'packages/plugin-dependencies/src/host/inventory.generated.ts'
+    path === 'packages/plugin-dependencies/src/host/inventory.generated.ts' ||
+    path === 'packages/plugin-dependencies/lib/inventory.generated.js' ||
+    path === 'packages/plugin-dependencies/lib/inventory.generated.d.ts'
   ) {
     return true
   }
@@ -2671,11 +2696,27 @@ async function pullRequestBody(root: string, report: DependencyReport): Promise<
     risks = new Map()
   }
   const updated: string[] = []
+  const assessments = new Map(report.assessments.map((record) => [record.row, record]))
   for (const procedure of report.procedures) {
     const row = report.rows.find((entry) => entry.id === procedure.row)
     const owning = [...procedure.documents].filter((path) => path !== INVENTORY_DOCUMENT)
+    const record = assessments.get(procedure.row)
+    const decision =
+      record === undefined
+        ? ''
+        : record.comparison === 'no-overlap'
+          ? ' — assessment: no-overlap'
+          : ` — decisions: ${record.findings
+              .map((finding) => {
+                const detail =
+                  finding.decision === 'retire'
+                    ? `retire (replacement: ${finding.replacement ?? 'unspecified'}${finding.change === undefined ? '' : `, OpenSpec change ${finding.change}`})`
+                    : `retain (gap: ${finding.gap ?? 'unspecified'})`
+                return `${finding.capability} -> ${detail}`
+              })
+              .join('; ')}`
     updated.push(
-      `- \`${procedure.row}\`: ${row?.current ?? '?'} -> ${procedure.target} (${owning.length === 0 ? INVENTORY_DOCUMENT : owning.map((path) => `\`${path}\``).join(', ')})`,
+      `- \`${procedure.row}\`: ${row?.current ?? '?'} -> ${procedure.target} (${owning.length === 0 ? INVENTORY_DOCUMENT : owning.map((path) => `\`${path}\``).join(', ')})${decision}`,
     )
   }
   const checks = report.gates.map(
@@ -2690,6 +2731,15 @@ async function pullRequestBody(root: string, report: DependencyReport): Promise<
     (action) => `- \`${action.row}\`: owner action \`${action.action}\` (${action.reason})`,
   )
   const skipped = report.skipped.map((row) => `- \`${row.id}\`: ${row.state} — ${row.reason}`)
+  const skippedIds = new Set(report.skipped.map((row) => row.id))
+  for (const item of report.deferred) {
+    const rows = [item.row, ...item.deferredRows].filter((id) => !skippedIds.has(id))
+    for (const id of rows) skippedIds.add(id)
+    if (rows.length === 0) continue
+    skipped.push(
+      `- ${rows.map((id) => `\`${id}\``).join(', ')}: deferred — pending migration of \`${item.plugin}\` (${item.capability}): ${item.nextAction}`,
+    )
+  }
   const riskLines: string[] = []
   for (const procedure of report.procedures) {
     const risk = risks.get(procedure.row)
@@ -2697,7 +2747,7 @@ async function pullRequestBody(root: string, report: DependencyReport): Promise<
   }
   for (const item of report.deferred) {
     riskLines.push(
-      `- Deferred retirement \`${item.row}\` / \`${item.plugin}\` (${item.capability}) — ${item.nextAction}${item.change === undefined ? '' : ` [OpenSpec change: ${item.change}]`}${item.pullRequest === undefined ? '' : ` [implementation PR #${String(item.pullRequest)}]`}`,
+      `- Deferred retirement \`${item.row}\` / \`${item.plugin}\` (${item.capability}) — replacement: ${item.replacement}; ${item.nextAction}${item.change === undefined ? '' : ` [OpenSpec change: ${item.change}]`}${item.pullRequest === undefined ? '' : ` [implementation PR #${String(item.pullRequest)}]`}`,
     )
   }
   const section = (heading: string, lines: readonly string[]): string =>

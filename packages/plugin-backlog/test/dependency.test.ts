@@ -3691,3 +3691,179 @@ describe('dependency publication P0 regressions', () => {
     expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
   })
 })
+
+describe('dependency code P1 regressions', () => {
+  it('summarizes decisions, deferred rows and replacement links in the pull request body', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        [MCP_MANIFEST]: `${JSON.stringify(
+          {
+            name: '@dsh-studio/plugin-mcp-lazy',
+            dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+          },
+          null,
+          2,
+        )}\n`,
+      },
+      rows: [
+        { id: 'mcp-client', shape: 'release', pinned: '2.2.0' },
+        { id: 'dsh-engine', shape: 'range', pinned: null },
+        { id: 'nuphus-mcp', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      dirty: [MCP_MANIFEST, INVENTORY],
+      rows: [
+        {
+          id: 'mcp-client',
+          state: 'update',
+          current: '2.2.0',
+          target: '2.3.0',
+          latest: '2.3.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'dsh-engine',
+          state: 'update',
+          current: '0.2.2-rc.2',
+          target: '0.3.0',
+          latest: '0.3.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'nuphus-mcp',
+          state: 'installed',
+          current: null,
+          target: null,
+          latest: null,
+          detail: 'Installed.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('mcp-client', '2.2.0', '2.3.0'),
+          assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired()]),
+        ],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: 'mcp-client' }] })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      pullRequest: 77,
+    })
+    const create = harnessed.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
+    const body = String(create?.[create.indexOf('--body') + 1] ?? '')
+    const updated = body.slice(body.indexOf('## Updated'), body.indexOf('## Checks'))
+    expect(updated).toContain('assessment: no-overlap')
+    const skipped = body.slice(body.indexOf('## Skipped'), body.indexOf('## Risks'))
+    expect(skipped).toContain('`dsh-engine`')
+    expect(skipped).toContain('`nuphus-mcp`')
+    expect(skipped).toContain('deferred')
+    const risks = body.slice(body.indexOf('## Risks'))
+    expect(risks).toContain('replacement: DSH Computer Use')
+    expect(risks).toContain('remove-nuphus-mcp-plugin')
+  })
+
+  it('refreshes one deferred migration with newly confirmed OpenSpec and PR links', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {},
+      rows: [
+        { id: 'dsh-engine', shape: 'range', pinned: null },
+        { id: 'nuphus-mcp', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'dsh-engine',
+          state: 'update',
+          current: '0.2.2-rc.2',
+          target: '0.3.0',
+          latest: '0.3.0',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'nuphus-mcp',
+          state: 'installed',
+          current: null,
+          target: null,
+          latest: null,
+          detail: 'Installed.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const finding = {
+      capability: 'desktop computer use',
+      local: '@dsh-studio/plugin-nuphus-mcp',
+      decision: 'retire',
+      replacement: 'DSH Computer Use',
+      rationale: 'The target exposes the desktop workflows.',
+    }
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [finding])],
+      }),
+    ).toMatchObject({ ok: true, applied: [] })
+    const first = await reportOf(root)
+    expect(first.deferred[0]?.change).toBeUndefined()
+
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [
+            { ...finding, change: 'remove-nuphus-mcp-plugin', pullRequest: 42 },
+          ]),
+        ],
+      }),
+    ).toMatchObject({ ok: true })
+    const refreshed = await reportOf(root)
+    expect(refreshed.deferred).toHaveLength(1)
+    expect(refreshed.deferred[0]).toMatchObject({
+      row: 'dsh-engine',
+      change: 'remove-nuphus-mcp-plugin',
+      status: 'pending',
+      deferredRows: ['nuphus-mcp'],
+    })
+    expect(refreshed.deferred[0]?.migration).toMatch(/existing OpenSpec change/u)
+    expect(refreshed.deferred[0]?.nextAction).toMatch(/does not create another one/u)
+    expect(refreshed.deferred[0]?.nextAction).toMatch(/remove-nuphus-mcp-plugin/u)
+  })
+
+  it('includes the built inventory module in the dependency-owned commit', async () => {
+    const generated = 'packages/plugin-dependencies/lib/inventory.generated.js'
+    const testCase = ROW_CASES[2] as RowCase
+    const { harness: harnessed, tool } = await checkoutFor(testCase, {
+      dirty: [MCP_MANIFEST, INVENTORY, generated],
+    })
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      pullRequest: 77,
+    })
+    const add = harnessed.gitCalls.find((args) => args[0] === 'add')
+    expect(add).toContain(generated)
+  })
+})
