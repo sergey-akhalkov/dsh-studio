@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -67,6 +69,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       # 11.28.5: pnpm 11.9.0 can leave an install process alive after printing
       # "Done in ..." (pnpm#13617), which hung the installer exercise on CI.
@@ -162,8 +165,10 @@ jobs:
         with:
           node-version: 24
 
-      - name: Fetch all tags
-        run: git fetch --tags --force
+      - name: Fetch all tags and main
+        run: |
+          git fetch --tags --force
+          git fetch --force origin main:refs/remotes/origin/main
 
       - name: Classify the pushed commit or validate the recovery stage
         id: check
@@ -194,7 +199,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
+          ref: ${{ needs.gate.outputs.release_sha }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -265,7 +270,7 @@ jobs:
       - name: Check out the release commit for the tracked release note
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
+          ref: ${{ needs.gate.outputs.release_sha }}
 
       - name: Create the GitHub Release and its tag
         env:
@@ -275,8 +280,11 @@ jobs:
           GITHUB_SHA: ${{ needs.gate.outputs.release_sha }}
           AUTOMATED: ${{ needs.gate.outputs.automated }}
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
+          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)" = "false" ]; then
             echo "the Release for $TAG already exists; leaving it unchanged"
+          elif gh release view "$TAG" > /dev/null 2>&1; then
+            echo "the Release for $TAG exists as an unpublished draft; refusing to replace or publish it automatically"
+            exit 1
           elif [ "$TAG" = "v2.0.0" ]; then
             gh api repos/$GH_REPO/releases/generate-notes -f tag_name=$TAG --jq .body > "$RUNNER_TEMP/generated-notes.md"
             cat "$RUNNER_TEMP/generated-notes.md" docs/release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
@@ -311,7 +319,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
+          ref: ${{ needs.gate.outputs.release_sha }}
 
       - name: Install Node.js
         uses: actions/setup-node@v4

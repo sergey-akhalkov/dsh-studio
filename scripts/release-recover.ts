@@ -1,6 +1,10 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { parseReleaseCommitMessage, validateAutomatedReleaseCommit } from './lib/release-commit.ts'
+import {
+  isAutomatedSender,
+  parseReleaseCommitMessage,
+  validateAutomatedReleaseCommit,
+} from './lib/release-commit.ts'
 import { parseFixes } from './lib/release-window.ts'
 
 /**
@@ -31,6 +35,8 @@ export interface RecoverOptions {
   readonly command?: Command
   readonly sha: string
   readonly stage: string
+  readonly repository?: string
+  readonly automatedSender?: boolean
 }
 
 export interface RecoverResult {
@@ -73,6 +79,8 @@ function parseVersion(text: string): string | undefined {
 /** Validate one explicit recovery stage for the original release commit. */
 export function recoverRelease(options: RecoverOptions): RecoverResult {
   const command = options.command ?? defaultCommand
+  const repository = options.repository ?? process.env['GITHUB_REPOSITORY']?.trim() ?? ''
+  const automatedSender = options.automatedSender ?? isAutomatedSender(process.env['GITHUB_ACTOR'])
   const fail = (message: string): RecoverResult => ({ code: 1, outputs: {}, errors: [message] })
   const sha = options.sha.trim()
   if (!SHA.test(sha)) return fail('resume_sha must be the full 40-character release commit SHA')
@@ -83,6 +91,10 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
   try {
     const exists = command('git', ['cat-file', '-e', `${sha}^{commit}`])
     if (exists.status !== 0) return fail(`the resume commit ${sha} is not in the checkout`)
+    const onMain = command('git', ['merge-base', '--is-ancestor', sha, 'origin/main'])
+    if (onMain.status !== 0) {
+      return fail(`the resume commit ${sha} is not on the origin/main history`)
+    }
     const message = command('git', ['show', '-s', '--format=%B', sha])
     if (message.status !== 0) {
       return fail(`the resume commit message could not be read: ${detailOf(message)}`)
@@ -121,7 +133,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       }
       previousVersion = parseVersion(previous.stdout) ?? ''
     }
-    const classified = parseReleaseCommitMessage(message.stdout)
+    const classified = parseReleaseCommitMessage(message.stdout, { automatedSender })
     if (classified.kind === 'malformed') {
       return fail(`the resume commit is a malformed automated release: ${classified.reason}`)
     }
@@ -151,6 +163,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
         soleParent,
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
+        ...(repository === '' ? {} : { repository }),
       })
       if (problems.length > 0) {
         return fail(`the resume commit is not a valid automated release: ${problems.join('; ')}`)
@@ -170,8 +183,9 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       `refs/tags/${tagName}^{commit}`,
     ])
     const tagTarget = tag.status === 0 ? tag.stdout.trim() : undefined
-    const releaseView = command('gh', ['release', 'view', tagName, '--json', 'tagName,url'])
+    const releaseView = command('gh', ['release', 'view', tagName, '--json', 'tagName,isDraft,url'])
     let releaseExists = false
+    let releaseDraft = false
     let releaseUrl: string | undefined
     if (releaseView.status === 0) {
       try {
@@ -180,9 +194,16 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
           typeof parsed === 'object' &&
           parsed !== null &&
           !Array.isArray(parsed) &&
-          typeof (parsed as { tagName?: unknown }).tagName === 'string'
+          typeof (parsed as { tagName?: unknown }).tagName === 'string' &&
+          typeof (parsed as { isDraft?: unknown }).isDraft === 'boolean'
         ) {
-          releaseExists = true
+          if ((parsed as { tagName: string }).tagName !== tagName) {
+            return fail(
+              `the GitHub Release view returned tag ${(parsed as { tagName: string }).tagName} instead of ${tagName}`,
+            )
+          }
+          releaseDraft = (parsed as { isDraft: boolean }).isDraft
+          releaseExists = !releaseDraft
           if (typeof (parsed as { url?: unknown }).url === 'string') {
             releaseUrl = (parsed as { url: string }).url
           }
@@ -235,7 +256,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       }
       if (!releaseExists) {
         return fail(
-          `the GitHub Release ${tagName} is missing; closeout cannot run before publication completes`,
+          `the GitHub Release ${tagName} is missing${releaseDraft ? ' (an unpublished draft)' : ''}; closeout cannot run before publication completes`,
         )
       }
       const issues = new Set<number>()

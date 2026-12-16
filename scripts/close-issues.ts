@@ -175,6 +175,36 @@ function readIssue(issue: number, command: Command): IssueSnapshot {
   }
 }
 
+/** Confirm a published, non-draft GitHub Release for the expected tag before any issue write. */
+function verifyPublishedRelease(tag: string, command: Command): void {
+  const viewed = command('gh', ['release', 'view', tag, '--json', 'tagName,isDraft,url'])
+  if (viewed.status !== 0) {
+    throw new Error(
+      `the GitHub Release ${tag} is missing or unreadable; no issue was changed: ${detailOf(viewed)}`,
+    )
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(viewed.stdout)
+  } catch {
+    throw new Error(`the GitHub Release ${tag} returned unreadable JSON; no issue was changed`)
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`the GitHub Release ${tag} returned no release object; no issue was changed`)
+  }
+  const record = parsed as Record<string, unknown>
+  if (record.tagName !== tag) {
+    throw new Error(
+      `the GitHub Release for ${tag} returned tag ${String(record.tagName)}; no issue was changed`,
+    )
+  }
+  if (record.isDraft !== false) {
+    throw new Error(
+      `the GitHub Release ${tag} is not published${record.isDraft === true ? ' (draft)' : ''}; no issue was changed`,
+    )
+  }
+}
+
 /** Comment once, then close as completed; state, labels and the marker make a rerun a no-op. */
 export function applyPlan(
   plan: readonly PlannedIssue[],
@@ -182,6 +212,7 @@ export function applyPlan(
   command: Command,
   out: (line: string) => void,
 ): void {
+  verifyPublishedRelease(tag, command)
   const markers = commentMarkers(tag)
   for (const entry of plan) {
     const snapshot = readIssue(entry.issue, command)

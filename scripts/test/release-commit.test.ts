@@ -9,8 +9,7 @@ import {
 const SHA = 'a1'.repeat(20)
 const PARENT = 'b2'.repeat(20)
 const BASE = 'c3'.repeat(20)
-const NOTES =
-  '# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[x](https://example.test)\n'
+const NOTES = `# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
 
 function messageFor(version = '1.2.4', baseline = 'v1.2.3', head = PARENT): string {
   return releaseCommitMessage({ version, baselineTag: baseline, head })
@@ -94,7 +93,11 @@ describe('release commit message parsing', () => {
   it('keeps manual messages manual and rejects automated-shaped messages without valid trailers', () => {
     expect(parseReleaseCommitMessage('feat: add a capability\n')).toEqual({ kind: 'manual' })
     expect(parseReleaseCommitMessage('Release v1.2.4\n')).toEqual({ kind: 'manual' })
-    expect(parseReleaseCommitMessage('release: 1.2.4\n')).toMatchObject({ kind: 'malformed' })
+    expect(parseReleaseCommitMessage('release: 1.2.4\n')).toEqual({ kind: 'manual' })
+    expect(parseReleaseCommitMessage('release: 6.1.0\n')).toEqual({ kind: 'manual' })
+    expect(parseReleaseCommitMessage('release: 1.2.4\n', { automatedSender: true })).toMatchObject({
+      kind: 'malformed',
+    })
     expect(parseReleaseCommitMessage('release: 1.2.4\n\nBacklog-Release: 1.2.4\n')).toMatchObject({
       kind: 'malformed',
     })
@@ -110,6 +113,40 @@ describe('release commit message parsing', () => {
     ).toMatchObject({ kind: 'malformed' })
   })
 
+  it('accepts an optional occurrence trailer and rejects a malformed or duplicate one', () => {
+    expect(
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: PARENT,
+        occurrence: '2026-12-16',
+      }),
+    ).toBe(
+      `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${PARENT}\nBacklog-Occurrence: 2026-12-16\n`,
+    )
+    expect(
+      parseReleaseCommitMessage(
+        messageFor().replace(
+          `Release-Head: ${PARENT}\n`,
+          `Release-Head: ${PARENT}\nBacklog-Occurrence: 2026-12-16\n`,
+        ),
+      ),
+    ).toEqual({
+      kind: 'automated',
+      trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT, occurrence: '2026-12-16' },
+    })
+    expect(
+      parseReleaseCommitMessage(`${messageFor()}Backlog-Occurrence: 16/12/2026\n`),
+    ).toMatchObject({
+      kind: 'malformed',
+    })
+    expect(
+      parseReleaseCommitMessage(
+        `${messageFor()}Backlog-Occurrence: 2026-12-16\nBacklog-Occurrence: 2026-12-17\n`,
+      ),
+    ).toMatchObject({ kind: 'malformed' })
+  })
+
   it('validates version transition, parent, baseline tag, and notes', () => {
     const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
     const base = {
@@ -121,6 +158,7 @@ describe('release commit message parsing', () => {
       soleParent: true,
       parentCommit: PARENT,
       notesContent: NOTES,
+      repository: 'owner/repo',
     }
     expect(validateAutomatedReleaseCommit(base)).toEqual([])
     expect(validateAutomatedReleaseCommit({ ...base, version: '1.2.5' }).join(' ')).toMatch(
@@ -153,6 +191,36 @@ describe('release commit message parsing', () => {
     expect(
       validateAutomatedReleaseCommit({
         ...base,
+        notesContent: NOTES.replace('# dsh-studio 1.2.4', '# dsh-studio 1.2.40'),
+      }).join(' '),
+    ).toMatch(/do not name the release version/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        notesContent: '# dsh-studio 1.2.4\n\n## Comparison\n\n',
+      }).join(' '),
+    ).toMatch(/comparison link|comparison section/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        notesContent: NOTES.replace(`v1.2.3...${PARENT}`, `v1.2.2...${PARENT}`),
+      }).join(' '),
+    ).toMatch(/comparison link/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        notesContent: NOTES.replace(`...${PARENT}`, `...${SHA}`),
+      }).join(' '),
+    ).toMatch(/comparison link/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        repository: 'other/repo',
+      }).join(' '),
+    ).toMatch(/comparison link/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
         trailers: { ...trailers, version: '2.0.0' },
         version: '2.0.0',
         notesContent: NOTES.replaceAll('1.2.4', '2.0.0'),
@@ -180,7 +248,11 @@ describe('release workflow commit gate', () => {
   })
 
   it.each([
-    ['missing trailers', 'release: 1.2.4\n', /without release trailers|malformed/u],
+    [
+      'missing trailers from an automated sender',
+      'release: 1.2.4\n',
+      /without release trailers|malformed/u,
+    ],
     ['missing notes', messageFor(), /notes file .* is missing/u],
     ['version mismatch', messageFor('1.2.5'), /does not match the repository version/u],
     [
@@ -201,6 +273,7 @@ describe('release workflow commit gate', () => {
             : undefined,
         tags: { 'v1.2.3': BASE },
       }),
+      ...(_label === 'missing trailers from an automated sender' ? { automatedSender: true } : {}),
     })
     expect(result.code).toBe(1)
     expect(result.errors.join(' ')).toMatch(expected)
@@ -256,6 +329,51 @@ describe('release workflow commit gate', () => {
       previous_version: '1.2.4',
       publish: 'false',
     })
+  })
+
+  it('keeps the historical manual release subject on the generated-notes path', () => {
+    const manual = checkAutomatedRelease({
+      command: fixture({
+        message: 'release: 6.1.0\n',
+        version: '6.1.0',
+        parentVersion: '6.0.1',
+        tags: { 'v6.0.1': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '6.1.0' }),
+          'package.json': JSON.stringify({ version: '6.1.0' }),
+        },
+      }),
+    })
+    expect(manual.code).toBe(0)
+    expect(manual.outputs).toMatchObject({
+      automated: 'false',
+      version: '6.1.0',
+      previous_version: '6.0.1',
+      release_sha: SHA,
+      publish: 'true',
+    })
+  })
+
+  it('refuses wrong notes versions and comparison windows before publication', () => {
+    for (const notes of [
+      NOTES.replace('# dsh-studio 1.2.4', '# dsh-studio 1.2.40'),
+      '# dsh-studio 1.2.4\n\n## Comparison\n\n',
+      NOTES.replace(`v1.2.3...${PARENT}`, `v1.2.2...${PARENT}`),
+    ]) {
+      const result = checkAutomatedRelease({
+        command: fixture({
+          message: messageFor(),
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+          tags: { 'v1.2.3': BASE },
+        }),
+      })
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
   })
 
   it('does not let an ordinary follow-up push claim an untagged pending release version', () => {
