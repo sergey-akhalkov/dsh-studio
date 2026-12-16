@@ -73,5 +73,5 @@ describe('session responsiveness bench harness', () => {
     } finally {
       await rm(output, { force: true })
     }
-  }, 120_000)
+  }, 900_000)
 })

@@ -7424,6 +7424,101 @@ describe('intent production path', () => {
     )
     expect(runs).toHaveLength(1)
   })
+
+  it('rechecks the run history under admission before starting an intent run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const { installDefinition } = await import('../src/host/approval-store.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const runsModule = await import('../src/host/runs.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const definition = {
+      v: 1,
+      id: 'intent-watch',
+      name: 'Intent watch',
+      version: 1,
+      trigger: {
+        kind: 'intent',
+        match: { intent: 'new-change', classifier: 'heuristic-v1' },
+        mode: 'active',
+        dedupe: 'turn',
+      },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: true,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    await writeFile(
+      join(workspace, 'intent.json'),
+      `${JSON.stringify(definition, null, 2)}\n`,
+      'utf8',
+    )
+    await installDefinition(workspace, join(workspace, 'intent.json'), auth)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { allowIntent: true, maxRuns: 1 })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const first = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    let secondRelease: (() => Promise<void>) | undefined
+    let pending: Promise<unknown> | undefined
+    let rivalId = ''
+    try {
+      pending = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 3,
+          step: 2,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: 'Please start a new change for auth' }],
+            },
+          ],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      // Let the pre-step record queue behind the held lock, then queue a second
+      // holder behind it so the intent handler waits for admission after preparing.
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const rivalAcquired = acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      await first()
+      secondRelease = await rivalAcquired
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const rival = runsModule.createRun({
+        definition: 'rival-work',
+        trigger: 'tool.pre-execute',
+        session: 'session-2',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-rival',
+        now: 1_700_000_000_000,
+      })
+      rivalId = rival.id
+      await runsModule.writeRun(workspace, rival, auth)
+    } finally {
+      if (secondRelease !== undefined) await secondRelease()
+    }
+    await pending
+    const stored = await runsModule.listAuthenticatedRuns(workspace, auth)
+    expect(stored.map((entry) => entry.id)).toEqual([rivalId])
+  })
 })
 
 describe('intent engine opt-in', () => {
@@ -16733,6 +16828,57 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     await waitFor(() => stub.releases.length > 0)
     expect(stub.releases.length).toBe(1)
     stub.releases.shift()?.()
+  })
+
+  it('rechecks the run store under admission before dispatching a due task review', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const held = await acquireFileLock(dir, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    let closing: Promise<unknown> | undefined
+    let reservedId = ''
+    try {
+      closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      // Let the close take its run snapshot before another process reserves the unit.
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const taskId = taskIdOf('Task')
+      let reserved = runs.createRun({
+        definition: 'task-review',
+        trigger: 'turn.stopping',
+        session: 'session-2',
+        workspace: dir,
+        context: {
+          name: 'auth',
+          taskId: sectionRecordId('1'),
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskIds: [taskId],
+        },
+        steps: ['review', 'complete-review'],
+        now: 1_700_000_000_000,
+      })
+      reserved = runs.stampReviewPhase(reserved, 'review', {
+        requestedAt: 1_700_000_000_001,
+        admittedAt: 1_700_000_000_002,
+      })
+      reservedId = reserved.id
+      await runs.writeRun(dir, reserved, auth)
+    } finally {
+      await held()
+    }
+    await closing
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const stored = await runs.listAuthenticatedRuns(dir, auth)
+    const reviews = stored.filter((entry) => entry.definition.id === 'task-review')
+    expect(reviews.map((entry) => entry.id)).toEqual([reservedId])
+    expect(stub.releases).toHaveLength(0)
   })
 
   it('settles a duplicate task attempt cancelled with the covering section id', async () => {
