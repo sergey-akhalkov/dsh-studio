@@ -512,7 +512,7 @@ export async function sectionVerdicts(workspace, change, sections, settled) {
             if (row.change !== change || row.unit !== 'tasks' || row.unitKey !== unitKey)
                 return false;
             if (row.covered === undefined)
-                return true;
+                return false;
             const reviewed = new Set(row.covered);
             return reviewed.size === current.size && [...current].every((id) => reviewed.has(id));
         });

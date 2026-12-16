@@ -909,7 +909,7 @@ export async function sectionVerdicts(
     const current = new Set(section.covered.map((task) => task.id))
     const entry = settled.find((row) => {
       if (row.change !== change || row.unit !== 'tasks' || row.unitKey !== unitKey) return false
-      if (row.covered === undefined) return true
+      if (row.covered === undefined) return false
       const reviewed = new Set(row.covered)
       return reviewed.size === current.size && [...current].every((id) => reviewed.has(id))
     })

@@ -591,6 +591,15 @@ describe('section verdicts', () => {
       ),
     ).toEqual({ Runtime: 'PASS' })
   })
+
+  it('reports no verdict for a legacy PASS without a recorded checked task set', async () => {
+    const workspace = await tempWorkspace()
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n- [x] 1.2 Two\n')
+    const runtime = `section:${sectionRecordId('Runtime')}`
+    expect(
+      await sectionVerdicts(workspace, CHANGE, ['Runtime'], [settledSection(runtime, 'PASS')]),
+    ).toEqual({})
+  })
 })
 
 const shipped = loadShippedDefinitions()

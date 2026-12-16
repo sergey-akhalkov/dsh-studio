@@ -2027,6 +2027,7 @@ describe('archive path', () => {
       readonly tasks?: string
       readonly pushFailures?: number
       readonly cleanAfterCommit?: boolean
+      readonly revokeOnCommit?: boolean
     } = {},
   ): Promise<{
     root: string
@@ -2076,6 +2077,17 @@ describe('archive path', () => {
       }
       if (command === 'git' && args[0] === 'commit') {
         state.committed = true
+        if (options.revokeOnCommit === true) {
+          state.reviews = [
+            {
+              id: 3,
+              author: { login: 'owner' },
+              state: 'DISMISSED',
+              commit: { oid: H1 },
+              submittedAt: '2026-01-01T01:00:00.000Z',
+            },
+          ]
+        }
         return ok()
       }
       if (command === 'git' && args[0] === 'rev-list') {
@@ -2434,6 +2446,49 @@ describe('archive path', () => {
     expect(committed.reason).toContain('standing APPROVED')
     expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
     expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('refuses to push the archive commit when the H1 review is dismissed during local commit creation', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({ revokeOnCommit: true })
+    const prepared = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(prepared).toMatchObject({ ok: true, h1: H1 })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    if (committed.ok === false) expect(committed.reason).toContain('standing APPROVED')
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
   })
 
   it('restores the change on a late remark and records the new head', async () => {
@@ -3380,6 +3435,110 @@ describe('lane status through the tool', () => {
     }
     expect(done.reviews).toEqual([{ change, unit: '2. Second', verdict: 'PASS' }])
     expect(done.advance.done).toBe(true)
+  })
+
+  it('binds the lane wait to the recorded dispatch tasks and assignment-aware review status', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const change = 'auth'
+    const tasks = [
+      '## 1. First',
+      '',
+      '- [x] 1.1 One',
+      '',
+      '## 2. Second',
+      '',
+      '- [x] 2.1 Alpha',
+      '- [x] 2.2 Beta',
+      '- [x] 2.3 Gamma',
+      '- [ ] 2.4 Delta',
+      '',
+    ].join('\n')
+    await claimChange(root, change, SHA)
+    await writePlan(root, change, {
+      files: {
+        'proposal.md': 'Fixes #7\n',
+        'design.md': '# Design\n',
+        'tasks.md': tasks,
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
+    const dispatchGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      return ok()
+    })
+    await selectForDispatch(root, change, SHA)
+    await dispatchLanes({
+      root,
+      change,
+      git: dispatchGit,
+      sha: SHA,
+      lanes: ['2. Second'],
+      runId: 'run-1',
+      receipts: receiptApi(),
+      now: NOW,
+      clock: CLOCK,
+    })
+    const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-2`)
+    cleanups.push(async () => {
+      await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    const calls: Array<Record<string, unknown>> = []
+    const bound: ReviewStatusApi = {
+      summaries: () => Promise.resolve({}),
+      sectionVerdicts: () => Promise.resolve({ '2. Second': 'PASS' }),
+      assignmentStatus: (_workspace, request) => {
+        calls.push(request as unknown as Record<string, unknown>)
+        // The lane task 2.4 was assigned but is still unchecked, so no
+        // current assignment PASS exists even though the section has an older
+        // portion's PASS.
+        return Promise.resolve({
+          status: 'stale',
+          current: false,
+          kind: 'section',
+          change,
+          worktree: laneWorkspace,
+          checkedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma')],
+          reason:
+            'the section checked set differs from the assigned ids or still has unchecked tasks',
+        })
+      },
+    }
+    expect(await laneReviews({ root, change, reviews: bound })).toEqual([
+      { change, unit: '2. Second', verdict: 'PENDING' },
+    ])
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({
+      change,
+      worktree: laneWorkspace,
+      startingRevision: SHA,
+      kind: 'section',
+      sectionKey: '2. Second',
+      headingOrdinal: 2,
+    })
+    // A current PASS that still omits the task assigned at dispatch cannot
+    // complete the lane.
+    expect(
+      await laneReviews({
+        root,
+        change,
+        reviews: {
+          ...bound,
+          assignmentStatus: () =>
+            Promise.resolve({
+              status: 'current-pass',
+              current: true,
+              kind: 'section',
+              change,
+              worktree: laneWorkspace,
+              checkedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma')],
+              reason: 'current section PASS for the assigned checked set',
+            }),
+        },
+      }),
+    ).toEqual([{ change, unit: '2. Second', verdict: 'PENDING' }])
   })
 })
 
