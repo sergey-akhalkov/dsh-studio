@@ -130,8 +130,8 @@ describe('integration readiness, base updates, and final merge authorization', (
         cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
           ? ok('https://github.com/owner/repo.git\n')
           : cmd === 'git' && argv[0] === 'rev-parse'
-          ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
-          : ok(),
+            ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
+            : ok(),
       )
       const result = await stub.run(command, args)
       current.git.calls.push(...stub.calls)
@@ -198,8 +198,8 @@ describe('integration readiness, base updates, and final merge authorization', (
         cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
           ? ok('https://github.com/owner/repo.git\n')
           : cmd === 'git' && argv[0] === 'rev-parse'
-          ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
-          : ok(),
+            ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
+            : ok(),
       )
       const result = await stub.run(command, args)
       current.git.calls.push(...stub.calls)
@@ -759,7 +759,10 @@ describe('monitor context and successor rules', () => {
               }
         }
         if (method === 'GET' && /\/issues\/7$/u.test(path)) {
-          return { status: 200, data: { number: 7, state: 'OPEN', labels: [{ name: 'openspec-propose' }] } }
+          return {
+            status: 200,
+            data: { number: 7, state: 'OPEN', labels: [{ name: 'openspec-propose' }] },
+          }
         }
         return undefined
       },
@@ -1707,7 +1710,9 @@ describe('monitor decisions', () => {
             'review:9':
               outstandingRemarks(
                 entry({
-                  reviews: [{ ...oldRemark, commitId: NEXT, submittedAt: '2026-01-01T09:15:00.000Z' }],
+                  reviews: [
+                    { ...oldRemark, commitId: NEXT, submittedAt: '2026-01-01T09:15:00.000Z' },
+                  ],
                 }),
                 IDENTITY,
               ).find((remark) => remark.id === 'review:9')?.revision ?? '',
@@ -1966,7 +1971,11 @@ async function harness(
           baseRefName: 'main',
           baseRefOid: NEXT,
           mergeCommit: { oid: NEXT },
-          author: { login: options.author ?? IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          author: {
+            login: options.author ?? IDENTITY.appLogin,
+            id: IDENTITY.appAccountId,
+            type: 'Bot',
+          },
           headRepository: { nameWithOwner: 'owner/repo' },
           baseRepository: { nameWithOwner: 'owner/repo' },
           body: options.body ?? 'Refs #7\n',
@@ -2358,9 +2367,9 @@ describe('monitor write actions', () => {
         ? { exitCode: 1, stdout: '', stderr: 'conflict' }
         : command === 'git' && args[0] === 'rev-parse'
           ? ok(args[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${HEAD}\n`)
-        : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
-          ? ok('https://github.com/owner/repo.git\n')
-          : ok()
+          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : ok()
     const conflictGit = new Stub(gitResponses)
     const conflictTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
@@ -2426,9 +2435,9 @@ describe('monitor write actions', () => {
         ? ok('automation/impl/auth\n')
         : command === 'git' && args[0] === 'rev-parse'
           ? ok(`${updatedHead}\n`)
-        : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
-          ? ok('https://github.com/owner/repo.git\n')
-          : ok(),
+          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : ok(),
     )
     const updatedTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
@@ -2820,7 +2829,15 @@ describe('monitor write actions', () => {
   })
 
   it('escalates once and posts no second comment', async () => {
-    const { root, api, tool } = await harness()
+    const { root, api, tool } = await harness({
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+    })
+    await writePresentation(root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeMonitorRecord(root, 5, { failures: 2 })
     const first = (await tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
       escalated: boolean
     }
@@ -3376,10 +3393,7 @@ describe('monitor P0 regressions', () => {
       }),
       IDENTITY,
     )
-    expect(remarks.map((item) => item.id)).toEqual([
-      'review-comment:41',
-      'review-comment:42',
-    ])
+    expect(remarks.map((item) => item.id)).toEqual(['review-comment:41', 'review-comment:42'])
     const root = remarks[0]
     if (root === undefined) throw new Error('missing remark')
     const otherThread = entry({
@@ -3501,10 +3515,10 @@ describe('monitor P0 regressions', () => {
       now: () => NOW,
     })
     expect(got.acquired).toBe(true)
-    const result = (await current.tool.execute(
-      { action: 'present', pullRequest: 5 },
-      EXEC,
-    )) as { ok?: boolean; reason?: string }
+    const result = (await current.tool.execute({ action: 'present', pullRequest: 5 }, EXEC)) as {
+      ok?: boolean
+      reason?: string
+    }
     expect(result.ok).toBe(false)
     expect(result.reason).toMatch(/lease/u)
     expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
@@ -3675,5 +3689,560 @@ describe('monitor P0 regressions', () => {
     expect(scanned.decisions[0]?.action).not.toBe('merge')
     expect(await readApproval(current.root, 5)).toMatchObject({ commitSha: NEXT, reviewId: 6 })
     expect(await readPresentation(current.root, 5)).toMatchObject({ headSha: NEXT })
+  })
+
+  it('reconciles owner stage requests against full label history and current labels', async () => {
+    const events = [
+      {
+        id: 1,
+        event: 'labeled',
+        label: { name: 'openspec-apply' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:01:00.000Z',
+      },
+      {
+        id: 2,
+        event: 'unlabeled',
+        label: { name: 'openspec-apply' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:02:00.000Z',
+      },
+      {
+        id: 3,
+        event: 'labeled',
+        label: { name: 'openspec-apply' },
+        actor: { login: 'other' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:03:00.000Z',
+      },
+      {
+        id: 4,
+        event: 'labeled',
+        label: { name: 'openspec-explore' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:04:00.000Z',
+      },
+    ]
+    const current = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return { status: 200, data: events }
+        }
+        if (method === 'GET' && /\/issues\/7$/u.test(path)) {
+          return {
+            status: 200,
+            data: {
+              number: 7,
+              state: 'OPEN',
+              labels: [{ name: 'openspec-apply' }, { name: 'openspec-explore' }],
+            },
+          }
+        }
+        return undefined
+      },
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      issueRequests: Array<Record<string, unknown>>
+      deliveries: Array<Record<string, unknown>>
+    }
+    expect(scanned.issueRequests).toEqual([
+      { issue: 7, stage: 'explore', eventId: '4', label: 'openspec-explore', actor: 'owner' },
+    ])
+    expect(scanned.deliveries).toHaveLength(1)
+    expect(scanned.deliveries[0]?.error).toMatch(/session controller/u)
+
+    events.push({
+      id: 5,
+      event: 'labeled',
+      label: { name: 'openspec-apply' },
+      actor: { login: 'owner' },
+      issue: { number: 7 },
+      created_at: '2026-01-01T00:05:00.000Z',
+    })
+    const advanced = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      issueRequests: Array<Record<string, unknown>>
+      deliveries: Array<Record<string, unknown>>
+    }
+    expect(advanced.issueRequests).toEqual([
+      { issue: 7, stage: 'apply', eventId: '5', label: 'openspec-apply', actor: 'owner' },
+    ])
+    expect(advanced.deliveries).toHaveLength(1)
+  })
+
+  it('keeps proposal readiness pending until the plan and receipt verify on fetched main, then resumes', async () => {
+    const TARGET = 'e'.repeat(40)
+    const current = await harness({
+      headRefName: 'automation/change/auth',
+      body: 'Refs #5\n',
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      coveredIssues: [5],
+      change: 'auth',
+      kind: 'proposal',
+    } as never)
+    let targetPlan = false
+    let prMerged = false
+    const originalGh = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list' && prMerged) return ok('[]')
+      const result = await originalGh(command, args)
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge' && result.exitCode === 0) {
+        prMerged = true
+      }
+      return result
+    }
+    const verifyCommits: string[] = []
+    const originalVerify = current.receipts.verify
+    current.receipts.verify = (input) => {
+      verifyCommits.push(input.commit ?? '')
+      if (input.commit === TARGET) {
+        return Promise.resolve(
+          targetPlan
+            ? { ok: true as const, digest: 'b'.repeat(64), kind: 'adoption' }
+            : {
+                ok: false as const,
+                reason: 'the signed receipt digest differs from the current whole-spec PASS digest',
+              },
+        )
+      }
+      return originalVerify(input)
+    }
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/change/auth\n')
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'refs/remotes/origin/main') {
+        return ok(`${TARGET}\n`)
+      }
+      if (args[0] === 'rev-parse') return ok(`${HEAD}\n`)
+      if (args[0] === 'cat-file') {
+        return targetPlan ? ok() : { exitCode: 1, stdout: '', stderr: 'missing' }
+      }
+      if (args[0] === 'merge-base') return ok()
+      if (args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      return ok()
+    })
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const pending = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(pending.ok).toBe(false)
+    expect(pending.reason).toMatch(/readiness labels stay pending/u)
+    expect(
+      current.gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'edit'),
+    ).toBe(false)
+    expect((await readMonitorRecord(current.root, 5))?.mergedAt).toBeDefined()
+    targetPlan = true
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      trackedReconciled: Array<Record<string, unknown>>
+    }
+    expect(scanned.trackedReconciled).toMatchObject([
+      { pullRequest: 5, state: 'MERGED', transitions: [{ issue: 5, action: 'changed' }] },
+    ])
+    expect(verifyCommits).toContain(TARGET)
+    expect(
+      current.gh.calls.some(
+        (call) =>
+          call.args[0] === 'issue' &&
+          call.args[1] === 'edit' &&
+          call.args[2] === '5' &&
+          call.args.includes('openspec-apply-ready'),
+      ),
+    ).toBe(true)
+    expect((await readMonitorRecord(current.root, 5))?.completedIssueTransitions).toEqual([5])
+  })
+
+  it('refuses a merge whose pull-request body changed the covered issue set after approval', async () => {
+    const current = await harness({
+      headRefName: 'automation/change/auth',
+      body: 'Refs #5\n',
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const approved = (await current.tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(approved.ok).toBe(true)
+    const changedBody = 'Refs #5\nRefs #99\n'
+    const original = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      const result = await original(command, args)
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        (args[1] === 'list' || args[1] === 'view') &&
+        result.exitCode === 0
+      ) {
+        const data = JSON.parse(result.stdout) as unknown
+        if (Array.isArray(data)) {
+          for (const item of data) {
+            if (typeof item === 'object' && item !== null && 'number' in item) {
+              ;(item as Record<string, unknown>).body = changedBody
+            }
+          }
+        } else if (typeof data === 'object' && data !== null) {
+          ;(data as Record<string, unknown>).body = changedBody
+        }
+        return ok(JSON.stringify(data))
+      }
+      return result
+    }
+    const refused = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok?: boolean
+    }
+    expect(refused.ok).toBe(false)
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+    expect(
+      current.gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'edit'),
+    ).toBe(false)
+  })
+
+  it('refuses completion labels for a tracked merge with a wrong head or changed body', async () => {
+    const scenario = async (mergedHead: string, body: string) => {
+      const current = await harness()
+      await writeMonitorRecord(current.root, 5, {
+        processedReviews: [5],
+        coveredIssues: [7],
+        change: 'auth',
+        kind: 'implementation',
+        archive: {
+          change: 'auth',
+          pullRequest: 5,
+          h1: HEAD,
+          h2: NEXT,
+          archivedAt: APPROVED_AT,
+        },
+      } as never)
+      const gh = new Stub((command, args) => {
+        if (command !== 'gh') return ok()
+        if (args[0] === 'pr' && args[1] === 'list') return ok('[]')
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return ok(
+            JSON.stringify({
+              state: 'MERGED',
+              mergedAt: '2026-01-01T03:00:00.000Z',
+              headRefName: 'automation/impl/auth',
+              headRefOid: mergedHead,
+              baseRefName: 'main',
+              mergeCommit: { oid: 'd'.repeat(40) },
+              author: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+              headRepository: { nameWithOwner: 'owner/repo' },
+              baseRepository: { nameWithOwner: 'owner/repo' },
+              body,
+            }),
+          )
+        }
+        return ok()
+      })
+      const tool = buildMonitorTool({
+        resolveRoot: () => current.root,
+        gh,
+        git: current.git,
+        token: () => Promise.resolve('app-token'),
+        api: current.api,
+        receipts: () => current.receipts,
+        reviews: () => current.reviews,
+        readConfig: () => ({
+          ...parseBacklogConfig(undefined, current.root),
+          repository: 'owner/repo',
+        }),
+        now: () => NOW,
+      })
+      const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+        trackedReconciled: Array<Record<string, unknown>>
+      }
+      expect(scanned.trackedReconciled).toEqual([
+        expect.objectContaining({ pullRequest: 5, state: 'PENDING' }),
+      ])
+      expect(gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'edit')).toBe(
+        false,
+      )
+    }
+    await scenario(HEAD, 'Refs #7\n')
+    await scenario(NEXT, 'Refs #99\n')
+  })
+
+  it('refuses a merge when the H1 approval is dismissed while the base is fetched', async () => {
+    const reviews: Array<Record<string, unknown>> = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: APPROVED_AT,
+      },
+    ]
+    const current = await harness({
+      headRefOid: NEXT,
+      reviews,
+      body: 'Refs #7\n',
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: APPROVED_AT,
+      },
+    })
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === 'fetch') {
+        const first = reviews[0]
+        if (first !== undefined) first.state = 'DISMISSED'
+        return ok()
+      }
+      if (args[0] === 'rev-list') return ok(`${NEXT} ${HEAD}\n`)
+      if (args[0] === 'diff') {
+        return ok(
+          `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
+        )
+      }
+      if (args[0] === 'ls-tree') return ok('')
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/auth\n')
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'refs/heads/automation/impl/auth') {
+        return ok(`${NEXT}\n`)
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'refs/remotes/origin/main') {
+        return ok(`${HEAD}\n`)
+      }
+      if (args[0] === 'rev-parse') return ok(`${NEXT}\n`)
+      return ok()
+    })
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      mergeGate: () => ({
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: NEXT, transition: 'no-op' as const }),
+      }),
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const refused = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok?: boolean
+      reason?: string
+    }
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/authorization changed/u)
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+  })
+
+  it('requests open pull requests beyond the first hundred from GitHub', async () => {
+    const current = await harness()
+    await current.tool.execute({ action: 'scan' }, EXEC)
+    const listCall = current.gh.calls.find(
+      (call) => call.args[0] === 'pr' && call.args[1] === 'list',
+    )
+    expect(listCall?.args).toContain('1000')
+  })
+
+  it('converts an old H2 wait without a stored H2 approval from proven H1 evidence', async () => {
+    const current = await harness({
+      headRefOid: NEXT,
+      reviews: [
+        {
+          id: 5,
+          user: { login: 'owner' },
+          state: 'APPROVED',
+          commit_id: HEAD,
+          submitted_at: '2026-01-01T00:50:00.000Z',
+        },
+      ],
+      comments: [
+        {
+          id: 123,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T00:40:00.000Z',
+          body: `The automation presented head ${HEAD} for the owner's review. Approve this commit with the standard GitHub review.`,
+        },
+      ],
+    })
+    await writePresentation(current.root, 5, {
+      headSha: NEXT,
+      presentedAt: '2026-01-01T01:30:00.000Z',
+      commentId: 999,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T01:45:00.000Z',
+      },
+    })
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-list'
+          ? ok(`${NEXT} ${HEAD}\n`)
+          : command === 'git' && args[0] === 'diff'
+            ? ok(
+                `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
+              )
+            : ok(''),
+      ),
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      legacyConversions: Array<Record<string, unknown>>
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.legacyConversions).toEqual([
+      { pullRequest: 5, from: NEXT, to: HEAD, reviewId: 5 },
+    ])
+    expect(await readPresentation(current.root, 5)).toMatchObject({
+      headSha: HEAD,
+      commentId: 123,
+    })
+    expect(await readApproval(current.root, 5)).toMatchObject({
+      reviewId: 5,
+      commitSha: HEAD,
+      reviewerLogin: 'owner',
+    })
+    expect(scanned.decisions[0]?.action).toBe('merge')
+  })
+
+  it('resumes only the failed label transition on the next scan after a confirmed proposal merge', async () => {
+    const current = await harness({
+      headRefName: 'automation/change/auth',
+      body: 'Refs #5\nRefs #6\n',
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, { processedReviews: [5] })
+    let failSix = true
+    let mergedNow = false
+    const original = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list' && mergedNow) return ok('[]')
+      if (
+        command === 'gh' &&
+        args[0] === 'issue' &&
+        args[1] === 'edit' &&
+        args[2] === '6' &&
+        failSix
+      ) {
+        failSix = false
+        current.gh.calls.push({ args: [...args] })
+        return { exitCode: 1, stdout: '', stderr: 'temporary label failure' }
+      }
+      const result = await original(command, args)
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge' && result.exitCode === 0) {
+        mergedNow = true
+      }
+      return result
+    }
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      transitions: Array<Record<string, unknown>>
+    }
+    expect(merged.ok).toBe(true)
+    expect(merged.transitions).toEqual([
+      { issue: 5, action: 'changed' },
+      { issue: 6, error: expect.stringContaining('temporary label failure') },
+    ])
+    expect((await readMonitorRecord(current.root, 5))?.completedIssueTransitions).toEqual([5])
+    const scansBefore = current.gh.calls.filter(
+      (call) => call.args[0] === 'issue' && call.args[1] === 'edit' && call.args[2] === '5',
+    ).length
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      trackedReconciled: Array<Record<string, unknown>>
+    }
+    expect(scanned.trackedReconciled).toMatchObject([
+      {
+        pullRequest: 5,
+        state: 'MERGED',
+        transitions: [
+          { issue: 5, action: 'already-completed' },
+          { issue: 6, action: 'changed' },
+        ],
+      },
+    ])
+    expect(
+      current.gh.calls.filter(
+        (call) => call.args[0] === 'issue' && call.args[1] === 'edit' && call.args[2] === '5',
+      ).length,
+    ).toBe(scansBefore)
+    expect((await readMonitorRecord(current.root, 5))?.completedIssueTransitions).toEqual([5, 6])
   })
 })

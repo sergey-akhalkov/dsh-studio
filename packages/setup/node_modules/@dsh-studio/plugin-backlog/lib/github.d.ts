@@ -68,7 +68,11 @@ export declare function appLoginOf(input: {
     readonly now?: number;
     readonly signal?: AbortSignal;
 }): Promise<string>;
-/** Resolve the installed app's login and stable account id from the authenticated app record. */
+/**
+ * Resolve the installed app bot's login and stable user account id. The app
+ * record's id identifies the GitHub App, not its bot user; the actor that
+ * authors REST/CLI records is `GET /users/<slug>[bot]`.
+ */
 export declare function appAccountOf(input: {
     readonly appId: string;
     readonly privateKey: string;

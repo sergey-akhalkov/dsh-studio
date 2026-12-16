@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
@@ -49,7 +51,9 @@ import {
   readLease,
   readMonitorRecord,
   readPresentation,
+  reconcileExpiration,
   releaseLease,
+  stateDirectory,
   updateIssueBinding,
   verifyCheckoutLock,
   writeApproval,
@@ -275,7 +279,10 @@ export function acceptedMonitorApproval(
   const presentedAt = parseTime(presentation.presentedAt)
   if (presentedAt <= 0) return undefined
   const isApp = (review: { readonly login: string; readonly account?: GithubAccount }): boolean =>
-    isAppReview(review, { appLogin: app, ...(input.appAccountId === undefined ? {} : { appAccountId: input.appAccountId }) })
+    isAppReview(review, {
+      appLogin: app,
+      ...(input.appAccountId === undefined ? {} : { appAccountId: input.appAccountId }),
+    })
   const ownerReviews = input.reviews
     .map((review, index) => ({ review, index, at: parseTime(review.submittedAt) }))
     .filter(({ review, at }) => at > 0 && review.login === owner && !isApp(review))
@@ -681,8 +688,7 @@ function foreignPullRequest(entry: MonitorEntry, input: MonitorSnapshot): string
         authorAccount.id === null ||
         String(authorAccount.id) === String(input.identity.appAccountId)
   const loginConfirmed =
-    authorAccount.login === pullRequest.author ||
-    isAppLogin(pullRequest.author, app, authorBot)
+    authorAccount.login === pullRequest.author || isAppLogin(pullRequest.author, app, authorBot)
   if (
     app === '' ||
     !idConfirmed ||
@@ -693,8 +699,7 @@ function foreignPullRequest(entry: MonitorEntry, input: MonitorSnapshot): string
   }
   const [repositoryOwner = '', repositoryName = ''] = input.repository.split('/')
   const expectedRepository = input.repository.toLowerCase()
-  const baseRepository =
-    pullRequest.baseRepository?.trim().toLowerCase() ?? expectedRepository
+  const baseRepository = pullRequest.baseRepository?.trim().toLowerCase() ?? expectedRepository
   const headRepository =
     pullRequest.headRepository?.trim().toLowerCase() ??
     `${pullRequest.headRepositoryOwner.toLowerCase()}/${repositoryName.toLowerCase()}`
@@ -1198,7 +1203,8 @@ async function verifyArchiveSuccessor(input: {
   if (receipts === undefined) {
     return {
       ok: false,
-      reason: 'the workflows automation receipt service is unavailable; H1 adoption evidence cannot be verified',
+      reason:
+        'the workflows automation receipt service is unavailable; H1 adoption evidence cannot be verified',
     }
   }
   let digest: string
@@ -1313,15 +1319,15 @@ async function verifyAcceptedPlanOnTarget(input: {
   readonly mergeSha?: string
   readonly signal?: AbortSignal
 }): Promise<
-  | { readonly ok: true; readonly targetSha: string; readonly planDigest: string }
-  | ArchiveRefusal
+  { readonly ok: true; readonly targetSha: string; readonly planDigest: string } | ArchiveRefusal
 > {
   const { deps, root, change, signal } = input
   const receipts = deps.receipts()
   if (receipts === undefined) {
     return {
       ok: false,
-      reason: 'the workflows automation receipt service is unavailable; the adopted plan cannot be verified on the target',
+      reason:
+        'the workflows automation receipt service is unavailable; the adopted plan cannot be verified on the target',
     }
   }
   const options = { cwd: root, ...(signal === undefined ? {} : { signal }) }
@@ -1628,6 +1634,7 @@ interface OpenPullRequest {
 async function listOpenPullRequests(
   deps: MonitorToolDeps,
   root: string,
+  repository: string,
   token: string,
   signal?: AbortSignal,
 ): Promise<OpenPullRequest[]> {
@@ -1639,7 +1646,7 @@ async function listOpenPullRequests(
       '--state',
       'open',
       '--limit',
-      '100',
+      '1000',
       '--json',
       'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,headRepository,baseRepository,isCrossRepository,mergeable,body',
     ],
@@ -1689,10 +1696,68 @@ async function listOpenPullRequests(
       ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
     })
   }
+  if (pullRequests.length >= 1000) {
+    // More than the CLI's 1000-result ceiling: read every REST page instead of
+    // deciding from a truncated list.
+    const pages = await readAllPages({
+      api: deps.api,
+      token,
+      path: `/repos/${repository}/pulls?state=open`,
+      what: 'the open pull-request inventory',
+      ...(signal === undefined ? {} : { signal }),
+    })
+    const repositoryOfEntry = (value: unknown): string | undefined =>
+      isRecord(value) && typeof value.full_name === 'string' ? value.full_name : undefined
+    const complete: OpenPullRequest[] = []
+    for (const entry of pages) {
+      const user = isRecord(entry.user) ? entry.user : undefined
+      const base = isRecord(entry.base) ? entry.base : undefined
+      const head = isRecord(entry.head) ? entry.head : undefined
+      const baseRepo = base !== undefined ? repositoryOfEntry(base.repo) : undefined
+      const headRepo = head !== undefined ? repositoryOfEntry(head.repo) : undefined
+      const headOwner = headRepo?.split('/')[0]
+      if (
+        typeof entry.number !== 'number' ||
+        typeof head?.ref !== 'string' ||
+        typeof head?.sha !== 'string' ||
+        typeof base?.ref !== 'string' ||
+        user === undefined ||
+        typeof user.login !== 'string' ||
+        typeof headOwner !== 'string'
+      ) {
+        continue
+      }
+      complete.push({
+        number: entry.number,
+        headRefName: head.ref,
+        headRefOid: head.sha,
+        baseRefName: base.ref,
+        author: user.login,
+        authorAccount: githubAccountOf(user, user.login),
+        headRepositoryOwner: headOwner,
+        ...(headRepo === undefined ? {} : { headRepository: headRepo }),
+        ...(baseRepo === undefined ? {} : { baseRepository: baseRepo }),
+        mergeable:
+          entry.mergeable_state === 'dirty'
+            ? 'CONFLICTING'
+            : entry.mergeable === true
+              ? 'MERGEABLE'
+              : null,
+        ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
+      })
+    }
+    if (complete.length !== pages.length) {
+      fail('the open pull-request inventory could not be mapped completely; nothing is decided')
+    }
+    return complete
+  }
   return pullRequests
 }
 
-function githubAccountOf(record: Record<string, unknown> | undefined, login: string): GithubAccount {
+function githubAccountOf(
+  record: Record<string, unknown> | undefined,
+  login: string,
+): GithubAccount {
   const id = record?.id
   return {
     login,
@@ -1819,7 +1884,7 @@ async function readSnapshot(
   signal?: AbortSignal,
 ): Promise<{ identity: IdentityRecord; entries: MonitorEntry[] }> {
   const identity = await identityOf(root)
-  const pullRequests = await listOpenPullRequests(deps, root, token, signal)
+  const pullRequests = await listOpenPullRequests(deps, root, repository, token, signal)
   const entries: MonitorEntry[] = []
   for (const pullRequest of pullRequests) {
     entries.push(await readEntry(deps, root, repository, token, pullRequest, signal))
@@ -1847,7 +1912,7 @@ async function readLive(
   readonly decision: MonitorDecision
 }> {
   const identity = await identityOf(root)
-  const pullRequests = await listOpenPullRequests(deps, root, token, signal)
+  const pullRequests = await listOpenPullRequests(deps, root, repository, token, signal)
   const pullRequest = pullRequests.find((entry) => entry.number === number)
   if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
   const entry = await readEntry(deps, root, repository, token, pullRequest, signal)
@@ -1972,6 +2037,13 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           : typeof agentSessionId?.id === 'string' && agentSessionId.id.trim() !== ''
             ? agentSessionId.id
             : randomUUID()
+      const previousLease = await readLease(root, 'monitor', now)
+      if (previousLease !== undefined && !previousLease.active) {
+        await reconcileExpiration(root, {
+          clock: now,
+          confirm: (_fact, unfinished) => Promise.resolve(unfinished.length === 0),
+        })
+      }
       const lease = await acquireLease({
         root,
         job: 'monitor',
@@ -1984,176 +2056,1549 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           ok: false,
           action,
           reason: 'lease',
-          remedy: lease.expired === true
-            ? `The expired monitor lease of run "${lease.lease.runId}" awaits reconciliation of its unfinished work; recover it before starting another run`
-            : `The monitor lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`,
+          remedy:
+            lease.expired === true
+              ? `The expired monitor lease of run "${lease.lease.runId}" awaits reconciliation of its unfinished work; recover it before starting another run`
+              : `The monitor lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`,
         }
       }
       const leaseHeld = async (): Promise<boolean> => {
         const current = await readLease(root, 'monitor', now)
         return (
-          current !== undefined &&
-          current.active &&
+          current?.active === true &&
           current.lease.runId === leaseRunId &&
           current.lease.attempt === lease.lease.attempt
         )
       }
-      const lostLease = async (): Promise<{ readonly ok: false; readonly reason: string } | undefined> =>
+      const lostLease = async (): Promise<
+        { readonly ok: false; readonly reason: string } | undefined
+      > =>
         (await leaseHeld())
           ? undefined
-          : { ok: false as const, reason: 'the monitor lease expired or was taken over; nothing was written' }
-      try {
-      let token = await deps.token(root, signal)
-      const refreshToken = async (): Promise<string> => {
-        token = await deps.token(root, signal)
-        return token
-      }
-      const repository = await repositoryOf(deps, root, token, config, signal)
-      if (action === 'scan') {
-        const { identity, entries } = await readSnapshot(deps, root, token, repository, signal)
-        const legacyConversions: Array<Record<string, unknown>> = []
-        for (const entry of entries) {
-          const archive = entry.monitor?.archive
-          if (archive === undefined || entry.monitor === undefined) continue
-          const snapshotIdentity = {
-            ownerLogin: identity.ownerLogin,
-            appLogin: identity.appLogin,
-            ...(identity.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
-          }
-          const legacy = legacyH1Evidence(entry, snapshotIdentity)
-          if (legacy === undefined) continue
-          if (
-            foreignPullRequest(entry, {
-              entries,
-              identity: snapshotIdentity,
-              repository,
-              now: now(),
-            }) !== undefined
-          ) {
-            continue
-          }
-          const proof = await verifyArchiveSuccessor({
-            deps,
-            root,
-            change: archive.change,
-            h1: archive.h1,
-            h2: archive.h2,
-            ...(signal === undefined ? {} : { signal }),
-            verifyDiff: true,
-          })
-          if (!proof.ok) continue
-          await writePresentation(root, entry.pullRequest.number, {
-            headSha: archive.h1,
-            presentedAt: legacy.presentedAt,
-            commentId: legacy.commentId,
-          })
-          await writeApproval(root, entry.pullRequest.number, approvalRecordOf(legacy.review, identity))
-          await writeMonitorRecord(
-            root,
-            entry.pullRequest.number,
-            extendedMonitorRecord(entry.monitor, {
-              processedReviews: [
-                ...new Set([...(entry.monitor.processedReviews ?? []), legacy.review.id]),
-              ],
-              archive: {
-                ...archive,
-                verified: true,
-                planDigest: proof.planDigest,
-              } as MonitorRecord['archive'],
-            }),
-          )
-          legacyConversions.push({
-            pullRequest: entry.pullRequest.number,
-            from: archive.h2,
-            to: archive.h1,
-            reviewId: legacy.review.id,
-          })
-        }
-        // Count one distinct completed failed check-attempt per head; repeated
-        // polls of the same attempt and multiple jobs of one attempt are one.
-        for (const entry of entries) {
-          const state = entry.monitor ?? {}
-          if (
-            foreignPullRequest(entry, {
-              entries,
-              identity: {
-                ownerLogin: identity.ownerLogin,
-                appLogin: identity.appLogin,
-                ...(identity.appAccountId === undefined
-                  ? {}
-                  : { appAccountId: identity.appAccountId }),
-              },
-              repository,
-              now: now(),
-            }) !== undefined
-          ) {
-            continue
-          }
-          if (monitorChecksGreen(entry.checks)) {
-            if ((state.failures ?? 0) !== 0 || state.failureKey !== undefined) {
-              await writeMonitorRecord(root, entry.pullRequest.number, {
-                ...state,
-                failures: 0,
-                failureKey: undefined,
-                escalatedAt: undefined,
-              })
+          : {
+              ok: false as const,
+              reason: 'the monitor lease expired or was taken over; nothing was written',
             }
-            continue
-          }
-          const failed = failedAttemptKeys(entry.checks, entry.pullRequest.headRefOid)
-          if (failed.length > 0) {
-            const attemptKey = failed.join('|')
-            if (state.failureKey === attemptKey) continue
-            await writeMonitorRecord(root, entry.pullRequest.number, {
-              ...state,
-              failures: (state.failures ?? 0) + 1,
-              failureKey: attemptKey,
+      try {
+        let token = await deps.token(root, signal)
+        const refreshToken = async (): Promise<string> => {
+          token = await deps.token(root, signal)
+          return token
+        }
+        const repository = await repositoryOf(deps, root, token, config, signal)
+        if (action === 'scan') {
+          const { identity, entries } = await readSnapshot(deps, root, token, repository, signal)
+          const legacyConversions: Array<Record<string, unknown>> = []
+          for (const entry of entries) {
+            const archive = entry.monitor?.archive
+            if (archive === undefined || entry.monitor === undefined) continue
+            const snapshotIdentity = {
+              ownerLogin: identity.ownerLogin,
+              appLogin: identity.appLogin,
+              ...(identity.appAccountId === undefined
+                ? {}
+                : { appAccountId: identity.appAccountId }),
+            }
+            const legacy = legacyH1Evidence(entry, snapshotIdentity)
+            if (legacy === undefined) continue
+            if (
+              foreignPullRequest(entry, {
+                entries,
+                identity: snapshotIdentity,
+                repository,
+                now: now(),
+              }) !== undefined
+            ) {
+              continue
+            }
+            const proof = await verifyArchiveSuccessor({
+              deps,
+              root,
+              change: archive.change,
+              h1: archive.h1,
+              h2: archive.h2,
+              ...(signal === undefined ? {} : { signal }),
+              verifyDiff: true,
+            })
+            if (!proof.ok) continue
+            await writePresentation(root, entry.pullRequest.number, {
+              headSha: archive.h1,
+              presentedAt: legacy.presentedAt,
+              commentId: legacy.commentId,
+            })
+            await writeApproval(
+              root,
+              entry.pullRequest.number,
+              approvalRecordOf(legacy.review, identity),
+            )
+            await writeMonitorRecord(
+              root,
+              entry.pullRequest.number,
+              extendedMonitorRecord(entry.monitor, {
+                processedReviews: [
+                  ...new Set([...(entry.monitor.processedReviews ?? []), legacy.review.id]),
+                ],
+                archive: {
+                  ...archive,
+                  verified: true,
+                  planDigest: proof.planDigest,
+                } as MonitorRecord['archive'],
+              }),
+            )
+            legacyConversions.push({
+              pullRequest: entry.pullRequest.number,
+              from: archive.h2,
+              to: archive.h1,
+              reviewId: legacy.review.id,
             })
           }
+          // Count one distinct completed failed check-attempt per head; repeated
+          // polls of the same attempt and multiple jobs of one attempt are one.
+          for (const entry of entries) {
+            const state = entry.monitor ?? {}
+            if (
+              foreignPullRequest(entry, {
+                entries,
+                identity: {
+                  ownerLogin: identity.ownerLogin,
+                  appLogin: identity.appLogin,
+                  ...(identity.appAccountId === undefined
+                    ? {}
+                    : { appAccountId: identity.appAccountId }),
+                },
+                repository,
+                now: now(),
+              }) !== undefined
+            ) {
+              continue
+            }
+            if (monitorChecksGreen(entry.checks)) {
+              if ((state.failures ?? 0) !== 0 || state.failureKey !== undefined) {
+                await writeMonitorRecord(root, entry.pullRequest.number, {
+                  ...state,
+                  failures: 0,
+                  failureKey: undefined,
+                  escalatedAt: undefined,
+                })
+              }
+              continue
+            }
+            const failed = failedAttemptKeys(entry.checks, entry.pullRequest.headRefOid)
+            if (failed.length > 0) {
+              const attemptKey = failed.join('|')
+              if (state.failureKey === attemptKey) continue
+              await writeMonitorRecord(root, entry.pullRequest.number, {
+                ...state,
+                failures: (state.failures ?? 0) + 1,
+                failureKey: attemptKey,
+              })
+            }
+          }
+          // Renew the installation credential at the next operation boundary.
+          await refreshToken()
+          const refreshed = await readSnapshot(deps, root, token, repository, signal)
+          const decisions = planMonitor({
+            entries: refreshed.entries,
+            identity: {
+              ownerLogin: refreshed.identity.ownerLogin,
+              appLogin: refreshed.identity.appLogin,
+              ...(refreshed.identity.appAccountId === undefined
+                ? {}
+                : { appAccountId: refreshed.identity.appAccountId }),
+            },
+            repository,
+            now: now(),
+          })
+          // Reconcile tracked pull requests that left the open list: confirm a
+          // merged transition (resuming partial label updates) or record closure
+          // without merging, then remember the reconciled state.
+          const trackedReconciled: Array<Record<string, unknown>> = []
+          const openNumbers = new Set(refreshed.entries.map((entry) => entry.pullRequest.number))
+          const knownRecords = await listMonitorRecords(root)
+          const knownNumbers = new Set(knownRecords.map((candidate) => candidate.pullRequest))
+          for (const entry of refreshed.entries) {
+            if (knownNumbers.has(entry.pullRequest.number)) continue
+            if (
+              foreignPullRequest(entry, {
+                entries: refreshed.entries,
+                identity: {
+                  ownerLogin: refreshed.identity.ownerLogin,
+                  appLogin: refreshed.identity.appLogin,
+                  ...(refreshed.identity.appAccountId === undefined
+                    ? {}
+                    : { appAccountId: refreshed.identity.appAccountId }),
+                },
+                repository,
+                now: now(),
+              }) !== undefined
+            ) {
+              continue
+            }
+            const kind = pullRequestKind(entry.pullRequest.headRefName)
+            await writeMonitorRecord(
+              root,
+              entry.pullRequest.number,
+              extendedMonitorRecord(undefined, {
+                coveredIssues: coveredIssuesOf(entry.pullRequest.body),
+                ...(kind === undefined ? {} : { change: kind.change, kind: kind.kind }),
+              }),
+            )
+            knownNumbers.add(entry.pullRequest.number)
+          }
+          let presentationNumbers: number[] = []
+          try {
+            const names = await readdir(join(stateDirectory(root), 'presentations'))
+            presentationNumbers = names
+              .filter((name) => name.endsWith('.json'))
+              .map((name) => Number(name.slice(0, -5)))
+              .filter((value) => Number.isSafeInteger(value) && value > 0)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          const allTracked = [
+            ...knownRecords,
+            ...presentationNumbers
+              .filter((pullRequest) => !knownNumbers.has(pullRequest))
+              .sort((left, right) => left - right)
+              .map((pullRequest) => ({ pullRequest, record: {} as MonitorRecord })),
+          ]
+          const applyIssueTransitions = async (
+            pullRequest: number,
+            kind: 'proposal' | 'implementation',
+            issues: readonly number[],
+            completedBefore: readonly number[],
+            recordBase: MonitorRecord,
+          ): Promise<{
+            readonly transitions: Array<Record<string, unknown>>
+            readonly completed: number[]
+          }> => {
+            const completed = [...completedBefore]
+            const transitions: Array<Record<string, unknown>> = []
+            for (const issue of issues) {
+              if (completed.includes(issue)) {
+                transitions.push({ issue, action: 'already-completed' })
+                continue
+              }
+              try {
+                const lost = await lostLease()
+                if (lost !== undefined) throw new Error(lost.reason)
+                await refreshToken()
+                const transition =
+                  kind === 'proposal'
+                    ? await transitionIssueLabels({
+                        root,
+                        issue,
+                        add: [config.labels.applyReady],
+                        remove: [],
+                        token,
+                        gh: deps.gh,
+                        ...(signal === undefined ? {} : { signal }),
+                      })
+                    : await transitionIssueLabels({
+                        root,
+                        issue,
+                        add: [config.labels.applyDone],
+                        remove: [
+                          config.labels.apply,
+                          config.labels.applyReady,
+                          config.labels.changeApplying,
+                        ],
+                        token,
+                        gh: deps.gh,
+                        ...(signal === undefined ? {} : { signal }),
+                      })
+                transitions.push({ issue, action: transition.action })
+                completed.push(issue)
+                await writeMonitorRecord(
+                  root,
+                  pullRequest,
+                  extendedMonitorRecord(recordBase, {
+                    completedIssueTransitions: [...completed],
+                  }),
+                )
+              } catch (error) {
+                transitions.push({
+                  issue,
+                  error: error instanceof Error ? error.message : String(error),
+                })
+              }
+            }
+            return { transitions, completed }
+          }
+          for (const tracked of allTracked) {
+            if (openNumbers.has(tracked.pullRequest)) continue
+            const record = tracked.record as ExtendedMonitorRecord
+            if (record.closedAt !== undefined) {
+              continue
+            }
+            // A confirmed merge whose label transitions were interrupted resumes
+            // only the remaining transitions after re-verifying its evidence.
+            if (record.mergedAt !== undefined) {
+              const kind =
+                record.kind === 'proposal' || record.kind === 'implementation'
+                  ? record.kind
+                  : record.archive !== undefined
+                    ? 'implementation'
+                    : undefined
+              const covered = record.coveredIssues
+              const already = record.completedIssueTransitions ?? []
+              if (kind === undefined || covered === undefined) {
+                trackedReconciled.push({
+                  pullRequest: tracked.pullRequest,
+                  state: 'PENDING',
+                  reason:
+                    'the confirmed merge lacks its saved issue composition or kind; transitions await reconciliation',
+                })
+                continue
+              }
+              if (covered.every((issue) => already.includes(issue))) continue
+              const change = record.change ?? record.archive?.change
+              if (change === undefined) {
+                trackedReconciled.push({
+                  pullRequest: tracked.pullRequest,
+                  state: 'PENDING',
+                  reason: 'the confirmed merge names no change; transitions await reconciliation',
+                })
+                continue
+              }
+              if (kind === 'proposal') {
+                const proof = await verifyAcceptedPlanOnTarget({
+                  deps,
+                  root,
+                  token,
+                  change,
+                  ...(record.mergeSha === undefined ? {} : { mergeSha: record.mergeSha }),
+                  ...(signal === undefined ? {} : { signal }),
+                })
+                if (!proof.ok) {
+                  trackedReconciled.push({
+                    pullRequest: tracked.pullRequest,
+                    state: 'PENDING',
+                    reason: `the adopted plan is not verified on the target: ${proof.reason}`,
+                  })
+                  continue
+                }
+              } else if (record.archive !== undefined && record.archive.h2 !== record.archive.h1) {
+                const proof = await verifyArchiveSuccessor({
+                  deps,
+                  root,
+                  change: record.archive.change,
+                  h1: record.archive.h1,
+                  h2: record.archive.h2,
+                  ...(signal === undefined ? {} : { signal }),
+                  verifyDiff: true,
+                })
+                if (!proof.ok) {
+                  trackedReconciled.push({
+                    pullRequest: tracked.pullRequest,
+                    state: 'PENDING',
+                    reason: `the archive proof is not verified: ${proof.reason}`,
+                  })
+                  continue
+                }
+              }
+              const applied = await applyIssueTransitions(
+                tracked.pullRequest,
+                kind,
+                covered,
+                already,
+                record,
+              )
+              trackedReconciled.push({
+                pullRequest: tracked.pullRequest,
+                state: 'MERGED',
+                transitions: applied.transitions,
+              })
+              continue
+            }
+            const viewed = await deps.gh.run(
+              'gh',
+              [
+                'pr',
+                'view',
+                String(tracked.pullRequest),
+                '--json',
+                'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,baseRepository',
+              ],
+              { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
+            )
+            if (viewed.exitCode !== 0) {
+              await appendJournalEntry(root, {
+                kind: 'incident',
+                key: `tracked/${String(tracked.pullRequest)}`,
+                phase: 'attempted',
+                data: { pullRequest: tracked.pullRequest, error: firstLine(viewed.stderr) },
+              })
+              trackedReconciled.push({
+                pullRequest: tracked.pullRequest,
+                state: 'unreadable',
+                error: firstLine(viewed.stderr),
+              })
+              continue
+            }
+            const live = parseJson(viewed.stdout, 'gh pr view')
+            if (!isRecord(live) || typeof live.state !== 'string') continue
+            if (live.state === 'MERGED') {
+              const pending = (reason: string): void => {
+                trackedReconciled.push({
+                  pullRequest: tracked.pullRequest,
+                  state: 'PENDING',
+                  reason,
+                })
+              }
+              const mergedAt = typeof live.mergedAt === 'string' ? live.mergedAt : ''
+              const head = typeof live.headRefName === 'string' ? live.headRefName : ''
+              const kindInfo = pullRequestKind(head)
+              const kind =
+                kindInfo?.kind === 'proposal' || kindInfo?.kind === 'implementation'
+                  ? kindInfo.kind
+                  : undefined
+              const change =
+                kindInfo?.kind === 'proposal' || kindInfo?.kind === 'implementation'
+                  ? kindInfo.change
+                  : undefined
+              const liveAuthor = isRecord(live.author)
+                ? githubAccountOf(
+                    live.author,
+                    typeof live.author.login === 'string' ? live.author.login : '',
+                  )
+                : undefined
+              const repoNameOf = (value: unknown): string | undefined =>
+                isRecord(value) && typeof value.nameWithOwner === 'string'
+                  ? value.nameWithOwner
+                  : typeof value === 'string'
+                    ? value
+                    : undefined
+              const headRepo = repoNameOf(live.headRepository)
+              const baseRepo = repoNameOf(live.baseRepository)
+              const mergeCommit = isRecord(live.mergeCommit) ? live.mergeCommit : undefined
+              const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : ''
+              const issues = coveredIssuesOf(typeof live.body === 'string' ? live.body : undefined)
+              const identityExpected = {
+                login: refreshed.identity.appLogin,
+                ...(refreshed.identity.appAccountId === undefined
+                  ? {}
+                  : { id: refreshed.identity.appAccountId }),
+              }
+              if (
+                kind === undefined ||
+                change === undefined ||
+                liveAuthor === undefined ||
+                !isAppAccount(liveAuthor, identityExpected, {
+                  isBot: liveAuthor.is_bot === true || liveAuthor.type === 'Bot',
+                }) ||
+                (refreshed.identity.appAccountId !== undefined &&
+                  (liveAuthor.id === undefined ||
+                    String(liveAuthor.id) !== String(refreshed.identity.appAccountId))) ||
+                live.baseRefName !== 'main' ||
+                headRepo?.toLowerCase() !== repository.toLowerCase() ||
+                baseRepo?.toLowerCase() !== repository.toLowerCase() ||
+                typeof live.headRefOid !== 'string' ||
+                !COMMIT.test(live.headRefOid) ||
+                parseTime(mergedAt) <= 0 ||
+                !COMMIT.test(mergeSha)
+              ) {
+                pending(
+                  'the merged pull request identity, branch pair, head, or merge commit is not confirmed; no status label was granted',
+                )
+                continue
+              }
+              const savedCovered = record.coveredIssues
+              if (savedCovered === undefined || !sameIssueSet(savedCovered, issues)) {
+                pending(
+                  'the merged pull request body disagrees with the saved covered issue composition; no status label was granted',
+                )
+                continue
+              }
+              if (kind === 'implementation') {
+                if (
+                  record.archive === undefined ||
+                  record.archive.change !== change ||
+                  record.archive.pullRequest !== tracked.pullRequest ||
+                  record.archive.branchHead !== undefined ||
+                  record.archive.h2 !== live.headRefOid
+                ) {
+                  pending(
+                    'the merged implementation pull request does not match its recorded verified archive H2; no status label was granted',
+                  )
+                  continue
+                }
+              }
+              if (kind === 'proposal') {
+                const proof = await verifyAcceptedPlanOnTarget({
+                  deps,
+                  root,
+                  token,
+                  change,
+                  mergeSha,
+                  ...(signal === undefined ? {} : { signal }),
+                })
+                if (!proof.ok) {
+                  pending(
+                    `the adopted plan is not verified on the fetched target: ${proof.reason}; readiness labels stay pending`,
+                  )
+                  continue
+                }
+              } else if (record.archive !== undefined && record.archive.h2 !== record.archive.h1) {
+                const proof = await verifyArchiveSuccessor({
+                  deps,
+                  root,
+                  change,
+                  h1: record.archive.h1,
+                  h2: record.archive.h2,
+                  ...(signal === undefined ? {} : { signal }),
+                  verifyDiff: true,
+                })
+                if (!proof.ok) {
+                  pending(
+                    `the archive result is not verified: ${proof.reason}; completion labels stay pending`,
+                  )
+                  continue
+                }
+              }
+              await appendJournalEntry(root, {
+                kind: 'merge',
+                key: `tracked-pr/${String(tracked.pullRequest)}`,
+                phase: 'confirmed',
+                issue: issues[0],
+                data: {
+                  pullRequest: tracked.pullRequest,
+                  state: 'MERGED',
+                  mergedAt,
+                  head,
+                  issues,
+                },
+              })
+              const existingCompleted = record.completedIssueTransitions ?? []
+              const mergedRecord = extendedMonitorRecord(record, {
+                mergedAt,
+                mergeSha,
+                coveredIssues: savedCovered,
+                change,
+                kind,
+                completedIssueTransitions: [...existingCompleted],
+              })
+              await writeMonitorRecord(root, tracked.pullRequest, mergedRecord)
+              const applied = await applyIssueTransitions(
+                tracked.pullRequest,
+                kind,
+                savedCovered,
+                existingCompleted,
+                mergedRecord,
+              )
+              trackedReconciled.push({
+                pullRequest: tracked.pullRequest,
+                state: 'MERGED',
+                transitions: applied.transitions,
+              })
+            } else if (live.state === 'CLOSED') {
+              await appendJournalEntry(root, {
+                kind: 'merge',
+                key: `tracked-pr/${String(tracked.pullRequest)}`,
+                phase: 'refused',
+                data: { pullRequest: tracked.pullRequest, state: 'CLOSED' },
+              })
+              await writeMonitorRecord(root, tracked.pullRequest, {
+                ...tracked.record,
+                closedAt: new Date(now()).toISOString(),
+              })
+              trackedReconciled.push({ pullRequest: tracked.pullRequest, state: 'CLOSED' })
+            }
+          }
+          // Deliver every outstanding owner remark to the original issue session(s)
+          // whose exact backlinks the pull-request body names.
+          const remarkDeliveries: Array<Record<string, unknown>> = []
+          const session = deps.sessions?.()
+          if (
+            session !== undefined &&
+            decisions.some((decision) => (decision.remarks ?? []).length > 0)
+          ) {
+            const bindings = await listIssueBindings(root)
+            for (const entry of refreshed.entries) {
+              const decision = decisions.find(
+                (candidate) => candidate.number === entry.pullRequest.number,
+              )
+              const remarks = decision?.remarks ?? []
+              if (remarks.length === 0) continue
+              const covered = coveredIssuesOf(entry.pullRequest.body)
+              const coveredBindings = covered
+                .map((issue) =>
+                  bindings.find(
+                    (candidate) => candidate.issue === issue && candidate.repository === repository,
+                  ),
+                )
+                .filter((binding): binding is NonNullable<typeof binding> => binding !== undefined)
+              const sharedChange =
+                coveredBindings.length > 1 &&
+                coveredBindings.every(
+                  (binding) =>
+                    binding.change !== undefined &&
+                    binding.change === coveredBindings[0]?.change &&
+                    binding.coordinator !== undefined &&
+                    binding.coordinator === coveredBindings[0]?.coordinator,
+                )
+                  ? coveredBindings[0]?.change
+                  : undefined
+              const coordinatorSession = coveredBindings[0]?.coordinator
+              const targets =
+                sharedChange !== undefined
+                  ? coveredBindings.filter((binding) => binding.sessionId === coordinatorSession)
+                  : coveredBindings
+              for (const binding of targets) {
+                const issue = binding.issue
+                if (binding.status === 'suspended' || binding.sessionId === undefined) {
+                  continue
+                }
+                for (const remark of remarks) {
+                  try {
+                    const result = await deliverIssueWork({
+                      root,
+                      repository,
+                      issue,
+                      stage: 'remark',
+                      event: `${remark.id}@${remark.revision}`,
+                      prompt: [
+                        `Owner remark on pull request #${String(entry.pullRequest.number)} (${remark.reason}) for issue #${String(issue)}:`,
+                        remark.body ?? '(review state change)',
+                        `Address it in context and include this confirmation marker in the reply: ${replyMarker(remark)}`,
+                      ].join(' '),
+                      session,
+                      ...(signal === undefined ? {} : { signal }),
+                      now,
+                    })
+                    remarkDeliveries.push({
+                      pullRequest: entry.pullRequest.number,
+                      issue,
+                      remarkId: remark.id,
+                      status: result.status,
+                      repeated: result.repeated,
+                    })
+                  } catch (error) {
+                    remarkDeliveries.push({
+                      pullRequest: entry.pullRequest.number,
+                      issue,
+                      remarkId: remark.id,
+                      error: error instanceof Error ? error.message : String(error),
+                    })
+                  }
+                }
+              }
+            }
+          }
+          const issueEvents = await readAllPages({
+            api: deps.api,
+            token,
+            path: `/repos/${repository}/issues/events`,
+            what: 'the issue label events',
+            ...(signal === undefined ? {} : { signal }),
+          })
+          const requestLabels = new Map<string, 'explore' | 'propose' | 'apply'>([
+            [config.labels.explore, 'explore'],
+            [config.labels.propose, 'propose'],
+            [config.labels.apply, 'apply'],
+          ])
+          const issueRequests: Array<Record<string, unknown>> = []
+          const deliveries: Array<Record<string, unknown>> = []
+          const bindings = await listIssueBindings(root)
+          const eventsByIssue = new Map<
+            number,
+            Array<{
+              readonly event: Record<string, unknown>
+              readonly at: number
+              readonly order: number
+            }>
+          >()
+          for (const [order, event] of issueEvents.entries()) {
+            if (event.event !== 'labeled' && event.event !== 'unlabeled') continue
+            const labelName =
+              isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
+            if (!requestLabels.has(labelName)) continue
+            const issue =
+              isRecord(event.issue) && typeof event.issue.number === 'number'
+                ? event.issue.number
+                : undefined
+            if (issue === undefined || issue <= 0) continue
+            const at = typeof event.created_at === 'string' ? parseTime(event.created_at) : 0
+            const list = eventsByIssue.get(issue) ?? []
+            list.push({ event, at, order })
+            eventsByIssue.set(issue, list)
+          }
+          const stageRank = { explore: 1, propose: 2, apply: 3 } as const
+          for (const [issue, events] of [...eventsByIssue.entries()].sort(
+            (left, right) => left[0] - right[0],
+          )) {
+            const issueView = await deps.api.request<{ readonly labels?: unknown }>({
+              method: 'GET',
+              path: `/repos/${repository}/issues/${String(issue)}`,
+              token,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            const currentLabels =
+              issueView.status === 200 &&
+              isRecord(issueView.data) &&
+              Array.isArray(issueView.data.labels)
+                ? new Set(
+                    issueView.data.labels.flatMap((label) =>
+                      isRecord(label) && typeof label.name === 'string' ? [label.name] : [],
+                    ),
+                  )
+                : undefined
+            if (currentLabels === undefined) {
+              deliveries.push({
+                issue,
+                error: `the current labels of issue #${String(issue)} could not be read (HTTP ${String(issueView.status)}); no owner stage request was dispatched`,
+              })
+              continue
+            }
+            // Replay the complete label history so a removed owner request, a
+            // later status label, or another account's re-label never grants a stage.
+            const latestByLabel = new Map<
+              string,
+              {
+                readonly active: boolean
+                readonly actor: string
+                readonly eventId: string
+                readonly label: string
+              }
+            >()
+            for (const { event } of [...events].sort(
+              (left, right) => left.at - right.at || left.order - right.order,
+            )) {
+              if (event.event !== 'labeled' && event.event !== 'unlabeled') continue
+              const label =
+                isRecord(event.label) && typeof event.label.name === 'string'
+                  ? event.label.name
+                  : ''
+              if (!requestLabels.has(label)) continue
+              const actor =
+                isRecord(event.actor) && typeof event.actor.login === 'string'
+                  ? event.actor.login
+                  : ''
+              const eventId = String(
+                typeof event.id === 'number' || typeof event.id === 'string'
+                  ? event.id
+                  : `${label}:${typeof event.created_at === 'string' ? event.created_at : ''}`,
+              )
+              latestByLabel.set(label, {
+                active: event.event === 'labeled',
+                actor,
+                eventId,
+                label,
+              })
+            }
+            const binding = bindings.find(
+              (candidate) => candidate.issue === issue && candidate.repository === repository,
+            )
+            const activeStages: Array<{
+              readonly issue: number
+              readonly stage: 'explore' | 'propose' | 'apply'
+              readonly eventId: string
+              readonly label: string
+              readonly actor: string
+            }> = []
+            for (const [label, stage] of requestLabels) {
+              const latest = latestByLabel.get(label)
+              if (
+                latest === undefined ||
+                !latest.active ||
+                latest.actor !== refreshed.identity.ownerLogin ||
+                latest.actor === refreshed.identity.appLogin ||
+                !currentLabels.has(label)
+              ) {
+                continue
+              }
+              const completed = binding?.stageHistory.some(
+                (entry) =>
+                  entry.stage === stage &&
+                  entry.event === latest.eventId &&
+                  entry.status === 'completed',
+              )
+              if (completed === true) continue
+              activeStages.push({
+                issue,
+                stage,
+                eventId: latest.eventId,
+                label,
+                actor: latest.actor,
+              })
+            }
+            if (activeStages.length === 0) continue
+            activeStages.sort(
+              (left, right) =>
+                stageRank[right.stage] - stageRank[left.stage] ||
+                left.label.localeCompare(right.label),
+            )
+            const chosen = activeStages[0]
+            if (chosen === undefined) continue
+            issueRequests.push({ ...chosen })
+            const session = deps.sessions?.()
+            if (session === undefined) {
+              deliveries.push({
+                issue: chosen.issue,
+                stage: chosen.stage,
+                eventId: chosen.eventId,
+                error:
+                  'The Host session controller service is unavailable; enable the Host session service and start a fresh session before dispatching the owner request',
+              })
+              continue
+            }
+            try {
+              const schedule = deps.schedule?.()
+              if (schedule !== undefined) {
+                await ensureIssueTask({
+                  root,
+                  registryRoot: root,
+                  repository,
+                  issue: chosen.issue,
+                  schedule,
+                  ...(signal === undefined ? {} : { signal }),
+                  now,
+                })
+              }
+              {
+                const url = `https://github.com/${repository}/issues/${String(issue)}`
+                const delivery = await deliverIssueWork({
+                  root,
+                  repository,
+                  issue,
+                  stage: chosen.stage,
+                  event: chosen.eventId,
+                  prompt: `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`,
+                  session,
+                  ...(signal === undefined ? {} : { signal }),
+                  now,
+                })
+                deliveries.push({
+                  issue: chosen.issue,
+                  stage: chosen.stage,
+                  eventId: chosen.eventId,
+                  ...delivery,
+                })
+              }
+              const binding = await readIssueBinding(root, issue)
+              if (
+                binding !== undefined &&
+                !binding.stageHistory.some(
+                  (entry) => entry.stage === chosen.stage && entry.event === chosen.eventId,
+                )
+              ) {
+                await recordIssueStage({
+                  root,
+                  issue,
+                  stage: chosen.stage,
+                  event: chosen.eventId,
+                  status: 'requested',
+                  now,
+                })
+              }
+            } catch (error) {
+              deliveries.push({
+                issue,
+                stage: chosen.stage,
+                eventId: chosen.eventId,
+                error: error instanceof Error ? error.message : String(error),
+              })
+            }
+          }
+          const releases: Array<Record<string, unknown>> = []
+          try {
+            const releaseState = await readReleaseState(root)
+            if (releaseState !== undefined) {
+              try {
+                const observed = await observeRelease({
+                  root,
+                  git: deps.git,
+                  gh: deps.gh,
+                  token,
+                  repository,
+                  state: releaseState,
+                  now: now(),
+                  ...(signal === undefined ? {} : { signal }),
+                })
+                const decisionState = observed.state ?? releaseState
+                const releaseDecision = releaseMonitorDecision(decisionState, now())
+                releases.push({
+                  phase: decisionState.phase,
+                  decision: releaseDecision.decision,
+                  reason: releaseDecision.reason,
+                  observation: {
+                    found: observed.found,
+                    phase: observed.phase,
+                    reason: observed.reason,
+                    tag: observed.tag,
+                    release: observed.release,
+                    workflowRun: observed.workflowRun,
+                    issues: observed.issues,
+                    recoveryStage: observed.recoveryStage,
+                    incident: observed.incident,
+                    uncertain: observed.uncertain,
+                  },
+                })
+              } catch (error) {
+                releases.push({
+                  phase: releaseState.phase,
+                  decision: 'observe',
+                  error: error instanceof Error ? error.message : String(error),
+                })
+              }
+            }
+          } catch (error) {
+            releases.push({
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+          return {
+            repository,
+            decisions,
+            issueRequests,
+            deliveries,
+            legacyConversions,
+            trackedReconciled,
+            remarkDeliveries,
+            releases,
+          }
         }
-        // Renew the installation credential at the next operation boundary.
+        const number = pullRequestNumber(args)
+        // Every public write re-reads the authoritative state first: the head, the
+        // reviews, the remarks, the checks, the receipt, the author, and the head
+        // repository decided here, not at the earlier read.
+        const live = await readLive(deps, root, repository, token, number, now(), signal)
         await refreshToken()
-        const refreshed = await readSnapshot(deps, root, token, repository, signal)
-        const decisions = planMonitor({
-          entries: refreshed.entries,
-          identity: {
-            ownerLogin: refreshed.identity.ownerLogin,
-            appLogin: refreshed.identity.appLogin,
-            ...(refreshed.identity.appAccountId === undefined
-              ? {}
-              : { appAccountId: refreshed.identity.appAccountId }),
-          },
-          repository,
-          now: now(),
+        const refusal = (attempt: string): { readonly ok: false; readonly reason: string } => ({
+          ok: false,
+          reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
         })
-        // Reconcile tracked pull requests that left the open list: confirm a
-        // merged transition (resuming partial label updates) or record closure
-        // without merging, then remember the reconciled state.
-        const trackedReconciled: Array<Record<string, unknown>> = []
-        const openNumbers = new Set(refreshed.entries.map((entry) => entry.pullRequest.number))
-        const applyIssueTransitions = async (
-          pullRequest: number,
-          kind: 'proposal' | 'implementation',
-          issues: readonly number[],
-          completedBefore: readonly number[],
-          recordBase: MonitorRecord,
-        ): Promise<{
-          readonly transitions: Array<Record<string, unknown>>
-          readonly completed: number[]
-        }> => {
-          const completed = [...completedBefore]
+        const records = live.entry.monitor
+        if (action === 'present') {
+          if (live.decision.action !== 'present') return refusal('presented')
+          const head = live.entry.pullRequest.headRefOid
+          await refreshToken()
+          const lostBeforePresent = await lostLease()
+          if (lostBeforePresent !== undefined) return lostBeforePresent
+          const response = await deps.api.request<{ id?: unknown }>({
+            method: 'POST',
+            path: `/repos/${repository}/issues/${String(number)}/comments`,
+            token,
+            body: {
+              body: `The automation presented head ${head} for the owner's review. Approve this commit with the standard GitHub review.`,
+            },
+            ...(signal === undefined ? {} : { signal }),
+          })
+          if (response.status !== 201 || typeof response.data.id !== 'number') {
+            fail(
+              `the presentation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`,
+            )
+          }
+          const record: PresentationRecord = {
+            headSha: head,
+            presentedAt: new Date(now()).toISOString(),
+            commentId: response.data.id,
+          }
+          await writePresentation(root, number, record)
+          await writeMonitorRecord(
+            root,
+            number,
+            extendedMonitorRecord(records, {
+              coveredIssues: coveredIssuesOf(live.entry.pullRequest.body),
+              ...(live.decision.change === undefined ? {} : { change: live.decision.change }),
+              kind: live.decision.kind,
+              failures: 0,
+              failureKey: undefined,
+              escalatedAt: undefined,
+            }),
+          )
+          return { presented: record }
+        }
+        if (action === 'approve') {
+          if (live.decision.action !== 'approve') return refusal('recorded')
+          const pullRequest = live.entry.pullRequest
+          const split = pullRequestKind(pullRequest.headRefName)
+          if (split === undefined)
+            fail(`pull request #${String(number)} has an unknown automation branch prefix`)
+          const accepted = acceptedMonitorApproval({
+            reviews: live.entry.reviews,
+            presentation: live.entry.presentation,
+            ownerLogin: live.identity.ownerLogin,
+            appLogin: live.identity.appLogin,
+            appAccountId: live.identity.appAccountId,
+            ...(live.entry.approval === undefined ? {} : { stored: live.entry.approval }),
+          })
+          if (accepted === undefined) {
+            return {
+              ok: false,
+              reason:
+                'no APPROVED review by the repository owner on the presented head after its presentation; nothing was recorded',
+            }
+          }
+          if (split.kind === 'dependency') {
+            const lostBeforeApprove = await lostLease()
+            if (lostBeforeApprove !== undefined) return lostBeforeApprove
+            await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
+            await writeMonitorRecord(
+              root,
+              number,
+              extendedMonitorRecord(records, {
+                processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+                coveredIssues: coveredIssuesOf(pullRequest.body),
+                change: split.change,
+                kind: split.kind,
+              }),
+            )
+            return { ok: true, reviewId: accepted.id }
+          }
+          // The archive commit (H2) or the recorded head awaiting its merge is
+          // approved as the merge permission only: the receipt was checked before
+          // the archive and the plan no longer sits at the active change directory,
+          // so an archived head never re-signs a plan digest.
+          const archiveRecord = records?.archive
+          if (
+            archiveRecord !== undefined &&
+            archiveRecord.branchHead === undefined &&
+            pullRequest.headRefOid === archiveRecord.h2
+          ) {
+            const lostBeforeApprove = await lostLease()
+            if (lostBeforeApprove !== undefined) return lostBeforeApprove
+            await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
+            await writeMonitorRecord(
+              root,
+              number,
+              extendedMonitorRecord(records, {
+                processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+                coveredIssues: coveredIssuesOf(pullRequest.body),
+                change: split.change,
+                kind: split.kind,
+              }),
+            )
+            return { ok: true, reviewId: accepted.id }
+          }
+          // The head may be a pull-request branch this checkout has not fetched.
+          const fetched = await deps.git.run(
+            'git',
+            ['fetch', '--quiet', 'origin', pullRequest.headRefName],
+            { cwd: root, env: pushEnvironment(token), ...(signal === undefined ? {} : { signal }) },
+          )
+          if (fetched.exitCode !== 0) {
+            fail(`the pull-request head could not be fetched: ${firstLine(fetched.stderr)}`)
+          }
+          // A current receipt for this head needs no second signing; a re-planned
+          // head signs the plan the owner just approved.
+          const verified = await requireReceipts(deps).verify({
+            workspace: root,
+            change: split.change,
+            commit: pullRequest.headRefOid,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          const issued = verified.ok
+            ? { ok: true as const, digest: verified.digest }
+            : await requireReceipts(deps).issue({
+                workspace: root,
+                change: split.change,
+                presentation: {
+                  headSha: accepted.commitId,
+                  presentedAt: live.entry.presentation?.presentedAt ?? '',
+                },
+                reviews: live.entry.reviews,
+                checks: live.entry.checks,
+                ownerLogin: live.identity.ownerLogin,
+                appLogin: live.identity.appLogin,
+                ...(signal === undefined ? {} : { signal }),
+              })
+          if (!issued.ok) return issued
+          const lostBeforeApprove = await lostLease()
+          if (lostBeforeApprove !== undefined) return lostBeforeApprove
+          // The approval names the review's own commit, which the decision above
+          // proved is the current head; a later head is never covered by it.
+          await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
+          await writeMonitorRecord(
+            root,
+            number,
+            extendedMonitorRecord(records, {
+              processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+              change: split.change,
+              kind: split.kind,
+              ...(split.kind === 'proposal'
+                ? { coveredIssues: coveredIssuesOf(pullRequest.body) }
+                : {}),
+            }),
+          )
+          return { ok: true, digest: issued.digest, reviewId: accepted.id }
+        }
+        if (action === 'escalate') {
+          if (records?.escalatedAt !== undefined) {
+            return { escalated: false, reason: 'this pull request was already escalated once' }
+          }
+          if (live.decision.action !== 'escalate') return refusal('escalated')
+          await refreshToken()
+          const lostBeforeEscalate = await lostLease()
+          if (lostBeforeEscalate !== undefined) return lostBeforeEscalate
+          const response = await deps.api.request<{ id?: unknown }>({
+            method: 'POST',
+            path: `/repos/${repository}/issues/${String(number)}/comments`,
+            token,
+            body: {
+              body: `The automation escalated pull request #${String(number)} once: ${live.decision.reasons.join('; ')}. The owner action is a review or a new instruction.`,
+            },
+            ...(signal === undefined ? {} : { signal }),
+          })
+          if (response.status !== 201) {
+            fail(
+              `the escalation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`,
+            )
+          }
+          await writeMonitorRecord(root, number, {
+            ...records,
+            escalatedAt: new Date(now()).toISOString(),
+          })
+          return { escalated: true }
+        }
+        const pullRequest = live.entry.pullRequest
+        if (action === 'confirm-reply') {
+          const confirms = (remark: MonitorRemark): boolean =>
+            remarkReplyConfirmed(
+              live.entry,
+              remark,
+              live.identity.appLogin,
+              live.identity.appAccountId,
+            )
+          const pending = (live.decision.remarks ?? []).filter((remark) => !confirms(remark))
+          const confirmed = (live.decision.remarks ?? []).filter((remark) => confirms(remark))
+          if (confirmed.length > 0) {
+            const lostBeforeConfirm = await lostLease()
+            if (lostBeforeConfirm !== undefined) return lostBeforeConfirm
+            await writeMonitorRecord(root, number, {
+              ...records,
+              processedRemarks: {
+                ...(records?.processedRemarks ?? {}),
+                ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
+              },
+            })
+            const coveredIssues = coveredIssuesOf(pullRequest.body)
+            for (const issue of coveredIssues) {
+              const binding = await readIssueBinding(root, issue)
+              if (binding === undefined) continue
+              const newReplies = confirmed.flatMap((remark) => {
+                const reply = replyForRemark(
+                  live.entry,
+                  remark,
+                  live.identity.appLogin,
+                  live.identity.appAccountId,
+                )
+                if (reply === undefined) return []
+                const threadId =
+                  remark.threadId !== undefined
+                    ? String(remark.threadId)
+                    : String(reply.threadId ?? reply.inReplyTo ?? reply.id)
+                return binding.replies.some(
+                  (existing) =>
+                    existing.threadId === threadId && existing.appReplyId === String(reply.id),
+                )
+                  ? []
+                  : [{ threadId, appReplyId: String(reply.id) }]
+              })
+              if (newReplies.length > 0) {
+                await updateIssueBinding(root, issue, (current) => ({
+                  ...current,
+                  replies: [...current.replies, ...newReplies],
+                  updatedAt: new Date(now()).toISOString(),
+                }))
+              }
+            }
+          }
+          return {
+            ok: pending.length === 0,
+            confirmed: confirmed.map((remark) => remark.id),
+            pending: pending.map((remark) => ({
+              id: remark.id,
+              revision: remark.revision,
+              marker: replyMarker(remark),
+            })),
+          }
+        }
+        if (action === 'merge') {
+          // Only a current merge decision writes: an unprocessed remark, a
+          // dismissed review, a missing receipt, or an absent check set refuses
+          // here and never reaches `gh pr merge`.
+          if (live.decision.action !== 'merge') return refusal('merged')
+          const mergeKind = live.decision.kind
+          const mergeChange = live.decision.change
+          const archiveRecord = records?.archive
+          if (mergeKind === 'implementation') {
+            if (mergeChange === undefined) {
+              return {
+                ok: false,
+                reason: 'the implementation merge names no change; merge refused',
+              }
+            }
+            if (
+              archiveRecord === undefined ||
+              archiveRecord.change !== mergeChange ||
+              archiveRecord.pullRequest !== number ||
+              archiveRecord.branchHead !== undefined ||
+              pullRequest.headRefOid !== archiveRecord.h2
+            ) {
+              return {
+                ok: false,
+                reason:
+                  'the pull-request head is not the confirmed archive-only H2 of this change; merge refused',
+              }
+            }
+            if (archiveRecord.h2 !== archiveRecord.h1) {
+              const proof = await verifyArchiveSuccessor({
+                deps,
+                root,
+                change: mergeChange,
+                h1: archiveRecord.h1,
+                h2: archiveRecord.h2,
+                ...(signal === undefined ? {} : { signal }),
+                verifyDiff: true,
+              })
+              if (!proof.ok) {
+                return {
+                  ok: false,
+                  reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}): ${proof.reason}; merge refused`,
+                }
+              }
+            }
+          }
+          const currentCovered = coveredIssuesOf(pullRequest.body)
+          const savedCovered = (records as ExtendedMonitorRecord | undefined)?.coveredIssues
+          if (savedCovered !== undefined && !sameIssueSet(savedCovered, currentCovered)) {
+            return {
+              ok: false,
+              reason:
+                'the pull-request description changed the covered issue set after approval; merge refused and issue transitions stay pending',
+            }
+          }
+          const mergeCovered = savedCovered ?? currentCovered
+          await refreshToken()
+          if (live.decision.kind === 'implementation') {
+            const change = live.decision.change
+            if (change === undefined) {
+              return {
+                ok: false,
+                reason: 'the implementation merge names no change; merge refused',
+              }
+            }
+            const gate = deps.mergeGate?.()
+            if (gate === undefined) {
+              return {
+                ok: false,
+                reason: 'the workflows merge gate service is unavailable; no merge was executed',
+              }
+            }
+            const viewed = await deps.gh.run(
+              'gh',
+              [
+                'pr',
+                'view',
+                String(number),
+                '--json',
+                'headRefName,headRefOid,baseRefName,baseRefOid,state',
+              ],
+              {
+                cwd: root,
+                env: appTokenEnv(token),
+                ...(signal === undefined ? {} : { signal }),
+              },
+            )
+            const livePr =
+              viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
+            if (
+              !isRecord(livePr) ||
+              livePr.state !== 'OPEN' ||
+              livePr.headRefName !== pullRequest.headRefName ||
+              livePr.baseRefName !== pullRequest.baseRefName ||
+              typeof livePr.headRefOid !== 'string' ||
+              typeof livePr.baseRefOid !== 'string' ||
+              !COMMIT.test(livePr.headRefOid) ||
+              !COMMIT.test(livePr.baseRefOid)
+            ) {
+              return {
+                ok: false,
+                reason:
+                  'the live pull-request source and base heads could not be read immediately before the merge; merge refused',
+              }
+            }
+            if (livePr.headRefOid !== pullRequest.headRefOid) {
+              return {
+                ok: false,
+                reason:
+                  'the pull-request source head moved after the decision; re-scan before merging',
+              }
+            }
+            const fetched = await deps.git.run(
+              'git',
+              ['fetch', '--quiet', 'origin', livePr.baseRefName],
+              {
+                cwd: root,
+                env: pushEnvironment(token),
+                ...(signal === undefined ? {} : { signal }),
+              },
+            )
+            if (fetched.exitCode !== 0) {
+              return {
+                ok: false,
+                reason: 'the live target base could not be fetched before the merge; merge refused',
+              }
+            }
+            const localBranch = await deps.git.run(
+              'git',
+              ['rev-parse', `refs/heads/${livePr.headRefName}`],
+              { cwd: root, ...(signal === undefined ? {} : { signal }) },
+            )
+            if (localBranch.exitCode !== 0 || localBranch.stdout.trim() !== livePr.headRefOid) {
+              return {
+                ok: false,
+                reason:
+                  'the local implementation branch does not match the live pull-request head; fetch and recheck before merging',
+              }
+            }
+            const remoteBase = await deps.git.run(
+              'git',
+              ['rev-parse', `refs/remotes/origin/${livePr.baseRefName}`],
+              { cwd: root, ...(signal === undefined ? {} : { signal }) },
+            )
+            if (remoteBase.exitCode !== 0 || remoteBase.stdout.trim() !== livePr.baseRefOid) {
+              return {
+                ok: false,
+                reason:
+                  'the live target base moved after the pull-request read; recheck the live pair and retry',
+              }
+            }
+            const changeWorkspace = await resolveChangeWorkspace({
+              root,
+              change,
+              git: deps.git,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            const authorized = await gate.authorize({
+              workspace: changeWorkspace,
+              change,
+              branch: livePr.headRefName,
+              base: `origin/${livePr.baseRefName}`,
+            })
+            if (!authorized.ok) return { ok: false, reason: authorized.reason }
+          }
+          // Re-read every authorization source immediately before the merge:
+          // fetch, local refs, and the merge-gate call all took time, and a
+          // dismissed H1 review, new remark, moved head, or edited description
+          // after the first read authorizes nothing.
+          await refreshToken()
+          const fresh = await readLive(deps, root, repository, token, number, now(), signal)
+          if (
+            fresh.decision.action !== 'merge' ||
+            fresh.decision.kind !== mergeKind ||
+            fresh.entry.pullRequest.headRefOid !== pullRequest.headRefOid ||
+            fresh.entry.pullRequest.headRefName !== pullRequest.headRefName
+          ) {
+            return {
+              ok: false,
+              reason: `the merge authorization changed before merge (${fresh.decision.action}: ${fresh.decision.reasons.join('; ')}); merge refused`,
+            }
+          }
+          if (
+            mergeKind === 'implementation' &&
+            mergeChange !== undefined &&
+            archiveRecord !== undefined
+          ) {
+            const freshArchive = fresh.entry.monitor?.archive
+            if (
+              freshArchive === undefined ||
+              freshArchive.h1 !== archiveRecord.h1 ||
+              freshArchive.h2 !== archiveRecord.h2 ||
+              freshArchive.branchHead !== undefined ||
+              freshArchive.h2 !== fresh.entry.pullRequest.headRefOid
+            ) {
+              return {
+                ok: false,
+                reason: 'the archive relationship changed before merge; merge refused',
+              }
+            }
+            if (freshArchive.h2 !== freshArchive.h1) {
+              const freshProof = await verifyArchiveSuccessor({
+                deps,
+                root,
+                change: mergeChange,
+                h1: freshArchive.h1,
+                h2: freshArchive.h2,
+                ...(signal === undefined ? {} : { signal }),
+                verifyDiff: true,
+              })
+              if (!freshProof.ok) {
+                return {
+                  ok: false,
+                  reason: `the live archive proof no longer verifies before merge: ${freshProof.reason}; merge refused`,
+                }
+              }
+            }
+          }
+          if (
+            (mergeKind === 'proposal' || mergeKind === 'implementation') &&
+            !sameIssueSet(coveredIssuesOf(fresh.entry.pullRequest.body), mergeCovered)
+          ) {
+            return {
+              ok: false,
+              reason:
+                'the pull-request description changed the covered issue set before merge; merge refused and issue transitions stay pending',
+            }
+          }
+          const lostBeforeMerge = await lostLease()
+          if (lostBeforeMerge !== undefined) return lostBeforeMerge
+          const merged = await deps.gh.run(
+            'gh',
+            [
+              'pr',
+              'merge',
+              String(number),
+              '--merge',
+              '--match-head-commit',
+              pullRequest.headRefOid,
+            ],
+            {
+              cwd: root,
+              env: appTokenEnv(token),
+              ...(signal === undefined ? {} : { signal }),
+            },
+          )
+          if (merged.exitCode !== 0) {
+            const detail = `${merged.stdout} ${merged.stderr}`.trim()
+            if (
+              /required approving review|review is required|dismissed|protected branch|required status check|merging is blocked|branch protection|not mergeable/iu.test(
+                detail,
+              )
+            ) {
+              return {
+                ok: false,
+                reason: `incompatible repository protection for pull request #${String(number)} (${firstLine(detail)}); the approved H1 cannot authorize the archive-only H2 and the automation did not bypass it`,
+              }
+            }
+            fail(`pull request #${String(number)} could not be merged: ${firstLine(merged.stderr)}`)
+          }
+          const viewed = await deps.gh.run(
+            'gh',
+            [
+              'pr',
+              'view',
+              String(number),
+              '--json',
+              'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,baseRepository',
+            ],
+            {
+              cwd: root,
+              env: appTokenEnv(token),
+              ...(signal === undefined ? {} : { signal }),
+            },
+          )
+          const confirmedMerge =
+            viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
+          const confirmedAuthor =
+            isRecord(confirmedMerge) && isRecord(confirmedMerge.author)
+              ? githubAccountOf(
+                  confirmedMerge.author,
+                  typeof confirmedMerge.author.login === 'string'
+                    ? confirmedMerge.author.login
+                    : '',
+                )
+              : undefined
+          const mergeCommit =
+            isRecord(confirmedMerge) && isRecord(confirmedMerge.mergeCommit)
+              ? confirmedMerge.mergeCommit
+              : undefined
+          const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : ''
+          const confirmedBody =
+            isRecord(confirmedMerge) && typeof confirmedMerge.body === 'string'
+              ? confirmedMerge.body
+              : undefined
+          const confirmedAt =
+            isRecord(confirmedMerge) && typeof confirmedMerge.mergedAt === 'string'
+              ? confirmedMerge.mergedAt
+              : ''
+          const identityExpected = {
+            login: live.identity.appLogin,
+            ...(live.identity.appAccountId === undefined ? {} : { id: live.identity.appAccountId }),
+          }
+          const repoNameOfConfirmed = (value: unknown): string | undefined =>
+            isRecord(value) && typeof value.nameWithOwner === 'string'
+              ? value.nameWithOwner
+              : typeof value === 'string'
+                ? value
+                : undefined
+          const headRepoValue = isRecord(confirmedMerge)
+            ? repoNameOfConfirmed(confirmedMerge.headRepository)
+            : undefined
+          const baseRepoValue = isRecord(confirmedMerge)
+            ? repoNameOfConfirmed(confirmedMerge.baseRepository)
+            : undefined
+          const confirmedOk =
+            isRecord(confirmedMerge) &&
+            confirmedMerge.state === 'MERGED' &&
+            parseTime(confirmedAt) > 0 &&
+            confirmedMerge.headRefName === pullRequest.headRefName &&
+            confirmedMerge.baseRefName === 'main' &&
+            confirmedMerge.headRefOid === pullRequest.headRefOid &&
+            COMMIT.test(mergeSha) &&
+            confirmedAuthor !== undefined &&
+            isAppAccount(confirmedAuthor, identityExpected, {
+              isBot: confirmedAuthor.is_bot === true || confirmedAuthor.type === 'Bot',
+            }) &&
+            (live.identity.appAccountId === undefined ||
+              (confirmedAuthor.id !== undefined &&
+                String(confirmedAuthor.id) === String(live.identity.appAccountId))) &&
+            typeof headRepoValue === 'string' &&
+            headRepoValue.toLowerCase() === repository.toLowerCase() &&
+            typeof baseRepoValue === 'string' &&
+            baseRepoValue.toLowerCase() === repository.toLowerCase() &&
+            confirmedBody !== undefined &&
+            (mergeKind === 'dependency' ||
+              sameIssueSet(coveredIssuesOf(confirmedBody), mergeCovered))
+          if (!confirmedOk) {
+            return {
+              ok: false,
+              reason: `the merge of pull request #${String(number)} is not confirmed with the expected head, repository identity, merged SHA, and saved issue set; issue transitions stay pending`,
+            }
+          }
+          const existingCompleted =
+            (records as ExtendedMonitorRecord | undefined)?.completedIssueTransitions ?? []
+          const mergedRecordBase = extendedMonitorRecord(records, {
+            mergedAt: confirmedAt,
+            mergeConfirmedAt: confirmedAt,
+            mergeSha,
+            coveredIssues: mergeCovered,
+            ...(mergeChange === undefined ? {} : { change: mergeChange }),
+            kind: mergeKind,
+            completedIssueTransitions: [...existingCompleted],
+          } as Partial<ExtendedMonitorRecord>)
+          if (mergeKind === 'proposal' && mergeChange !== undefined) {
+            const targetProof = await verifyAcceptedPlanOnTarget({
+              deps,
+              root,
+              token,
+              change: mergeChange,
+              mergeSha,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            if (!targetProof.ok) {
+              await writeMonitorRecord(root, number, mergedRecordBase)
+              return {
+                ok: false,
+                merged: number,
+                reason: `the merged proposal plan of "${mergeChange}" is not confirmed on the fetched target (${targetProof.reason}); readiness labels stay pending`,
+              }
+            }
+          }
+          await writeMonitorRecord(root, number, mergedRecordBase)
+          const covered = mergeCovered
           const transitions: Array<Record<string, unknown>> = []
-          for (const issue of issues) {
+          const completed = [...existingCompleted]
+          for (const issue of covered) {
             if (completed.includes(issue)) {
               transitions.push({ issue, action: 'already-completed' })
               continue
             }
             try {
-              const lost = await lostLease()
-              if (lost !== undefined) throw new Error(lost.reason)
               await refreshToken()
               const transition =
-                kind === 'proposal'
+                mergeKind === 'proposal'
                   ? await transitionIssueLabels({
                       root,
                       issue,
@@ -2180,10 +3625,16 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               completed.push(issue)
               await writeMonitorRecord(
                 root,
-                pullRequest,
-                extendedMonitorRecord(recordBase, {
+                number,
+                extendedMonitorRecord(records, {
+                  mergedAt: confirmedAt,
+                  mergeConfirmedAt: confirmedAt,
+                  mergeSha,
+                  coveredIssues: mergeCovered,
+                  ...(mergeChange === undefined ? {} : { change: mergeChange }),
+                  kind: mergeKind,
                   completedIssueTransitions: [...completed],
-                }),
+                } as Partial<ExtendedMonitorRecord>),
               )
             } catch (error) {
               transitions.push({
@@ -2192,1468 +3643,287 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               })
             }
           }
-          return { transitions, completed }
+          return { ok: true, merged: number, transitions, completedIssueTransitions: completed }
         }
-        for (const tracked of await listMonitorRecords(root)) {
-          if (openNumbers.has(tracked.pullRequest)) continue
-          const record = tracked.record as ExtendedMonitorRecord
-          if (record.closedAt !== undefined) {
-            continue
+        if (action === 'review') {
+          if (live.decision.action !== 'review') return refusal('started')
+          const change = live.decision.change
+          if (change === undefined || live.decision.kind !== 'implementation') {
+            return { ok: false, reason: 'only an implementation head starts an integration review' }
           }
-          // A confirmed merge whose label transitions were interrupted resumes
-          // only the remaining transitions after re-verifying its evidence.
-          if (record.mergedAt !== undefined) {
-            const kind =
-              record.kind === 'proposal' || record.kind === 'implementation'
-                ? record.kind
-                : record.archive !== undefined
-                  ? 'implementation'
-                  : undefined
-            const covered = record.coveredIssues
-            const already = record.completedIssueTransitions ?? []
-            if (kind === undefined || covered === undefined) {
-              trackedReconciled.push({
-                pullRequest: tracked.pullRequest,
-                state: 'PENDING',
-                reason:
-                  'the confirmed merge lacks its saved issue composition or kind; transitions await reconciliation',
-              })
-              continue
+          return {
+            ok: true,
+            change,
+            branch: implementationBranch(change),
+            reviewStart: { definition: 'integration-review', change },
+            command: `workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
+            next: 'after the review settles, scan again; the archive stays blocked until its current PASS',
+          }
+        }
+        if (action === 'update') {
+          if (live.decision.action !== 'update') return refusal('updated')
+          const change = live.decision.change
+          if (change === undefined) {
+            return { ok: false, reason: 'the update does not identify one change' }
+          }
+          const dependency = live.decision.kind === 'dependency'
+          const gate = deps.mergeGate?.()
+          if (!dependency && gate === undefined) {
+            return {
+              ok: false,
+              reason:
+                'the workflows merge gate service is unavailable; no base update was attempted',
             }
-            if (covered.every((issue) => already.includes(issue))) continue
-            const change = record.change ?? record.archive?.change
-            if (change === undefined) {
-              trackedReconciled.push({
-                pullRequest: tracked.pullRequest,
-                state: 'PENDING',
-                reason: 'the confirmed merge names no change; transitions await reconciliation',
-              })
-              continue
+          }
+          const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
+          const lock = await readCheckoutLock(root)
+          if (
+            runId === '' ||
+            lock === undefined ||
+            lock.runId !== runId ||
+            lock.job !== 'monitor' ||
+            lock.expiresAt <= now()
+          ) {
+            return {
+              ok: false,
+              reason:
+                'acquire the checkout lock with backlog_lock for this run before updating the branch; no live lock was found',
             }
-            if (kind === 'proposal') {
-              const proof = await verifyAcceptedPlanOnTarget({
-                deps,
+          }
+          const ownership = await verifyCheckoutLock({
+            root,
+            runId,
+            job: 'monitor',
+            attempt: lock.attempt,
+            git: deps.git,
+            now,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          if (!ownership.owned) {
+            return {
+              ok: false,
+              reason: `the monitor checkout lock was lost before the branch update (${ownership.reason}); reconcile the checkout and publication state`,
+            }
+          }
+          const branch = pullRequest.headRefName
+          const workspace = dependency
+            ? root
+            : await resolveChangeWorkspace({
                 root,
-                token,
                 change,
-                ...(record.mergeSha === undefined ? {} : { mergeSha: record.mergeSha }),
+                git: deps.git,
                 ...(signal === undefined ? {} : { signal }),
               })
-              if (!proof.ok) {
-                trackedReconciled.push({
-                  pullRequest: tracked.pullRequest,
-                  state: 'PENDING',
-                  reason: `the adopted plan is not verified on the target: ${proof.reason}`,
-                })
-                continue
-              }
-            } else if (record.archive !== undefined && record.archive.h2 !== record.archive.h1) {
-              const proof = await verifyArchiveSuccessor({
-                deps,
-                root,
-                change: record.archive.change,
-                h1: record.archive.h1,
-                h2: record.archive.h2,
-                ...(signal === undefined ? {} : { signal }),
-                verifyDiff: true,
-              })
-              if (!proof.ok) {
-                trackedReconciled.push({
-                  pullRequest: tracked.pullRequest,
-                  state: 'PENDING',
-                  reason: `the archive proof is not verified: ${proof.reason}`,
-                })
-                continue
-              }
-            }
-            const applied = await applyIssueTransitions(
-              tracked.pullRequest,
-              kind,
-              covered,
-              already,
-              record,
-            )
-            trackedReconciled.push({
-              pullRequest: tracked.pullRequest,
-              state: 'MERGED',
-              transitions: applied.transitions,
-            })
-            continue
+          const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace })
+          if (switched.exitCode !== 0) {
+            fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
           }
-          const viewed = await deps.gh.run(
-            'gh',
+          // A conflict is resolved against the live base, never the remote reading
+          // of an earlier scan.
+          const fetched = await deps.git.run(
+            'git',
             [
-              'pr',
-              'view',
-              String(tracked.pullRequest),
-              '--json',
-              'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,baseRepository',
+              'fetch',
+              '--quiet',
+              'origin',
+              `${pullRequest.baseRefName}:refs/remotes/origin/${pullRequest.baseRefName}`,
             ],
             { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
           )
-          if (viewed.exitCode !== 0) {
-            await appendJournalEntry(root, {
-              kind: 'incident',
-              key: `tracked/${String(tracked.pullRequest)}`,
-              phase: 'attempted',
-              data: { pullRequest: tracked.pullRequest, error: firstLine(viewed.stderr) },
-            })
-            trackedReconciled.push({
-              pullRequest: tracked.pullRequest,
-              state: 'unreadable',
-              error: firstLine(viewed.stderr),
-            })
-            continue
+          if (fetched.exitCode !== 0) {
+            fail(`the base branch could not be fetched: ${firstLine(fetched.stderr)}`)
           }
-          const live = parseJson(viewed.stdout, 'gh pr view')
-          if (!isRecord(live) || typeof live.state !== 'string') continue
-          if (live.state === 'MERGED') {
-            const pending = (reason: string): void => {
-              trackedReconciled.push({
-                pullRequest: tracked.pullRequest,
-                state: 'PENDING',
-                reason,
-              })
+          const before = (
+            await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
+          ).stdout.trim()
+          const beforeUpdateOwnership = await verifyCheckoutLock({
+            root,
+            checkout: workspace,
+            runId,
+            job: 'monitor',
+            attempt: lock.attempt,
+            git: deps.git,
+            expectedBranch: branch,
+            ...(COMMIT.test(before) ? { expectedRevision: before } : {}),
+            now,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          if (!beforeUpdateOwnership.owned) {
+            return {
+              ok: false,
+              reason: `the monitor checkout lock was lost before updating the branch (${beforeUpdateOwnership.reason}); reconcile the checkout and publication state`,
             }
-            const mergedAt = typeof live.mergedAt === 'string' ? live.mergedAt : ''
-            const head = typeof live.headRefName === 'string' ? live.headRefName : ''
-            const kindInfo = pullRequestKind(head)
-            const kind =
-              kindInfo?.kind === 'proposal' || kindInfo?.kind === 'implementation'
-                ? kindInfo.kind
-                : undefined
-            const change = kindInfo?.kind === 'proposal' || kindInfo?.kind === 'implementation'
-              ? kindInfo.change
-              : undefined
-            const liveAuthor = isRecord(live.author)
-              ? githubAccountOf(
-                  live.author,
-                  typeof live.author.login === 'string' ? live.author.login : '',
-                )
-              : undefined
-            const repoNameOf = (value: unknown): string | undefined =>
-              isRecord(value) && typeof value.nameWithOwner === 'string'
-                ? value.nameWithOwner
-                : typeof value === 'string'
-                  ? value
-                  : undefined
-            const headRepo = repoNameOf(live.headRepository)
-            const baseRepo = repoNameOf(live.baseRepository)
-            const mergeCommit = isRecord(live.mergeCommit) ? live.mergeCommit : undefined
-            const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : ''
-            const issues = coveredIssuesOf(typeof live.body === 'string' ? live.body : undefined)
-            const identityExpected = {
-              login: refreshed.identity.appLogin,
-              ...(refreshed.identity.appAccountId === undefined
-                ? {}
-                : { id: refreshed.identity.appAccountId }),
-            }
-            if (
-              kind === undefined ||
-              change === undefined ||
-              liveAuthor === undefined ||
-              !isAppAccount(liveAuthor, identityExpected, {
-                isBot: liveAuthor.is_bot === true || liveAuthor.type === 'Bot',
-              }) ||
-              (refreshed.identity.appAccountId !== undefined &&
-                (liveAuthor.id === undefined ||
-                  String(liveAuthor.id) !== String(refreshed.identity.appAccountId))) ||
-              live.baseRefName !== 'main' ||
-              headRepo?.toLowerCase() !== repository.toLowerCase() ||
-              baseRepo?.toLowerCase() !== repository.toLowerCase() ||
-              typeof live.headRefOid !== 'string' ||
-              !COMMIT.test(live.headRefOid) ||
-              parseTime(mergedAt) <= 0 ||
-              !COMMIT.test(mergeSha)
-            ) {
-              pending(
-                'the merged pull request identity, branch pair, head, or merge commit is not confirmed; no status label was granted',
-              )
-              continue
-            }
-            const savedCovered = record.coveredIssues
-            if (savedCovered === undefined || !sameIssueSet(savedCovered, issues)) {
-              pending(
-                'the merged pull request body disagrees with the saved covered issue composition; no status label was granted',
-              )
-              continue
-            }
-            if (kind === 'implementation') {
-              if (
-                record.archive === undefined ||
-                record.archive.change !== change ||
-                record.archive.pullRequest !== tracked.pullRequest ||
-                record.archive.branchHead !== undefined ||
-                record.archive.h2 !== live.headRefOid
-              ) {
-                pending(
-                  'the merged implementation pull request does not match its recorded verified archive H2; no status label was granted',
-                )
-                continue
-              }
-            }
-            if (kind === 'proposal') {
-              const proof = await verifyAcceptedPlanOnTarget({
-                deps,
-                root,
-                token,
-                change,
-                mergeSha,
-                ...(signal === undefined ? {} : { signal }),
-              })
-              if (!proof.ok) {
-                pending(
-                  `the adopted plan is not verified on the fetched target: ${proof.reason}; readiness labels stay pending`,
-                )
-                continue
-              }
-            } else if (record.archive !== undefined && record.archive.h2 !== record.archive.h1) {
-              const proof = await verifyArchiveSuccessor({
-                deps,
-                root,
-                change,
-                h1: record.archive.h1,
-                h2: record.archive.h2,
-                ...(signal === undefined ? {} : { signal }),
-                verifyDiff: true,
-              })
-              if (!proof.ok) {
-                pending(
-                  `the archive result is not verified: ${proof.reason}; completion labels stay pending`,
-                )
-                continue
-              }
-            }
-            await appendJournalEntry(root, {
-              kind: 'merge',
-              key: `tracked-pr/${String(tracked.pullRequest)}`,
-              phase: 'confirmed',
-              issue: issues[0],
-              data: {
-                pullRequest: tracked.pullRequest,
-                state: 'MERGED',
-                mergedAt,
-                head,
-                issues,
-              },
-            })
-            const existingCompleted = record.completedIssueTransitions ?? []
-            const mergedRecord = extendedMonitorRecord(record, {
-              mergedAt,
-              mergeSha,
-              coveredIssues: savedCovered,
-              change,
-              kind,
-              completedIssueTransitions: [...existingCompleted],
-            })
-            await writeMonitorRecord(root, tracked.pullRequest, mergedRecord)
-            const applied = await applyIssueTransitions(
-              tracked.pullRequest,
-              kind,
-              savedCovered,
-              existingCompleted,
-              mergedRecord,
-            )
-            trackedReconciled.push({
-              pullRequest: tracked.pullRequest,
-              state: 'MERGED',
-              transitions: applied.transitions,
-            })
-          } else if (live.state === 'CLOSED') {
-            await appendJournalEntry(root, {
-              kind: 'merge',
-              key: `tracked-pr/${String(tracked.pullRequest)}`,
-              phase: 'refused',
-              data: { pullRequest: tracked.pullRequest, state: 'CLOSED' },
-            })
-            await writeMonitorRecord(root, tracked.pullRequest, {
-              ...tracked.record,
-              closedAt: new Date(now()).toISOString(),
-            })
-            trackedReconciled.push({ pullRequest: tracked.pullRequest, state: 'CLOSED' })
           }
-        }
-        // Deliver every outstanding owner remark to the original issue session(s)
-        // whose exact backlinks the pull-request body names.
-        const remarkDeliveries: Array<Record<string, unknown>> = []
-        const session = deps.sessions?.()
-        if (
-          session !== undefined &&
-          decisions.some((decision) => (decision.remarks ?? []).length > 0)
-        ) {
-          const bindings = await listIssueBindings(root)
-          for (const entry of refreshed.entries) {
-            const decision = decisions.find(
-              (candidate) => candidate.number === entry.pullRequest.number,
+          let head: string
+          let noOp: boolean
+          if (dependency) {
+            const merged = await deps.git.run(
+              'git',
+              ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`],
+              { cwd: workspace, ...(signal === undefined ? {} : { signal }) },
             )
-            const remarks = decision?.remarks ?? []
-            if (remarks.length === 0) continue
-            const covered = coveredIssuesOf(entry.pullRequest.body)
-            const coveredBindings = covered
-              .map((issue) =>
-                bindings.find(
-                  (candidate) => candidate.issue === issue && candidate.repository === repository,
-                ),
-              )
-              .filter((binding): binding is NonNullable<typeof binding> => binding !== undefined)
-            const sharedChange =
-              coveredBindings.length > 1 &&
-              coveredBindings.every(
-                (binding) =>
-                  binding.change !== undefined &&
-                  binding.change === coveredBindings[0]?.change &&
-                  binding.coordinator !== undefined &&
-                  binding.coordinator === coveredBindings[0]?.coordinator,
-              )
-                ? coveredBindings[0]?.change
-                : undefined
-            const coordinatorSession = coveredBindings[0]?.coordinator
-            const targets =
-              sharedChange !== undefined
-                ? coveredBindings.filter((binding) => binding.sessionId === coordinatorSession)
-                : coveredBindings
-            for (const binding of targets) {
-              const issue = binding.issue
-              if (binding.status === 'suspended' || binding.sessionId === undefined) {
-                continue
-              }
-              for (const remark of remarks) {
-                try {
-                  const result = await deliverIssueWork({
-                    root,
-                    repository,
-                    issue,
-                    stage: 'remark',
-                    event: `${remark.id}@${remark.revision}`,
-                    prompt: [
-                      `Owner remark on pull request #${String(entry.pullRequest.number)} (${remark.reason}) for issue #${String(issue)}:`,
-                      remark.body ?? '(review state change)',
-                      `Address it in context and include this confirmation marker in the reply: ${replyMarker(remark)}`,
-                    ].join(' '),
-                    session,
-                    ...(signal === undefined ? {} : { signal }),
-                    now,
+            if (merged.exitCode !== 0) {
+              await deps.git.run('git', ['merge', '--abort'], { cwd: workspace })
+              let escalated = false
+              if (records?.escalatedAt === undefined) {
+                await refreshToken()
+                const response = await deps.api.request<{ id?: unknown }>({
+                  method: 'POST',
+                  path: `/repos/${repository}/issues/${String(number)}/comments`,
+                  token,
+                  body: {
+                    body: `The automation escalated pull request #${String(number)} once: the dependency branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
+                  },
+                  ...(signal === undefined ? {} : { signal }),
+                })
+                if (response.status === 201 || response.status === 200) {
+                  await writeMonitorRecord(root, number, {
+                    ...records,
+                    escalatedAt: new Date(now()).toISOString(),
                   })
-                  remarkDeliveries.push({
-                    pullRequest: entry.pullRequest.number,
-                    issue,
-                    remarkId: remark.id,
-                    status: result.status,
-                    repeated: result.repeated,
-                  })
-                } catch (error) {
-                  remarkDeliveries.push({
-                    pullRequest: entry.pullRequest.number,
-                    issue,
-                    remarkId: remark.id,
-                    error: error instanceof Error ? error.message : String(error),
-                  })
+                  escalated = true
                 }
               }
+              return {
+                ok: false,
+                conflict: true,
+                ...(escalated ? { escalated: true } : {}),
+                reason:
+                  'the dependency base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed',
+              }
+            }
+            head = (
+              await deps.git.run('git', ['rev-parse', 'HEAD'], {
+                cwd: workspace,
+                ...(signal === undefined ? {} : { signal }),
+              })
+            ).stdout.trim()
+            noOp = !COMMIT.test(head) || head === before
+          } else {
+            const updated = await gate!.baseUpdate({
+              workspace,
+              change,
+              branch,
+              base: `origin/${pullRequest.baseRefName}`,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            if (!updated.ok) {
+              return {
+                ok: false,
+                ...(updated.conflict === undefined
+                  ? {}
+                  : { conflict: true, obligation: updated.conflict }),
+                reason:
+                  updated.conflict === undefined
+                    ? updated.reason
+                    : `${updated.reason}; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed`,
+              }
+            }
+            head = updated.head
+            noOp = !COMMIT.test(head) || updated.transition === 'no-op' || head === before
+          }
+          const remark = latestRemark(live.entry, {
+            ownerLogin: live.identity.ownerLogin,
+            appLogin: live.identity.appLogin,
+          })
+          if (noOp) {
+            // A base merge can be a no-op. The remark content is then the whole
+            // handoff: the agent applies it on this branch, commits, and pushes.
+            return {
+              ok: true,
+              head: COMMIT.test(head) ? head : before,
+              unchanged: true,
+              remarks: live.decision.remarks ?? [],
+              ...(remark === undefined
+                ? {}
+                : {
+                    fixRequired: true,
+                    remark: {
+                      kind: remark.kind,
+                      at: new Date(remark.at).toISOString(),
+                      ...(remark.body === undefined ? {} : { body: remark.body }),
+                    },
+                    instruction: dependency
+                      ? 'the base is current; apply the remark on this branch, run the dependency checks (pnpm gen, pnpm check, pnpm gen:check, pnpm validate:repo, pnpm validate:composition, pnpm validate:installer), commit, and push normally without force'
+                      : 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
+                  }),
+              ...(remark === undefined
+                ? {}
+                : {
+                    revalidate: dependency
+                      ? {
+                          checks: [
+                            'pnpm gen',
+                            'pnpm check',
+                            'pnpm gen:check',
+                            'pnpm validate:repo',
+                            'pnpm validate:composition',
+                            'pnpm validate:installer',
+                          ],
+                        }
+                      : { change, definition: 'integration-review' },
+                  }),
             }
           }
-        }
-        const issueEvents = await readAllPages({
-          api: deps.api,
-          token,
-          path: `/repos/${repository}/issues/events`,
-          what: 'the issue label events',
-          ...(signal === undefined ? {} : { signal }),
-        })
-        const requestLabels = new Map<string, 'explore' | 'propose' | 'apply'>([
-          [config.labels.explore, 'explore'],
-          [config.labels.propose, 'propose'],
-          [config.labels.apply, 'apply'],
-        ])
-        const issueRequests: Array<Record<string, unknown>> = []
-        const deliveries: Array<Record<string, unknown>> = []
-        const bindings = await listIssueBindings(root)
-        const eventsByIssue = new Map<number, Array<{ readonly event: Record<string, unknown>; readonly at: number; readonly order: number }>>()
-        for (const [order, event] of issueEvents.entries()) {
-          if (event.event !== 'labeled' && event.event !== 'unlabeled') continue
-          const labelName =
-            isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
-          if (!requestLabels.has(labelName)) continue
-          const issue =
-            isRecord(event.issue) && typeof event.issue.number === 'number'
-              ? event.issue.number
-              : undefined
-          if (issue === undefined || issue <= 0) continue
-          const at = typeof event.created_at === 'string' ? parseTime(event.created_at) : 0
-          const list = eventsByIssue.get(issue) ?? []
-          list.push({ event, at, order })
-          eventsByIssue.set(issue, list)
-        }
-        const stageRank = { explore: 1, propose: 2, apply: 3 } as const
-        for (const [issue, events] of [...eventsByIssue.entries()].sort(
-          (left, right) => left[0] - right[0],
-        )) {
-          const issueView = await deps.api.request<{ readonly labels?: unknown }>({
-            method: 'GET',
-            path: `/repos/${repository}/issues/${String(issue)}`,
-            token,
+          await refreshToken()
+          const beforePushOwnership = await verifyCheckoutLock({
+            root,
+            checkout: workspace,
+            runId,
+            job: 'monitor',
+            attempt: lock.attempt,
+            git: deps.git,
+            expectedBranch: branch,
+            expectedRevision: head,
+            now,
             ...(signal === undefined ? {} : { signal }),
           })
-          const currentLabels =
-            issueView.status === 200 &&
-            isRecord(issueView.data) &&
-            Array.isArray(issueView.data.labels)
-              ? new Set(
-                  issueView.data.labels.flatMap((label) =>
-                    isRecord(label) && typeof label.name === 'string' ? [label.name] : [],
-                  ),
-                )
-              : undefined
-          if (currentLabels === undefined) {
-            deliveries.push({
-              issue,
-              error: `the current labels of issue #${String(issue)} could not be read (HTTP ${String(issueView.status)}); no owner stage request was dispatched`,
-            })
-            continue
-          }
-          // Replay the complete label history so a removed owner request, a
-          // later status label, or another account's re-label never grants a stage.
-          const latestByLabel = new Map<
-            string,
-            { readonly active: boolean; readonly actor: string; readonly eventId: string; readonly label: string }
-          >()
-          for (const { event } of [...events].sort((left, right) => left.at - right.at || left.order - right.order)) {
-            if (event.event !== 'labeled' && event.event !== 'unlabeled') continue
-            const label =
-              isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
-            if (!requestLabels.has(label)) continue
-            const actor =
-              isRecord(event.actor) && typeof event.actor.login === 'string'
-                ? event.actor.login
-                : ''
-            const eventId = String(
-              typeof event.id === 'number' || typeof event.id === 'string'
-                ? event.id
-                : `${label}:${typeof event.created_at === 'string' ? event.created_at : ''}`,
-            )
-            latestByLabel.set(label, {
-              active: event.event === 'labeled',
-              actor,
-              eventId,
-              label,
-            })
-          }
-          const binding = bindings.find(
-            (candidate) => candidate.issue === issue && candidate.repository === repository,
-          )
-          const activeStages: Array<{
-            readonly issue: number
-            readonly stage: 'explore' | 'propose' | 'apply'
-            readonly eventId: string
-            readonly label: string
-            readonly actor: string
-          }> = []
-          for (const [label, stage] of requestLabels) {
-            const latest = latestByLabel.get(label)
-            if (
-              latest === undefined ||
-              !latest.active ||
-              latest.actor !== refreshed.identity.ownerLogin ||
-              latest.actor === refreshed.identity.appLogin ||
-              !currentLabels.has(label)
-            ) {
-              continue
+          if (!beforePushOwnership.owned) {
+            return {
+              ok: false,
+              head,
+              reason: `the monitor checkout lock was lost before publication (${beforePushOwnership.reason}); the prepared branch was not pushed and awaits reconciliation`,
             }
-            const completed = binding?.stageHistory.some(
-              (entry) =>
-                entry.stage === stage &&
-                entry.event === latest.eventId &&
-                entry.status === 'completed',
-            )
-            if (completed === true) continue
-            activeStages.push({
-              issue,
-              stage,
-              eventId: latest.eventId,
-              label,
-              actor: latest.actor,
-            })
           }
-          if (activeStages.length === 0) continue
-          activeStages.sort(
-            (left, right) =>
-              stageRank[right.stage] - stageRank[left.stage] ||
-              left.label.localeCompare(right.label),
-          )
-          const chosen = activeStages[0]
-          if (chosen === undefined) continue
-          issueRequests.push({ ...chosen })
-          const session = deps.sessions?.()
-          if (session === undefined) {
-            deliveries.push({
-              issue: chosen.issue,
-              stage: chosen.stage,
-              eventId: chosen.eventId,
-              error:
-                'The Host session controller service is unavailable; enable the Host session service and start a fresh session before dispatching the owner request',
-            })
-            continue
+          const lostBeforePush = await lostLease()
+          if (lostBeforePush !== undefined) {
+            return {
+              ...lostBeforePush,
+              head,
+              reason: `${lostBeforePush.reason}; the prepared branch was not pushed`,
+            }
           }
-          try {
-            const schedule = deps.schedule?.()
-            if (schedule !== undefined) {
-              await ensureIssueTask({
-                root,
-                registryRoot: root,
-                repository,
-                issue: chosen.issue,
-                schedule,
-                ...(signal === undefined ? {} : { signal }),
-                now,
-              })
-            }
-            {
-              const url = `https://github.com/${repository}/issues/${String(issue)}`
-              const delivery = await deliverIssueWork({
-                root,
-                repository,
-                issue,
-                stage: chosen.stage,
-                event: chosen.eventId,
-                prompt: `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`,
-                session,
-                ...(signal === undefined ? {} : { signal }),
-                now,
-              })
-              deliveries.push({
-                issue: chosen.issue,
-                stage: chosen.stage,
-                eventId: chosen.eventId,
-                ...delivery,
-              })
-            }
-            const binding = await readIssueBinding(root, issue)
-            if (
-              binding !== undefined &&
-              !binding.stageHistory.some(
-                (entry) => entry.stage === chosen.stage && entry.event === chosen.eventId,
-              )
-            ) {
-              await recordIssueStage({
-                root,
-                issue,
-                stage: chosen.stage,
-                event: chosen.eventId,
-                status: 'requested',
-                now,
-              })
-            }
-          } catch (error) {
-            deliveries.push({
-              issue,
-              stage: chosen.stage,
-              eventId: chosen.eventId,
-              error: error instanceof Error ? error.message : String(error),
-            })
-          }
-        }
-        const releases: Array<Record<string, unknown>> = []
-        try {
-          const releaseState = await readReleaseState(root)
-          if (releaseState !== undefined) {
-            try {
-              const observed = await observeRelease({
+          const pushed = await deps.git.run(
+            'git',
+            [
+              'push',
+              await appPushUrl({
                 root,
                 git: deps.git,
-                gh: deps.gh,
-                token,
-                repository,
-                state: releaseState,
-                now: now(),
                 ...(signal === undefined ? {} : { signal }),
-              })
-              const decisionState = observed.state ?? releaseState
-              const releaseDecision = releaseMonitorDecision(decisionState, now())
-              releases.push({
-                phase: decisionState.phase,
-                decision: releaseDecision.decision,
-                reason: releaseDecision.reason,
-                observation: {
-                  found: observed.found,
-                  phase: observed.phase,
-                  reason: observed.reason,
-                  tag: observed.tag,
-                  release: observed.release,
-                  workflowRun: observed.workflowRun,
-                  issues: observed.issues,
-                  recoveryStage: observed.recoveryStage,
-                  incident: observed.incident,
-                  uncertain: observed.uncertain,
-                },
-              })
-            } catch (error) {
-              releases.push({
-                phase: releaseState.phase,
-                decision: 'observe',
-                error: error instanceof Error ? error.message : String(error),
-              })
+              }),
+              `refs/heads/${branch}:refs/heads/${branch}`,
+            ],
+            { cwd: workspace, env: pushEnvironment(token) },
+          )
+          if (pushed.exitCode !== 0) {
+            return {
+              ok: false,
+              reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
             }
           }
-        } catch (error) {
-          releases.push({
-            error: error instanceof Error ? error.message : String(error),
-          })
-        }
-        return {
-          repository,
-          decisions,
-          issueRequests,
-          deliveries,
-          legacyConversions,
-          trackedReconciled,
-          remarkDeliveries,
-          releases,
-        }
-      }
-      const number = pullRequestNumber(args)
-      // Every public write re-reads the authoritative state first: the head, the
-      // reviews, the remarks, the checks, the receipt, the author, and the head
-      // repository decided here, not at the earlier read.
-      const live = await readLive(deps, root, repository, token, number, now(), signal)
-      await refreshToken()
-      const refusal = (attempt: string): { readonly ok: false; readonly reason: string } => ({
-        ok: false,
-        reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
-      })
-      const records = live.entry.monitor
-      if (action === 'present') {
-        if (live.decision.action !== 'present') return refusal('presented')
-        const head = live.entry.pullRequest.headRefOid
-        await refreshToken()
-        const lostBeforePresent = await lostLease()
-        if (lostBeforePresent !== undefined) return lostBeforePresent
-        const response = await deps.api.request<{ id?: unknown }>({
-          method: 'POST',
-          path: `/repos/${repository}/issues/${String(number)}/comments`,
-          token,
-          body: {
-            body: `The automation presented head ${head} for the owner's review. Approve this commit with the standard GitHub review.`,
-          },
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (response.status !== 201 || typeof response.data.id !== 'number') {
-          fail(
-            `the presentation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`,
-          )
-        }
-        const record: PresentationRecord = {
-          headSha: head,
-          presentedAt: new Date(now()).toISOString(),
-          commentId: response.data.id,
-        }
-        await writePresentation(root, number, record)
-        await writeMonitorRecord(
-          root,
-          number,
-          extendedMonitorRecord(records, {
-            coveredIssues: coveredIssuesOf(live.entry.pullRequest.body),
-            ...(live.decision.change === undefined ? {} : { change: live.decision.change }),
-            kind: live.decision.kind,
-          }),
-        )
-        return { presented: record }
-      }
-      if (action === 'approve') {
-        if (live.decision.action !== 'approve') return refusal('recorded')
-        const pullRequest = live.entry.pullRequest
-        const split = pullRequestKind(pullRequest.headRefName)
-        if (split === undefined)
-          fail(`pull request #${String(number)} has an unknown automation branch prefix`)
-        const accepted = acceptedMonitorApproval({
-          reviews: live.entry.reviews,
-          presentation: live.entry.presentation,
-          ownerLogin: live.identity.ownerLogin,
-          appLogin: live.identity.appLogin,
-          appAccountId: live.identity.appAccountId,
-          ...(live.entry.approval === undefined ? {} : { stored: live.entry.approval }),
-        })
-        if (accepted === undefined) {
-          return {
-            ok: false,
-            reason:
-              'no APPROVED review by the repository owner on the presented head after its presentation; nothing was recorded',
-          }
-        }
-        if (split.kind === 'dependency') {
-          const lostBeforeApprove = await lostLease()
-          if (lostBeforeApprove !== undefined) return lostBeforeApprove
-          await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
-          await writeMonitorRecord(root, number, extendedMonitorRecord(records, {
-            processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
-            coveredIssues: coveredIssuesOf(pullRequest.body),
-            change: split.change,
-            kind: split.kind,
-          }))
-          return { ok: true, reviewId: accepted.id }
-        }
-        // The archive commit (H2) or the recorded head awaiting its merge is
-        // approved as the merge permission only: the receipt was checked before
-        // the archive and the plan no longer sits at the active change directory,
-        // so an archived head never re-signs a plan digest.
-        const archiveRecord = records?.archive
-        if (
-          archiveRecord !== undefined &&
-          archiveRecord.branchHead === undefined &&
-          pullRequest.headRefOid === archiveRecord.h2
-        ) {
-          const lostBeforeApprove = await lostLease()
-          if (lostBeforeApprove !== undefined) return lostBeforeApprove
-          await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
-          await writeMonitorRecord(root, number, extendedMonitorRecord(records, {
-            processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
-            coveredIssues: coveredIssuesOf(pullRequest.body),
-            change: split.change,
-            kind: split.kind,
-          }))
-          return { ok: true, reviewId: accepted.id }
-        }
-        // The head may be a pull-request branch this checkout has not fetched.
-        const fetched = await deps.git.run(
-          'git',
-          ['fetch', '--quiet', 'origin', pullRequest.headRefName],
-          { cwd: root, env: pushEnvironment(token), ...(signal === undefined ? {} : { signal }) },
-        )
-        if (fetched.exitCode !== 0) {
-          fail(`the pull-request head could not be fetched: ${firstLine(fetched.stderr)}`)
-        }
-        // A current receipt for this head needs no second signing; a re-planned
-        // head signs the plan the owner just approved.
-        const verified = await requireReceipts(deps).verify({
-          workspace: root,
-          change: split.change,
-          commit: pullRequest.headRefOid,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        const issued = verified.ok
-          ? { ok: true as const, digest: verified.digest }
-          : await requireReceipts(deps).issue({
-              workspace: root,
-              change: split.change,
-              presentation: {
-                headSha: accepted.commitId,
-                presentedAt: live.entry.presentation?.presentedAt ?? '',
-              },
-              reviews: live.entry.reviews,
-              checks: live.entry.checks,
-              ownerLogin: live.identity.ownerLogin,
-              appLogin: live.identity.appLogin,
-              ...(signal === undefined ? {} : { signal }),
-            })
-        if (!issued.ok) return issued
-        const lostBeforeApprove = await lostLease()
-        if (lostBeforeApprove !== undefined) return lostBeforeApprove
-        // The approval names the review's own commit, which the decision above
-        // proved is the current head; a later head is never covered by it.
-        await writeApproval(root, number, approvalRecordOf(accepted, live.identity))
-        await writeMonitorRecord(root, number, extendedMonitorRecord(records, {
-          processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
-          change: split.change,
-          kind: split.kind,
-          ...(split.kind === 'proposal'
-            ? { coveredIssues: coveredIssuesOf(pullRequest.body) }
-            : {}),
-        }))
-        return { ok: true, digest: issued.digest, reviewId: accepted.id }
-      }
-      if (action === 'escalate') {
-        if (live.decision.action === 'ignore') return refusal('escalated')
-        if (records?.escalatedAt !== undefined) {
-          return { escalated: false, reason: 'this pull request was already escalated once' }
-        }
-        await refreshToken()
-        const lostBeforeEscalate = await lostLease()
-        if (lostBeforeEscalate !== undefined) return lostBeforeEscalate
-        const response = await deps.api.request<{ id?: unknown }>({
-          method: 'POST',
-          path: `/repos/${repository}/issues/${String(number)}/comments`,
-          token,
-          body: {
-            body: `The automation escalated pull request #${String(number)} once: it is stalled or its checks failed twice. The owner action is a review or a new instruction.`,
-          },
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (response.status !== 201) {
-          fail(
-            `the escalation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`,
-          )
-        }
-        await writeMonitorRecord(root, number, {
-          ...records,
-          escalatedAt: new Date(now()).toISOString(),
-        })
-        return { escalated: true }
-      }
-      const pullRequest = live.entry.pullRequest
-      if (action === 'confirm-reply') {
-        const confirms = (remark: MonitorRemark): boolean =>
-          remarkReplyConfirmed(
-            live.entry,
-            remark,
-            live.identity.appLogin,
-            live.identity.appAccountId,
-          )
-        const pending = (live.decision.remarks ?? []).filter(
-          (remark) => !confirms(remark),
-        )
-        const confirmed = (live.decision.remarks ?? []).filter((remark) => confirms(remark))
-        if (confirmed.length > 0) {
-          const lostBeforeConfirm = await lostLease()
-          if (lostBeforeConfirm !== undefined) return lostBeforeConfirm
+          // The archive commit stays the recorded H2: the new head awaiting the
+          // owner's approval is kept beside it, so a later unarchive reverses only
+          // the archive commit's own spec sync and not the base merge's changes.
           await writeMonitorRecord(root, number, {
             ...records,
-            processedRemarks: {
-              ...(records?.processedRemarks ?? {}),
-              ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
-            },
+            ...(records?.archive === undefined
+              ? {}
+              : { archive: { ...records.archive, branchHead: head } }),
           })
-          const coveredIssues = coveredIssuesOf(pullRequest.body)
-          for (const issue of coveredIssues) {
-            const binding = await readIssueBinding(root, issue)
-            if (binding === undefined) continue
-            const newReplies = confirmed.flatMap((remark) => {
-              const reply = replyForRemark(
-                live.entry,
-                remark,
-                live.identity.appLogin,
-                live.identity.appAccountId,
-              )
-              if (reply === undefined) return []
-              const threadId =
-                remark.threadId !== undefined
-                  ? String(remark.threadId)
-                  : String(reply.threadId ?? reply.inReplyTo ?? reply.id)
-              return binding.replies.some(
-                (existing) =>
-                  existing.threadId === threadId && existing.appReplyId === String(reply.id),
-              )
-                ? []
-                : [{ threadId, appReplyId: String(reply.id) }]
-            })
-            if (newReplies.length > 0) {
-              await updateIssueBinding(root, issue, (current) => ({
-                ...current,
-                replies: [...current.replies, ...newReplies],
-                updatedAt: new Date(now()).toISOString(),
-              }))
-            }
-          }
-        }
-        return {
-          ok: pending.length === 0,
-          confirmed: confirmed.map((remark) => remark.id),
-          pending: pending.map((remark) => ({
-            id: remark.id,
-            revision: remark.revision,
-            marker: replyMarker(remark),
-          })),
-        }
-      }
-      if (action === 'merge') {
-        // Only a current merge decision writes: an unprocessed remark, a
-        // dismissed review, a missing receipt, or an absent check set refuses
-        // here and never reaches `gh pr merge`.
-        if (live.decision.action !== 'merge') return refusal('merged')
-        const mergeKind = live.decision.kind
-        const mergeChange = live.decision.change
-        const archiveRecord = records?.archive
-        if (mergeKind === 'implementation') {
-          if (mergeChange === undefined) {
-            return { ok: false, reason: 'the implementation merge names no change; merge refused' }
-          }
-          if (
-            archiveRecord === undefined ||
-            archiveRecord.change !== mergeChange ||
-            archiveRecord.pullRequest !== number ||
-            archiveRecord.branchHead !== undefined ||
-            pullRequest.headRefOid !== archiveRecord.h2
-          ) {
-            return {
-              ok: false,
-              reason:
-                'the pull-request head is not the confirmed archive-only H2 of this change; merge refused',
-            }
-          }
-          if (archiveRecord.h2 !== archiveRecord.h1) {
-            const proof = await verifyArchiveSuccessor({
-              deps,
-              root,
-              change: mergeChange,
-              h1: archiveRecord.h1,
-              h2: archiveRecord.h2,
-              ...(signal === undefined ? {} : { signal }),
-              verifyDiff: true,
-            })
-            if (!proof.ok) {
-              return {
-                ok: false,
-                reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}): ${proof.reason}; merge refused`,
-              }
-            }
-          }
-        }
-        const currentCovered = coveredIssuesOf(pullRequest.body)
-        const savedCovered = (records as ExtendedMonitorRecord | undefined)?.coveredIssues
-        if (savedCovered !== undefined && !sameIssueSet(savedCovered, currentCovered)) {
-          return {
-            ok: false,
-            reason:
-              'the pull-request description changed the covered issue set after approval; merge refused and issue transitions stay pending',
-          }
-        }
-        const mergeCovered = savedCovered ?? currentCovered
-        await refreshToken()
-        if (live.decision.kind === 'implementation') {
-          const change = live.decision.change
-          if (change === undefined) {
-            return { ok: false, reason: 'the implementation merge names no change; merge refused' }
-          }
-          const gate = deps.mergeGate?.()
-          if (gate === undefined) {
-            return {
-              ok: false,
-              reason: 'the workflows merge gate service is unavailable; no merge was executed',
-            }
-          }
-          const viewed = await deps.gh.run(
-            'gh',
-            [
-              'pr',
-              'view',
-              String(number),
-              '--json',
-              'headRefName,headRefOid,baseRefName,baseRefOid,state',
-            ],
-            {
-              cwd: root,
-              env: appTokenEnv(token),
-              ...(signal === undefined ? {} : { signal }),
-            },
-          )
-          const livePr = viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
-          if (
-            !isRecord(livePr) ||
-            livePr.state !== 'OPEN' ||
-            livePr.headRefName !== pullRequest.headRefName ||
-            livePr.baseRefName !== pullRequest.baseRefName ||
-            typeof livePr.headRefOid !== 'string' ||
-            typeof livePr.baseRefOid !== 'string' ||
-            !COMMIT.test(livePr.headRefOid) ||
-            !COMMIT.test(livePr.baseRefOid)
-          ) {
-            return {
-              ok: false,
-              reason:
-                'the live pull-request source and base heads could not be read immediately before the merge; merge refused',
-            }
-          }
-          if (livePr.headRefOid !== pullRequest.headRefOid) {
-            return {
-              ok: false,
-              reason:
-                'the pull-request source head moved after the decision; re-scan before merging',
-            }
-          }
-          const fetched = await deps.git.run(
-            'git',
-            ['fetch', '--quiet', 'origin', livePr.baseRefName],
-            {
-              cwd: root,
-              env: pushEnvironment(token),
-              ...(signal === undefined ? {} : { signal }),
-            },
-          )
-          if (fetched.exitCode !== 0) {
-            return {
-              ok: false,
-              reason: 'the live target base could not be fetched before the merge; merge refused',
-            }
-          }
-          const localBranch = await deps.git.run(
-            'git',
-            ['rev-parse', `refs/heads/${livePr.headRefName}`],
-            { cwd: root, ...(signal === undefined ? {} : { signal }) },
-          )
-          if (localBranch.exitCode !== 0 || localBranch.stdout.trim() !== livePr.headRefOid) {
-            return {
-              ok: false,
-              reason:
-                'the local implementation branch does not match the live pull-request head; fetch and recheck before merging',
-            }
-          }
-          const remoteBase = await deps.git.run(
-            'git',
-            ['rev-parse', `refs/remotes/origin/${livePr.baseRefName}`],
-            { cwd: root, ...(signal === undefined ? {} : { signal }) },
-          )
-          if (remoteBase.exitCode !== 0 || remoteBase.stdout.trim() !== livePr.baseRefOid) {
-            return {
-              ok: false,
-              reason:
-                'the live target base moved after the pull-request read; recheck the live pair and retry',
-            }
-          }
-          const changeWorkspace = await resolveChangeWorkspace({
-            root,
-            change,
-            git: deps.git,
-            ...(signal === undefined ? {} : { signal }),
-          })
-          const authorized = await gate.authorize({
-            workspace: changeWorkspace,
-            change,
-            branch: livePr.headRefName,
-            base: `origin/${livePr.baseRefName}`,
-          })
-          if (!authorized.ok) return { ok: false, reason: authorized.reason }
-        }
-        // Re-read every authorization source immediately before the merge:
-        // fetch, local refs, and the merge-gate call all took time, and a
-        // dismissed H1 review, new remark, moved head, or edited description
-        // after the first read authorizes nothing.
-        await refreshToken()
-        const fresh = await readLive(deps, root, repository, token, number, now(), signal)
-        if (
-          fresh.decision.action !== 'merge' ||
-          fresh.decision.kind !== mergeKind ||
-          fresh.entry.pullRequest.headRefOid !== pullRequest.headRefOid ||
-          fresh.entry.pullRequest.headRefName !== pullRequest.headRefName
-        ) {
-          return {
-            ok: false,
-            reason: `the merge authorization changed before merge (${fresh.decision.action}: ${fresh.decision.reasons.join('; ')}); merge refused`,
-          }
-        }
-        if (mergeKind === 'implementation' && mergeChange !== undefined && archiveRecord !== undefined) {
-          const freshArchive = fresh.entry.monitor?.archive
-          if (
-            freshArchive === undefined ||
-            freshArchive.h1 !== archiveRecord.h1 ||
-            freshArchive.h2 !== archiveRecord.h2 ||
-            freshArchive.branchHead !== undefined ||
-            freshArchive.h2 !== fresh.entry.pullRequest.headRefOid
-          ) {
-            return {
-              ok: false,
-              reason: 'the archive relationship changed before merge; merge refused',
-            }
-          }
-          if (freshArchive.h2 !== freshArchive.h1) {
-            const freshProof = await verifyArchiveSuccessor({
-              deps,
-              root,
-              change: mergeChange,
-              h1: freshArchive.h1,
-              h2: freshArchive.h2,
-              ...(signal === undefined ? {} : { signal }),
-              verifyDiff: true,
-            })
-            if (!freshProof.ok) {
-              return {
-                ok: false,
-                reason: `the live archive proof no longer verifies before merge: ${freshProof.reason}; merge refused`,
-              }
-            }
-          }
-        }
-        if (
-          (mergeKind === 'proposal' || mergeKind === 'implementation') &&
-          !sameIssueSet(coveredIssuesOf(fresh.entry.pullRequest.body), mergeCovered)
-        ) {
-          return {
-            ok: false,
-            reason:
-              'the pull-request description changed the covered issue set before merge; merge refused and issue transitions stay pending',
-          }
-        }
-        const lostBeforeMerge = await lostLease()
-        if (lostBeforeMerge !== undefined) return lostBeforeMerge
-        const merged = await deps.gh.run(
-          'gh',
-          ['pr', 'merge', String(number), '--merge', '--match-head-commit', pullRequest.headRefOid],
-          {
-            cwd: root,
-            env: appTokenEnv(token),
-            ...(signal === undefined ? {} : { signal }),
-          },
-        )
-        if (merged.exitCode !== 0) {
-          const detail = `${merged.stdout} ${merged.stderr}`.trim()
-          if (
-            /required approving review|review is required|dismissed|protected branch|required status check|merging is blocked|branch protection|not mergeable/iu.test(
-              detail,
-            )
-          ) {
-            return {
-              ok: false,
-              reason: `incompatible repository protection for pull request #${String(number)} (${firstLine(detail)}); the approved H1 cannot authorize the archive-only H2 and the automation did not bypass it`,
-            }
-          }
-          fail(`pull request #${String(number)} could not be merged: ${firstLine(merged.stderr)}`)
-        }
-        const viewed = await deps.gh.run(
-          'gh',
-          [
-            'pr',
-            'view',
-            String(number),
-            '--json',
-            'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,baseRepository',
-          ],
-          {
-            cwd: root,
-            env: appTokenEnv(token),
-            ...(signal === undefined ? {} : { signal }),
-          },
-        )
-        const confirmedMerge =
-          viewed.exitCode === 0 ? parseJson(viewed.stdout, 'gh pr view') : undefined
-        const confirmedAuthor =
-          isRecord(confirmedMerge) && isRecord(confirmedMerge.author)
-            ? githubAccountOf(
-                confirmedMerge.author,
-                typeof confirmedMerge.author.login === 'string'
-                  ? confirmedMerge.author.login
-                  : '',
-              )
-            : undefined
-        const mergeCommit = isRecord(confirmedMerge) && isRecord(confirmedMerge.mergeCommit)
-          ? confirmedMerge.mergeCommit
-          : undefined
-        const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : ''
-        const confirmedBody =
-          isRecord(confirmedMerge) && typeof confirmedMerge.body === 'string'
-            ? confirmedMerge.body
-            : undefined
-        const confirmedAt =
-          isRecord(confirmedMerge) && typeof confirmedMerge.mergedAt === 'string'
-            ? confirmedMerge.mergedAt
-            : ''
-        const identityExpected = {
-          login: live.identity.appLogin,
-          ...(live.identity.appAccountId === undefined
-            ? {}
-            : { id: live.identity.appAccountId }),
-        }
-        const repoNameOfConfirmed = (value: unknown): string | undefined =>
-          isRecord(value) && typeof value.nameWithOwner === 'string'
-            ? value.nameWithOwner
-            : typeof value === 'string'
-              ? value
-              : undefined
-        const headRepoValue = isRecord(confirmedMerge)
-          ? repoNameOfConfirmed(confirmedMerge.headRepository)
-          : undefined
-        const baseRepoValue = isRecord(confirmedMerge)
-          ? repoNameOfConfirmed(confirmedMerge.baseRepository)
-          : undefined
-        const confirmedOk =
-          isRecord(confirmedMerge) &&
-          confirmedMerge.state === 'MERGED' &&
-          parseTime(confirmedAt) > 0 &&
-          confirmedMerge.headRefName === pullRequest.headRefName &&
-          confirmedMerge.baseRefName === 'main' &&
-          confirmedMerge.headRefOid === pullRequest.headRefOid &&
-          COMMIT.test(mergeSha) &&
-          confirmedAuthor !== undefined &&
-          isAppAccount(confirmedAuthor, identityExpected, {
-            isBot: confirmedAuthor.is_bot === true || confirmedAuthor.type === 'Bot',
-          }) &&
-          (live.identity.appAccountId === undefined ||
-            (confirmedAuthor.id !== undefined &&
-              String(confirmedAuthor.id) === String(live.identity.appAccountId))) &&
-          typeof headRepoValue === 'string' &&
-          headRepoValue.toLowerCase() === repository.toLowerCase() &&
-          typeof baseRepoValue === 'string' &&
-          baseRepoValue.toLowerCase() === repository.toLowerCase() &&
-          confirmedBody !== undefined &&
-          (mergeKind === 'dependency' ||
-            sameIssueSet(coveredIssuesOf(confirmedBody), mergeCovered))
-        if (!confirmedOk) {
-          return {
-            ok: false,
-            reason: `the merge of pull request #${String(number)} is not confirmed with the expected head, repository identity, merged SHA, and saved issue set; issue transitions stay pending`,
-          }
-        }
-        const existingCompleted =
-          (records as ExtendedMonitorRecord | undefined)?.completedIssueTransitions ?? []
-        const mergedRecordBase = extendedMonitorRecord(records, {
-          mergedAt: confirmedAt,
-          mergeConfirmedAt: confirmedAt,
-          mergeSha,
-          coveredIssues: mergeCovered,
-          ...(mergeChange === undefined ? {} : { change: mergeChange }),
-          kind: mergeKind,
-          completedIssueTransitions: [...existingCompleted],
-        } as Partial<ExtendedMonitorRecord>)
-        if (mergeKind === 'proposal' && mergeChange !== undefined) {
-          const targetProof = await verifyAcceptedPlanOnTarget({
-            deps,
-            root,
-            token,
-            change: mergeChange,
-            mergeSha,
-            ...(signal === undefined ? {} : { signal }),
-          })
-          if (!targetProof.ok) {
-            await writeMonitorRecord(root, number, mergedRecordBase)
-            return {
-              ok: false,
-              merged: number,
-              reason: `the merged proposal plan of "${mergeChange}" is not confirmed on the fetched target (${targetProof.reason}); readiness labels stay pending`,
-            }
-          }
-        }
-        await writeMonitorRecord(root, number, mergedRecordBase)
-        const covered = mergeCovered
-        const transitions: Array<Record<string, unknown>> = []
-        const completed = [...existingCompleted]
-        for (const issue of covered) {
-          if (completed.includes(issue)) {
-            transitions.push({ issue, action: 'already-completed' })
-            continue
-          }
-          try {
-            await refreshToken()
-            const transition =
-              mergeKind === 'proposal'
-                ? await transitionIssueLabels({
-                    root,
-                    issue,
-                    add: [config.labels.applyReady],
-                    remove: [],
-                    token,
-                    gh: deps.gh,
-                    ...(signal === undefined ? {} : { signal }),
-                  })
-                : await transitionIssueLabels({
-                    root,
-                    issue,
-                    add: [config.labels.applyDone],
-                    remove: [
-                      config.labels.apply,
-                      config.labels.applyReady,
-                      config.labels.changeApplying,
-                    ],
-                    token,
-                    gh: deps.gh,
-                    ...(signal === undefined ? {} : { signal }),
-                  })
-            transitions.push({ issue, action: transition.action })
-            completed.push(issue)
-            await writeMonitorRecord(
-              root,
-              number,
-              extendedMonitorRecord(records, {
-                mergedAt: confirmedAt,
-                mergeConfirmedAt: confirmedAt,
-                mergeSha,
-                coveredIssues: mergeCovered,
-                ...(mergeChange === undefined ? {} : { change: mergeChange }),
-                kind: mergeKind,
-                completedIssueTransitions: [...completed],
-              } as Partial<ExtendedMonitorRecord>),
-            )
-          } catch (error) {
-            transitions.push({
-              issue,
-              error: error instanceof Error ? error.message : String(error),
-            })
-          }
-        }
-        return { ok: true, merged: number, transitions, completedIssueTransitions: completed }
-      }
-      if (action === 'review') {
-        if (live.decision.action !== 'review') return refusal('started')
-        const change = live.decision.change
-        if (change === undefined || live.decision.kind !== 'implementation') {
-          return { ok: false, reason: 'only an implementation head starts an integration review' }
-        }
-        return {
-          ok: true,
-          change,
-          branch: implementationBranch(change),
-          reviewStart: { definition: 'integration-review', change },
-          command: `workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
-          next: 'after the review settles, scan again; the archive stays blocked until its current PASS',
-        }
-      }
-      if (action === 'update') {
-        if (live.decision.action !== 'update') return refusal('updated')
-        const change = live.decision.change
-        if (change === undefined) {
-          return { ok: false, reason: 'the update does not identify one change' }
-        }
-        const dependency = live.decision.kind === 'dependency'
-        const gate = deps.mergeGate?.()
-        if (!dependency && gate === undefined) {
-          return {
-            ok: false,
-            reason: 'the workflows merge gate service is unavailable; no base update was attempted',
-          }
-        }
-        const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
-        const lock = await readCheckoutLock(root)
-        if (
-          runId === '' ||
-          lock === undefined ||
-          lock.runId !== runId ||
-          lock.job !== 'monitor' ||
-          lock.expiresAt <= now()
-        ) {
-          return {
-            ok: false,
-            reason:
-              'acquire the checkout lock with backlog_lock for this run before updating the branch; no live lock was found',
-          }
-        }
-        const ownership = await verifyCheckoutLock({
-          root,
-          runId,
-          job: 'monitor',
-          attempt: lock.attempt,
-          git: deps.git,
-          now,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!ownership.owned) {
-          return {
-            ok: false,
-            reason: `the monitor checkout lock was lost before the branch update (${ownership.reason}); reconcile the checkout and publication state`,
-          }
-        }
-        const branch = pullRequest.headRefName
-        const workspace = dependency
-          ? root
-          : await resolveChangeWorkspace({
-              root,
-              change,
-              git: deps.git,
-              ...(signal === undefined ? {} : { signal }),
-            })
-        const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace })
-        if (switched.exitCode !== 0) {
-          fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
-        }
-        // A conflict is resolved against the live base, never the remote reading
-        // of an earlier scan.
-        const fetched = await deps.git.run(
-          'git',
-          [
-            'fetch',
-            '--quiet',
-            'origin',
-            `${pullRequest.baseRefName}:refs/remotes/origin/${pullRequest.baseRefName}`,
-          ],
-          { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
-        )
-        if (fetched.exitCode !== 0) {
-          fail(`the base branch could not be fetched: ${firstLine(fetched.stderr)}`)
-        }
-        const before = (
-          await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: workspace })
-        ).stdout.trim()
-        const beforeUpdateOwnership = await verifyCheckoutLock({
-          root,
-          checkout: workspace,
-          runId,
-          job: 'monitor',
-          attempt: lock.attempt,
-          git: deps.git,
-          expectedBranch: branch,
-          ...(COMMIT.test(before) ? { expectedRevision: before } : {}),
-          now,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!beforeUpdateOwnership.owned) {
-          return {
-            ok: false,
-            reason: `the monitor checkout lock was lost before updating the branch (${beforeUpdateOwnership.reason}); reconcile the checkout and publication state`,
-          }
-        }
-        let head: string
-        let noOp: boolean
-        if (dependency) {
-          const merged = await deps.git.run(
-            'git',
-            ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`],
-            { cwd: workspace, ...(signal === undefined ? {} : { signal }) },
-          )
-          if (merged.exitCode !== 0) {
-            await deps.git.run('git', ['merge', '--abort'], { cwd: workspace })
-            let escalated = false
-            if (records?.escalatedAt === undefined) {
-              await refreshToken()
-              const response = await deps.api.request<{ id?: unknown }>({
-                method: 'POST',
-                path: `/repos/${repository}/issues/${String(number)}/comments`,
-                token,
-                body: {
-                  body: `The automation escalated pull request #${String(number)} once: the dependency branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
-                },
-                ...(signal === undefined ? {} : { signal }),
-              })
-              if (response.status === 201 || response.status === 200) {
-                await writeMonitorRecord(root, number, {
-                  ...records,
-                  escalatedAt: new Date(now()).toISOString(),
-                })
-                escalated = true
-              }
-            }
-            return {
-              ok: false,
-              conflict: true,
-              ...(escalated ? { escalated: true } : {}),
-              reason:
-                'the dependency base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed',
-            }
-          }
-          head = (
-            await deps.git.run('git', ['rev-parse', 'HEAD'], {
-              cwd: workspace,
-              ...(signal === undefined ? {} : { signal }),
-            })
-          ).stdout.trim()
-          noOp = !COMMIT.test(head) || head === before
-        } else {
-          const updated = await gate!.baseUpdate({
-            workspace,
-            change,
-            branch,
-            base: `origin/${pullRequest.baseRefName}`,
-            ...(signal === undefined ? {} : { signal }),
-          })
-          if (!updated.ok) {
-            return {
-              ok: false,
-              ...(updated.conflict === undefined
-                ? {}
-                : { conflict: true, obligation: updated.conflict }),
-              reason:
-                updated.conflict === undefined
-                  ? updated.reason
-                  : `${updated.reason}; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed`,
-            }
-          }
-          head = updated.head
-          noOp = !COMMIT.test(head) || updated.transition === 'no-op' || head === before
-        }
-        const remark = latestRemark(live.entry, {
-          ownerLogin: live.identity.ownerLogin,
-          appLogin: live.identity.appLogin,
-        })
-        if (noOp) {
-          // A base merge can be a no-op. The remark content is then the whole
-          // handoff: the agent applies it on this branch, commits, and pushes.
           return {
             ok: true,
-            head: COMMIT.test(head) ? head : before,
-            unchanged: true,
+            head,
             remarks: live.decision.remarks ?? [],
             ...(remark === undefined
               ? {}
@@ -3664,146 +3934,63 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                     at: new Date(remark.at).toISOString(),
                     ...(remark.body === undefined ? {} : { body: remark.body }),
                   },
-                  instruction: dependency
-                    ? 'the base is current; apply the remark on this branch, run the dependency checks (pnpm gen, pnpm check, pnpm gen:check, pnpm validate:repo, pnpm validate:composition, pnpm validate:installer), commit, and push normally without force'
-                    : 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
                 }),
-            ...(remark === undefined
-              ? {}
-              : {
-                  revalidate: dependency
-                    ? {
-                        checks: [
-                          'pnpm gen',
-                          'pnpm check',
-                          'pnpm gen:check',
-                          'pnpm validate:repo',
-                          'pnpm validate:composition',
-                          'pnpm validate:installer',
-                        ],
-                      }
-                    : { change, definition: 'integration-review' },
-                }),
+            revalidate: dependency
+              ? {
+                  checks: [
+                    'pnpm gen',
+                    'pnpm check',
+                    'pnpm gen:check',
+                    'pnpm validate:repo',
+                    'pnpm validate:composition',
+                    'pnpm validate:installer',
+                  ],
+                }
+              : { change, definition: 'integration-review' },
           }
         }
-        await refreshToken()
-        const beforePushOwnership = await verifyCheckoutLock({
-          root,
-          checkout: workspace,
-          runId,
-          job: 'monitor',
-          attempt: lock.attempt,
-          git: deps.git,
-          expectedBranch: branch,
-          expectedRevision: head,
-          now,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!beforePushOwnership.owned) {
-          return {
-            ok: false,
-            head,
-            reason: `the monitor checkout lock was lost before publication (${beforePushOwnership.reason}); the prepared branch was not pushed and awaits reconciliation`,
+        if (action === 'unarchive' || action === 'archive' || action === 'commit-archive') {
+          if (live.decision.kind === 'unknown' || live.decision.change === undefined) {
+            return { ok: false, reason: 'an unknown automation branch prefix never archives' }
           }
+          if (live.decision.action !== (action === 'unarchive' ? 'unarchive' : 'archive')) {
+            return refusal('archived')
+          }
+          const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
+          if (runId === '') {
+            return {
+              ok: false,
+              reason: 'acquire the checkout lock and pass its runId before the archive work',
+            }
+          }
+          const io = {
+            root,
+            change: live.decision.change,
+            pullRequest: number,
+            git: deps.git,
+            gh: deps.gh,
+            receipts: requireReceipts(deps),
+            ...(deps.mergeGate?.() === undefined ? {} : { mergeGate: deps.mergeGate?.() }),
+            runId,
+            job: 'monitor',
+            token,
+            now: now(),
+            clock: now,
+            ...(signal === undefined ? {} : { signal }),
+          }
+          const lostBeforeArchive = await lostLease()
+          if (lostBeforeArchive !== undefined) return lostBeforeArchive
+          if (action === 'unarchive') return unarchiveChange(io)
+          const h1 = typeof args.h1 === 'string' ? args.h1 : ''
+          if (action === 'commit-archive') return commitArchive({ ...io, h1 })
+          if (!COMMIT.test(h1)) {
+            return { ok: false, reason: 'archive needs the owner-approved h1 commit' }
+          }
+          return prepareArchive(io)
         }
-        const lostBeforePush = await lostLease()
-        if (lostBeforePush !== undefined) {
-          return { ...lostBeforePush, head, reason: `${lostBeforePush.reason}; the prepared branch was not pushed` }
-        }
-        const pushed = await deps.git.run(
-          'git',
-          [
-            'push',
-            await appPushUrl({ root, git: deps.git, ...(signal === undefined ? {} : { signal }) }),
-            `refs/heads/${branch}:refs/heads/${branch}`,
-          ],
-          { cwd: workspace, env: pushEnvironment(token) },
+        throw new Error(
+          'backlog monitor: action must be scan, present, approve, review, archive, commit-archive, merge, update, unarchive, or escalate',
         )
-        if (pushed.exitCode !== 0) {
-          return {
-            ok: false,
-            reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
-          }
-        }
-        // The archive commit stays the recorded H2: the new head awaiting the
-        // owner's approval is kept beside it, so a later unarchive reverses only
-        // the archive commit's own spec sync and not the base merge's changes.
-        await writeMonitorRecord(root, number, {
-          ...records,
-          ...(records?.archive === undefined
-            ? {}
-            : { archive: { ...records.archive, branchHead: head } }),
-        })
-        return {
-          ok: true,
-          head,
-          remarks: live.decision.remarks ?? [],
-          ...(remark === undefined
-            ? {}
-            : {
-                fixRequired: true,
-                remark: {
-                  kind: remark.kind,
-                  at: new Date(remark.at).toISOString(),
-                  ...(remark.body === undefined ? {} : { body: remark.body }),
-                },
-              }),
-          revalidate: dependency
-            ? {
-                checks: [
-                  'pnpm gen',
-                  'pnpm check',
-                  'pnpm gen:check',
-                  'pnpm validate:repo',
-                  'pnpm validate:composition',
-                  'pnpm validate:installer',
-                ],
-              }
-            : { change, definition: 'integration-review' },
-        }
-      }
-      if (action === 'unarchive' || action === 'archive' || action === 'commit-archive') {
-        if (live.decision.kind === 'unknown' || live.decision.change === undefined) {
-          return { ok: false, reason: 'an unknown automation branch prefix never archives' }
-        }
-        if (live.decision.action !== (action === 'unarchive' ? 'unarchive' : 'archive')) {
-          return refusal('archived')
-        }
-        const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
-        if (runId === '') {
-          return {
-            ok: false,
-            reason: 'acquire the checkout lock and pass its runId before the archive work',
-          }
-        }
-        const io = {
-          root,
-          change: live.decision.change,
-          pullRequest: number,
-          git: deps.git,
-          gh: deps.gh,
-          receipts: requireReceipts(deps),
-          ...(deps.mergeGate?.() === undefined ? {} : { mergeGate: deps.mergeGate?.() }),
-          runId,
-          job: 'monitor',
-          token,
-          now: now(),
-          clock: now,
-          ...(signal === undefined ? {} : { signal }),
-        }
-        const lostBeforeArchive = await lostLease()
-        if (lostBeforeArchive !== undefined) return lostBeforeArchive
-        if (action === 'unarchive') return unarchiveChange(io)
-        const h1 = typeof args.h1 === 'string' ? args.h1 : ''
-        if (action === 'commit-archive') return commitArchive({ ...io, h1 })
-        if (!COMMIT.test(h1)) {
-          return { ok: false, reason: 'archive needs the owner-approved h1 commit' }
-        }
-        return prepareArchive(io)
-      }
-      throw new Error(
-        'backlog monitor: action must be scan, present, approve, review, archive, commit-archive, merge, update, unarchive, or escalate',
-      )
       } finally {
         await releaseLease(root, 'monitor', leaseRunId, lease.lease.attempt, now)
       }

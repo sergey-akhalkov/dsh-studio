@@ -1,8 +1,8 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
-import { type GithubApi } from './github.js';
-import { type AutomationReceiptApi, type MergeGateApi, type OwnerReview, ownerApprovalOnHead, type ReviewStatusApi } from './implementation.js';
+import { type GithubAccount, type GithubApi } from './github.js';
+import { type AutomationReceiptApi, type MergeGateApi, type OwnerReview, type ReviewStatusApi } from './implementation.js';
 import { type IssueSessionApi } from './issue-delivery.js';
 import type { ScheduleApi } from './schedule.js';
 import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from './state.js';
@@ -18,6 +18,7 @@ import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from
 /** One pull-request review as the GitHub API reports it. */
 export interface MonitorReview extends OwnerReview {
     readonly body?: string;
+    readonly account?: GithubAccount;
 }
 /** One pull-request check as the GitHub API reports it. */
 export interface MonitorCheck {
@@ -40,6 +41,7 @@ export interface MonitorComment {
     readonly kind?: 'issue' | 'review';
     readonly threadId?: number;
     readonly inReplyTo?: number;
+    readonly account?: GithubAccount;
 }
 /** One open automation pull request and the state the monitor read for it. */
 export interface MonitorEntry {
@@ -52,6 +54,12 @@ export interface MonitorEntry {
         readonly author: string;
         /** The owner of the head repository: a fork is not the target repository. */
         readonly headRepositoryOwner: string;
+        /** The full head repository name and its account, when GitHub reported them. */
+        readonly headRepository?: string;
+        /** The full target repository name. */
+        readonly baseRepository?: string;
+        /** The complete author account, carrying its stable id when GitHub reported it. */
+        readonly authorAccount?: GithubAccount;
         readonly mergeable?: string | null;
         /** The live pull-request body, used to find the covered issue backlinks. */
         readonly body?: string;
@@ -99,6 +107,7 @@ export interface MonitorSnapshot {
     readonly identity: {
         readonly ownerLogin: string;
         readonly appLogin: string;
+        readonly appAccountId?: number | string;
     };
     /** The target repository (`owner/repo`); a pull request from another is never automated. */
     readonly repository: string;
@@ -113,14 +122,34 @@ export declare function pullRequestKind(headRefName: string): {
     readonly kind: 'proposal' | 'implementation' | 'dependency';
     readonly change: string;
 } | undefined;
-/** The latest APPROVED owner review on the presented head after the presentation. */
-export declare const acceptedMonitorApproval: typeof ownerApprovalOnHead;
+interface ApprovalSelectionInput {
+    readonly reviews: readonly (OwnerReview & {
+        readonly account?: GithubAccount;
+    })[];
+    readonly presentation: PresentationRecord | undefined;
+    readonly ownerLogin: string;
+    readonly appLogin: string;
+    readonly appAccountId?: number | string;
+    readonly stored?: ApprovalRecord;
+}
+/**
+ * The standing owner APPROVED review on the presented head. A saved review id
+ * is matched against live history: a dismissed or missing saved review never
+ * falls back to an older approval, and only a fresh review strictly later than
+ * the revocation can authorize again. The submission time must be strictly
+ * later than the presentation, and a changes-requested review supersedes it.
+ */
+export declare function acceptedMonitorApproval(input: ApprovalSelectionInput): (OwnerReview & {
+    readonly body?: string;
+    readonly account?: GithubAccount;
+}) | undefined;
 /** The ignored-review lines for one entry: app, foreign, stale-head, pre-presentation. */
 export declare function ignoredReviewLines(input: {
     readonly reviews: readonly MonitorReview[];
     readonly presentation: PresentationRecord | undefined;
     readonly ownerLogin: string;
     readonly appLogin: string;
+    readonly appAccountId?: number | string;
 }): string[];
 /** Whether every expected check is green; an absent set is still waiting for its CI, never green. */
 export declare function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean;
@@ -151,12 +180,20 @@ export declare function outstandingRemarks(entry: MonitorEntry, identity: Monito
 /** The hidden marker an app reply carries to confirm one remark revision. */
 export declare function replyMarker(remark: Pick<MonitorRemark, 'id' | 'revision'>): string;
 /** Confirm that an app-authored reply exists for one owner remark. */
-export declare function remarkReplyConfirmed(entry: MonitorEntry, remark: MonitorRemark, appLogin: string): boolean;
+export declare function remarkReplyConfirmed(entry: MonitorEntry, remark: MonitorRemark, appLogin: string, appAccountId?: number | string): boolean;
+export interface LegacyH1Evidence {
+    readonly review: MonitorReview;
+    readonly presentedAt: string;
+    readonly commentId: number;
+}
 /**
- * The original live H1 approval that permits converting a legacy H2 approval
- * wait. H1 must have been approved by the owner before the archive commit, and
- * no later changes-requested review or dismissal may supersede it.
+ * The original live H1 approval and its own presentation evidence that permit
+ * converting a legacy H2 approval wait. The H1 presentation comment on GitHub
+ * supplies the presentation moment and comment id; no H2 presentation evidence
+ * is ever rewritten into an H1 presentation.
  */
+export declare function legacyH1Evidence(entry: MonitorEntry, identity: MonitorSnapshot['identity']): LegacyH1Evidence | undefined;
+/** The original live H1 approval that permits converting a legacy H2 approval wait. */
 export declare function legacyH1Approval(entry: MonitorEntry, identity: MonitorSnapshot['identity']): OwnerReview | undefined;
 /** Plan the monitor decisions; pure over the read snapshot, so it can be tested. */
 export declare function planMonitor(input: MonitorSnapshot): MonitorDecision[];
@@ -174,9 +211,12 @@ export interface MonitorToolDeps {
     readonly sessions?: () => IssueSessionApi | undefined;
     readonly schedule?: () => ScheduleApi | undefined;
 }
+/** The one-line refusal for a configured tracker without an adapter. */
+export declare function trackerBoundaryError(config: Pick<BacklogConfig, 'tracker'>): string | undefined;
 /**
  * The monitor tool: scan, present, approve, archive, merge, update, unarchive,
  * and escalate. Every GitHub read and write uses the app installation token;
  * the review facts come from the reads, never from the model arguments.
  */
 export declare function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition;
+export {};

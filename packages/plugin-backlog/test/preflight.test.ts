@@ -217,6 +217,7 @@ describe('backlog preflight', () => {
       repository: 'owner/name',
       ownerLogin: 'owner',
       appLogin: 'dsh-agent[bot]',
+      appAccountId: 777,
     })
     const names = calls.map((call) => `${call.command} ${call.args.join(' ')}`)
     expect(names).toEqual([
@@ -230,10 +231,12 @@ describe('backlog preflight', () => {
     expect(requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       'POST /app/installations/67890/access_tokens',
       'GET /app',
+      'GET /users/dsh-agent%5Bbot%5D',
       'GET /installation/repositories?per_page=100&page=1',
     ])
     expect(requests[0]?.token).not.toBe(APP_TOKEN)
-    expect(requests[2]?.token).toBe(APP_TOKEN)
+    expect(requests[1]?.token).toBe(requests[2]?.token)
+    expect(requests[3]?.token).toBe(APP_TOKEN)
     expect(
       calls.every((call) => !/create|comment|edit|reopen|delete|push/u.test(call.args.join(' '))),
     ).toBe(true)

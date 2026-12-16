@@ -94,7 +94,11 @@ export async function mintInstallationToken(input) {
 export async function appLoginOf(input) {
     return (await appAccountOf(input)).login;
 }
-/** Resolve the installed app's login and stable account id from the authenticated app record. */
+/**
+ * Resolve the installed app bot's login and stable user account id. The app
+ * record's id identifies the GitHub App, not its bot user; the actor that
+ * authors REST/CLI records is `GET /users/<slug>[bot]`.
+ */
 export async function appAccountOf(input) {
     const jwt = appJwt(input.appId, input.privateKey, input.now ?? Date.now());
     const response = await input.api.request({
@@ -106,11 +110,25 @@ export async function appAccountOf(input) {
     if (response.status !== 200 || typeof response.data.slug !== 'string') {
         throw new Error(`backlog: the GitHub App identity was refused (HTTP ${String(response.status)}); check the app id and private key secret`);
     }
-    const id = response.data.id;
+    const slug = response.data.slug;
+    const login = `${slug}[bot]`;
+    const bot = await input.api.request({
+        method: 'GET',
+        path: `/users/${encodeURIComponent(login)}`,
+        token: jwt,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (bot.status !== 200) {
+        throw new Error(`backlog: the GitHub App bot account "${login}" was refused (HTTP ${String(bot.status)}); the app identity could not be verified`);
+    }
+    const id = bot.data.id;
     const numericId = typeof id === 'number' || (typeof id === 'string' && id.trim() !== '') ? id : undefined;
+    if (numericId === undefined) {
+        throw new Error(`backlog: the GitHub App bot account "${login}" reported no stable account id; the app identity could not be verified`);
+    }
     return {
-        login: `${response.data.slug}[bot]`,
-        ...(numericId === undefined ? {} : { id: numericId }),
+        login,
+        id: numericId,
     };
 }
 /**

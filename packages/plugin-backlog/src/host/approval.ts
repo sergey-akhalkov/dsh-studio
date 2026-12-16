@@ -36,35 +36,33 @@ export function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undef
   }
   const presentedAt = Date.parse(input.presentation.presentedAt)
   if (Number.isNaN(presentedAt)) return undefined
-  let accepted: GithubReview | undefined
-  for (const review of input.reviews) {
-    if (review.state !== 'APPROVED') continue
-    if (
-      isAppAccount(review.user, {
-        login: input.appLogin,
-        ...(input.appId === undefined ? {} : { id: input.appId }),
-      })
-    ) {
-      continue
-    }
-    if (review.user.login !== input.ownerLogin) continue
-    if (review.commit_id !== input.presentation.headSha) continue
-    if (input.processedReviewIds?.has(review.id) === true) continue
-    const submittedAt = Date.parse(review.submitted_at)
-    if (Number.isNaN(submittedAt) || submittedAt <= presentedAt) continue
-    // Recency comes from the submission time: a string review id has no order.
-    if (accepted === undefined || submittedAt > Date.parse(accepted.submitted_at)) {
-      accepted = review
-    }
-  }
-  if (accepted === undefined) return undefined
-  const superseded = input.reviews.some(
+  const authStates = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'])
+  const ownerReviews = input.reviews.filter(
     (review) =>
       review.user.login === input.ownerLogin &&
-      review.state === 'CHANGES_REQUESTED' &&
-      Date.parse(review.submitted_at) >= Date.parse(accepted.submitted_at),
+      !isAppAccount(review.user, {
+        login: input.appLogin,
+        ...(input.appId === undefined ? {} : { id: input.appId }),
+      }),
   )
-  return superseded ? undefined : accepted
+  const onHead = ownerReviews
+    .map((review, index) => ({ review, index, at: Date.parse(review.submitted_at) }))
+    .filter(
+      ({ review, at }) =>
+        Number.isFinite(at) &&
+        at > presentedAt &&
+        review.commit_id === input.presentation.headSha &&
+        authStates.has(review.state),
+    )
+    .sort((left, right) => left.at - right.at || left.index - right.index)
+  const latest = onHead[onHead.length - 1]
+  if (latest === undefined || latest.review.state !== 'APPROVED') return undefined
+  if (input.processedReviewIds?.has(latest.review.id) === true) return undefined
+  const superseded = ownerReviews.some(
+    (review) =>
+      review.state === 'CHANGES_REQUESTED' && Date.parse(review.submitted_at) >= latest.at,
+  )
+  return superseded ? undefined : latest.review
 }
 
 /** Whether a review or comment was authored by the automation app itself. */
