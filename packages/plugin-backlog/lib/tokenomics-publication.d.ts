@@ -98,6 +98,11 @@ export interface TokenomicsPerformanceFinding {
     readonly coverage?: 'full' | 'partial';
     readonly association?: 'certain' | 'uncertain';
     readonly issue?: number;
+    readonly remainder?: {
+        readonly mechanism: string;
+        readonly acceptance: readonly string[];
+        readonly verified: boolean;
+    };
 }
 export interface TokenomicsExistingWork {
     readonly issues?: readonly TokenomicsExistingIssue[];

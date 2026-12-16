@@ -796,3 +796,113 @@ describe('separate research accounting at its own cutoff', () => {
     expect(result.cost).not.toEqual(researchResult.cost)
   })
 })
+
+describe('cost per verified result basis completeness', () => {
+  it('falls back to resource mode when only part of the route table is priced', async () => {
+    const evidence = syntheticEvidence({
+      episodes: [1, 2, 3].map((index) =>
+        episode(`episode-${String(index)}`, {
+          start: T - index * MINUTE - 3 * MINUTE,
+          end: T - index * MINUTE - 2 * MINUTE,
+        }),
+      ),
+      routes: [
+        route('synthetic-provider', 'synthetic-model', totals()),
+        route('unpriced-provider', 'unpriced-model', totals()),
+      ],
+      usage: {
+        attributed: totals({
+          inputTokens: 200,
+          cacheReadTokens: 40,
+          cacheWriteTokens: 20,
+          outputTokens: 60,
+          totalTokens: 320,
+        }),
+        own: totals({
+          inputTokens: 200,
+          cacheReadTokens: 40,
+          cacheWriteTokens: 20,
+          outputTokens: 60,
+          totalTokens: 320,
+        }),
+        children: totals({
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          messages: 0,
+          messagesWithUsage: 0,
+          completeMessages: 0,
+        }),
+        outsideEpisodes: totals({
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          messages: 0,
+          messagesWithUsage: 0,
+          completeMessages: 0,
+        }),
+        unlinked: totals({
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          messages: 0,
+          messagesWithUsage: 0,
+          completeMessages: 0,
+        }),
+        attempts: syntheticEvidence().usage.attempts,
+      },
+    })
+    const { deps } = baseDeps({
+      loadTariffs: async () => ({
+        ok: true,
+        present: true,
+        entries: SYNTHETIC_TARIFFS,
+        diagnostics: [],
+      }),
+      source: { collectProjectUsageEvidence: async () => ({ ok: true, evidence }) },
+    })
+    const result = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const effectiveness = result.effectiveness as Record<string, unknown>
+    expect(effectiveness).toMatchObject({
+      known: true,
+      mode: 'resource',
+      unit: 'tokens',
+      verifiedResults: 3,
+    })
+    // Attributed tokens across both routes (160 each), not a partial monetary subtotal.
+    expect(effectiveness.value).toBe((160 * 2) / 3)
+  })
+
+  it('keeps effectiveness unknown when component coverage or attribution is incomplete', async () => {
+    const evidence = syntheticEvidence({
+      episodes: [1, 2, 3].map((index) =>
+        episode(`episode-${String(index)}`, {
+          start: T - index * MINUTE - 3 * MINUTE,
+          end: T - index * MINUTE - 2 * MINUTE,
+        }),
+      ),
+      coverage: { componentCoverage: 0.5 },
+    })
+    const { deps } = baseDeps({
+      loadTariffs: async () => ({ ok: true, present: true, entries: [], diagnostics: [] }),
+      source: { collectProjectUsageEvidence: async () => ({ ok: true, evidence }) },
+    })
+    const result = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.effectiveness).toMatchObject({
+      known: false,
+      mode: 'unknown',
+      verifiedResults: 3,
+    })
+    expect((result.effectiveness as Record<string, unknown>).reason).toMatch(/coverage/iu)
+  })
+})

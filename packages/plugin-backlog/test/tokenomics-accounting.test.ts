@@ -505,3 +505,52 @@ describe('CostPerVerifiedResult and cohort effectiveness', () => {
     expect(improved).toMatchObject({ improved: false })
   })
 })
+
+describe('verified result evidence requirement', () => {
+  it('does not count a verified flag without a done checkpoint carrying verification', () => {
+    const from = Date.UTC(2026, 11, 1)
+    const to = from + 7 * DAY
+    const flagged = [
+      {
+        id: 'no-checkpoint',
+        start: from + DAY,
+        completedAt: from + DAY + 1000,
+        outcome: 'completed',
+        verifiedResult: true,
+        verified: true,
+        checkpoints: [],
+      },
+      {
+        id: 'continue-only',
+        start: from + 2 * DAY,
+        completedAt: from + 2 * DAY + 1000,
+        outcome: 'completed',
+        verifiedResult: true,
+        verified: true,
+        checkpoints: [{ outcome: 'continue', verifiedCount: 2 }],
+      },
+    ]
+    const attempts = flagged.map((episode) => ({ episodeId: episode.id, cost: 5 }))
+    expect(
+      costPerVerifiedResult({
+        episodes: flagged,
+        attempts,
+        cohort: { from, to, mode: 'estimated', unit: 'SYN', minimumVerified: 1 },
+      }),
+    ).toMatchObject({ ok: false, reason: 'zero-verified-results' })
+    const real = {
+      id: 'real',
+      start: from + 3 * DAY,
+      completedAt: from + 3 * DAY + 1000,
+      outcome: 'completed',
+      checkpoints: [{ outcome: 'done', verifiedCount: 1 }],
+    }
+    expect(
+      costPerVerifiedResult({
+        episodes: [real, ...flagged],
+        attempts: [...attempts, { episodeId: 'real', cost: 5 }],
+        cohort: { from, to, mode: 'estimated', unit: 'SYN', minimumVerified: 2 },
+      }),
+    ).toMatchObject({ ok: false, reason: 'insufficient-observations' })
+  })
+})
