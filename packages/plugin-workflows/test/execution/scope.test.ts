@@ -906,6 +906,22 @@ describe('section 2 review regressions', () => {
     expect(Object.values(intake.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
   })
 
+  it('recognizes ordinary fix, add and update implementation requests automatically', async () => {
+    for (const [index, text] of [
+      'Fix add-alpha',
+      'Add tests for add-beta',
+      'Update add-gamma documentation',
+    ].entries()) {
+      const fx = namedFixture()
+      const { service } = saved({ resolver: fx.resolver })
+      const intake = await service.recordOwnerEvent(
+        ownerEvent({ eventId: `ordinary-${String(index)}`, text }),
+      )
+      expect(intake.status, text).toBe('authorized')
+      if (intake.status === 'authorized') expect(intake.authorization.units).toHaveLength(1)
+    }
+  })
+
   it('retains previous obligations on a priority clarification', async () => {
     const fx = namedFixture()
     const { service } = saved({ resolver: fx.resolver })

@@ -1202,7 +1202,9 @@ export class ContinuousExecutionManager implements ExecutionService {
   /**
    * Pre-write enforcement for an active managed execution: direct writes must
    * land inside the accepted write scope, and opaque or delegated mutation
-   * channels are refused because their destination cannot be verified.
+   * channels are refused because their destination cannot be verified. Workers
+   * are confined to their confirmed assignment scope; root writes need a
+   * registered scope and an unresolved intake withholds them.
    */
   async executionWriteDecision(
     workspace: string,
@@ -1210,9 +1212,167 @@ export class ContinuousExecutionManager implements ExecutionService {
     exec: { readonly name: string; readonly arguments?: unknown },
   ): Promise<{ readonly kind: 'deny'; readonly reason: string } | undefined> {
     if (!this.enabled || this.disposed) return undefined
+    const workerTools = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'])
+    const opaqueTools = new Set([
+      'run_code',
+      'pwsh',
+      'bash',
+      'shell',
+      'terminal_send',
+      'terminal_open',
+      'apply_patch',
+    ])
+    const intent = recognizeFileWrite(exec)
+    const mutating =
+      workerTools.has(exec.name) ||
+      opaqueTools.has(exec.name) ||
+      intent !== undefined ||
+      exec.name === 'write' ||
+      exec.name === 'edit'
+    if (!mutating) return undefined
+    const agent = this.options.runtime?.agent?.(sessionId)
+    const subagent = agent?.session.header.origin === 'subagent'
     const loaded = await this.readVerified(workspace)
-    if (loaded.status !== 'ok') return undefined
+    if (loaded.status === 'missing') {
+      return {
+        kind: 'deny',
+        reason: subagent
+          ? 'managed execution guard: this worker has no confirmed managed assignment; the write was refused'
+          : 'managed execution guard: no accepted execution scope is registered for this session; resolve registration before writing',
+      }
+    }
+    if (loaded.status === 'unavailable') {
+      return {
+        kind: 'deny',
+        reason: `managed execution guard: ${loaded.reason}; the write was refused because authorization cannot be verified`,
+      }
+    }
     const state = loaded.state
+    const fold = (value: string): string =>
+      process.platform === 'win32' ? value.toLowerCase() : value
+    const checkWriteScope = (
+      writeIntent: ReturnType<typeof recognizeFileWrite>,
+      allowed: readonly string[],
+      label: string,
+    ): { readonly kind: 'deny'; readonly reason: string } | undefined => {
+      if (writeIntent === undefined) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: the write target cannot be verified against the ${label}; nothing was written`,
+        }
+      }
+      if (writeIntent.conflict) {
+        return {
+          kind: 'deny',
+          reason:
+            'managed execution guard: the write call names conflicting "path" and "file_path" targets; nothing was written',
+        }
+      }
+      for (const rawPath of writeIntent.paths) {
+        const relative = workspaceRelativePath(workspace, rawPath)
+        if (
+          relative === undefined ||
+          relative === '' ||
+          relative.startsWith('/') ||
+          /^[A-Za-z]:\//u.test(relative) ||
+          relative === '..' ||
+          relative.startsWith('../') ||
+          relative.startsWith('..\\')
+        ) {
+          return {
+            kind: 'deny',
+            reason: `managed execution guard: write target "${rawPath.slice(0, 120)}" escapes the workspace or the ${label}; nothing was written`,
+          }
+        }
+        const foldedRelative = fold(relative)
+        const within = allowed.some((entry) => {
+          const foldedAllowed = fold(entry)
+          return foldedRelative === foldedAllowed || foldedRelative.startsWith(`${foldedAllowed}/`)
+        })
+        if (!within) {
+          return {
+            kind: 'deny',
+            reason: `managed execution guard: write target "${relative.slice(0, 160)}" is outside the ${label}; nothing was written`,
+          }
+        }
+      }
+      return undefined
+    }
+    if (subagent) {
+      const attempt = Object.values(state.assignments).find((raw) => {
+        const candidate = raw as AssignmentAttempt & {
+          readonly childId?: string
+          readonly parentSessionId?: string
+          readonly scope?: readonly string[]
+          readonly metadata?: {
+            readonly scope?: readonly string[]
+            readonly mode?: string
+          }
+        }
+        return candidate.childId === sessionId && candidate.attemptState === 'confirmed'
+      }) as
+        | (AssignmentAttempt & {
+            readonly childId?: string
+            readonly parentSessionId?: string
+            readonly scope?: readonly string[]
+            readonly metadata?: {
+              readonly scope?: readonly string[]
+              readonly mode?: string
+            }
+          })
+        | undefined
+      if (attempt === undefined) {
+        return {
+          kind: 'deny',
+          reason:
+            'managed execution guard: this worker has no confirmed managed assignment; the write was refused',
+        }
+      }
+      const execution = state.executions[attempt.executionId]
+      const authorization =
+        execution === undefined ? undefined : state.authorizations[execution.authorizationId]
+      if (
+        execution === undefined ||
+        authorization === undefined ||
+        state.stopped[execution.executionId] !== undefined ||
+        execution.state === 'stopping' ||
+        execution.state === 'stopped' ||
+        execution.state === 'completed' ||
+        execution.state === 'failed' ||
+        attempt.parentSessionId !== execution.rootSessionId ||
+        attempt.generation !== execution.generation ||
+        execution.generation !== authorization.generation ||
+        execution.scopeRevision !== authorization.scopeRevision
+      ) {
+        return {
+          kind: 'deny',
+          reason:
+            'managed execution guard: the worker assignment is not current for an active authorized execution; the write was refused',
+        }
+      }
+      if (workerTools.has(exec.name)) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: managed execution owns worker admission; a managed worker cannot call "${exec.name}"`,
+        }
+      }
+      if (opaqueTools.has(exec.name)) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: "${exec.name}" cannot be confined to the assigned write scope; the call was refused`,
+        }
+      }
+      const mode = attempt.metadata?.mode
+      if (mode !== 'write') {
+        return {
+          kind: 'deny',
+          reason:
+            'managed execution guard: this assignment has no write scope; the write was refused',
+        }
+      }
+      const scope = attempt.scope ?? attempt.metadata?.scope ?? []
+      return checkWriteScope(intent, scope, 'assigned write scope')
+    }
     const active = Object.values(state.executions).filter(
       (summary) =>
         summary.rootSessionId === sessionId &&
@@ -1223,12 +1383,50 @@ export class ContinuousExecutionManager implements ExecutionService {
         summary.state !== 'failed' &&
         state.stopped[summary.executionId] === undefined,
     )
-    if (active.length === 0) return undefined
+    if (active.length === 0) {
+      const pending = Object.values(
+        (
+          state as ExecutionRegistryState & {
+            readonly pendingIntakes?: Readonly<
+              Record<
+                string,
+                {
+                  readonly rootSessionId: string
+                  readonly workspaceId: string
+                  readonly repositoryId: string
+                  readonly message: string
+                }
+              >
+            >
+          }
+        ).pendingIntakes ?? {},
+      ).find(
+        (entry) =>
+          entry.rootSessionId === sessionId &&
+          (entry.workspaceId === workspace || entry.repositoryId === workspace),
+      )
+      if (pending !== undefined) {
+        return {
+          kind: 'deny',
+          reason: `managed execution guard: an unresolved owner decision is pending (${pending.message.slice(0, 200)}); resolve registration before writing`,
+        }
+      }
+      return {
+        kind: 'deny',
+        reason:
+          'managed execution guard: no accepted execution scope is registered for this session; resolve registration before writing',
+      }
+    }
     const authorizations = active
       .map((summary) => state.authorizations[summary.authorizationId])
       .filter((entry): entry is AuthorizationRecord => entry !== undefined)
-    if (authorizations.length === 0) return undefined
-    const workerTools = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'])
+    if (authorizations.length === 0) {
+      return {
+        kind: 'deny',
+        reason:
+          'managed execution guard: the active execution authorization is unavailable; the write was refused',
+      }
+    }
     if (workerTools.has(exec.name)) {
       const fullBan = authorizations.some(
         (authorization) =>
@@ -1246,32 +1444,12 @@ export class ContinuousExecutionManager implements ExecutionService {
             : `managed execution guard: managed execution owns worker admission; direct "${exec.name}" was refused`,
       }
     }
-    const opaqueTools = new Set([
-      'run_code',
-      'pwsh',
-      'bash',
-      'shell',
-      'terminal_send',
-      'terminal_open',
-      'apply_patch',
-    ])
     if (opaqueTools.has(exec.name)) {
       return {
         kind: 'deny',
         reason: `managed execution guard: "${exec.name}" cannot be confined to the authorized execution write scope; the call was refused`,
       }
     }
-    const intent = recognizeFileWrite(exec)
-    if (intent === undefined) return undefined
-    if (intent.conflict) {
-      return {
-        kind: 'deny',
-        reason:
-          'managed execution guard: the write call names conflicting "path" and "file_path" targets; nothing was written',
-      }
-    }
-    const fold = (value: string): string =>
-      process.platform === 'win32' ? value.toLowerCase() : value
     const allowed = authorizations.flatMap((authorization) =>
       Object.values(authorization.allowedPaths).flatMap((paths) =>
         paths
@@ -1281,35 +1459,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           .filter((path) => path !== ''),
       ),
     )
-    for (const rawPath of intent.paths) {
-      const relative = workspaceRelativePath(workspace, rawPath)
-      if (
-        relative === undefined ||
-        relative === '' ||
-        relative.startsWith('/') ||
-        /^[A-Za-z]:\//u.test(relative) ||
-        relative === '..' ||
-        relative.startsWith('../') ||
-        relative.startsWith('..\\')
-      ) {
-        return {
-          kind: 'deny',
-          reason: `managed execution guard: write target "${rawPath.slice(0, 120)}" escapes the workspace or the authorized execution scope; nothing was written`,
-        }
-      }
-      const foldedRelative = fold(relative)
-      const within = allowed.some((entry) => {
-        const foldedAllowed = fold(entry)
-        return foldedRelative === foldedAllowed || foldedRelative.startsWith(`${foldedAllowed}/`)
-      })
-      if (!within) {
-        return {
-          kind: 'deny',
-          reason: `managed execution guard: write target "${relative.slice(0, 160)}" is outside the authorized execution write scope; nothing was written`,
-        }
-      }
-    }
-    return undefined
+    return checkWriteScope(intent, allowed, 'authorized execution write scope')
   }
 
   private async applyStopEffects(workspace: string, executionId: string): Promise<void> {

@@ -260,7 +260,7 @@ function parseDelegationRestriction(text) {
 function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
-const IMPLEMENTATION_VERB = /\b(implement|build|complete|finish|ship|deliver)\b/iu;
+const IMPLEMENTATION_VERB = /\b(implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace)\b/iu;
 const IMPLEMENTATION_PROHIBITION = /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't)\s+(?:implement|make\s+(?:any\s+)?changes?|edit|modify|write\s+(?:any\s+)?code|change\s+(?:any\s+)?(?:files?|code)|start\s+(?:implement\w*|coding))\b|\bwithout\s+(?:implementing|making\s+(?:any\s+)?changes?|editing|writing\s+code)\b|\bno\s+implementation\b/iu;
 const RESEARCH_PREFIX = /^\s*(?:please\s+)?(?:explain|describe|research|investigate|analy[sz]e|review|compare|summari[sz]e|discuss|tell\s+me|show\s+me|list|what|why|how|where|which|when|propose|suggest|outline|plan|design)\b/iu;
 const EXPLICIT_BOUNDARY_REVISION = /\b(?:(?:only|just)\s+(?:implement|do|work\s+on|handle)|(?:drop|remove|cancel|exclude|defer|out\s+of\s+scope|no\s+longer|stop\s+work(?:ing)?\s+on))\b/iu;

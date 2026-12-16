@@ -670,6 +670,161 @@ describe('continuous execution Host integration', () => {
     expect(allowedNext).toBe(true)
   })
 
+  it('withholds managed writes without a current scope or a verifiable registry', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const decide = async (callId: string, name: string, args: Record<string, unknown>) => {
+      let nextCalled = false
+      const decision = (await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name, arguments: args },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )) as { kind?: string; reason?: string } | undefined
+      return { decision, nextCalled }
+    }
+    const unregistered = await decide('call-unregistered', 'write', {
+      file_path: 'src/unregistered.ts',
+    })
+    expect(unregistered.decision?.kind).toBe('deny')
+    expect(unregistered.decision?.reason).toContain('no accepted execution scope')
+    expect(unregistered.nextCalled).toBe(false)
+    const readOnly = await decide('call-read', 'read', { path: 'README.md' })
+    expect(readOnly.decision?.kind).toBe('continue')
+    expect(readOnly.nextCalled).toBe(true)
+
+    const pending = await executionOf(host).recordOwnerEvent({
+      eventId: 'user:pending',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      text: 'Implement the widget',
+    })
+    expect(pending.status).toBe('unresolved')
+    const withheld = await decide('call-pending', 'write', { file_path: 'src/widget.ts' })
+    expect(withheld.decision?.kind).toBe('deny')
+    expect(withheld.decision?.reason).toContain('unresolved owner decision')
+    expect(withheld.nextCalled).toBe(false)
+    const opaque = await decide('call-pending-shell', 'pwsh', { command: 'Set-Content x y' })
+    expect(opaque.decision?.kind).toBe('deny')
+    expect(opaque.nextCalled).toBe(false)
+    await writeFile(statePath(workspace), '{"version":1,"tampered":true}', 'utf8')
+    const unverifiable = await decide('call-unverifiable', 'write', {
+      file_path: 'src/widget.ts',
+    })
+    expect(unverifiable.decision?.kind).toBe('deny')
+    expect(unverifiable.decision?.reason).toContain('authorization cannot be verified')
+    expect(unverifiable.nextCalled).toBe(false)
+  })
+
+  it('confines confirmed managed workers to their assigned write scope and refuses other workers', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'scope-worker',
+      sourceKind: 'structured_owner_action',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'task', description: 'Add alpha', paths: ['src/add-alpha'] },
+      completion: 'implement',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    let generation = 1
+    await mutateSignedState(workspace, (state) => {
+      const executions = state.executions as Record<string, Record<string, unknown>>
+      const summary = executions[String(intake.executionId)]
+      if (summary === undefined) throw new Error('execution fixture missing')
+      summary.state = 'running'
+      generation = Number(summary.generation)
+      const assignments = state.assignments as Record<string, unknown>
+      assignments['assignment-1'] = {
+        assignmentId: 'assignment-1',
+        executionId: intake.executionId,
+        laneId: 'lane-1',
+        kind: 'activation',
+        attemptState: 'confirmed',
+        parentSessionId: 'session-1',
+        childId: 'child-1',
+        root: workspace,
+        fingerprint: 'fp-1',
+        tag: 'checkpoint-lane: checkpoint-1-abcdefgh/lane-1',
+        generation,
+        scope: ['src/add-alpha'],
+        metadata: {
+          assignmentId: 'assignment-1',
+          executionId: intake.executionId,
+          laneId: 'lane-1',
+          tag: 'checkpoint-lane: checkpoint-1-abcdefgh/lane-1',
+          fingerprint: 'fp-1',
+          parentSessionId: 'session-1',
+          root: workspace,
+          generation,
+          owner: 'session-1',
+          mode: 'write',
+          scope: ['src/add-alpha'],
+          checkpointId: 'checkpoint-1-abcdefgh',
+          originTurn: 1,
+        },
+      }
+    })
+    const childAgent = (id: string) => ({
+      id,
+      session: {
+        id,
+        header: { origin: 'subagent', parentSession: 'session-1', cwd: workspace },
+        snapshotEvents: () => [],
+        on: () => () => {},
+      },
+      ctx: { on: () => () => {} },
+      status: 'running',
+      inbox: { remove: () => true },
+    })
+    host.agents.push(childAgent('child-1') as never, childAgent('child-2') as never)
+    const decide = async (agent: unknown, callId: string, name: string, args: unknown) => {
+      let nextCalled = false
+      const decision = (await host.emit(
+        'tools/pre-execute',
+        { agent, callId, name, arguments: args },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )) as { kind?: string; reason?: string } | undefined
+      return { decision, nextCalled }
+    }
+    const allowed = await decide(host.agents[1], 'call-child-ok', 'write', {
+      file_path: 'src/add-alpha/a.ts',
+    })
+    expect(allowed.decision?.kind).toBe('continue')
+    expect(allowed.nextCalled).toBe(true)
+    const outside = await decide(host.agents[1], 'call-child-out', 'write', {
+      file_path: 'src/add-beta/b.ts',
+    })
+    expect(outside.decision?.kind).toBe('deny')
+    expect(outside.decision?.reason).toContain('assigned write scope')
+    expect(outside.nextCalled).toBe(false)
+    const shell = await decide(host.agents[1], 'call-child-shell', 'pwsh', {
+      command: 'Set-Content src/add-alpha/a.ts x',
+    })
+    expect(shell.decision?.kind).toBe('deny')
+    expect(shell.nextCalled).toBe(false)
+    const unassigned = await decide(host.agents[2], 'call-foreign-child', 'write', {
+      file_path: 'src/add-alpha/a.ts',
+    })
+    expect(unassigned.decision?.kind).toBe('deny')
+    expect(unassigned.nextCalled).toBe(false)
+  })
+
   it('persists an unresolved intake and resolves it through an authenticated Host clarification', async () => {
     const workspace = await tempWorkspace()
     await addChange(workspace, 'add-alpha')
