@@ -337,6 +337,52 @@ describe('canonical identity and existing-work reconciliation', () => {
   })
 })
 
+describe('partial performance finding reconciliation', () => {
+  it('evaluates the proven uncovered remainder instead of suppressing it as full coverage', () => {
+    const candidate = tokenomicsCandidate({
+      id: 'c1',
+      component: 'Workflows',
+      mechanism: 'avoid repeated work c1',
+    })
+    const title = canonicalTitleFor({
+      type: 'optimization',
+      component: 'Workflows',
+      mechanism: 'avoid repeated work c1',
+    })
+    const partial = reconcileExistingWork(candidate, {
+      performanceFindings: [
+        {
+          id: 'perf-1',
+          title: `[Performance][Optimize] Workflows - avoid repeated work c1`,
+          component: 'Workflows',
+          mechanism: 'avoid repeated work c1',
+          coverage: 'partial',
+          remainder: {
+            mechanism: 'avoid repeated context copies',
+            acceptance: ['verify one uncovered execution'],
+            verified: true,
+          },
+        },
+      ],
+    })
+    expect(partial).toMatchObject({ status: 'partial', action: 'create', coverage: 'partial' })
+    expect(partial.uncoveredRemainder?.mechanism).toBe('avoid repeated context copies')
+    const unproven = reconcileExistingWork(candidate, {
+      performanceFindings: [
+        {
+          id: 'perf-2',
+          title: `[Performance][Optimize] Workflows - avoid repeated work c1`,
+          component: 'Workflows',
+          mechanism: 'avoid repeated work c1',
+          coverage: 'partial',
+        },
+      ],
+    })
+    expect(unproven).toMatchObject({ status: 'partial', action: 'none', coverage: 'partial' })
+    expect(title).toContain('[Tokenomics][Optimize]')
+  })
+})
+
 describe('public draft, recurrence comment, and commercial disclosure boundary', () => {
   const draftInput = {
     type: 'optimization' as const,

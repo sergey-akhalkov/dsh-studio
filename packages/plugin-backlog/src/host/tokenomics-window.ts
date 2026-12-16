@@ -734,10 +734,9 @@ async function recoverWindows(
     if (records.some((record) => record.instant === instant)) continue
     added.push({
       instant,
-      state: 'withheld',
-      outcome: 'withheld',
-      rejection: 'missed recurrence reconciled without publication',
-      rejectionDiagnostics: ['the scheduled occurrence was missed; no candidate was selected'],
+      state: 'quiet',
+      outcome: 'quiet',
+      report: 'missed recurrence reconciled without publication; no candidate was selected',
       schedule: recurrence,
       updatedAt: nowIso,
     })

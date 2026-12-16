@@ -752,29 +752,53 @@ export async function collectTokenomicsEvidence(
       ? horizonDays >= TOKENOMICS_POLICY.horizonDaysMin &&
         horizonDays <= TOKENOMICS_POLICY.horizonDaysMax
       : false
-  const estimatedTotal = cost.totals.find((entry) => entry.mode === 'estimated')
+  const estimatedEntries = cost.entries.filter((entry) => entry.mode === 'estimated')
+  const estimatedTotals = cost.totals.filter((entry) => entry.mode === 'estimated')
+  const estimatedCurrency = estimatedTotals[0]?.currency
+  // A partial tariff table prices only some routes; it cannot establish a
+  // complete cost per verified result for the whole cohort.
+  const estimatedComplete =
+    !cost.entries.some((entry) => entry.mode === 'billed') &&
+    cost.compatible &&
+    estimatedEntries.length > 0 &&
+    estimatedTotals.length > 0 &&
+    estimatedEntries.every((entry) => entry.status === 'supported') &&
+    estimatedTotals.every(
+      (entry) =>
+        entry.currency !== undefined &&
+        entry.currency !== '' &&
+        entry.currency === estimatedCurrency,
+    )
+  const estimatedAmount = estimatedComplete
+    ? estimatedTotals.reduce((sum, entry) => sum + entry.amount, 0)
+    : undefined
   const resourceTotal = cost.totals.find(
     (entry) => entry.mode === 'resource' && entry.unit === 'tokens',
   )
+  const resourceComplete =
+    resourceTotal !== undefined &&
+    evidence.coverage.componentCoverage >= TOKENOMICS_POLICY.coverage &&
+    evidence.unlinkedChildren === 0
+  const basis =
+    estimatedComplete && estimatedAmount !== undefined
+      ? {
+          mode: 'estimated' as const,
+          unit: estimatedCurrency ?? 'currency',
+          amount: estimatedAmount,
+        }
+      : resourceComplete && resourceTotal !== undefined
+        ? { mode: 'resource' as const, unit: 'tokens', amount: resourceTotal.amount }
+        : undefined
   const effectivenessValue =
-    outcomes.verifiedResult >= minimumVerified && effectivenessApplicable
-      ? estimatedTotal !== undefined
-        ? estimatedTotal.amount / outcomes.verifiedResult
-        : resourceTotal !== undefined
-          ? resourceTotal.amount / outcomes.verifiedResult
-          : undefined
+    basis !== undefined && outcomes.verifiedResult >= minimumVerified && effectivenessApplicable
+      ? basis.amount / outcomes.verifiedResult
       : undefined
   const effectiveness = {
     metric: 'CostPerVerifiedResult',
     known: effectivenessValue !== undefined,
     ...(effectivenessValue === undefined ? {} : { value: effectivenessValue }),
-    mode:
-      estimatedTotal !== undefined
-        ? 'estimated'
-        : resourceTotal !== undefined
-          ? 'resource'
-          : 'unknown',
-    unit: estimatedTotal !== undefined ? (estimatedTotal.currency ?? 'currency') : 'tokens',
+    mode: basis?.mode ?? 'unknown',
+    unit: basis?.unit ?? 'tokens',
     verifiedResults: outcomes.verifiedResult,
     minimumVerified,
     horizonDays,
@@ -790,7 +814,7 @@ export async function collectTokenomicsEvidence(
             ? 'zero verified results in the cohort; value is unknown without division by zero'
             : outcomes.verifiedResult < minimumVerified
               ? 'insufficient verified results for an effectiveness comparison'
-              : 'compatible priced or resource cohort is unavailable',
+              : 'pricing or component/attribution coverage is incomplete for the verified-result cohort',
   }
   const guardrails = {
     comparison: 'current-window-only',

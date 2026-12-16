@@ -374,3 +374,39 @@ describe('durable window claim, freeze, complete, and replay', () => {
     expect(quiet.ok && quiet.record?.report).toBe('quiet-report')
   })
 })
+
+describe('missed recurrence recovery', () => {
+  it('records missed periods as quiet terminal history instead of withheld rejections', async () => {
+    const root = await tempCheckout()
+    await seededQuiet(root, T)
+    const now = T + 3 * DAY + 30 * 60_000
+    expect(
+      await executeTokenomicsWindow(
+        { action: 'claim', runId: 'run-ambiguous' },
+        context(root, { now, runStart: now }),
+      ),
+    ).toMatchObject({ ok: false, reason: 'window-ambiguous' })
+    const recovered = await executeTokenomicsWindow(
+      { action: 'recover' },
+      context(root, { now, runStart: now }),
+    )
+    expect(recovered.ok).toBe(true)
+    if (!recovered.ok) return
+    expect(recovered.discarded).toEqual([T + DAY, T + 2 * DAY])
+    const records = await readTokenomicsWindowRecords(root)
+    for (const instant of [T + DAY, T + 2 * DAY]) {
+      expect(records.find((record) => record.instant === instant)).toMatchObject({
+        state: 'quiet',
+        outcome: 'quiet',
+      })
+    }
+    expect(records.some((record) => record.rejection !== undefined)).toBe(false)
+    const next = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-next', attempt: 'attempt-next' },
+      context(root, { now, runStart: now }),
+    )
+    expect(next.ok).toBe(true)
+    if (!next.ok) return
+    expect(next.record?.instant).toBe(T + 3 * DAY)
+  })
+})

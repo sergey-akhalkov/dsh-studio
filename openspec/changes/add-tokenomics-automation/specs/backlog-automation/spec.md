@@ -26,6 +26,21 @@ The registry SHALL include `tokenomics` of kind `discovery` with skill `backlog-
 by default, with recurrence `DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY` and cap 1. Its one-finding
 limit per fixed observation window SHALL remain effective independently of the configured new-issue cap.
 
+The registry SHALL include `performance-tuning` of kind `discovery` with skill
+`backlog-performance-tuning`, disabled by default, with recurrence
+`DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` and cap 1. Its one-finding-per-window rule SHALL remain
+effective independently of the configured new-issue cap. Its recurrence is validated by one shared parser at registry load before any
+copy or sync: one UTC `DTSTART:...Z` line plus `FREQ=DAILY` with at most one optional positive `INTERVAL`;
+a non-UTC DTSTART, duplicate parameter, or unsupported RRULE is refused while the old registry and
+schedule remain unchanged. Completed windows store their active schedule membership, so a changed DTSTART
+or INTERVAL keeps old completed windows valid history and recovery uses the active grid only.
+
+The performance discovery job SHALL pass `performance-optimization` as a draft label. The existing
+registry label map SHALL remain unchanged. An enabled performance job SHALL require that label and its
+investigation tools before publication, and SHALL stop with the configuration as the remedy when the
+configured approval, explore, propose, or apply label equals the required label case-insensitively. The required label is the exact lower-case `performance-optimization` in preflight and publisher checks; a case variant is refused and preflight reports the rename. A draft carrying an owner request label is refused before any token or write. A missing prerequisite SHALL identify the remedy
+without preventing unrelated disabled jobs from remaining inactive.
+
 The tokenomics discovery job SHALL pass `tokenomics` as a draft label. The existing registry label
 map and job keys SHALL remain unchanged. An enabled tokenomics job SHALL require the owner-provisioned
 label, its investigation skill, the exploration method, the evidence tool, and the publisher before
@@ -62,6 +77,45 @@ separate ownership records and MUST NOT require an entry in the configured job r
 
 - **WHEN** the owner enables the existing `dependency-update` job with its skill and cap
 - **THEN** the bootstrap creates its task and the other jobs are unchanged
+
+#### Scenario: Performance discovery is opt-in
+
+- **WHEN** the owner bootstraps a registry that omits `performance-tuning`
+- **THEN** its disabled default creates no performance task and the existing discovery defaults are
+  preserved
+
+#### Scenario: Performance discovery is enabled
+
+- **WHEN** the owner enables `performance-tuning` with the default recurrence and runs bootstrap
+- **THEN** exactly one `Backlog: performance-tuning` task is created for 03:00 UTC daily with
+  `target: new`, the automation checkout, the registered skill, and its private main-project context
+
+#### Scenario: Performance discovery is synchronized
+
+- **WHEN** the owner changes the performance recurrence or disables the job and runs sync
+- **THEN** sync updates or removes its owned task without changing persistent issue tasks or other
+  schedules
+
+#### Scenario: Performance RRULE is invalid before copy or sync
+
+- **WHEN** the registry sets a non-UTC DTSTART, duplicate INTERVAL, or unsupported performance RRULE parameter
+- **THEN** loading refuses it before any registry copy or schedule create/update and the previous configuration remains intact
+
+#### Scenario: Only INTERVAL changes with the same DTSTART
+
+- **WHEN** the owner syncs FREQ=DAILY;INTERVAL=2 with the previous DTSTART while a completed window already exists
+- **THEN** the old window remains valid history and claim/recover proceed on the new two-day grid
+
+#### Scenario: A performance prerequisite is missing
+
+- **WHEN** the enabled performance job lacks the required label, evidence tool, or exploration skill
+- **THEN** the affected operation stops before publication with a remedy and no performance issue is
+  created
+
+#### Scenario: Performance does not extend the registry label map
+
+- **WHEN** the owner supplies an unsupported performance-specific label configuration key
+- **THEN** the registry refuses the unknown key and identifies its location
 
 #### Scenario: An unknown kind is refused
 
@@ -166,6 +220,22 @@ The refactoring discovery job SHALL run the existing read-only audit, rank candi
 evidence, risk, and proposed class, and file at most the configured number of issues labeled
 `refactoring`.
 
+The performance discovery job SHALL invoke `backlog-performance-tuning` in a fresh scheduled session
+and use the installed `openspec-explore` method for its read-only investigation. It SHALL use the bound
+main project as the evidence source, exclude its own research activity, and retain its private state in
+the automation checkout.
+
+Performance discovery SHALL rank recoverable owner waiting time across the engineering cycle,
+distinguish confirmed and estimated selection, and report engineering and resource impacts separately.
+
+It SHALL select at most one public finding per fixed observation window. It SHALL prefer a verified
+optimization, permit a qualifying measurement gap when no optimization is eligible, and retain a
+private report without publication when neither qualifies.
+
+Performance discovery SHALL publish through `backlog_publish` with the `performance-optimization`
+draft label. A canonical issue update, including a reopen with its occurrence comment, SHALL consume
+the same window allowance as a new issue. A replay MUST NOT create another finding.
+
 The tokenomics discovery job SHALL invoke `backlog-tokenomics` in a fresh scheduled session and use
 the installed `openspec-explore` method for its read-only investigation. It SHALL read the bound main
 project, exclude research activity from normal workload evidence, and retain private operational state
@@ -188,7 +258,7 @@ Tokenomics discovery SHALL publish through `backlog_publish` with the `tokenomic
 A canonical issue update, including a reopen with its occurrence comment, SHALL consume the same
 window allowance as a new issue. A repeated delivery MUST NOT create another finding.
 
-The exploratory, refactoring, and tokenomics jobs SHALL retain their timeboxes and publish through
+The exploratory, refactoring, performance, and tokenomics jobs SHALL retain their timeboxes and publish through
 the Host publisher. None of these jobs SHALL modify tracked working-tree files or indexes, create an
 OpenSpec change, implement a fix, or set an owner request or approval label. The interactive methods'
 user gates SHALL remain in effect for the fix phase.
@@ -219,6 +289,35 @@ user gates SHALL remain in effect for the fix phase.
 - **WHEN** several owner-requested explorations run alongside nightly exploratory discovery
 - **THEN** their reports appear on the existing issues and the nightly discovery cap remains available
   for its own findings
+
+#### Scenario: A verified performance candidate becomes an issue
+
+- **WHEN** the performance job establishes a publishable optimization with the highest eligible owner
+  impact
+- **THEN** the publisher creates or updates one app-authored issue labeled `performance-optimization`
+  with its evidence, selection basis, reproduction, and acceptance criteria
+
+#### Scenario: A measurement gap is the only eligible finding
+
+- **WHEN** no optimization qualifies and a measured costly scenario has a specific blocking measurement
+  gap
+- **THEN** the performance job selects one measurement finding using the same label and window allowance
+
+#### Scenario: A performance recurrence consumes the allowance
+
+- **WHEN** the selected performance leader receives a comment on its canonical issue
+- **THEN** the job makes no second finding publication for that window even if the new-issue cap is unused
+
+#### Scenario: A performance investigation finds no eligible candidate
+
+- **WHEN** neither a verified optimization nor a qualifying measurement gap exists
+- **THEN** the job completes with a private report and no GitHub write
+
+#### Scenario: Performance discovery preserves other automation
+
+- **WHEN** performance discovery runs alongside other discovery jobs and persistent issue sessions
+- **THEN** their ownership records, publication allowances, review authority, and scheduling behavior
+  remain independent
 
 #### Scenario: A verified tokenomics candidate becomes an issue
 
@@ -277,10 +376,19 @@ user gates SHALL remain in effect for the fix phase.
 
 The Host publisher SHALL create or update issues with the configured labels, a hidden stable marker,
 and a stable finding fingerprint, authored by the app. Before creating an issue it SHALL read matching
-open and closed issues and verify the canonical app-authored marker. A repeat SHALL add one confirmed
-occurrence comment. A comment confirms publication only when the app authored it, and a comment
+open and closed issues and verify the canonical app-authored marker. A repeat of a new unconfirmed
+occurrence SHALL add one occurrence comment; a confirmed occurrence and the reconciliation of a lost
+create MUST NOT add a comment. A comment confirms publication only when the app authored it, and a comment
 carrying the marker from another author MUST NOT confirm publication. A closed recurrence SHALL
 reopen the canonical issue.
+
+The publisher SHALL read open and closed records through the labelled scope, verify a saved canonical
+issue number first by number (author, marker, labels), and before proving absence perform a complete
+unlabelled marker-only search, because the label is only a scope hint. A bounded full list never proves
+absence. Missing/incomplete author data SHALL be distinguished from a confirmed foreign author: an
+unlabelled marker with incomplete author stops publication and preserves the unfinished-create note
+instead of clearing it or creating a duplicate; a confirmed foreign author does not count as the app's
+publication.
 
 The publisher SHALL enforce the configured deterministic publication cap per discovery job. It MUST
 NOT delete an issue, edit an existing issue description, apply an owner request or approval label,
@@ -293,6 +401,11 @@ after read-back. An uncertain publication SHALL remain pending until reconciliat
 app-authored resource or establishes that a retry is necessary. A successful command exit alone MUST
 NOT establish publication. The same confirmation discipline SHALL apply to reports, pull requests,
 review replies, links, and label transitions.
+
+The publisher SHALL record an unfinished create before the external write and SHALL keep that record when
+the outcome is indeterminate, so a retry reconciles the accepted create instead of duplicating a comment.
+Only confirmation of the create or a complete unlabelled marker search that proves the issue absent SHALL
+clear the record under the publication lock; an indeterminate result without that proof keeps it.
 
 An indeterminate create failure SHALL preserve the unfinished-create record until reconciliation.
 A failure proving that the request never reached GitHub or a complete authoritative lookup proving
@@ -320,8 +433,13 @@ exception MUST NOT authorize private session evidence in tokenomics findings.
 
 #### Scenario: A repeat updates the canonical issue
 
-- **WHEN** an open canonical issue carries the same fingerprint
+- **WHEN** an open canonical issue carries the same fingerprint and a new unconfirmed occurrence arrives
 - **THEN** the publisher adds one confirmed occurrence comment and creates no second issue
+
+#### Scenario: A confirmed occurrence is not commented again
+
+- **WHEN** the same occurrence is delivered again for an open issue after its comment was confirmed
+- **THEN** the publisher adds no comment and creates no issue
 
 #### Scenario: A closed recurrence reopens
 
@@ -360,6 +478,27 @@ exception MUST NOT authorize private session evidence in tokenomics findings.
   the resulting issue
 - **THEN** recovery confirms the existing app-authored issue, counts the create once, and adds no
   duplicate occurrence comment
+
+#### Scenario: A lost answer is reconciled
+
+- **WHEN** GitHub accepted the create and the command reported a non-zero exit
+- **THEN** the retry confirms the existing issue, counts the create once, adds no comment, and the note is
+  cleared only by that confirmation
+
+#### Scenario: A complete absence check clears the note
+
+- **WHEN** the create record is still pending and a complete unlabelled marker-only list proves the issue absent
+- **THEN** the note is cleared under the lock and the next attempt creates normally with no stale record blocking it
+
+#### Scenario: An unlabelled marker has incomplete author data
+
+- **WHEN** a lost-create retry finds an unlabelled issue carrying the finding's marker but the list response omits its author
+- **THEN** publication stops with a private diagnostic, the pending note is preserved, and no second issue is created
+
+#### Scenario: A marker is lost after an accepted create
+
+- **WHEN** the saved canonical issue lost its label or marker after an accepted create
+- **THEN** the publisher verifies the known number by author/marker/labels or the complete marker-only search rather than creating a duplicate, and stops with a private diagnostic when the recorded identity cannot be confirmed
 
 #### Scenario: A create never reached the server
 

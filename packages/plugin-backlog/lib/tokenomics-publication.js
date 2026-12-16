@@ -548,6 +548,45 @@ export function reconcileExistingWork(candidate, existing) {
                     ...relatedFields,
                 };
             }
+            if (finding.coverage === 'partial') {
+                const remainder = finding.remainder;
+                if (remainder?.verified &&
+                    remainder.mechanism.trim() !== '' &&
+                    remainder.acceptance.length > 0) {
+                    return {
+                        candidateId: candidate.id,
+                        identity: canonicalFindingIdentity({
+                            type: candidate.type,
+                            component: candidate.component,
+                            ...(candidate.type === 'optimization'
+                                ? { mechanism: remainder.mechanism }
+                                : { missingMeasurement: remainder.mechanism }),
+                        }),
+                        status: 'partial',
+                        action: 'create',
+                        coverage: 'partial',
+                        ...(finding.issue === undefined ? {} : { canonicalIssue: finding.issue }),
+                        reason: `related performance finding covers part; publish the proven uncovered remainder`,
+                        references: [`performance:${finding.id ?? finding.issue ?? 'finding'}`],
+                        ...relatedFields,
+                        uncoveredRemainder: {
+                            mechanism: remainder.mechanism,
+                            acceptance: remainder.acceptance,
+                        },
+                    };
+                }
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'partial',
+                    action: 'none',
+                    coverage: 'partial',
+                    ...(finding.issue === undefined ? {} : { canonicalIssue: finding.issue }),
+                    reason: `related performance finding covers part without a proven remainder; keep private`,
+                    references: [`performance:${finding.id ?? finding.issue ?? 'finding'}`],
+                    ...relatedFields,
+                };
+            }
             return {
                 candidateId: candidate.id,
                 identity,

@@ -775,10 +775,9 @@ export function costPerVerifiedResult(input: {
     )
     const verifiedResult =
       outcome === 'completed' &&
-      (episode.verifiedResult === true ||
-        (episode.verifiedResult === undefined &&
-          checkpointVerified &&
-          (episode.verified === undefined || episode.verified)))
+      checkpointVerified &&
+      episode.verifiedResult !== false &&
+      episode.verified !== false
     return {
       episode,
       outcome,
