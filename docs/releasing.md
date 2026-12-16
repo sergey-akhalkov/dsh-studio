@@ -61,8 +61,8 @@ issue set, and no competing release pull request or unfinished release.
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
-  setup manifests, generated plugin and setup outputs, and the intended notes file), rejects
-  unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
+  setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
+  rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
 - **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
   `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`, whose issue set must match
@@ -137,7 +137,7 @@ not to a lower worker cap.
    files exist:
 
    ```sh
-   git add package.json packages/*/package.json packages/setup
+   git add package.json pnpm-lock.yaml packages/*/package.json packages/setup
    ```
 
 4. Build and validate, then confirm no tracked file changed after the prepared index (CI enforces the
