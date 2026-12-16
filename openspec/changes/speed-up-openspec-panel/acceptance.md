@@ -465,3 +465,37 @@ exit 0 (1034 files, 1002 vendored files; generated changes limited to the OpenSp
 plugin and its vendored copy); `pnpm gen:check` exit 0 (`1034 generated files
 match`); `pnpm validate:repo` exit 0 (2459 files scanned, no problems). No full
 gate/workflows review; `2.8` and `3.7` remain lead/owner residual.
+
+## Tail remeasurement attempt (2026-12-16)
+
+Fast-forwarded `lead/speed-panel` to `main` at `2e911770b` (`7.0.0-rc6`) and
+recreated the representative fixture from the same `make-fixture.mjs` in an isolated
+`.tmp/acceptance-speed-panel` workspace: **5 active changes, 154 archived changes,
+35 accepted specs, 2,694 files under `openspec/changes/archive`**. The throwaway probe
+profile linked the lane's `packages/setup` bundle and the installed Host is now
+`0.3.0-rc.2` (Node `v24.22.3` inside the Host runtime).
+
+No new acceptance p95 was recorded. At measurement time the machine was saturated
+(`Win32_Processor.LoadPercentage` 100% on 8 logical cores with 10+ concurrent Vitest
+processes from other lanes); fresh Host URL announcements took 38–60 s and one attempt
+stalled past 150 s, while the copied probe profile's session state did not bind before
+wrap-up. A clean quiet-machine paired run is therefore still required before replacing
+the recorded result. The 2026-12-14 clean n=30 run above remains the only acceptance
+measurement: warm second-session open p95 **200.1 ms** (pass, ≤250 ms), cold open p95
+**3,934.7 ms** (miss by 434.7 ms against ≤3,500 ms; median 2,245.9 ms), both with page
+and Host snapshots cold on the cold samples. Task `2.8` stays open for the cold target
+(quiet remeasurement or owner-accepted exception); task `3.7` and the full gate stay
+with the lead.
+
+Checks on `2e911770b` in this lane (no source edits):
+
+- `pnpm exec vitest run packages/plugin-openspec/test` — 9 files, **459 tests passed**, exit 0.
+- `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit` — exit 0.
+- `pnpm exec tsc -p tsconfig.check.json --noEmit --incremental false` — exit 0.
+- `pnpm exec biome check docs/plugins.md` — exit 0.
+- `pnpm gen:check` — exit 0 (`1066 generated files match`).
+- `pnpm validate:repo` — exit 0 (2557 files scanned, no problems).
+- `pnpm exec openspec validate speed-up-openspec-panel --strict` — exit 0.
+
+No `pnpm build`, `pnpm gen` or full `pnpm check` ran in this docs/measurement
+increment.
