@@ -1047,9 +1047,9 @@ export class InMemoryExecutionService implements ExecutionService {
 
   private withoutPending(
     pending: Readonly<Record<string, PendingIntakeObligation>> | undefined,
-    key: string,
+    key: string | undefined,
   ): Readonly<Record<string, PendingIntakeObligation>> | undefined {
-    if (pending === undefined || pending[key] === undefined) return pending
+    if (pending === undefined || key === undefined || pending[key] === undefined) return pending
     const next = { ...pending }
     delete next[key]
     return next
@@ -1270,7 +1270,7 @@ export class InMemoryExecutionService implements ExecutionService {
         (previous as ScopeAuthorizationRecord).taskUnits ??
           (previous.scopeKind === 'task' ? previous.units : []),
       )
-      const previousUnits: ExecutableUnit[] =
+      const previousUnits: readonly ExecutableUnit[] =
         previousExecution?.units ??
         previous.outcomes.map((outcome) => ({
           id: outcome.id,

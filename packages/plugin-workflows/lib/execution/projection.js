@@ -547,7 +547,7 @@ function projectExecution(summary, registry, observations, laneIndex, ownIds, no
         ? oldestUncoveredAgeMs - TRIGGER_COVERAGE_WINDOW_MS
         : undefined;
     const route = projectRoute(observations?.assessmentRoute);
-    const usage = projectUsage(observations?.usage);
+    const usage = projectUsage(observations?.usageByExecution?.[summary.executionId] ?? observations?.usage);
     const intervalSeconds = finiteNumber(summary.assessmentIntervalSeconds) !== undefined &&
         (finiteNumber(summary.assessmentIntervalSeconds) ?? 0) > 0
         ? finiteNumber(summary.assessmentIntervalSeconds)

@@ -10,7 +10,7 @@ import { EMPTY_EXECUTION_REGISTRY, } from './contracts.js';
 import { captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, } from './planning.js';
 import { projectExecutionStatus, unavailableExecutionProjection, } from './projection.js';
 import { executionCoordinationPaths } from './registry.js';
-import { createSystemSchedulerClock, ExecutionScheduler, } from './scheduler.js';
+import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, } from './scheduler.js';
 import { createInMemoryExecutionService, executionFailure, } from './scope.js';
 import { prepareExecutionWorktree } from './worktrees.js';
 const STATE_VERSION = 1;
@@ -111,9 +111,38 @@ function mergePreservingStops(previous, proposed) {
         };
     }
     const assignments = { ...previous.assignments };
+    const attemptRank = (attempt) => {
+        switch (attempt.attemptState) {
+            case 'intent':
+                return 0;
+            case 'submitted':
+                return 1;
+            case 'accepted':
+                return 2;
+            case 'failed':
+                return 2;
+            case 'confirmed':
+                return 3;
+            case 'exited':
+                return 4;
+            default:
+                return 0;
+        }
+    };
     for (const [id, attempt] of Object.entries(proposed.assignments)) {
-        const previousStart = previous.assignments[id]
-            ?.hostStartSequence;
+        const prior = previous.assignments[id];
+        if (stopped[attempt.executionId] !== undefined) {
+            if (prior !== undefined)
+                assignments[id] = prior;
+            else
+                delete assignments[id];
+            continue;
+        }
+        if (prior !== undefined && attemptRank(prior) > attemptRank(attempt)) {
+            assignments[id] = prior;
+            continue;
+        }
+        const previousStart = prior?.hostStartSequence;
         assignments[id] =
             previousStart !== undefined &&
                 attempt.hostStartSequence === undefined
@@ -180,6 +209,14 @@ function mergePreservingStops(previous, proposed) {
         ...(previousManager.queuedLeadMessages ?? {}),
         ...(proposedManager.queuedLeadMessages ?? {}),
     };
+    const workerStartDeclarations = {
+        ...(previousManager.workerStartDeclarations ?? {}),
+        ...(proposedManager.workerStartDeclarations ?? {}),
+    };
+    const remedyDeclarations = {
+        ...(previousManager.remedyDeclarations ?? {}),
+        ...(proposedManager.remedyDeclarations ?? {}),
+    };
     return {
         ...proposed,
         version: 1,
@@ -203,6 +240,8 @@ function mergePreservingStops(previous, proposed) {
         ...(Object.keys(assessmentSchedules).length === 0 ? {} : { assessmentSchedules }),
         ...(Object.keys(leadObligations).length === 0 ? {} : { leadObligations }),
         ...(Object.keys(queuedLeadMessages).length === 0 ? {} : { queuedLeadMessages }),
+        ...(Object.keys(workerStartDeclarations).length === 0 ? {} : { workerStartDeclarations }),
+        ...(Object.keys(remedyDeclarations).length === 0 ? {} : { remedyDeclarations }),
     };
 }
 function sleep(milliseconds) {
@@ -294,6 +333,7 @@ export class ContinuousExecutionManager {
     writeQueues = new Map();
     knownWorkspaces = new Set();
     reconcileQueues = new Map();
+    activationControllers = new Map();
     disposed = false;
     onExecution;
     timer;
@@ -620,6 +660,8 @@ export class ContinuousExecutionManager {
                 try {
                     this.options.metrics?.recordAssessment?.({
                         assessmentId: record.assessmentId,
+                        executionId,
+                        workspace: summary.workspaceId,
                         triggers: schedule.triggers
                             .filter((trigger) => capture.triggerIds.includes(trigger.triggerId))
                             .map((trigger) => ({
@@ -1053,6 +1095,9 @@ export class ContinuousExecutionManager {
         return checkWriteScope(intent, allowed, 'authorized execution write scope');
     }
     async applyStopEffects(workspace, executionId) {
+        for (const controller of this.activationControllers.get(executionId) ?? []) {
+            controller.abort();
+        }
         const adapter = this.options.runtime;
         let runtime;
         try {
@@ -1250,6 +1295,15 @@ export class ContinuousExecutionManager {
             // A missing lead obligation is re-derived on the next reconciliation.
         }
     }
+    executionClosed(state, executionId) {
+        const summary = state.executions[executionId];
+        return (summary === undefined ||
+            summary.state === 'stopped' ||
+            summary.state === 'stopping' ||
+            summary.state === 'completed' ||
+            summary.state === 'failed' ||
+            state.stopped[executionId] !== undefined);
+    }
     /** Deliver at most one confirmed lead return per persisted obligation. */
     async deliverLeadReturns(workspace) {
         if (!this.enabled || this.disposed)
@@ -1265,20 +1319,15 @@ export class ContinuousExecutionManager {
         if (pending.length === 0)
             return;
         const adapter = this.options.runtime;
-        const now = this.now();
         for (const obligation of pending) {
+            const now = this.now();
             const fresh = await this.readVerified(workspace);
             if (fresh.status !== 'ok')
                 return;
             const freshState = fresh.state;
             const summary = freshState.executions[obligation.executionId];
-            if (summary === undefined ||
-                summary.state === 'stopped' ||
-                summary.state === 'stopping' ||
-                summary.state === 'completed' ||
-                summary.state === 'failed' ||
-                freshState.stopped[obligation.executionId] !== undefined ||
-                summary.cancellationGeneration !== obligation.generation) {
+            if (this.executionClosed(freshState, obligation.executionId) ||
+                summary?.cancellationGeneration !== obligation.generation) {
                 await this.updateLeadObligation(workspace, obligation.obligationId, {
                     state: 'blocked',
                     reason: 'the execution is stopped or terminal',
@@ -1286,7 +1335,15 @@ export class ContinuousExecutionManager {
                 });
                 continue;
             }
-            if (obligation.attempts >= obligation.maxAttempts) {
+            const current = freshState.leadObligations?.[obligation.obligationId];
+            if (current === undefined || current.state !== 'pending')
+                continue;
+            if (Object.values(freshState.leadObligations ?? {}).some((other) => other.obligationId !== obligation.obligationId &&
+                other.rootSessionId === current.rootSessionId &&
+                other.state === 'delivering')) {
+                continue;
+            }
+            if (current.attempts >= current.maxAttempts) {
                 await this.updateLeadObligation(workspace, obligation.obligationId, {
                     state: 'blocked',
                     reason: 'lead return attempts exhausted',
@@ -1310,37 +1367,114 @@ export class ContinuousExecutionManager {
                 continue;
             if (agent.status === 'running')
                 continue;
-            const claimed = await this.claimLeadObligation(workspace, obligation, now);
-            if (!claimed)
-                continue;
-            const message = {
-                id: randomUUID(),
-                role: 'user',
-                content: [
-                    {
-                        type: 'text',
-                        text: `Continuous execution ${obligation.executionId} has a completed worker${obligation.laneId === undefined ? '' : ` for lane ${obligation.laneId}`}. Reconcile the remaining authorized work and continue.`,
-                    },
-                ],
-                source: { kind: 'workflows-lead-return' },
-            };
             try {
-                if (typeof agent.steer !== 'function')
-                    throw new Error('the lead cannot be steered');
-                agent.steer(message);
                 await this.mutateLocked(workspace, async (base) => {
                     const managerState = base;
-                    const current = managerState.leadObligations?.[obligation.obligationId];
-                    if (current === undefined)
+                    const live = managerState.leadObligations?.[obligation.obligationId];
+                    if (live === undefined || live.state !== 'pending') {
                         return { state: base, changed: false, result: undefined };
-                    const queued = managerState.queuedLeadMessages?.[obligation.executionId] ?? [];
+                    }
+                    const liveSummary = base.executions[live.executionId];
+                    if (this.executionClosed(base, live.executionId) ||
+                        liveSummary?.cancellationGeneration !== live.generation) {
+                        return {
+                            state: {
+                                ...base,
+                                leadObligations: {
+                                    ...managerState.leadObligations,
+                                    [live.obligationId]: {
+                                        ...live,
+                                        state: 'blocked',
+                                        reason: 'the execution is stopped or terminal',
+                                        updatedAt: now,
+                                    },
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    }
+                    if (live.attempts >= live.maxAttempts) {
+                        return {
+                            state: {
+                                ...base,
+                                leadObligations: {
+                                    ...managerState.leadObligations,
+                                    [live.obligationId]: {
+                                        ...live,
+                                        state: 'blocked',
+                                        reason: 'lead return attempts exhausted',
+                                        updatedAt: now,
+                                    },
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    }
+                    if (Object.values(managerState.leadObligations ?? {}).some((other) => other.obligationId !== live.obligationId &&
+                        other.rootSessionId === live.rootSessionId &&
+                        other.state === 'delivering')) {
+                        return { state: base, changed: false, result: undefined };
+                    }
+                    if (this.options.continuationAllowed !== undefined) {
+                        let allowed = false;
+                        try {
+                            allowed = await this.options.continuationAllowed(workspace, live.rootSessionId);
+                        }
+                        catch {
+                            allowed = false;
+                        }
+                        if (!allowed)
+                            return { state: base, changed: false, result: undefined };
+                    }
+                    const liveAgent = adapter?.agent(live.rootSessionId);
+                    if (liveAgent === undefined || liveAgent.status === 'running') {
+                        return { state: base, changed: false, result: undefined };
+                    }
+                    const message = {
+                        id: randomUUID(),
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'text',
+                                text: `Continuous execution ${live.executionId} has a completed worker${live.laneId === undefined ? '' : ` for lane ${live.laneId}`}. Reconcile the remaining authorized work and continue.`,
+                            },
+                        ],
+                        source: { kind: 'workflows-lead-return' },
+                    };
+                    try {
+                        if (typeof liveAgent.steer !== 'function')
+                            throw new Error('the lead cannot be steered');
+                        liveAgent.steer(message);
+                    }
+                    catch (error) {
+                        return {
+                            state: {
+                                ...base,
+                                leadObligations: {
+                                    ...managerState.leadObligations,
+                                    [live.obligationId]: {
+                                        ...live,
+                                        state: 'pending',
+                                        attempts: live.attempts + 1,
+                                        reason: error instanceof Error ? error.message.slice(0, 200) : 'lead delivery failed',
+                                        updatedAt: now,
+                                    },
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    }
+                    const queued = managerState.queuedLeadMessages?.[live.executionId] ?? [];
                     return {
                         state: {
                             ...base,
                             leadObligations: {
                                 ...managerState.leadObligations,
-                                [obligation.obligationId]: {
-                                    ...current,
+                                [live.obligationId]: {
+                                    ...live,
                                     state: 'delivered',
                                     messageId: message.id,
                                     deliveredAt: now,
@@ -1349,7 +1483,7 @@ export class ContinuousExecutionManager {
                             },
                             queuedLeadMessages: {
                                 ...(managerState.queuedLeadMessages ?? {}),
-                                [obligation.executionId]: [...new Set([...queued, message.id])],
+                                [live.executionId]: [...new Set([...queued, message.id])],
                             },
                         },
                         changed: true,
@@ -1357,57 +1491,10 @@ export class ContinuousExecutionManager {
                     };
                 });
             }
-            catch (error) {
-                await this.updateLeadObligation(workspace, obligation.obligationId, {
-                    state: 'pending',
-                    attempts: obligation.attempts + 1,
-                    reason: error instanceof Error ? error.message.slice(0, 200) : 'lead delivery failed',
-                    updatedAt: now,
-                });
+            catch {
+                // A failed transactional delivery leaves the persisted obligation unchanged.
             }
         }
-    }
-    async claimLeadObligation(workspace, obligation, now) {
-        let claimed = false;
-        try {
-            await this.mutateLocked(workspace, async (base) => {
-                const state = base;
-                const current = state.leadObligations?.[obligation.obligationId];
-                if (current === undefined || current.state !== 'pending') {
-                    return { state: base, changed: false, result: undefined };
-                }
-                const summary = base.executions[obligation.executionId];
-                if (summary === undefined ||
-                    summary.state === 'stopped' ||
-                    summary.state === 'stopping' ||
-                    summary.state === 'completed' ||
-                    summary.state === 'failed' ||
-                    base.stopped[obligation.executionId] !== undefined ||
-                    summary.cancellationGeneration !== current.generation) {
-                    return { state: base, changed: false, result: undefined };
-                }
-                claimed = true;
-                return {
-                    state: {
-                        ...base,
-                        leadObligations: {
-                            ...state.leadObligations,
-                            [obligation.obligationId]: {
-                                ...current,
-                                state: 'delivering',
-                                updatedAt: now,
-                            },
-                        },
-                    },
-                    changed: true,
-                    result: undefined,
-                };
-            });
-        }
-        catch {
-            return false;
-        }
-        return claimed;
     }
     async updateLeadObligation(workspace, obligationId, patch) {
         try {
@@ -1682,36 +1769,25 @@ export class ContinuousExecutionManager {
         if (this.options.assessmentRoute !== undefined) {
             observations.assessmentRoute = this.options.assessmentRoute;
         }
-        const snapshot = (() => {
-            try {
-                return this.options.metrics?.snapshot();
+        const usageFor = this.options.metrics?.usageFor;
+        if (typeof usageFor === 'function') {
+            const usageByExecution = {};
+            for (const summary of Object.values(state.executions)) {
+                if (summary.workspaceId !== workspace && summary.repositoryId !== workspace) {
+                    continue;
+                }
+                try {
+                    const usage = usageFor.call(this.options.metrics, summary.executionId);
+                    if (usage !== undefined)
+                        usageByExecution[summary.executionId] = usage;
+                }
+                catch {
+                    // Unavailable metrics stay unknown for this execution.
+                }
             }
-            catch {
-                return undefined;
+            if (Object.keys(usageByExecution).length > 0) {
+                observations.usageByExecution = usageByExecution;
             }
-        })();
-        if (snapshot !== undefined) {
-            const timer = snapshot.assessments.buckets.timer;
-            const events = snapshot.assessments.buckets.events;
-            observations.usage = {
-                timerCount: timer.assessments,
-                eventCount: events.assessments,
-                inputTokens: timer.inputTokens + events.inputTokens,
-                outputTokens: timer.outputTokens + events.outputTokens,
-                unknown: timer.unknownUsageAssessments > 0 || events.unknownUsageAssessments > 0,
-                timer: {
-                    runs: timer.assessments,
-                    inputTokens: timer.inputTokens,
-                    outputTokens: timer.outputTokens,
-                    unknown: timer.unknownUsageAssessments > 0,
-                },
-                events: {
-                    runs: events.assessments,
-                    inputTokens: events.inputTokens,
-                    outputTokens: events.outputTokens,
-                    unknown: events.unknownUsageAssessments > 0,
-                },
-            };
         }
         const [runtimeObs, customObs] = await Promise.all([
             adapterEnvironment === undefined
@@ -1912,6 +1988,9 @@ export class ContinuousExecutionManager {
                 return fresh;
             },
             submit: async (submission) => {
+                const queued = this.writeQueues.get(workspace);
+                if (queued !== undefined)
+                    await queued;
                 const fresh = await this.readVerified(workspace);
                 if (fresh.status !== 'ok') {
                     throw new SubagentAssignmentError('STATE_UNAVAILABLE', 'the execution state cannot be verified; no assignment was started', true);
@@ -1937,6 +2016,13 @@ export class ContinuousExecutionManager {
                     submission.mode === 'write') {
                     throw new SubagentAssignmentError('DELEGATION_FORBIDDEN', 'the owner forbids implementation delegation; no worker was started');
                 }
+                const durableIntent = fresh.state.assignments[submission.attempt.assignmentId];
+                if (durableIntent === undefined ||
+                    durableIntent.executionId !== submission.executionId ||
+                    durableIntent.laneId !== submission.laneId ||
+                    (durableIntent.attemptState !== 'intent' && durableIntent.attemptState !== 'submitted')) {
+                    throw new SubagentAssignmentError('STATE_UNAVAILABLE', 'the assignment intent was not durably recorded; no assignment was started', true);
+                }
                 const runtime = adapter.runtime();
                 if (runtime === undefined) {
                     throw new SubagentAssignmentError('RUNTIME_UNAVAILABLE', 'the subagent runtime is unavailable; no assignment was started', true);
@@ -1945,13 +2031,60 @@ export class ContinuousExecutionManager {
                 if (parent === undefined) {
                     throw new SubagentAssignmentError('PARENT_UNAVAILABLE', 'the authorized root session is offline; no assignment was started');
                 }
+                const controller = new AbortController();
+                const controllers = this.activationControllers.get(submission.executionId) ?? new Set();
+                controllers.add(controller);
+                this.activationControllers.set(submission.executionId, controllers);
+                const expectedCancellation = freshSummary.cancellationGeneration;
+                const expectedGeneration = freshSummary.generation;
                 const task = submitAssignment({
                     runtime,
                     parent,
                     submission,
                     provider: submission.provider ?? 'spawn',
                     delivery: 'parent',
+                    signal: controller.signal,
                     now: this.options.now,
+                })
+                    .then(async (ack) => {
+                    const after = await this.readVerified(workspace);
+                    const afterSummary = after.status === 'ok' ? after.state.executions[submission.executionId] : undefined;
+                    const changedAfterDispatch = controller.signal.aborted ||
+                        after.status !== 'ok' ||
+                        afterSummary === undefined ||
+                        afterSummary.state === 'stopped' ||
+                        afterSummary.state === 'stopping' ||
+                        after.state.stopped[submission.executionId] !== undefined ||
+                        afterSummary.cancellationGeneration !== expectedCancellation ||
+                        afterSummary.generation !== expectedGeneration;
+                    if (changedAfterDispatch) {
+                        let interrupted = false;
+                        try {
+                            if (typeof runtime.interrupt === 'function') {
+                                runtime.interrupt(ack.childId, { kind: 'user' });
+                                interrupted = true;
+                            }
+                        }
+                        catch {
+                            interrupted = false;
+                        }
+                        if (!interrupted) {
+                            const child = adapter.agent(ack.childId);
+                            try {
+                                child?.cancel?.({ kind: 'user' });
+                            }
+                            catch {
+                                // The published child already settled or cannot be reached.
+                            }
+                        }
+                        throw new SubagentAssignmentError('EXECUTION_STOPPED', 'the execution changed or stopped while the assignment was in flight; the child was cancelled');
+                    }
+                    return ack;
+                })
+                    .finally(() => {
+                    controllers.delete(controller);
+                    if (controllers.size === 0)
+                        this.activationControllers.delete(submission.executionId);
                 });
                 pendingSubmits.push(task);
                 return task;
@@ -2019,38 +2152,40 @@ export class ContinuousExecutionManager {
     async observeRuntime(workspace, observation) {
         if (!this.enabled || this.disposed || this.options.runtime === undefined)
             return;
-        const loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok')
-            return;
-        const seen = Object.values(loaded.state.assignments).some((attempt) => (observation.assignmentId !== undefined &&
-            attempt.assignmentId === observation.assignmentId) ||
-            (observation.childId !== '' && attempt.childId === observation.childId));
-        if (!seen)
-            return;
-        const adapter = this.options.runtime;
-        if (adapter === undefined)
-            return;
-        const state = loaded.state;
-        const scheduler = new ExecutionScheduler({
-            clock: createSystemSchedulerClock(),
-            state,
-            observe: () => this.runtimeEnvironment(workspace, state) ?? {},
-            submit: () => {
-                throw new Error('observation-only scheduler cannot submit');
-            },
-            onStateChange: (nextState, change) => {
-                const write = this.enqueueSchedulerStateWrite(workspace, nextState, change);
-                this.writeQueues.set(workspace, write);
-            },
-        });
+        let seen = false;
         try {
-            scheduler.applyObservations([observation]);
-            await this.writeQueues.get(workspace);
+            await this.mutateLocked(workspace, async (base) => {
+                const present = Object.values(base.assignments).some((attempt) => (observation.assignmentId !== undefined &&
+                    attempt.assignmentId === observation.assignmentId) ||
+                    (observation.childId !== '' && attempt.childId === observation.childId));
+                if (!present)
+                    return { state: base, changed: false, result: undefined };
+                seen = true;
+                const scheduler = new ExecutionScheduler({
+                    clock: createSystemSchedulerClock(),
+                    state: base,
+                    observe: () => this.runtimeEnvironment(workspace, base) ?? {},
+                    submit: () => {
+                        throw new Error('observation-only scheduler cannot submit');
+                    },
+                });
+                try {
+                    scheduler.applyObservations([observation]);
+                    const next = scheduler.snapshot();
+                    if (next === base)
+                        return { state: base, changed: false, result: undefined };
+                    return { state: next, changed: true, result: undefined };
+                }
+                finally {
+                    scheduler.dispose();
+                }
+            });
         }
-        finally {
-            scheduler.dispose();
+        catch {
+            // An unverifiable observation never damages the signed registry.
         }
-        await this.requestReconcile(workspace);
+        if (seen)
+            await this.requestReconcile(workspace);
     }
     /**
      * Record the Host observation sequence of a checkpoint or worker-start tool
@@ -2077,43 +2212,25 @@ export class ContinuousExecutionManager {
                     ...(state.observationSequences ?? {}),
                     [key]: sequence,
                 };
-                let assignments = base.assignments;
+                let workerStartDeclarations = state.workerStartDeclarations;
                 if (input?.kind === 'worker_start' && input.arguments !== undefined) {
                     const tags = startTagsOf(input.arguments);
-                    if (tags.length === 1) {
-                        const tag = tags[0];
-                        const candidates = Object.values(base.assignments)
-                            .filter((attempt) => {
-                            if (attempt.attemptState !== 'confirmed' || attempt.hostStartSequence !== undefined)
-                                return false;
-                            const execution = base.executions[attempt.executionId];
-                            if (execution === undefined || execution.rootSessionId !== sessionId)
-                                return false;
-                            if (attempt.tag !== tag.text)
-                                return false;
-                            const lane = execution.lanes.find((entry) => entry.id === attempt.laneId);
-                            if (lane === undefined)
-                                return false;
-                            if (tag.kind === 'plan') {
-                                const planKey = `${tag.change ?? ''}#${String(tag.n ?? '')}`;
-                                return (lane.id === planKey ||
-                                    lane.child?.parentPlanKey === planKey ||
-                                    attempt.metadata?.parentPlanKey === planKey);
-                            }
-                            return lane.id === tag.laneId || attempt.laneId === tag.laneId;
-                        })
-                            .sort((left, right) => (right.confirmedAt ?? 0) - (left.confirmedAt ?? 0));
-                        const matched = candidates[0];
-                        if (matched !== undefined) {
-                            assignments = {
-                                ...base.assignments,
-                                [matched.assignmentId]: {
-                                    ...matched,
-                                    hostStartSequence: sequence,
-                                },
-                            };
-                            changed = true;
-                        }
+                    const tag = tags.length === 1 ? tags[0]?.text : undefined;
+                    const previousDeclaration = state.workerStartDeclarations?.[key];
+                    if (previousDeclaration === undefined ||
+                        previousDeclaration.sequence !== sequence ||
+                        previousDeclaration.tag !== tag) {
+                        workerStartDeclarations = {
+                            ...(state.workerStartDeclarations ?? {}),
+                            [key]: {
+                                sessionId,
+                                callId,
+                                sequence,
+                                ...(tag === undefined ? {} : { tag }),
+                                at: this.now(),
+                            },
+                        };
+                        changed = true;
                     }
                 }
                 if (!changed)
@@ -2121,7 +2238,7 @@ export class ContinuousExecutionManager {
                 const next = {
                     ...base,
                     observationSequences,
-                    assignments,
+                    ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
                 };
                 return { state: next, changed: true, result: undefined };
             });
@@ -2145,19 +2262,26 @@ export class ContinuousExecutionManager {
             }
         }
     }
-    summaryFor(state, workspace, sessionId) {
+    summaryFor(state, workspace, sessionId, goalEpoch) {
         const candidates = Object.values(state.executions)
             .filter((summary) => summary.rootSessionId === sessionId &&
-            (summary.workspaceId === workspace || summary.repositoryId === workspace))
+            (summary.workspaceId === workspace || summary.repositoryId === workspace) &&
+            (goalEpoch === undefined ||
+                state.authorizations[summary.authorizationId]?.goalEpoch === undefined ||
+                state.authorizations[summary.authorizationId]?.goalEpoch?.split(':')[0] ===
+                    goalEpoch.split(':')[0]))
             .sort((left, right) => right.generation - left.generation ||
             right.scopeRevision - left.scopeRevision ||
             right.cancellationGeneration - left.cancellationGeneration);
         return candidates[0];
     }
-    authorizationFor(state, workspace, sessionId) {
+    authorizationFor(state, workspace, sessionId, goalEpoch) {
         return Object.values(state.authorizations)
             .filter((authorization) => authorization.rootSessionId === sessionId &&
-            (authorization.workspaceId === workspace || authorization.repositoryId === workspace))
+            (authorization.workspaceId === workspace || authorization.repositoryId === workspace) &&
+            (goalEpoch === undefined ||
+                authorization.goalEpoch === undefined ||
+                authorization.goalEpoch.split(':')[0] === goalEpoch.split(':')[0]))
             .sort((left, right) => right.generation - left.generation || right.scopeRevision - left.scopeRevision)[0];
     }
     liveLanes(state, summary) {
@@ -2169,11 +2293,26 @@ export class ContinuousExecutionManager {
             const lane = laneIndex.get(attempt.laneId);
             if (lane === undefined)
                 continue;
+            const record = attempt;
+            const attemptMode = record.metadata?.mode ?? lane.mode;
+            const attemptOwner = record.owner ?? record.metadata?.owner ?? lane.owner ?? summary.rootSessionId;
+            const attemptScope = record.scope ?? record.metadata?.scope ?? lane.paths;
+            if (attempt.generation !== summary.generation ||
+                attempt.fingerprint !== lane.fingerprint ||
+                attemptMode !== lane.mode ||
+                attemptOwner !== (lane.owner ?? summary.rootSessionId) ||
+                JSON.stringify([...attemptScope].sort()) !== JSON.stringify([...lane.paths].sort()) ||
+                (lane.worktree !== undefined &&
+                    attempt.root !== undefined &&
+                    attempt.root.replaceAll('\\', '/').toLowerCase() !==
+                        lane.worktree.replaceAll('\\', '/').toLowerCase())) {
+                continue;
+            }
             const confirmedAt = attempt.confirmedAt ?? attempt.startedAt ?? 0;
             live.push({
                 laneId: lane.id,
                 assignmentId: attempt.assignmentId,
-                fingerprint: lane.fingerprint,
+                fingerprint: attempt.fingerprint,
                 confirmedAt,
                 ...(attempt.startedAt === undefined ? {} : { startedAt: attempt.startedAt }),
                 tag: attempt.tag,
@@ -2225,13 +2364,23 @@ export class ContinuousExecutionManager {
         const obligations = [];
         const executionId = summary?.executionId ??
             (authorization === undefined ? undefined : `exec-${authorization.authorizationId}`);
-        const outcomes = summary?.outcomes ?? authorization?.outcomes ?? [];
+        const outcomes = authorization?.outcomes ?? summary?.outcomes ?? [];
         const units = summary?.units ?? [];
         const lanes = summary?.lanes ??
             (state === undefined || executionId === undefined
                 ? []
                 : Object.values(state.lanes).filter((lane) => lane.executionId === executionId));
         const lanesForUnit = (unitId) => lanes.filter((lane) => lane.unitId === unitId);
+        const laneVerified = (lane) => {
+            if (lane.state !== 'completed')
+                return false;
+            if (state === undefined || executionId === undefined)
+                return true;
+            return Object.values(state.assignments).some((attempt) => attempt.executionId === executionId &&
+                attempt.laneId === lane.id &&
+                (attempt.attemptState === 'confirmed' ||
+                    (attempt.attemptState === 'exited' && attempt.confirmedAt !== undefined)));
+        };
         for (const outcome of outcomes) {
             const mapped = this.unitsForOutcome(outcomes, units, outcome.id);
             const mappedLanes = mapped.flatMap((unit) => lanesForUnit(unit.id));
@@ -2239,10 +2388,8 @@ export class ContinuousExecutionManager {
                 mapped.every((unit) => {
                     const unitLanes = lanesForUnit(unit.id);
                     const tasksCompleted = unit.tasks.length === 0 ||
-                        unit.tasks.every((task) => unitLanes.some((lane) => lane.state === 'completed' && lane.taskCoverage.includes(task)));
-                    return (unitLanes.length > 0 &&
-                        unitLanes.every((lane) => lane.state === 'completed') &&
-                        tasksCompleted);
+                        unit.tasks.every((task) => unitLanes.some((lane) => laneVerified(lane) && lane.taskCoverage.includes(task)));
+                    return (unitLanes.length > 0 && unitLanes.every((lane) => laneVerified(lane)) && tasksCompleted);
                 });
             obligations.push({
                 id: `outcome:${outcome.id}`,
@@ -2262,7 +2409,7 @@ export class ContinuousExecutionManager {
         }
         for (const unit of units) {
             const unitLanes = lanesForUnit(unit.id);
-            const completed = unitLanes.length > 0 && unitLanes.every((lane) => lane.state === 'completed');
+            const completed = unitLanes.length > 0 && unitLanes.every((lane) => laneVerified(lane));
             obligations.push({
                 id: `unit:${unit.id}`,
                 kind: 'other',
@@ -2280,7 +2427,7 @@ export class ContinuousExecutionManager {
             });
             for (const task of unit.tasks) {
                 const covering = unitLanes.filter((lane) => lane.taskCoverage.includes(task));
-                const taskCompleted = covering.length > 0 && covering.every((lane) => lane.state === 'completed');
+                const taskCompleted = covering.length > 0 && covering.every((lane) => laneVerified(lane));
                 obligations.push({
                     id: `task:${unit.id}:${task}`,
                     kind: 'task',
@@ -2295,6 +2442,35 @@ export class ContinuousExecutionManager {
                                 .join(', ')}`,
                         }
                         : {}),
+                });
+            }
+        }
+        if (authorization !== undefined && summary !== undefined) {
+            for (const unitId of authorization.units) {
+                if (units.some((unit) => unit.id === unitId))
+                    continue;
+                obligations.push({
+                    id: `authorized-unit:${unitId}`,
+                    kind: 'other',
+                    state: 'missing',
+                    verified: false,
+                    current: true,
+                });
+            }
+        }
+        if (state !== undefined && executionId !== undefined) {
+            const managerState = state;
+            for (const obligation of Object.values(managerState.leadObligations ?? {})) {
+                if (obligation.executionId !== executionId)
+                    continue;
+                if (obligation.state === 'delivered')
+                    continue;
+                obligations.push({
+                    id: `handoff:${obligation.obligationId}`,
+                    kind: 'handoff',
+                    state: obligation.state,
+                    verified: false,
+                    current: true,
                 });
             }
         }
@@ -2420,11 +2596,33 @@ export class ContinuousExecutionManager {
             !summary.lanes.some((lane) => (lane.state === 'planned' || lane.state === 'ready') &&
                 lane.kind !== 'lead' &&
                 !liveIds.has(lane.id));
-        const occupiedReservationIds = [...new Set(live.map((lane) => lane.assignmentId))].sort();
+        const declarations = Object.values(state.workerStartDeclarations ?? {})
+            .filter((entry) => entry.sessionId === summary.rootSessionId && entry.tag !== undefined)
+            .sort((left, right) => left.sequence - right.sequence);
+        const usedSequences = new Set();
+        const occupiedCapacity = computeSchedulingCapacity(state, this.runtimeEnvironment(summary.workspaceId, state) ?? {}, {});
+        const occupiedRepository = occupiedCapacity.repositories[summary.repositoryId];
+        const occupiedTree = occupiedCapacity.trees[summary.rootSessionId];
+        const occupiedReservationIds = [
+            ...new Set([
+                ...(occupiedRepository?.occupyingIds ?? []),
+                ...(occupiedTree?.occupyingIds ?? []),
+                ...live.filter((lane) => lane.mode === 'write').map((lane) => lane.assignmentId),
+            ]),
+        ].sort();
         const confirmedStarts = Object.values(state.assignments)
             .filter((attempt) => attempt.executionId === summary.executionId && attempt.attemptState === 'confirmed')
             .flatMap((attempt) => {
-            const sequence = attempt.hostStartSequence;
+            let sequence = attempt.hostStartSequence;
+            if (sequence === undefined) {
+                const declaration = declarations.find((entry) => entry.tag === attempt.tag &&
+                    !usedSequences.has(entry.sequence) &&
+                    entry.at <= (attempt.confirmedAt ?? 0));
+                if (declaration !== undefined) {
+                    sequence = declaration.sequence;
+                    usedSequences.add(sequence);
+                }
+            }
             if (sequence === undefined)
                 return [];
             return [
@@ -2454,6 +2652,7 @@ export class ContinuousExecutionManager {
             snapshotGeneration: state.generation,
             writingLimit: summary.writingLimit,
             runtimeLimit,
+            resourceLimit: occupiedRepository?.limit,
             live,
             queued,
             remaining,
@@ -2512,6 +2711,42 @@ export class ContinuousExecutionManager {
                 ? bottleneck.blockingLanes.filter((entry) => typeof entry === 'string')
                 : [];
             const target = snapshot.queued.find((lane) => blocking.includes(lane.laneId)) ?? snapshot.queued[0];
+            const declarationKey = `${request.sessionId}\u0000${request.checkpointId}\u0000${bottleneck.id.trim()}`;
+            const originalDeclaration = state.remedyDeclarations?.[declarationKey];
+            const observationSequencesForDeclaration = state.observationSequences ?? {};
+            const declarationSequence = observationSequencesForDeclaration[`${request.sessionId}\u0000${request.callId}`];
+            if (request.previousRecord === undefined &&
+                originalDeclaration === undefined &&
+                target !== undefined) {
+                try {
+                    await this.mutateLocked(request.workspace, async (base) => {
+                        const registry = base;
+                        if (registry.remedyDeclarations?.[declarationKey] !== undefined) {
+                            return { state: base, changed: false, result: undefined };
+                        }
+                        return {
+                            state: {
+                                ...base,
+                                remedyDeclarations: {
+                                    ...(registry.remedyDeclarations ?? {}),
+                                    [declarationKey]: {
+                                        callId: request.callId,
+                                        bottleneckId: bottleneck.id.trim(),
+                                        laneId: target.laneId,
+                                        fingerprint: target.fingerprint,
+                                        ...(declarationSequence === undefined ? {} : { sequence: declarationSequence }),
+                                    },
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    });
+                }
+                catch {
+                    // A failed declaration write never authorizes a remedy lineage.
+                }
+            }
             if (target !== undefined) {
                 const issued = issueCapacityDeferral({
                     snapshot,
@@ -2545,17 +2780,16 @@ export class ContinuousExecutionManager {
                 const refreshSequence = observationSequenceFor(request.callId);
                 const expectedLaneId = typeof previousDeferral?.laneId === 'string'
                     ? previousDeferral.laneId
-                    : blocking.length === 1
-                        ? blocking[0]
-                        : undefined;
+                    : (originalDeclaration?.laneId ?? (blocking.length === 1 ? blocking[0] : undefined));
                 const expectedFingerprint = typeof previousDeferral?.targetFingerprint === 'string'
                     ? previousDeferral.targetFingerprint
-                    : undefined;
+                    : originalDeclaration?.fingerprint;
                 const confirmed = (snapshot.confirmedStarts ?? []).find((start) => start.confirmed === true &&
                     start.kind !== 'continuation' &&
                     (blocking.length === 0 || blocking.includes(start.laneId)) &&
                     (expectedLaneId === undefined || start.laneId === expectedLaneId) &&
-                    (expectedFingerprint === undefined || start.fingerprint === expectedFingerprint) &&
+                    expectedFingerprint !== undefined &&
+                    start.fingerprint === expectedFingerprint &&
                     (previousDeferral === undefined ||
                         previousDeferral.bottleneckId === undefined ||
                         previousDeferral.bottleneckId === bottleneck.id) &&
@@ -2621,9 +2855,9 @@ export class ContinuousExecutionManager {
         if (pendingIntake !== undefined) {
             return `managed completion refused: an unresolved owner decision is pending (${pendingIntake.message.slice(0, 200)})`;
         }
-        const summary = this.summaryFor(state, request.workspace, request.sessionId);
+        const summary = this.summaryFor(state, request.workspace, request.sessionId, request.goalEpoch);
         const authorization = summary === undefined
-            ? this.authorizationFor(state, request.workspace, request.sessionId)
+            ? this.authorizationFor(state, request.workspace, request.sessionId, request.goalEpoch)
             : state.authorizations[summary.authorizationId];
         if (summary === undefined && authorization === undefined)
             return undefined;
@@ -2694,18 +2928,38 @@ export class ContinuousExecutionManager {
         const authorization = state.authorizations[summary.authorizationId];
         if (authorization === undefined)
             return undefined;
+        if (summary.state === 'stopped' ||
+            summary.state === 'stopping' ||
+            summary.state === 'completed' ||
+            summary.state === 'failed' ||
+            state.stopped[summary.executionId] !== undefined) {
+            return undefined;
+        }
         const identity = request.kind === 'plan'
             ? request.change === undefined
                 ? request.laneId
                 : `${request.change}#${String(request.n ?? '')}`
             : request.laneId;
-        const lane = summary.lanes.find((candidate) => candidate.id === identity ||
-            (request.kind === 'plan' && candidate.child?.parentPlanKey === identity));
+        const lane = summary.lanes.find((candidate) => candidate.id === identity) ??
+            (request.kind === 'plan'
+                ? summary.lanes.find((candidate) => candidate.child?.parentPlanKey === identity)
+                : undefined);
         if (lane === undefined)
             return undefined;
-        const assignment = Object.values(state.assignments).find((attempt) => attempt.executionId === summary.executionId &&
+        const candidateAssignments = Object.values(state.assignments).filter((attempt) => attempt.executionId === summary.executionId &&
             attempt.laneId === lane.id &&
             attempt.attemptState === 'confirmed');
+        const assignment = candidateAssignments.find((attempt) => {
+            const record = attempt;
+            const metadata = record.metadata;
+            return (attempt.generation === summary.generation &&
+                attempt.fingerprint === lane.fingerprint &&
+                (metadata?.mode ?? lane.mode) === lane.mode &&
+                (record.owner ?? metadata?.owner ?? lane.owner ?? summary.rootSessionId) ===
+                    (lane.owner ?? summary.rootSessionId) &&
+                JSON.stringify([...(record.scope ?? metadata?.scope ?? lane.paths)].sort()) ===
+                    JSON.stringify([...lane.paths].sort()));
+        });
         if (assignment === undefined)
             return undefined;
         const metadata = assignment.metadata;
@@ -2733,20 +2987,22 @@ export class ContinuousExecutionManager {
                 checkpointId,
                 laneId: lane.id,
             };
+        const record = assignment;
+        const stored = record.metadata;
         const binding = {
             executionId: summary.executionId,
             scopeRevision: summary.scopeRevision,
             rootSessionId: summary.rootSessionId,
-            originTurn,
-            checkpointId,
+            originTurn: stored?.originTurn ?? record.originTurn ?? originTurn,
+            checkpointId: stored?.checkpointId ?? record.checkpointId ?? checkpointId,
             laneId: lane.id,
-            owner: lane.owner ?? summary.rootSessionId,
-            scope: lane.paths,
-            mode: lane.mode,
-            fingerprint: lane.fingerprint,
+            owner: record.owner ?? stored?.owner ?? lane.owner ?? summary.rootSessionId,
+            scope: record.scope ?? stored?.scope ?? lane.paths,
+            mode: stored?.mode ?? lane.mode,
+            fingerprint: assignment.fingerprint,
             assignmentId: assignment.assignmentId,
             ...(assignment.root === undefined ? {} : { root: assignment.root }),
-            generation: summary.generation,
+            generation: assignment.generation,
             tag: assignment.tag,
             ...(planKey === undefined ? {} : { planKey }),
             ...(assignment.childId === undefined ? {} : { childId: assignment.childId }),
@@ -2816,6 +3072,11 @@ export class ContinuousExecutionManager {
             currentGeneration: summary.generation,
             currentRegistryGeneration: state.generation,
             currentFingerprints,
+            lanes: summary.lanes,
+            children: summary.lanes.flatMap((lane) => (lane.child === undefined ? [] : [lane.child])),
+            blockedLaneIds: summary.lanes
+                .filter((lane) => lane.state === 'blocked')
+                .map((lane) => lane.id),
         };
     }
 }

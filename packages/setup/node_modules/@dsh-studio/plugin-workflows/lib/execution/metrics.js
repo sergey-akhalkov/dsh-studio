@@ -134,6 +134,7 @@ export function measureDrift(samples) {
 }
 /** Accumulates delivery measurements without double-charging repeated ids. */
 export class ExecutionMetrics {
+    usageByExecution = new Map();
     durationSamples = new Map();
     seenAssessments = new Set();
     seenTriggerIds = new Set();
@@ -274,6 +275,14 @@ export class ExecutionMetrics {
         };
         addCost(bucket);
         addCost(causeBucket);
+        if (input.executionId !== undefined && input.executionId !== '') {
+            const perExecution = this.usageByExecution.get(input.executionId) ?? {
+                timer: emptyBucket(),
+                events: emptyBucket(),
+            };
+            addCost(perExecution[bucketName]);
+            this.usageByExecution.set(input.executionId, perExecution);
+        }
         addRoute(this.routes, input.route);
         this.attempts += attempts;
         this.retries += retryCount;
@@ -316,6 +325,27 @@ export class ExecutionMetrics {
         const measured = { ...measureDrift(samples), runId };
         this.seenDriftRuns.set(runId, measured);
         return measured;
+    }
+    usageFor(executionId) {
+        const perExecution = this.usageByExecution.get(executionId);
+        if (perExecution === undefined)
+            return undefined;
+        return {
+            timer: {
+                runs: perExecution.timer.assessments,
+                inputTokens: perExecution.timer.inputTokens,
+                outputTokens: perExecution.timer.outputTokens,
+                unknown: perExecution.timer.unknownUsageAssessments > 0,
+            },
+            events: {
+                runs: perExecution.events.assessments,
+                inputTokens: perExecution.events.inputTokens,
+                outputTokens: perExecution.events.outputTokens,
+                unknown: perExecution.events.unknownUsageAssessments > 0,
+            },
+            unknown: perExecution.timer.unknownUsageAssessments > 0 ||
+                perExecution.events.unknownUsageAssessments > 0,
+        };
     }
     recordOverhead(kind, amount) {
         if (!Number.isFinite(amount) || amount <= 0)

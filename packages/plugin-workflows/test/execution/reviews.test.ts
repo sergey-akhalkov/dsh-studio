@@ -2028,6 +2028,38 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
     )
   })
 
+  it('rejects a worker base revision that hides commits authored on the handoff branch', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const wt = await addWorktree(root, container, 'wt-substituted-base', 'lane/substituted')
+    await write(wt, 'openspec/changes/auth/reviews/fakeapproval.json', '{}\n')
+    await commit(wt, 'worker approval commit')
+    const approvalHead = git(wt, 'rev-parse', 'HEAD')
+    await write(wt, 'src/alpha/a.ts', 'export const a = 1\n')
+    const head = await commit(wt, 'worker code commit')
+    const substituted = await beginSiblingHandoff({
+      workspace: root,
+      report: {
+        ...reportFor({
+          root,
+          planKey: 'auth#1',
+          laneId: 'auth#1',
+          owner: 'worker-base',
+          baseHead,
+          implHead: head,
+          completedTaskIds: [alphaOne],
+          changedPaths: ['src/alpha/a.ts'],
+          branch: 'lane/substituted',
+          worktree: wt,
+        }),
+        baseRevision: approvalHead,
+      },
+      leadSessionId: 'lead-1',
+    })
+    expect(substituted).toMatchObject({ ok: false, code: 'base_mismatch' })
+  })
+
   it('requires passing Host-bound checks before the lead tick', async () => {
     const { root, container } = await alphaRepo()
     const baseHead = git(root, 'rev-parse', 'HEAD')
@@ -2064,6 +2096,26 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
         leadSessionId: 'lead-1',
       }),
     ).toMatchObject({ ok: false, code: 'checks_failed' })
+    expect(
+      await beginSiblingHandoff({
+        workspace: root,
+        report: {
+          ...report,
+          checks: [{ command: 'node --check src/alpha/a.ts', passed: true, revision: baseHead }],
+        },
+        leadSessionId: 'lead-1',
+      }),
+    ).toMatchObject({ ok: false, code: 'checks_stale_revision' })
+    expect(
+      await beginSiblingHandoff({
+        workspace: root,
+        report: {
+          ...report,
+          checks: [{ command: 'node --check src/alpha/a.ts', passed: true }],
+        },
+        leadSessionId: 'lead-1',
+      }),
+    ).toMatchObject({ ok: false, code: 'checks_missing_revision' })
     const accepted = await beginSiblingHandoff({
       workspace: root,
       report,

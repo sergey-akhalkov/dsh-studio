@@ -17,7 +17,6 @@ import {
   buildCheckpointCoverage,
   issueCapacityDeferral,
   type ManagedCapacityDeferral,
-  type ManagedCheckpointGateContext,
   type ManagedCheckpointSnapshot,
   type ManagedLiveLane,
   type ManagedQueuedLane,
@@ -1779,7 +1778,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       const summary = freshState.executions[obligation.executionId]
       if (
         this.executionClosed(freshState, obligation.executionId) ||
-        summary.cancellationGeneration !== obligation.generation
+        summary?.cancellationGeneration !== obligation.generation
       ) {
         await this.updateLeadObligation(workspace, obligation.obligationId, {
           state: 'blocked',
@@ -2907,6 +2906,8 @@ export class ContinuousExecutionManager implements ExecutionService {
       const lane = laneIndex.get(attempt.laneId)
       if (lane === undefined) continue
       const record = attempt as ManagerAssignmentAttempt & {
+        readonly owner?: string
+        readonly scope?: readonly string[]
         readonly metadata?: {
           readonly mode?: string
           readonly owner?: string
@@ -3408,7 +3409,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         target !== undefined
       ) {
         try {
-          await this.mutateLocked(workspace, async (base) => {
+          await this.mutateLocked(request.workspace, async (base) => {
             const registry = base as ManagerRegistryState
             if (registry.remedyDeclarations?.[declarationKey] !== undefined) {
               return { state: base, changed: false, result: undefined }
@@ -3420,7 +3421,7 @@ export class ContinuousExecutionManager implements ExecutionService {
                   ...(registry.remedyDeclarations ?? {}),
                   [declarationKey]: {
                     callId: request.callId,
-                    bottleneckId: bottleneck.id.trim(),
+                    bottleneckId: (bottleneck.id as string).trim(),
                     laneId: target.laneId,
                     fingerprint: target.fingerprint,
                     ...(declarationSequence === undefined ? {} : { sequence: declarationSequence }),
@@ -3658,8 +3659,21 @@ export class ContinuousExecutionManager implements ExecutionService {
         attempt.laneId === lane.id &&
         attempt.attemptState === 'confirmed',
     )
+    type ResolvedAttempt = ManagerAssignmentAttempt & {
+      readonly owner?: string
+      readonly scope?: readonly string[]
+      readonly originTurn?: number
+      readonly checkpointId?: string
+      readonly metadata?: {
+        readonly mode?: string
+        readonly owner?: string
+        readonly scope?: readonly string[]
+        readonly originTurn?: number
+        readonly checkpointId?: string
+      }
+    }
     const assignment = candidateAssignments.find((attempt) => {
-      const record = attempt as ManagerAssignmentAttempt
+      const record = attempt as ResolvedAttempt
       const metadata = record.metadata
       return (
         attempt.generation === summary.generation &&
@@ -3700,7 +3714,7 @@ export class ContinuousExecutionManager implements ExecutionService {
             checkpointId,
             laneId: lane.id,
           }
-    const record = assignment as ManagerAssignmentAttempt
+    const record = assignment as ResolvedAttempt
     const stored = record.metadata
     const binding = {
       executionId: summary.executionId,

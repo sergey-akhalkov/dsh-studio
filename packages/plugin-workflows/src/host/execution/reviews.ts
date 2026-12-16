@@ -1687,16 +1687,6 @@ export async function submitCodeOnlyCorrection(
         ...(existing.runId === undefined ? {} : { runId: existing.runId }),
       }
     }
-    const row: ReviewDueEntry = {
-      session: '',
-      change: input.change,
-      definition: input.definition.id,
-      unit: 'tasks',
-      unitKey: verdict.unitKey,
-      command: '',
-      covered: input.record.taskIds ?? [verdict.taskId],
-      digest: verdict.correctedDigest,
-    }
     const manual = (input.manualStarts ?? []).find(
       (entry) =>
         entry.change === input.change &&
