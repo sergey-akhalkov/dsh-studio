@@ -6,6 +6,7 @@ import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBl
 import { readMergeState } from './merge-authorization.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
 import { localRecordError, portableRecordError } from './projection.js';
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { numberedTasks } from './tasks.js';
 const SPEC_RECORD = 'spec-review';
 const TASK_RULE = 'task-review';
@@ -212,7 +213,9 @@ export async function evaluateIntegrationReadiness(input) {
             (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')));
     const firstSettled = settled[0];
     if (firstSettled !== undefined) {
-        return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"`, `fix the findings and run the task review again before integration review`);
+        return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"`, firstSettled.verdict === 'FINDINGS'
+            ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
+            : `fix the findings and run the task review again before integration review`);
     }
     const spec = await specPassDigest(workspace, change);
     if (spec.digest === undefined) {

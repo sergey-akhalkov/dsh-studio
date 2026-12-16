@@ -298,7 +298,7 @@ export function evaluateTurnClose(input) {
                 // attempt; the next close also retries it.
                 return reviewRefusal(input, step.id, `step "${step.id}" has a failed dispatch${cause}; retry it with workflows resume before the close`);
             }
-            const text = `the review step "${step.id}" is ${failed?.state ?? 'open'}${failed?.state === 'failed' ? cause : ''}; the review gate has no refusal budget, so fix the findings if any and retry`;
+            const text = `the review step "${step.id}" is ${failed?.state ?? 'open'}${failed?.state === 'failed' ? cause : ''}; the review gate has no refusal budget, so fix reproduced P0 blockers and defer P1 observations in local review records, then retry`;
             return reviewRefusal(input, step.id, text);
         }
         const blocks = blocksForTurn(input.run);

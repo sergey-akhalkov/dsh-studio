@@ -5,6 +5,7 @@ import { writeAtomic } from './approval-store.js';
 import { reviewStoreOf } from './definitions.js';
 import { reviewDigest } from './evidence.js';
 import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewFreshRoundCommand, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
 import { setRunStatus, settleStep, stampReviewPhase, } from './runs.js';
@@ -1270,7 +1271,7 @@ export class ReviewScheduler {
         // so the next close reuses the persisted settlement instead of dispatching
         // another reviewer at the unchanged digest.
         const findings = settled.record.findings.length;
-        const remedy = `fix the findings so the reviewed digest moves, or ${reviewFreshRoundCommand({
+        const freshRound = reviewFreshRoundCommand({
             definition: entry.request.definition,
             run: entry.run,
             change: entry.change,
@@ -1280,7 +1281,10 @@ export class ReviewScheduler {
                     ? {}
                     : { taskId: settled.record.taskId }
                 : { taskId: entry.taskId }),
-        })}`;
+        });
+        const remedy = settled.verdict === 'FINDINGS'
+            ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+            : `fix the findings so the reviewed digest moves, or ${freshRound}`;
         const detail = settled.verdict === 'ERROR' && typeof settled.record.error === 'string'
             ? `: ${settled.record.error.slice(0, 160)}`
             : '';

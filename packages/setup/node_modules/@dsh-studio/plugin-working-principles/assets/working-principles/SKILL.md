@@ -151,18 +151,42 @@ remains, leave the state safe and report the exact blocker and the decision need
 
 Unbounded review is how a working change becomes an endless one: each round finds a new theoretical
 race, the fix moves the reviewed state, and the next round starts over. The budget keeps the
-classification honest. A blocker needs a reproduction through a supported path, because an agent can
-imagine interleavings forever and nobody can test them all; a finding without one is scheduled work.
-Interleavings that require a caller to violate its documented contract are hardening — a real concern
-for the contract's owner, not a reason to hold this change.
+classification honest. A blocker needs a concrete reproduction through a supported path, because an
+agent can imagine interleavings forever and nobody can test them all; a demonstrated defect without
+a blocking reproduction is scheduled P1 work, and an unsupported or speculative concern is not a
+finding. Interleavings that require a caller to violate its documented contract are hardening — a
+real concern for the contract's owner, not a reason to hold this change.
 
-Three rounds is enough for one unit: the first finds the real defects, the second verifies the fixes,
-the third confirms and exposes only drift. After that, the remaining scheduled findings go to the
-written deferral list; the work ships, parks, or the user decides. The same budget applies to tests:
-one regression per fixed defect, at the seam, not a harness for every hypothetical ordering.
+Hypothetical failures, unsupported scenarios, and optional simplification advice outside the verdict
+do not expand the approved envelope or earn another round.
 
-A review that only reports scheduled findings passes and records them; "blocked" is a reproduced
-blocker or a user decision, never a list of worries.
+Each review unit gets one initial review and at most one repair and re-review. A P1-only result
+passes on the first round and its observations stay in the local review record. When a reproduced P0
+requires work, take the first sufficient in-scope repair in this order: remove the unnecessary path;
+eliminate the state that permits the failure; simplify or tighten the contract; reuse or consolidate
+an existing mechanism; repair the shared root cause; add a local guard only when the earlier options
+cannot satisfy the approved contract. Keep required validation, error handling, and safety checks.
+Add one regression per fixed defect at the affected boundary, not a harness for every hypothetical
+ordering, and do not bring new supported scenarios, requirements, or mechanisms beyond the approved
+plan into a repair round; record a proposed scope change separately.
+
+If a P0 remains after the repair round, stop patching locally: send the work back to design or park
+the change. A repeated failure class is a prompt to examine the structural cause before another
+edit. The budget never grants approval and never caps engine review eligibility; only a current
+`PASS` ends the obligation. A review that only reports scheduled findings passes and records them;
+"blocked" is a reproduced blocker or a user decision, never a list of worries.
+
+Defer P1 observations in the existing local review records before archive without editing the
+reviewed inputs, and never edit the active change's `issues.md` to record a deferral — the digest
+binds reviewed files, so that edit invalidates whole-spec and integration evidence. Collect
+unresolved observations through lane handoffs before a local record is superseded or its worktree
+retired, and never copy them into portable approvals. The standard archive stays byte-identical.
+After the standard archive and any managed merge relying on that integration evidence have
+completed, consolidate the remaining observations into the archived change's `issues.md` as a
+separate documentation follow-up, preserving existing entries and avoiding duplicates. If the
+change is parked or the transition is incomplete, keep the local deferrals and postpone the
+archived update. Do not reopen an accepted or deferred observation without fresh evidence of an
+in-envelope P0; a focused confirmation still reports an open prior P1 from the prior inventory.
 
 ## Environment and paths
 

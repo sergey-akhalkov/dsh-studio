@@ -45,6 +45,7 @@ import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumeRun } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
@@ -785,7 +786,10 @@ export function startingReviewUnitIdOf(entries, workspace, definition, step, cha
 }
 /** The refusal of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, remedies. */
 function settledWholeScopeText(definition, change, settled) {
-    const remedy = `fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
+    const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
+    const remedy = settled.verdict === 'FINDINGS'
+        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+        : `fix the findings so the reviewed digest moves, or ${freshRound}`;
     if (settled.verdict === 'FINDINGS') {
         return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
     }
@@ -801,7 +805,10 @@ function settledWholeScopeSuppression(definition, change, settled) {
     // `digest: <hash>` keeps the journal's credential-shape scanner from reading
     // the verdict line as an HTTP Digest credential and redacting the whole row;
     // "digest <word>" would match it, so the remedy does not repeat that shape.
-    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); fix the findings and re-review, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
+    const remedy = settled.verdict === 'FINDINGS'
+        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+        : 'fix the findings and re-review';
+    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
 }
 /**
  * The stored verdict of one whole-scope unit at its live prepared digest:
@@ -2304,7 +2311,7 @@ export function apply(ctx, config = {}, observers) {
                     const reason = verdict === 'PASS'
                         ? stored.reason
                         : (() => {
-                            const remedy = `fix the findings so the reviewed digest moves, or ${reviewFreshRoundCommand({
+                            const freshRound = reviewFreshRoundCommand({
                                 definition,
                                 run,
                                 change,
@@ -2312,7 +2319,10 @@ export function apply(ctx, config = {}, observers) {
                                     ? { section: run.context.section }
                                     : {}),
                                 ...(recordId === undefined ? {} : { taskId: recordId }),
-                            })}`;
+                            });
+                            const remedy = verdict === 'FINDINGS'
+                                ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+                                : `fix the findings so the reviewed digest moves, or ${freshRound}`;
                             const classSummary = concentratedClassSuffix(recordFindings);
                             const detail = verdict === 'ERROR' && typeof record.error === 'string'
                                 ? `: ${record.error.slice(0, 160)}`
@@ -2404,7 +2414,7 @@ export function apply(ctx, config = {}, observers) {
                         ? record.findings
                         : [];
                     const findings = recordFindings.length;
-                    const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
+                    const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
                     return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
                         at: journal.time(),
                         reason,

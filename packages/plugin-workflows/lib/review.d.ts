@@ -85,6 +85,11 @@ export interface ReviewConfirmation {
     /** Severity of the prior finding: an open P1 may stay open on a PASS. */
     readonly severity?: 'P0' | 'P1';
 }
+/** One prior finding's stable id and authoritative recorded severity. */
+export interface ReviewPriorFinding {
+    readonly id: string;
+    readonly severity: 'P0' | 'P1';
+}
 export type ReviewVerdict = 'PASS' | 'FINDINGS' | 'ERROR';
 /** Where a reviewer comes from: a profile target id, never a provider. */
 export interface ReviewerTargetConfig {
@@ -279,7 +284,7 @@ export type ParsedVerdict = {
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
-export declare function parseReviewVerdict(text: string, expectedDigest: string, priorIds?: readonly string[]): ParsedVerdict;
+export declare function parseReviewVerdict(text: string, expectedDigest: string, prior?: readonly (string | ReviewPriorFinding)[]): ParsedVerdict;
 /** The shipped bundled review instructions live beside the definitions. */
 export declare function reviewAssetsDirectory(): string;
 export declare function readReviewInstruction(id: string): string;
@@ -310,8 +315,6 @@ export interface FocusedReviewContext {
     readonly changes?: ReviewChangeSet;
     /** Why the diff is unavailable, named in the prompt. */
     readonly diffUnavailable?: string;
-    /** A whole-scope integration round: its PASS contract is stricter than the shared one. */
-    readonly integration?: boolean;
     /** The outstanding conflict resolution this round exists to review. */
     readonly conflict?: {
         readonly baseHead: string;
