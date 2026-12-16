@@ -49,7 +49,14 @@ describe('backlog job skills', () => {
   it('proposal: approved-only selection, one plan PR per change, owner review approval', () => {
     const text = prose(skill('backlog-proposal'))
     expect(text).toContain('approved for work')
-    expect(text).toContain('Only an open issue with the approval label can enter `candidates`')
+    expect(text).toContain(
+      'Only an open issue with the approval label or an authenticated owner `openspec-propose` request can enter `candidates`',
+    )
+    expect(text).toContain('Every eligible issue is considered')
+    expect(text).toContain('There is no per-run or change-count cap')
+    expect(text).toContain(
+      'Both participation grounds — the approval label and an explicit authenticated owner request — are selected',
+    )
     expect(text).toContain('never set the approval label')
     expect(text).toContain(
       'turns one of them into a plan-only OpenSpec change on an app-authored pull request',
