@@ -25,7 +25,7 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| This working contract (with footer)  | 6,295 bytes | ~1.6k tokens        |
+| This working contract (with footer)  | 6,297 bytes | ~1.6k tokens        |
 | **Both, active (this page)**         |             | **~2.3k tokens**    |
 
 The setup also ships the [RTK token workflow](rtk.md) routing rule, the [Serena code
@@ -36,7 +36,7 @@ counts only the two contributions this page owns.
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
 fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens, where a
 token is estimated as one quarter of the UTF-8 byte count. The longest of the three policy renderings
-(operational, reversible, disabled) measures 6,295 bytes, or about 1,574 estimated tokens, so the
+(operational, reversible, disabled) measures 6,297 bytes, or about 1,574 estimated tokens, so the
 contract sits inside that ceiling. Raise the budget only as a deliberate decision, because it is paid
 on every step of every session.
 
