@@ -3261,6 +3261,256 @@ describe('session_retro_publish tool', () => {
     expect(result.withheld.some((entry) => entry.reason.includes('1-create ceiling'))).toBe(true)
   })
 
+  it('keeps the accepted plan through failed token mints and resumes it on an empty retry', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { ownerA: 2 } })}\n`,
+      'utf8',
+    )
+    fake.failCreates = true
+    const candidate = safeCandidate('accepted-token-1', 1)
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+    const acceptedText = readFileSync(defaultPlanFile(root), 'utf8')
+    expect(acceptedText).toContain('accepted-token-1')
+
+    fake.failCreates = false
+    const refusedMint = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.reject(new Error('the private key secret is missing')),
+    })
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        refusedMint.execute(
+          { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+          {} as never,
+        ),
+      ).rejects.toThrow(/could not be obtained/u)
+      expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(acceptedText)
+      expect(fake.issues).toEqual([])
+    }
+
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.title).toBe(candidate.title)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=accepted-token-1 -->')
+    expect(loadProgress(progressFile(root)).processed).toEqual({ ownerA: 2 })
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('restores the accepted plan after a conflicting retry and publishes it on the next empty run', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidateA = safeCandidate('reconcile-plan-a', 1)
+    const candidateB = safeCandidate('reconcile-plan-b', 2)
+    fake.failCreates = true
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [candidateA, candidateB])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+    const acceptedText = readFileSync(defaultPlanFile(root), 'utf8')
+
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(
+            planFor(window, [{ ...candidateA, title: 'A reworded proposal for the same key' }]),
+          ),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/disagree/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(acceptedText)
+    expect(fake.issues).toEqual([])
+
+    fake.failCreates = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(2)
+    expect(fake.issues.map((issue) => issue.title)).toEqual([candidateA.title, candidateB.title])
+    expect(fake.issues.map((issue) => issue.body)).toEqual([
+      expect.stringContaining('<!-- dsh-studio:retro-key=reconcile-plan-a -->'),
+      expect.stringContaining('<!-- dsh-studio:retro-key=reconcile-plan-b -->'),
+    ])
+  })
+
+  it('keeps the verified plan when an unverified addition fails and accepts a corrected addition', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidateA = safeCandidate('verified-plan-a', 1)
+    fake.failCreates = true
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidateA])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+    const verifiedText = readFileSync(defaultPlanFile(root), 'utf8')
+
+    fake.failCreates = false
+    fake.repoViewFailure = true
+    const candidateB = safeCandidate('verified-plan-b', 2)
+    const invalidAddition = { ...candidateB, body: '## What\n\nOnly a summary.' }
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [candidateA, invalidAddition])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/repository identity/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(verifiedText)
+
+    fake.repoViewFailure = false
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [candidateA, candidateB])),
+        },
+        {} as never,
+      ),
+    ).resolves.toMatchObject({ created: [expect.any(Number), expect.any(Number)] })
+    expect(fake.issues.map((issue) => issue.body)).toEqual([
+      expect.stringContaining('<!-- dsh-studio:retro-key=verified-plan-a -->'),
+      expect.stringContaining('<!-- dsh-studio:retro-key=verified-plan-b -->'),
+    ])
+  })
+
+  it('lets an empty retry exclude an unverified addition and keeps the accepted plan', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidateA = safeCandidate('exclude-added-a', 1)
+    fake.failCreates = true
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidateA])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+    const verifiedText = readFileSync(defaultPlanFile(root), 'utf8')
+    fake.failCreates = false
+    fake.repoViewFailure = true
+    const invalidAddition = {
+      ...safeCandidate('exclude-added-b', 2),
+      body: '## What\n\nOnly a summary.',
+    }
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [candidateA, invalidAddition])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/repository identity/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(verifiedText)
+
+    fake.repoViewFailure = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=exclude-added-a -->')
+  })
+
+  it('removes the first rejected plan so a corrected first submission publishes', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidate = safeCandidate('first-correct-0001', 1)
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(
+            planFor(window, [{ ...candidate, body: '## What\n\nOnly a summary.' }]),
+          ),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/needs a non-empty/u)
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+
+    const published = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(published.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=first-correct-0001 -->')
+  })
+
   it('serializes concurrent publications so one call cannot apply another call’s plan', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()

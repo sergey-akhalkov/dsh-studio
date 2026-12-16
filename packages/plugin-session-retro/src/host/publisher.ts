@@ -1947,16 +1947,6 @@ function applyQuietWindows(command: Command, state: PublishState): void {
   }
 }
 
-/** Read the previous recovery copy beside the saved plan; a malformed one is ignored. */
-function readStashedPlan(text: string | undefined): Plan | undefined {
-  if (text === undefined) return undefined
-  try {
-    return parsePlan(text)
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * Apply one plan: validate prerequisites, exact content, dedupe, ownership,
  * cap, priority, quiet windows, and read-back, then commit private progress.
@@ -1969,24 +1959,12 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // exactly the plan a retry applies.
     const { window, progress } = freezeWindow(options.root, options.now)
     const savedPlan = defaultPlanFile(options.root)
-    const stashFile = recoveryStashFile(savedPlan)
     const replacesSaved = resolve(options.planFile) !== resolve(savedPlan)
-    // The Host persists a submitted plan at the recovery location before it
-    // mints its token and keeps the plan it replaced beside it. A plan this call
-    // refuses or cannot read rolls back to that copy, and a copy for another
-    // window is never resurrected as this window's recovery plan.
-    const stashText = existsSync(stashFile) ? readFileSync(stashFile, 'utf8') : undefined
-    const stashPlan = readStashedPlan(stashText)
-    const stashBelongs =
-      stashPlan !== undefined &&
-      stashPlan.window.from === window.from &&
-      stashPlan.window.to === window.to
-    let keptText: string | undefined
-    if (stashText !== undefined) {
-      if (stashBelongs) keptText = stashText
-    } else if (replacesSaved && existsSync(savedPlan)) {
-      keptText = readFileSync(savedPlan, 'utf8')
-    }
+    // The saved plan is the last verified copy for this window; the Host keeps
+    // a new submission outside this path. A first submission is only
+    // provisional until content validation accepts it.
+    const keptText =
+      replacesSaved && existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
     const rollback: (error: unknown) => never = (error) => {
       if (replacesSaved) {
         try {
@@ -1998,7 +1976,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
           )
         }
       }
-      rmSync(stashFile, { force: true })
       throw error
     }
     let planText: string
@@ -2028,31 +2005,29 @@ export function publishPlan(options: PublishOptions): PublishResult {
         ? undefined
         : readRecoveryPlan(savedPlan)
     let reconciled = false
-    if (
+    const hasRecovery =
       recovery !== undefined &&
       recovery.window.from === window.from &&
       recovery.window.to === window.to
-    ) {
-      plan = reconcilePlans(recovery, plan)
-      reconciled = true
-    }
-    // The copy the Host replaced still owes its actions; reconcile it in too.
-    if (stashBelongs && stashPlan !== undefined) {
-      plan = reconcilePlans(stashPlan, plan)
-      reconciled = true
+    try {
+      if (hasRecovery) {
+        plan = reconcilePlans(recovery, plan)
+        reconciled = true
+      }
+    } catch (error) {
+      rollback(error)
     }
     const planId = planIdentity(plan)
-    // Save the window-bound plan atomically before every repeated external
-    // check: the Host consumes the incoming file after this call, so a failing
-    // `gh` check must find the plan a retry has to apply. A rejected plan
-    // restores the previous copy above. A saved copy that already is this exact
-    // plan is left byte for byte as the Host wrote it.
+    const savedApplied = hasRecovery && planIdentity(recovery) === planId
+    // With no verified copy for this window, persist the first submission
+    // before repeated external checks so a retry can recover it; rejection
+    // removes it again. An addition to a verified copy stays in the incoming
+    // file until validation accepts it.
     // shortcut: a crash before the content check leaves this copy saved even
     // when that check would reject it; stage it separately if crash-safe
     // predecessor retention is required.
-    const savedApplied = recovery !== undefined && planIdentity(recovery) === planId
-    if (replacesSaved && !savedApplied) {
-      persistPlan(savedPlan, reconciled ? `${JSON.stringify(plan, null, 2)}\n` : planText)
+    if (replacesSaved && !hasRecovery) {
+      persistPlan(savedPlan, planText)
     }
 
     const check = checkPrerequisites(options.command)
@@ -2115,12 +2090,14 @@ export function publishPlan(options: PublishOptions): PublishResult {
       if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
         stampPositions(storedPositions.file, window, storedPositions.processed, planId)
       }
+      // Validation accepted the reconciled addition: it becomes the verified
+      // copy this window applies, including its recovered actions.
+      if (replacesSaved && hasRecovery && !savedApplied) {
+        persistPlan(savedPlan, `${JSON.stringify(plan, null, 2)}\n`)
+      }
     } catch (error) {
       rollback(error)
     }
-    // The plan is accepted: the previous copy is no longer a rollback candidate
-    // and the retained plan is the exact one this window applies.
-    rmSync(stashFile, { force: true })
 
     const inventory = readInventory(options.command, repository).issues
 
@@ -2291,7 +2268,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // plan, its rollback copy, and this window's own positions file are
     // consumed, while another window's file stays for it.
     rmSync(savedPlan, { force: true })
-    rmSync(stashFile, { force: true })
     if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}

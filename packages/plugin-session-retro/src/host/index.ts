@@ -14,7 +14,6 @@ import {
   defaultPlanFile,
   main,
   processCommand,
-  recoveryStashFile,
   releaseLock,
 } from './publisher.js'
 
@@ -355,9 +354,9 @@ async function runPublisher(
   root: string,
   mode: 'preflight' | 'inventory' | 'publish',
   argv: readonly string[],
-  options: { readonly lockHeld?: boolean } = {},
+  options: { readonly lockHeld?: boolean; readonly token?: string } = {},
 ): Promise<unknown> {
-  const token = await installationToken(deps, root)
+  const token = options.token ?? (await installationToken(deps, root))
   const output: string[] = []
   const errors: string[] = []
   const code = main([...argv], {
@@ -390,6 +389,26 @@ function replaceFile(file: string, text: string): void {
   const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
   writeFileSync(temporary, text, 'utf8')
   renameSync(temporary, file)
+}
+
+/** Whether two plan texts target the same frozen window; malformed plans are not accepted as prior state. */
+function samePlanWindow(prior: string, submitted: string): boolean {
+  try {
+    const left: unknown = JSON.parse(prior)
+    const right: unknown = JSON.parse(submitted)
+    if (!isRecord(left) || !isRecord(right)) return false
+    const a = isRecord(left.window) ? left.window : undefined
+    const b = isRecord(right.window) ? right.window : undefined
+    return (
+      a !== undefined &&
+      b !== undefined &&
+      (a.from ?? null) === (b.from ?? null) &&
+      typeof a.to === 'string' &&
+      a.to === b.to
+    )
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -452,21 +471,31 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
         writeFileSync(incoming, text, 'utf8')
         let lock: string | undefined
+        let minted = false
+        let sameWindow = false
+        const submitted = `${file}.submitted`
         try {
           lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now())
-          // The publisher mints the installation token before it reads or
-          // saves the plan, so a failed mint would lose the submission with
-          // its incoming file. Persist it at the recovery location first and
-          // keep the plan it replaces for the publisher's rejection rollback.
-          const stash = recoveryStashFile(file)
-          if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
-          else rmSync(stash, { force: true })
-          replaceFile(file, text)
+          // Keep the new submission separate from the last accepted plan for
+          // this window. Only a window without a saved plan adopts the
+          // submission as its recovery copy if the token mint fails.
+          const prior = existsSync(file) ? readFileSync(file, 'utf8') : undefined
+          sameWindow = prior !== undefined && samePlanWindow(prior, text)
+          replaceFile(submitted, text)
+          let token: string
+          try {
+            token = await installationToken(deps, root)
+          } catch (error) {
+            if (!sameWindow) replaceFile(file, text)
+            throw error
+          }
+          minted = true
           argv.push('--plan', incoming)
-          return await runPublisher(deps, root, action, argv, { lockHeld: true })
+          return await runPublisher(deps, root, action, argv, { lockHeld: true, token })
         } finally {
           if (lock !== undefined) releaseLock(lock)
           rmSync(incoming, { force: true })
+          if (minted || !sameWindow) rmSync(submitted, { force: true })
         }
       }
       return runPublisher(deps, root, action, argv)
