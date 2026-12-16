@@ -19,11 +19,14 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
 
 ## Run order
 
-1. **Check the migration gate.** List the active schedules. When an active task other than
-   `Backlog: retro` still names the `session-retro` method (the owner's old weekly task), stop before
-   any publisher call: report the task and its title once, and say the owner must disable it. Never
-   disable, edit, or delete that task yourself. Continue with the window only when no such task is
-   active; an already-disabled old task is not a blocker.
+1. **Check the migration gate.** List the active schedules. When an active, unmanaged weekly task
+   other than `Backlog: retro` explicitly invokes the `session-retro` method or matches the owner's
+   recorded old weekly task identifier, stop before any publisher call: report the task and its
+   title once, and say the owner must disable it. A task that merely mentions the
+   `plugin-session-retro` package, or names the method without the old weekly cadence, is
+   independent and does not block the daily run. Never disable, edit, or delete that task
+   yourself. Continue with the window only when no such task is active; an already-disabled old
+   task is not a blocker.
 2. **Load the method.** Read the `session-retro` skill and follow it; this skill only supplies the
    job's root, cadence, and migration rules. Do not invent a second retrospective implementation.
 3. **Use the main checkout everywhere.** Pass the evidence root the task prompt names as `root` to
@@ -51,8 +54,8 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
 
 The old weekly Harness task is the owner's; the automation never edits, disables, or deletes it. The
 bootstrap withholds the daily `Backlog: retro` task while that old task is active, and the run checks
-again before it publishes. Before the daily task can start, the owner disables the old weekly task:
-the automation reports it and does not disable it. Then:
+again before it publishes. Before enabling the `retro` job and running bootstrap or sync, the owner
+disables the old weekly task: the automation reports it and does not disable it. Then:
 
 - a completed window resumes at the saved cutoff, so the retained history is not reopened;
 - a pending retry reuses the pending window, so a failed run does not move the cutoff;

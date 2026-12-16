@@ -22,7 +22,11 @@ dependency lease and the checkout lock, fetches `origin/main`, reads the target 
 row plus the admissible selection and skipped reasons in `.dsh/backlog/dependency/report.json`.
 The generated module is never a fallback. If the checkout HEAD or the fetched `origin/main` differs
 from the fetched target, stop and rerun on the fetched target; the Host never resets local work.
-If no row is selected, report the skipped rows and finish without a pull request.
+If no row is selected, still call `backlog_dependency` with `action: "prepare"`, the same `runId`,
+and `assessments: []`; it completes the batch and releases the lease. Report the skipped rows and
+finish without a pull request only when that result reports `completed: true`. If it returns a
+carried gate failure (for example a previous failed `pnpm install`), report that failure and its
+remedy instead of finishing silently, and never call `open` for an empty selection.
 
 ## 2. Research every selected update before `prepare`
 
@@ -33,6 +37,15 @@ patches, and tests across supported versions, platforms, and bundle selections. 
 availability, not just the release headline. Identify every owning document the row touches (the
 inventory row names it, for example `README.md`, `NOTICE`, `package.json`, `dsh.json`,
 `install.ps1`, or `docs/plugins.md`).
+
+Before calling `prepare`, also check whether any selected update changes documented behavior or a
+documented requirement. This check is mandatory and independent of `comparison` and of whether
+upstream replaces a local function: an update can change system behavior with a `no-overlap` or
+`retain` result. When such a change is found, stop automatic processing for that update and route
+it to the normal OpenSpec process as a separate change instead of the routine dependency batch; do
+not pass it to `prepare` as a routine row and never merge it through the dependency pull request
+alone. Routine batches only refresh pins, vendored assets, or machine tools within the declared
+ranges.
 
 Record in the assessment for each selected row:
 
@@ -50,7 +63,7 @@ Never reuse stale evidence: if the fetched sha, row id, current value, or target
 research. Missing sources, an undecided finding, or an unjustified `retain` in any row blocks the
 whole batch. Completion stays blocked by stale or incomplete evidence even without a pull request.
 
-## 3. Retirements follow the normal OpenSpec process
+## 3. Retirements and behavior changes follow the normal OpenSpec process
 
 A `retire` decision never becomes a routine dependency edit. The Host routes the affected row and
 its dependent rows out of the routine batch into deferred retirement items with migration,

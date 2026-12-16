@@ -23,8 +23,10 @@ cap, and `labels.exploratory` / `labels.priorityPrefix` name the labels you publ
 - **Pick one focus.** Rank candidate areas from repository evidence — recently changed paths, a
   reported symptom, a suite that keeps surfacing failures — and choose the single highest-value area.
   Do not spread one run across unrelated areas.
-- **Timebox.** Keep the run inside one working session: a bounded scan, a bounded reproduction, and
-  publication. When the timebox or the finding budget is spent, stop and report what is left.
+- **Timebox.** Before starting research, define the timebox duration and record its wall-clock stop
+  time; keep the run inside that one working session for a bounded scan, a bounded reproduction,
+  and publication. When the stop time is reached or the finding budget is spent, stop researching
+  and publishing and report what is left.
 - **Do not edit.** You may run the project's read-only checks and tests, and inspect any tracked file.
   Any write to a working-tree file or the index is out of scope for this job; a fix belongs to a later
   issue-driven change with the owner's gates.
@@ -47,15 +49,19 @@ The severity goes into the finding body. The label carries the same priority: `p
 File each finding through the Host publisher — never with a direct `gh issue create`:
 
 ```text
-backlog_publish(job: "exploratory", title: <one-line symptom>, body: <public finding>, labels: ["priority:<n>"], occurrence: <run or area key>)
+backlog_publish(job: "exploratory", title: <one-line symptom>, body: <public finding>, labels: ["priority:<n>"])
 ```
 
 - The publisher adds `exploratory testing`, sanitizes the content, deduplicates by a hidden
   fingerprint, reopens a closed recurrence, and keeps the per-job cap. A repeat of the same symptom
   comments on its canonical issue; do not create a second issue for it.
-- One issue per distinct finding, up to the registry cap. Once the cap returns `capped`, keep the
-  remaining findings in the private run report; never publish an overflow issue and never create a
-  fourth.
+- Omit `occurrence` so the publisher uses this run's identity; never pass a fixed area key such as
+  `checkout`, because a repeated occurrence is suppressed as already confirmed instead of
+  registering a new detection after the earlier issue closes. If you pass `occurrence`, it must be
+  unique to this run and finding (for example, include the run identity).
+- One issue per distinct finding, up to the configured registry cap (default 3; the registry
+  accepts 1 to 100). Once the cap returns `capped`, keep the remaining findings in the private run
+  report; never publish an overflow issue beyond the configured cap.
 - The body carries the reproduction, expected behavior, severity, and tracked-relative environment
   facts. It never carries a session quote, a session identifier, an absolute machine path, a
   credential, or an untracked path.
