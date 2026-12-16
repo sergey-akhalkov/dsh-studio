@@ -53,13 +53,31 @@ function git(root: string, args: readonly string[]): string {
   return result.stdout
 }
 
-/** The nearest tag before `revision`: the default lower bound of its release window. */
+/** The nearest stable release tag before `revision`; falls back to the nearest tag when none exists. */
 export function previousTag(root: string, revision: string): string {
-  try {
-    return git(root, ['describe', '--tags', '--abbrev=0', `${revision}^`]).trim()
-  } catch {
-    throw new Error(`no tag precedes ${revision}; pass --from <tag>`)
+  const candidates = [
+    [
+      'describe',
+      '--tags',
+      '--abbrev=0',
+      '--match',
+      'v[0-9]*.[0-9]*.[0-9]*',
+      '--exclude',
+      'v*-*',
+      '--exclude',
+      'v*+*',
+      `${revision}^`,
+    ],
+    ['describe', '--tags', '--abbrev=0', `${revision}^`],
+  ]
+  for (const args of candidates) {
+    try {
+      return git(root, args).trim()
+    } catch {
+      // Try the next lower bound; a missing history still fails below.
+    }
   }
+  throw new Error(`no tag precedes ${revision}; pass --from <tag>`)
 }
 
 /** Every issue a proposal fixes, in file order; `Refs` and an indented example never close. */

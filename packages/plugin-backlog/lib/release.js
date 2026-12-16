@@ -69,9 +69,17 @@ function headingSection(text, heading) {
     }
     return body.join('\n');
 }
-/** Whether a section carries any content at all; a blank or comment-only template does not. */
+function withoutComments(text) {
+    return text.replace(/<!--[\s\S]*?-->/gu, '');
+}
+/** Whether a section carries substantive content; a blank, comment-only, or "None." template does not. */
 function hasContent(text) {
-    return text.split(/\r?\n/u).some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'));
+    return withoutComments(text)
+        .split(/\r?\n/u)
+        .some((line) => {
+        const trimmed = line.trim();
+        return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed);
+    });
 }
 /**
  * Classify one completed change from its proposal and delta specs. An empty
@@ -79,13 +87,14 @@ function hasContent(text) {
  * major decision the owner makes.
  */
 export function classifyChangeText(text) {
-    const newCapabilities = headingSection(text, '### New Capabilities');
+    const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'));
     const removed = headingSection(text, '### Removed Capabilities');
     const added = headingSection(text, '## ADDED Requirements');
+    const removedRequirements = headingSection(text, '## REMOVED Requirements');
     const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added);
-    const removal = removed.trim() !== ''
+    const removal = hasContent(removed)
         ? 'a removed capability'
-        : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
+        : hasContent(removedRequirements)
             ? 'a removed requirement'
             : undefined;
     return {

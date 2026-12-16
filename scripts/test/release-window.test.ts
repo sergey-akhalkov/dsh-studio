@@ -7,6 +7,7 @@ import {
   decisionLabel,
   eligibleIssues,
   planFromChanges,
+  previousTag,
   releaseWindow,
 } from '../lib/release-window.ts'
 import { main } from '../release-window.ts'
@@ -120,6 +121,28 @@ describe('release window', () => {
       main(['--from', 'v2.0.0', '--to', 'v2.0.0'], { root, out: (line) => empty.push(line) }),
     ).toBe(0)
     expect(empty).toEqual(['release window v2.0.0..v2.0.0', 'no issues to close'])
+  })
+
+  it('defaults the lower bound to the previous stable release tag across prerelease tags', async () => {
+    const root = await gitRepo()
+    await commitArchive(root, '2026-11-01-old', '# Proposal\n\nFixes #4\n')
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(root, '2026-11-20-mid', '# Proposal\n\nFixes #9\n')
+    git(root, ['tag', 'v1.1.0-rc.1'])
+    await writeFile(join(root, 'README.md'), '# released\n', 'utf8')
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-q', '-m', 'release v1.1.0'])
+    git(root, ['tag', 'v1.1.0'])
+
+    expect(previousTag(root, 'v1.1.0')).toBe('v1.0.0')
+    const json: string[] = []
+    expect(main(['--to', 'v1.1.0', '--json'], { root, out: (line) => json.push(line) })).toBe(0)
+    const parsed = JSON.parse(json.join('\n')) as {
+      from: string
+      issues: Array<{ issue: number }>
+    }
+    expect(parsed.from).toBe('v1.0.0')
+    expect(parsed.issues.map((entry) => entry.issue)).toEqual([9])
   })
 
   it('exits 1 on a usage error, an unknown revision, and a missing lower bound', () => {

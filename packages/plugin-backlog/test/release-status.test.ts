@@ -62,6 +62,8 @@ interface Scenario {
   readonly run?: Readonly<Record<string, unknown>> | undefined
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
+  readonly diffLog?: string
+  readonly files?: Readonly<Record<string, string>>
   readonly reconstructed?: boolean
   readonly incidentIssues?: Array<Record<string, unknown>>
   readonly listError?: string
@@ -89,9 +91,14 @@ function fixture(input: Scenario = {}) {
     if (args[0] === 'merge-base') {
       return input.presentOnMain === false ? failed('not ancestor') : ok()
     }
-    if (args[0] === 'log') return ok(input.log ?? '')
+    if (args[0] === 'log') {
+      return ok(args.includes('--diff-filter=A') ? (input.diffLog ?? '') : (input.log ?? ''))
+    }
     if (args[0] === 'show' && args[1] === `${COMMIT}:package.json`) {
       return ok(JSON.stringify({ version: '1.2.4' }))
+    }
+    if (args[0] === 'show' && args[1] !== undefined && input.files?.[args[1]] !== undefined) {
+      return ok(input.files[args[1]] ?? '')
     }
     if (args[0] === 'rev-list' && args[1] === '--parents') {
       return ok(`${COMMIT} ${HEAD}\n`)
@@ -252,6 +259,33 @@ describe('release reconciliation', () => {
       baseline: { tag: 'v1.2.3', version: '1.2.3' },
     })
     expect(stub.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('reconstructs the canonical expected issues when local state is missing during closeout', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('closing_issues')
+    expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect((await readReleaseState(root))?.expectedIssues).toEqual([7])
   })
 
   it('moves to closing_issues while eligible issues remain and completed when all are closed or excluded', async () => {

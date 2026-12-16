@@ -169,10 +169,12 @@ describe('guarded release publication', () => {
       '-c',
       'push.followTags=false',
       'push',
+      `--force-with-lease=refs/heads/main:${HEAD}`,
       URL,
       `${COMMIT}:refs/heads/main`,
     ])
-    expect(push?.args.join(' ')).not.toContain('--force')
+    expect(push?.args).not.toContain('--force')
+    expect(push?.args.join(' ')).not.toContain('+')
     expect(push?.args.join(' ')).not.toContain('--tags')
     expect(push?.args.join(' ')).not.toContain('app-token')
     expect(push?.env?.GIT_CONFIG_COUNT).toBe('1')

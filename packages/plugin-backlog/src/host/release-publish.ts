@@ -559,7 +559,14 @@ export async function publishPreparedRelease(
     }
     const pushed = await input.git.run(
       'git',
-      ['-c', 'push.followTags=false', 'push', url, `${commit}:refs/heads/main`],
+      [
+        '-c',
+        'push.followTags=false',
+        'push',
+        `--force-with-lease=refs/heads/main:${head}`,
+        url,
+        `${commit}:refs/heads/main`,
+      ],
       {
         cwd: input.root,
         env: pushEnvironment(input.token),

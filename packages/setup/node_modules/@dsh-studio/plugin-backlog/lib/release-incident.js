@@ -12,7 +12,7 @@ import { sanitizePublicContent } from './publisher.js';
  * state changes; an unreadable API leaves the escalation pending.
  */
 export function releaseIdentityOf(state) {
-    return `${state.runId}/${state.baseline?.tag ?? 'untagged'}/${state.version}/${state.head}`;
+    return `${state.baseline?.tag ?? 'untagged'}/${state.version}/${state.head}`;
 }
 /** The stable hidden marker of one repository's release incident. */
 export function incidentMarker(repository, identity) {

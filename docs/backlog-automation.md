@@ -349,20 +349,23 @@ coordinates them and drafts the English summary. The Host owns every decision an
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
-  command is a dry run whose issue set must equal the canonical planned set. Any failed stage stops
-  the gate without creating a commit. Only approved outputs are staged by explicit path; the Host
-  checks the staged diff, `git diff --exit-code`, and `git diff --cached --check`, then creates one
-  commit whose sole parent is the planned head and whose message is `release: X.Y.Z` with exactly
-  the three trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`.
-  The validated tree and commit are persisted in `.dsh/backlog/release/state.json`.
+  command is a dry run against the planned baseline tag whose issue set must equal the canonical
+  planned set. Any failed stage stops the gate without creating a commit. Only approved outputs are
+  staged by explicit path; the Host checks the staged diff, `git diff --exit-code`, and
+  `git diff --cached --check`, then creates one commit whose sole parent is the planned head and
+  whose message is `release: X.Y.Z` with exactly the three trailers `Backlog-Release: X.Y.Z`,
+  `Release-Base: v<previous>`, and `Release-Head: <H>`. The validated tree and commit are persisted
+  in `.dsh/backlog/release/state.json`.
 - **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
   push, revalidates the prepared commit, sole parent, tree, and remote `main` equal to the planned
   parent, refuses when the target tag already exists, records `push_pending` before the external
   action, and pushes only `C:refs/heads/main` through the GitHub App HTTPS URL with the temporary
-  installation-token header in the environment (never in argv), `push.followTags=false`, no `--force`,
-  no tags, and no owner credentials. A changed remote head invalidates the plan and requires a new
-  plan and preparation; a concurrent push is rejected. Git tags, Pages, GitHub Releases, and issue
-  closure remain owned solely by GitHub Actions.
+  installation-token header in the environment (never in argv), `push.followTags=false`, and
+  `--force-with-lease=refs/heads/main:<H>` so a remote old object ID other than the planned parent is
+  rejected during negotiation; the refspec is not forced, no tags are pushed, and no owner
+  credentials are used. A changed remote head invalidates the plan and requires a new plan and
+  preparation; a concurrent push is rejected. Git tags, Pages, GitHub Releases, and issue closure
+  remain owned solely by GitHub Actions.
 - **Isolation and kill switch.** Release work uses the dedicated automation checkout and its existing
   checkout lock; the owner's main checkout and write authority stay untouched. Disabling the
   `release` job prevents new initiation and refuses publication of an already prepared local commit
@@ -374,7 +377,11 @@ coordinates them and drafts the English summary. The Host owns every decision an
   per-run reports under `.dsh/backlog/release/reports/`; the state is atomically replaced under its
   own state lock, excludes authentication material, and fails closed when corrupted. `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
-  issue states, and recovers a missing local state from a verified release commit on `origin/main`.
+  issue states, and recovers a missing local state from a verified release commit on `origin/main`
+  including its canonical completed issues. The previous stable release tag, not a prerelease tag,
+  is the shared default lower bound of the release window and CI closeout. A subsequent ordinary
+  push carrying the same version, whether already released or still pending, never claims
+  publication on a different commit.
   A lost push response is confirmed from remote history and resumes observation without a second
   push. When the expected tag already points to the verified release SHA without a GitHub Release,
   CI recovery resumes only the release stage via a verified `workflow_dispatch` with `resume_sha`

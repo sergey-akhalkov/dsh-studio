@@ -183,7 +183,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       '--quiet',
       `refs/tags/v${version}^{commit}`,
     ])
-    if (!changed && tag.status === 0) {
+    if (!changed) {
       return {
         code: 0,
         outputs: {
@@ -227,9 +227,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         publish: 'true',
       },
       errors: [],
-      reason: changed
-        ? 'the manual commit changes the shared version and its tag is new'
-        : 'the manual push claims an untagged shared version',
+      reason: 'the manual commit changes the shared version and its tag is new',
     }
   } catch (error) {
     return fail(`the release commit check failed: ${messageOf(error)}`)

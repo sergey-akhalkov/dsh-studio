@@ -258,6 +258,25 @@ describe('release workflow commit gate', () => {
     })
   })
 
+  it('does not let an ordinary follow-up push claim an untagged pending release version', () => {
+    const followUp = checkAutomatedRelease({
+      command: fixture({
+        message: 'docs: follow-up\n',
+        version: '1.2.4',
+        parentVersion: '1.2.4',
+        tags: { 'v1.2.3': BASE },
+      }),
+    })
+    expect(followUp.code).toBe(0)
+    expect(followUp.outputs).toMatchObject({
+      automated: 'false',
+      version: '1.2.4',
+      previous_version: '1.2.4',
+      release_sha: SHA,
+      publish: 'false',
+    })
+  })
+
   it('fails a manual version-changing push whose tag points at another commit', () => {
     const foreign = checkAutomatedRelease({
       command: fixture({

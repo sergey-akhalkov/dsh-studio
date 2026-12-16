@@ -185,6 +185,29 @@ describe('verified release recovery', () => {
     expect(badIssue.errors.join(' ')).toMatch(/malformed/u)
   })
 
+  it('uses the shared standalone Fixes rule for closeout recovery', () => {
+    const result = recoverRelease({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: 'openspec/changes/archive/2026-11-24-alpha/proposal.md\n',
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': NOTES,
+          'openspec/changes/archive/2026-11-24-alpha/proposal.md':
+            '# Proposal\n\nFixes #7\n    Fixes #8\n',
+        },
+        issues: {
+          7: { number: 7, state: 'OPEN', labels: [] },
+        },
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7' })
+  })
+
   it('validates the publication stage and refuses an existing Release or invalid stage/SHA', () => {
     const publish = recoverRelease({
       sha: SHA,

@@ -128,7 +128,10 @@ describe('release incident escalation', () => {
     expect(first).toMatch(
       /^<!-- dsh-studio:release-incident repo=[0-9a-f]+ release=[0-9a-f]+ -->$/u,
     )
-    expect(releaseIdentityOf(failedState())).toBe(`run-1/v1.2.3/1.2.4/${HEAD}`)
+    expect(releaseIdentityOf(failedState())).toBe(`v1.2.3/1.2.4/${HEAD}`)
+    expect(releaseIdentityOf({ ...failedState(), runId: 'recovered' })).toBe(
+      releaseIdentityOf(failedState()),
+    )
     expect(releaseIncidentSignature(failedState())).toContain('failed|ci|')
   })
 

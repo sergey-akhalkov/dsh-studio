@@ -50,7 +50,10 @@ function fail(message) {
 export async function runReleaseGate(input) {
     const stages = [];
     for (const step of RELEASE_GATE_COMMANDS) {
-        const invocation = commandInvocation('pnpm', step.args);
+        const args = step.name === 'pnpm issues:close' && input.baselineTag !== undefined
+            ? [...step.args, '--from', input.baselineTag]
+            : step.args;
+        const invocation = commandInvocation('pnpm', args);
         const result = await input.runner.run(invocation.command, invocation.args, {
             cwd: input.root,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -531,6 +534,7 @@ export async function prepareRelease(input) {
             root: input.root,
             runner: input.runner,
             expectedIssues: plan.issues,
+            baselineTag: plan.baseline.tag,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!gate.ok) {

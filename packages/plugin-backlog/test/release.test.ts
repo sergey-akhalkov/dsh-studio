@@ -821,6 +821,15 @@ describe('release version classification', () => {
       addsCapability: false,
       removal: 'a removed requirement',
     })
+    expect(classifyChangeText('### New Capabilities\n\n<!-- - commented example -->\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(classifyChangeText('### Removed Capabilities\n\n<!-- none -->\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(classifyChangeText('## REMOVED Requirements\n\n<!-- none -->\n')).toEqual({
+      addsCapability: false,
+    })
   })
 
   it('recognizes explicit feature and breaking declarations outside OpenSpec', () => {

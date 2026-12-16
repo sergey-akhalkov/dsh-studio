@@ -142,9 +142,18 @@ function headingSection(text: string, heading: string): string {
   return body.join('\n')
 }
 
-/** Whether a section carries any content at all; a blank or comment-only template does not. */
+function withoutComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/gu, '')
+}
+
+/** Whether a section carries substantive content; a blank, comment-only, or "None." template does not. */
 function hasContent(text: string): boolean {
-  return text.split(/\r?\n/u).some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'))
+  return withoutComments(text)
+    .split(/\r?\n/u)
+    .some((line) => {
+      const trimmed = line.trim()
+      return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed)
+    })
 }
 
 export interface ChangeClassification {
@@ -159,16 +168,16 @@ export interface ChangeClassification {
  * major decision the owner makes.
  */
 export function classifyChangeText(text: string): ChangeClassification {
-  const newCapabilities = headingSection(text, '### New Capabilities')
+  const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'))
   const removed = headingSection(text, '### Removed Capabilities')
   const added = headingSection(text, '## ADDED Requirements')
+  const removedRequirements = headingSection(text, '## REMOVED Requirements')
   const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added)
-  const removal =
-    removed.trim() !== ''
-      ? 'a removed capability'
-      : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
-        ? 'a removed requirement'
-        : undefined
+  const removal = hasContent(removed)
+    ? 'a removed capability'
+    : hasContent(removedRequirements)
+      ? 'a removed requirement'
+      : undefined
   return {
     addsCapability,
     ...(removal === undefined ? {} : { removal }),

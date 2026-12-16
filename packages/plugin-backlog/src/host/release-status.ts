@@ -154,6 +154,51 @@ function logRecords(text: string): LogRecord[] {
 }
 
 /**
+ * The canonical completed issues of one verified release window, read from the commit.
+ * Keep the standalone `Fixes` rule in step with `scripts/lib/release-window.ts`.
+ */
+async function canonicalIssuesOf(input: {
+  readonly git: CommandRunner
+  readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
+  readonly baselineTag: string
+  readonly sha: string
+}): Promise<number[] | undefined> {
+  const log = await input.git.run(
+    'git',
+    [
+      'log',
+      '--diff-filter=A',
+      '--name-only',
+      '--format=',
+      `${input.baselineTag}..${input.sha}`,
+      '--',
+      'openspec/changes/archive/',
+    ],
+    input.options,
+  )
+  if (log.exitCode !== 0) return undefined
+  const directories = new Set<string>()
+  for (const line of log.stdout.split(/\r?\n/u)) {
+    const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim())
+    if (match?.[1] !== undefined) directories.add(match[1])
+  }
+  const issues = new Set<number>()
+  for (const directory of [...directories].sort()) {
+    const shown = await input.git.run(
+      'git',
+      ['show', `${input.sha}:openspec/changes/archive/${directory}/proposal.md`],
+      input.options,
+    )
+    if (shown.exitCode !== 0) return undefined
+    for (const line of shown.stdout.split(/\r?\n/u)) {
+      const issue = /^Fixes #(\d+)$/u.exec(line)?.[1]
+      if (issue !== undefined) issues.add(Number(issue))
+    }
+  }
+  return [...issues].sort((left, right) => left - right)
+}
+
+/**
  * Recover a pending release identity from a verified release commit on
  * `origin/main` when the local state is missing.
  */
@@ -214,6 +259,14 @@ async function reconstructState(input: {
       ['rev-parse', '--verify', `refs/tags/${trailers.baselineTag}^{commit}`],
       options,
     )
+    if (base.exitCode !== 0) continue
+    const expectedIssues = await canonicalIssuesOf({
+      git: input.git,
+      options,
+      baselineTag: trailers.baselineTag,
+      sha: record.sha,
+    })
+    if (expectedIssues === undefined) continue
     const at = new Date(input.now).toISOString()
     return {
       schemaVersion: 1,
@@ -222,12 +275,12 @@ async function reconstructState(input: {
       runId: 'recovered',
       baseline: {
         tag: trailers.baselineTag,
-        commit: base.exitCode === 0 ? base.stdout.trim() : '',
+        commit: base.stdout.trim(),
         version: trailers.baselineTag.slice(1),
       },
       head: trailers.head,
       version: trailers.version,
-      expectedIssues: [],
+      expectedIssues,
       preparedCommit: record.sha,
       preparedTree: treeSha,
       phase: 'ci_pending',

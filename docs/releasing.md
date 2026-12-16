@@ -65,27 +65,30 @@ issue set, and no competing release pull request or unfinished release.
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
 - **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
-  `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`, whose issue set must match
-  the plan. A failed stage creates no commit. The Host stages only the approved outputs by explicit
-  path, inspects the staged diff, verifies `git diff --exit-code` and `git diff --cached --check`,
-  and creates one commit `release: X.Y.Z` with sole parent `H` and the exact trailers
-  `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`. The validated
-  commit and tree are bound in durable state.
+  `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
+  tag, whose issue set must match the plan. A failed stage creates no commit. The Host stages only
+  the approved outputs by explicit path, inspects the staged diff, verifies `git diff --exit-code`
+  and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H` and
+  the exact trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`.
+  The validated commit and tree are bound in durable state.
 - **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
   before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, and the
   absent target tag, records `push_pending` before the external action, and pushes only
   `C:refs/heads/main` over the GitHub App HTTPS URL with the installation token in the environment
-  and `push.followTags=false` — no force, no tags, no owner credentials. A changed remote head
-  invalidates the plan and requires new preparation; concurrent pushes cannot publish a stale
-  commit. GitHub Actions owns publication: CI classifies the pushed commit, validates automated
-  trailers, version transition, sole parent `H`, baseline tag, and tracked notes, and fails on a
-  malformed automated commit or a tag pointing at another SHA. Automated releases publish with
+  and `push.followTags=false`, with `--force-with-lease=refs/heads/main:<H>` so a different remote
+  old object ID is rejected during negotiation; the refspec is not forced, no tags are pushed, and
+  no owner credentials are used. A changed remote head invalidates the plan and requires new
+  preparation; concurrent pushes cannot publish a stale commit. GitHub Actions owns publication: CI
+  classifies the pushed commit, validates automated trailers, version transition, sole parent `H`,
+  baseline tag, and tracked notes, and fails on a malformed automated commit or a tag pointing at
+  another SHA. Automated releases publish with
   `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$GITHUB_SHA"`; manual
   releases keep the existing `--generate-notes` path and the special `v2.0.0` tracked migration
-  note. A subsequent ordinary push carrying an already released version never publishes it on a
-  different commit, and a malformed or missing notes file refuses publication. CI `close-issues`
-  remains the sole automated issue closer after successful publication and Release confirmation,
-  with the existing marker idempotency and exclusions for closed, `wontfix`, and `invalid` issues.
+  note. A subsequent ordinary push carrying the same version, whether already released or still
+  pending, never publishes it on a different commit, and a malformed or missing notes file refuses
+  publication. CI `close-issues` remains the sole automated issue closer after successful
+  publication and Release confirmation, with the existing marker idempotency and exclusions for
+  closed, `wontfix`, and `invalid` issues.
 - **Kill switch, isolation, and lock.** Disabling the `release` job prevents new initiation and
   refuses publication of a previously prepared local commit. An accepted release commit continues
   through CI and `backlog_release status` remains available while disabled for reconciliation. The
@@ -95,8 +98,9 @@ issue set, and no competing release pull request or unfinished release.
   `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
   material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
   trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
-  from a verified release commit on `origin/main`. A lost push response leaves `push_pending` until
-  remote history proves acceptance, then records `ci_pending` without a second push. If the
+  from a verified release commit on `origin/main` including its canonical completed issues. A lost
+  push response leaves `push_pending` until remote history proves acceptance, then records
+  `ci_pending` without a second push. If the
   expected tag already points at the verified release SHA but the GitHub Release is missing, run
   the workflow manually with the original `resume_sha` and `resume_stage=release`; the recovery
   script validates the commit, version transition, tag target, Release state, and (for
@@ -161,7 +165,8 @@ not to a lower worker cap.
    until the diff is clean.
 
    `pnpm issues:close` is the pre-tag dry run of the release closeout: it prints every still-open
-   issue an archived change since the previous tag names with `Fixes #<n>`, and closes nothing.
+   issue an archived change since the previous stable release tag names with `Fixes #<n>`, and
+   closes nothing.
 
 5. Commit the checked index (version, `packages/setup` manifest, vendored copies, and build output),
    then push the commit; this is the release request:

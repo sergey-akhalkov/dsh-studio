@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { parseReleaseCommitMessage, validateAutomatedReleaseCommit } from './lib/release-commit.ts'
+import { parseFixes } from './lib/release-window.ts'
 
 /**
  * Verified recovery entry for a partially published release.
@@ -67,15 +68,6 @@ function parseVersion(text: string): string | undefined {
     return undefined
   }
   return undefined
-}
-
-function fixesOf(text: string): number[] {
-  const issues: number[] = []
-  for (const line of text.split(/\r?\n/u)) {
-    const match = /^Fixes #(\d+)$/u.exec(line.trim())
-    if (match?.[1] !== undefined) issues.push(Number(match[1]))
-  }
-  return [...new Set(issues)]
 }
 
 /** Validate one explicit recovery stage for the original release commit. */
@@ -277,7 +269,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
               `the archived proposal ${directory} could not be read: ${detailOf(proposal)}`,
             )
           }
-          for (const issue of fixesOf(proposal.stdout)) issues.add(issue)
+          for (const issue of parseFixes(proposal.stdout)) issues.add(issue)
         }
       }
       const outstanding: number[] = []
