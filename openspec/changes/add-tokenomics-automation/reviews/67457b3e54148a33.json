@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-tokenomics-automation",
+  "scope": "task",
+  "taskId": "67457b3e54148a33",
+  "digest": "e1191cb2da74ee2bde01434af66d2d434ec59ae2d0847cdea7955a006c07418e",
+  "worktreeDigest": "6e2e0194e2201f4cd6ec4394daa0b73d225c892b56776f9ca1692bbdd7b5f837",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-16T17:32:34.646Z"
+}
