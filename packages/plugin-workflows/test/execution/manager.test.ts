@@ -501,7 +501,7 @@ describe('continuous execution manager adapter', () => {
       tag: `lane-tag: ${lane.id}`,
       generation: 1,
       startedAt: 1_000,
-      confirmedAt: 1_001,
+      confirmedAt: Date.now() + 5_000,
       metadata: { checkpointId: 'checkpoint-1-abcdefgh', originTurn: 1 },
     }
     const writeEnvelope = async (): Promise<void> => {

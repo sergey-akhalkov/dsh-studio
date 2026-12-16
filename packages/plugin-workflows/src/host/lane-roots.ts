@@ -521,6 +521,17 @@ export async function laneRootStoreRoot(workspace: string): Promise<string> {
   return found
 }
 
+/** All durable root reservations in this repository's shared store. */
+export async function laneRootReservations(
+  workspace: string,
+): Promise<readonly LaneRootReservation[]> {
+  let found: readonly LaneRootReservation[] = []
+  await transaction(workspace, async (reservations) => {
+    found = reservations.map((entry) => ({ ...entry }))
+  })
+  return found
+}
+
 function git(cwd: string, args: readonly string[]): Promise<string | undefined> {
   return new Promise((resolvePromise) => {
     execFile(

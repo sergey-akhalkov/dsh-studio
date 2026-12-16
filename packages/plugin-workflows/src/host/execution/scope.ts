@@ -646,11 +646,6 @@ function writableStandalonePaths(text: string): string[] {
   return paths.sort()
 }
 
-function pendingKeyFor(event: OwnerEventInput): string {
-  const base = rootKeyOf(event)
-  return event.goalEpoch === undefined ? base : `${base}\u0000${event.goalEpoch}`
-}
-
 function matchingPendingKey(
   pending: Readonly<Record<string, PendingIntakeObligation>> | undefined,
   event: OwnerEventInput,
@@ -1091,7 +1086,7 @@ export class InMemoryExecutionService implements ExecutionService {
     }
     const key = rootKeyOf(event)
     const eventKey = `${event.rootSessionId}\u0000${event.eventId}`
-    const previous = this.authForRoot(key)
+    let previous = this.authForRoot(key)
     const processedEvents = this.registry.processedOwnerEvents ?? {}
     const processed = processedEvents[eventKey]
     if (processed !== undefined) {
@@ -1111,6 +1106,15 @@ export class InMemoryExecutionService implements ExecutionService {
         scopeRevision: original.scopeRevision,
         created: false,
       }
+    }
+    if (
+      previous !== undefined &&
+      previous.goalEpoch !== undefined &&
+      event.goalEpoch !== undefined &&
+      previous.goalEpoch !== event.goalEpoch
+    ) {
+      // A different linked goal is a new authorization, never a revision of the old goal.
+      previous = undefined
     }
     if (previous !== undefined && this.registry.stopped[executionIdFor(previous)] !== undefined) {
       return { status: 'ignored', reason: 'the execution is stopped and cannot be reopened' }
