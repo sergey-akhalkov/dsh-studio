@@ -104,6 +104,9 @@ const CODEX_MANIFEST_TEXT = `${JSON.stringify(
 const CODEX_NOTICE_TEXT = [
   '# NOTICE',
   '',
+  'The package is a fork of the provider, version',
+  '`0.2.1-rc.3`, from the upstream project.',
+  '',
   'The package declares the pinned npm release `@openai/codex` `0.177.3`',
   '(Apache-2.0, Copyright OpenAI) as a runtime dependency.',
   '',
@@ -325,19 +328,54 @@ function inventoryModule(rows: readonly FixtureRow[]): string {
 /** The inventory's owning document, with one block per row. */
 function inventoryYaml(rows: readonly FixtureRow[]): string {
   const blocks = rows.map((row) => {
-    const lines = [`  - id: ${row.id}`, `    shape: ${row.shape}`]
-    lines.push(`    pinned: ${row.pinned === null ? 'null' : row.pinned}`)
+    const lines = [
+      `  - id: ${row.id}`,
+      `    name: ${row.id}`,
+      '    usedBy: test',
+      '    group: bundled',
+      `    shape: ${row.shape}`,
+      `    pinned: ${row.pinned === null ? 'null' : row.pinned}`,
+    ]
     if (row.range !== undefined) lines.push(`    range: "${row.range}"`)
+    if (row.shape === 'range') {
+      lines.push('    runtime: dsh', '    range: ">=0.2.2-rc.2 <0.3.0"')
+    }
+    lines.push('    source:', '      kind: npm', `      package: ${row.id}`)
     if (row.bundled !== undefined) {
-      lines.push('    fork:', '      bundled:')
+      lines.push(
+        '    fork:',
+        '      upstream: "@deepseek-ai/dsh-subagent-codex"',
+        `      notice: ${CODEX_NOTICE}`,
+        '      bundled:',
+      )
       for (const entry of row.bundled) {
         lines.push(`        - package: "${entry.package}"`, `          version: ${entry.version}`)
       }
     }
-    lines.push('    owner:', `      document: ${INVENTORY}`)
+    lines.push(
+      '    owner:',
+      `      document: ${INVENTORY}`,
+      '    update:',
+      '      class: edit',
+      `      command: "edit ${row.id} {target}"`,
+      '      followUp: []',
+      '    risk: test',
+    )
+    if (row.shape === 'presence') {
+      lines.push('    presence:', `      command: ${row.id}`, '      locations: [path]')
+    }
     return lines.join('\n')
   })
-  return `version: 1\n\nrows:\n${blocks.join('\n')}\n`
+  return [
+    'version: 1',
+    'prerequisiteCoverage: []',
+    'exclusions:',
+    '  build: []',
+    '  host: []',
+    'rows:',
+    `${blocks.join('\n')}`,
+    '',
+  ].join('\n')
 }
 
 async function writeCheckout(
@@ -388,6 +426,7 @@ interface HarnessOptions {
   readonly createdNumber?: number
   readonly authorLogin?: string
   readonly originFiles?: Readonly<Record<string, string>>
+  readonly onRun?: (command: string, args: readonly string[]) => void | Promise<void>
 }
 
 function harness(root: string, options: HarnessOptions): Harness {
@@ -466,9 +505,10 @@ function harness(root: string, options: HarnessOptions): Harness {
     },
   }
   const run: CommandRunner = {
-    run(command, args) {
+    async run(command, args) {
       const line = [command, ...args].join(' ')
       calls.push(line)
+      await options.onRun?.(command, args)
       const step = line.includes('validate:composition')
         ? 'validate:composition'
         : line.includes('validate:installer')
@@ -487,11 +527,11 @@ function harness(root: string, options: HarnessOptions): Harness {
                       ? 'gen'
                       : 'other'
       const exitCode = options.exits?.[step] ?? 0
-      return Promise.resolve({
+      return {
         exitCode,
         stdout: exitCode === 0 ? '' : 'boom',
         stderr: exitCode === 0 ? '' : 'boom',
-      })
+      }
     },
   }
   const gh: CommandRunner = {
@@ -2605,6 +2645,10 @@ describe('dependency issue fixes', () => {
           scripts: { 'codex-fork:rebase': 'node scripts/update-codex-fork.ts' },
         }),
         [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
+        'packages/plugin-codex-subagent/lib/index.js': 'local index\n',
+        'packages/plugin-codex-subagent/lib/types/index.d.ts': 'local types\n',
+        'packages/plugin-codex-subagent/lib/types/run.d.ts': 'local run\n',
+        'packages/plugin-codex-subagent/lib/types/wire.d.ts': 'local wire\n',
       },
       rows: [CODEX_FORK],
     })
@@ -2620,6 +2664,27 @@ describe('dependency issue fixes', () => {
           releaseAvailable: true,
         },
       ],
+      onRun: async (_command, args) => {
+        if (!args.join(' ').includes('codex-fork:rebase')) return
+        const notice = await readFile(join(forkRoot, CODEX_NOTICE), 'utf8')
+        await writeFile(join(forkRoot, CODEX_NOTICE), notice.replace('`0.2.1-rc.3`', '`0.2.2`'))
+        const inventory = await readFile(join(forkRoot, INVENTORY), 'utf8')
+        await writeFile(
+          join(forkRoot, INVENTORY),
+          inventory.replace('    pinned: 0.2.1-rc.3', '    pinned: 0.2.2'),
+        )
+        for (const path of [
+          'lib/index.js',
+          'lib/types/index.d.ts',
+          'lib/types/run.d.ts',
+          'lib/types/wire.d.ts',
+        ]) {
+          await writeFile(
+            join(forkRoot, 'packages/plugin-codex-subagent', path),
+            `rebased ${path}\n`,
+          )
+        }
+      },
     })
     const forkTool = buildDependencyTool(forkHarness.seams)
     await call(forkTool, { action: 'check', runId: 'run-1' })
@@ -2956,5 +3021,336 @@ describe('publication gate and aggregated pull request', () => {
     expect(
       harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
     ).toHaveLength(1)
+  })
+})
+
+describe('dependency P0 regressions', () => {
+  it('checks the committed repository YAML inventory with omitted range pins normalized to null', async () => {
+    const text = await readFile(
+      join(process.cwd(), 'packages/plugin-dependencies/dependencies.yml'),
+      'utf8',
+    )
+    const parsed = parseYaml(text) as {
+      rows: Array<{ id: string; pinned?: string | null }>
+    }
+    const root = await tempRoot()
+    await writeCheckout(root, { fixtures: {}, rows: [] })
+    await writeFile(join(root, INVENTORY), text, 'utf8')
+    const harnessed = harness(root, {
+      rows: parsed.rows.map((row) => ({
+        id: row.id,
+        state: 'current',
+        current: row.pinned ?? null,
+        target: null,
+        latest: row.pinned ?? null,
+        detail: 'Current.',
+        releaseAvailable: true,
+      })),
+    })
+    const result = await call(buildDependencyTool(harnessed.seams), {
+      action: 'check',
+      runId: 'run-1',
+    })
+    expect(result).toMatchObject({ ok: true })
+    const passed = harnessed.checkCalls[0] as {
+      inventory: { rows: Array<{ id: string; pinned: string | null }> }
+    }
+    expect(passed.inventory.rows.find((row) => row.id === 'dsh-engine')?.pinned).toBeNull()
+    expect((await reportOf(root)).rows).toHaveLength(parsed.rows.length)
+  })
+
+  it('keeps the original selection, assessments, and gates after a re-check of an applied update', async () => {
+    const testCase = ROW_CASES[1] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const rows: CheckedRow[] = [updateRow(testCase)]
+    const harnessed = harness(root, {
+      rows,
+      dirty: [HINDSIGHT_MANIFEST, INVENTORY],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+
+    rows.splice(0, 1, {
+      id: testCase.id,
+      state: 'current',
+      current: testCase.target,
+      target: null,
+      latest: testCase.target,
+      detail: 'Current.',
+      releaseAvailable: true,
+    })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const report = await reportOf(root)
+    expect(report.selected).toContain(testCase.id)
+    expect(report.assessments).toHaveLength(1)
+    expect(report.procedures).toHaveLength(1)
+    expect(report.gates.length).toBeGreaterThan(0)
+    expect(report.gates.every((gate) => gate.exitCode === 0)).toBe(true)
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: true, pullRequest: 77 })
+    expect(
+      harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
+    ).toHaveLength(1)
+  })
+
+  async function openspecRoot(): Promise<string> {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        'docs/install.md': 'npm install -g @fission-ai/openspec@1.15.0\n',
+        'packages/plugin-openspec/openspec.lock.json':
+          '{\n  "upstream": {\n    "version": "1.15.0"\n  }\n}\n',
+        [ROOT_MANIFEST]: JSON.stringify({
+          name: 'dsh-studio',
+          scripts: { 'openspec:update': 'node scripts/update-openspec.ts' },
+        }),
+      },
+      rows: [
+        { id: 'openspec-assets', shape: 'release', pinned: '1.15.0' },
+        { id: 'openspec-cli', shape: 'release', pinned: '1.15.0' },
+      ],
+    })
+    const inventory = await readFile(join(root, INVENTORY), 'utf8')
+    await writeFile(
+      join(root, INVENTORY),
+      inventory.replace(
+        'prerequisiteCoverage: []',
+        [
+          'prerequisiteCoverage:',
+          '  - id: openspec-cli',
+          '    document: docs/install.md',
+          '    command: "npm install -g @fission-ai/openspec@1.15.0"',
+        ].join('\n'),
+      ),
+      'utf8',
+    )
+    return root
+  }
+
+  it('does not apply a linked OpenSpec update when one source is unavailable', async () => {
+    const root = await openspecRoot()
+    const before = await readFile(join(root, INVENTORY), 'utf8')
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'openspec-assets',
+          state: 'could-not-check',
+          current: '1.15.0',
+          target: null,
+          latest: null,
+          detail: 'Could not check.',
+          releaseAvailable: false,
+        },
+        {
+          id: 'openspec-cli',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.15.1',
+          latest: '1.15.1',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    const checked = await call(tool, { action: 'check', runId: 'run-1' })
+    expect(checked).toMatchObject({ ok: true, selected: [] })
+    expect(
+      (checked.skipped as Array<{ id: string; reason: string }>).find(
+        (row) => row.id === 'openspec-cli',
+      )?.reason,
+    ).toMatch(/Linked OpenSpec rows/u)
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('openspec-cli', '1.15.0', '1.15.1')],
+    })
+    expect(prepared).toMatchObject({ ok: true })
+    expect(harnessed.calls).toHaveLength(0)
+    expect(await readFile(join(root, INVENTORY), 'utf8')).toBe(before)
+  })
+
+  it('defers the linked OpenSpec row when the other row retires', async () => {
+    const root = await openspecRoot()
+    const before = await readFile(join(root, INVENTORY), 'utf8')
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'openspec-assets',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.15.1',
+          latest: '1.15.1',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'openspec-cli',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.15.1',
+          latest: '1.15.1',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment('openspec-assets', '1.15.0', '1.15.1', [retired()]),
+        assessment('openspec-cli', '1.15.0', '1.15.1'),
+      ],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [] })
+    expect(harnessed.calls).toHaveLength(0)
+    expect(await readFile(join(root, INVENTORY), 'utf8')).toBe(before)
+    const report = await reportOf(root)
+    expect(report.deferred[0]?.deferredRows).toContain('openspec-cli')
+  })
+
+  it('plans and runs a joint OpenSpec update once for both rows and documents', async () => {
+    const root = await openspecRoot()
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'openspec-assets',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.15.1',
+          latest: '1.15.1',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+        {
+          id: 'openspec-cli',
+          state: 'update',
+          current: '1.15.0',
+          target: '1.15.1',
+          latest: '1.15.1',
+          detail: 'Update.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      selected: [{ id: 'openspec-assets' }, { id: 'openspec-cli' }],
+    })
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [
+        assessment('openspec-assets', '1.15.0', '1.15.1'),
+        assessment('openspec-cli', '1.15.0', '1.15.1'),
+      ],
+    })
+    expect(prepared).toMatchObject({ ok: true })
+    expect(
+      harnessed.calls.filter((line) => line.includes('openspec:update') && line.includes('1.15.1')),
+    ).toHaveLength(1)
+    expect(
+      harnessed.calls
+        .map(normalization)
+        .filter((line) => line.includes('npm install -g @fission-ai/openspec@1.15.1')),
+    ).toHaveLength(1)
+    const inventory = await readFile(join(root, INVENTORY), 'utf8')
+    expect(inventory.match(/pinned: 1\.15\.1/gu)).toHaveLength(2)
+    expect(inventory).toContain('command: "npm install -g @fission-ai/openspec@1.15.1"')
+    expect(await readFile(join(root, 'docs/install.md'), 'utf8')).toContain('openspec@1.15.1')
+    expect(
+      await readFile(join(root, 'packages/plugin-openspec/openspec.lock.json'), 'utf8'),
+    ).toContain('"version": "1.15.1"')
+  })
+
+  it('refuses to resume or publish a fork update whose prepared files were rolled back', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: {
+        [ROOT_MANIFEST]: JSON.stringify({
+          name: 'dsh-studio',
+          scripts: { 'codex-fork:rebase': 'node scripts/update-codex-fork.ts' },
+        }),
+        [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
+        'packages/plugin-codex-subagent/lib/index.js': 'local index\n',
+        'packages/plugin-codex-subagent/lib/types/index.d.ts': 'local types\n',
+        'packages/plugin-codex-subagent/lib/types/run.d.ts': 'local run\n',
+        'packages/plugin-codex-subagent/lib/types/wire.d.ts': 'local wire\n',
+      },
+      rows: [CODEX_FORK],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'codex-fork',
+          state: 'update',
+          current: '0.2.1-rc.3',
+          target: '0.2.2',
+          latest: '0.2.2',
+          detail: 'Rebase.',
+          releaseAvailable: true,
+        },
+      ],
+      onRun: async (_command, args) => {
+        if (!args.join(' ').includes('codex-fork:rebase')) return
+        const notice = await readFile(join(root, CODEX_NOTICE), 'utf8')
+        await writeFile(join(root, CODEX_NOTICE), notice.replace('`0.2.1-rc.3`', '`0.2.2`'))
+        const inventory = await readFile(join(root, INVENTORY), 'utf8')
+        await writeFile(
+          join(root, INVENTORY),
+          inventory.replace('    pinned: 0.2.1-rc.3', '    pinned: 0.2.2'),
+        )
+        for (const path of [
+          'lib/index.js',
+          'lib/types/index.d.ts',
+          'lib/types/run.d.ts',
+          'lib/types/wire.d.ts',
+        ]) {
+          await writeFile(join(root, 'packages/plugin-codex-subagent', path), `rebased ${path}\n`)
+        }
+      },
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const originalNotice = await readFile(join(root, CODEX_NOTICE), 'utf8')
+    const originalInventory = await readFile(join(root, INVENTORY), 'utf8')
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('codex-fork', '0.2.1-rc.3', '0.2.2')],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: 'codex-fork' }] })
+    const report = await reportOf(root)
+    expect(report.procedures[0]?.documents).toEqual(
+      expect.arrayContaining([CODEX_NOTICE, INVENTORY]),
+    )
+
+    await writeFile(join(root, CODEX_NOTICE), originalNotice, 'utf8')
+    await writeFile(join(root, INVENTORY), originalInventory, 'utf8')
+    const resumed = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('codex-fork', '0.2.1-rc.3', '0.2.2')],
+    })
+    expect(resumed).toMatchObject({ ok: false, reason: 'tree' })
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: false, reason: 'tree' })
+    expect(harnessed.ghCalls).toHaveLength(0)
   })
 })

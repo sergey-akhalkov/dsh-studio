@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readInventory as validateInventory } from '@dsh-studio/plugin-dependencies';
 import { parse as parseYaml } from 'yaml';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
@@ -65,6 +66,18 @@ const REPO_STEPS = STEPS;
  * the Nuphus MCP plugin.
  */
 const DEPENDENTS = new Map([['dsh-engine', ['nuphus-mcp']]]);
+/** Inventory rows that must be checked, assessed, and updated together. */
+const LINKED_ROWS = new Map([
+    ['openspec-assets', ['openspec-assets', 'openspec-cli']],
+    ['openspec-cli', ['openspec-assets', 'openspec-cli']],
+]);
+/** The Codex fork files the rebase script three-way merges. */
+const CODEX_FORK_TRACKED = [
+    'packages/plugin-codex-subagent/lib/index.js',
+    'packages/plugin-codex-subagent/lib/types/index.d.ts',
+    'packages/plugin-codex-subagent/lib/types/run.d.ts',
+    'packages/plugin-codex-subagent/lib/types/wire.d.ts',
+];
 /** A JSON dependency pin in a package manifest. */
 function jsonPin(path, name, prefix = '') {
     return { path, before: `"${name}": "${prefix}`, after: '"' };
@@ -328,6 +341,11 @@ const PROCEDURES = new Map([
         steps: REPO_STEPS,
         commands: [CODEX_FORK_SCRIPT],
         script: 'codex-fork:rebase',
+        expected: ({ target }) => [
+            { path: 'packages/plugin-codex-subagent/NOTICE', text: `version\n\`${target}\`` },
+            { path: INVENTORY_DOCUMENT, text: `pinned: ${target}`, row: 'codex-fork' },
+        ],
+        trackedFiles: CODEX_FORK_TRACKED,
         verify: {
             kind: 'machine',
             program: 'pnpm',
@@ -590,30 +608,20 @@ async function readInventory(root) {
     catch {
         throw new Error(`The checkout "${root}" carries an unreadable ${INVENTORY_DOCUMENT}; restore the document there and retry the check`);
     }
-    if (!isRecord(parsed) || !Array.isArray(parsed.rows)) {
-        throw new Error(`The checkout "${root}" carries no inventory rows in ${INVENTORY_DOCUMENT}`);
+    let document;
+    try {
+        document = validateInventory(parsed);
     }
-    const rows = parsed.rows.map((entry, index) => {
-        const at = `inventory row[${String(index)}]`;
-        if (!isRecord(entry))
-            throw new Error(`${at} must be an object`);
-        const id = entry.id;
-        if (typeof id !== 'string' || id.trim() === '')
-            throw new Error(`${at}.id is missing`);
-        const pinned = entry.pinned;
-        if (pinned !== null && typeof pinned !== 'string') {
-            throw new Error(`${at}.pinned must be a string or null`);
-        }
-        const shape = entry.shape;
-        if (typeof shape !== 'string')
-            throw new Error(`${at}.shape is missing`);
-        const owner = isRecord(entry.owner) ? entry.owner.document : undefined;
-        if (typeof owner !== 'string' || owner.trim() === '') {
-            throw new Error(`${at}.owner.document is missing`);
-        }
-        return { id, pinned, shape, owner: { document: owner } };
-    });
-    return { document: parsed, rows };
+    catch (error) {
+        throw new Error(`The checkout "${root}" carries an unreadable ${INVENTORY_DOCUMENT}: ${messageOf(error)}`);
+    }
+    const rows = document.rows.map((row) => ({
+        id: row.id,
+        pinned: row.pinned,
+        shape: row.shape,
+        owner: { document: row.owner.document },
+    }));
+    return { document, rows };
 }
 /** The shared check's rows, validated against the inventory they describe. */
 function checkedRows(checked, inventory) {
@@ -667,11 +675,34 @@ function checkedRows(checked, inventory) {
 }
 /** Split the checked rows into the admissible selection and the rest. */
 function selectRows(rows) {
+    const candidates = new Map(rows.filter((row) => row.state === 'update' && row.target !== null).map((row) => [row.id, row]));
+    const linkedRejected = new Set();
+    for (const [id, group] of LINKED_ROWS) {
+        const row = candidates.get(id);
+        if (row === undefined)
+            continue;
+        const consistent = group.every((member) => {
+            const candidate = candidates.get(member);
+            return candidate !== undefined && candidate.target === row.target;
+        });
+        if (!consistent) {
+            for (const member of group)
+                if (candidates.has(member))
+                    linkedRejected.add(member);
+        }
+    }
     const selected = [];
     const skipped = [];
     for (const row of rows) {
-        if (row.state === 'update' && row.target !== null) {
+        if (candidates.has(row.id) && !linkedRejected.has(row.id)) {
             selected.push(row);
+        }
+        else if (linkedRejected.has(row.id)) {
+            skipped.push({
+                id: row.id,
+                state: row.state,
+                reason: `Linked OpenSpec rows must update together to the same admissible target; "${row.id}" cannot be applied alone`,
+            });
         }
         else {
             skipped.push({ id: row.id, state: row.state, reason: row.detail });
@@ -700,7 +731,7 @@ async function journalBatch(root, report, phase, attempt = report.attempt) {
 /** Whether every literal one applied procedure wrote is still in the working tree. */
 async function procedureIntact(root, procedure) {
     const pins = procedure.pins ?? [];
-    if (pins.length === 0) {
+    if (pins.length === 0 && (procedure.files ?? []).length === 0) {
         // shortcut: a report written before the literals were recorded is verified by
         // its target version; upgrade when an old report must be resumed exactly.
         for (const path of procedure.documents) {
@@ -727,6 +758,17 @@ async function procedureIntact(root, procedure) {
         if (!carriesPin(text, { find: pin.text, ...(pin.row === undefined ? {} : { row: pin.row }) })) {
             return false;
         }
+    }
+    for (const file of procedure.files ?? []) {
+        let text;
+        try {
+            text = await readFile(join(root, file.path), 'utf8');
+        }
+        catch {
+            return false;
+        }
+        if (createHash('sha256').update(text).digest('hex') !== file.sha256)
+            return false;
     }
     return true;
 }
@@ -757,13 +799,42 @@ async function carriedBatch(root, previous, rows, sha, inventory) {
             dropped.add(procedure.row);
         }
     }
-    const byRow = new Map(rows.map((row) => [row.id, row]));
+    // An applied procedure keeps the original selection pair it was assessed
+    // under: the re-check sees the already edited pin as current, but the
+    // evidence and completion checks still belong to the prepared update.
+    const carriedRows = new Map(procedures.map((procedure) => [procedure.row, procedure.target]));
+    const mergedRows = [];
+    const covered = new Set();
+    for (const row of rows) {
+        const target = carriedRows.get(row.id);
+        if (target !== undefined) {
+            const original = previous.rows.find((entry) => entry.id === row.id && entry.target === target && entry.current !== null);
+            if (original !== undefined) {
+                mergedRows.push(original);
+                covered.add(row.id);
+                continue;
+            }
+        }
+        if (!carriedRows.has(row.id))
+            mergedRows.push(row);
+    }
+    for (const procedure of procedures) {
+        if (covered.has(procedure.row))
+            continue;
+        const original = previous.rows.find((entry) => entry.id === procedure.row && entry.target === procedure.target);
+        if (original !== undefined)
+            mergedRows.push(original);
+    }
+    const byRow = new Map(mergedRows.map((row) => [row.id, row]));
+    const carriedIds = new Set(procedures.map((procedure) => procedure.row));
     const assessments = previous.assessments.filter((record) => {
         // A pin that moved after it was assessed invalidates the evidence even when
         // the fetched inventory still reports the old pair.
         if (dropped.has(record.row))
             return false;
         const row = byRow.get(record.row);
+        if (carriedIds.has(record.row) && previous.sha !== sha)
+            return false;
         return row !== undefined && 'record' in readAssessment(row, record, sha);
     });
     const known = new Set(inventory.map((row) => row.id));
@@ -771,6 +842,7 @@ async function carriedBatch(root, previous, rows, sha, inventory) {
     const gates = reverted || procedures.length === 0 || previous.sha !== sha ? [] : previous.gates;
     const keptRevision = !reverted && procedures.length > 0 && previous.sha === sha;
     return {
+        rows: mergedRows,
         procedures,
         assessments,
         deferred,
@@ -806,10 +878,10 @@ async function checkAction(seams, root, ownership, targetSha, signal) {
         };
     }
     const rows = checkedRows(checked, inventory.rows);
-    const { selected, skipped } = selectRows(rows);
     const at = new Date(seams.now()).toISOString();
     const carried = previous === undefined
         ? {
+            rows,
             procedures: [],
             assessments: [],
             deferred: [],
@@ -818,6 +890,8 @@ async function checkAction(seams, root, ownership, targetSha, signal) {
             ownerActions: [],
         }
         : await carriedBatch(root, previous, rows, before, inventory.rows);
+    const allRows = carried.rows;
+    const { selected, skipped } = selectRows(allRows);
     const report = {
         runId: ownership.runId,
         owner: { job: ownership.job, runId: ownership.runId },
@@ -826,7 +900,7 @@ async function checkAction(seams, root, ownership, targetSha, signal) {
         date: at.slice(0, 10),
         sha: targetSha,
         checkedAt: typeof checked.checkedAt === 'string' ? checked.checkedAt : at,
-        rows,
+        rows: allRows,
         selected: selected.map((row) => row.id),
         skipped,
         assessments: carried.assessments,
@@ -1069,6 +1143,8 @@ function deferredRowIds(deferred) {
         ids.add(item.row);
         for (const row of item.deferredRows)
             ids.add(row);
+        for (const linked of LINKED_ROWS.get(item.row) ?? [])
+            ids.add(linked);
     }
     return ids;
 }
@@ -1081,7 +1157,10 @@ function routeRetirements(report, assessment) {
     const retirement = assessment.findings.filter((finding) => finding.decision === 'retire');
     if (retirement.length === 0)
         return [];
-    const dependents = (DEPENDENTS.get(assessment.row) ?? []).filter((id) => report.rows.some((row) => row.id === id));
+    const dependents = [
+        ...(DEPENDENTS.get(assessment.row) ?? []),
+        ...(LINKED_ROWS.get(assessment.row) ?? []).filter((id) => id !== assessment.row),
+    ].filter((id) => report.rows.some((row) => row.id === id));
     return retirement.map((finding) => {
         const change = finding.change;
         const item = {
@@ -1226,6 +1305,14 @@ async function planEdits(root, report, routine) {
                     throw new Error(source.remedy);
                 const text = await readDocument(INVENTORY_DOCUMENT);
                 const replacement = `${pin.before}${source.target}${pin.after}`;
+                if (carriesPin(text, {
+                    find: replacement,
+                    ...(pin.row === undefined ? {} : { row: pin.row }),
+                })) {
+                    documents.add(INVENTORY_DOCUMENT);
+                    pins.push({ path: INVENTORY_DOCUMENT, text: replacement, row: pin.row });
+                    continue;
+                }
                 files.set(INVENTORY_DOCUMENT, replaceOnce(text, {
                     find: `${pin.before}${source.current}${pin.after}`,
                     replace: replacement,
@@ -1465,6 +1552,7 @@ async function prepareAction(seams, root, ownership, input, targetSha, signal) {
     // A script or machine command can fail; it runs before any planned document
     // is written, and its result is recorded even when it stops the row.
     const machineActions = [...(report.machineActions ?? [])];
+    const executedCommands = new Set();
     for (const id of pending) {
         const procedure = PROCEDURES.get(id);
         if (procedure === undefined)
@@ -1480,6 +1568,10 @@ async function prepareAction(seams, root, ownership, input, targetSha, signal) {
             return { result: failure('prepare', 'edit', pair.remedy), finished: false };
         }
         for (const command of procedure.commands ?? []) {
+            const key = `${command.program}\u0000${command.args(pair).join('\u0000')}`;
+            if (executedCommands.has(key))
+                continue;
+            executedCommands.add(key);
             if (!(await stillOwns(root, seams, ownership)))
                 return leaseLost('prepare');
             const result = await runProcedureCommand({
@@ -1505,23 +1597,82 @@ async function prepareAction(seams, root, ownership, input, targetSha, signal) {
         }
     }
     const plan = await planEdits(root, report, pending);
-    if ('remedy' in plan)
+    if ('remedy' in plan) {
+        if (machineActions.length !== (report.machineActions ?? []).length) {
+            const lost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed, {
+                ...assessed,
+                machineActions,
+            });
+            if (lost !== undefined)
+                return lost;
+        }
         return { result: failure('prepare', 'edit', plan.remedy), finished: false };
+    }
     if (!(await stillOwns(root, seams, ownership)))
         return leaseLost('prepare');
     await writeDocuments(root, plan.files);
-    // Record the applied rows before the commands run: a failing gate leaves the
-    // working tree and the report naming exactly what was applied.
-    const procedures = [
-        ...report.procedures,
-        ...plan.rows.map((row) => ({
+    const plannedProcedures = [];
+    for (const row of plan.rows) {
+        const procedure = PROCEDURES.get(row.row);
+        const pair = updatePair(report, row.row);
+        if (procedure === undefined || 'remedy' in pair)
+            continue;
+        const documents = new Set(row.documents);
+        const pins = [...row.pins];
+        if (procedure.expected !== undefined) {
+            for (const pin of procedure.expected(pair)) {
+                let text;
+                try {
+                    text = await readFile(join(root, pin.path), 'utf8');
+                }
+                catch {
+                    return {
+                        result: failure('prepare', 'tree', `The ${row.row} procedure did not leave a readable ${pin.path}; restore the prepared documents and retry`),
+                        finished: false,
+                    };
+                }
+                if (!carriesPin(text, {
+                    find: pin.text,
+                    ...(pin.row === undefined ? {} : { row: pin.row }),
+                })) {
+                    return {
+                        result: failure('prepare', 'tree', `The ${row.row} procedure did not write the expected "${pin.text}" in ${pin.path}; restore the prepared documents and retry`),
+                        finished: false,
+                    };
+                }
+                documents.add(pin.path);
+                pins.push(pin);
+            }
+        }
+        let files;
+        if (procedure.trackedFiles !== undefined) {
+            files = [];
+            for (const path of procedure.trackedFiles) {
+                let text;
+                try {
+                    text = await readFile(join(root, path), 'utf8');
+                }
+                catch {
+                    return {
+                        result: failure('prepare', 'tree', `The ${row.row} procedure left no readable ${path}; restore the prepared fork files and retry`),
+                        finished: false,
+                    };
+                }
+                files.push({ path, sha256: createHash('sha256').update(text).digest('hex') });
+            }
+        }
+        plannedProcedures.push({
             row: row.row,
             target: row.target,
-            documents: row.documents,
+            documents: [...documents],
             commands: row.commands,
-            pins: row.pins,
-        })),
-    ];
+            pins,
+            ...(files === undefined ? {} : { files }),
+        });
+    }
+    // Record the applied rows before the commands run: a failing gate leaves the
+    // working tree and the report naming exactly what was applied.
+    const procedures = [...report.procedures, ...plannedProcedures];
     const ownerActions = [...(report.ownerActions ?? [])];
     const knownOwnerActions = new Set(ownerActions.map((item) => `${item.row}\u0000${item.action}\u0000${item.reason}`));
     for (const row of plan.rows) {
@@ -1598,7 +1749,11 @@ async function prepareAction(seams, root, ownership, input, targetSha, signal) {
 /** Revalidate every persisted assessment against the report before publication. */
 function storedAssessments(report) {
     const byRow = new Map(report.assessments.map((record) => [record.row, record]));
-    for (const id of report.selected) {
+    const ids = new Set([
+        ...report.selected,
+        ...(report.procedures ?? []).map((procedure) => procedure.row),
+    ]);
+    for (const id of ids) {
         const row = report.rows.find((entry) => entry.id === id);
         if (row === undefined)
             return `The report selects row "${id}" but carries no checked state; run action "check" again`;
