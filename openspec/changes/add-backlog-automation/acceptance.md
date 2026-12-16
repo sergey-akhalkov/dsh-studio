@@ -30,11 +30,34 @@ Live GitHub App credentials, the Desktop profile, and the owner's `~/.dsh` are n
   cover section evidence, receipt A/A acceptance / A/B refusal, revoked approval, archive
   authorization refusals and parser exemptions (narrow targeted run 22 passed after the
   S7 changes; baseline broader run had one unrelated `host-wiring.test.ts` timeout).
-- `pnpm gen:check` — 964 generated files match; `pnpm validate:repo` — no problems;
-  `pnpm validate:composition` — setup composes on DSH 0.2.2-rc.2; `pnpm validate:installer`
-  — install.ps1 enables setup on DSH 0.2.2-rc.2.
+- `pnpm gen:check` — generated files match across 29 plugins (the earlier count of 964 was stale;
+  the pinned rerun below records the current count and revision); `pnpm validate:repo` — no
+  problems; `pnpm validate:composition` — setup composes on DSH 0.2.2-rc.2;
+  `pnpm validate:installer` — install.ps1 enables setup on DSH 0.2.2-rc.2.
 - `openspec validate add-backlog-automation --strict` — exit 1 only on long-requirement
   warnings (no structural errors reported).
+
+## Pinned integrated-revision verification (docs-lane revision f480152)
+
+Revision: `f4801522e602d241b84812caeb5764828b7949e4` (branch `lead/fix-docs`, based on `main`
+`71df21b53`; clean tracked tree). All commands were run on this one revision:
+
+- `pnpm gen:check` — exit 0: `gen:check: 1066 generated files match (29 plugin(s))`.
+- `pnpm validate:repo` — exit 0: 2560 files scanned, 29 plugin packages, AGENTS.md 16000 bytes
+  (budget 16000), no problems.
+- `pnpm validate:composition` — exit 0: setup bundle composes on DSH 0.2.2-rc.2 (all checks ok).
+- `pnpm validate:installer` — exit 0: install.ps1 enables the setup on DSH 0.2.2-rc.2 (all
+  installer checks ok).
+- `git diff --exit-code` — exit 0: no tracked working-tree changes after the checks.
+- Supporting checks on the same revision: `pnpm typecheck` — exit 0, no errors;
+  `pnpm exec vitest run packages/plugin-backlog/test/skills.test.ts` — 9/9 passed;
+  `pnpm exec vitest run packages/plugin-backlog/test/release-docs.test.ts
+  packages/plugin-backlog/test/tokenomics-skill.test.ts` — 9/9 passed; `biome check` on touched
+  files — exit 0.
+
+If final integration adds commits on top of `f480152` (for example merging sibling fix lanes),
+repeat the four validators and `git diff --exit-code` on that single integrated HEAD and record
+its SHA here before lifting the activation hold.
 
 ## Isolated acceptance matrix round (2026-12-15, credential-free)
 
