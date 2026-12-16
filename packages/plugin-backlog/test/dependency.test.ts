@@ -1945,6 +1945,16 @@ describe('upstream replacement review', () => {
     expect(staleSha).toMatchObject({ ok: false, reason: 'assessment' })
     expect(String(staleSha.remedy)).toMatch(/binds fetched sha b{40}/u)
 
+    const staleCurrent = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, '0.0.0', testCase.target)],
+    })
+    expect(staleCurrent).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(staleCurrent.remedy)).toMatch(
+      /binds current value 0\.0\.0; the selection has 0\.8\.2/u,
+    )
+
     const staleTarget = await call(tool, {
       action: 'prepare',
       runId: 'run-1',
