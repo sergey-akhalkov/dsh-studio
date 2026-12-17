@@ -214,6 +214,8 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     registerWorkspace(workspace: string): void;
     /** Drive one reconciliation pass for a workspace (event or timer path). */
     reconcileNow(workspace: string): Promise<void>;
+    /** Persist reconciliation obligations for consumers pinned to a moved parent input. */
+    reconcileChangeLeadInputs(workspace: string): Promise<void>;
     /** Record a recovery milestone for restored active executions of a session. */
     recordRecovery(workspace: string, sessionId: string): Promise<void>;
     dispose(): Promise<void>;
@@ -432,6 +434,7 @@ export interface ReplaceChangeLeadInput {
     readonly expectedGeneration: number;
     readonly leadSessionId: string;
     readonly confirmedInactiveSessions?: readonly string[];
+    readonly confirmedInactiveAssignmentIds?: readonly string[];
     readonly writing?: boolean;
     readonly now?: number;
 }
@@ -449,6 +452,7 @@ export interface ReleaseChangeLeadInput {
     readonly change: string;
     readonly generation: number;
     readonly confirmedInactiveSessions: readonly string[];
+    readonly confirmedInactiveAssignmentIds?: readonly string[];
     readonly preservedObligations: readonly string[];
     readonly now?: number;
 }
