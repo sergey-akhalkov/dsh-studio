@@ -1,5 +1,5 @@
-import { type MeasurementMode, type SupportedRange, type TokenomicsUsageTotals, type UsageComponents } from './tokenomics-contract.js';
-import type { TariffEntry } from './tokenomics-tariffs.js';
+import { type MeasurementMode, type Observed, type SupportedRange, type TokenomicsUsageTotals, type UsageComponents } from './tokenomics-contract.js';
+import { type TariffEntry } from './tokenomics-tariffs.js';
 /**
  * Deterministic tokenomics arithmetic. Missing, invalid, and explicit zero
  * quantities stay distinct; incompatible units or currencies are preserved
@@ -66,6 +66,7 @@ export interface AccountingEntry {
     readonly reason?: string;
     readonly additional?: boolean;
     readonly allocation?: boolean;
+    readonly quotaUnit?: string;
 }
 export interface AccountModesResult {
     readonly mode: MeasurementMode | 'unknown';
@@ -76,6 +77,7 @@ export interface AccountModesResult {
         readonly unit: string;
         readonly currency?: string;
         readonly amount: number;
+        readonly quotaUnit?: string;
     }[];
     readonly unknown: readonly string[];
     readonly compatible: boolean;
@@ -128,10 +130,10 @@ export type SubscriptionAllocationResult = {
  */
 export declare function allocateSubscription(input: SubscriptionAllocationInput): SubscriptionAllocationResult;
 export interface ContributionUsage {
-    readonly inputTokens?: number;
-    readonly cacheReadTokens?: number;
-    readonly cacheWriteTokens?: number;
-    readonly outputTokens?: number;
+    readonly inputTokens?: number | Observed<number>;
+    readonly cacheReadTokens?: number | Observed<number>;
+    readonly cacheWriteTokens?: number | Observed<number>;
+    readonly outputTokens?: number | Observed<number>;
 }
 export interface ExactlyOnceAttempt {
     readonly id: string;

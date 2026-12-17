@@ -7,7 +7,7 @@ import {
   type TokenomicsUsageTotals,
   type UsageComponents,
 } from './tokenomics-contract.js'
-import type { TariffEntry } from './tokenomics-tariffs.js'
+import { parseIsoTimestamp, type TariffEntry } from './tokenomics-tariffs.js'
 
 /**
  * Deterministic tokenomics arithmetic. Missing, invalid, and explicit zero
@@ -158,6 +158,7 @@ export interface AccountingEntry {
   readonly reason?: string
   readonly additional?: boolean
   readonly allocation?: boolean
+  readonly quotaUnit?: string
 }
 
 export interface AccountModesResult {
@@ -169,6 +170,7 @@ export interface AccountModesResult {
     readonly unit: string
     readonly currency?: string
     readonly amount: number
+    readonly quotaUnit?: string
   }[]
   readonly unknown: readonly string[]
   readonly compatible: boolean
@@ -277,6 +279,7 @@ export function accountModes(input: {
       amount: resource.amount,
       status: 'supported',
       ...(resource.additional === true ? { additional: true } : {}),
+      ...(resource.quotaUnit === undefined ? {} : { quotaUnit: resource.quotaUnit }),
     })
   }
   const totalsMap = new Map<
@@ -287,11 +290,12 @@ export function accountModes(input: {
       unit: string
       currency?: string
       amount: number
+      quotaUnit?: string
     }
   >()
   for (const entry of entries) {
     if (entry.status !== 'supported' || entry.amount === undefined) continue
-    const key = `${entry.population}\u0000${entry.mode}\u0000${entry.unit}\u0000${entry.currency ?? ''}\u0000${entry.additional === true ? 'additional' : 'base'}`
+    const key = `${entry.population}\u0000${entry.mode}\u0000${entry.unit}\u0000${entry.currency ?? ''}\u0000${entry.quotaUnit ?? ''}\u0000${entry.additional === true ? 'additional' : 'base'}`
     const existing = totalsMap.get(key)
     if (existing === undefined) {
       totalsMap.set(key, {
@@ -299,6 +303,7 @@ export function accountModes(input: {
         mode: entry.mode,
         unit: entry.unit,
         ...(entry.currency === undefined ? {} : { currency: entry.currency }),
+        ...(entry.quotaUnit === undefined ? {} : { quotaUnit: entry.quotaUnit }),
         amount: entry.amount,
       })
     } else {
@@ -322,6 +327,11 @@ export function accountModes(input: {
   )
   const compatible =
     monetaryCurrencies.size <= 1 &&
+    new Set(
+      entries
+        .filter((entry) => entry.status === 'supported' && entry.quotaUnit !== undefined)
+        .map((entry) => entry.quotaUnit),
+    ).size <= 1 &&
     !entries.some(
       (entry) =>
         entry.mode === 'estimated' && entry.status === 'supported' && entry.currency === undefined,
@@ -372,8 +382,7 @@ export type SubscriptionAllocationResult =
   | { readonly ok: false; readonly reason: string }
 
 function parsedTime(value: string | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(Date.parse(value))) return undefined
-  return Date.parse(value)
+  return parseIsoTimestamp(value)
 }
 
 /**
@@ -427,8 +436,14 @@ export function allocateSubscription(
   ) {
     return { ok: false, reason: 'missing-or-invalid-task-quota' }
   }
-  if (input.taskBasis !== undefined && input.taskBasis !== input.allocationBasis) {
+  if (input.taskBasis === undefined || input.taskBasis !== input.allocationBasis) {
     return { ok: false, reason: 'incompatible-allocation-basis' }
+  }
+  if (
+    input.quotaUnit !== undefined &&
+    (input.taskUnit === undefined || input.taskUnit !== input.quotaUnit)
+  ) {
+    return { ok: false, reason: 'incompatible-allocation-units' }
   }
   if (
     input.taskUnit !== undefined &&
@@ -450,10 +465,10 @@ export function allocateSubscription(
 }
 
 export interface ContributionUsage {
-  readonly inputTokens?: number
-  readonly cacheReadTokens?: number
-  readonly cacheWriteTokens?: number
-  readonly outputTokens?: number
+  readonly inputTokens?: number | Observed<number>
+  readonly cacheReadTokens?: number | Observed<number>
+  readonly cacheWriteTokens?: number | Observed<number>
+  readonly outputTokens?: number | Observed<number>
 }
 
 export interface ExactlyOnceAttempt {
@@ -527,6 +542,11 @@ function emptyBucket(): {
   }
 }
 
+function observedContribution(value: number | Observed<number> | undefined): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  return value?.status === 'value' && Number.isFinite(value.value) ? value.value : 0
+}
+
 function addContribution(
   bucket: ReturnType<typeof emptyBucket>,
   id: string,
@@ -540,10 +560,10 @@ function addContribution(
   if (!bucket.ids.includes(id)) bucket.ids.push(id)
   bucket.count += 1
   if (contribution.usage !== undefined) {
-    bucket.usage.inputTokens += contribution.usage.inputTokens ?? 0
-    bucket.usage.cacheReadTokens += contribution.usage.cacheReadTokens ?? 0
-    bucket.usage.cacheWriteTokens += contribution.usage.cacheWriteTokens ?? 0
-    bucket.usage.outputTokens += contribution.usage.outputTokens ?? 0
+    bucket.usage.inputTokens += observedContribution(contribution.usage.inputTokens)
+    bucket.usage.cacheReadTokens += observedContribution(contribution.usage.cacheReadTokens)
+    bucket.usage.cacheWriteTokens += observedContribution(contribution.usage.cacheWriteTokens)
+    bucket.usage.outputTokens += observedContribution(contribution.usage.outputTokens)
   }
   if (contribution.cost !== undefined && Number.isFinite(contribution.cost)) {
     const unit = contribution.unit ?? contribution.currency ?? 'unit'
@@ -807,6 +827,7 @@ export function costPerVerifiedResult(input: {
   let totalCost = 0
   let attemptCount = 0
   if (input.attempts !== undefined) {
+    if (input.attempts.length === 0) return { ok: false, reason: 'unsupported-attempt-cost' }
     for (const attempt of input.attempts) {
       if (!ids.has(attempt.episodeId)) continue
       if (attempt.cutoff !== undefined && attempt.cutoff >= to) continue
@@ -822,6 +843,7 @@ export function costPerVerifiedResult(input: {
       totalCost += attempt.cost
       attemptCount += 1
     }
+    if (attemptCount === 0) return { ok: false, reason: 'unsupported-attempt-cost' }
   } else {
     for (const episode of cohortEpisodes) {
       if (episode.cost === undefined || !Number.isFinite(episode.cost) || episode.cost < 0) {
@@ -834,9 +856,6 @@ export function costPerVerifiedResult(input: {
   const minimumAttempts = input.cohort?.minimumAttempts ?? input.minimumAttempts
   if (minimumAttempts !== undefined && attemptCount < minimumAttempts) {
     return { ok: false, reason: 'insufficient-observations' }
-  }
-  if (totalCost === 0 && input.attempts === undefined) {
-    return { ok: false, reason: 'unsupported-attempt-cost' }
   }
   return {
     ok: true,
@@ -895,12 +914,19 @@ export function assessCohortEffectiveness(input: {
       guardrailsPreserved: false,
     }
   }
+  if (input.guardrailsPreserved !== true) {
+    return {
+      improved: false,
+      status: 'incompatible-or-insufficient',
+      reason: 'preservation of material guardrails was not confirmed',
+    }
+  }
   if (input.alternative.value < input.baseline.value) {
     return {
       improved: true,
       status: 'improved',
       reason: 'cost per verified result decreased on a comparable positive cohort',
-      ...(input.guardrailsPreserved === undefined ? {} : { guardrailsPreserved: true }),
+      guardrailsPreserved: true,
     }
   }
   return {
@@ -910,7 +936,7 @@ export function assessCohortEffectiveness(input: {
       input.lowerExpenditure === true
         ? 'total expenditure fell but cost per verified result did not improve'
         : 'cost per verified result did not decrease',
-    ...(input.guardrailsPreserved === undefined ? {} : { guardrailsPreserved: true }),
+    guardrailsPreserved: true,
   }
 }
 

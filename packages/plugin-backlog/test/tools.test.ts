@@ -492,12 +492,10 @@ describe('registered backlog_publish tokenomics frozen window gate', () => {
       boundRoot: BOUND_ROOT,
       now: T + 60_000,
       runStart: T + 60_000,
+      callerSessionId: 'run-1',
     }
   }
-  async function prepare(
-    root: string,
-    body = '## 1. Expected daily impact\n\nSynthetic resource finding.',
-  ) {
+  async function prepare(root: string, body = frozenTokenomicsIntent().body) {
     await writeIdentity(root, {
       appLogin: 'synthetic-app[bot]',
       ownerLogin: 'owner',
@@ -523,6 +521,7 @@ describe('registered backlog_publish tokenomics frozen window gate', () => {
         return 'ghs_app'
       },
       readConfig: () => TOKENOMICS_CONFIG as PublishInput['config'],
+      now: () => T + 60_000,
       guard: (input) => tokenomicsPublishGuard(input),
       authorizeOperation: (input) => tokenomicsOperationGuard(input),
       onRejected: async (rejected) => {

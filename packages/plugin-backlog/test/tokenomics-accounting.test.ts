@@ -553,4 +553,89 @@ describe('verified result evidence requirement', () => {
       }),
     ).toMatchObject({ ok: false, reason: 'insufficient-observations' })
   })
+
+  it('keeps incompatible quota units separate and consumes observed usage objects without string concatenation', () => {
+    const quota = accountModes({
+      resource: [
+        { amount: 3, unit: 'quota', quotaUnit: 'requests', kind: 'quota', population: 'plan' },
+        { amount: 5, unit: 'quota', quotaUnit: 'minutes', kind: 'quota', population: 'plan' },
+      ],
+    })
+    expect(quota.compatible).toBe(false)
+    expect(quota.totals).toHaveLength(2)
+    expect(quota.totals.map((entry) => entry.amount).sort()).toEqual([3, 5])
+    const observed = accountExactlyOnce({
+      attempts: [
+        {
+          id: 'attempt-1',
+          kind: 'independent-delta',
+          usage: {
+            inputTokens: { status: 'value', value: 10 },
+            cacheReadTokens: { status: 'value', value: 2 },
+            cacheWriteTokens: { status: 'absent' },
+            outputTokens: { status: 'value', value: 3 },
+          },
+        },
+      ],
+    })
+    expect(observed.attributed.usage).toEqual({
+      inputTokens: 10,
+      cacheReadTokens: 2,
+      cacheWriteTokens: 0,
+      outputTokens: 3,
+    })
+  })
+
+  it('requires confirmed guardrail preservation and distinguishes an observed zero cost from missing attempts', () => {
+    const zeroEpisode = {
+      id: 'zero',
+      start: 1000,
+      completedAt: 2000,
+      outcome: 'completed',
+      checkpoints: [{ outcome: 'done', verifiedCount: 1 }],
+      cost: 0,
+    }
+    const cohort = {
+      from: 0,
+      to: 7 * 24 * 60 * 60 * 1000,
+      mode: 'estimated' as const,
+      unit: 'SYN',
+      minimumVerified: 1,
+    }
+    expect(
+      costPerVerifiedResult({
+        episodes: [{ ...zeroEpisode, start: 5000, completedAt: 6000 }],
+        cohort,
+      }),
+    ).toMatchObject({ ok: true, value: 0, totalCost: 0 })
+    expect(costPerVerifiedResult({ episodes: [zeroEpisode], attempts: [], cohort })).toMatchObject({
+      ok: false,
+      reason: 'unsupported-attempt-cost',
+    })
+    const ok = {
+      ok: true as const,
+      value: 10,
+      verifiedResults: 3,
+      totalCost: 30,
+      attempts: 3,
+      verifiedEpisodeIds: ['a'],
+      unverifiedCompleted: [],
+      openEpisodes: [],
+      mode: 'estimated' as const,
+      unit: 'SYN',
+      horizonDays: 7,
+      cutoff: 100,
+      cohort: { from: 0, to: 100 },
+    }
+    expect(
+      assessCohortEffectiveness({ baseline: ok, alternative: { ...ok, value: 5 } }),
+    ).toMatchObject({ improved: false, status: 'incompatible-or-insufficient' })
+    expect(
+      assessCohortEffectiveness({
+        baseline: ok,
+        alternative: { ...ok, value: 5 },
+        guardrailsPreserved: true,
+      }),
+    ).toMatchObject({ improved: true, status: 'improved' })
+  })
 })

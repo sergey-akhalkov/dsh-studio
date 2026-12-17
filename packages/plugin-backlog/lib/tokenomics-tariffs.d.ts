@@ -44,6 +44,8 @@ export type TariffResolution = {
     readonly reason: 'absent' | 'unmatched' | 'ambiguous' | 'invalid';
     readonly diagnostic?: string;
 };
+/** Strict ISO timestamp with a real calendar date (rejects 2026-02-31 and invalid clock fields). */
+export declare function parseIsoTimestamp(value: unknown): number | undefined;
 /** Parse optional `.dsh/tokenomics.json`; invalid entries never hide valid unrelated ones. */
 export declare function parseTokenomicsConfig(text: string | undefined): TokenomicsConfigParse;
 /** Resolve one tariff by explicit provider, model, and consumption time. */
