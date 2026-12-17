@@ -244,6 +244,7 @@ function laneStatusApi(
         change: request.change,
         worktree: workspace,
         checkedTaskIds,
+        ...(request.runId === undefined ? {} : { runId: request.runId }),
         reason: 'test lane status',
       })
     },
@@ -1520,6 +1521,7 @@ describe('lane dispatch and review waits', () => {
       now: NOW,
       clock: CLOCK,
     })
+    await seedAssignmentRuns(root)
     const gate = laneStatusApi({
       1: { Runtime: 'PASS' },
       2: { Tests: 'FINDINGS' },
@@ -1563,6 +1565,54 @@ describe('lane dispatch and review waits', () => {
 // ---------------------------------------------------------------------------
 
 /** One workspace with the change claimed and its lanes dispatched at `sha`. */
+async function seedAssignmentRuns(
+  root: string,
+  change = 'auth',
+  runIds?: Readonly<Record<number, string>>,
+): Promise<void> {
+  const file = join(root, '.dsh', 'backlog', 'implementation', `${change}.json`)
+  const assignment = JSON.parse(await readFile(file, 'utf8')) as {
+    assignments: Array<{ lane: number; key: string }>
+    lanes: Array<{
+      lane: number
+      title: string
+      kind?: string
+      taskId?: string
+      worktree: string
+    }>
+  }
+  const journal = await readJournal(root)
+  for (const lane of assignment.lanes) {
+    const bound = assignment.assignments.find((entry) => entry.lane === lane.lane)
+    const fact = (journal?.entries ?? [])
+      .filter((entry) => entry.kind === 'assignment' && entry.key === bound?.key)
+      .sort((left, right) => right.seq - left.seq)[0]
+    const data = fact?.data ?? {}
+    const id = runIds?.[lane.lane] ?? `run-seed-${String(lane.lane).padStart(8, '0')}`
+    const context =
+      lane.kind === 'task' && typeof lane.taskId === 'string'
+        ? { name: change, taskId: lane.taskId }
+        : {
+            name: change,
+            section: typeof data['sectionKey'] === 'string' ? data['sectionKey'] : lane.title,
+          }
+    const createdAt = Date.parse(fact?.at ?? new Date().toISOString()) + 1
+    const runs = join(lane.worktree, '.dsh', 'workflows', 'runs')
+    await mkdir(runs, { recursive: true })
+    await writeFile(
+      join(runs, `${id}.json`),
+      JSON.stringify({
+        id,
+        createdAt,
+        definition: { id: 'task-review' },
+        context,
+      }),
+      'utf8',
+    )
+  }
+}
+
+/** One workspace with the change claimed and its lanes dispatched at `sha`. */
 async function dispatchedWorkspace(tasks: string): Promise<string> {
   const root = await tempRoot()
   await writePlan(root, 'auth', {
@@ -1596,6 +1646,7 @@ async function dispatchedWorkspace(tasks: string): Promise<string> {
     now: NOW,
     clock: CLOCK,
   })
+  await seedAssignmentRuns(root)
   await writeIdentity(root, {
     appLogin: 'dsh-agent[bot]',
     ownerLogin: 'owner',
@@ -1690,6 +1741,7 @@ function taskReviewApi(
         change: request.change,
         worktree: workspace,
         checkedTaskIds: request.assignedTaskIds ?? [],
+        ...(request.runId === undefined ? {} : { runId: request.runId }),
         reason: 'test task status',
       })
     },
@@ -3786,6 +3838,7 @@ describe('lane status through the tool', () => {
       },
       EXEC,
     )
+    await seedAssignmentRuns(root)
     return tool
   }
 
@@ -3869,6 +3922,7 @@ describe('lane status through the tool', () => {
       },
       EXEC,
     )
+    await seedAssignmentRuns(root)
     const result = (await tool.execute(
       { action: 'status', change: 'auth', lanes: ['2. Second'] },
       EXEC,
@@ -3929,6 +3983,7 @@ describe('lane status through the tool', () => {
       now: NOW,
       clock: CLOCK,
     })
+    await seedAssignmentRuns(root, change)
     const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-2`)
     cleanups.push(async () => {
       await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -3988,6 +4043,7 @@ describe('lane status through the tool', () => {
           change,
           worktree: workspace,
           checkedTaskIds: checked,
+          ...(current && request.runId !== undefined ? { runId: request.runId } : {}),
           reason: current ? 'current PASS' : 'the checked task set is stale',
         })
       },
@@ -4091,6 +4147,7 @@ describe('lane status through the tool', () => {
       now: NOW,
       clock: CLOCK,
     })
+    await seedAssignmentRuns(root, change)
     const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-2`)
     cleanups.push(async () => {
       await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -4184,6 +4241,7 @@ describe('lane status through the tool', () => {
       now: NOW,
       clock: CLOCK,
     })
+    await seedAssignmentRuns(root, change, { 1: 'run-a-0000000a' })
     const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-1`)
     cleanups.push(async () => {
       await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })

@@ -841,6 +841,35 @@ describe('assignment-aware review status', () => {
         .status,
     ).toBe('current-findings')
   }, 120_000)
+  it('keeps an assignment-bound PASS pending until the recorded workflow run id is confirmed', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(1) })
+    const options = { runGit: defaultGit, definitions: shipped }
+    const request = {
+      change: CHANGE,
+      startingRevision: headOf(workspace),
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      reviewedInputsDigest: digest,
+    }
+    expect(await assignmentReviewStatus(workspace, request, options)).toMatchObject({
+      status: 'pending',
+      current: false,
+      reason: 'the assignment has no recorded workflow run id to confirm this PASS',
+    })
+    expect(
+      await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(9) }, options),
+    ).toMatchObject({ status: 'stale', current: false })
+    expect(
+      await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(1) }, options),
+    ).toMatchObject({ status: 'current-pass', current: true, runId: runIdFor(1) })
+  }, 120_000)
 })
 
 async function tempWorkspace(): Promise<string> {
