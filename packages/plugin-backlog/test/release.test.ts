@@ -575,6 +575,47 @@ describe('release window planning', () => {
   })
 
   it.each([
+    [
+      'removal in the first delta',
+      {
+        'specs/a/spec.md': '## REMOVED Requirements\n\n- old\n',
+        'specs/b/spec.md': '## ADDED Requirements\n\n- new\n',
+      },
+    ],
+    [
+      'removal in the second delta',
+      {
+        'specs/a/spec.md': '## ADDED Requirements\n\n- new\n',
+        'specs/b/spec.md': '## REMOVED Requirements\n\n- old\n',
+      },
+    ],
+  ])('classifies each delta spec separately: %s', async (_label, specs) => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n\n### New Capabilities\n\n- new-thing\n',
+          fixes: [7],
+          specs,
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.blockers.join(' ')).toContain('a removed requirement')
+  })
+
+  it.each([
     ['a bang subject', 'feat!: drop the legacy flag', ''],
     [
       'a breaking-change footer',
@@ -727,6 +768,43 @@ describe('release window planning', () => {
     expect(plan.classification).toBe('maintenance')
     expect(plan.blockers.join(' ')).toContain('#12')
     expect(plan.blockers.join(' ')).toContain('no completion directive')
+  })
+
+  it('blocks missing canonical attribution when the Refs line has trailing whitespace', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: AUTOMATION, subject: 'Implement alpha' },
+        { sha: DIRECT, subject: 'docs: describe the release' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Refs #12  \n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.blockers.join(' ')).toContain('#12')
   })
 
   it('defers publication for an open competing release pull request only', async () => {

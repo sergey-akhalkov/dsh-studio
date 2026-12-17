@@ -12,7 +12,7 @@ import {
   type IssueDiscussionComment,
   readIssueDiscussion,
 } from './proposal.js'
-import { planReleaseWindow, type ReleaseBump } from './release.js'
+import { attributedIssues, planReleaseWindow, type ReleaseBump } from './release.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -2385,11 +2385,9 @@ export async function openImplementationPullRequest(
         )
       }
     }
+    const referenced = attributedIssues(readBody)
     for (const issue of issues) {
-      const exactRef = readBody
-        .split(/\r?\n/u)
-        .some((line) => line.trim() === `Refs #${String(issue)}`)
-      if (!exactRef) {
+      if (!referenced.includes(issue)) {
         fail(`the created pull request read back without "Refs #${String(issue)}"`)
       }
     }
