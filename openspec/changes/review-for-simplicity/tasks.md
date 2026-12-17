@@ -42,7 +42,7 @@ proceed independently. Keep generated output and the combined repository gate in
 - [x] 4.3 Exercise the documented deferral procedure in an isolated change fixture with current task, whole-spec, and integration approvals. Confirm the local records retain P1 observations without changing reviewed files or requiring another review. Verify the standard archive remains byte-identical and the existing merge authorization tests continue to reject additional archive edits. Check that deferred documentation is scheduled only after dependent merge authorization has completed.
 - [x] 4.4 After live reviews settle, run `pnpm build` and `pnpm gen`. Commit the generated plugin output and setup copies. Verify the packaged reviewer instructions, host behavior, and working-principles skill match their sources and no unrelated generated changes are included.
 - [x] 4.5 Run `pnpm gen:check` and `pnpm validate:repo`. Check that the existing verdict format, portable approval format, digest inputs, archive continuity checks, always-on contract budget, reviewer configuration, and scheduling behavior remain unchanged.
-- [ ] 4.6 Run one full `pnpm check` on the pinned integrated revision at the configured worker pool with no live review running. Record the revision and results, verify the generated output remains clean, and resolve any regression before integration review.
+- [x] 4.6 Run one full `pnpm check` on the pinned integrated revision at the configured worker pool with no live review running. Record the revision and results, verify the generated output remains clean, and resolve any regression before integration review.
 
 ### Workflow follow-up
 
