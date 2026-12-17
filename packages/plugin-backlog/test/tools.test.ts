@@ -1113,6 +1113,8 @@ describe('backlog claim tool', () => {
     readonly deleteFailure?: (ref: string) => number | undefined
     /** The automation checkout the task binding records; null leaves it absent. */
     readonly binding?: string | null
+    /** Whether the live implementation pull request handoff is present; default true. */
+    readonly handoff?: boolean
   }
 
   /** A claim-capable harness: a mintable token, a fake ref store, and a clock. */
@@ -1123,10 +1125,16 @@ describe('backlog claim tool', () => {
     seams: HostSeams
     calls: ClaimCall[]
     clock: { now: number }
+    refs: Map<string, string>
   }> {
     if (options.binding !== null) {
       await writeTaskBinding(root, { checkout: options.binding ?? root, jobs: {} })
     }
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
     const calls: ClaimCall[] = []
     const clock = { now: 1_000 }
     const refs = new Map<string, string>()
@@ -1199,12 +1207,39 @@ describe('backlog claim tool', () => {
     const unused: CommandRunner = {
       run: () => Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unused' }),
     }
+    const gh: CommandRunner = {
+      run: (command, args) => {
+        if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+          if (options.handoff === false) {
+            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+          }
+          const branch = args[args.indexOf('--head') + 1] ?? ''
+          const change = branch.replace(/^automation\/impl\//u, '')
+          const sha = refs.get(`refs/heads/automation/claim/${change}`) ?? ''
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                number: 77,
+                state: 'OPEN',
+                headRefName: branch,
+                headRefOid: sha,
+                author: { login: 'dsh-agent[bot]' },
+              },
+            ]),
+            stderr: '',
+          })
+        }
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unused' })
+      },
+    }
     return {
       calls,
       clock,
+      refs,
       seams: {
         resolveRoot: () => root,
-        gh: unused,
+        gh,
         openspec: unused,
         git: unused,
         api,
@@ -1668,7 +1703,7 @@ describe('backlog claim tool', () => {
         .map((call) => `${call.method} ${call.path}`),
     ).toEqual([
       'GET /repos/owner/name/git/ref/heads/automation/claim/one',
-      'DELETE /repos/owner/name/git/refs/heads/automation/claim/one',
+      'GET /repos/owner/name/git/ref/heads/automation/claim/one',
       'POST /repos/owner/name/git/refs',
     ])
     // r1's recorded SHA survives in the journal before any record is replaced.
@@ -1685,5 +1720,92 @@ describe('backlog claim tool', () => {
     expect(consumed).toBeDefined()
     expect(observation?.seq).toBeLessThan(consumed?.seq ?? 0)
     expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-2' })
+  })
+
+  it('refuses to release a live claim without a confirmed pull request handoff', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = await claimWriter(root, { handoff: false })
+    const tool = buildClaimTool(harness.seams)
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-a' },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+    const result = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-a' },
+      exec,
+    )) as Record<string, unknown>
+    expect(result).toMatchObject({ action: 'release', released: false, reason: 'unconfirmed' })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-a' })
+  })
+
+  it('renews a live claim through the tool and keeps it active past its original lease', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = await claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-a', ttlMinutes: 1 },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+    harness.clock.now += 40_000
+    const renewed = (await tool.execute(
+      { action: 'renew', change: 'one', runId: 'run-a', ttlMinutes: 1 },
+      exec,
+    )) as Record<string, unknown>
+    expect(renewed).toMatchObject({ action: 'renew', renewed: true })
+    harness.clock.now += 40_000
+    expect((await readClaimRecord(root, 'one'))?.expiresAt ?? 0).toBeGreaterThan(harness.clock.now)
+  })
+
+  it('blocks an expired claim takeover when the remote ref moved to another commit', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = await claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-a', ttlMinutes: 1 },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'two', sha: 'c'.repeat(40), runId: 'run-a', ttlMinutes: 10 },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+    const original = await readClaimRecord(root, 'one')
+    harness.clock.now += 61_000
+    // Another owner moved the remote ref of one while the run's shared lease is still live.
+    harness.refs.set('refs/heads/automation/claim/one', 'b'.repeat(40))
+    const before = harness.calls.length
+    await expect(
+      tool.execute(
+        { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-a', ttlMinutes: 1 },
+        exec,
+      ),
+    ).rejects.toThrow(/not the recorded commit/u)
+    expect(harness.calls.slice(before).filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    expect(harness.refs.get('refs/heads/automation/claim/one')).toBe('b'.repeat(40))
+    expect(await readClaimRecord(root, 'one')).toMatchObject({
+      runId: 'run-a',
+      attempt: original?.attempt,
+      sha: 'a'.repeat(40),
+    })
   })
 })

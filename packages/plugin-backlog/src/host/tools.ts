@@ -1,13 +1,21 @@
 import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { provisionAutomationCheckout, samePath, validateAutomationCheckout } from './checkout.js'
-import { activeClaim, createClaim, holdsOpenClaim, readClaimRef, releaseClaim } from './claim.js'
+import {
+  activeClaim,
+  createClaim,
+  holdsOpenClaim,
+  readClaimRef,
+  releaseClaim,
+  renewClaim,
+} from './claim.js'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, copyRegistryToCheckout, trackerBoundaryError } from './config.js'
 import {
   appTokenEnv,
   type CredentialReader,
   type GithubApi,
+  isAppAccount,
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
@@ -25,6 +33,7 @@ import {
   type JournalValue,
   readCheckoutLock,
   readClaimRecord,
+  readIdentity,
   readLease,
   readTaskBinding,
   reconcileExpiration,
@@ -174,6 +183,71 @@ async function confirmExpiredClaims(input: {
     return false
   }
   return true
+}
+
+/**
+ * Verify the live handoff of a claim to its open implementation pull request:
+ * only the app's single open pull request on the change branch at the claimed
+ * commit counts as confirmed delivery of the change.
+ */
+async function confirmClaimHandoff(input: {
+  readonly seams: HostSeams
+  readonly root: string
+  readonly change: string
+  readonly sha: string
+  readonly token: string
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  const identity = await readIdentity(input.root)
+  if (identity === undefined) return false
+  const branch = `automation/impl/${input.change}`
+  const listed = await input.seams.gh.run(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--head',
+      branch,
+      '--limit',
+      '1000',
+      '--json',
+      'number,state,headRefName,headRefOid,author',
+    ],
+    {
+      cwd: input.root,
+      env: appTokenEnv(input.token),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+  )
+  if (listed.exitCode !== 0) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(listed.stdout)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 1) return false
+  const entry = parsed[0]
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return false
+  const record = entry as Record<string, unknown>
+  const author =
+    typeof record.author === 'object' && record.author !== null
+      ? (record.author as { login?: unknown; id?: unknown; type?: unknown; is_bot?: unknown })
+      : undefined
+  return (
+    typeof record.number === 'number' &&
+    record.state === 'OPEN' &&
+    record.headRefName === branch &&
+    record.headRefOid === input.sha &&
+    isAppAccount(
+      author,
+      identity.appAccountId === undefined
+        ? identity.appLogin
+        : { login: identity.appLogin, id: identity.appAccountId },
+    )
+  )
 }
 
 /** The read-only registry tool. */
@@ -346,12 +420,12 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
   return {
     name: 'backlog_claim',
     description:
-      "Create, release, or read one implementation claim through the GitHub Create Reference API. The full ref refs/heads/automation/claim/<change> fails when it exists; the run id and lease are recorded before the create, the 201 response is read back, and release deletes the ref. The implementation lease ends with the run's last active or unresolved claim. A live claim is never replaced.",
+      "Create, renew, release, or read one implementation claim through the GitHub Create Reference API. The full ref refs/heads/automation/claim/<change> fails when it exists; the run id and lease are recorded before the create, the 201 response is read back, renew extends the live claim's lease, and release deletes the ref only after a verified open implementation pull request handoff (or after an expired claim is reconciled). The implementation lease ends with the run's last active or unresolved claim. A live claim is never replaced.",
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['create', 'release', 'read'],
+        enum: ['create', 'renew', 'release', 'read'],
         description: 'Claim operation.',
       },
       change: { type: 'string', required: true, description: 'OpenSpec change name.' },
@@ -373,8 +447,8 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
       >
       const action = typeof record.action === 'string' ? record.action : ''
       const change = typeof record.change === 'string' ? record.change : ''
-      if (!['create', 'release', 'read'].includes(action)) {
-        throw new Error('backlog claim: action must be create, release, or read')
+      if (!['create', 'renew', 'release', 'read'].includes(action)) {
+        throw new Error('backlog claim: action must be create, renew, release, or read')
       }
       const root = seams.resolveRoot(exec)
       const config = seams.readConfig(root)
@@ -387,7 +461,7 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
       const sha = typeof record.sha === 'string' ? record.sha : ''
       if (runId === '') {
         throw new Error(
-          'backlog claim: create and release need a runId; a claim write belongs to the implementation run that holds the lease',
+          'backlog claim: create, renew, and release need a runId; a claim write belongs to the implementation run that holds the lease',
         )
       }
       if (action === 'create' && sha === '') {
@@ -482,12 +556,37 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
             runId,
             ...(existing === undefined ? {} : { attempt: existing.attempt }),
             now: seams.now(),
+            ...(existing !== undefined &&
+            existing.expiresAt > seams.now() &&
+            existing.refSha !== undefined
+              ? {
+                  confirmHandoff: () =>
+                    confirmClaimHandoff({
+                      seams,
+                      root,
+                      change,
+                      sha: existing.refSha ?? '',
+                      token,
+                      ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+                    }),
+                }
+              : {}),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
           if (released.released && existing !== undefined) {
             await journalClaimFact(root, existing, 'released', {})
           }
           return { action, ...released }
+        }
+        if (action === 'renew') {
+          const renewed = await renewClaim({
+            root,
+            change,
+            runId,
+            ttlMs: minutes * 60_000,
+            now: seams.now(),
+          })
+          return { action, ...renewed }
         }
         const previousClaim = await readClaimRecord(root, change)
         if (previousClaim !== undefined && previousClaim.expiresAt <= seams.now()) {
