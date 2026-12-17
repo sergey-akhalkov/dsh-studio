@@ -513,6 +513,14 @@ prerequisites stop the job with the corresponding remedy.
 A repository-local publisher would break portability. A new progress store would reopen previously processed
 history and lose pending retries.
 
+Each Host submission is retained in the pending journal with the position snapshot of the evidence collection
+that produced it. Pending copies are folded per candidate key so a later correction of unverified content
+keeps established `match`, `owningChange`, and `comment` metadata. A conflicting or rejected submission is
+removed by provenance without discarding other pending additions or their snapshots. Provisional plans cover
+only their own pending snapshot, while a rejected first submission leaves the collected positions available
+to a corrected retry; if no safe correction can be linked, the window requires a fresh collection instead of
+advancing positions from an unpublished plan.
+
 ### D20. Select merged implementations from the fetched target branch
 
 Both an explicit apply request for a merged plan and the nightly implementation job resolve the fetched

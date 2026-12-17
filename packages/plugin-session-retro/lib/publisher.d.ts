@@ -141,6 +141,12 @@ export declare function lockFile(root: string): string;
 export declare function defaultPlanFile(root: string): string;
 /** Host-staged submissions that have not yet passed publisher validation. */
 export declare function pendingPlanFile(root: string): string;
+/** Positions recorded by the pending submission with this exact plan identity. */
+export declare function pendingSubmissionSnapshotForPlan(root: string, plan: Plan): {
+    readonly found: boolean;
+    readonly processed?: Readonly<Record<string, number>>;
+    readonly incomplete?: boolean;
+};
 /**
  * Persist a Host submission before the token mint or publisher checks can
  * fail. Accepted plans stay in plan.json; pending submissions never replace
