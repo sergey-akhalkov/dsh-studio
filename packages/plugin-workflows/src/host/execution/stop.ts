@@ -239,11 +239,13 @@ export function applyDurableStop(
     const copy: Record<string, unknown> = {
       ...assignment,
       state: 'suspended',
+      writing: false,
       stoppedByExecutionId: executionId,
       sessionReleasedAt: at,
       updatedAt: at,
     }
     delete copy.leadSessionId
+    delete copy.writingCallId
     suspendedLeads[change] = copy as unknown as ChangeLeadAssignment
     suspendedAny = true
   }

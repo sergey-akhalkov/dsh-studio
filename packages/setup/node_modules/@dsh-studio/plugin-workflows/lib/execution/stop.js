@@ -145,11 +145,13 @@ export function applyDurableStop(state, executionId, at, reason) {
         const copy = {
             ...assignment,
             state: 'suspended',
+            writing: false,
             stoppedByExecutionId: executionId,
             sessionReleasedAt: at,
             updatedAt: at,
         };
         delete copy.leadSessionId;
+        delete copy.writingCallId;
         suspendedLeads[change] = copy;
         suspendedAny = true;
     }

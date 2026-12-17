@@ -2,6 +2,7 @@ import { PLAN_LANE_ID } from '../lanes.js'
 import type {
   AssignmentAttempt,
   CapacityWait,
+  ChangeDependency,
   ChangeLeadAssignment,
   ExecutionLane,
   ExecutionRegistryState,
@@ -9,6 +10,11 @@ import type {
   LaneMode,
 } from './contracts.js'
 import { EMPTY_EXECUTION_REGISTRY } from './contracts.js'
+import {
+  type DependencyFact,
+  type DependencyWorld,
+  evaluateChangeDependencies,
+} from './dependencies.js'
 import {
   ACTIVE_ATTEMPT_STATES,
   type AssignmentAttemptRecord,
@@ -172,6 +178,7 @@ export interface SchedulerEnvironment {
   readonly workers?: readonly ReusableWorker[]
   readonly observations?: readonly RuntimeAssignmentObservation[]
   readonly leadRoots?: Readonly<Record<string, string>>
+  readonly dependencyWorld?: DependencyWorld
 }
 
 export interface RepositoryCapacity {
@@ -374,6 +381,144 @@ function dependenciesSatisfied(lane: ExecutionLane, execution: ExecutionSummary)
     if (target === undefined || target.state !== 'completed') return false
   }
   return true
+}
+
+function changeOfLane(lane: ExecutionLane, execution: ExecutionSummary): string | undefined {
+  return execution.units.find((unit) => unit.id === lane.unitId)?.change
+}
+
+function dependencyWorldFor(
+  state: ExecutionRegistryState,
+  environment: SchedulerEnvironment,
+): DependencyWorld {
+  const explicit = environment.dependencyWorld
+  const facts: DependencyFact[] = [...(explicit?.facts ?? [])]
+  for (const assignment of Object.values(state.changeLeads ?? {})) {
+    const delivery = assignment.delivery
+    const implementationRevision = delivery.implementationRevision ?? delivery.mergedRevision
+    if (implementationRevision !== undefined) {
+      facts.push({
+        kind: 'implementation_ready',
+        targetId: assignment.change,
+        revision: implementationRevision,
+      })
+      facts.push({
+        kind: 'contract_committed',
+        targetId: assignment.change,
+        revision: implementationRevision,
+      })
+    }
+    if (delivery.archivedRevision !== undefined) {
+      facts.push({
+        kind: 'change_archived',
+        targetId: assignment.change,
+        revision: delivery.archivedRevision,
+      })
+      if (
+        delivery.milestone === 'ready_for_merge' ||
+        delivery.milestone === 'merged' ||
+        assignment.state === 'delivered'
+      ) {
+        facts.push({
+          kind: 'main_spec_accepted',
+          targetId: assignment.change,
+          revision: delivery.archivedRevision,
+        })
+      }
+    }
+    if (delivery.mergedRevision !== undefined) {
+      facts.push({
+        kind: 'integrated',
+        targetId: assignment.change,
+        revision: delivery.mergedRevision,
+      })
+    }
+    if (delivery.verificationRevision !== undefined) {
+      facts.push({
+        kind: 'review_passed',
+        targetId: assignment.change,
+        revision: delivery.verificationRevision,
+      })
+    }
+  }
+  const dependencies = Object.values(state.changeDependencies ?? {})
+  const checkouts: Record<string, string> = {}
+  for (const dependency of dependencies) {
+    const change = dependency.change
+    if (checkouts[change] !== undefined) continue
+    let checkout = explicit?.checkouts?.[change]
+    if (checkout === undefined) {
+      for (const execution of Object.values(state.executions)) {
+        const unit = execution.units.find((entry) => entry.change === change)
+        if (unit === undefined) continue
+        const lane = execution.lanes.find(
+          (entry) =>
+            entry.unitId === unit.id &&
+            entry.baseRevision !== undefined &&
+            entry.baseRevision !== '',
+        )
+        if (lane?.baseRevision !== undefined) {
+          checkout = lane.baseRevision
+          break
+        }
+      }
+    }
+    if (checkout === undefined) {
+      const assignment = state.changeLeads?.[change]
+      if (assignment?.delivery.baseRevision !== undefined) {
+        checkout = assignment.delivery.baseRevision
+      }
+    }
+    if (checkout === undefined) {
+      // Without a persisted checkout observation, the pinned verified revision is the declared input.
+      checkout = dependency.requiredRevision
+    }
+    if (checkout !== undefined) checkouts[change] = checkout
+  }
+  for (const [change, checkout] of Object.entries(explicit?.checkouts ?? {})) {
+    checkouts[change] = checkout
+  }
+  return {
+    facts,
+    ...(explicit?.commitParents === undefined ? {} : { commitParents: explicit.commitParents }),
+    checkouts,
+  }
+}
+
+function changeDependencyBlocker(
+  lane: ExecutionLane,
+  execution: ExecutionSummary,
+  state: ExecutionRegistryState,
+  environment: SchedulerEnvironment,
+): string | undefined {
+  const dependencies = Object.values(state.changeDependencies ?? {})
+  if (dependencies.length === 0) return undefined
+  const change = changeOfLane(lane, execution)
+  if (change === undefined) return undefined
+  if (!dependencies.some((dependency) => dependency.change === change)) return undefined
+  const byChange = new Map<string, ChangeDependency[]>()
+  for (const dependency of dependencies) {
+    if (!byChange.has(dependency.change)) byChange.set(dependency.change, [])
+    if (!byChange.has(dependency.predecessor)) byChange.set(dependency.predecessor, [])
+    byChange.get(dependency.change)?.push(dependency)
+  }
+  const report = evaluateChangeDependencies({
+    changes: [...byChange.entries()].map(([name, list]) => ({
+      change: name,
+      dependencies: list,
+    })),
+    world: dependencyWorldFor(state, environment),
+  })
+  const readiness = report.changes.find((entry) => entry.change === change)
+  if (readiness === undefined) return undefined
+  const operation = execution.completion === 'implement' ? 'implementation' : 'completion'
+  const ready =
+    operation === 'implementation' ? readiness.implementationReady : readiness.completionReady
+  if (ready) return undefined
+  return (
+    readiness.blockers[0]?.message ??
+    `change "${change}" has unmet ${operation} dependency prerequisites`
+  )
 }
 
 function repositoryOf(execution: ExecutionSummary): string {
@@ -713,6 +858,13 @@ function evaluateCandidate(
   }
   if (!dependenciesSatisfied(lane, execution)) {
     return { admissible: false, blocker: { reason: 'dependency_unsatisfied' } }
+  }
+  const changeBlocker = changeDependencyBlocker(lane, execution, state, environment)
+  if (changeBlocker !== undefined) {
+    return {
+      admissible: false,
+      blocker: { reason: 'dependency_unsatisfied', detail: changeBlocker },
+    }
   }
   const root = rootForLane(lane, execution, environment)
   if (root === undefined) {
@@ -2024,6 +2176,8 @@ export interface ReleaseInactiveChangeLeadsInput {
   readonly state: ExecutionRegistryState
   /** Runtime-confirmed inactive lead sessions; absence of an observation is not release. */
   readonly confirmedInactiveSessions: readonly string[]
+  /** Runtime-confirmed inactive assignments whose physical session was never recorded. */
+  readonly confirmedInactiveAssignmentIds?: readonly string[]
   /** Durable obligations already persisted before the physical session is released. */
   readonly preservedObligations: Readonly<Record<string, readonly string[]>>
   readonly now: number
@@ -2051,15 +2205,23 @@ export function releaseInactiveChangeLeads(
     return { state: input.state, released: [], refused: [] }
   }
   const inactive = new Set(input.confirmedInactiveSessions)
+  const inactiveAssignments = new Set(input.confirmedInactiveAssignmentIds ?? [])
   const released: ChangeLeadAssignment[] = []
   const refused: { readonly assignmentId: string; readonly reason: string }[] = []
   const next: Record<string, ChangeLeadAssignment> = { ...assignments }
   for (const [change, assignment] of Object.entries(assignments)) {
     if (assignment.state !== 'active') continue
-    if (assignment.leadSessionId !== undefined && !inactive.has(assignment.leadSessionId)) {
+    const confirmedInactive =
+      assignment.leadSessionId !== undefined
+        ? inactive.has(assignment.leadSessionId)
+        : inactive.has(assignment.assignmentId) || inactiveAssignments.has(assignment.assignmentId)
+    if (!confirmedInactive) {
       refused.push({
         assignmentId: assignment.assignmentId,
-        reason: `lead session "${assignment.leadSessionId}" is not confirmed inactive`,
+        reason:
+          assignment.leadSessionId !== undefined
+            ? `lead session "${assignment.leadSessionId}" is not confirmed inactive`
+            : `assignment "${assignment.assignmentId}" has no runtime-confirmed inactive owner`,
       })
       continue
     }
@@ -2077,12 +2239,14 @@ export function releaseInactiveChangeLeads(
     const updated: ChangeLeadAssignment = {
       ...assignment,
       state: 'parked',
+      writing: false,
       sessionReleasedAt: input.now,
       updatedAt: input.now,
       obligations,
     }
     const copy: Record<string, unknown> = { ...updated }
     delete copy.leadSessionId
+    delete copy.writingCallId
     next[change] = copy as unknown as ChangeLeadAssignment
     released.push(next[change] as ChangeLeadAssignment)
   }
@@ -2114,20 +2278,39 @@ export type ResumeChangeLeadResult =
         | 'SESSION_STILL_ACTIVE'
         | 'AUTHORIZATION_REQUIRED'
         | 'ASSIGNMENT_TERMINAL'
+        | 'ASSIGNMENT_CONFLICT'
+        | 'INVALID_INPUT'
+        | 'CAPACITY_WAIT'
       readonly reason: string
+      readonly existingAssignment?: ChangeLeadAssignment
     }
 
+export type ChangeLeadOwnerResult =
+  | {
+      readonly ok: true
+      readonly state: ExecutionRegistryState
+      readonly assignment: ChangeLeadAssignment
+      readonly repeated: boolean
+      readonly previousGeneration?: number
+    }
+  | Extract<ResumeChangeLeadResult, { readonly ok: false }>
+
 /**
- * Resume a parked lead under a new physical session. Recovery never allows the
- * new session to overlap a predecessor that is not confirmed inactive.
+ * Single physical-owner replacement mechanism shared by Change Lead resume and
+ * replacement. Same-session continuation keeps its generation; every new
+ * physical owner requires an inactive predecessor, a unique session and a free
+ * shared runtime slot without consuming review or assessment reserves.
  */
-export function resumeChangeLeadSession(input: {
+export function replaceChangeLeadOwner(input: {
   readonly state: ExecutionRegistryState
   readonly change: string
   readonly leadSessionId: string
   readonly confirmedInactiveSessions?: readonly string[]
+  readonly confirmedInactiveAssignmentIds?: readonly string[]
+  readonly writing?: boolean
+  readonly environment?: SchedulerEnvironment
   readonly now: number
-}): ResumeChangeLeadResult {
+}): ChangeLeadOwnerResult {
   const assignment = input.state.changeLeads?.[input.change]
   if (assignment === undefined) {
     return {
@@ -2141,6 +2324,7 @@ export function resumeChangeLeadSession(input: {
       ok: false,
       code: 'ASSIGNMENT_TERMINAL',
       reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}`,
+      existingAssignment: assignment,
     }
   }
   if (assignment.state === 'suspended' || assignment.state === 'stopped') {
@@ -2148,40 +2332,137 @@ export function resumeChangeLeadSession(input: {
       ok: false,
       code: 'AUTHORIZATION_REQUIRED',
       reason: `Change Lead assignment "${assignment.assignmentId}" requires renewed owner authorization`,
+      existingAssignment: assignment,
     }
   }
-  if (assignment.state === 'active') {
-    if (assignment.leadSessionId === input.leadSessionId) {
-      return { ok: true, state: input.state, assignment, repeated: true }
+  if (input.leadSessionId.trim() === '') {
+    return {
+      ok: false,
+      code: 'INVALID_INPUT',
+      reason: 'a resumed or replacement Change Lead needs a physical lead session',
+      existingAssignment: assignment,
     }
-    if (
-      assignment.leadSessionId !== undefined &&
-      !(input.confirmedInactiveSessions ?? []).includes(assignment.leadSessionId)
-    ) {
+  }
+  if (assignment.state === 'active' && assignment.leadSessionId === input.leadSessionId) {
+    return { ok: true, state: input.state, assignment, repeated: true }
+  }
+  if (assignment.state === 'active') {
+    const inactive = new Set(input.confirmedInactiveSessions ?? [])
+    const inactiveAssignments = new Set(input.confirmedInactiveAssignmentIds ?? [])
+    const confirmedInactive =
+      assignment.leadSessionId !== undefined
+        ? inactive.has(assignment.leadSessionId)
+        : inactive.has(assignment.assignmentId) || inactiveAssignments.has(assignment.assignmentId)
+    if (!confirmedInactive) {
       return {
         ok: false,
         code: 'SESSION_STILL_ACTIVE',
-        reason: `prior lead session "${assignment.leadSessionId}" is not confirmed inactive`,
+        reason:
+          assignment.leadSessionId !== undefined
+            ? `prior lead session "${assignment.leadSessionId}" is not confirmed inactive`
+            : `assignment "${assignment.assignmentId}" has no runtime-confirmed inactive owner`,
+        existingAssignment: assignment,
       }
     }
   }
+  for (const other of Object.values(input.state.changeLeads ?? {})) {
+    if (other.change === input.change) continue
+    if (
+      other.leadSessionId === input.leadSessionId &&
+      (other.state === 'active' || other.state === 'parked' || other.state === 'suspended')
+    ) {
+      return {
+        ok: false,
+        code: 'ASSIGNMENT_CONFLICT',
+        reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
+        existingAssignment: other,
+      }
+    }
+  }
+  const writing = input.writing === true
   const updated: ChangeLeadAssignment = {
     ...assignment,
     state: 'active',
     leadSessionId: input.leadSessionId,
+    generation: assignment.generation + 1,
+    writing,
     updatedAt: input.now,
   }
   const copy: Record<string, unknown> = { ...updated }
   delete copy.sessionReleasedAt
+  delete copy.writingCallId
   const nextAssignment = copy as unknown as ChangeLeadAssignment
+  const nextState: ExecutionRegistryState = {
+    ...input.state,
+    generation: input.state.generation + 1,
+    changeLeads: { ...(input.state.changeLeads ?? {}), [input.change]: nextAssignment },
+  }
+  const capacity = computeSchedulingCapacity(nextState, input.environment ?? {})
+  const owner = nextState.executions[nextAssignment.rootExecutionId]
+  const treeId = owner?.rootSessionId ?? nextAssignment.rootSessionId
+  const tree = capacity.trees[treeId]
+  if (
+    tree !== undefined &&
+    tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit
+  ) {
+    return {
+      ok: false,
+      code: 'CAPACITY_WAIT',
+      reason: `resuming change "${input.change}" needs a runtime child slot under limit ${String(tree.limit)} while preserving assessment and review reserves`,
+      existingAssignment: assignment,
+    }
+  }
+  if (writing) {
+    const repository = capacity.repositories[nextAssignment.repositoryId]
+    if (repository !== undefined && repository.occupied > repository.limit) {
+      return {
+        ok: false,
+        code: 'CAPACITY_WAIT',
+        reason: `reacquiring the writing permit for change "${input.change}" exceeds repository limit ${String(repository.limit)}`,
+        existingAssignment: assignment,
+      }
+    }
+  }
   return {
     ok: true,
-    state: {
-      ...input.state,
-      generation: input.state.generation + 1,
-      changeLeads: { ...(input.state.changeLeads ?? {}), [input.change]: nextAssignment },
-    },
+    state: nextState,
     assignment: nextAssignment,
     repeated: false,
+    previousGeneration: assignment.generation,
+  }
+}
+
+/**
+ * Resume a parked lead under a new physical session. Recovery never allows the
+ * new session to overlap a predecessor that is not confirmed inactive.
+ */
+export function resumeChangeLeadSession(input: {
+  readonly state: ExecutionRegistryState
+  readonly change: string
+  readonly leadSessionId: string
+  readonly confirmedInactiveSessions?: readonly string[]
+  readonly confirmedInactiveAssignmentIds?: readonly string[]
+  readonly environment?: SchedulerEnvironment
+  readonly now: number
+}): ResumeChangeLeadResult {
+  const result = replaceChangeLeadOwner({
+    state: input.state,
+    change: input.change,
+    leadSessionId: input.leadSessionId,
+    ...(input.confirmedInactiveSessions === undefined
+      ? {}
+      : { confirmedInactiveSessions: input.confirmedInactiveSessions }),
+    ...(input.confirmedInactiveAssignmentIds === undefined
+      ? {}
+      : { confirmedInactiveAssignmentIds: input.confirmedInactiveAssignmentIds }),
+    ...(input.environment === undefined ? {} : { environment: input.environment }),
+    now: input.now,
+  })
+  if (!result.ok) return result
+  return {
+    ok: true,
+    state: result.state,
+    assignment: result.assignment,
+    repeated: result.repeated,
   }
 }

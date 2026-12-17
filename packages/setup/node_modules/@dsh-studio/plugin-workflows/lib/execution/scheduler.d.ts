@@ -1,4 +1,5 @@
 import type { AssignmentAttempt, CapacityWait, ChangeLeadAssignment, ExecutionLane, ExecutionRegistryState, ExecutionSummary, LaneMode } from './contracts.js';
+import { type DependencyWorld } from './dependencies.js';
 import { type AssignmentAttemptRecord, type AssignmentBinding, type AssignmentObservationOutcome, type AssignmentSubmission, type AssignmentSubmissionAck, type ManagedStartEvidence, type RuntimeAssignmentObservation, resolveManagedStart } from './dispatch.js';
 /**
  * Event-driven admission and five-second reconciliation for managed writing
@@ -80,6 +81,7 @@ export interface SchedulerEnvironment {
     readonly workers?: readonly ReusableWorker[];
     readonly observations?: readonly RuntimeAssignmentObservation[];
     readonly leadRoots?: Readonly<Record<string, string>>;
+    readonly dependencyWorld?: DependencyWorld;
 }
 export interface RepositoryCapacity {
     readonly repositoryId: string;
@@ -249,6 +251,8 @@ export interface ReleaseInactiveChangeLeadsInput {
     readonly state: ExecutionRegistryState;
     /** Runtime-confirmed inactive lead sessions; absence of an observation is not release. */
     readonly confirmedInactiveSessions: readonly string[];
+    /** Runtime-confirmed inactive assignments whose physical session was never recorded. */
+    readonly confirmedInactiveAssignmentIds?: readonly string[];
     /** Durable obligations already persisted before the physical session is released. */
     readonly preservedObligations: Readonly<Record<string, readonly string[]>>;
     readonly now: number;
@@ -274,9 +278,35 @@ export type ResumeChangeLeadResult = {
     readonly repeated: boolean;
 } | {
     readonly ok: false;
-    readonly code: 'ASSIGNMENT_NOT_FOUND' | 'SESSION_STILL_ACTIVE' | 'AUTHORIZATION_REQUIRED' | 'ASSIGNMENT_TERMINAL';
+    readonly code: 'ASSIGNMENT_NOT_FOUND' | 'SESSION_STILL_ACTIVE' | 'AUTHORIZATION_REQUIRED' | 'ASSIGNMENT_TERMINAL' | 'ASSIGNMENT_CONFLICT' | 'INVALID_INPUT' | 'CAPACITY_WAIT';
     readonly reason: string;
+    readonly existingAssignment?: ChangeLeadAssignment;
 };
+export type ChangeLeadOwnerResult = {
+    readonly ok: true;
+    readonly state: ExecutionRegistryState;
+    readonly assignment: ChangeLeadAssignment;
+    readonly repeated: boolean;
+    readonly previousGeneration?: number;
+} | Extract<ResumeChangeLeadResult, {
+    readonly ok: false;
+}>;
+/**
+ * Single physical-owner replacement mechanism shared by Change Lead resume and
+ * replacement. Same-session continuation keeps its generation; every new
+ * physical owner requires an inactive predecessor, a unique session and a free
+ * shared runtime slot without consuming review or assessment reserves.
+ */
+export declare function replaceChangeLeadOwner(input: {
+    readonly state: ExecutionRegistryState;
+    readonly change: string;
+    readonly leadSessionId: string;
+    readonly confirmedInactiveSessions?: readonly string[];
+    readonly confirmedInactiveAssignmentIds?: readonly string[];
+    readonly writing?: boolean;
+    readonly environment?: SchedulerEnvironment;
+    readonly now: number;
+}): ChangeLeadOwnerResult;
 /**
  * Resume a parked lead under a new physical session. Recovery never allows the
  * new session to overlap a predecessor that is not confirmed inactive.
@@ -286,5 +316,7 @@ export declare function resumeChangeLeadSession(input: {
     readonly change: string;
     readonly leadSessionId: string;
     readonly confirmedInactiveSessions?: readonly string[];
+    readonly confirmedInactiveAssignmentIds?: readonly string[];
+    readonly environment?: SchedulerEnvironment;
     readonly now: number;
 }): ResumeChangeLeadResult;
