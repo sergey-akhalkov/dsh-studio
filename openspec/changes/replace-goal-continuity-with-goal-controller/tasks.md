@@ -15,7 +15,7 @@
 - [x] 2.2 Persist revision-bound execution state, attempt identity, admission, lease, next due time, blocker, and last decision on the owning session.
 - [x] 2.3 Claim and persist intent before dispatch, record admission, and reconcile attempts against session history. Allow successive rounds without overlapping live claims.
 - [x] 2.4 Route startup, events, and periodic reconciliation through the same decision function. Recover missing auxiliary state and lost notifications from authoritative data.
-- [ ] 2.5 Project execution state onto Goal Service phases and existing `/goal` status, including next attempt or required owner action. Keep status reads side-effect free.
+- [x] 2.5 Project execution state onto Goal Service phases and existing `/goal` status, including next attempt or required owner action. Keep status reads side-effect free.
 
 ## 3. Continuation policy
 
@@ -56,4 +56,3 @@
 - [x] 7.5 Run a reachable goal end to end with zero manual continue, resume, or extension messages. Verify all criteria pass and no further rounds start.
 - [ ] 7.6 Exercise a real owner-only login/MFA dependency as the final remaining step. Verify the exact request, no model rounds while unresolved, automatic continuation after owner action, and verified completion.
 - [ ] 7.7 Record reproducible commands, DSH version, sanitized session evidence, and outcomes. Run scoped checks, pnpm check, pnpm gen:check, pnpm validate:repo, and pnpm validate:composition.
-

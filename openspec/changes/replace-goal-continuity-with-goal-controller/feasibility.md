@@ -120,12 +120,14 @@ passed**.
 
 ### Remaining gaps
 
-- **2.5 `/goal` next-attempt status**: Stock `/goal` renders phase, blocker,
-  rounds and activation only; duplicate command names are refused, so a plugin
-  cannot replace or extend its status text without a DSH command-status
-  extension. The read-only `goalController.status()` service exposes state,
-  `nextDueAt`, `nextAction` and required owner action; required owner action is
-  projected through `blockedReason.message`. Task left unchecked.
+- **Native `/goal` next-attempt line**: Task 2.5 is complete within the
+  supported plugin boundary. Goal Service phases and the validated required
+  owner action (through `blockedReason.message`) are projected onto existing
+  `/goal`, and the read-only `goalController.status()` service exposes state,
+  `nextDueAt`, `nextAction` and required owner action without side effects.
+  Stock `/goal` renders phase, blocker, rounds and activation only; duplicate
+  command names are refused, so a native next-attempt line in `/goal` still
+  requires a DSH command-status extension and is not fabricated.
 - **7.6 real owner-only login/MFA**: The isolated suite cannot perform a real
   owner credential/MFA action against an external service. Blocker validation,
   zero rounds while unresolved, and automatic continuation after a simulated
