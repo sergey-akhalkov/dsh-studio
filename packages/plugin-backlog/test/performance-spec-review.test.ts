@@ -236,8 +236,47 @@ describe('spec-review regressions', () => {
     expect(previousOccurrences).toBe(1)
   })
 
-  it('bounds estimated owner impact by the proven critical-path reduction', async () => {
+  it('counts only completed measured executions as direct samples', async () => {
+    const base = reviewObservations()[0] as PerformanceObservation
     const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps([
+        {
+          name: 'sessions',
+          required: true,
+          read: () =>
+            Promise.resolve({
+              ok: true as const,
+              observations: [
+                base,
+                {
+                  ...base,
+                  durations: [],
+                  runId: 'unfinished-review-1',
+                  coverage: 0,
+                },
+                {
+                  ...base,
+                  durations: [],
+                  runId: 'unfinished-review-2',
+                  coverage: 0,
+                },
+              ],
+            }),
+        },
+      ]),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const candidate = result.candidates.find((entry) => entry.id === base.id)
+    expect(candidate?.samples).toBe(1)
+    expect(candidate?.occurrences).toBe(3)
+    expect(candidate?.level).not.toBe('verified')
+  })
+
+  it('bounds estimated and confirmed owner impact by the proven critical-path reduction', async () => {
+    const collect = (basis: 'estimated' | 'confirmed') =>
+      collectPerformanceEvidence(
       { window: 'current' },
       deps(
         [
@@ -276,7 +315,7 @@ describe('spec-review regressions', () => {
                   from: T - 12 * MINUTE,
                   to: T,
                   recoverableMs: 6 * MINUTE,
-                  basis: 'estimated',
+                  basis,
                 },
               ],
               taskGraphs: [
@@ -302,6 +341,7 @@ describe('spec-review regressions', () => {
         },
       ),
     )
+    const result = await collect('estimated')
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.mode).toBe('estimated')
@@ -311,6 +351,17 @@ describe('spec-review regressions', () => {
       impact: {
         engineeringMs: 2 * MINUTE,
         estimated: { lowerMs: 2 * MINUTE, upperMs: 2 * MINUTE },
+      },
+    })
+    const confirmed = await collect('confirmed')
+    expect(confirmed.ok).toBe(true)
+    if (!confirmed.ok) return
+    expect(confirmed.candidates[0]).toMatchObject({
+      level: 'verified',
+      gate: [],
+      impact: {
+        engineeringMs: 2 * MINUTE,
+        confirmed: { lowerMs: 2 * MINUTE, upperMs: 2 * MINUTE },
       },
     })
   })

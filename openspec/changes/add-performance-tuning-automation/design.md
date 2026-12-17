@@ -110,7 +110,9 @@ ranking; tokens and tool calls are retained as separate resource observations wh
 remains explicitly unknown unless supported.
 
 For a window of `D` days, calculate owner impact as the difference between the durations of the observed
-and optimized interval unions divided by `D`.
+and optimized interval unions divided by `D`. Before combining intervals, bound both confirmed and
+estimated owner savings by the proven reduction of the corresponding result's critical path; a
+confirmed wait for another result or a saving larger than that reduction is capped by the reduction.
 
 Calculate engineering impact as the sum of task-level recoverable time divided by `D`. Count nested
 operations once within their owning task.
@@ -194,6 +196,10 @@ sufficient current evidence even when longer history is unavailable.
 Each candidate records its stable identity, component, loss class, affected surface, occurrences,
 independent samples, affected tasks, distributions, measured excess, coverage, baseline, impact range,
 source limitations, and evidence references.
+
+Occurrences count observed events, while independent samples count only separate executions with a
+finite measured duration. An unfinished review, or a review known only by its publication time,
+contributes occurrences and no independent sample.
 
 Use the following evidence levels.
 

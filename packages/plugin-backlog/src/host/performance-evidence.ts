@@ -399,8 +399,16 @@ function mergeObservations(group: readonly PerformanceObservation[]): MergedObse
       percentiles = observation.percentiles
     }
     occurrences += observation.occurrences ?? observation.durations.length
-    if (observation.runId !== undefined) runIds.add(observation.runId)
-    else fallbackSamples += observation.samples ?? 1
+    // Only an execution with a measured duration is a direct sample; an
+    // unfinished or published-only event still counts as an occurrence.
+    const measured = observation.durations.some(
+      (duration) => Number.isFinite(duration) && duration > 0,
+    )
+    if (observation.runId !== undefined) {
+      if (measured) runIds.add(observation.runId)
+    } else if (measured) {
+      fallbackSamples += observation.samples ?? 1
+    }
     const observationClaim = observation.claim ?? 'direct'
     if (CLAIM_PRECEDENCE.indexOf(observationClaim) > CLAIM_PRECEDENCE.indexOf(claim)) {
       claim = observationClaim
@@ -601,7 +609,7 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
       }
     }
   }
-  const confirmed = merged.conflictConfirmed
+  const rawConfirmed = merged.conflictConfirmed
     ? undefined
     : scaledRange(observedConfirmed ?? merged.ownerImpact?.confirmed, perDay)
   const estimatedRange = merged.conflictEstimated
@@ -610,13 +618,17 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
   // A waiting estimate cannot exceed the proven reduction in time to the result.
   const engineeringPerDay =
     engineering.engineeringMs === undefined ? undefined : engineering.engineeringMs * perDay
-  const estimated =
-    estimatedRange === undefined || engineeringPerDay === undefined
-      ? estimatedRange
+  const boundedByCriticalPath = (range: SupportedRange | undefined) =>
+    range === undefined || engineeringPerDay === undefined
+      ? range
       : {
-          lowerMs: Math.min(estimatedRange.lowerMs, engineeringPerDay),
-          upperMs: Math.min(estimatedRange.upperMs, engineeringPerDay),
+          lowerMs: Math.min(range.lowerMs, engineeringPerDay),
+          upperMs: Math.min(range.upperMs, engineeringPerDay),
         }
+  // Confirmed waiting must be tied to the result and cannot exceed the proven
+  // critical-path reduction any more than an estimate can.
+  const confirmed = boundedByCriticalPath(rawConfirmed)
+  const estimated = boundedByCriticalPath(estimatedRange)
   const unknown = [
     ...engineering.unknown,
     ...(merged.conflictConfirmed ? ['owner-impact-conflict:confirmed'] : []),

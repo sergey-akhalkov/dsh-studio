@@ -42,14 +42,19 @@ committed contracts. The serial integration tail owns shared Host registration a
       dependency graph or a mandatory parallel longer operation gates engineering proof as
       `critical-path-unproven` (measured/quiet), and that confirmed baseline repeats count current + two
       recent observations as samples=3/verified while confirmed owner waits are clipped to the window.
+      Verify unfinished reviews without `completedAt` contribute occurrences but not independent
+      samples, so the direct-measurement threshold stays unmet.
 - [x] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
       impacts separately. Test ten overlapping tasks with ten minutes of owner savings and 100 task-minutes
       of engineering savings, partial overlaps, owner-decision waits, increased resource use, and that
       `unit` is carried from observations/candidates so tokens/tool calls remain resources and only ms durations rank.
+      Verify both confirmed and estimated owner savings are capped by the proven critical-path reduction,
+      including the 12/10/6-minute review/test case in either mode.
 - [x] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
       thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
       sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and
-      missing factor evidence.
+      missing factor evidence. Verify samples count only executions with measured durations, never
+      unfinished events that merely carry distinct run ids.
 - [x] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
       throughput ordering, supported cost and ROI calculations, deterministic ties, and measurement-gap
       exposure ranking. Verify investigation confirmations (baseline/owner waits/task graphs/factors/

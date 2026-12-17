@@ -525,12 +525,20 @@ uncertainty of at most 25%, and `Q` and `A` of at least two for an optimization 
 ### Requirement: Independent samples
 
 Independent sample counts SHALL distinguish separate executions from repeated operations inside one
-execution.
+execution. An execution without a finite measured duration SHALL count as an occurrence and not as an
+independent sample.
 
 #### Scenario: Many calls belong to one run
 
 - **WHEN** a single workflow performs 500 repeated reads
 - **THEN** the register records 500 occurrences and one independent execution
+
+#### Scenario: Unfinished reviews are not measured samples
+
+- **WHEN** three reviews carry distinct run ids, only one has a completion duration, and two are
+  known only from their publication time
+- **THEN** the register records three occurrences and one independent sample, and the three-sample
+  verification threshold remains unmet
 
 ### Requirement: Ranking order
 
