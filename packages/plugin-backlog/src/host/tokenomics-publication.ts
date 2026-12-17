@@ -989,7 +989,7 @@ export function selectNextEligible(
     // An uncovered remainder needs its own measurements and qualification; the source
     // candidate's saving and rank can never be inherited by a different mechanism.
     if (reconciliation.uncoveredRemainder !== undefined) continue
-    const mechanism = reconciliation.uncoveredRemainder?.mechanism ?? candidate.mechanism
+    const mechanism = candidate.mechanism
     const title =
       reconciliation.uncoveredRemainder === undefined && reconciliation.canonicalTitle !== undefined
         ? reconciliation.canonicalTitle

@@ -21,18 +21,52 @@ const ENTRY_KEYS = new Set([
     'billingPeriodQuotaUnits',
 ]);
 const BILLING_MODES = new Set(['metered', 'subscription', 'quota', 'unknown']);
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function nonEmpty(value) {
     return typeof value === 'string' && value.trim() !== '';
 }
-function timestamp(value) {
-    if (typeof value !== 'string' || !ISO_TIMESTAMP.test(value))
+/** Strict ISO timestamp with a real calendar date (rejects 2026-02-31 and invalid clock fields). */
+export function parseIsoTimestamp(value) {
+    if (typeof value !== 'string')
         return undefined;
+    const match = ISO_TIMESTAMP.exec(value);
+    if (match === null)
+        return undefined;
+    const [, yearText, monthText, dayText, hourText, minuteText, secondText, offsetHour, offsetMinute,] = match;
+    if (yearText === undefined ||
+        monthText === undefined ||
+        dayText === undefined ||
+        hourText === undefined ||
+        minuteText === undefined ||
+        secondText === undefined) {
+        return undefined;
+    }
+    const year = Number(yearText);
+    const month = Number(monthText);
+    const day = Number(dayText);
+    const hour = Number(hourText);
+    const minute = Number(minuteText);
+    const second = Number(secondText);
+    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59)
+        return undefined;
+    const calendar = new Date(Date.UTC(year, month - 1, day));
+    if (calendar.getUTCFullYear() !== year ||
+        calendar.getUTCMonth() !== month - 1 ||
+        calendar.getUTCDate() !== day) {
+        return undefined;
+    }
+    if ((offsetHour !== undefined && Number(offsetHour) > 23) ||
+        (offsetMinute !== undefined && Number(offsetMinute) > 59)) {
+        return undefined;
+    }
     const parsed = Date.parse(value);
     return Number.isFinite(parsed) ? parsed : undefined;
+}
+function timestamp(value) {
+    return parseIsoTimestamp(value);
 }
 function rate(value) {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0;

@@ -83,6 +83,8 @@ export interface MeasurementGap {
     readonly missingMeasurement: string;
     readonly blockedDecision: string;
     readonly observedExposure: number;
+    /** Exposure confirmed in the current observation window; historical-only gaps never qualify. */
+    readonly currentExposure?: number;
     readonly unit: string;
     readonly coverage?: number;
     readonly checkedSources: readonly string[];

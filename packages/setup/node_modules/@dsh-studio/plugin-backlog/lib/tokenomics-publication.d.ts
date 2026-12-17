@@ -153,6 +153,7 @@ export interface DisclosureInput {
     readonly body?: string;
     readonly labels?: readonly string[];
     readonly mode?: MeasurementMode;
+    readonly type?: FindingType;
     readonly privateValues?: readonly string[];
     readonly substitutedRates?: readonly number[];
     readonly resourceQuantities?: readonly number[];
@@ -164,6 +165,11 @@ export type DisclosureResult = {
     readonly rule: string;
     readonly diagnostics: readonly string[];
 };
+export declare function validateTokenomicsPublicStructure(input: {
+    readonly title?: string;
+    readonly body: string;
+    readonly type?: FindingType;
+}): string | undefined;
 /**
  * Tokenomics disclosure boundary applied before the shared publisher sanitizer.
  * Public findings carry aggregated resource or relative values only; private
@@ -265,6 +271,9 @@ export interface TokenomicsPublishGuardInput {
     readonly labels?: readonly string[];
     readonly occurrence?: string;
     readonly runId?: string;
+    readonly logicalRunId?: string;
+    readonly callerSessionId?: string;
+    readonly now?: number;
 }
 /**
  * Refuse any tokenomics publication that does not match one pending frozen
