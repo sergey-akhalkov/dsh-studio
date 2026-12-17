@@ -242,8 +242,9 @@ function isOldRetroTask(task: ScheduleTask, managed: (task: ScheduleTask) => boo
   const prompt = task.prompt ?? ''
   const explicit =
     /^(?:weekly\s+)?session-retro$/iu.test(task.title.trim()) ||
-    /(?:^|[^A-Za-z0-9_-])session-retro\s+(?:skill|method)\b/iu.test(prompt) ||
-    /\b(?:run|invoke|load|use|follow)\s+(?:the\s+)?[`"']?session-retro\b/iu.test(prompt)
+    /\b(?:run|invoke|load|use|follow)\s+(?:the\s+)?(?:[`"']?skill[`"']?\s+)?[`"']?(?:[A-Za-z0-9._~@+:-]+[\\/])*(?:[\\/])?session-retro(?![A-Za-z0-9_-])(?:[\\/][^\s`"']*)?[`"']?(?:\s+(?:skill|method)\b)?/iu.test(
+      prompt,
+    )
   if (!explicit) return false
   return weeklyCadence(task.rrule ?? '') || /\bweekly\b/iu.test(text)
 }
