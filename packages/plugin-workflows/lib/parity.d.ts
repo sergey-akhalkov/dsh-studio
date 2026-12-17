@@ -126,6 +126,11 @@ interface PortableApproval {
     };
     readonly time?: unknown;
 }
+/**
+ * The committed portable schema; unknown fields (session, runId, phase) and an
+ * invalid optional worktreeDigest can never approve a completion or archive.
+ */
+export declare function strictPortableApprovalError(record: Record<string, unknown>): string | undefined;
 export declare function readPortableApproval(workspace: string, change: string, taskId: string): PortableApproval | undefined;
 /** The marker's reviewer binding, its archive-gate settings, or its error. */
 export interface ReviewApprovalBinding {

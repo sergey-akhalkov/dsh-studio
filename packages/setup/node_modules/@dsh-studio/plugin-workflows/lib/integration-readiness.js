@@ -4,8 +4,8 @@ import { CHANGE_NAME } from './command-parse.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
 import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { readMergeState } from './merge-authorization.js';
-import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
-import { localRecordError, portableRecordError } from './projection.js';
+import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError, } from './parity.js';
+import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { numberedTasks } from './tasks.js';
 const SPEC_RECORD = 'spec-review';
@@ -34,7 +34,7 @@ function reviewStart(definition, change, selector) {
 }
 /** Whether a committed portable approval matches the task's shape and reviewer. */
 function committedApprovalMismatch(record, change, taskId, rule, binding) {
-    const invalid = portableRecordError(record);
+    const invalid = strictPortableApprovalError(record);
     if (invalid !== undefined)
         return invalid;
     if (record.rule !== rule)
@@ -207,15 +207,33 @@ export async function evaluateIntegrationReadiness(input) {
     if (firstLive !== undefined) {
         return incomplete(`task review run "${bounded(firstLive.runId)}" is ${firstLive.state} for change "${change}"`, `wait for the ${firstLive.state} task review to settle, then recheck integration readiness`);
     }
-    const settled = (input.settled ?? []).filter((entry) => entry.change === change &&
-        entry.unit === 'tasks' &&
-        (entry.verdict === 'FINDINGS' ||
-            (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')));
+    const currentTaskIds = new Set(tasks.map((task) => task.id));
+    const relevantSettled = (input.settled ?? []).filter((entry) => {
+        if (entry.change !== change || entry.unit !== 'tasks')
+            return false;
+        if (entry.unitKey?.startsWith('task:'))
+            return currentTaskIds.has(entry.unitKey.slice(5));
+        if (entry.covered !== undefined && entry.covered.length > 0) {
+            return entry.covered.some((id) => currentTaskIds.has(id));
+        }
+        return true;
+    });
+    const latestByUnit = new Map();
+    for (const entry of relevantSettled) {
+        const key = entry.unitKey ?? 'tasks';
+        const previous = latestByUnit.get(key);
+        if (previous === undefined || Date.parse(entry.settledAt) >= Date.parse(previous.settledAt)) {
+            latestByUnit.set(key, entry);
+        }
+    }
+    const settled = [...latestByUnit.values()]
+        .filter((entry) => entry.verdict === 'FINDINGS' || entry.verdict === 'ERROR')
+        .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt));
     const firstSettled = settled[0];
     if (firstSettled !== undefined) {
-        return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"`, firstSettled.verdict === 'FINDINGS'
+        return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`, firstSettled.verdict === 'FINDINGS'
             ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
-            : `fix the findings and run the task review again before integration review`);
+            : `retry the task review after resolving the failure before integration review`);
     }
     const spec = await specPassDigest(workspace, change);
     if (spec.digest === undefined) {

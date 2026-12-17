@@ -482,7 +482,7 @@ function hasMachinePath(value) {
  * The committed portable schema; unknown fields (session, runId, phase) and an
  * invalid optional worktreeDigest can never approve a completion or archive.
  */
-function strictPortableApprovalError(record) {
+export function strictPortableApprovalError(record) {
     for (const key of Object.keys(record)) {
         if (!PORTABLE_KEYS.has(key))
             return `unsupported field "${key}"`;

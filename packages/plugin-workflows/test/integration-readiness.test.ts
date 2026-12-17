@@ -297,6 +297,126 @@ describe('integration readiness', () => {
     ).toMatchObject({ ready: false, detail: expect.stringContaining('stale') })
   })
 
+  it('rejects portable approvals with unsupported fields or invalid worktreeDigest', async () => {
+    const { root } = await approvedChange()
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: true })
+    await approval(root, 'Add the engine', { session: 'session-1' })
+    await commit(root, 'extra approval field')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('unsupported field "session"'),
+    })
+    await approval(root, 'Add the engine', { worktreeDigest: 'bad' })
+    await commit(root, 'bad worktree digest')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('worktreeDigest must be 64 hex characters'),
+    })
+  })
+
+  it('blocks a newer task-review ERROR after an older PASS and ignores removed-task history', async () => {
+    const { root } = await approvedChange()
+    const taskId = taskIdOf('Add the engine')
+    const pass = settledEntry({
+      runId: 'run-pass',
+      verdict: 'PASS',
+      findings: 0,
+      unitKey: `task:${taskId}`,
+      covered: [taskId],
+      settledAt: '2026-01-01T00:00:00.000Z',
+    })
+    const lateError = settledEntry({
+      runId: 'run-error',
+      verdict: 'ERROR',
+      failureClass: 'timeout',
+      findings: 0,
+      unitKey: `task:${taskId}`,
+      covered: [taskId],
+      settledAt: '2026-01-02T00:00:00.000Z',
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [pass, lateError],
+      }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('ERROR'),
+      remedy: expect.stringContaining('retry the task review'),
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [
+          settledEntry({
+            runId: 'older-pass',
+            verdict: 'PASS',
+            findings: 0,
+            settledAt: '2026-01-01T00:00:00.000Z',
+          }),
+          settledEntry({
+            runId: 'newer-error',
+            verdict: 'ERROR',
+            failureClass: 'timeout',
+            findings: 0,
+            settledAt: '2026-01-02T00:00:00.000Z',
+          }),
+        ],
+      }),
+    ).toMatchObject({ ready: false, state: 'incomplete', detail: expect.stringContaining('ERROR') })
+    const historical = settledEntry({
+      runId: 'run-removed',
+      verdict: 'FINDINGS',
+      unitKey: 'task:0000000000000000',
+      covered: ['0000000000000000'],
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [pass, lateError, historical],
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('ERROR') })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [pass, historical],
+      }),
+    ).toMatchObject({ ready: true })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [
+          settledEntry({ runId: 'older-findings', settledAt: '2026-01-01T00:00:00.000Z' }),
+          settledEntry({
+            runId: 'newer-pass',
+            verdict: 'PASS',
+            findings: 0,
+            settledAt: '2026-01-02T00:00:00.000Z',
+          }),
+        ],
+      }),
+    ).toMatchObject({ ready: true })
+  })
+
   it('refuses a live or settled unsuccessful task review', async () => {
     const { root } = await approvedChange()
     const live = await evaluateIntegrationReadiness({
