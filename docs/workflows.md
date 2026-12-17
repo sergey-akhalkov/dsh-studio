@@ -272,12 +272,18 @@ deferrals and postpone the archived documentation update.
 
 ## Parallelize by default
 
-The always-on contract is byte-capped, so the operating detail lives here. Parallelism is the
-default, not an optimisation the owner has to request.
+The always-on contract is byte-capped, so the operating detail lives here. Choose the smallest
+stable set of authorized changes that can use available execution, review and integration
+capacity productively. Keep that set through delivery and parallelize independent work within
+it.
 
-- **Split as soon as two parts share no file.** A change with several independent sections, or two
-  changes in different packages, are separate lanes. Write down lanes, owners and scopes before the
-  first edit and update them at every checkpoint.
+At each checkpoint, reconsider lane boundaries, assignments and bottlenecks while preserving
+the selected changes. Redirect freed capacity toward completing the remaining work before
+opening another set. Separate packages alone do not justify expanding the active set.
+
+- **Split independent work within the selected set.** Independent sections of a change and
+  independent changes already in the selected set can run in parallel. Write down lanes, owners
+  and scopes before the first edit and update them at every checkpoint.
 - **One lane, one sibling worktree.** A write lane always gets its own `git worktree` root, including
   when it only adds a new file; a read lane may share the lead root. The lead owns at most one
   runnable lane and merges one lane at a time, reviewing the final diff and re-running the checks on

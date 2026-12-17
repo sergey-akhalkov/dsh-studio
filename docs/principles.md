@@ -25,24 +25,47 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| This working contract (with footer)  | 6,297 bytes | ~1.6k tokens        |
-| **Both, active (this page)**         |             | **~2.3k tokens**    |
+| This working contract (with footer)  | 6,893 bytes | ~1.7k tokens        |
+| **Both, active (this page)**         |             | **~2.4k tokens**    |
 
 The setup also ships the [RTK token workflow](rtk.md) routing rule, the [Serena code
 guidance](serena.md) trigger, and the [answer-page](answer-pages.md) trigger, which add about 0.2k,
-0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.85k. The table above
+0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.95k. The table above
 counts only the two contributions this page owns.
 
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
-fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens, where a
-token is estimated as one quarter of the UTF-8 byte count. The longest of the three policy renderings
-(operational, reversible, disabled) measures 6,297 bytes, or about 1,574 estimated tokens, so the
-contract sits inside that ceiling. Raise the budget only as a deliberate decision, because it is paid
-on every step of every session.
+fails when the registered section (contract plus its footer) exceeds 1,725 estimated tokens (6,900
+UTF-8 bytes), where a token is estimated as one quarter of the byte count. The longest of the three
+policy renderings (operational, reversible, disabled) measures 6,893 bytes, or about 1,723 estimated
+tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
+because it is paid on every step of every session.
 
-The three skills cost only their catalog descriptions. `working-principles` is 10,611 bytes,
+The three skills cost only their catalog descriptions. `working-principles` is 14,824 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
 invoked.
+
+## Laser focus
+
+Laser focus keeps a stable set of changes in progress until delivery.
+Available capacity determines how many changes can advance productively.
+
+For example, when ten changes are ready and capacity supports four,
+choose four and keep working on those same four across checkpoints,
+implementation, reviews and integration. Leave the other six queued.
+
+Parallelize independent work within the selected set. As individual
+changes reach delivery, redirect available capacity toward completing
+the remaining changes. Release independently deliverable results as
+soon as their quality gates pass and publication is authorized.
+
+Reassess how to finish the selected work at every checkpoint.
+Preserve the selection unless the owner changes priorities or a
+verified external dependency prevents further progress across the set.
+Any temporary diversion preserves outstanding obligations and ends
+when the selected work can resume.
+
+The intended outcome is frequent, verified delivery with fewer
+unfinished changes and less time spent switching between them.
 
 ## Plan before the edit
 
@@ -87,6 +110,11 @@ lane's own worktree before merge, so a merge into the integration checkout canno
 reviewed inputs. The local run record stays in that worktree while the engine-produced
 `openspec/changes/<change>/reviews/<taskId>.json` approvals commit with the lane; the combined
 revision still needs its integration review.
+
+Apply laser focus when selecting work. Preserve the selected set
+across review waves. Existing dispatch rules still cover every due
+review unit, including obligations outside the selected set.
+Never cancel a valid review merely to rearrange priorities.
 
 ## Install
 

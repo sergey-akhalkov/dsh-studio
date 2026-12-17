@@ -258,6 +258,26 @@ describe('working-principles plugin', () => {
     expect(guidance).not.toContain("deferred to the change's `issues.md`")
   })
 
+  it('loads the laser focus rationale and preserves review obligations', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
+    if (provider === undefined || candidate === undefined) return
+
+    const definition = await provider.get(candidate, {})
+    const guidance = collapse(definition?.content ?? '')
+    expect(guidance).toContain('Keep the same set across checkpoints, handoffs and review rounds.')
+    expect(guidance).toContain('An idle worker alone is no reason to open another change.')
+    expect(guidance).toContain('Direct freed capacity to the remaining changes.')
+    expect(guidance).toContain(
+      'Carry each change through every required review, verification and integration gate.',
+    )
+    expect(guidance).toContain('Never cancel a valid review merely to rearrange priorities.')
+    expect(guidance).not.toContain('Default to one active change.')
+  })
+
   it('returns nothing for a name it does not ship', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()

@@ -54,6 +54,28 @@ current main. Switch into that worktree before the first edit and keep edits, bu
 output, checks, and commits there. Never edit code in the main checkout; a read-only task may use the
 current checkout.
 
+## Laser focus
+
+Rotating through ten changes four at a time can leave all ten unfinished.
+Choose the smallest set of authorized changes that can use available
+capacity productively. Respect owner priorities and verified dependencies.
+Keep the same set across checkpoints, handoffs and review rounds.
+
+Parallelize independent lanes within the set. Direct all useful capacity
+to the work that brings delivery closer. An idle worker alone is no reason
+to open another change.
+
+Carry each change through every required review, verification and
+integration gate. Release each independent result as soon as it is ready
+and publication is authorized. Direct freed capacity to the remaining
+changes. Finish the set before taking on the next one.
+
+If an external dependency blocks one change, advance the others. Only
+when a verified external blocker prevents all progress on the set may
+you temporarily take the smallest useful piece of other authorized work.
+Preserve progress and obligations, record the condition for resuming and
+return as soon as it clears.
+
 ## Delegate only to parallelize
 
 A second context is a cost, not a default. A subagent or teammate pays only when the piece is
@@ -162,6 +184,10 @@ consequence, the remedy you recommend, and the route you can take meanwhile. If 
 remains, leave the state safe and report the exact blocker and the decision needed.
 
 ## Review and iteration budget
+
+When you can choose what to review next, favor the selected set. Preserve
+all review obligations and evidence, including those outside the set.
+Never cancel a valid review merely to rearrange priorities.
 
 Unbounded review is how a working change becomes an endless one: each round finds a new theoretical
 race, the fix moves the reviewed state, and the next round starts over. The budget keeps the

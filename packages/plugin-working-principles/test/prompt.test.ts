@@ -154,6 +154,16 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('report the unmet gate')
   })
 
+  it('carries laser focus into the assembled prompt without a skill load', () => {
+    const { ctx, prompt } = fakeContext(true, 'operational')
+    apply(ctx)
+    const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
+    expect(prompt.sections).toHaveLength(1)
+    expect(assembled).toContain(
+      'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
+    )
+  })
+
   it('carries the no-heuristics and code-change worktree rules into the prompt', () => {
     const { ctx, prompt } = fakeContext(true, 'operational')
     apply(ctx)
