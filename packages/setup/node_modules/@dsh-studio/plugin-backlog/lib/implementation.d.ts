@@ -298,10 +298,6 @@ export declare function laneBranch(change: string, lane: number): string;
 export declare function implementationBranch(change: string): string;
 /** The workflows lane-handoff record stored in a change worktree. */
 export declare function laneHandoffFile(workspace: string, change: string): string;
-/**
- * Resolve the dedicated change worktree that owns the implementation branch,
- * keeping the automation root for claims, receipts, and monitor records.
- */
 export declare function resolveChangeWorkspace(input: {
     readonly root: string;
     readonly change: string;

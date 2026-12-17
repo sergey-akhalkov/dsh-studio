@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -82,8 +82,11 @@ afterEach(async () => {
   }
 })
 
+let latestTempRoot = ''
+
 async function tempRoot(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'backlog-implementation-'))
+  latestTempRoot = directory
   cleanups.push(async () => {
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
@@ -144,6 +147,35 @@ class Stub implements CommandRunner {
       ...(options?.env === undefined ? {} : { env: options.env }),
     })
     return Promise.resolve(result)
+  }
+}
+
+class CwdStub implements CommandRunner {
+  readonly calls: Array<{
+    readonly command: string
+    readonly args: readonly string[]
+    readonly cwd?: string
+  }> = []
+
+  constructor(
+    private readonly handle: (
+      command: string,
+      args: readonly string[],
+      cwd: string | undefined,
+    ) => CommandResult,
+  ) {}
+
+  run(
+    command: string,
+    args: readonly string[],
+    options?: { readonly cwd?: string },
+  ): Promise<CommandResult> {
+    this.calls.push({
+      command,
+      args: [...args],
+      ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+    })
+    return Promise.resolve(this.handle(command, args, options?.cwd))
   }
 }
 
@@ -1090,7 +1122,20 @@ describe('lane dispatch and review waits', () => {
     expect(new Set(lanes.map((lane) => lane.worktree)).size).toBe(2)
     expect(
       git.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'add'),
-    ).toHaveLength(2)
+    ).toHaveLength(3)
+    expect(
+      git.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'list'),
+    ).not.toHaveLength(0)
+    const addedBranches = git.calls
+      .filter((call) => call.args[0] === 'worktree' && call.args[1] === 'add')
+      .map((call) =>
+        call.args.includes('-b') ? call.args[call.args.indexOf('-b') + 1] : call.args[3],
+      )
+    expect(addedBranches).toEqual([
+      'automation/impl/auth',
+      'automation/impl/auth-lane-1',
+      'automation/impl/auth-lane-2',
+    ])
     expect(lanes[0]?.branch).toBe('automation/impl/auth-lane-1')
     // The branch is created at the verified target commit, never a re-read.
     expect(
@@ -1116,6 +1161,8 @@ describe('lane dispatch and review waits', () => {
       },
     })
     let phase = 1
+    let implementationWorktree = false
+    const implementationPath = join(dirname(root), `${basename(root)}-change-auth`)
     const worktreeAdds: string[] = []
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
@@ -1124,6 +1171,13 @@ describe('lane dispatch and review waits', () => {
         return ok(`${SHA}\n`)
       }
       if (args[0] === 'fetch') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return ok(
+          implementationWorktree
+            ? `worktree ${root}\nbranch refs/heads/main\n\nworktree ${implementationPath}\nbranch refs/heads/automation/impl/auth\n\n`
+            : `worktree ${root}\nbranch refs/heads/main\n\n`,
+        )
+      }
       if (args[0] === 'worktree' && args[1] === 'add') {
         const laneBranchName = args[3] ?? ''
         if (args[2] === '-b') {
@@ -1131,6 +1185,7 @@ describe('lane dispatch and review waits', () => {
           worktreeAdds.push(laneBranchName)
           return ok()
         }
+        if (laneBranchName === 'automation/impl/auth') implementationWorktree = true
         worktreeAdds.push(args[3] ?? '')
         return ok()
       }
@@ -1160,7 +1215,7 @@ describe('lane dispatch and review waits', () => {
         clock: CLOCK,
       })
     await expect(dispatch()).rejects.toThrow(/could not be created: interrupted/u)
-    expect(worktreeAdds).toEqual(['automation/impl/auth-lane-1'])
+    expect(worktreeAdds).toEqual(['automation/impl/auth', 'automation/impl/auth-lane-1'])
     // The first lane's worktree exists with its branch at the recorded head.
     const lane1 = join(dirname(root), `${basename(root)}-lane-auth-1`)
     await mkdir(lane1, { recursive: true })
@@ -1172,7 +1227,11 @@ describe('lane dispatch and review waits', () => {
     expect(lanes.map((lane) => lane.tag)).toEqual(['auth#1', 'auth#2'])
     expect(lanes.map((lane) => lane.worker)).toEqual(['lane-auth-1', 'lane-auth-2'])
     // Lane 1 was reconciled in place; lane 2 was created once on the retry.
-    expect(worktreeAdds).toEqual(['automation/impl/auth-lane-1', 'automation/impl/auth-lane-2'])
+    expect(worktreeAdds).toEqual([
+      'automation/impl/auth',
+      'automation/impl/auth-lane-1',
+      'automation/impl/auth-lane-2',
+    ])
     const assignment = JSON.parse(
       await readFile(join(root, '.dsh', 'backlog', 'implementation', 'auth.json'), 'utf8'),
     ) as { lanes: Array<{ tag: string }>; assignments: Array<{ lane: number }> }
@@ -1666,6 +1725,9 @@ function pullRequestStub(
   overrides: { readonly body?: string; readonly remote?: string; readonly author?: string } = {},
 ): Stub {
   return new Stub((command, args) => {
+    if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+      return ok(`worktree ${latestTempRoot}\nbranch refs/heads/automation/impl/auth\n\n`)
+    }
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
       return ok('automation/impl/auth\n')
     }
@@ -2183,6 +2245,9 @@ describe('archive path', () => {
       readonly changeFiles?: Readonly<Record<string, string>>
       readonly mainSpecBefore?: string
       readonly mainSpecAfter?: string
+      readonly restoredSpec?: string
+      readonly parentSpec?: string
+      readonly onApply?: () => void
       readonly onCommit?: () => void
       readonly liveOverride?: () => Record<string, unknown>
     } = {},
@@ -2233,6 +2298,9 @@ describe('archive path', () => {
     }
     let pushAttempts = 0
     const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -2325,8 +2393,12 @@ describe('archive path', () => {
         const path = spec.slice(separator + 1)
         if (path.endsWith('tasks.md')) return ok(options.tasks ?? '')
         if (path === 'openspec/specs/core/spec.md' && options.mainSpecBefore !== undefined) {
-          if (revision === H1 || revision === H3) return ok(options.mainSpecBefore)
+          if (revision === H1) return ok(options.mainSpecBefore)
           if (revision === H2) return ok(options.mainSpecAfter ?? options.mainSpecBefore)
+          if (revision === H3) return ok(options.restoredSpec ?? options.mainSpecBefore)
+          if (revision === `${H3}^`) {
+            return ok(options.parentSpec ?? options.mainSpecAfter ?? options.mainSpecBefore)
+          }
         }
         for (const [relative, content] of Object.entries(changeFiles)) {
           if (
@@ -2375,7 +2447,10 @@ describe('archive path', () => {
         renameSync(from, to)
         return ok()
       }
-      if (command === 'git' && args[0] === 'apply') return ok()
+      if (command === 'git' && args[0] === 'apply') {
+        options.onApply?.()
+        return ok()
+      }
       return ok()
     })
     const gh = new Stub((command, args) => {
@@ -2956,6 +3031,9 @@ describe('archive path', () => {
     await writeMonitorRecord(root, 5, { archive: record('auth', 5) })
     await writeMonitorRecord(root, 6, { archive: record('beta', 6) })
     const beta = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/beta\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/beta\n')
       }
@@ -3118,6 +3196,9 @@ describe('archive path', () => {
     )
     let committed = false
     const extraEdit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${first.root}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -3180,6 +3261,9 @@ describe('archive path', () => {
     )
     let secondCommitted = false
     const twoParents = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${second.root}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -3383,6 +3467,9 @@ describe('archive path', () => {
       },
     })
     const conflict = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -3797,6 +3884,134 @@ describe('archive path', () => {
     expect(restored.reason).toMatch(/no recorded publication intent/u)
     expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
     expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(H2)
+  })
+
+  it('restores only the archive spec transition while preserving independent base edits', async () => {
+    const before = '# Core\n\n## Purpose\nOriginal.\n\n## Requirements\n'
+    const delta =
+      '## ADDED Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
+    const after = `${before}\n### Requirement: Auth\n\nThe system SHALL authenticate.\n`
+    const baseEdited =
+      '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
+    const restoredSpec =
+      '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n'
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
+      mainSpecBefore: before,
+      mainSpecAfter: after,
+      onApply: () => {
+        writeFileSync(join(root, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
+      },
+    })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    state.phase = 'unarchive'
+    const restored = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(restored).toMatchObject({ ok: true, head: H3 })
+    expect(await readFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
+      restoredSpec,
+    )
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('resumes a base-edited restoration with the same transition verification', async () => {
+    const before = '# Core\n\n## Purpose\nOriginal.\n\n## Requirements\n'
+    const delta =
+      '## ADDED Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
+    const after = `${before}\n### Requirement: Auth\n\nThe system SHALL authenticate.\n`
+    const baseEdited =
+      '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
+    const restoredSpec =
+      '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n'
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
+      mainSpecBefore: before,
+      mainSpecAfter: after,
+      restoredSpec,
+      parentSpec: baseEdited,
+      onApply: () => {
+        writeFileSync(join(root, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
+      },
+      pushFailures: 1,
+      cleanAfterCommit: true,
+    })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    state.phase = 'unarchive'
+    const first = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(first.ok).toBe(false)
+    const resumed = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
   })
 })
 
@@ -5395,6 +5610,9 @@ describe('checkout binding and safe points', () => {
     const root = await implementationWorkspace()
     await holdRunLock(root, 'run-2', manualClock())
     const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
@@ -5467,6 +5685,9 @@ describe('checkout binding and safe points', () => {
     const clock = manualClock()
     await holdRunLock(expiring, 'run-1', clock, 5_000)
     const slow = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${expiring}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -5502,6 +5723,9 @@ describe('checkout binding and safe points', () => {
     const moved = await implementationWorkspace()
     let head = H2
     const drift = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(`worktree ${moved}\nbranch refs/heads/automation/impl/auth\n\n`)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -5577,6 +5801,9 @@ function publishableStub(
   const head = options.head ?? (() => H2)
   const counter = options.counter ?? { pushes: 0, creates: 0 }
   return new Stub((command, args) => {
+    if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+      return ok(`worktree ${latestTempRoot}\nbranch refs/heads/automation/impl/auth\n\n`)
+    }
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
       return ok('automation/impl/auth\n')
     }
@@ -6104,17 +6331,27 @@ describe('change worktree and lane handoff', () => {
         : ok(),
     )
     await expect(resolveChangeWorkspace({ root, change: 'auth', git })).resolves.toBe(changePath)
-    await expect(resolveChangeWorkspace({ root, change: 'other', git })).resolves.toBe(root)
+    await expect(resolveChangeWorkspace({ root, change: 'other', git })).rejects.toThrow(
+      /no dedicated implementation worktree/u,
+    )
+    const failedListing = new Stub(() => failed('not a git repository'))
+    await expect(
+      resolveChangeWorkspace({ root, change: 'auth', git: failedListing }),
+    ).rejects.toThrow(/worktree mapping/u)
   })
 
   it('writes dispatched lane identities into the shared workflows handoff', async () => {
     const root = await dispatchedWorkspace('- [ ] 1.1 Task\n')
-    const handoff = JSON.parse(await readFile(laneHandoffFile(root, 'auth'), 'utf8')) as unknown
+    const changePath = join(dirname(root), `${basename(root)}-change-auth`)
+    const handoff = JSON.parse(
+      await readFile(laneHandoffFile(changePath, 'auth'), 'utf8'),
+    ) as unknown
     expect(handoff).toMatchObject({
       version: 1,
       change: 'auth',
       lanes: [{ lane: 'auth#1' }],
     })
+    await expect(readFile(laneHandoffFile(root, 'auth'), 'utf8')).rejects.toThrow()
   })
 
   it('writes the lane handoff into the dedicated change worktree', async () => {
@@ -6166,5 +6403,204 @@ describe('change worktree and lane handoff', () => {
       lanes: [{ lane: 'auth#1' }],
     })
     await expect(readFile(laneHandoffFile(root, 'auth'), 'utf8')).rejects.toThrow()
+  })
+})
+
+describe('dedicated implementation worktree publication', () => {
+  async function separateWorkspace() {
+    const root = await implementationWorkspace()
+    const workspace = join(dirname(root), `${basename(root)}-change-auth`)
+    cleanups.push(async () => {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    for (const relative of [
+      'proposal.md',
+      'design.md',
+      'tasks.md',
+      '.openspec.yaml',
+      'reviews/1.json',
+    ]) {
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', relative),
+        await readFile(join(root, 'openspec', 'changes', 'auth', relative), 'utf8'),
+        'utf8',
+      )
+    }
+    await writeFile(
+      join(workspace, 'package.json'),
+      await readFile(join(root, 'package.json'), 'utf8'),
+      'utf8',
+    )
+    const assignment = JSON.parse(
+      await readFile(join(root, '.dsh', 'backlog', 'implementation', 'auth.json'), 'utf8'),
+    ) as { lanes: Array<{ worktree: string }> }
+    const lanePath = assignment.lanes[0]?.worktree ?? ''
+    const runner = new CwdStub((command, args, cwd) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return ok(
+          `worktree ${root}\nbranch refs/heads/main\n\nworktree ${workspace}\nbranch refs/heads/automation/impl/auth\n\n`,
+        )
+      }
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok(
+          cwd === workspace
+            ? 'automation/impl/auth\n'
+            : cwd === root
+              ? 'main\n'
+              : `automation/impl/auth-lane-1\n`,
+        )
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}\n')
+      if (command === 'git' && args[0] === 'status') return ok()
+      if (command === 'git' && args[0] === 'merge-base') return ok()
+      if (command === 'git' && args[0] === 'push') return ok()
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        return ok('https://github.com/owner/repo/pull/77\n')
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            number: 77,
+            headRefName: 'automation/impl/auth',
+            baseRefName: 'main',
+            headRefOid: H2,
+            body: 'Refs #7',
+            state: 'OPEN',
+            url: 'https://github.com/owner/repo/pull/77',
+            labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
+            author: { login: 'dsh-agent[bot]' },
+            headRepositoryOwner: { login: 'owner' },
+            headRepository: { name: 'repo', owner: { login: 'owner' } },
+            baseRepository: { name: 'repo', owner: { login: 'owner' } },
+          }),
+        )
+      }
+      return ok()
+    })
+    const reviews: ReviewStatusApi = {
+      summaries: (target) =>
+        Promise.resolve(
+          target === workspace
+            ? {
+                auth: {
+                  spec: null,
+                  tasks: {
+                    checked: 1,
+                    passed: 1,
+                    missing: [],
+                    at: '2026-12-12T00:00:00.000Z',
+                  },
+                },
+              }
+            : {},
+        ),
+      assignmentStatus: (target, request) =>
+        Promise.resolve(
+          target === lanePath
+            ? {
+                status: 'current-pass' as const,
+                current: true,
+                kind: request.kind,
+                change: request.change,
+                worktree: target,
+                checkedTaskIds: request.assignedTaskIds ?? [],
+                ...(request.runId === undefined ? {} : { runId: request.runId }),
+                reason: 'the lane worktree holds the local review record',
+              }
+            : {
+                status: 'pending' as const,
+                current: false,
+                kind: request.kind,
+                change: request.change,
+                worktree: target,
+                reason: 'the assembled workspace holds no local review run record',
+              },
+        ),
+    }
+    return { root, workspace, lanePath, runner, reviews }
+  }
+
+  it('publishes from the dedicated worktree while keeping lock and records in the automation root', async () => {
+    const { root, workspace, runner, reviews } = await separateWorkspace()
+    const tool = implementationTool(root, { git: runner, gh: runner, openspec: runner }, reviews)
+    const opened = (await tool.execute(
+      { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+      EXEC,
+    )) as { number: number; head: string }
+    expect(opened).toMatchObject({ number: 77, head: H2 })
+    const push = runner.calls.find((call) => call.command === 'git' && call.args[0] === 'push')
+    expect(push?.cwd).toBe(workspace)
+    expect(
+      runner.calls.some(
+        (call) =>
+          call.command === 'git' &&
+          call.args[0] === 'rev-parse' &&
+          call.args[1] === '--abbrev-ref' &&
+          call.cwd === root,
+      ),
+    ).toBe(false)
+    const handoff = JSON.parse(await readFile(laneHandoffFile(workspace, 'auth'), 'utf8')) as {
+      lanes: Array<{ lane: string; head?: string }>
+    }
+    expect(handoff.lanes[0]).toMatchObject({ lane: 'auth#1', head: H2 })
+    await expect(readFile(laneHandoffFile(root, 'auth'), 'utf8')).rejects.toThrow()
+    expect(await readCheckoutLock(root)).toBeDefined()
+    expect(await readClaimRecord(root, 'auth')).toBeDefined()
+  })
+
+  it('confirms portable approvals and delivered commits without a local reviewer run record in the assembled worktree', async () => {
+    const { root, workspace, runner, reviews } = await separateWorkspace()
+    const tool = implementationTool(root, { git: runner, gh: runner, openspec: runner }, reviews)
+    expect(
+      await tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).toMatchObject({ number: 77 })
+    const handoff = JSON.parse(await readFile(laneHandoffFile(workspace, 'auth'), 'utf8')) as {
+      lanes: Array<{ lane: string; head?: string }>
+    }
+    expect(handoff.lanes[0]?.head).toBe(H2)
+
+    const excluded = await separateWorkspace()
+    const refusingRunner = new CwdStub((command, args, cwd) =>
+      command === 'git' && args[0] === 'merge-base'
+        ? failed('not an ancestor')
+        : (() => {
+            if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+              return ok(
+                `worktree ${excluded.root}\nbranch refs/heads/main\n\nworktree ${excluded.workspace}\nbranch refs/heads/automation/impl/auth\n\n`,
+              )
+            }
+            if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+              return ok(cwd === excluded.root ? 'main\n' : 'automation/impl/auth\n')
+            }
+            if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+            if (command === 'git' && args[0] === 'remote') {
+              return ok('https://github.com/owner/repo.git\n')
+            }
+            if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}\n')
+            if (command === 'git' && args[0] === 'status') return ok()
+            if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+            return ok()
+          })(),
+    )
+    const refusingTool = implementationTool(
+      excluded.root,
+      { git: refusingRunner, gh: refusingRunner, openspec: refusingRunner },
+      excluded.reviews,
+    )
+    await expect(
+      refusingTool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow(/not included in the assembled branch/u)
   })
 })

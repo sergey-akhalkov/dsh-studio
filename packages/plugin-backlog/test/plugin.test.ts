@@ -72,7 +72,7 @@ interface ToolDefinitionShape {
   execute: (args: unknown, exec: unknown) => Promise<unknown>
 }
 
-function createContext(): {
+function createContext(services: Record<string, unknown> = {}): {
   ctx: Record<string, unknown>
   providers: SkillProviderShape[]
   tools: ToolDefinitionShape[]
@@ -94,7 +94,7 @@ function createContext(): {
       },
       get: () => undefined,
     },
-    get: (service: string) => (service === 'credentials' ? credentials : undefined),
+    get: (service: string) => (service === 'credentials' ? credentials : services[service]),
   }
   return { ctx, providers, tools }
 }
@@ -261,5 +261,17 @@ describe('backlog plugin', () => {
     const definition = await provider.get(candidate, {})
     expect(definition?.name).toBe('backlog')
     expect(definition?.content.startsWith(skillAsset)).toBe(true)
+  })
+
+  it('registers safely with missing or incompatible workflows service contracts', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext({
+      workflowsReviewStatus: { summaries: 'not-a-function', integrationStatus: 42 },
+      workflowsAutomationReceipt: { verify: () => undefined },
+      workflowsMergeGate: { authorize: 'not-a-function' },
+    })
+    expect(() => plugin.apply(ctx)).not.toThrow()
+    expect(tools.some((tool) => tool.name === 'backlog_monitor')).toBe(true)
+    expect(tools.some((tool) => tool.name === 'backlog_implementation')).toBe(true)
   })
 })

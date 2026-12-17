@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -107,7 +107,7 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect(started.command).toContain('workflows(action: "start"')
   })
 
-  it('uses the merge gate for a clean base update and requires fresh revalidation', async () => {
+  it('uses the merge gate for a clean base update and preserves the integration PASS', async () => {
     const calls: unknown[] = []
     let head = HEAD
     const current = await approvedH1({
@@ -127,11 +127,13 @@ describe('integration readiness, base updates, and final merge authorization', (
     })
     current.git.run = async (command, args) => {
       const stub = new Stub((cmd, argv) =>
-        cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
-          ? ok('https://github.com/owner/repo.git\n')
-          : cmd === 'git' && argv[0] === 'rev-parse'
-            ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
-            : ok(),
+        cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list'
+          ? worktreeListing(current.root)
+          : cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : cmd === 'git' && argv[0] === 'rev-parse'
+              ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
+              : ok(),
       )
       const result = await stub.run(command, args)
       current.git.calls.push(...stub.calls)
@@ -155,7 +157,7 @@ describe('integration readiness, base updates, and final merge authorization', (
       EXEC,
     )) as Record<string, unknown>
     expect(updated).toMatchObject({ ok: true, head: NEXT })
-    expect(updated.revalidate).toEqual({ change: 'auth', definition: 'integration-review' })
+    expect(updated.revalidate).toBeUndefined()
     expect(calls).toEqual([
       expect.objectContaining({
         workspace: current.root,
@@ -195,11 +197,13 @@ describe('integration readiness, base updates, and final merge authorization', (
     })
     current.git.run = async (command, args) => {
       const stub = new Stub((cmd, argv) =>
-        cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
-          ? ok('https://github.com/owner/repo.git\n')
-          : cmd === 'git' && argv[0] === 'rev-parse'
-            ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
-            : ok(),
+        cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list'
+          ? worktreeListing(current.root)
+          : cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : cmd === 'git' && argv[0] === 'rev-parse'
+              ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
+              : ok(),
       )
       const result = await stub.run(command, args)
       current.git.calls.push(...stub.calls)
@@ -286,6 +290,448 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect(events).toEqual(['authorize'])
     expect(current.gh.calls.filter((call) => call.args[1] === 'merge')).toHaveLength(1)
   })
+
+  it('refuses a merge when either remote head moves after authorization', async () => {
+    const baseBefore = 'd'.repeat(40)
+    const baseAfter = 'e'.repeat(40)
+    const events: string[] = []
+    let views = 0
+    const current = await approvedH1({
+      mergeGate: {
+        authorize: () => {
+          events.push('authorize')
+          return Promise.resolve({ ok: true as const })
+        },
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
+      },
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: { change: 'auth', pullRequest: 5, h1: HEAD, h2: HEAD, archivedAt: APPROVED_AT },
+    })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === 'refs/remotes/origin/main') {
+          return ok(`${baseBefore}\n`)
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') {
+          return ok(`${HEAD}\n`)
+        }
+        return argv[0] === 'push' ? ok() : ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const originalGhost = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        args[1] === 'view' &&
+        args.includes('headRefName,headRefOid,baseRefName,baseRefOid,state')
+      ) {
+        views += 1
+        return ok(
+          JSON.stringify({
+            headRefName: 'automation/impl/auth',
+            headRefOid: HEAD,
+            baseRefName: 'main',
+            baseRefOid: views === 1 ? baseBefore : baseAfter,
+            state: 'OPEN',
+          }),
+        )
+      }
+      return await originalGhost(command, args)
+    }
+    const result = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/moved|live pair/u)
+    expect(events).toEqual(['authorize'])
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+  })
+
+  it('refuses incompatible merge-gate contracts and non-boolean acknowledgements', async () => {
+    const incompatibleGate = await approvedH1({
+      mergeGate: {
+        authorize: () =>
+          Promise.resolve({ ok: 'false', reason: 'incompatible contract' } as unknown as {
+            readonly ok: true
+          }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
+      },
+    })
+    await writeMonitorRecord(incompatibleGate.root, 5, {
+      processedReviews: [5],
+      archive: { change: 'auth', pullRequest: 5, h1: HEAD, h2: HEAD, archivedAt: APPROVED_AT },
+    })
+    const mergeResult = (await incompatibleGate.tool.execute(
+      { action: 'merge', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(mergeResult.ok).toBe(false)
+    expect(mergeResult.reason).toContain('incompatible authorization response')
+    expect(
+      incompatibleGate.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge'),
+    ).toBe(false)
+
+    const missingMethod = buildMonitorTool({
+      resolveRoot: () => incompatibleGate.root,
+      gh: incompatibleGate.gh,
+      git: incompatibleGate.git,
+      token: () => Promise.resolve('app-token'),
+      api: incompatibleGate.api,
+      receipts: () => incompatibleGate.receipts,
+      reviews: () => incompatibleGate.reviews,
+      mergeGate: () =>
+        ({ authorize: () => Promise.resolve({ ok: true }) }) as unknown as MergeGateApi,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, incompatibleGate.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    expect(await missingMethod.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('unavailable or incompatible'),
+    })
+
+    const incompatibleUpdate = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: 'false', reason: 'incompatible' } as unknown as {
+            readonly ok: true
+            readonly head: string
+            readonly transition: 'updated'
+          }),
+      },
+    })
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: incompatibleUpdate.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const updateResult = (await incompatibleUpdate.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(updateResult.ok).toBe(false)
+    expect(updateResult.reason).toContain('incompatible base-update response')
+    expect(incompatibleUpdate.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('requires shared readiness for active H1 even with an earlier PASS', () => {
+    const active = (overrides: Partial<MonitorEntry> = {}) =>
+      plan({
+        pullRequest: { ...entry().pullRequest, headRefName: 'automation/impl/auth' },
+        monitor: { processedReviews: [5], failures: 0 },
+        approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+        integration: true,
+        integrationStatus: ready,
+        ...overrides,
+      })
+    expect(active()?.action).toBe('archive')
+    const blocked = active({ integrationStatus: notReady })
+    expect(blocked?.action).toBe('wait')
+    expect(blocked?.reasons.join(' ')).toContain('delivered no head')
+    expect(active({ integrationStatus: undefined })?.action).toBe('wait')
+    expect(
+      active({
+        integrationStatus: {
+          ...ready,
+          state: 'review-required',
+          conflictAt: { baseHead: NEXT, branchHead: HEAD },
+        },
+      })?.action,
+    ).toBe('review')
+  })
+
+  it('requires presentation, approval, and checks on a new head while preserving the PASS', () => {
+    const active = (overrides: Partial<MonitorEntry> = {}) =>
+      plan({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: NEXT,
+        },
+        monitor: { processedReviews: [5], failures: 0 },
+        approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+        integration: true,
+        integrationStatus: ready,
+        ...overrides,
+      })
+    expect(active({ checks: [] })?.action).toBe('wait')
+    expect(active()?.action).toBe('present')
+    expect(
+      active({
+        presentation: {
+          headSha: NEXT,
+          presentedAt: '2026-01-01T00:30:00.000Z',
+          commentId: 2,
+        },
+        reviews: [
+          ...entry().reviews,
+          {
+            id: 6,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: NEXT,
+            submittedAt: '2026-01-01T01:00:00.000Z',
+          },
+        ],
+        approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
+        monitor: { processedReviews: [5, 6], failures: 0 },
+      })?.action,
+    ).toBe('archive')
+    const successor = 'c'.repeat(40)
+    const archived = (overrides: Partial<MonitorEntry> = {}) =>
+      plan({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: successor,
+        },
+        presentation: {
+          headSha: successor,
+          presentedAt: '2026-01-01T00:30:00.000Z',
+          commentId: 2,
+        },
+        reviews: [
+          ...entry().reviews,
+          {
+            id: 6,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: successor,
+            submittedAt: '2026-01-01T01:00:00.000Z',
+          },
+        ],
+        approval: { reviewId: 6, commitSha: successor, approvedAt: APPROVED_AT },
+        monitor: {
+          processedReviews: [5, 6],
+          archive: {
+            change: 'auth',
+            pullRequest: 5,
+            h1: HEAD,
+            h2: NEXT,
+            branchHead: successor,
+            archivedAt: '2026-01-01T00:30:00.000Z',
+          },
+        },
+        integration: true,
+        integrationStatus: ready,
+        ...overrides,
+      })
+    expect(archived()?.action).toBe('merge')
+    expect(archived({ receipt: 'mismatch' })?.action).toBe('wait')
+    expect(
+      archived({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: 'f'.repeat(40),
+        },
+      })?.action,
+    ).toBe('unarchive')
+  })
+
+  it('ties a persisted conflict obligation to one escalation and preserves the branch head', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const conflictStatus = {
+      readiness: {
+        ready: false,
+        state: 'incomplete',
+        detail: 'the recorded merge conflict has no completed resolution',
+        remedy: 'resolve the conflict on the branch',
+      },
+      state: 'review-required' as const,
+      conflictAt: obligation,
+    }
+    const remoteHead = HEAD
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({
+            ok: false as const,
+            reason: 'the automatic merge conflicts with the base',
+            conflict: obligation,
+          }),
+      },
+    })
+    current.reviews.integrationStatus = () => Promise.resolve(ready)
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${remoteHead}\n`)
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const conflict = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; conflict?: boolean; obligation?: unknown }
+    expect(conflict).toMatchObject({ ok: false, conflict: true, obligation })
+    expect(current.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect(remoteHead).toBe(HEAD)
+
+    current.reviews.integrationStatus = () => Promise.resolve(conflictStatus)
+    const escalated = (await current.tool.execute(
+      { action: 'escalate', pullRequest: 5 },
+      EXEC,
+    )) as { escalated: boolean }
+    expect(escalated.escalated).toBe(true)
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    expect(
+      (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+        decisions: Array<{ action: string }>
+      },
+    ).toMatchObject({ decisions: [{ action: 'wait' }] })
+    const again = (await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
+      escalated: boolean
+    }
+    expect(again.escalated).toBe(false)
+    const restarted = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      mergeGate: () => ({
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
+      }),
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    expect(
+      (await restarted.execute({ action: 'scan' }, EXEC)) as {
+        decisions: Array<{ action: string }>
+      },
+    ).toMatchObject({ decisions: [{ action: 'wait' }] })
+    expect(await restarted.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: false,
+    })
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    expect(remoteHead).toBe(HEAD)
+  })
+
+  it('pushes a completed local resolution after a no-op base update and keeps the obligation', async () => {
+    const resolution = 'c'.repeat(40)
+    const conflictStatus = {
+      readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+      state: 'review-required' as const,
+      conflictAt: { baseHead: NEXT, branchHead: HEAD },
+    }
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: resolution, transition: 'no-op' as const }),
+      },
+    })
+    current.reviews.integrationStatus = () => Promise.resolve(conflictStatus)
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${resolution}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const result = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string; unchanged?: boolean; revalidate?: unknown }
+    expect(result).toMatchObject({
+      ok: true,
+      head: resolution,
+      revalidate: { change: 'auth', definition: 'integration-review' },
+    })
+    expect(result.unchanged).not.toBe(true)
+    const push = current.git.calls.find((call) => call.args[0] === 'push')
+    expect(push).toBeDefined()
+    expect(push?.args.join(' ')).not.toContain('--force')
+  })
 })
 
 async function tempRoot(): Promise<string> {
@@ -298,6 +744,10 @@ async function tempRoot(): Promise<string> {
 
 function ok(stdout = ''): CommandResult {
   return { exitCode: 0, stdout, stderr: '' }
+}
+
+function worktreeListing(root: string, branch = 'automation/impl/auth'): CommandResult {
+  return ok(`worktree ${root}\nbranch refs/heads/${branch}\n\n`)
 }
 
 const ARCHIVE_SUCCESSOR_FILES: Readonly<Record<string, string>> = {
@@ -581,7 +1031,14 @@ describe('monitor review filter', () => {
 })
 
 describe('monitor context and successor rules', () => {
-  it('merges the verified archive successor on the standing H1 approval without asking for H2 approval', () => {
+  it('requires a separate owner approval on the presented archive head', () => {
+    const archive = {
+      change: 'auth',
+      pullRequest: 5,
+      h1: HEAD,
+      h2: NEXT,
+      archivedAt: new Date(NOW).toISOString(),
+    }
     const entryWith = (overrides: Partial<MonitorEntry> = {}): MonitorEntry =>
       entry({
         pullRequest: {
@@ -602,35 +1059,62 @@ describe('monitor context and successor rules', () => {
         approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
         monitor: {
           processedReviews: [5],
-          archive: {
-            change: 'auth',
-            pullRequest: 5,
-            h1: HEAD,
-            h2: NEXT,
-            archivedAt: new Date(NOW).toISOString(),
-          },
+          archive,
         },
         receipt: 'match',
         integration: true,
         ...overrides,
       })
-    const merged = planMonitor({
+    const awaitingPresentation = planMonitor({
       entries: [entryWith()],
       identity: IDENTITY,
       repository: REPOSITORY,
       now: NOW,
     })[0]
-    expect(merged?.action).toBe('merge')
-    expect(merged?.reasons.join(' ')).toMatch(/no H2 approval/u)
-    // Revoking the H1 approval cancels the archive merge; no H2 approval is requested.
-    const revoked = planMonitor({
-      entries: [entryWith({ reviews: [] })],
+    expect(awaitingPresentation?.action).toBe('present')
+    const awaitingApproval = planMonitor({
+      entries: [
+        entryWith({
+          presentation: {
+            headSha: NEXT,
+            presentedAt: '2026-01-01T00:30:00.000Z',
+            commentId: 2,
+          },
+        }),
+      ],
       identity: IDENTITY,
       repository: REPOSITORY,
       now: NOW,
     })[0]
-    expect(revoked?.action).toBe('wait')
-    expect(revoked?.reasons.join(' ')).toMatch(/H1 approval is dismissed|no H2 approval/u)
+    expect(awaitingApproval?.action).toBe('wait')
+    expect(awaitingApproval?.reasons.join(' ')).toMatch(/owner APPROVED review/u)
+    const merged = planMonitor({
+      entries: [
+        entryWith({
+          presentation: {
+            headSha: NEXT,
+            presentedAt: '2026-01-01T00:30:00.000Z',
+            commentId: 2,
+          },
+          reviews: [
+            ...entry().reviews,
+            {
+              id: 6,
+              login: 'owner',
+              state: 'APPROVED',
+              commitId: NEXT,
+              submittedAt: '2026-01-01T01:00:00.000Z',
+            },
+          ],
+          approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
+        }),
+      ],
+      identity: IDENTITY,
+      repository: REPOSITORY,
+      now: NOW,
+    })[0]
+    expect(merged?.action).toBe('merge')
+    expect(merged?.reasons.join(' ')).toMatch(/separately approved/u)
   })
 
   it('routes two owner comments with equal timestamps by event identity', () => {
@@ -919,6 +1403,9 @@ describe('monitor context and successor rules', () => {
       now: () => NOW,
     })
     const slowGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return worktreeListing(current.root)
+      }
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
@@ -1070,9 +1557,11 @@ describe('monitor context and successor rules', () => {
         git: new Stub((command, args) =>
           command !== 'git'
             ? ok()
-            : args[0] === 'rev-list'
-              ? ok(`${parents}\n`)
-              : (archiveSuccessorGitResult(args) ?? ok()),
+            : args[0] === 'worktree' && args[1] === 'list'
+              ? worktreeListing(legacy.root)
+              : args[0] === 'rev-list'
+                ? ok(`${parents}\n`)
+                : (archiveSuccessorGitResult(args) ?? ok()),
         ),
         token: () => Promise.resolve('app-token'),
         api: legacy.api,
@@ -1089,11 +1578,11 @@ describe('monitor context and successor rules', () => {
       decisions: Array<{ action: string }>
     }
     expect(converted.legacyConversions).toEqual([
-      { pullRequest: 5, from: NEXT, to: HEAD, reviewId: 5 },
+      { pullRequest: 5, verified: true, h1: HEAD, h2: NEXT, h1ReviewId: 5, h2ReviewId: 6 },
     ])
     expect(converted.decisions[0]?.action).toBe('merge')
-    expect(await readPresentation(legacy.root, 5)).toMatchObject({ headSha: HEAD, commentId: 123 })
-    expect(await readApproval(legacy.root, 5)).toMatchObject({ reviewId: 5, commitSha: HEAD })
+    expect(await readPresentation(legacy.root, 5)).toMatchObject({ headSha: NEXT, commentId: 1 })
+    expect(await readApproval(legacy.root, 5)).toMatchObject({ reviewId: 6, commitSha: NEXT })
 
     const invalid = await harness({ headRefOid: NEXT, reviews })
     await writePresentation(invalid.root, 5, {
@@ -1120,9 +1609,11 @@ describe('monitor context and successor rules', () => {
       resolveRoot: () => invalid.root,
       gh: invalid.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'rev-list'
-          ? ok(`${NEXT} ${HEAD} ${'c'.repeat(40)}\n`)
-          : ok(),
+        command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+          ? worktreeListing(invalid.root)
+          : command === 'git' && args[0] === 'rev-list'
+            ? ok(`${NEXT} ${HEAD} ${'c'.repeat(40)}\n`)
+            : ok(),
       ),
       token: () => Promise.resolve('app-token'),
       api: invalid.api,
@@ -1139,8 +1630,14 @@ describe('monitor context and successor rules', () => {
       decisions: Array<{ action: string }>
     }
     expect(refused.legacyConversions).toEqual([])
-    expect(refused.decisions[0]?.action).toBe('wait')
+    expect(refused.decisions[0]?.action).toBe('merge')
     expect(await readApproval(invalid.root, 5)).toMatchObject({ commitSha: NEXT, reviewId: 6 })
+    const denied = (await invalidTool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(denied.ok).toBe(false)
+    expect(denied.reason).toContain('exact archive-only successor')
   })
 
   it('renews the installation token immediately before each mutating API write', async () => {
@@ -1427,24 +1924,49 @@ describe('monitor reconciliation and protection', () => {
   })
 
   it('refuses to merge an archive head whose git ancestry is not exactly H1 to H2', async () => {
-    const current = await harness({ headRefOid: NEXT, body: 'Refs #7\n' })
-    await writePresentation(current.root, 5, {
-      headSha: HEAD,
-      presentedAt: PRESENTED_AT,
-      commentId: 1,
+    const current = await harness({
+      headRefOid: NEXT,
+      body: 'Refs #7\n',
+      reviews: [
+        {
+          id: 5,
+          user: { login: 'owner' },
+          state: 'APPROVED',
+          commit_id: HEAD,
+          submitted_at: APPROVED_AT,
+        },
+        {
+          id: 6,
+          user: { login: 'owner' },
+          state: 'APPROVED',
+          commit_id: NEXT,
+          submitted_at: '2026-01-01T00:45:00.000Z',
+        },
+      ],
     })
-    await writeApproval(current.root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
+    await writePresentation(current.root, 5, {
+      headSha: NEXT,
+      presentedAt: '2026-01-01T00:15:00.000Z',
+      commentId: 2,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 6,
+      commitSha: NEXT,
+      approvedAt: '2026-01-01T00:45:00.000Z',
+    })
     await writeMonitorRecord(current.root, 5, {
-      processedReviews: [5],
+      processedReviews: [6],
       archive: { change: 'auth', pullRequest: 5, h1: HEAD, h2: NEXT, archivedAt: APPROVED_AT },
     })
     const tool = buildMonitorTool({
       resolveRoot: () => current.root,
       gh: current.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'rev-list'
-          ? ok(`${NEXT} ${HEAD} ${'e'.repeat(40)}\n`)
-          : ok(),
+        command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+          ? worktreeListing(current.root)
+          : command === 'git' && args[0] === 'rev-list'
+            ? ok(`${NEXT} ${HEAD} ${'e'.repeat(40)}\n`)
+            : ok(),
       ),
       token: () => Promise.resolve('app-token'),
       api: current.api,
@@ -1621,9 +2143,11 @@ describe('monitor reconciliation and protection', () => {
       resolveRoot: () => pending.root,
       gh: pending.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'cat-file'
-          ? { exitCode: 1, stdout: '', stderr: 'missing' }
-          : ok(),
+        command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+          ? worktreeListing(pending.root)
+          : command === 'git' && args[0] === 'cat-file'
+            ? { exitCode: 1, stdout: '', stderr: 'missing' }
+            : ok(),
       ),
       token: () => Promise.resolve('app-token'),
       api: pending.api,
@@ -1676,23 +2200,25 @@ describe('monitor decisions', () => {
   })
 
   it('waits for the archive commit approval and the receipt before archiving', () => {
+    const readyStatus = {
+      readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+      state: 'ready' as const,
+    }
     const implementation = (overrides: Partial<MonitorEntry> = {}) =>
       plan({
         pullRequest: { ...entry().pullRequest, headRefName: 'automation/impl/auth' },
         monitor: { processedReviews: [5], failures: 0 },
         approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
         integration: true,
+        integrationStatus: readyStatus,
         ...overrides,
       })
     expect(implementation()?.action).toBe('archive')
-    const readyStatus = {
-      readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
-      state: 'ready' as const,
-    }
     expect(implementation({ integration: false, integrationStatus: readyStatus })?.action).toBe(
       'review',
     )
-    expect(implementation({ integration: false })?.action).toBe('wait')
+    expect(implementation({ integration: false })?.action).toBe('review')
+    expect(implementation({ integration: true, integrationStatus: undefined })?.action).toBe('wait')
     expect(implementation({ receipt: 'mismatch' })?.action).toBe('wait')
     expect(implementation({ receipt: 'mismatch', monitor: undefined })?.action).toBe('approve')
     const awaitingH2 = plan({
@@ -1743,7 +2269,16 @@ describe('monitor decisions', () => {
       })?.action,
     ).toBe('review')
     expect(plan({ ...approved, integration: false })?.action).toBe('wait')
-    expect(plan({ ...approved, integration: true })?.action).toBe('archive')
+    expect(
+      plan({
+        ...approved,
+        integration: true,
+        integrationStatus: {
+          readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+          state: 'ready',
+        },
+      })?.action,
+    ).toBe('archive')
   })
 
   it('does not update for a remark that the approval or the archive already processed', () => {
@@ -2105,6 +2640,9 @@ async function harness(
     return ok()
   })
   const git = new Stub((command, args) => {
+    if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+      return worktreeListing(root)
+    }
     if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
       return ok('https://github.com/owner/repo.git\n')
     }
@@ -2422,7 +2960,7 @@ describe('monitor write actions', () => {
     expect(call?.args).toContain('--merge')
   })
 
-  it('never requests a second approval for the archive-only successor', async () => {
+  it('records the separate approval on the presented archive head without re-signing the plan', async () => {
     const { root, receipts, tool } = await harness()
     await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
     await writeMonitorRecord(root, 5, {
@@ -2438,9 +2976,9 @@ describe('monitor write actions', () => {
       ok: boolean
       reviewId: number
     }
-    expect(approved).toMatchObject({ ok: false })
+    expect(approved).toMatchObject({ ok: true, reviewId: 5 })
     expect(receipts.issued).toHaveLength(0)
-    expect(await readApproval(root, 5)).toBeUndefined()
+    expect(await readApproval(root, 5)).toMatchObject({ reviewId: 5, commitSha: HEAD })
   })
 
   it('updates a conflicting branch with a base merge and never a force-push', async () => {
@@ -2451,13 +2989,15 @@ describe('monitor write actions', () => {
       commentId: 1,
     })
     const gitResponses = (command: string, args: readonly string[]) =>
-      command === 'git' && args[0] === 'merge'
-        ? { exitCode: 1, stdout: '', stderr: 'conflict' }
-        : command === 'git' && args[0] === 'rev-parse'
-          ? ok(args[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${HEAD}\n`)
-          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
-            ? ok('https://github.com/owner/repo.git\n')
-            : ok()
+      command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+        ? worktreeListing(conflictHarness.root)
+        : command === 'git' && args[0] === 'merge'
+          ? { exitCode: 1, stdout: '', stderr: 'conflict' }
+          : command === 'git' && args[0] === 'rev-parse'
+            ? ok(args[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${HEAD}\n`)
+            : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+              ? ok('https://github.com/owner/repo.git\n')
+              : ok()
     const conflictGit = new Stub(gitResponses)
     const conflictTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
@@ -2519,13 +3059,15 @@ describe('monitor write actions', () => {
     })
     let updatedHead = HEAD
     const updatedGit = new Stub((command, args) =>
-      command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref'
-        ? ok('automation/impl/auth\n')
-        : command === 'git' && args[0] === 'rev-parse'
-          ? ok(`${updatedHead}\n`)
-          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
-            ? ok('https://github.com/owner/repo.git\n')
-            : ok(),
+      command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+        ? worktreeListing(conflictHarness.root)
+        : command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref'
+          ? ok('automation/impl/auth\n')
+          : command === 'git' && args[0] === 'rev-parse'
+            ? ok(`${updatedHead}\n`)
+            : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+              ? ok('https://github.com/owner/repo.git\n')
+              : ok(),
     )
     const updatedTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
@@ -2766,8 +3308,11 @@ describe('monitor write actions', () => {
     const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
     const specBefore = '# Auth Specification\n\n## Purpose\nAuth.\n\n## Requirements\n'
     const specAfter = `${specBefore}\n### Requirement: Auth\n\nThe system SHALL authenticate.\n`
+    let specPath = ''
+    let worktreeRoot = ''
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') return worktreeListing(worktreeRoot)
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('automation/impl/auth\n')
       if (args[0] === 'rev-parse') return ok(`${head}\n`)
       if (args[0] === 'remote' && args[1] === 'get-url') {
@@ -2824,6 +3369,7 @@ describe('monitor write actions', () => {
       }
       if (args[0] === 'apply') {
         applied.push(readFileSync(args[args.length - 1] ?? '', 'utf8'))
+        writeFileSync(specPath, specBefore, 'utf8')
         return ok()
       }
       if (args[0] === 'merge') {
@@ -2858,6 +3404,8 @@ describe('monitor write actions', () => {
       reviews,
       mergeableHolder,
     })
+    specPath = join(current.root, 'openspec', 'specs', 'auth', 'spec.md')
+    worktreeRoot = current.root
     await writePresentation(current.root, 5, {
       headSha: H2,
       presentedAt: '2026-01-01T00:15:00.000Z',
@@ -2920,8 +3468,9 @@ describe('monitor write actions', () => {
     expect(archived?.h2).toBe(H2)
     expect(archived?.branchHead).toBe(H3)
 
-    // A base merge after the archive commit invalidates the archive-only
-    // relationship: H3 is never approved or merged under the old archive.
+    // A clean base merge after the archive commit records the verified
+    // successor beside the immutable H2; its new head still needs its own
+    // presentation and approval.
     headHolder.value = H3
     mergeableHolder.value = 'MERGEABLE'
     nowHolder.value = Date.parse('2026-01-01T13:00:00.000Z')
@@ -2940,7 +3489,7 @@ describe('monitor write actions', () => {
     const afterBaseMerge = (await tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
-    expect(afterBaseMerge.decisions[0]?.action).toBe('unarchive')
+    expect(afterBaseMerge.decisions[0]?.action).toBe('present')
 
     // A later remark cancels the merge and restores the change; the reverse
     // patch names only the archive commit's own `auth` spec change.
@@ -2961,7 +3510,7 @@ describe('monitor write actions', () => {
       'utf8',
     )
     await mkdir(join(current.root, 'openspec', 'specs', 'auth'), { recursive: true })
-    await writeFile(join(current.root, 'openspec', 'specs', 'auth', 'spec.md'), specBefore, 'utf8')
+    await writeFile(join(current.root, 'openspec', 'specs', 'auth', 'spec.md'), specAfter, 'utf8')
     const restored = (await tool.execute(
       { action: 'unarchive', pullRequest: 5, runId: 'run-1' },
       EXEC,
@@ -3012,6 +3561,10 @@ describe('monitor write actions', () => {
       monitor: { failures: 0 },
       approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
       integration: true,
+      integrationStatus: {
+        readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+        state: 'ready' as const,
+      },
     }
     // Plan B is approved but the receipt still signs plan A: the archive waits.
     expect(plan({ ...implementation, receipt: 'mismatch' })?.action).toBe('approve')
@@ -3333,7 +3886,7 @@ describe('monitor write actions', () => {
       'utf8',
     )
     await mkdir(join(root, 'openspec', 'specs', 'auth'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'specs', 'auth', 'spec.md'), ARCHIVE_SPEC_BEFORE, 'utf8')
+    await writeFile(join(root, 'openspec', 'specs', 'auth', 'spec.md'), ARCHIVE_SPEC_AFTER, 'utf8')
     const { acquireCheckoutLock } = await import('../src/host/state.ts')
     const lockGit = new Stub((command, args) =>
       command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
@@ -3350,6 +3903,7 @@ describe('monitor write actions', () => {
     let restoreHead = NEXT
     const restoreGit = new Stub((command, args) => {
       if (command !== 'git') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') return worktreeListing(root)
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -3362,6 +3916,14 @@ describe('monitor write actions', () => {
         return ok()
       }
       if (args[0] === 'push' || args[0] === 'mv') return ok()
+      if (args[0] === 'apply') {
+        writeFileSync(
+          join(root, 'openspec', 'specs', 'auth', 'spec.md'),
+          ARCHIVE_SPEC_BEFORE,
+          'utf8',
+        )
+        return ok()
+      }
       if (args[0] === 'ls-remote') {
         return ok(`${restoreHead}\trefs/heads/automation/impl/auth\n`)
       }
@@ -3990,6 +4552,9 @@ describe('monitor P0 regressions', () => {
     })
     let currentHead = HEAD
     const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
+        return worktreeListing(root)
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -4076,7 +4641,11 @@ describe('monitor P0 regressions', () => {
       resolveRoot: () => current.root,
       gh: current.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'rev-list' ? ok(`${NEXT} ${HEAD}\n`) : ok(),
+        command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+          ? worktreeListing(current.root)
+          : command === 'git' && args[0] === 'rev-list'
+            ? ok(`${NEXT} ${HEAD}\n`)
+            : ok(),
       ),
       token: () => Promise.resolve('app-token'),
       api: current.api,
@@ -4093,9 +4662,15 @@ describe('monitor P0 regressions', () => {
       decisions: Array<{ action: string }>
     }
     expect(scanned.legacyConversions).toEqual([])
-    expect(scanned.decisions[0]?.action).not.toBe('merge')
+    expect(scanned.decisions[0]?.action).toBe('merge')
     expect(await readApproval(current.root, 5)).toMatchObject({ commitSha: NEXT, reviewId: 6 })
     expect(await readPresentation(current.root, 5)).toMatchObject({ headSha: NEXT })
+    const refused = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/archive/u)
   })
 
   it('reconciles owner stage requests against full label history and current labels', async () => {
@@ -4405,7 +4980,7 @@ describe('monitor P0 regressions', () => {
     await scenario(NEXT, 'Refs #99\n')
   })
 
-  it('refuses a merge when the H1 approval is dismissed while the base is fetched', async () => {
+  it('refuses a merge when the archive-head approval is dismissed while the base is fetched', async () => {
     const reviews: Array<Record<string, unknown>> = [
       {
         id: 5,
@@ -4414,6 +4989,13 @@ describe('monitor P0 regressions', () => {
         commit_id: HEAD,
         submitted_at: APPROVED_AT,
       },
+      {
+        id: 6,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: NEXT,
+        submitted_at: '2026-01-01T00:45:00.000Z',
+      },
     ]
     const current = await harness({
       headRefOid: NEXT,
@@ -4421,17 +5003,17 @@ describe('monitor P0 regressions', () => {
       body: 'Refs #7\n',
     })
     await writePresentation(current.root, 5, {
-      headSha: HEAD,
-      presentedAt: PRESENTED_AT,
-      commentId: 1,
+      headSha: NEXT,
+      presentedAt: '2026-01-01T00:15:00.000Z',
+      commentId: 2,
     })
     await writeApproval(current.root, 5, {
-      reviewId: 5,
-      commitSha: HEAD,
-      approvedAt: APPROVED_AT,
+      reviewId: 6,
+      commitSha: NEXT,
+      approvedAt: '2026-01-01T00:45:00.000Z',
     })
     await writeMonitorRecord(current.root, 5, {
-      processedReviews: [5],
+      processedReviews: [6],
       archive: {
         change: 'auth',
         pullRequest: 5,
@@ -4442,9 +5024,10 @@ describe('monitor P0 regressions', () => {
     })
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') return worktreeListing(current.root)
       if (args[0] === 'fetch') {
-        const first = reviews[0]
-        if (first !== undefined) first.state = 'DISMISSED'
+        const archiveHead = reviews.find((review) => review['commit_id'] === NEXT)
+        if (archiveHead !== undefined) archiveHead.state = 'DISMISSED'
         return ok()
       }
       const archive = archiveSuccessorGitResult(args)
@@ -4553,7 +5136,7 @@ describe('monitor P0 regressions', () => {
     expect(merged.ok).toBe(true)
   })
 
-  it('converts an old H2 wait without a stored H2 approval from proven H1 evidence', async () => {
+  it('does not merge an old H2 wait without the archive-head approval from proven H1 evidence', async () => {
     const current = await harness({
       headRefOid: NEXT,
       reviews: [
@@ -4592,7 +5175,11 @@ describe('monitor P0 regressions', () => {
       resolveRoot: () => current.root,
       gh: current.gh,
       git: new Stub((command, args) =>
-        command === 'git' ? (archiveSuccessorGitResult(args) ?? ok('')) : ok(''),
+        command === 'git' && args[0] === 'worktree' && args[1] === 'list'
+          ? worktreeListing(current.root)
+          : command === 'git'
+            ? (archiveSuccessorGitResult(args) ?? ok(''))
+            : ok(''),
       ),
       token: () => Promise.resolve('app-token'),
       api: current.api,
@@ -4608,19 +5195,13 @@ describe('monitor P0 regressions', () => {
       legacyConversions: Array<Record<string, unknown>>
       decisions: Array<{ action: string }>
     }
-    expect(scanned.legacyConversions).toEqual([
-      { pullRequest: 5, from: NEXT, to: HEAD, reviewId: 5 },
-    ])
+    expect(scanned.legacyConversions).toEqual([])
     expect(await readPresentation(current.root, 5)).toMatchObject({
-      headSha: HEAD,
-      commentId: 123,
+      headSha: NEXT,
+      commentId: 999,
     })
-    expect(await readApproval(current.root, 5)).toMatchObject({
-      reviewId: 5,
-      commitSha: HEAD,
-      reviewerLogin: 'owner',
-    })
-    expect(scanned.decisions[0]?.action).toBe('merge')
+    expect(await readApproval(current.root, 5)).toBeUndefined()
+    expect(scanned.decisions[0]?.action).toBe('wait')
   })
 
   it('resumes only the failed label transition on the next scan after a confirmed proposal merge', async () => {

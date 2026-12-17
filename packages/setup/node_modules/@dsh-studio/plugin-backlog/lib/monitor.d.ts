@@ -50,6 +50,8 @@ export interface MonitorEntry {
         readonly headRefName: string;
         readonly headRefOid: string;
         readonly baseRefName: string;
+        /** The live target commit when the pull-request read reported it. */
+        readonly baseRefOid?: string;
         /** The account that authored the pull request: only the app's own is automation. */
         readonly author: string;
         /** The owner of the head repository: a fork is not the target repository. */

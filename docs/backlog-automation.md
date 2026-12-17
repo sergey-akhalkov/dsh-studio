@@ -442,14 +442,20 @@ head invalidates the approval.
 - **Proposal approval**: the monitor verifies the current whole-spec `PASS` computed from the approved
   review's commit tree and the green checks, signs the adoption receipt for that `PASS` digest, and
   merges with the app's token.
-- **Implementation approval (single approval)**: the owner's APPROVED review on the implementation
-  head H1 authorizes archiving H1 and merging its verified archive-only successor H2 while the H1
-  approval remains valid. The job starts the integration review, compares the receipt digest with the
-  current `PASS` immediately before the archive command, runs the standard `openspec archive`
-  through the shell gate, creates H2 as the sole child of H1, waits for green checks on H2, and
-  merges against H2 without asking for a second approval. Revoking or superseding H1 before
-  publication or merge cancels the transition; repository protection that would dismiss H1 is
-  reported, never bypassed. Issue closure stays with release closeout.
+- **Implementation approval (H1 archive)**: the owner's APPROVED review on the implementation head H1
+  authorizes archiving H1 only. The job starts the integration review, compares the receipt digest
+  with the current `PASS` immediately before the archive command, runs the standard
+  `openspec archive` through the shell gate, and creates H2 as the sole child of H1. Revoking or
+  superseding H1 before archive publication cancels the archive; repository protection is reported,
+  never bypassed. Issue closure stays with release closeout.
+- **Archive-head approval (H2 or its verified clean successor)**: after H2 is pushed, the monitor
+  presents the current archive head and obtains the owner's separate standard GitHub APPROVED
+  review on that presented commit. The H1 receipt must still verify and the exact archive-only
+  transition must remain proven, but the H1 approval never authorizes merging H2 or a successor.
+  A verified clean base update records its successor beside the immutable H2 and needs its own
+  presentation, approval, and green checks; a dirty or implementation-changing update restores the
+  active change instead. After green checks on the approved archive head, the monitor reads the
+  live source and base heads and calls `workflowsMergeGate.authorize` immediately before merging.
 - A receipt for another plan, a stale `PASS`, or a red check refuses the archive or the merge; a
   remark after the archive restores the change and requires a new approval. A conflict is resolved by
   merging the base into the branch with a normal push; the automation never force-pushes.
@@ -518,7 +524,8 @@ installed app). The integrated acceptance criteria and recorded results in
 rounds; its remaining items stay open until repeated on one pinned integrated revision. Activation
 also requires the GitHub App installed with the documented permissions and private-key profile
 secret, the machine-local registry configured, the nine labels verified, and repository protection
-permitting the approved H1 to remain effective for the verified archive-only H2. Bootstrap from a
+permitting the owner's separate archive-head approval alongside the verified archive-only
+transition. Bootstrap from a
 normal session in the main checkout on the designated scheduling machine is the explicit start; it
 provisions or reuses the clean automation checkout and creates one task per enabled registry job
 plus one monitor.
@@ -526,8 +533,9 @@ plus one monitor.
 Existing registry values, job ids, owned schedules, discovery caps, checkout, completed tasks,
 review evidence, and receipts are preserved. Before resuming, reconcile owned schedules, issue
 bindings, app-authored pull requests, claims, pending publications, and archive transitions; a
-legacy H2 approval wait resumes only after verifying the original live H1 approval and exact
-archive-only successor. For rollback disable the backlog row and its owned registry and issue tasks;
+legacy H2 approval wait resumes only after verifying the original live H1 approval, exact
+archive-only successor, and approval on the current archived head; a legacy record with only H1
+approval still obtains the archive-head approval. For rollback disable the backlog row and its owned registry and issue tasks;
 the automation checkout, GitHub resources, issue bindings, review evidence, and private progress
 remain available for recovery, and in-progress archives are reconciled against their recorded
 approval protocol before an older version resumes.

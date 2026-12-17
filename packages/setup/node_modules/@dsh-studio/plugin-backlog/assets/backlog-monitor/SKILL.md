@@ -3,7 +3,8 @@ name: backlog-monitor
 description: >
   Backlog monitor job: process every open automation pull request and owner issue label events. Use
   for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal
-  merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark
+  merge, the H1 archive approval and separate archive-head approval flow, the archive and unarchive
+  path, event-identity remark
   replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or
   repeated failure.
 ---
@@ -73,11 +74,9 @@ run each planned action once.
 
 ## Implementation path
 
-1. H1: the owner's `APPROVED` review on the presented implementation head is the one approval; it
-   authorizes the archive and the verified archive-only H2 merge while it remains valid. When the
-   receipt does not match the current
-   whole-spec `PASS`, the monitor re-presents the plan B head; the owner approves it, `approve` signs
-   the B receipt, and the archive resumes.
+1. H1: the owner's `APPROVED` review on the presented implementation head H1 authorizes archiving H1
+   only. When the receipt does not match the current whole-spec `PASS`, the monitor re-presents the
+   plan B head; the owner approves it, `approve` signs the B receipt, and the archive resumes.
 2. After H1 is recorded, the monitor consults the shared workflows readiness and merge state. It
    returns the explicit `workflows` start for `integration-review` only when the change is eligible
    (all tasks checked with committed approvals, task reviews settled, whole-spec PASS current,
@@ -95,11 +94,13 @@ run each planned action once.
 3. `commit-archive` reads the same H1 binding again immediately before the commit — including a live
    `APPROVED` owner review on H1 — and pushes the archive commit as H2 — one commit on the same branch.
    A branch that moved, a dismissed review, or a replaced receipt refuses the commit and pushes
-   nothing. The monitor retains the H1 presentation and approval, waits for every required check on
-   the verified archive-only H2 to pass, and merges against the expected H2 without asking for a
-   second approval. If the H1 approval is revoked or superseded before merge, the merge is cancelled.
+   nothing. The monitor then presents H2 (or a clean verified base successor recorded beside the
+   immutable H2), obtains the owner's separate `APPROVED` review on that current archive head, and
+   waits for every required check on it to pass. It re-verifies the H1 adoption receipt and exact
+   archive-only transition, then authorizes and merges that approved head; the standing H1 approval
+   never substitutes for the archive-head approval. A new head invalidates the previous approval.
    After a confirmed merge it confirms the target plan and adds/removes the owner stage labels on
-   every covered issue. Repository protection that would dismiss H1 is reported, never bypassed.
+   every covered issue. Repository protection is reported, never bypassed.
 4. A remark after the archive commit but before the merge, or a post-archive conflict or implementation
    edit that requires renewed review, makes `action: "unarchive"` restore the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
@@ -123,8 +124,10 @@ run each planned action once.
   nothing and re-runs nothing.
 - A conflicting branch takes the same service update. The service persists `review-required` with
   the attempted heads before aborting; the branch head is preserved, nothing is pushed, and the
-  obligation survives restart and clean retries. Escalate instead of forcing anything; after a
-  resolved branch update, resume the ordinary push flow and require a fresh integration `PASS`
+  obligation survives restart and clean retries. The persisted obligation drives the one owner
+  escalation when the conflict remains unresolved, then waits without re-running the update loop.
+  After a completed local resolution, resume the ordinary update and push flow without force-pushing
+  and require a fresh integration `PASS`
   covering the recorded resolution even when the content digest is unchanged. An archived branch that
   gains a clean verified successor records it beside the immutable archive commit and needs its own
   approval; a later unarchive reverses only the archive commit's spec sync, never the base merge's

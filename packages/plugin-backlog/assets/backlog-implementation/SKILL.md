@@ -4,8 +4,9 @@ description: >
   Backlog implementation job: select the merged changes whose receipt matches the current whole-spec
   PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane,
   start the task reviews explicitly, open one app-authored implementation pull request per change,
-  run the owner H1 approval, the shell archive and the single-approval archive-only H2 merge on
-  green, and open or update the batched release pull request. Also supports direct `openspec-apply`
+  run the owner H1 approval, the shell archive, obtain the separate archive-head approval on H2 or
+  its verified clean successor, and open or update the batched release pull request. Also supports
+  direct `openspec-apply`
   entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review
   verdict and never force-pushes.
 ---
@@ -60,8 +61,10 @@ stop and name the `dsh-studio-workflows` row as the remedy.
    section's tasks, then start the due task review with `workflows` `action: "start"`, `definitionId`
    as returned (`task-review`), and `change` plus `section`. Never enable review autostart and never
    write a verdict. Dispatch records the dispatched lane identities in the shared workflows lane
-   handoff; keep the dedicated implementation/change worktree separate from the automation root,
-   which keeps claims, receipts, presentations, owner approvals, and monitor records.
+   handoff; dispatch creates or selects the dedicated implementation worktree for
+   `automation/impl/<name>` before handing out lane assignments, and every assembled-branch check and
+   publication uses it. The automation root keeps the lock, claims, receipts, presentations, owner
+   approvals, and monitor records.
 6. `action: "status"` reads the current `task-review` verdict of each started lane from that lane's own
    worktree and maps it to the lane wait. Only a current `PASS` over a fully checked section completes
    a lane; a section whose assigned task is still unchecked reports pending even when an earlier PASS
@@ -82,9 +85,11 @@ stop and name the `dsh-studio-workflows` row as the remedy.
 
 ## Archive path
 
-The owner's `APPROVED` review on the implementation head H1 is the one approval: it authorizes
-archiving H1 and merging its verified archive-only successor H2 while the H1 approval remains in
-force. No second approval of H2 is required or requested.
+The owner's `APPROVED` review on the implementation head H1 authorizes archiving H1 only. After the
+archive commit H2 is pushed, the monitor presents the current archive head (H2 or a verified clean
+base successor recorded beside immutable H2) and obtains the owner's separate `APPROVED` review on
+that presented commit; the H1 adoption receipt and exact archive-only transition must still verify,
+but H1 approval never authorizes merging the archive head.
 
 1. The monitor presents the implementation head. Once the owner approves it, the monitor checks
    shared readiness (tasks, committed approvals, settled task reviews, current whole-spec PASS,
@@ -101,10 +106,10 @@ force. No second approval of H2 is required or requested.
    the live `APPROVED` owner review on H1 — verifies the change moved under
    `openspec/changes/archive/`, commits the archive and the synced specs as one commit, and pushes it
    as H2. A moved branch, a dismissed review, or a replaced receipt refuses the commit and pushes
-   nothing. The monitor retains the H1 approval, waits for green checks on the verified archive-only
-   H2, and merges on that standing approval; it never requests H2 approval. Only after the merge does
-   it add and confirm `openspec-apply-done` on every covered issue and remove the consumed apply
-   labels.
+   nothing. The monitor presents the current archive head, waits for the owner's own approval and
+   green checks on that head, re-verifies the H1 receipt and archive transition, and merges only
+   after `workflowsMergeGate.authorize` for the live pair. Only after the merge does it add and
+   confirm `openspec-apply-done` on every covered issue and remove the consumed apply labels.
 
 A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
 the change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
