@@ -125,6 +125,11 @@ export interface StoredPositions {
     readonly processed: Record<string, number>;
     /** The plan the positions were last bound to, when a publication stamped them. */
     readonly plan?: string;
+    /** The last verified plan and the positions that belonged to it. */
+    readonly accepted?: {
+        readonly plan: string;
+        readonly processed: Record<string, number>;
+    };
     /** A repeat collection lost events not covered by a saved plan. */
     readonly incomplete?: boolean;
 }
@@ -134,6 +139,15 @@ export type PositionsReader = (file: string) => string;
 export declare function lockFile(root: string): string;
 /** Absolute default plan path under one checkout. */
 export declare function defaultPlanFile(root: string): string;
+/** Host-staged submissions that have not yet passed publisher validation. */
+export declare function pendingPlanFile(root: string): string;
+/**
+ * Persist a Host submission before the token mint or publisher checks can
+ * fail. Accepted plans stay in plan.json; pending submissions never replace
+ * them. A snapshot of the current window's positions keeps a later evidence
+ * collection from losing the positions the pending plan observed.
+ */
+export declare function rememberPendingSubmission(root: string, planText: string, now?: number): boolean;
 /** Legacy stash path from older builds; current publications never write it. */
 export declare function recoveryStashFile(savedPlan: string): string;
 /**

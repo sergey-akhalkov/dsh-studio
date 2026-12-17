@@ -253,6 +253,42 @@ describe('bootstrap and sync', () => {
     expect((await readTaskBinding(checkout))?.jobs.retro).toBeUndefined()
   })
 
+  it('withholds retro on bootstrap and sync for explicit old weekly invocations', async () => {
+    for (const prompt of [
+      'Run the skill "session-retro" in this checkout.',
+      'Run /session-retro in this checkout.',
+      'Run .dsh/skills/session-retro/SKILL.md in this checkout.',
+    ]) {
+      const schedule = new FakeSchedule()
+      schedule.tasks.push({
+        id: 'owner-weekly',
+        title: 'Retrospective',
+        prompt,
+        rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+        status: 'active',
+      })
+      const checkout = await tempCheckout()
+      const config = parseBacklogConfig(
+        JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+        ROOT,
+      )
+      for (let sync = 0; sync < 2; sync += 1) {
+        const plan = await applyBacklogTasks({
+          config,
+          checkoutPath: checkout,
+          registryRoot: ROOT,
+          schedule,
+        })
+        expect(plan.blocked).toEqual(['retro'])
+        expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(
+          false,
+        )
+        expect(schedule.edits).toEqual([])
+        expect(schedule.tasks.find((task) => task.id === 'owner-weekly')?.status).toBe('active')
+      }
+    }
+  })
+
   it('does not let a foreign daily schedule block the retro job', async () => {
     const schedule = new FakeSchedule()
     schedule.tasks.push({
@@ -284,6 +320,31 @@ describe('bootstrap and sync', () => {
       id: 'owner-weekly-digest',
       title: 'Weekly issue digest',
       prompt: 'List open issues for plugin-session-retro, read only.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'active',
+    })
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual([])
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(true)
+    expect(schedule.edits).toEqual([])
+  })
+
+  it('does not let a foreign weekly schedule that mentions the method in a report block retro', async () => {
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'owner-weekly-digest',
+      title: 'Weekly issue digest',
+      prompt: 'List open issues for the session-retro skill, read only.',
       rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
       status: 'active',
     })
