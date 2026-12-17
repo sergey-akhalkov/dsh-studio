@@ -96,10 +96,7 @@ export async function writeJsonFile(file: string, value: unknown): Promise<void>
       return
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      if (
-        attempt >= 9 ||
-        (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')
-      ) {
+      if (attempt >= 9 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
         await unlink(temporary).catch(() => undefined)
         throw error
       }
