@@ -272,18 +272,55 @@ deferrals and postpone the archived documentation update.
 
 ## Parallelize by default
 
-The always-on contract is byte-capped, so the operating detail lives here. Parallelism is the
-default, not an optimisation the owner has to request.
+The always-on contract is byte-capped, so the operating detail lives here. Choose the smallest
+stable set of authorized changes that can use available execution, review and integration
+capacity productively. Keep that set through delivery and parallelize independent work within
+it.
 
-- **Split as soon as two parts share no file.** A change with several independent sections, or two
-  changes in different packages, are separate lanes. Write down lanes, owners and scopes before the
-  first edit and update them at every checkpoint.
+Keep all compatible capacity productively engaged. Reassess assignments
+before a wait, when launching a long-running check, when a worker or
+reviewer finishes, when a dependency clears and at every checkpoint.
+
+1. Find independent runnable work within the selected set.
+2. Remove bottlenecks and advance eligible reviews within that set.
+3. Assign remaining compatible capacity to ready, authorized work
+   outside the set, preferring existing unfinished assignments.
+4. Return capacity to the selected set at the first safe handoff
+   whenever it can advance delivery there.
+
+Apply this decision independently to each resource. Temporary work
+does not require the entire selected set to be blocked. It must
+preserve existing ownership, reservations, review evidence and
+verification boundaries.
+
+At each checkpoint, reconsider lane boundaries, assignments and bottlenecks while preserving
+the selected changes. Redirect freed capacity toward completing the remaining work before
+opening another set. Separate packages alone do not justify expanding the active set.
+
+- **Prevent avoidable idle time.** Whenever useful, authorized work is ready, assign every
+  available compatible resource that can advance it. Reassess capacity before each wait and
+  whenever assignments, dependencies or resource availability change.
+
+  Apply restrictions narrowly. A blocked lane, pending decision, running operation or unavailable
+  reviewer does not suspend independent work. Preserve required reservations, ownership and
+  verification boundaries.
+
+  Waiting is justified only when no additional compatible assignment can productively advance
+  authorized work.
+- **Split independent work within the selected set.** Independent sections of a change and
+  independent changes already in the selected set can run in parallel. Write down lanes, owners
+  and scopes before the first edit and update them at every checkpoint.
 - **One lane, one sibling worktree.** A write lane always gets its own `git worktree` root, including
   when it only adds a new file; a read lane may share the lead root. The lead owns at most one
   runnable lane and merges one lane at a time, reviewing the final diff and re-running the checks on
   the merged tree.
 - **Start every runnable lane in one message.** Independent delegations go out together; waiting for
   one before starting the next is the default only when the parts share a file.
+- **Keep working during compatible checks.** Before launching a long check, identify independent
+  work that can proceed alongside it. Keep the checked revision pinned and use separate worktrees
+  for independent writes. Respect foreground requirements, shared-resource exclusions and the
+  prohibition on building during live reviews. Observe the original job handle without launching
+  duplicate checks.
 - **Reviews batch, lanes do not.** Start each due review wave with one selector-free
   `workflows(action: "start", all: true)` call per calling session and workspace. Reviewers and
   implementation lanes share the same child limit, so a fan-out that needs every slot holds reviews

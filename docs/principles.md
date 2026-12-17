@@ -25,24 +25,79 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| This working contract (with footer)  | 6,297 bytes | ~1.6k tokens        |
-| **Both, active (this page)**         |             | **~2.3k tokens**    |
+| This working contract (with footer)  | 6,893 bytes | ~1.7k tokens        |
+| **Both, active (this page)**         |             | **~2.4k tokens**    |
 
 The setup also ships the [RTK token workflow](rtk.md) routing rule, the [Serena code
 guidance](serena.md) trigger, and the [answer-page](answer-pages.md) trigger, which add about 0.2k,
-0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.85k. The table above
+0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.95k. The table above
 counts only the two contributions this page owns.
 
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
-fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens, where a
-token is estimated as one quarter of the UTF-8 byte count. The longest of the three policy renderings
-(operational, reversible, disabled) measures 6,297 bytes, or about 1,574 estimated tokens, so the
-contract sits inside that ceiling. Raise the budget only as a deliberate decision, because it is paid
-on every step of every session.
+fails when the registered section (contract plus its footer) exceeds 1,725 estimated tokens (6,900
+UTF-8 bytes), where a token is estimated as one quarter of the byte count. The longest of the three
+policy renderings (operational, reversible, disabled) measures 6,893 bytes, or about 1,723 estimated
+tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
+because it is paid on every step of every session.
 
-The three skills cost only their catalog descriptions. `working-principles` is 10,611 bytes,
+The three skills cost only their catalog descriptions. `working-principles` is 15,483 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
 invoked.
+
+## Laser focus
+
+Laser focus keeps a stable set of changes in progress until delivery.
+Available capacity determines how many changes can advance productively.
+
+For example, when ten changes are ready and capacity supports four,
+choose four and keep working on those same four across checkpoints,
+implementation, reviews and integration. The other six remain outside
+the selected set and can receive temporary assignments when the selected
+four cannot use all available capacity.
+
+Parallelize independent work within the selected set. As individual
+changes reach delivery, redirect available capacity toward completing
+the remaining changes. Release independently deliverable results as
+soon as their quality gates pass and publication is authorized.
+
+### Use all available capacity
+
+The target is zero avoidable idle time. Continuously reassess available
+workers, review capacity and other execution resources. Give the selected
+changes first priority whenever compatible work is ready.
+
+Avoidable idle time is an anti-pattern regardless of its cause.
+Whenever an available worker, reviewer or execution resource can safely
+advance useful, authorized work, direct it to that work.
+
+A dependency, reservation or operational restriction applies only to
+the resources and activities it actually affects. Reassess the remaining
+capacity independently. Waiting for one operation never justifies
+leaving compatible work unattended.
+
+For example, a running background check may prevent live review while
+independent analysis or implementation remains possible. Repeatedly
+waiting for its output while compatible workers remain idle violates
+this principle.
+
+If a resource cannot advance any selected change, assign it to the
+smallest useful piece of other authorized work. Prefer continuing an
+existing temporary assignment before opening another change. Only
+expand temporary work as far as necessary to use available capacity.
+
+A temporary assignment leaves the selected set unchanged. Return the
+resource at the first safe handoff when the selected work can use it
+again. Preserve unfinished work, review evidence and existing obligations.
+
+A running check occupies the resources it actually needs. Other compatible
+work should continue. Reserved capacity, conflicting operations and
+resources without useful authorized work are unavailable for reassignment.
+
+Measure success by verified delivery, time to delivery and avoidable
+idle time. Activity counts alone cannot establish productive utilization.
+
+The intended outcome is frequent, verified delivery with fewer
+unfinished changes and less time spent switching between them.
 
 ## Plan before the edit
 
@@ -87,6 +142,12 @@ lane's own worktree before merge, so a merge into the integration checkout canno
 reviewed inputs. The local run record stays in that worktree while the engine-produced
 `openspec/changes/<change>/reviews/<taskId>.json` approvals commit with the lane; the combined
 revision still needs its integration review.
+
+Apply laser focus when selecting work. Use available review capacity for eligible work within the
+selected set first wherever scheduling discretion exists. Preserve all due review obligations and
+existing dispatch coverage, including obligations outside the selected set. A valid review already
+in progress completes under its existing lifecycle rules. Never cancel a valid review merely to
+rearrange priorities.
 
 ## Install
 
