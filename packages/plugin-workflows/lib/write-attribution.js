@@ -389,6 +389,73 @@ export function isWorkspaceDirectory(workspace, directory) {
     return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
 }
 /**
+ * Deterministic write destinations of one shell tool call. A non-write
+ * command returns empty paths; a destination escaping the workspace sets
+ * `escaped` so a Change Lead write gate can fail closed.
+ */
+export function shellWritePaths(workspace, exec) {
+    if (typeof exec.arguments !== 'object' || exec.arguments === null) {
+        return { paths: [], escaped: false };
+    }
+    const args = exec.arguments;
+    const command = args.command;
+    if (typeof command !== 'string')
+        return { paths: [], escaped: false };
+    const powershell = exec.name === 'pwsh';
+    const normalized = command.replace(/^(?:(?:rtk|pnpm exec)\s+)+/u, '').trim();
+    const workdir = typeof args.workdir === 'string'
+        ? args.workdir
+        : typeof args.cwd === 'string'
+            ? args.cwd
+            : undefined;
+    if (workdir !== undefined && !isWorkspaceDirectory(workspace, workdir)) {
+        return { paths: [], escaped: true };
+    }
+    const executable = stripComments(normalized, powershell);
+    const executed = executedText(executable, powershell).trim();
+    if (executed === '')
+        return { paths: [], escaped: false };
+    const paths = new Set();
+    let escaped = false;
+    for (const segment of splitSegments(executable, powershell)) {
+        if (segment.skipped)
+            continue;
+        const rawSegment = stripComments(segment.text, powershell);
+        const quotedCreation = /^\s*openspec(?:\.cmd|\.exe)?\s+new\s+change\s+["']?([a-z0-9][a-z0-9-]*)["']?/iu.exec(rawSegment);
+        if (quotedCreation !== null) {
+            paths.add(`openspec/changes/${quotedCreation[1] ?? ''}`);
+            continue;
+        }
+        const executedSegment = executedText(segment.text, powershell).trim();
+        if (executedSegment === '')
+            continue;
+        const creation = CHANGE_CREATION.exec(executedSegment);
+        if (creation !== null) {
+            paths.add(`openspec/changes/${creation[1] ?? ''}`);
+            continue;
+        }
+        const decodedSegment = executedSegment.replace(/\\(.)/gu, '$1').replace(/`(.)/gu, '$1');
+        const writerAtStart = WRITER_AT_START.test(decodedSegment);
+        const hasRedirect = />/u.test(executedSegment);
+        if (!writerAtStart && !hasRedirect)
+            continue;
+        for (const raw of shellDestinations(segment.text, powershell)) {
+            const candidate = isAbsolute(raw) || /^[A-Za-z]:[\\/]/u.test(raw)
+                ? raw
+                : workdir === undefined
+                    ? raw
+                    : resolve(workdir, raw);
+            const rel = normalizedWorkspacePath(workspace, candidate);
+            if (rel === undefined) {
+                escaped = true;
+                continue;
+            }
+            paths.add(rel);
+        }
+    }
+    return { paths: [...paths].sort(), escaped };
+}
+/**
  * The change this turn made, from a successful write/edit of its artifacts or
  * the documented successful `openspec new change <name>` creation command. A
  * session that creates a change through the shell is involved too.

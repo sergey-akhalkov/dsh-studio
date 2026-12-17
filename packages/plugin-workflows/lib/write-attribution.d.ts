@@ -15,6 +15,18 @@ export declare function attributedSpecWrite(workspace: string, calls: readonly T
 /** Whether a directory is the workspace root or one of its descendants. */
 export declare function isWorkspaceDirectory(workspace: string, directory: string): boolean;
 /**
+ * Deterministic write destinations of one shell tool call. A non-write
+ * command returns empty paths; a destination escaping the workspace sets
+ * `escaped` so a Change Lead write gate can fail closed.
+ */
+export declare function shellWritePaths(workspace: string, exec: {
+    readonly name: string;
+    readonly arguments?: unknown;
+}): {
+    readonly paths: readonly string[];
+    readonly escaped: boolean;
+};
+/**
  * Every change this turn made, from successful write/edit observations and the
  * documented creation and shell-write commands. A turn may touch more than one.
  */

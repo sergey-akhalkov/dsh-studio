@@ -24,6 +24,10 @@ export const WORKFLOWS_TOOL_ACTIONS = [
     'execution_begin',
     'execution_status',
     'execution_stop',
+    'integration_enqueue',
+    'integration_status',
+    'integration_verify',
+    'integration_integrate',
 ];
 function fail(message) {
     throw new Error(`workflows: ${message}`);
@@ -53,6 +57,9 @@ export function parseWorkflowsToolArgs(value) {
         'completion',
         'parallel',
         'executionId',
+        'changes',
+        'base',
+        'batchId',
     ]);
     for (const key of Object.keys(args)) {
         if (!allowed.has(key)) {
@@ -102,6 +109,29 @@ export function parseWorkflowsToolArgs(value) {
     const section = text('section');
     const reason = text('reason');
     const executionId = text('executionId');
+    const base = text('base');
+    const batchId = text('batchId');
+    if (base !== undefined && (/\s/u.test(base) || base.length > 200)) {
+        fail('base must be a single Git ref or commit id');
+    }
+    if (batchId !== undefined && (/\s/u.test(batchId) || batchId.length > 200)) {
+        fail('batchId must be a single recorded batch identity');
+    }
+    let changes;
+    if (args.changes !== undefined) {
+        if (!Array.isArray(args.changes) || args.changes.length === 0) {
+            fail('changes must be a non-empty array of change names');
+        }
+        const unique = [];
+        for (const entry of args.changes) {
+            if (typeof entry !== 'string' || !CHANGE_NAME.test(entry)) {
+                fail('changes entries must be plain kebab-case change names');
+            }
+            if (!unique.includes(entry))
+                unique.push(entry);
+        }
+        changes = unique;
+    }
     const all = args.all;
     if (all !== undefined && typeof all !== 'boolean')
         fail('all must be a boolean');
@@ -206,6 +236,28 @@ export function parseWorkflowsToolArgs(value) {
     if (action !== 'execution_status' && action !== 'execution_stop' && executionId !== undefined) {
         fail('executionId is available only to execution_status and execution_stop');
     }
+    if (changes !== undefined && action !== 'integration_enqueue') {
+        fail('changes is available only to integration_enqueue');
+    }
+    if (base !== undefined &&
+        action !== 'integration_enqueue' &&
+        action !== 'integration_integrate') {
+        fail('base is available only to integration_enqueue and integration_integrate');
+    }
+    if (batchId !== undefined &&
+        action !== 'integration_verify' &&
+        action !== 'integration_integrate') {
+        fail('batchId is available only to integration_verify and integration_integrate');
+    }
+    if (action === 'integration_enqueue' && base === undefined) {
+        fail('integration_enqueue needs a target base');
+    }
+    if (action === 'integration_verify' && batchId === undefined) {
+        fail('integration_verify needs a batchId');
+    }
+    if (action === 'integration_integrate' && (change === undefined || base === undefined)) {
+        fail('integration_integrate needs a change and a target base');
+    }
     return {
         action: action,
         ...(all === undefined ? {} : { all }),
@@ -222,6 +274,9 @@ export function parseWorkflowsToolArgs(value) {
         ...(completion === undefined ? {} : { completion }),
         ...(parallel === undefined ? {} : { parallel }),
         ...(executionId === undefined ? {} : { executionId }),
+        ...(changes === undefined ? {} : { changes }),
+        ...(base === undefined ? {} : { base }),
+        ...(batchId === undefined ? {} : { batchId }),
     };
 }
 async function verifiedReferences(evidence, context) {
@@ -647,6 +702,42 @@ export async function executeWorkflowsTool(value, host) {
             }
             return serializeExecutionResponse(await execution.stop(caller, { executionId: request.executionId }));
         }
+        case 'integration_enqueue':
+        case 'integration_status':
+        case 'integration_verify':
+        case 'integration_integrate': {
+            if (host.orchestration === undefined) {
+                return serializeOrchestrationResponse({
+                    ok: false,
+                    code: 'CAPABILITY_UNAVAILABLE',
+                    reason: 'Change Lead orchestration is not available on this Host',
+                });
+            }
+            if (request.action === 'integration_enqueue') {
+                if (request.base === undefined)
+                    fail('integration_enqueue needs a target base');
+                return serializeOrchestrationResponse(await host.orchestration.enqueueIntegrationBatches({
+                    base: request.base,
+                    ...(request.changes === undefined ? {} : { changes: request.changes }),
+                }));
+            }
+            if (request.action === 'integration_status') {
+                return serializeOrchestrationResponse(await host.orchestration.integrationQueueStatus(request.batchId === undefined ? {} : { batchId: request.batchId }));
+            }
+            if (request.action === 'integration_verify') {
+                if (request.batchId === undefined)
+                    fail('integration_verify needs a batchId');
+                return serializeOrchestrationResponse(await host.orchestration.verifyIntegrationBatch({ batchId: request.batchId }));
+            }
+            if (request.change === undefined || request.base === undefined) {
+                fail('integration_integrate needs a change and a target base');
+            }
+            return serializeOrchestrationResponse(await host.orchestration.integrateChange({
+                change: request.change,
+                base: request.base,
+                ...(request.batchId === undefined ? {} : { batchId: request.batchId }),
+            }));
+        }
     }
 }
 const MAX_EXECUTION_RESPONSE_CHARS = 16_000;
@@ -656,4 +747,27 @@ function serializeExecutionResponse(response) {
     if (text.length <= MAX_EXECUTION_RESPONSE_CHARS)
         return text;
     return JSON.stringify(executionFailure('INTERNAL_ERROR', 'the execution response exceeded the bounded tool transport limit', { retryable: true }));
+}
+/** Serialize one bounded orchestration/queue response for the existing text tool transport. */
+function serializeOrchestrationResponse(response) {
+    let text;
+    try {
+        text = JSON.stringify(response);
+    }
+    catch {
+        text = JSON.stringify({
+            ok: false,
+            code: 'INTERNAL_ERROR',
+            reason: 'the orchestration response is not serializable',
+        });
+    }
+    if (typeof text !== 'string')
+        text = 'null';
+    if (text.length <= MAX_EXECUTION_RESPONSE_CHARS)
+        return text;
+    return JSON.stringify({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        reason: 'the orchestration response exceeded the bounded tool transport limit',
+    });
 }

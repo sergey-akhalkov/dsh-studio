@@ -1,5 +1,6 @@
 import { type Definition, type LegacySignalState } from './definitions.js';
 import type { AssignmentAttempt, CapacityWait, CoverageReference, ExecutionLane, LaneMode } from './execution/contracts.js';
+import type { ChangePortfolioView } from './execution/projection.js';
 import { type LaneAssignment } from './lanes.js';
 import type { ConcentratedClassSummary } from './review.js';
 import { type NumberedTaskLine } from './tasks.js';
@@ -372,6 +373,8 @@ export interface ManagedCheckpointSnapshot {
     readonly now?: number;
 }
 export interface ManagedCheckpointGateContext {
+    /** Bounded Change Lead portfolio for the orchestrated close surfaces. */
+    readonly changePortfolio?: ChangePortfolioView;
     readonly snapshot?: ManagedCheckpointSnapshot;
     readonly now?: number;
     readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent';

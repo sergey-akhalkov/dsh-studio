@@ -213,9 +213,11 @@ export interface ChangeDependency {
 }
 export interface ChangeDeliveryState {
     readonly milestone: DeliveryMilestone;
+    readonly baseRevision?: string;
     readonly implementationRevision?: string;
     readonly archivedRevision?: string;
     readonly archivedPath?: string;
+    readonly mergedRevision?: string;
     readonly verificationBatchId?: string;
     readonly verificationRevision?: string;
     readonly verificationInputDigest?: string;
@@ -236,6 +238,8 @@ export interface ChangeLeadAssignment {
     readonly phase: ChangeLeadPhase;
     /** Whether the lead currently holds a repository writing reservation directly. */
     readonly writing: boolean;
+    /** The tool call currently holding the direct-write reservation. */
+    readonly writingCallId?: string;
     readonly createdAt: number;
     readonly updatedAt: number;
     readonly sessionReleasedAt?: number;

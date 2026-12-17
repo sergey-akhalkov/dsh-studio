@@ -13,7 +13,7 @@ import { type WorkflowRun } from './runs.js';
  * accepts a script, a definition body, an install, a receipt write outside the
  * adoption path, or a text claim.
  */
-export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume", "status", "evidence", "cancel", "adopt", "note", "execution_begin", "execution_status", "execution_stop"];
+export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume", "status", "evidence", "cancel", "adopt", "note", "execution_begin", "execution_status", "execution_stop", "integration_enqueue", "integration_status", "integration_verify", "integration_integrate"];
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number];
 export interface WorkflowsToolRequest {
     readonly action: WorkflowsToolAction;
@@ -43,6 +43,29 @@ export interface WorkflowsToolRequest {
     readonly parallel?: boolean;
     /** execution_status and execution_stop only: the execution to inspect or stop. */
     readonly executionId?: string;
+    /** integration_enqueue only: the prepared changes to freeze; omitted selects every prepared change. */
+    readonly changes?: readonly string[];
+    /** integration_enqueue and integration_integrate: the target base reference. */
+    readonly base?: string;
+    /** integration_status, integration_verify and integration_integrate: one recorded batch. */
+    readonly batchId?: string;
+}
+export interface WorkflowsOrchestrationHost {
+    enqueueIntegrationBatches(input: {
+        readonly base: string;
+        readonly changes?: readonly string[];
+    }): Promise<unknown>;
+    integrationQueueStatus(input: {
+        readonly batchId?: string;
+    }): Promise<unknown>;
+    verifyIntegrationBatch(input: {
+        readonly batchId: string;
+    }): Promise<unknown>;
+    integrateChange(input: {
+        readonly change: string;
+        readonly base: string;
+        readonly batchId?: string;
+    }): Promise<unknown>;
 }
 /** The read-time liveness of one review step: the executor, its unit, or nothing. */
 export interface ReviewLiveness {
@@ -121,6 +144,8 @@ export interface WorkflowsToolHost {
     note?(input: NoteInput): Promise<string>;
     /** The continuous execution facade; absent means the capability is unavailable. */
     readonly execution?: ExecutionService;
+    /** Host-bound Change Lead orchestration and root integration queue facade. */
+    readonly orchestration?: WorkflowsOrchestrationHost;
     /** Host-verified caller identity for execution actions. */
     readonly executionCaller?: ExecutionCaller;
 }

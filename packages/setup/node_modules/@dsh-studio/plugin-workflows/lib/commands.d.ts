@@ -36,6 +36,8 @@ export interface WorkflowCommandHost {
         readonly reason?: string;
     }>;
     status(): Promise<string>;
+    /** Bounded Change Lead integration queue status; absent means unsupported. */
+    integrationQueueStatus?(): Promise<string>;
 }
 export type WorkflowCommandResult = {
     readonly kind: 'view';

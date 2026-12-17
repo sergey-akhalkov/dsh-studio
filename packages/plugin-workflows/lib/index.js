@@ -25,7 +25,7 @@ import { ExecutionMetrics } from './execution/metrics.js';
 import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher } from './fs-change.js';
-import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, reviewDeliveryFor, runReplaceable, } from './gates.js';
+import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
 import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
@@ -56,7 +56,7 @@ import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntents, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
-import { attributedChangeNames } from './write-attribution.js';
+import { attributedChangeNames, shellWritePaths } from './write-attribution.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export const name = '@dsh-studio/plugin-workflows';
 /**
@@ -10438,6 +10438,78 @@ export function apply(ctx, config = {}, observers) {
             return managedMergeFailure(`workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`);
         }
     }));
+    // Direct Change Lead writes are admitted through the shared repository
+    // writing reservation before execution and released when the call settles.
+    listenEngine(() => ctx.on('tools/execute', async (exec, next) => {
+        try {
+            const agent = exec.agent;
+            if (agent === undefined)
+                return await next();
+            const workspace = workspaceFor(services, agent.session);
+            if (workspace === undefined)
+                return await next();
+            const sessionId = String(agent.session.id);
+            const assignment = await executionService.resolveChangeLeadBySession(workspace, sessionId);
+            if (assignment === undefined)
+                return await next();
+            const writePaths = new Set();
+            const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments });
+            if (intent !== undefined) {
+                if (intent.conflict) {
+                    return managedMergeFailure('workflows: the Change Lead write call names conflicting path targets; nothing was written');
+                }
+                for (const path of intent.paths) {
+                    const relativePath = workspaceRelativePath(workspace, path);
+                    if (relativePath === undefined || relativePath === '') {
+                        return managedMergeFailure(`workflows: the Change Lead write target "${path}" escapes its canonical workspace; nothing was written`);
+                    }
+                    writePaths.add(relativePath);
+                }
+            }
+            const shell = shellWritePaths(workspace, {
+                name: exec.name,
+                arguments: exec.arguments,
+            });
+            if (shell.escaped) {
+                return managedMergeFailure('workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written');
+            }
+            for (const path of shell.paths)
+                writePaths.add(path);
+            if (writePaths.size === 0)
+                return await next();
+            const fold = (value) => {
+                const normalized = normalize(resolve(value)).replaceAll('\\', '/').replace(/\/+$/u, '');
+                return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+            };
+            if (fold(workspace) !== fold(assignment.canonicalWorkspace)) {
+                return managedMergeFailure('workflows: a Change Lead may write only inside its canonical change workspace; nothing was written');
+            }
+            const callId = String(exec.callId ?? `${sessionId}:change-lead-write`);
+            const admitted = await executionService.admitChangeLeadWrite(workspace, {
+                change: assignment.change,
+                leadSessionId: sessionId,
+                callId,
+                paths: [...writePaths].sort(),
+            });
+            if (!admitted.ok)
+                return managedMergeFailure(admitted.reason);
+            try {
+                return await next();
+            }
+            finally {
+                await executionService
+                    .releaseChangeLeadWrite(workspace, {
+                    change: assignment.change,
+                    leadSessionId: sessionId,
+                    callId,
+                })
+                    .catch(() => undefined);
+            }
+        }
+        catch (error) {
+            return managedMergeFailure(`workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`);
+        }
+    }));
     // The lane write-root guard: a tagged write lane must name its own sibling
     // checkout, and the first pending start reserves that canonical root. The
     // reservation record is the one goal-continuity reads too, so the same call
@@ -12785,6 +12857,38 @@ export function apply(ctx, config = {}, observers) {
                 repositoryId: workspace,
                 ...(entryTurn === undefined ? {} : { originTurn: entryTurn }),
             },
+            orchestration: {
+                enqueueIntegrationBatches: async (input) => await executionService.enqueueIntegrationBatches(workspace, {
+                    targetBaseRef: input.base,
+                    ...(input.changes === undefined ? {} : { changes: input.changes }),
+                }),
+                integrationQueueStatus: async (input) => await executionService.integrationQueueStatus(workspace, input),
+                verifyIntegrationBatch: async (input) => {
+                    const { live } = await reviewFeedFacts(workspace);
+                    return await executionService.verifyQueuedIntegrationBatch(workspace, {
+                        batchId: input.batchId,
+                        live,
+                    });
+                },
+                integrateChange: async (input) => {
+                    if (workflowsMergeGateService === undefined) {
+                        return {
+                            ok: false,
+                            code: 'MERGE_GATE_UNAVAILABLE',
+                            reason: 'the Workflows merge gate service is unavailable; no merge was executed',
+                            returnedToLead: true,
+                            failedChange: input.change,
+                        };
+                    }
+                    const gate = workflowsMergeGateService;
+                    return await executionService.integrateQueuedChange(workspace, {
+                        change: input.change,
+                        base: input.base,
+                        ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
+                        authorize: async (request) => await gate.authorize(request),
+                    });
+                },
+            },
             ...(questions === undefined ? {} : { questions }),
             now: () => journal.time(),
             sessionExecuting: (session) => services.agents.get(session)?.status === 'running',
@@ -13265,7 +13369,7 @@ export function apply(ctx, config = {}, observers) {
     if (toolsService?.register !== undefined) {
         ctx.effect(() => toolsService.register({
             name: 'workflows',
-            description: 'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, request adoption of an existing change after a direct user confirmation, or begin, inspect, or stop a continuous execution. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
+            description: 'List, start, resume, inspect, evidence-check, cancel a stored workflow run, record a progress note, request adoption of an existing change after a direct user confirmation, begin, inspect, or stop a continuous execution, or enqueue, inspect, verify, and integrate root-owned Change Lead batches. It never accepts a script or definition, never installs a definition, never starts an adoption without the host asking the user, and never writes an approval.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -13283,6 +13387,10 @@ export function apply(ctx, config = {}, observers) {
                             'execution_begin',
                             'execution_status',
                             'execution_stop',
+                            'integration_enqueue',
+                            'integration_status',
+                            'integration_verify',
+                            'integration_integrate',
                         ],
                         description: 'The bounded action to run.',
                     },
@@ -13338,6 +13446,19 @@ export function apply(ctx, config = {}, observers) {
                     executionId: {
                         type: 'string',
                         description: 'execution_status and execution_stop only: the execution identity.',
+                    },
+                    changes: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'integration_enqueue only: prepared change names to freeze; omitted enqueues every prepared change on the target base.',
+                    },
+                    base: {
+                        type: 'string',
+                        description: 'integration_enqueue and integration_integrate: the target base Git ref or commit.',
+                    },
+                    batchId: {
+                        type: 'string',
+                        description: 'integration_status, integration_verify, and integration_integrate: one recorded batch identity.',
                     },
                     evidence: {
                         type: 'object',
@@ -13417,11 +13538,11 @@ export function apply(ctx, config = {}, observers) {
         ctx.effect(() => commandsService.register({
             definitionId: '@dsh-studio/plugin-workflows/workflows',
             name: 'workflows',
-            description: 'Open the Workflows view, run/resume a workflow, install a definition after confirmation, adopt an existing change, or print a bounded status.',
+            description: 'Open the Workflows view, run/resume a workflow, install a definition after confirmation, adopt an existing change, inspect the integration queue, or print a bounded status.',
             // A command without an input descriptor counts as complete in the
             // composer, so Tab/Enter would run it before the user types arguments.
             input: {
-                hint: 'run <definitionId> | resume <runId> | install <path> | adopt <name> | status',
+                hint: 'run <definitionId> | resume <runId> | install <path> | adopt <name> | integration [status] | status',
             },
             handler: async (invocation) => {
                 try {
@@ -13576,6 +13697,22 @@ export function apply(ctx, config = {}, observers) {
                                     ? []
                                     : ['integration merge state:', ...integrationLines]),
                             ].join('\n');
+                        },
+                        integrationQueueStatus: async () => {
+                            const status = await executionService.integrationQueueStatus(workspace);
+                            if (!status.ok)
+                                return `integration queue unavailable: ${status.reason}`;
+                            if (status.batches.length === 0)
+                                return 'integration queue: empty';
+                            return [
+                                `integration queue: ${String(status.batches.length)} batch(es)`,
+                                ...status.batches.slice(0, 20).map((batch) => {
+                                    const changes = batch.candidates.map((entry) => entry.change).join(', ');
+                                    return `- ${batch.batchId} [${batch.status}] changes: ${changes}; base ${batch.targetBaseHead.slice(0, 12)}; revision ${batch.frozenRevision.slice(0, 12)}; gate requests ${String(batch.gateRequests)}${batch.failure === undefined ? '' : `; failed: ${batch.failure.reason}`}`;
+                                }),
+                            ]
+                                .join('\n')
+                                .slice(0, 1200);
                         },
                     };
                     const result = await runWorkflowCommand(input, host);

@@ -2,8 +2,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent';
 import { type ManagedLaneGateContext } from '../gates.js';
 import type { HostAuth } from '../host-auth.js';
-import { type ChangeLeadAssignment, type ContinuousExecutionConfig, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary } from './contracts.js';
+import type { ReviewLiveEntry } from '../review-status.js';
+import { type ChangeLeadAssignment, type ChangeLeadPhase, type ContinuousExecutionConfig, type DeliveryMilestone, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary, type IntegrationBatchRecord } from './contracts.js';
 import type { RuntimeAssignmentObservation } from './dispatch.js';
+import { type IntegrationBatchGateRequest, type IntegrationBatchGateResult, type RootIntegrationAuthorizeInput, type RootIntegrationResult, type VerifyIntegrationBatchResult } from './integration.js';
 import type { AssessmentMetricInput } from './metrics.js';
 import { type AssessmentRouteObservation, type ExecutionObservations, type ExecutionProjection } from './projection.js';
 import { type ExecutionBeginInput, type ExecutionBeginResult, type ExecutionCaller, type ExecutionService, type ExecutionStatusInput, type ExecutionStatusResult, type ExecutionStopInput, type ExecutionStopResult, type OwnerEventInput, type OwnerIntakeResult, type ScopeResolver } from './scope.js';
@@ -271,6 +273,137 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     replaceChangeLead(workspace: string, input: ReplaceChangeLeadInput): Promise<ReplaceChangeLeadResult>;
     /** Release a confirmed inactive physical lead session; obligations stay logical. */
     releaseChangeLead(workspace: string, input: ReleaseChangeLeadInput): Promise<ReleaseChangeLeadResult>;
+    /** Persist one authenticated Change Lead delivery milestone or evidence update. */
+    updateChangeLeadDelivery(workspace: string, input: UpdateChangeLeadDeliveryInput): Promise<UpdateChangeLeadDeliveryResult>;
+    /** Resolve the current active Change Lead assignment bound to one session. */
+    resolveChangeLeadBySession(workspace: string, sessionId: string): Promise<ChangeLeadAssignment | undefined>;
+    /**
+     * Admit one direct Change Lead write through the shared repository writing
+     * reservation. The slot is held durably on the logical assignment until the
+     * matching call releases it.
+     */
+    admitChangeLeadWrite(workspace: string, input: AdmitChangeLeadWriteInput): Promise<AdmitChangeLeadWriteResult>;
+    /** Release the direct-write reservation held by one completed Change Lead call. */
+    releaseChangeLeadWrite(workspace: string, input: ReleaseChangeLeadWriteInput): Promise<ReleaseChangeLeadWriteResult>;
+    /** Freeze and persist compatible prepared change revisions into integration batches. */
+    enqueueIntegrationBatches(workspace: string, input: EnqueueIntegrationBatchesInput): Promise<EnqueueIntegrationBatchesResult>;
+    /** Bounded read of persisted integration batches. */
+    listIntegrationBatches(workspace: string): Promise<readonly IntegrationBatchRecord[]>;
+    /** Queue status read for Host tools and status surfaces. */
+    integrationQueueStatus(workspace: string, input?: {
+        readonly batchId?: string;
+    }): Promise<IntegrationQueueStatusResult>;
+    /** Run one gate request for a persisted frozen batch and persist its outcome. */
+    verifyQueuedIntegrationBatch(workspace: string, input: VerifyQueuedIntegrationBatchInput): Promise<VerifyQueuedIntegrationBatchResult>;
+    /**
+     * Root integration of one queued archived Change Lead candidate. The
+     * existing Workflows merge gate is called by the injected authorize callback
+     * immediately before the serialized target update; success marks the logical
+     * assignment delivered and merged.
+     */
+    integrateQueuedChange(workspace: string, input: IntegrateQueuedChangeInput): Promise<RootIntegrationResult>;
+}
+export interface UpdateChangeLeadDeliveryInput {
+    readonly change: string;
+    readonly generation: number;
+    readonly leadSessionId?: string;
+    readonly phase?: ChangeLeadPhase;
+    readonly milestone?: DeliveryMilestone;
+    readonly baseRevision?: string;
+    readonly implementationRevision?: string;
+    readonly archivedRevision?: string;
+    readonly archivedPath?: string;
+    readonly mergedRevision?: string;
+    readonly verificationBatchId?: string;
+    readonly verificationRevision?: string;
+    readonly verificationInputDigest?: string;
+    readonly obligations?: readonly string[];
+    readonly completedOperations?: readonly string[];
+    readonly outstanding?: readonly string[];
+    readonly now?: number;
+}
+export type UpdateChangeLeadDeliveryResult = {
+    readonly ok: true;
+    readonly assignment: ChangeLeadAssignment;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
+export interface EnqueueIntegrationBatchesInput {
+    readonly targetBaseRef: string;
+    readonly changes?: readonly string[];
+    readonly now?: number;
+}
+export type EnqueueIntegrationBatchesResult = {
+    readonly ok: true;
+    readonly batches: readonly IntegrationBatchRecord[];
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+    readonly failedChange?: string;
+};
+export interface AdmitChangeLeadWriteInput {
+    readonly change: string;
+    readonly leadSessionId: string;
+    readonly callId: string;
+    readonly paths?: readonly string[];
+    readonly now?: number;
+}
+export type AdmitChangeLeadWriteResult = {
+    readonly ok: true;
+    readonly assignment: ChangeLeadAssignment;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
+export interface ReleaseChangeLeadWriteInput {
+    readonly change?: string;
+    readonly leadSessionId?: string;
+    readonly callId?: string;
+    readonly now?: number;
+}
+export type ReleaseChangeLeadWriteResult = {
+    readonly ok: true;
+    readonly released: boolean;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
+export type IntegrationQueueStatusResult = {
+    readonly ok: true;
+    readonly batches: readonly IntegrationBatchRecord[];
+    readonly batch?: IntegrationBatchRecord;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
+export interface VerifyQueuedIntegrationBatchInput {
+    readonly batchId: string;
+    readonly live?: readonly ReviewLiveEntry[];
+    readonly runGate?: (request: IntegrationBatchGateRequest) => Promise<IntegrationBatchGateResult>;
+    readonly now?: number;
+}
+export type VerifyQueuedIntegrationBatchResult = VerifyIntegrationBatchResult | {
+    readonly ok: false;
+    readonly code: 'STATE_UNAVAILABLE' | 'BATCH_NOT_FOUND';
+    readonly reason: string;
+};
+export interface IntegrateQueuedChangeInput {
+    readonly change: string;
+    readonly base: string;
+    readonly batchId?: string;
+    readonly targetWorkspace?: string;
+    readonly verifiedBaseTransition?: boolean;
+    readonly authorize: (input: RootIntegrationAuthorizeInput) => Promise<{
+        readonly ok: boolean;
+        readonly reason?: string;
+    }>;
+    readonly now?: number;
 }
 export interface AssignChangeLeadInput {
     readonly rootSessionId: string;

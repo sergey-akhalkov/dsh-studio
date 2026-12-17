@@ -32,6 +32,23 @@ export async function runWorkflowCommand(input, host) {
         // here would silently drop the last lanes, so the status is delivered whole.
         return { kind: 'result', text: await host.status() };
     }
+    if (action === 'integration') {
+        if (host.integrationQueueStatus === undefined) {
+            return { kind: 'error', text: 'the integration queue is unavailable on this Host' };
+        }
+        if (rest.length > 0 && !(rest.length === 1 && rest[0]?.toLowerCase() === 'status')) {
+            return { kind: 'error', text: 'usage: /workflows integration [status]' };
+        }
+        try {
+            return { kind: 'result', text: await host.integrationQueueStatus() };
+        }
+        catch (error) {
+            return {
+                kind: 'error',
+                text: bounded(String(error instanceof Error ? error.message : error)),
+            };
+        }
+    }
     if (action === 'run') {
         const id = rest[0];
         if (id === undefined || rest.length !== 1) {
@@ -103,7 +120,7 @@ export async function runWorkflowCommand(input, host) {
     }
     return {
         kind: 'error',
-        text: 'usage: /workflows [run <id> | resume <runId> | install <path> | adopt <name> | status]',
+        text: 'usage: /workflows [run <id> | resume <runId> | install <path> | adopt <name> | integration [status] | status]',
     };
 }
 /** A display-only archive parse seam used by the archive gate tests. */

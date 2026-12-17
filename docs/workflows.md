@@ -496,6 +496,22 @@ replayed. Execution status projects a bounded per-change portfolio with phase, l
 dependency blockers, review state and outstanding obligations, and root completion is refused while
 any authorized change remains undelivered, unverified, unarchived, unmerged or obligated.
 
+The Host exposes the root queue through the `workflows` tool actions `integration_enqueue`,
+`integration_status`, `integration_verify` and `integration_integrate`, and the read-only
+`/workflows integration [status]` command. Frozen batches and their single gate result persist in the
+signed execution state; prepared Change Lead deliveries come from the same registry. The queued
+integration path calls the registered `workflowsMergeGate.authorize({workspace, change, branch,
+base})` callback immediately before a serialized target merge, so stale heads, missing evidence or a
+completion message alone execute nothing. The integration gate runs `pnpm check` in a temporary
+detached worktree at the frozen revision with the configured worker pool and refuses while a live
+review could be interrupted. Direct `write`/`edit` and recognized shell-write tool calls from an
+active Change Lead session are admitted through the shared repository writing reservation in the
+around-execute gate, released when the call settles, and refused when the repository ceiling is full
+or the target escapes the canonical change workspace. The bounded change portfolio is attached to
+execution status and checkpoint context, and the existing root completion guard refuses completion
+while an authorized change remains outstanding. Deployments without the required runtime or
+continuation capability retain the explicit manual orchestration path.
+
 ## Review cycle measurements
 
 Each review step may persist a bounded optional `phases` object with seven epoch-millisecond
