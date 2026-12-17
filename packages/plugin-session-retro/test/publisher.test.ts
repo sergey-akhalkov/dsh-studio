@@ -4200,4 +4200,303 @@ describe('session-retro Host recovery regressions', () => {
     expect(corrected.created).toHaveLength(1)
     expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=preliminary-fix-a1 -->')
   })
+
+  it('bounds a provisional plan to its own pending snapshot across an inventory failure', async () => {
+    for (const failure of ['repository', 'token'] as const) {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const window = firstWindow()
+      const cutoff = Date.parse(window.to)
+      const unreadable = new Set(['b'])
+      const { query } = sessionQuery(root, unreadable)
+      const evidenceTool = buildEvidenceTool(() => query)
+      const exec = { agent: { session: { header: { cwd: root } } } } as never
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      expect(readSidecar(root, window).processed).toEqual({ a: 2 })
+
+      const tool = buildPublishTool({
+        resolveRoot: () => root,
+        command: fake.command,
+        now: () => NOW,
+        token: () => Promise.resolve(APP_TOKEN),
+      })
+      await tool.execute({ action: 'preflight', root }, {} as never)
+      const candidateA = safeCandidate('provisional-loss-a1', 1)
+      const provisional = JSON.stringify(planFor(window, [candidateA], { fullyObserved: false }))
+      if (failure === 'repository') {
+        fake.repoViewFailure = true
+        await expect(
+          tool.execute({ action: 'publish', root, plan: provisional }, {} as never),
+        ).rejects.toThrow(/repository identity/u)
+        fake.repoViewFailure = false
+      } else {
+        const refusedMint = buildPublishTool({
+          resolveRoot: () => root,
+          command: fake.command,
+          now: () => NOW,
+          token: () => Promise.reject(new Error('the private key secret is missing')),
+        })
+        await expect(
+          refusedMint.execute({ action: 'publish', root, plan: provisional }, {} as never),
+        ).rejects.toThrow(/could not be obtained/u)
+      }
+      expect(readFileSync(defaultPlanFile(root), 'utf8')).toContain('provisional-loss-a1')
+
+      unreadable.clear()
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      expect(readSidecar(root, window).processed).toEqual({ a: 2, b: 2 })
+      fake.apiFailure = true
+      await expect(tool.execute({ action: 'inventory', root }, {} as never)).rejects.toThrow(
+        /inventory is incomplete/u,
+      )
+      unreadable.add('b')
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      const afterLoss = readSidecar(root, window)
+      expect(afterLoss.processed).toEqual({ a: 2 })
+      expect(afterLoss.incomplete).toBe(true)
+
+      fake.apiFailure = false
+      const recovered = (await tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+        {} as never,
+      )) as { created: number[]; fullyObserved: boolean }
+      expect(recovered.created).toHaveLength(1)
+      expect(recovered.fullyObserved).toBe(false)
+      expect(fake.issues.map((issue) => issue.body)).toEqual([
+        expect.stringContaining('provisional-loss-a1'),
+      ])
+      const committed = loadProgress(progressFile(root))
+      expect(committed.processed).toEqual({ a: 2 })
+
+      const resumedEvents = [
+        ownerText('Second session observation.', cutoff - 2 * HOUR),
+        turnEndEvent(cutoff - HOUR),
+        ownerText('B resumed after the frozen window.', cutoff + HOUR),
+        turnEndEvent(cutoff + 2 * HOUR),
+      ]
+      const nextQuery = completedSessionsQuery(root, [{ id: 'b', events: resumedEvents }])
+      const nextDigest = (await buildEvidenceTool(() => nextQuery).execute(
+        {
+          since: window.to,
+          until: new Date(cutoff + 3 * HOUR).toISOString(),
+          processed: committed.processed,
+          root,
+        },
+        exec,
+      )) as { digest: string }
+      expect(
+        (
+          JSON.parse(nextDigest.digest) as { ownerFeedback: Array<{ text: string }> }
+        ).ownerFeedback.map((entry) => entry.text),
+      ).toContain('Second session observation.')
+    }
+  })
+
+  it('keeps an earlier valid addition when a later conflicting submission is rejected', async () => {
+    for (const failure of ['repository', 'token'] as const) {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const window = firstWindow()
+      const unreadable = new Set(['b'])
+      const { query } = sessionQuery(root, unreadable)
+      const evidenceTool = buildEvidenceTool(() => query)
+      const exec = { agent: { session: { header: { cwd: root } } } } as never
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      const tool = buildPublishTool({
+        resolveRoot: () => root,
+        command: fake.command,
+        now: () => NOW,
+        token: () => Promise.resolve(APP_TOKEN),
+      })
+      await tool.execute({ action: 'preflight', root }, {} as never)
+      const candidateA = safeCandidate('pending-conflict-a1', 1)
+      fake.failCreates = true
+      await expect(
+        tool.execute(
+          { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidateA])) },
+          {} as never,
+        ),
+      ).rejects.toThrow(/create refused/u)
+      fake.failCreates = false
+      unreadable.clear()
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      const candidateB = safeCandidate('pending-conflict-b1', 2)
+      const addition = JSON.stringify(planFor(window, [candidateA, candidateB]))
+      if (failure === 'repository') {
+        fake.repoViewFailure = true
+        await expect(
+          tool.execute({ action: 'publish', root, plan: addition }, {} as never),
+        ).rejects.toThrow(/repository identity/u)
+        fake.repoViewFailure = false
+      } else {
+        const refusedMint = buildPublishTool({
+          resolveRoot: () => root,
+          command: fake.command,
+          now: () => NOW,
+          token: () => Promise.reject(new Error('the private key secret is missing')),
+        })
+        await expect(
+          refusedMint.execute({ action: 'publish', root, plan: addition }, {} as never),
+        ).rejects.toThrow(/could not be obtained/u)
+      }
+
+      unreadable.add('b')
+      await evidenceTool.execute({ until: window.to, root }, exec)
+      const conflicting = JSON.stringify(
+        planFor(window, [{ ...candidateA, title: 'A reworded proposal for the same key' }]),
+      )
+      await expect(
+        tool.execute({ action: 'publish', root, plan: conflicting }, {} as never),
+      ).rejects.toThrow(/disagree/u)
+      expect(readFileSync(defaultPlanFile(root), 'utf8')).toContain('pending-conflict-a1')
+      expect(readFileSync(defaultPlanFile(root), 'utf8')).not.toContain('pending-conflict-b1')
+
+      const recovered = (await tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidateA])) },
+        {} as never,
+      )) as { created: number[] }
+      expect(recovered.created).toHaveLength(2)
+      expect(fake.issues.map((issue) => issue.body)).toEqual([
+        expect.stringContaining('pending-conflict-a1'),
+        expect.stringContaining('pending-conflict-b1'),
+      ])
+      const committed = loadProgress(progressFile(root))
+      expect(committed.processed).toEqual({ a: 2, b: 2 })
+      expect(committed.pending).toBeUndefined()
+      expect(existsSync(defaultPlanFile(root))).toBe(false)
+    }
+  })
+
+  it('preserves collected positions for a corrected first submission', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const events = [
+      ownerText('Original observation before rejection.', cutoff - 2 * HOUR),
+      turnEndEvent(cutoff - HOUR),
+    ]
+    let query = completedSessionsQuery(root, [{ id: 'a', events }])
+    const evidenceTool = buildEvidenceTool(() => query)
+    const exec = { agent: { session: { header: { cwd: root } } } } as never
+    await evidenceTool.execute({ until: window.to, root }, exec)
+    expect(readSidecar(root, window).processed).toEqual({ a: 2 })
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidate = safeCandidate('correction-positions-a1', 1)
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(
+            planFor(window, [{ ...candidate, body: '## What\n\nOnly a summary.' }]),
+          ),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/needs a non-empty/u)
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(readSidecar(root, window).processed).toEqual({ a: 2 })
+
+    const corrected = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(corrected.created).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=correction-positions-a1 -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.processed).toEqual({ a: 2 })
+
+    events.push(
+      ownerText('New observation after correction.', cutoff + HOUR),
+      turnEndEvent(cutoff + 2 * HOUR),
+    )
+    query = completedSessionsQuery(root, [{ id: 'a', events }])
+    const next = (await buildEvidenceTool(() => query).execute(
+      {
+        since: window.to,
+        until: new Date(cutoff + 3 * HOUR).toISOString(),
+        processed: committed.processed,
+        root,
+      },
+      exec,
+    )) as { digest: string }
+    expect(
+      (JSON.parse(next.digest) as { ownerFeedback: Array<{ text: string }> }).ownerFeedback.map(
+        (entry) => entry.text,
+      ),
+    ).toEqual(['New observation after correction.'])
+  })
+
+  it('keeps match and comment metadata when a repeat submission adds create fields', async () => {
+    for (const failure of ['repository', 'token'] as const) {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const window = firstWindow()
+      const issue = fake.seed({
+        number: 11,
+        state: 'CLOSED',
+        labels: ['retro'],
+        body: 'An earlier proposal with no hidden key.',
+        comments: ['A matching proposal comment for the closed issue.'],
+      })
+      const tool = buildPublishTool({
+        resolveRoot: () => root,
+        command: fake.command,
+        now: () => NOW,
+        token: () => Promise.resolve(APP_TOKEN),
+      })
+      await tool.execute({ action: 'preflight', root }, {} as never)
+      const key = 'pending-match-meta1'
+      const initial = JSON.stringify(
+        planFor(window, [
+          {
+            key,
+            rank: 1,
+            match: 11,
+            comment: 'The same review proposal recurred with new evidence.',
+          },
+        ]),
+      )
+      if (failure === 'repository') {
+        fake.repoViewFailure = true
+        await expect(
+          tool.execute({ action: 'publish', root, plan: initial }, {} as never),
+        ).rejects.toThrow(/repository identity/u)
+        fake.repoViewFailure = false
+      } else {
+        const refusedMint = buildPublishTool({
+          resolveRoot: () => root,
+          command: fake.command,
+          now: () => NOW,
+          token: () => Promise.reject(new Error('the private key secret is missing')),
+        })
+        await expect(
+          refusedMint.execute({ action: 'publish', root, plan: initial }, {} as never),
+        ).rejects.toThrow(/could not be obtained/u)
+      }
+
+      const repeat = safeCandidate(key, 1)
+      const published = (await tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [repeat])) },
+        {} as never,
+      )) as { created: number[]; commented: number[]; reopened: number[] }
+      expect(published.created).toEqual([])
+      expect(published.commented).toEqual([11])
+      expect(published.reopened).toEqual([11])
+      expect(fake.creates()).toEqual([])
+      expect(fake.issues).toHaveLength(1)
+      expect(issue.state).toBe('OPEN')
+      expect(issue.comments).toHaveLength(2)
+      expect(issue.comments[1]).toContain('The same review proposal recurred with new evidence.')
+      expect(issue.comments[1]).toContain(`<!-- dsh-studio:retro-key=${key} -->`)
+      expect(loadProgress(progressFile(root)).pending).toBeUndefined()
+    }
+  })
 })

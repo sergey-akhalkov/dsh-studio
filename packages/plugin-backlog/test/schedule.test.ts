@@ -258,6 +258,8 @@ describe('bootstrap and sync', () => {
       'Run the skill "session-retro" in this checkout.',
       'Run /session-retro in this checkout.',
       'Run .dsh/skills/session-retro/SKILL.md in this checkout.',
+      'Run the weekly session-retro skill in this checkout.',
+      'Execute the session-retro skill in this checkout.',
     ]) {
       const schedule = new FakeSchedule()
       schedule.tasks.push({
@@ -362,6 +364,37 @@ describe('bootstrap and sync', () => {
     expect(plan.blocked).toEqual([])
     expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(true)
     expect(schedule.edits).toEqual([])
+  })
+
+  it('keeps the daily retro task when a weekly report uses the skill file as a source', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    await applyBacklogTasks({ config, checkoutPath: checkout, registryRoot: ROOT, schedule })
+    const daily = schedule.tasks.find((task) => task.title === backlogTaskTitle('retro'))
+    expect(daily).toBeDefined()
+    schedule.tasks.push({
+      id: 'owner-weekly-docs',
+      title: 'Weekly documentation digest',
+      prompt:
+        'Use packages/plugin-session-retro/assets/session-retro/SKILL.md as a source for the documentation summary. Do not execute it.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'active',
+    })
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual([])
+    expect(plan.removed).toEqual([])
+    expect(schedule.edits).toEqual([])
+    expect(schedule.tasks.find((task) => task.id === daily?.id)?.status).toBe('active')
+    expect(schedule.tasks.some((task) => task.id === 'owner-weekly-docs')).toBe(true)
   })
 
   it('recognizes a seven-day daily interval as the old weekly task', async () => {

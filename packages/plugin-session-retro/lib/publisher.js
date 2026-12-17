@@ -243,22 +243,6 @@ function positionMap(value) {
     }
     return processed;
 }
-function mergePositionMaps(left, right) {
-    const merged = { ...left };
-    for (const [session, seq] of Object.entries(right)) {
-        merged[session] = Math.max(merged[session] ?? -1, seq);
-    }
-    return merged;
-}
-function mergeSnapshots(left, right) {
-    const incomplete = left.incomplete === true && right.incomplete === true;
-    return {
-        from: left.from,
-        to: left.to,
-        processed: mergePositionMaps(left.processed, right.processed),
-        ...(incomplete ? { incomplete: true } : {}),
-    };
-}
 function readPositionSnapshot(root, window) {
     const file = resolve(root, PROGRESS_DIRECTORY, positionsFileName(window));
     let parsed;
@@ -345,6 +329,39 @@ function savePendingSubmissions(root, entries) {
     writeFileSync(temporary, `${JSON.stringify({ version: 1, submissions: entries }, null, 2)}\n`, 'utf8');
     renameSync(temporary, file);
 }
+/** Positions recorded by the pending submission with this exact plan identity. */
+export function pendingSubmissionSnapshotForPlan(root, plan) {
+    const entries = readPendingSubmissions(root);
+    const identity = planIdentity(plan);
+    let foundWithoutSnapshot = false;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry === undefined)
+            continue;
+        try {
+            const parsed = parsePlan(entry.plan);
+            if (parsed.window.from !== plan.window.from ||
+                parsed.window.to !== plan.window.to ||
+                planIdentity(parsed) !== identity) {
+                continue;
+            }
+            if (entry.positions !== undefined &&
+                entry.positions.from === plan.window.from &&
+                entry.positions.to === plan.window.to) {
+                return {
+                    found: true,
+                    processed: entry.positions.processed,
+                    ...(entry.positions.incomplete === true ? { incomplete: true } : {}),
+                };
+            }
+            foundWithoutSnapshot = true;
+        }
+        catch {
+            // Ignore a malformed pending entry; it cannot own a saved plan.
+        }
+    }
+    return foundWithoutSnapshot ? { found: true } : { found: false };
+}
 /**
  * Persist a Host submission before the token mint or publisher checks can
  * fail. Accepted plans stay in plan.json; pending submissions never replace
@@ -370,7 +387,9 @@ export function rememberPendingSubmission(root, planText, now = Date.now()) {
     if (incoming.window.from !== window.from || incoming.window.to !== window.to)
         return false;
     const entries = readPendingSubmissions(root);
-    const snapshot = readPositionSnapshot(root, window);
+    const snapshot = incoming.candidates.length > 0 || entries.length === 0
+        ? readPositionSnapshot(root, window)
+        : undefined;
     const savedPath = defaultPlanFile(root);
     let savedText;
     try {
@@ -386,16 +405,8 @@ export function rememberPendingSubmission(root, planText, now = Date.now()) {
                 if (index < 0)
                     return true;
                 const existing = entries[index];
-                if (existing !== undefined) {
-                    const positions = existing.positions === undefined
-                        ? snapshot
-                        : snapshot === undefined
-                            ? existing.positions
-                            : mergeSnapshots(existing.positions, snapshot);
-                    entries[index] = {
-                        plan: existing.plan,
-                        ...(positions === undefined ? {} : { positions }),
-                    };
+                if (existing !== undefined && existing.positions === undefined && snapshot !== undefined) {
+                    entries[index] = { plan: existing.plan, positions: snapshot };
                     savePendingSubmissions(root, entries);
                 }
                 return true;
@@ -408,16 +419,8 @@ export function rememberPendingSubmission(root, planText, now = Date.now()) {
     const existingIndex = entries.findIndex((entry) => entry.plan === planText);
     if (existingIndex >= 0) {
         const existing = entries[existingIndex];
-        if (existing !== undefined) {
-            const positions = existing.positions === undefined
-                ? snapshot
-                : snapshot === undefined
-                    ? existing.positions
-                    : mergeSnapshots(existing.positions, snapshot);
-            entries[existingIndex] = {
-                plan: existing.plan,
-                ...(positions === undefined ? {} : { positions }),
-            };
+        if (existing !== undefined && existing.positions === undefined && snapshot !== undefined) {
+            entries[existingIndex] = { plan: existing.plan, positions: snapshot };
         }
     }
     else {
@@ -496,64 +499,6 @@ function readRecoveryPlan(file) {
         throw new RetroError(`the saved recovery plan is unusable: ${file} (${messageOf(error)}); remove it and rerun the collection`);
     }
 }
-/** One published field two plan copies must agree on before a resume merges them. */
-function agreedField(label, field, saved, current) {
-    if (saved !== undefined && current !== undefined && saved !== current) {
-        throw new RetroError(`the saved recovery plan and the re-collected plan disagree about the ${field} of ${label}; the publication is stopped with the pending window and both plans intact`);
-    }
-    return current ?? saved;
-}
-/** Merge one candidate present in both plans; a published field must agree. */
-function mergeCandidate(saved, current, position) {
-    const label = `candidate #${String(position)}`;
-    const title = agreedField(label, '"title"', saved.title, current.title);
-    const body = agreedField(label, '"body"', saved.body, current.body);
-    const comment = agreedField(label, '"comment"', saved.comment, current.comment);
-    const match = agreedField(label, '"match"', saved.match, current.match);
-    const owningChange = agreedField(label, '"owningChange"', saved.owningChange, current.owningChange);
-    const creates = title !== undefined && body !== undefined;
-    if (!creates && comment === undefined) {
-        throw new RetroError(`the saved recovery plan and the re-collected plan leave ${label} with nothing to publish; the publication is stopped with the pending window and both plans intact`);
-    }
-    if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
-        throw new RetroError(`the saved recovery plan and the re-collected plan leave ${label} matched without a comment; the publication is stopped with the pending window and both plans intact`);
-    }
-    return {
-        key: saved.key,
-        rank: saved.rank,
-        ...(title === undefined ? {} : { title }),
-        ...(body === undefined ? {} : { body }),
-        ...(comment === undefined ? {} : { comment }),
-        ...(match === undefined ? {} : { match }),
-        ...(owningChange === undefined ? {} : { owningChange }),
-    };
-}
-/**
- * Reconcile the saved recovery plan with the plan a re-collection submits for
- * the same window. A candidate is identified by its stable key: the recovered
- * action is still owed, while the re-collection may add new evidence and the
- * match or owning change it found. A disagreement about a published field stops
- * the publication before any public write or progress change.
- */
-function reconcilePlans(recovered, current) {
-    const merged = new Map();
-    for (const candidate of recovered.candidates)
-        merged.set(candidate.key, candidate);
-    current.candidates.forEach((candidate, position) => {
-        const saved = merged.get(candidate.key);
-        merged.set(candidate.key, saved === undefined ? candidate : mergeCandidate(saved, candidate, position + 1));
-    });
-    const withheld = [...new Set([...(current.withheld ?? []), ...(recovered.withheld ?? [])])];
-    return {
-        window: current.window,
-        // Coverage is a logical AND: neither copy may upgrade a window the other
-        // observed with a gap, or a partial window would close quiet issues.
-        fullyObserved: recovered.fullyObserved && current.fullyObserved,
-        ...(current.processed === undefined ? {} : { processed: current.processed }),
-        candidates: [...merged.values()],
-        withheld,
-    };
-}
 /**
  * The stable identity of the exact plan a publication applies. The plan's own
  * `processed` map is deliberately excluded: the publisher ignores it and
@@ -568,18 +513,149 @@ export function planIdentity(plan) {
     };
     return createHash('sha256').update(JSON.stringify(identified)).digest('hex');
 }
-/** Merge pending submissions in arrival order; a newer unverified copy wins per key. */
-function mergePendingPlans(base, newer) {
+const CANDIDATE_FIELDS = [
+    'title',
+    'body',
+    'comment',
+    'match',
+    'owningChange',
+];
+/**
+ * Fold unverified submissions in arrival order. Later copies may correct
+ * unverified content, but missing match, owningChange, or comment metadata
+ * from earlier copies is retained. Field provenance lets a rejection remove
+ * only the submission that introduced a conflicting value.
+ */
+function foldPendingSubmissions(entries, incoming, incomingText, window) {
+    let currentIndex = entries.length;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index];
+        if (entry !== undefined &&
+            (entry.plan === incomingText || entry.plan.trim() === incomingText.trim())) {
+            currentIndex = index;
+            break;
+        }
+    }
+    const submissions = [];
+    entries.forEach((entry, index) => {
+        try {
+            const parsed = parsePlan(entry.plan);
+            if (parsed.window.from === window.from && parsed.window.to === window.to) {
+                submissions.push({ plan: parsed, source: index });
+            }
+        }
+        catch {
+            // A malformed unverified entry cannot replace the accepted recovery copy.
+        }
+    });
+    if (currentIndex === entries.length)
+        submissions.push({ plan: incoming, source: currentIndex });
+    let fullyObserved = true;
+    const withheld = new Set();
     const merged = new Map();
-    for (const candidate of base.candidates)
-        merged.set(candidate.key, candidate);
-    for (const candidate of newer.candidates)
-        merged.set(candidate.key, candidate);
+    for (const submission of submissions) {
+        fullyObserved = fullyObserved && submission.plan.fullyObserved;
+        for (const reason of submission.plan.withheld ?? [])
+            withheld.add(reason);
+        for (const candidate of submission.plan.candidates) {
+            const previous = merged.get(candidate.key);
+            const sources = { ...(previous?.sources ?? {}) };
+            for (const field of CANDIDATE_FIELDS) {
+                if (candidate[field] !== undefined)
+                    sources[field] = submission.source;
+            }
+            const title = candidate.title ?? previous?.candidate.title;
+            const body = candidate.body ?? previous?.candidate.body;
+            const comment = candidate.comment ?? previous?.candidate.comment;
+            const match = candidate.match ?? previous?.candidate.match;
+            const owningChange = candidate.owningChange ?? previous?.candidate.owningChange;
+            const creates = title !== undefined && body !== undefined;
+            if (!creates && comment === undefined) {
+                throw new RetroError(`the pending retro submissions leave candidate ${candidate.key} with nothing to publish; the pending window is unchanged`);
+            }
+            if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
+                throw new RetroError(`the pending retro submissions leave candidate ${candidate.key} matched without a comment; the pending window is unchanged`);
+            }
+            merged.set(candidate.key, {
+                candidate: {
+                    key: candidate.key,
+                    rank: candidate.rank,
+                    ...(title === undefined ? {} : { title }),
+                    ...(body === undefined ? {} : { body }),
+                    ...(comment === undefined ? {} : { comment }),
+                    ...(match === undefined ? {} : { match }),
+                    ...(owningChange === undefined ? {} : { owningChange }),
+                },
+                sources,
+            });
+        }
+    }
     return {
-        window: newer.window,
-        fullyObserved: base.fullyObserved && newer.fullyObserved,
-        candidates: [...merged.values()],
-        withheld: [...new Set([...(base.withheld ?? []), ...(newer.withheld ?? [])])],
+        plan: {
+            window: incoming.window,
+            fullyObserved,
+            candidates: [...merged.values()].map((entry) => entry.candidate),
+            withheld: [...withheld],
+        },
+        sources: new Map([...merged].map(([key, state]) => [key, state.sources])),
+        currentIndex,
+    };
+}
+/** Combine the folded pending overlay with the accepted plan, naming the source of a conflict. */
+function combinePendingWithRecovery(recovery, fold) {
+    if (recovery === undefined)
+        return { plan: fold.plan };
+    const merged = new Map();
+    for (const candidate of recovery.candidates)
+        merged.set(candidate.key, candidate);
+    for (const [position, candidate] of fold.plan.candidates.entries()) {
+        const saved = merged.get(candidate.key);
+        if (saved === undefined) {
+            merged.set(candidate.key, candidate);
+            continue;
+        }
+        const sources = fold.sources.get(candidate.key) ?? {};
+        for (const field of CANDIDATE_FIELDS) {
+            const savedValue = saved[field];
+            const pendingValue = candidate[field];
+            if (savedValue !== undefined && pendingValue !== undefined && savedValue !== pendingValue) {
+                return {
+                    conflict: {
+                        source: sources[field],
+                        error: new RetroError(`the saved recovery plan and the re-collected plan disagree about the "${field}" of candidate #${String(position + 1)}; the publication is stopped with the pending window and both plans intact`),
+                    },
+                };
+            }
+        }
+        const title = candidate.title ?? saved.title;
+        const body = candidate.body ?? saved.body;
+        const comment = candidate.comment ?? saved.comment;
+        const match = candidate.match ?? saved.match;
+        const owningChange = candidate.owningChange ?? saved.owningChange;
+        const creates = title !== undefined && body !== undefined;
+        if (!creates && comment === undefined) {
+            throw new RetroError(`the saved recovery plan and the re-collected plan leave candidate #${String(position + 1)} with nothing to publish; the publication is stopped with the pending window and both plans intact`);
+        }
+        if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
+            throw new RetroError(`the saved recovery plan and the re-collected plan leave candidate #${String(position + 1)} matched without a comment; the publication is stopped with the pending window and both plans intact`);
+        }
+        merged.set(candidate.key, {
+            key: saved.key,
+            rank: saved.rank,
+            ...(title === undefined ? {} : { title }),
+            ...(body === undefined ? {} : { body }),
+            ...(comment === undefined ? {} : { comment }),
+            ...(match === undefined ? {} : { match }),
+            ...(owningChange === undefined ? {} : { owningChange }),
+        });
+    }
+    return {
+        plan: {
+            window: fold.plan.window,
+            fullyObserved: recovery.fullyObserved && fold.plan.fullyObserved,
+            candidates: [...merged.values()],
+            withheld: [...new Set([...(fold.plan.withheld ?? []), ...(recovery.withheld ?? [])])],
+        },
     };
 }
 /** Read private progress; malformed state is reported, never silently reset. */
@@ -777,29 +853,6 @@ function stampPositions(file, window, processed, plan) {
         accepted: { plan, processed },
     }, null, 2)}\n`, 'utf8');
     renameSync(temporary, file);
-}
-/** Drop unconfirmed positions after rejecting a pending submission. */
-function discardUnconfirmedPositions(window, stored, keptPlanId) {
-    if (stored.file === undefined)
-        return false;
-    const accepted = stored.accepted ??
-        (stored.plan === undefined ? undefined : { plan: stored.plan, processed: stored.processed });
-    const confirmed = keptPlanId !== undefined && accepted?.plan === keptPlanId ? accepted.processed : {};
-    const dropped = Object.entries(stored.processed).some(([session, seq]) => seq > (confirmed[session] ?? -1));
-    if (!dropped)
-        return false;
-    const temporary = `${stored.file}.${String(process.pid)}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify({
-        from: window.from,
-        to: window.to,
-        processed: confirmed,
-        ...(keptPlanId !== undefined && accepted?.plan === keptPlanId
-            ? { accepted: { plan: keptPlanId, processed: confirmed } }
-            : {}),
-        incomplete: true,
-    }, null, 2)}\n`, 'utf8');
-    renameSync(temporary, stored.file);
-    return true;
 }
 /** One publisher at a time per checkout. */
 function acquireLock(root, now) {
@@ -1794,39 +1847,39 @@ export function publishPlan(options) {
             throw new RetroError(`the plan window (${incomingPlan.window.from ?? 'start'}..${incomingPlan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`);
         }
         let pendingEntries = readPendingSubmissions(options.root);
-        const savedRaw = existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined;
-        const savedProvisional = savedRaw !== undefined && pendingEntries.some((entry) => entry.plan === savedRaw);
+        let savedRaw = existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined;
+        let savedProvisional = savedRaw !== undefined && pendingEntries.some((entry) => entry.plan === savedRaw);
         let recovery;
         if (savedRaw !== undefined && !savedProvisional)
             recovery = readRecoveryPlan(savedPlan);
         const hasRecovery = recovery !== undefined &&
             recovery.window.from === window.from &&
             recovery.window.to === window.to;
-        const pendingPlans = [];
-        for (const entry of pendingEntries) {
-            try {
-                const parsed = parsePlan(entry.plan);
-                if (parsed.window.from === window.from && parsed.window.to === window.to) {
-                    pendingPlans.push(parsed);
-                }
+        const dropOrphanedProvisional = () => {
+            if (savedProvisional &&
+                savedRaw !== undefined &&
+                !pendingEntries.some((entry) => entry.plan === savedRaw)) {
+                rmSync(savedPlan, { force: true });
+                savedRaw = undefined;
+                savedProvisional = false;
             }
-            catch {
-                // A malformed unverified entry cannot replace the accepted recovery copy.
+        };
+        let fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window);
+        let combinedResult = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold);
+        while ('conflict' in combinedResult) {
+            const { conflict } = combinedResult;
+            const isCurrent = conflict.source === fold.currentIndex;
+            if (conflict.source !== undefined && conflict.source < pendingEntries.length) {
+                pendingEntries = pendingEntries.filter((_, index) => index !== conflict.source);
+                savePendingSubmissions(options.root, pendingEntries);
+                dropOrphanedProvisional();
             }
+            if (isCurrent || conflict.source === undefined)
+                throw conflict.error;
+            fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window);
+            combinedResult = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold);
         }
-        let combined;
-        for (const pending of pendingPlans) {
-            combined = combined === undefined ? pending : mergePendingPlans(combined, pending);
-        }
-        combined = combined === undefined ? incomingPlan : mergePendingPlans(combined, incomingPlan);
-        let plan;
-        try {
-            plan = hasRecovery && recovery !== undefined ? reconcilePlans(recovery, combined) : combined;
-        }
-        catch (error) {
-            clearPendingSubmissions(options.root);
-            throw error;
-        }
+        let plan = combinedResult.plan;
         let provisionalWritten = false;
         if (replacesSaved && savedRaw === undefined) {
             const provisionalText = planIdentity(plan) === planIdentity(incomingPlan)
@@ -1844,7 +1897,9 @@ export function publishPlan(options) {
                     return entry;
                 try {
                     const parsed = parsePlan(entry.plan);
-                    if (parsed.window.from === window.from && parsed.window.to === window.to) {
+                    if (parsed.window.from === window.from &&
+                        parsed.window.to === window.to &&
+                        parsed.candidates.length > 0) {
                         pendingChanged = true;
                         return {
                             ...entry,
@@ -1870,42 +1925,6 @@ export function publishPlan(options) {
                 ? undefined
                 : { plan: storedPositions.plan, processed: storedPositions.processed });
         const recoveryId = hasRecovery && recovery !== undefined ? planIdentity(recovery) : undefined;
-        let activePending = pendingEntries.flatMap((entry) => {
-            if (entry.positions === undefined)
-                return [];
-            try {
-                const parsed = parsePlan(entry.plan);
-                return parsed.window.from === window.from &&
-                    parsed.window.to === window.to &&
-                    entry.positions.from === window.from &&
-                    entry.positions.to === window.to
-                    ? [entry.positions]
-                    : [];
-            }
-            catch {
-                return [];
-            }
-        });
-        let coverageAdjusted = false;
-        if (storedPositions.incomplete === true && plan.fullyObserved) {
-            const union = {};
-            const mergeInto = (source) => {
-                for (const [session, seq] of Object.entries(source)) {
-                    union[session] = Math.max(union[session] ?? -1, seq);
-                }
-            };
-            if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
-                mergeInto(acceptedBinding.processed);
-            }
-            for (const snapshot of activePending)
-                mergeInto(snapshot.processed);
-            const completeCover = activePending.some((snapshot) => snapshot.incomplete !== true &&
-                Object.entries(union).every(([session, seq]) => (snapshot.processed[session] ?? -1) >= seq));
-            if (!completeCover) {
-                plan = { ...plan, fullyObserved: false };
-                coverageAdjusted = true;
-            }
-        }
         const check = checkPrerequisites(options.command);
         if (check.ok === false)
             throw new RetroError(check.remedy, 2);
@@ -1940,66 +1959,100 @@ export function publishPlan(options) {
                 }
             }
         };
-        let validationError;
-        let positionsDiscarded = false;
-        try {
-            validateCandidates(plan);
-        }
-        catch (error) {
-            if (incomingPlan.candidates.length === 0 &&
-                hasRecovery &&
-                recovery !== undefined &&
-                pendingEntries.length > 0) {
-                clearPendingSubmissions(options.root);
-                pendingEntries = [];
-                activePending = [];
-                plan = recovery;
-                if (coverageAdjusted && plan.fullyObserved) {
-                    plan = { ...plan, fullyObserved: false };
-                }
-                if (recoveryId !== undefined &&
-                    discardUnconfirmedPositions(window, storedPositions, recoveryId)) {
-                    positionsDiscarded = true;
-                    if (plan.fullyObserved) {
-                        plan = { ...plan, fullyObserved: false };
-                        coverageAdjusted = true;
+        const pendingSnapshots = () => pendingEntries.flatMap((entry) => {
+            if (entry.positions === undefined)
+                return [];
+            try {
+                const parsed = parsePlan(entry.plan);
+                return parsed.window.from === window.from &&
+                    parsed.window.to === window.to &&
+                    entry.positions.from === window.from &&
+                    entry.positions.to === window.to
+                    ? [entry.positions]
+                    : [];
+            }
+            catch {
+                return [];
+            }
+        });
+        let unresolvedValidation;
+        let rejectedCurrent = false;
+        for (;;) {
+            try {
+                validateCandidates(plan);
+                break;
+            }
+            catch (error) {
+                unresolvedValidation = error;
+                const failing = [];
+                pendingEntries.forEach((entry, index) => {
+                    try {
+                        const parsed = parsePlan(entry.plan);
+                        if (parsed.window.from === window.from && parsed.window.to === window.to) {
+                            validateCandidates(parsed);
+                        }
+                    }
+                    catch {
+                        failing.push(index);
+                    }
+                });
+                let incomingFails = false;
+                if (fold.currentIndex === pendingEntries.length) {
+                    try {
+                        validateCandidates(incomingPlan);
+                    }
+                    catch {
+                        incomingFails = true;
                     }
                 }
-                try {
-                    validateCandidates(plan);
+                if (failing.length === 0 && !incomingFails)
+                    break;
+                const currentActual = fold.currentIndex < pendingEntries.length ? fold.currentIndex : undefined;
+                const currentRejected = incomingFails || (currentActual !== undefined && failing.includes(currentActual));
+                if (failing.length > 0) {
+                    pendingEntries = pendingEntries.filter((_, index) => !failing.includes(index));
+                    savePendingSubmissions(options.root, pendingEntries);
+                    dropOrphanedProvisional();
                 }
-                catch (secondError) {
-                    validationError = secondError;
+                if (currentRejected) {
+                    rejectedCurrent = true;
+                    break;
                 }
-            }
-            else {
-                validationError = error;
+                fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window);
+                const rebuilt = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold);
+                if ('conflict' in rebuilt) {
+                    unresolvedValidation = rebuilt.conflict.error;
+                    break;
+                }
+                plan = rebuilt.plan;
+                unresolvedValidation = undefined;
             }
         }
-        if (validationError !== undefined) {
-            clearPendingSubmissions(options.root);
-            pendingEntries = [];
-            activePending = [];
-            discardUnconfirmedPositions(window, storedPositions, recoveryId);
-            if (savedProvisional && savedRaw !== undefined) {
-                let keep = false;
-                try {
-                    const solo = parsePlan(savedRaw);
-                    if (solo.window.from === window.from && solo.window.to === window.to) {
-                        validateCandidates(solo);
-                        keep = true;
-                    }
-                }
-                catch {
-                    keep = false;
-                }
-                if (!keep)
-                    rmSync(savedPlan, { force: true });
-            }
-            else if (provisionalWritten) {
+        if (rejectedCurrent || unresolvedValidation !== undefined) {
+            if (provisionalWritten)
                 rmSync(savedPlan, { force: true });
+            throw unresolvedValidation;
+        }
+        const activePending = pendingSnapshots();
+        let coverageAdjusted = false;
+        if (storedPositions.incomplete === true && plan.fullyObserved) {
+            const union = {};
+            const mergeInto = (source) => {
+                for (const [session, seq] of Object.entries(source)) {
+                    union[session] = Math.max(union[session] ?? -1, seq);
+                }
+            };
+            if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
+                mergeInto(acceptedBinding.processed);
             }
-            throw validationError;
+            for (const snapshot of activePending)
+                mergeInto(snapshot.processed);
+            const completeCover = activePending.some((snapshot) => snapshot.incomplete !== true &&
+                Object.entries(union).every(([session, seq]) => (snapshot.processed[session] ?? -1) >= seq));
+            if (!completeCover) {
+                plan = { ...plan, fullyObserved: false };
+                coverageAdjusted = true;
+            }
         }
         const planId = planIdentity(plan);
         // Positions are bound to the plan that observed them: a changed plan
@@ -2008,7 +2061,6 @@ export function publishPlan(options) {
         if (storedPositions.file !== undefined &&
             storedPositions.plan !== undefined &&
             storedPositions.plan !== planId) {
-            clearPendingSubmissions(options.root);
             if (provisionalWritten)
                 rmSync(savedPlan, { force: true });
             throw new RetroError(`the stored evidence positions for window ${window.id} were bound to a different plan; rerun the evidence tool for this window and rebuild the plan, the pending window and the saved recovery plan are unchanged`);
@@ -2019,25 +2071,16 @@ export function publishPlan(options) {
                 chosenPositions[session] = Math.max(chosenPositions[session] ?? -1, seq);
             }
         };
-        let haveChosen = false;
         if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
             mergeChosen(acceptedBinding.processed);
-            haveChosen = true;
         }
-        for (const snapshot of activePending) {
+        for (const snapshot of activePending)
             mergeChosen(snapshot.processed);
-            haveChosen = true;
-        }
-        if (storedPositions.plan === planId) {
+        if (storedPositions.plan === planId)
             mergeChosen(storedPositions.processed);
-            haveChosen = true;
-        }
-        if (pendingEntries.length === 0 && storedPositions.plan === undefined && !positionsDiscarded) {
+        if (pendingEntries.length === 0 && storedPositions.plan === undefined) {
             mergeChosen(storedPositions.processed);
-            haveChosen = true;
         }
-        if (!haveChosen)
-            mergeChosen(storedPositions.processed);
         if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
             stampPositions(storedPositions.file, window, chosenPositions, planId);
         }

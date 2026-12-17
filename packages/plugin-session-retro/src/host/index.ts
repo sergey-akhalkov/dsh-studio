@@ -14,6 +14,7 @@ import {
   defaultPlanFile,
   main,
   parsePlan,
+  pendingSubmissionSnapshotForPlan,
   planIdentity,
   processCommand,
   releaseLock,
@@ -273,8 +274,19 @@ function storePositions(
       }
       if (saved.window.from === window.from && saved.window.to === window.to) {
         if (existingAccepted === undefined) {
-          // No verified binding yet: the saved plan was built from these positions.
-          covered = previousCurrent
+          // A provisional plan covers only the positions recorded by its own
+          // pending submission, never every position from a later collection.
+          const pending = pendingSubmissionSnapshotForPlan(root, saved)
+          if (pending.found) {
+            if (pending.processed !== undefined) {
+              covered = { ...pending.processed }
+              if (pending.incomplete === true) incomplete = true
+            } else {
+              // Legacy/Host-read-failure fallback: the submission exists without
+              // a snapshot, so the prior collection is its only position record.
+              covered = previousCurrent
+            }
+          }
         } else if (planIdentity(saved) === existingAccepted.plan) {
           covered = existingAccepted.processed
           preservedAccepted = existingAccepted

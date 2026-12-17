@@ -378,27 +378,6 @@ function positionMap(value: unknown): Record<string, number> | undefined {
   return processed
 }
 
-function mergePositionMaps(
-  left: Readonly<Record<string, number>>,
-  right: Readonly<Record<string, number>>,
-): Record<string, number> {
-  const merged: Record<string, number> = { ...left }
-  for (const [session, seq] of Object.entries(right)) {
-    merged[session] = Math.max(merged[session] ?? -1, seq)
-  }
-  return merged
-}
-
-function mergeSnapshots(left: PositionSnapshot, right: PositionSnapshot): PositionSnapshot {
-  const incomplete = left.incomplete === true && right.incomplete === true
-  return {
-    from: left.from,
-    to: left.to,
-    processed: mergePositionMaps(left.processed, right.processed),
-    ...(incomplete ? { incomplete: true } : {}),
-  }
-}
-
 function readPositionSnapshot(root: string, window: PendingWindow): PositionSnapshot | undefined {
   const file = resolve(root, PROGRESS_DIRECTORY, positionsFileName(window))
   let parsed: unknown
@@ -489,6 +468,49 @@ function savePendingSubmissions(root: string, entries: readonly PendingSubmissio
   renameSync(temporary, file)
 }
 
+/** Positions recorded by the pending submission with this exact plan identity. */
+export function pendingSubmissionSnapshotForPlan(
+  root: string,
+  plan: Plan,
+): {
+  readonly found: boolean
+  readonly processed?: Readonly<Record<string, number>>
+  readonly incomplete?: boolean
+} {
+  const entries = readPendingSubmissions(root)
+  const identity = planIdentity(plan)
+  let foundWithoutSnapshot = false
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry === undefined) continue
+    try {
+      const parsed = parsePlan(entry.plan)
+      if (
+        parsed.window.from !== plan.window.from ||
+        parsed.window.to !== plan.window.to ||
+        planIdentity(parsed) !== identity
+      ) {
+        continue
+      }
+      if (
+        entry.positions !== undefined &&
+        entry.positions.from === plan.window.from &&
+        entry.positions.to === plan.window.to
+      ) {
+        return {
+          found: true,
+          processed: entry.positions.processed,
+          ...(entry.positions.incomplete === true ? { incomplete: true } : {}),
+        }
+      }
+      foundWithoutSnapshot = true
+    } catch {
+      // Ignore a malformed pending entry; it cannot own a saved plan.
+    }
+  }
+  return foundWithoutSnapshot ? { found: true } : { found: false }
+}
+
 /**
  * Persist a Host submission before the token mint or publisher checks can
  * fail. Accepted plans stay in plan.json; pending submissions never replace
@@ -515,7 +537,10 @@ export function rememberPendingSubmission(
   const window = progress.pending ?? windowFor(progress, now)
   if (incoming.window.from !== window.from || incoming.window.to !== window.to) return false
   const entries = readPendingSubmissions(root)
-  const snapshot = readPositionSnapshot(root, window)
+  const snapshot =
+    incoming.candidates.length > 0 || entries.length === 0
+      ? readPositionSnapshot(root, window)
+      : undefined
   const savedPath = defaultPlanFile(root)
   let savedText: string | undefined
   try {
@@ -529,17 +554,8 @@ export function rememberPendingSubmission(
         const index = entries.findIndex((entry) => entry.plan === savedText)
         if (index < 0) return true
         const existing = entries[index]
-        if (existing !== undefined) {
-          const positions =
-            existing.positions === undefined
-              ? snapshot
-              : snapshot === undefined
-                ? existing.positions
-                : mergeSnapshots(existing.positions, snapshot)
-          entries[index] = {
-            plan: existing.plan,
-            ...(positions === undefined ? {} : { positions }),
-          }
+        if (existing !== undefined && existing.positions === undefined && snapshot !== undefined) {
+          entries[index] = { plan: existing.plan, positions: snapshot }
           savePendingSubmissions(root, entries)
         }
         return true
@@ -551,17 +567,8 @@ export function rememberPendingSubmission(
   const existingIndex = entries.findIndex((entry) => entry.plan === planText)
   if (existingIndex >= 0) {
     const existing = entries[existingIndex]
-    if (existing !== undefined) {
-      const positions =
-        existing.positions === undefined
-          ? snapshot
-          : snapshot === undefined
-            ? existing.positions
-            : mergeSnapshots(existing.positions, snapshot)
-      entries[existingIndex] = {
-        plan: existing.plan,
-        ...(positions === undefined ? {} : { positions }),
-      }
+    if (existing !== undefined && existing.positions === undefined && snapshot !== undefined) {
+      entries[existingIndex] = { plan: existing.plan, positions: snapshot }
     }
   } else {
     entries.push({ plan: planText, ...(snapshot === undefined ? {} : { positions: snapshot }) })
@@ -651,89 +658,6 @@ function readRecoveryPlan(file: string): Plan {
   }
 }
 
-/** One published field two plan copies must agree on before a resume merges them. */
-function agreedField<T>(
-  label: string,
-  field: string,
-  saved: T | undefined,
-  current: T | undefined,
-): T | undefined {
-  if (saved !== undefined && current !== undefined && saved !== current) {
-    throw new RetroError(
-      `the saved recovery plan and the re-collected plan disagree about the ${field} of ${label}; the publication is stopped with the pending window and both plans intact`,
-    )
-  }
-  return current ?? saved
-}
-
-/** Merge one candidate present in both plans; a published field must agree. */
-function mergeCandidate(
-  saved: PlanCandidate,
-  current: PlanCandidate,
-  position: number,
-): PlanCandidate {
-  const label = `candidate #${String(position)}`
-  const title = agreedField(label, '"title"', saved.title, current.title)
-  const body = agreedField(label, '"body"', saved.body, current.body)
-  const comment = agreedField(label, '"comment"', saved.comment, current.comment)
-  const match = agreedField(label, '"match"', saved.match, current.match)
-  const owningChange = agreedField(
-    label,
-    '"owningChange"',
-    saved.owningChange,
-    current.owningChange,
-  )
-  const creates = title !== undefined && body !== undefined
-  if (!creates && comment === undefined) {
-    throw new RetroError(
-      `the saved recovery plan and the re-collected plan leave ${label} with nothing to publish; the publication is stopped with the pending window and both plans intact`,
-    )
-  }
-  if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
-    throw new RetroError(
-      `the saved recovery plan and the re-collected plan leave ${label} matched without a comment; the publication is stopped with the pending window and both plans intact`,
-    )
-  }
-  return {
-    key: saved.key,
-    rank: saved.rank,
-    ...(title === undefined ? {} : { title }),
-    ...(body === undefined ? {} : { body }),
-    ...(comment === undefined ? {} : { comment }),
-    ...(match === undefined ? {} : { match }),
-    ...(owningChange === undefined ? {} : { owningChange }),
-  }
-}
-
-/**
- * Reconcile the saved recovery plan with the plan a re-collection submits for
- * the same window. A candidate is identified by its stable key: the recovered
- * action is still owed, while the re-collection may add new evidence and the
- * match or owning change it found. A disagreement about a published field stops
- * the publication before any public write or progress change.
- */
-function reconcilePlans(recovered: Plan, current: Plan): Plan {
-  const merged = new Map<string, PlanCandidate>()
-  for (const candidate of recovered.candidates) merged.set(candidate.key, candidate)
-  current.candidates.forEach((candidate, position) => {
-    const saved = merged.get(candidate.key)
-    merged.set(
-      candidate.key,
-      saved === undefined ? candidate : mergeCandidate(saved, candidate, position + 1),
-    )
-  })
-  const withheld = [...new Set([...(current.withheld ?? []), ...(recovered.withheld ?? [])])]
-  return {
-    window: current.window,
-    // Coverage is a logical AND: neither copy may upgrade a window the other
-    // observed with a gap, or a partial window would close quiet issues.
-    fullyObserved: recovered.fullyObserved && current.fullyObserved,
-    ...(current.processed === undefined ? {} : { processed: current.processed }),
-    candidates: [...merged.values()],
-    withheld,
-  }
-}
-
 /**
  * The stable identity of the exact plan a publication applies. The plan's own
  * `processed` map is deliberately excluded: the publisher ignores it and
@@ -749,16 +673,183 @@ export function planIdentity(plan: Plan): string {
   return createHash('sha256').update(JSON.stringify(identified)).digest('hex')
 }
 
-/** Merge pending submissions in arrival order; a newer unverified copy wins per key. */
-function mergePendingPlans(base: Plan, newer: Plan): Plan {
-  const merged = new Map<string, PlanCandidate>()
-  for (const candidate of base.candidates) merged.set(candidate.key, candidate)
-  for (const candidate of newer.candidates) merged.set(candidate.key, candidate)
+type CandidateField = 'title' | 'body' | 'comment' | 'match' | 'owningChange'
+
+const CANDIDATE_FIELDS: readonly CandidateField[] = [
+  'title',
+  'body',
+  'comment',
+  'match',
+  'owningChange',
+]
+
+interface PendingFold {
+  readonly plan: Plan
+  readonly sources: ReadonlyMap<string, Partial<Record<CandidateField, number>>>
+  /** Index in the pending file, or entries.length for an incoming plan not yet stored. */
+  readonly currentIndex: number
+}
+
+/**
+ * Fold unverified submissions in arrival order. Later copies may correct
+ * unverified content, but missing match, owningChange, or comment metadata
+ * from earlier copies is retained. Field provenance lets a rejection remove
+ * only the submission that introduced a conflicting value.
+ */
+function foldPendingSubmissions(
+  entries: readonly PendingSubmission[],
+  incoming: Plan,
+  incomingText: string,
+  window: { readonly from: string | null; readonly to: string },
+): PendingFold {
+  interface State {
+    candidate: PlanCandidate
+    sources: Partial<Record<CandidateField, number>>
+  }
+  let currentIndex = entries.length
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (
+      entry !== undefined &&
+      (entry.plan === incomingText || entry.plan.trim() === incomingText.trim())
+    ) {
+      currentIndex = index
+      break
+    }
+  }
+  const submissions: Array<{ readonly plan: Plan; readonly source: number }> = []
+  entries.forEach((entry, index) => {
+    try {
+      const parsed = parsePlan(entry.plan)
+      if (parsed.window.from === window.from && parsed.window.to === window.to) {
+        submissions.push({ plan: parsed, source: index })
+      }
+    } catch {
+      // A malformed unverified entry cannot replace the accepted recovery copy.
+    }
+  })
+  if (currentIndex === entries.length) submissions.push({ plan: incoming, source: currentIndex })
+  let fullyObserved = true
+  const withheld = new Set<string>()
+  const merged = new Map<string, State>()
+  for (const submission of submissions) {
+    fullyObserved = fullyObserved && submission.plan.fullyObserved
+    for (const reason of submission.plan.withheld ?? []) withheld.add(reason)
+    for (const candidate of submission.plan.candidates) {
+      const previous = merged.get(candidate.key)
+      const sources: Partial<Record<CandidateField, number>> = { ...(previous?.sources ?? {}) }
+      for (const field of CANDIDATE_FIELDS) {
+        if (candidate[field] !== undefined) sources[field] = submission.source
+      }
+      const title = candidate.title ?? previous?.candidate.title
+      const body = candidate.body ?? previous?.candidate.body
+      const comment = candidate.comment ?? previous?.candidate.comment
+      const match = candidate.match ?? previous?.candidate.match
+      const owningChange = candidate.owningChange ?? previous?.candidate.owningChange
+      const creates = title !== undefined && body !== undefined
+      if (!creates && comment === undefined) {
+        throw new RetroError(
+          `the pending retro submissions leave candidate ${candidate.key} with nothing to publish; the pending window is unchanged`,
+        )
+      }
+      if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
+        throw new RetroError(
+          `the pending retro submissions leave candidate ${candidate.key} matched without a comment; the pending window is unchanged`,
+        )
+      }
+      merged.set(candidate.key, {
+        candidate: {
+          key: candidate.key,
+          rank: candidate.rank,
+          ...(title === undefined ? {} : { title }),
+          ...(body === undefined ? {} : { body }),
+          ...(comment === undefined ? {} : { comment }),
+          ...(match === undefined ? {} : { match }),
+          ...(owningChange === undefined ? {} : { owningChange }),
+        },
+        sources,
+      })
+    }
+  }
   return {
-    window: newer.window,
-    fullyObserved: base.fullyObserved && newer.fullyObserved,
-    candidates: [...merged.values()],
-    withheld: [...new Set([...(base.withheld ?? []), ...(newer.withheld ?? [])])],
+    plan: {
+      window: incoming.window,
+      fullyObserved,
+      candidates: [...merged.values()].map((entry) => entry.candidate),
+      withheld: [...withheld],
+    },
+    sources: new Map([...merged].map(([key, state]) => [key, state.sources])),
+    currentIndex,
+  }
+}
+
+interface PendingConflict {
+  readonly error: RetroError
+  readonly source: number | undefined
+}
+
+/** Combine the folded pending overlay with the accepted plan, naming the source of a conflict. */
+function combinePendingWithRecovery(
+  recovery: Plan | undefined,
+  fold: PendingFold,
+): { readonly plan: Plan } | { readonly conflict: PendingConflict } {
+  if (recovery === undefined) return { plan: fold.plan }
+  const merged = new Map<string, PlanCandidate>()
+  for (const candidate of recovery.candidates) merged.set(candidate.key, candidate)
+  for (const [position, candidate] of fold.plan.candidates.entries()) {
+    const saved = merged.get(candidate.key)
+    if (saved === undefined) {
+      merged.set(candidate.key, candidate)
+      continue
+    }
+    const sources = fold.sources.get(candidate.key) ?? {}
+    for (const field of CANDIDATE_FIELDS) {
+      const savedValue = saved[field]
+      const pendingValue = candidate[field]
+      if (savedValue !== undefined && pendingValue !== undefined && savedValue !== pendingValue) {
+        return {
+          conflict: {
+            source: sources[field],
+            error: new RetroError(
+              `the saved recovery plan and the re-collected plan disagree about the "${field}" of candidate #${String(position + 1)}; the publication is stopped with the pending window and both plans intact`,
+            ),
+          },
+        }
+      }
+    }
+    const title = candidate.title ?? saved.title
+    const body = candidate.body ?? saved.body
+    const comment = candidate.comment ?? saved.comment
+    const match = candidate.match ?? saved.match
+    const owningChange = candidate.owningChange ?? saved.owningChange
+    const creates = title !== undefined && body !== undefined
+    if (!creates && comment === undefined) {
+      throw new RetroError(
+        `the saved recovery plan and the re-collected plan leave candidate #${String(position + 1)} with nothing to publish; the publication is stopped with the pending window and both plans intact`,
+      )
+    }
+    if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
+      throw new RetroError(
+        `the saved recovery plan and the re-collected plan leave candidate #${String(position + 1)} matched without a comment; the publication is stopped with the pending window and both plans intact`,
+      )
+    }
+    merged.set(candidate.key, {
+      key: saved.key,
+      rank: saved.rank,
+      ...(title === undefined ? {} : { title }),
+      ...(body === undefined ? {} : { body }),
+      ...(comment === undefined ? {} : { comment }),
+      ...(match === undefined ? {} : { match }),
+      ...(owningChange === undefined ? {} : { owningChange }),
+    })
+  }
+  return {
+    plan: {
+      window: fold.plan.window,
+      fullyObserved: recovery.fullyObserved && fold.plan.fullyObserved,
+      candidates: [...merged.values()],
+      withheld: [...new Set([...(fold.plan.withheld ?? []), ...(recovery.withheld ?? [])])],
+    },
   }
 }
 
@@ -995,44 +1086,6 @@ function stampPositions(
     'utf8',
   )
   renameSync(temporary, file)
-}
-
-/** Drop unconfirmed positions after rejecting a pending submission. */
-function discardUnconfirmedPositions(
-  window: PendingWindow,
-  stored: StoredPositions,
-  keptPlanId: string | undefined,
-): boolean {
-  if (stored.file === undefined) return false
-  const accepted =
-    stored.accepted ??
-    (stored.plan === undefined ? undefined : { plan: stored.plan, processed: stored.processed })
-  const confirmed =
-    keptPlanId !== undefined && accepted?.plan === keptPlanId ? accepted.processed : {}
-  const dropped = Object.entries(stored.processed).some(
-    ([session, seq]) => seq > (confirmed[session] ?? -1),
-  )
-  if (!dropped) return false
-  const temporary = `${stored.file}.${String(process.pid)}.${randomUUID()}.tmp`
-  writeFileSync(
-    temporary,
-    `${JSON.stringify(
-      {
-        from: window.from,
-        to: window.to,
-        processed: confirmed,
-        ...(keptPlanId !== undefined && accepted?.plan === keptPlanId
-          ? { accepted: { plan: keptPlanId, processed: confirmed } }
-          : {}),
-        incomplete: true,
-      },
-      null,
-      2,
-    )}\n`,
-    'utf8',
-  )
-  renameSync(temporary, stored.file)
-  return true
 }
 
 /** One publisher at a time per checkout. */
@@ -2290,8 +2343,8 @@ export function publishPlan(options: PublishOptions): PublishResult {
       )
     }
     let pendingEntries = readPendingSubmissions(options.root)
-    const savedRaw = existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
-    const savedProvisional =
+    let savedRaw = existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
+    let savedProvisional =
       savedRaw !== undefined && pendingEntries.some((entry) => entry.plan === savedRaw)
     let recovery: Plan | undefined
     if (savedRaw !== undefined && !savedProvisional) recovery = readRecoveryPlan(savedPlan)
@@ -2299,29 +2352,32 @@ export function publishPlan(options: PublishOptions): PublishResult {
       recovery !== undefined &&
       recovery.window.from === window.from &&
       recovery.window.to === window.to
-    const pendingPlans: Plan[] = []
-    for (const entry of pendingEntries) {
-      try {
-        const parsed = parsePlan(entry.plan)
-        if (parsed.window.from === window.from && parsed.window.to === window.to) {
-          pendingPlans.push(parsed)
-        }
-      } catch {
-        // A malformed unverified entry cannot replace the accepted recovery copy.
+    const dropOrphanedProvisional = (): void => {
+      if (
+        savedProvisional &&
+        savedRaw !== undefined &&
+        !pendingEntries.some((entry) => entry.plan === savedRaw)
+      ) {
+        rmSync(savedPlan, { force: true })
+        savedRaw = undefined
+        savedProvisional = false
       }
     }
-    let combined: Plan | undefined
-    for (const pending of pendingPlans) {
-      combined = combined === undefined ? pending : mergePendingPlans(combined, pending)
+    let fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window)
+    let combinedResult = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold)
+    while ('conflict' in combinedResult) {
+      const { conflict } = combinedResult
+      const isCurrent = conflict.source === fold.currentIndex
+      if (conflict.source !== undefined && conflict.source < pendingEntries.length) {
+        pendingEntries = pendingEntries.filter((_, index) => index !== conflict.source)
+        savePendingSubmissions(options.root, pendingEntries)
+        dropOrphanedProvisional()
+      }
+      if (isCurrent || conflict.source === undefined) throw conflict.error
+      fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window)
+      combinedResult = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold)
     }
-    combined = combined === undefined ? incomingPlan : mergePendingPlans(combined, incomingPlan)
-    let plan: Plan
-    try {
-      plan = hasRecovery && recovery !== undefined ? reconcilePlans(recovery, combined) : combined
-    } catch (error) {
-      clearPendingSubmissions(options.root)
-      throw error
-    }
+    let plan = combinedResult.plan
     let provisionalWritten = false
     if (replacesSaved && savedRaw === undefined) {
       const provisionalText =
@@ -2339,7 +2395,11 @@ export function publishPlan(options: PublishOptions): PublishResult {
         if (entry.positions !== undefined) return entry
         try {
           const parsed = parsePlan(entry.plan)
-          if (parsed.window.from === window.from && parsed.window.to === window.to) {
+          if (
+            parsed.window.from === window.from &&
+            parsed.window.to === window.to &&
+            parsed.candidates.length > 0
+          ) {
             pendingChanged = true
             return {
               ...entry,
@@ -2364,44 +2424,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
         ? undefined
         : { plan: storedPositions.plan, processed: storedPositions.processed })
     const recoveryId = hasRecovery && recovery !== undefined ? planIdentity(recovery) : undefined
-    let activePending = pendingEntries.flatMap((entry) => {
-      if (entry.positions === undefined) return []
-      try {
-        const parsed = parsePlan(entry.plan)
-        return parsed.window.from === window.from &&
-          parsed.window.to === window.to &&
-          entry.positions.from === window.from &&
-          entry.positions.to === window.to
-          ? [entry.positions]
-          : []
-      } catch {
-        return []
-      }
-    })
-    let coverageAdjusted = false
-    if (storedPositions.incomplete === true && plan.fullyObserved) {
-      const union: Record<string, number> = {}
-      const mergeInto = (source: Readonly<Record<string, number>>): void => {
-        for (const [session, seq] of Object.entries(source)) {
-          union[session] = Math.max(union[session] ?? -1, seq)
-        }
-      }
-      if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
-        mergeInto(acceptedBinding.processed)
-      }
-      for (const snapshot of activePending) mergeInto(snapshot.processed)
-      const completeCover = activePending.some(
-        (snapshot) =>
-          snapshot.incomplete !== true &&
-          Object.entries(union).every(
-            ([session, seq]) => (snapshot.processed[session] ?? -1) >= seq,
-          ),
-      )
-      if (!completeCover) {
-        plan = { ...plan, fullyObserved: false }
-        coverageAdjusted = true
-      }
-    }
 
     const check = checkPrerequisites(options.command)
     if (check.ok === false) throw new RetroError(check.remedy, 2)
@@ -2447,64 +2469,100 @@ export function publishPlan(options: PublishOptions): PublishResult {
         }
       }
     }
-    let validationError: unknown
-    let positionsDiscarded = false
-    try {
-      validateCandidates(plan)
-    } catch (error) {
-      if (
-        incomingPlan.candidates.length === 0 &&
-        hasRecovery &&
-        recovery !== undefined &&
-        pendingEntries.length > 0
-      ) {
-        clearPendingSubmissions(options.root)
-        pendingEntries = []
-        activePending = []
-        plan = recovery
-        if (coverageAdjusted && plan.fullyObserved) {
-          plan = { ...plan, fullyObserved: false }
+    const pendingSnapshots = (): PositionSnapshot[] =>
+      pendingEntries.flatMap((entry) => {
+        if (entry.positions === undefined) return []
+        try {
+          const parsed = parsePlan(entry.plan)
+          return parsed.window.from === window.from &&
+            parsed.window.to === window.to &&
+            entry.positions.from === window.from &&
+            entry.positions.to === window.to
+            ? [entry.positions]
+            : []
+        } catch {
+          return []
         }
-        if (
-          recoveryId !== undefined &&
-          discardUnconfirmedPositions(window, storedPositions, recoveryId)
-        ) {
-          positionsDiscarded = true
-          if (plan.fullyObserved) {
-            plan = { ...plan, fullyObserved: false }
-            coverageAdjusted = true
+      })
+    let unresolvedValidation: unknown
+    let rejectedCurrent = false
+    for (;;) {
+      try {
+        validateCandidates(plan)
+        break
+      } catch (error) {
+        unresolvedValidation = error
+        const failing: number[] = []
+        pendingEntries.forEach((entry, index) => {
+          try {
+            const parsed = parsePlan(entry.plan)
+            if (parsed.window.from === window.from && parsed.window.to === window.to) {
+              validateCandidates(parsed)
+            }
+          } catch {
+            failing.push(index)
+          }
+        })
+        let incomingFails = false
+        if (fold.currentIndex === pendingEntries.length) {
+          try {
+            validateCandidates(incomingPlan)
+          } catch {
+            incomingFails = true
           }
         }
-        try {
-          validateCandidates(plan)
-        } catch (secondError) {
-          validationError = secondError
+        if (failing.length === 0 && !incomingFails) break
+        const currentActual =
+          fold.currentIndex < pendingEntries.length ? fold.currentIndex : undefined
+        const currentRejected =
+          incomingFails || (currentActual !== undefined && failing.includes(currentActual))
+        if (failing.length > 0) {
+          pendingEntries = pendingEntries.filter((_, index) => !failing.includes(index))
+          savePendingSubmissions(options.root, pendingEntries)
+          dropOrphanedProvisional()
         }
-      } else {
-        validationError = error
+        if (currentRejected) {
+          rejectedCurrent = true
+          break
+        }
+        fold = foldPendingSubmissions(pendingEntries, incomingPlan, planText, window)
+        const rebuilt = combinePendingWithRecovery(hasRecovery ? recovery : undefined, fold)
+        if ('conflict' in rebuilt) {
+          unresolvedValidation = rebuilt.conflict.error
+          break
+        }
+        plan = rebuilt.plan
+        unresolvedValidation = undefined
       }
     }
-    if (validationError !== undefined) {
-      clearPendingSubmissions(options.root)
-      pendingEntries = []
-      activePending = []
-      discardUnconfirmedPositions(window, storedPositions, recoveryId)
-      if (savedProvisional && savedRaw !== undefined) {
-        let keep = false
-        try {
-          const solo = parsePlan(savedRaw)
-          if (solo.window.from === window.from && solo.window.to === window.to) {
-            validateCandidates(solo)
-            keep = true
-          }
-        } catch {
-          keep = false
+    if (rejectedCurrent || unresolvedValidation !== undefined) {
+      if (provisionalWritten) rmSync(savedPlan, { force: true })
+      throw unresolvedValidation
+    }
+    const activePending = pendingSnapshots()
+    let coverageAdjusted = false
+    if (storedPositions.incomplete === true && plan.fullyObserved) {
+      const union: Record<string, number> = {}
+      const mergeInto = (source: Readonly<Record<string, number>>): void => {
+        for (const [session, seq] of Object.entries(source)) {
+          union[session] = Math.max(union[session] ?? -1, seq)
         }
-        if (!keep) rmSync(savedPlan, { force: true })
-      } else if (provisionalWritten) {
-        rmSync(savedPlan, { force: true })
       }
-      throw validationError
+      if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
+        mergeInto(acceptedBinding.processed)
+      }
+      for (const snapshot of activePending) mergeInto(snapshot.processed)
+      const completeCover = activePending.some(
+        (snapshot) =>
+          snapshot.incomplete !== true &&
+          Object.entries(union).every(
+            ([session, seq]) => (snapshot.processed[session] ?? -1) >= seq,
+          ),
+      )
+      if (!completeCover) {
+        plan = { ...plan, fullyObserved: false }
+        coverageAdjusted = true
+      }
     }
     const planId = planIdentity(plan)
     // Positions are bound to the plan that observed them: a changed plan
@@ -2515,7 +2573,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
       storedPositions.plan !== undefined &&
       storedPositions.plan !== planId
     ) {
-      clearPendingSubmissions(options.root)
       if (provisionalWritten) rmSync(savedPlan, { force: true })
       throw new RetroError(
         `the stored evidence positions for window ${window.id} were bound to a different plan; rerun the evidence tool for this window and rebuild the plan, the pending window and the saved recovery plan are unchanged`,
@@ -2527,24 +2584,14 @@ export function publishPlan(options: PublishOptions): PublishResult {
         chosenPositions[session] = Math.max(chosenPositions[session] ?? -1, seq)
       }
     }
-    let haveChosen = false
     if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
       mergeChosen(acceptedBinding.processed)
-      haveChosen = true
     }
-    for (const snapshot of activePending) {
-      mergeChosen(snapshot.processed)
-      haveChosen = true
-    }
-    if (storedPositions.plan === planId) {
+    for (const snapshot of activePending) mergeChosen(snapshot.processed)
+    if (storedPositions.plan === planId) mergeChosen(storedPositions.processed)
+    if (pendingEntries.length === 0 && storedPositions.plan === undefined) {
       mergeChosen(storedPositions.processed)
-      haveChosen = true
     }
-    if (pendingEntries.length === 0 && storedPositions.plan === undefined && !positionsDiscarded) {
-      mergeChosen(storedPositions.processed)
-      haveChosen = true
-    }
-    if (!haveChosen) mergeChosen(storedPositions.processed)
     if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
       stampPositions(storedPositions.file, window, chosenPositions, planId)
     }
