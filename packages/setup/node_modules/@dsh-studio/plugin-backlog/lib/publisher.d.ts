@@ -160,7 +160,7 @@ export interface PublishInput {
     }) => Promise<void> | void;
     /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
     readonly logicalRunId?: string;
-    /** Host session executing this call (same as runId when called through the tool). */
+    /** Trusted Host session executing this call, never a caller-supplied run id. */
     readonly callerSessionId?: string;
     /** Clock function evaluated freshly for every ownership authorization. */
     readonly guardNow?: () => number;
