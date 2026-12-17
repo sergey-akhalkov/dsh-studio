@@ -924,8 +924,9 @@ describe('section 2 review regressions', () => {
     expect(Object.keys(persisted?.executions ?? {})).toEqual([])
     expect(Object.keys(persisted?.authorizations ?? {})).toEqual([])
     expect(Object.values(persisted?.pendingIntakes ?? {})).toHaveLength(0)
-    expect(JSON.stringify(persisted)).not.toContain('Ponytail/OpenSpec')
-    expect(JSON.stringify(persisted)).not.toContain('build/gen')
+    const serialized = JSON.stringify(persisted ?? {})
+    expect(serialized).not.toContain('Ponytail/OpenSpec')
+    expect(serialized).not.toContain('build/gen')
     const begin = await service.begin(OWNER, {
       scope: { kind: 'changes', changes: ['add-alpha'] },
       completion: 'implement',

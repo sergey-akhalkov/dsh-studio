@@ -2277,146 +2277,148 @@ export class ContinuousExecutionManager implements ExecutionService {
         if (fresh === undefined) throw new Error('the subagent runtime capacity cannot be observed')
         return fresh
       },
-      submit: async (submission: AssignmentSubmission): Promise<AssignmentSubmissionAck> => {
-        const queued = this.writeQueues.get(workspace)
-        if (queued !== undefined) await queued
-        const fresh = await this.readVerified(workspace)
-        if (fresh.status !== 'ok') {
-          throw new SubagentAssignmentError(
-            'STATE_UNAVAILABLE',
-            'the execution state cannot be verified; no assignment was started',
-            true,
-          )
-        }
-        const freshSummary = fresh.state.executions[submission.executionId]
-        if (
-          freshSummary === undefined ||
-          freshSummary.state === 'stopped' ||
-          freshSummary.state === 'stopping' ||
-          freshSummary.state === 'completed' ||
-          freshSummary.state === 'failed' ||
-          fresh.state.stopped[submission.executionId] !== undefined
-        ) {
-          throw new SubagentAssignmentError(
-            'EXECUTION_STOPPED',
-            'the execution is stopped or terminal; no assignment was started',
-          )
-        }
-        if (
-          freshSummary.cancellationGeneration !==
-          (observedGenerations.get(submission.executionId) ?? freshSummary.cancellationGeneration)
-        ) {
-          throw new SubagentAssignmentError(
-            'CANCELLATION_GENERATION_STALE',
-            'the execution cancellation generation changed before dispatch; no assignment was started',
-          )
-        }
-        const authorization = fresh.state.authorizations[freshSummary.authorizationId] as
-          | ScopeAuthorizationRecord
-          | undefined
-        if (authorization?.childDelegation === 'forbidden') {
-          throw new SubagentAssignmentError(
-            'DELEGATION_FORBIDDEN',
-            'the owner forbids child agents; no assignment was started',
-          )
-        }
-        if (
-          (authorization?.parallel ?? freshSummary.parallel) === false &&
-          submission.mode === 'write'
-        ) {
-          throw new SubagentAssignmentError(
-            'DELEGATION_FORBIDDEN',
-            'the owner forbids implementation delegation; no worker was started',
-          )
-        }
-        const durableIntent = fresh.state.assignments[submission.attempt.assignmentId]
-        if (
-          durableIntent === undefined ||
-          durableIntent.executionId !== submission.executionId ||
-          durableIntent.laneId !== submission.laneId ||
-          (durableIntent.attemptState !== 'intent' && durableIntent.attemptState !== 'submitted')
-        ) {
-          throw new SubagentAssignmentError(
-            'STATE_UNAVAILABLE',
-            'the assignment intent was not durably recorded; no assignment was started',
-            true,
-          )
-        }
-        const runtime = adapter.runtime()
-        if (runtime === undefined) {
-          throw new SubagentAssignmentError(
-            'RUNTIME_UNAVAILABLE',
-            'the subagent runtime is unavailable; no assignment was started',
-            true,
-          )
-        }
-        const parent = adapter.agent(submission.ownerSessionId)
-        if (parent === undefined) {
-          throw new SubagentAssignmentError(
-            'PARENT_UNAVAILABLE',
-            'the authorized root session is offline; no assignment was started',
-          )
-        }
-        const controller = new AbortController()
-        const controllers =
-          this.activationControllers.get(submission.executionId) ?? new Set<AbortController>()
-        controllers.add(controller)
-        this.activationControllers.set(submission.executionId, controllers)
-        const expectedCancellation = freshSummary.cancellationGeneration
-        const expectedGeneration = freshSummary.generation
-        const task = submitAssignment({
-          runtime,
-          parent,
-          submission,
-          provider: submission.provider ?? 'spawn',
-          delivery: 'parent',
-          signal: controller.signal,
-          now: this.options.now,
-        })
-          .then(async (ack) => {
-            const after = await this.readVerified(workspace)
-            const afterSummary =
-              after.status === 'ok' ? after.state.executions[submission.executionId] : undefined
-            const changedAfterDispatch =
-              controller.signal.aborted ||
-              after.status !== 'ok' ||
-              afterSummary === undefined ||
-              afterSummary.state === 'stopped' ||
-              afterSummary.state === 'stopping' ||
-              after.state.stopped[submission.executionId] !== undefined ||
-              afterSummary.cancellationGeneration !== expectedCancellation ||
-              afterSummary.generation !== expectedGeneration
-            if (changedAfterDispatch) {
-              let interrupted = false
-              try {
-                if (typeof runtime.interrupt === 'function') {
-                  runtime.interrupt(ack.childId as never, { kind: 'user' })
-                  interrupted = true
-                }
-              } catch {
-                interrupted = false
-              }
-              if (!interrupted) {
-                const child = adapter.agent(ack.childId) as unknown as
-                  | { cancel?: (cause: { readonly kind: 'user' }) => unknown }
-                  | undefined
+      submit: (submission: AssignmentSubmission): Promise<AssignmentSubmissionAck> => {
+        const task = (async (): Promise<AssignmentSubmissionAck> => {
+          const queued = this.writeQueues.get(workspace)
+          if (queued !== undefined) await queued
+          const fresh = await this.readVerified(workspace)
+          if (fresh.status !== 'ok') {
+            throw new SubagentAssignmentError(
+              'STATE_UNAVAILABLE',
+              'the execution state cannot be verified; no assignment was started',
+              true,
+            )
+          }
+          const freshSummary = fresh.state.executions[submission.executionId]
+          if (
+            freshSummary === undefined ||
+            freshSummary.state === 'stopped' ||
+            freshSummary.state === 'stopping' ||
+            freshSummary.state === 'completed' ||
+            freshSummary.state === 'failed' ||
+            fresh.state.stopped[submission.executionId] !== undefined
+          ) {
+            throw new SubagentAssignmentError(
+              'EXECUTION_STOPPED',
+              'the execution is stopped or terminal; no assignment was started',
+            )
+          }
+          if (
+            freshSummary.cancellationGeneration !==
+            (observedGenerations.get(submission.executionId) ?? freshSummary.cancellationGeneration)
+          ) {
+            throw new SubagentAssignmentError(
+              'CANCELLATION_GENERATION_STALE',
+              'the execution cancellation generation changed before dispatch; no assignment was started',
+            )
+          }
+          const authorization = fresh.state.authorizations[freshSummary.authorizationId] as
+            | ScopeAuthorizationRecord
+            | undefined
+          if (authorization?.childDelegation === 'forbidden') {
+            throw new SubagentAssignmentError(
+              'DELEGATION_FORBIDDEN',
+              'the owner forbids child agents; no assignment was started',
+            )
+          }
+          if (
+            (authorization?.parallel ?? freshSummary.parallel) === false &&
+            submission.mode === 'write'
+          ) {
+            throw new SubagentAssignmentError(
+              'DELEGATION_FORBIDDEN',
+              'the owner forbids implementation delegation; no worker was started',
+            )
+          }
+          const durableIntent = fresh.state.assignments[submission.attempt.assignmentId]
+          if (
+            durableIntent === undefined ||
+            durableIntent.executionId !== submission.executionId ||
+            durableIntent.laneId !== submission.laneId ||
+            (durableIntent.attemptState !== 'intent' && durableIntent.attemptState !== 'submitted')
+          ) {
+            throw new SubagentAssignmentError(
+              'STATE_UNAVAILABLE',
+              'the assignment intent was not durably recorded; no assignment was started',
+              true,
+            )
+          }
+          const runtime = adapter.runtime()
+          if (runtime === undefined) {
+            throw new SubagentAssignmentError(
+              'RUNTIME_UNAVAILABLE',
+              'the subagent runtime is unavailable; no assignment was started',
+              true,
+            )
+          }
+          const parent = adapter.agent(submission.ownerSessionId)
+          if (parent === undefined) {
+            throw new SubagentAssignmentError(
+              'PARENT_UNAVAILABLE',
+              'the authorized root session is offline; no assignment was started',
+            )
+          }
+          const controller = new AbortController()
+          const controllers =
+            this.activationControllers.get(submission.executionId) ?? new Set<AbortController>()
+          controllers.add(controller)
+          this.activationControllers.set(submission.executionId, controllers)
+          const expectedCancellation = freshSummary.cancellationGeneration
+          const expectedGeneration = freshSummary.generation
+          return submitAssignment({
+            runtime,
+            parent,
+            submission,
+            provider: submission.provider ?? 'spawn',
+            delivery: 'parent',
+            signal: controller.signal,
+            now: this.options.now,
+          })
+            .then(async (ack) => {
+              const after = await this.readVerified(workspace)
+              const afterSummary =
+                after.status === 'ok' ? after.state.executions[submission.executionId] : undefined
+              const changedAfterDispatch =
+                controller.signal.aborted ||
+                after.status !== 'ok' ||
+                afterSummary === undefined ||
+                afterSummary.state === 'stopped' ||
+                afterSummary.state === 'stopping' ||
+                after.state.stopped[submission.executionId] !== undefined ||
+                afterSummary.cancellationGeneration !== expectedCancellation ||
+                afterSummary.generation !== expectedGeneration
+              if (changedAfterDispatch) {
+                let interrupted = false
                 try {
-                  child?.cancel?.({ kind: 'user' })
+                  if (typeof runtime.interrupt === 'function') {
+                    runtime.interrupt(ack.childId as never, { kind: 'user' })
+                    interrupted = true
+                  }
                 } catch {
-                  // The published child already settled or cannot be reached.
+                  interrupted = false
                 }
+                if (!interrupted) {
+                  const child = adapter.agent(ack.childId) as unknown as
+                    | { cancel?: (cause: { readonly kind: 'user' }) => unknown }
+                    | undefined
+                  try {
+                    child?.cancel?.({ kind: 'user' })
+                  } catch {
+                    // The published child already settled or cannot be reached.
+                  }
+                }
+                throw new SubagentAssignmentError(
+                  'EXECUTION_STOPPED',
+                  'the execution changed or stopped while the assignment was in flight; the child was cancelled',
+                )
               }
-              throw new SubagentAssignmentError(
-                'EXECUTION_STOPPED',
-                'the execution changed or stopped while the assignment was in flight; the child was cancelled',
-              )
-            }
-            return ack
-          })
-          .finally(() => {
-            controllers.delete(controller)
-            if (controllers.size === 0) this.activationControllers.delete(submission.executionId)
-          })
+              return ack
+            })
+            .finally(() => {
+              controllers.delete(controller)
+              if (controllers.size === 0) this.activationControllers.delete(submission.executionId)
+            })
+        })()
         pendingSubmits.push(task)
         return task
       },

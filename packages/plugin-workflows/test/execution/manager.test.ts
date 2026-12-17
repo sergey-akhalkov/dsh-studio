@@ -671,7 +671,7 @@ describe('continuous execution manager adapter', () => {
     }
     const rootAgent = {
       id: 'session-owner',
-      session: { id: 'session-1', header: { origin: 'root', cwd: dir } },
+      session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
       ctx: { on: () => () => {} },
     }
     const workerAgent = {
