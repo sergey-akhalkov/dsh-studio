@@ -330,6 +330,8 @@ export interface StoredPositions {
   readonly processed: Record<string, number>
   /** The plan the positions were last bound to, when a publication stamped them. */
   readonly plan?: string
+  /** The last verified plan and the positions that belonged to it. */
+  readonly accepted?: { readonly plan: string; readonly processed: Record<string, number> }
   /** A repeat collection lost events not covered by a saved plan. */
   readonly incomplete?: boolean
 }
@@ -347,6 +349,229 @@ export function lockFile(root: string): string {
 /** Absolute default plan path under one checkout. */
 export function defaultPlanFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'plan.json')
+}
+
+/** Host-staged submissions that have not yet passed publisher validation. */
+export function pendingPlanFile(root: string): string {
+  return `${defaultPlanFile(root)}.pending`
+}
+
+interface PositionSnapshot {
+  readonly from: string | null
+  readonly to: string
+  readonly processed: Record<string, number>
+  readonly incomplete?: boolean
+}
+
+interface PendingSubmission {
+  readonly plan: string
+  readonly positions?: PositionSnapshot
+}
+
+function positionMap(value: unknown): Record<string, number> | undefined {
+  if (!isRecord(value)) return undefined
+  const processed: Record<string, number> = {}
+  for (const [session, seq] of Object.entries(value)) {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return undefined
+    processed[session] = seq
+  }
+  return processed
+}
+
+function mergePositionMaps(
+  left: Readonly<Record<string, number>>,
+  right: Readonly<Record<string, number>>,
+): Record<string, number> {
+  const merged: Record<string, number> = { ...left }
+  for (const [session, seq] of Object.entries(right)) {
+    merged[session] = Math.max(merged[session] ?? -1, seq)
+  }
+  return merged
+}
+
+function mergeSnapshots(left: PositionSnapshot, right: PositionSnapshot): PositionSnapshot {
+  const incomplete = left.incomplete === true && right.incomplete === true
+  return {
+    from: left.from,
+    to: left.to,
+    processed: mergePositionMaps(left.processed, right.processed),
+    ...(incomplete ? { incomplete: true } : {}),
+  }
+}
+
+function readPositionSnapshot(root: string, window: PendingWindow): PositionSnapshot | undefined {
+  const file = resolve(root, PROGRESS_DIRECTORY, positionsFileName(window))
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.processed)) return undefined
+  if (parsed.to !== window.to || (parsed.from ?? null) !== window.from) return undefined
+  const processed = positionMap(parsed.processed)
+  if (processed === undefined) return undefined
+  return {
+    from: window.from,
+    to: window.to,
+    processed,
+    ...(parsed.incomplete === true ? { incomplete: true } : {}),
+  }
+}
+
+function readPendingSubmissions(root: string): PendingSubmission[] {
+  const file = pendingPlanFile(root)
+  let raw: string
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw new RetroError(
+      `the pending retro submissions could not be read: ${file} (${messageOf(error)})`,
+    )
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new RetroError(`the pending retro submissions are unreadable: ${file}`)
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.submissions)) {
+    throw new RetroError(`the pending retro submissions are malformed: ${file}`)
+  }
+  const entries: PendingSubmission[] = []
+  for (const entry of parsed.submissions) {
+    if (!isRecord(entry) || typeof entry.plan !== 'string') {
+      throw new RetroError(`the pending retro submissions are malformed: ${file}`)
+    }
+    let positions: PositionSnapshot | undefined
+    if (entry.positions !== undefined) {
+      if (!isRecord(entry.positions)) {
+        throw new RetroError(`the pending retro submissions are malformed: ${file}`)
+      }
+      const from = entry.positions.from ?? null
+      const to = entry.positions.to
+      const processed = positionMap(entry.positions.processed)
+      if (
+        (from !== null && typeof from !== 'string') ||
+        typeof to !== 'string' ||
+        processed === undefined ||
+        (entry.positions.incomplete !== undefined &&
+          typeof entry.positions.incomplete !== 'boolean')
+      ) {
+        throw new RetroError(`the pending retro submissions are malformed: ${file}`)
+      }
+      positions = {
+        from,
+        to,
+        processed,
+        ...(entry.positions.incomplete === true ? { incomplete: true } : {}),
+      }
+    }
+    entries.push({ plan: entry.plan, ...(positions === undefined ? {} : { positions }) })
+  }
+  return entries
+}
+
+function savePendingSubmissions(root: string, entries: readonly PendingSubmission[]): void {
+  const file = pendingPlanFile(root)
+  if (entries.length === 0) {
+    rmSync(file, { force: true })
+    return
+  }
+  mkdirSync(dirname(file), { recursive: true })
+  const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
+  writeFileSync(
+    temporary,
+    `${JSON.stringify({ version: 1, submissions: entries }, null, 2)}\n`,
+    'utf8',
+  )
+  renameSync(temporary, file)
+}
+
+/**
+ * Persist a Host submission before the token mint or publisher checks can
+ * fail. Accepted plans stay in plan.json; pending submissions never replace
+ * them. A snapshot of the current window's positions keeps a later evidence
+ * collection from losing the positions the pending plan observed.
+ */
+export function rememberPendingSubmission(
+  root: string,
+  planText: string,
+  now = Date.now(),
+): boolean {
+  let incoming: Plan
+  try {
+    incoming = parsePlan(planText)
+  } catch {
+    return false
+  }
+  let progress: Progress
+  try {
+    progress = loadProgress(progressFile(root))
+  } catch {
+    return false
+  }
+  const window = progress.pending ?? windowFor(progress, now)
+  if (incoming.window.from !== window.from || incoming.window.to !== window.to) return false
+  const entries = readPendingSubmissions(root)
+  const snapshot = readPositionSnapshot(root, window)
+  const savedPath = defaultPlanFile(root)
+  let savedText: string | undefined
+  try {
+    savedText = readFileSync(savedPath, 'utf8')
+  } catch {
+    savedText = undefined
+  }
+  if (savedText !== undefined) {
+    try {
+      if (planIdentity(parsePlan(savedText)) === planIdentity(incoming)) {
+        const index = entries.findIndex((entry) => entry.plan === savedText)
+        if (index < 0) return true
+        const existing = entries[index]
+        if (existing !== undefined) {
+          const positions =
+            existing.positions === undefined
+              ? snapshot
+              : snapshot === undefined
+                ? existing.positions
+                : mergeSnapshots(existing.positions, snapshot)
+          entries[index] = {
+            plan: existing.plan,
+            ...(positions === undefined ? {} : { positions }),
+          }
+          savePendingSubmissions(root, entries)
+        }
+        return true
+      }
+    } catch {
+      // A provisional saved plan may not even parse; the pending entry still recovers it.
+    }
+  }
+  const existingIndex = entries.findIndex((entry) => entry.plan === planText)
+  if (existingIndex >= 0) {
+    const existing = entries[existingIndex]
+    if (existing !== undefined) {
+      const positions =
+        existing.positions === undefined
+          ? snapshot
+          : snapshot === undefined
+            ? existing.positions
+            : mergeSnapshots(existing.positions, snapshot)
+      entries[existingIndex] = {
+        plan: existing.plan,
+        ...(positions === undefined ? {} : { positions }),
+      }
+    }
+  } else {
+    entries.push({ plan: planText, ...(snapshot === undefined ? {} : { positions: snapshot }) })
+  }
+  savePendingSubmissions(root, entries)
+  return true
+}
+
+function clearPendingSubmissions(root: string): void {
+  rmSync(pendingPlanFile(root), { force: true })
 }
 
 /** Legacy stash path from older builds; current publications never write it. */
@@ -522,6 +747,19 @@ export function planIdentity(plan: Plan): string {
     withheld: plan.withheld ?? [],
   }
   return createHash('sha256').update(JSON.stringify(identified)).digest('hex')
+}
+
+/** Merge pending submissions in arrival order; a newer unverified copy wins per key. */
+function mergePendingPlans(base: Plan, newer: Plan): Plan {
+  const merged = new Map<string, PlanCandidate>()
+  for (const candidate of base.candidates) merged.set(candidate.key, candidate)
+  for (const candidate of newer.candidates) merged.set(candidate.key, candidate)
+  return {
+    window: newer.window,
+    fullyObserved: base.fullyObserved && newer.fullyObserved,
+    candidates: [...merged.values()],
+    withheld: [...new Set([...(base.withheld ?? []), ...(newer.withheld ?? [])])],
+  }
 }
 
 /** Read private progress; malformed state is reported, never silently reset. */
@@ -701,10 +939,31 @@ export function readStoredPositions(
       `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
     )
   }
+  let accepted: StoredPositions['accepted']
+  if (parsed.accepted !== undefined) {
+    if (
+      !isRecord(parsed.accepted) ||
+      typeof parsed.accepted.plan !== 'string' ||
+      !/^[0-9a-f]{64}$/u.test(parsed.accepted.plan) ||
+      !isRecord(parsed.accepted.processed)
+    ) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    const acceptedProcessed = positionMap(parsed.accepted.processed)
+    if (acceptedProcessed === undefined) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    accepted = { plan: parsed.accepted.plan, processed: acceptedProcessed }
+  }
   return {
     file,
     processed,
     ...(plan === undefined ? {} : { plan }),
+    ...(accepted === undefined ? {} : { accepted }),
     ...(parsed.incomplete === true ? { incomplete: true } : {}),
   }
 }
@@ -722,10 +981,58 @@ function stampPositions(
   const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
   writeFileSync(
     temporary,
-    `${JSON.stringify({ from: window.from, to: window.to, processed, plan }, null, 2)}\n`,
+    `${JSON.stringify(
+      {
+        from: window.from,
+        to: window.to,
+        processed,
+        plan,
+        accepted: { plan, processed },
+      },
+      null,
+      2,
+    )}\n`,
     'utf8',
   )
   renameSync(temporary, file)
+}
+
+/** Drop unconfirmed positions after rejecting a pending submission. */
+function discardUnconfirmedPositions(
+  window: PendingWindow,
+  stored: StoredPositions,
+  keptPlanId: string | undefined,
+): boolean {
+  if (stored.file === undefined) return false
+  const accepted =
+    stored.accepted ??
+    (stored.plan === undefined ? undefined : { plan: stored.plan, processed: stored.processed })
+  const confirmed =
+    keptPlanId !== undefined && accepted?.plan === keptPlanId ? accepted.processed : {}
+  const dropped = Object.entries(stored.processed).some(
+    ([session, seq]) => seq > (confirmed[session] ?? -1),
+  )
+  if (!dropped) return false
+  const temporary = `${stored.file}.${String(process.pid)}.${randomUUID()}.tmp`
+  writeFileSync(
+    temporary,
+    `${JSON.stringify(
+      {
+        from: window.from,
+        to: window.to,
+        processed: confirmed,
+        ...(keptPlanId !== undefined && accepted?.plan === keptPlanId
+          ? { accepted: { plan: keptPlanId, processed: confirmed } }
+          : {}),
+        incomplete: true,
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  renameSync(temporary, stored.file)
+  return true
 }
 
 /** One publisher at a time per checkout. */
@@ -1965,84 +2272,135 @@ function applyQuietWindows(command: Command, state: PublishState): void {
 export function publishPlan(options: PublishOptions): PublishResult {
   const lock = options.lockHeld === true ? undefined : acquireLock(options.root, options.now)
   try {
-    // Freeze the pending window locally first: every repeated external check
-    // below runs after this window's plan is on disk, so a failing check leaves
-    // exactly the plan a retry applies.
     const { window, progress } = freezeWindow(options.root, options.now)
     const savedPlan = defaultPlanFile(options.root)
     const replacesSaved = resolve(options.planFile) !== resolve(savedPlan)
-    const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
-    // The saved plan is the last verified copy for this window; the Host keeps
-    // a new submission outside this path. A first submission is only
-    // provisional until content validation accepts it.
-    const keptText =
-      replacesSaved && existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
-    const rollback: (error: unknown) => never = (error) => {
-      if (replacesSaved) {
-        try {
-          if (keptText === undefined) rmSync(savedPlan, { force: true })
-          else persistPlan(savedPlan, keptText)
-        } catch (restoreError) {
-          throw new RetroError(
-            `${messageOf(error)}; the previous saved plan could not be restored (${messageOf(restoreError)})`,
-          )
-        }
-      }
-      throw error
-    }
     let planText: string
-    let plan: Plan
+    let incomingPlan: Plan
     try {
       planText = readFileSync(options.planFile, 'utf8')
-      plan = parsePlan(planText)
+      incomingPlan = parsePlan(planText)
     } catch (error) {
-      if (error instanceof RetroError) rollback(error)
-      rollback(new RetroError(`the plan could not be read: ${options.planFile}`))
+      if (error instanceof RetroError) throw error
+      throw new RetroError(`the plan could not be read: ${options.planFile}`)
     }
-    if (plan.window.to !== window.to || plan.window.from !== window.from) {
-      rollback(
-        new RetroError(
-          `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
-        ),
+    if (incomingPlan.window.to !== window.to || incomingPlan.window.from !== window.from) {
+      throw new RetroError(
+        `the plan window (${incomingPlan.window.from ?? 'start'}..${incomingPlan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
       )
     }
-    // A retry of a pending window resumes the plan saved for that very window:
-    // a re-collection that lost the original evidence must not apply an
-    // incompatible plan and consume the recovery copy. The re-collection may
-    // also carry evidence the saved copy never saw, so its new candidates and
-    // matching facts are reconciled in rather than dropped. A saved plan for
-    // another window is stale, not this window's recovery copy.
-    const recovery =
-      progress.pending === undefined || !existsSync(savedPlan)
-        ? undefined
-        : readRecoveryPlan(savedPlan)
+    let pendingEntries = readPendingSubmissions(options.root)
+    const savedRaw = existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
+    const savedProvisional =
+      savedRaw !== undefined && pendingEntries.some((entry) => entry.plan === savedRaw)
+    let recovery: Plan | undefined
+    if (savedRaw !== undefined && !savedProvisional) recovery = readRecoveryPlan(savedPlan)
     const hasRecovery =
       recovery !== undefined &&
       recovery.window.from === window.from &&
       recovery.window.to === window.to
-    try {
-      if (hasRecovery) {
-        plan = reconcilePlans(recovery, plan)
+    const pendingPlans: Plan[] = []
+    for (const entry of pendingEntries) {
+      try {
+        const parsed = parsePlan(entry.plan)
+        if (parsed.window.from === window.from && parsed.window.to === window.to) {
+          pendingPlans.push(parsed)
+        }
+      } catch {
+        // A malformed unverified entry cannot replace the accepted recovery copy.
       }
-    } catch (error) {
-      rollback(error)
     }
+    let combined: Plan | undefined
+    for (const pending of pendingPlans) {
+      combined = combined === undefined ? pending : mergePendingPlans(combined, pending)
+    }
+    combined = combined === undefined ? incomingPlan : mergePendingPlans(combined, incomingPlan)
+    let plan: Plan
+    try {
+      plan = hasRecovery && recovery !== undefined ? reconcilePlans(recovery, combined) : combined
+    } catch (error) {
+      clearPendingSubmissions(options.root)
+      throw error
+    }
+    let provisionalWritten = false
+    if (replacesSaved && savedRaw === undefined) {
+      const provisionalText =
+        planIdentity(plan) === planIdentity(incomingPlan)
+          ? planText
+          : `${JSON.stringify(plan, null, 2)}\n`
+      persistPlan(savedPlan, provisionalText)
+      provisionalWritten = true
+    }
+    // Keep the first submission recoverable before reading any positions.
+    const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
+    let pendingChanged = false
+    if (storedPositions.file !== undefined) {
+      pendingEntries = pendingEntries.map((entry) => {
+        if (entry.positions !== undefined) return entry
+        try {
+          const parsed = parsePlan(entry.plan)
+          if (parsed.window.from === window.from && parsed.window.to === window.to) {
+            pendingChanged = true
+            return {
+              ...entry,
+              positions: {
+                from: window.from,
+                to: window.to,
+                processed: { ...storedPositions.processed },
+                ...(storedPositions.incomplete === true ? { incomplete: true } : {}),
+              },
+            }
+          }
+        } catch {
+          // Ignore an unreadable pending entry; accepted state stays authoritative.
+        }
+        return entry
+      })
+      if (pendingChanged) savePendingSubmissions(options.root, pendingEntries)
+    }
+    const acceptedBinding =
+      storedPositions.accepted ??
+      (storedPositions.plan === undefined
+        ? undefined
+        : { plan: storedPositions.plan, processed: storedPositions.processed })
+    const recoveryId = hasRecovery && recovery !== undefined ? planIdentity(recovery) : undefined
+    let activePending = pendingEntries.flatMap((entry) => {
+      if (entry.positions === undefined) return []
+      try {
+        const parsed = parsePlan(entry.plan)
+        return parsed.window.from === window.from &&
+          parsed.window.to === window.to &&
+          entry.positions.from === window.from &&
+          entry.positions.to === window.to
+          ? [entry.positions]
+          : []
+      } catch {
+        return []
+      }
+    })
     let coverageAdjusted = false
     if (storedPositions.incomplete === true && plan.fullyObserved) {
-      plan = { ...plan, fullyObserved: false }
-      coverageAdjusted = true
-    }
-    const planId = planIdentity(plan)
-    const savedApplied = hasRecovery && planIdentity(recovery) === planId
-    // With no verified copy for this window, persist the first submission
-    // before repeated external checks so a retry can recover it; rejection
-    // removes it again. An addition to a verified copy stays in the incoming
-    // file until validation accepts it.
-    // shortcut: a crash before the content check leaves this copy saved even
-    // when that check would reject it; stage it separately if crash-safe
-    // predecessor retention is required.
-    if (replacesSaved && !hasRecovery) {
-      persistPlan(savedPlan, coverageAdjusted ? `${JSON.stringify(plan, null, 2)}\n` : planText)
+      const union: Record<string, number> = {}
+      const mergeInto = (source: Readonly<Record<string, number>>): void => {
+        for (const [session, seq] of Object.entries(source)) {
+          union[session] = Math.max(union[session] ?? -1, seq)
+        }
+      }
+      if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
+        mergeInto(acceptedBinding.processed)
+      }
+      for (const snapshot of activePending) mergeInto(snapshot.processed)
+      const completeCover = activePending.some(
+        (snapshot) =>
+          snapshot.incomplete !== true &&
+          Object.entries(union).every(
+            ([session, seq]) => (snapshot.processed[session] ?? -1) >= seq,
+          ),
+      )
+      if (!completeCover) {
+        plan = { ...plan, fullyObserved: false }
+        coverageAdjusted = true
+      }
     }
 
     const check = checkPrerequisites(options.command)
@@ -2053,13 +2411,12 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const tracked = readTrackedFiles(options.command)
 
     // Validate everything this plan will publish before any public write. A
-    // rejected plan restores the previous recovery copy it replaced: a create
-    // needs the five sections; a recurrence or tracked change only needs its
-    // comment accepted. The positions are committed only once every operation
-    // succeeded, so no position advances without its plan on disk.
-    try {
-      for (const candidate of plan.candidates) {
-        const context = { tracked, repository }
+    // create needs the five sections; a recurrence or tracked change only needs
+    // its comment accepted. The positions are committed only once every
+    // operation succeeded, so no position advances without its plan on disk.
+    const validateCandidates = (candidatePlan: Plan): void => {
+      const context = { tracked, repository }
+      for (const candidate of candidatePlan.candidates) {
         const creates =
           candidate.title !== undefined &&
           candidate.body !== undefined &&
@@ -2089,29 +2446,124 @@ export function publishPlan(options: PublishOptions): PublishResult {
           )
         }
       }
-      // Positions are bound to the plan that observed them: a changed plan
-      // resumes the saved actions, but it may not commit positions it never
-      // published. A re-collection rewrites the sidecar and binds it afresh.
-      if (
-        storedPositions.file !== undefined &&
-        storedPositions.plan !== undefined &&
-        storedPositions.plan !== planId
-      ) {
-        throw new RetroError(
-          `the stored evidence positions for window ${window.id} were bound to a different plan; rerun the evidence tool for this window and rebuild the plan, the pending window and the saved recovery plan are unchanged`,
-        )
-      }
-      if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
-        stampPositions(storedPositions.file, window, storedPositions.processed, planId)
-      }
-      // Validation accepted the reconciled addition: it becomes the verified
-      // copy this window applies, including its recovered actions.
-      if (replacesSaved && hasRecovery && !savedApplied) {
-        persistPlan(savedPlan, `${JSON.stringify(plan, null, 2)}\n`)
-      }
-    } catch (error) {
-      rollback(error)
     }
+    let validationError: unknown
+    let positionsDiscarded = false
+    try {
+      validateCandidates(plan)
+    } catch (error) {
+      if (
+        incomingPlan.candidates.length === 0 &&
+        hasRecovery &&
+        recovery !== undefined &&
+        pendingEntries.length > 0
+      ) {
+        clearPendingSubmissions(options.root)
+        pendingEntries = []
+        activePending = []
+        plan = recovery
+        if (coverageAdjusted && plan.fullyObserved) {
+          plan = { ...plan, fullyObserved: false }
+        }
+        if (
+          recoveryId !== undefined &&
+          discardUnconfirmedPositions(window, storedPositions, recoveryId)
+        ) {
+          positionsDiscarded = true
+          if (plan.fullyObserved) {
+            plan = { ...plan, fullyObserved: false }
+            coverageAdjusted = true
+          }
+        }
+        try {
+          validateCandidates(plan)
+        } catch (secondError) {
+          validationError = secondError
+        }
+      } else {
+        validationError = error
+      }
+    }
+    if (validationError !== undefined) {
+      clearPendingSubmissions(options.root)
+      pendingEntries = []
+      activePending = []
+      discardUnconfirmedPositions(window, storedPositions, recoveryId)
+      if (savedProvisional && savedRaw !== undefined) {
+        let keep = false
+        try {
+          const solo = parsePlan(savedRaw)
+          if (solo.window.from === window.from && solo.window.to === window.to) {
+            validateCandidates(solo)
+            keep = true
+          }
+        } catch {
+          keep = false
+        }
+        if (!keep) rmSync(savedPlan, { force: true })
+      } else if (provisionalWritten) {
+        rmSync(savedPlan, { force: true })
+      }
+      throw validationError
+    }
+    const planId = planIdentity(plan)
+    // Positions are bound to the plan that observed them: a changed plan
+    // resumes the saved actions, but it may not commit positions it never
+    // published. A re-collection binds them afresh after validation.
+    if (
+      storedPositions.file !== undefined &&
+      storedPositions.plan !== undefined &&
+      storedPositions.plan !== planId
+    ) {
+      clearPendingSubmissions(options.root)
+      if (provisionalWritten) rmSync(savedPlan, { force: true })
+      throw new RetroError(
+        `the stored evidence positions for window ${window.id} were bound to a different plan; rerun the evidence tool for this window and rebuild the plan, the pending window and the saved recovery plan are unchanged`,
+      )
+    }
+    const chosenPositions: Record<string, number> = {}
+    const mergeChosen = (source: Readonly<Record<string, number>>): void => {
+      for (const [session, seq] of Object.entries(source)) {
+        chosenPositions[session] = Math.max(chosenPositions[session] ?? -1, seq)
+      }
+    }
+    let haveChosen = false
+    if (recoveryId !== undefined && acceptedBinding?.plan === recoveryId) {
+      mergeChosen(acceptedBinding.processed)
+      haveChosen = true
+    }
+    for (const snapshot of activePending) {
+      mergeChosen(snapshot.processed)
+      haveChosen = true
+    }
+    if (storedPositions.plan === planId) {
+      mergeChosen(storedPositions.processed)
+      haveChosen = true
+    }
+    if (pendingEntries.length === 0 && storedPositions.plan === undefined && !positionsDiscarded) {
+      mergeChosen(storedPositions.processed)
+      haveChosen = true
+    }
+    if (!haveChosen) mergeChosen(storedPositions.processed)
+    if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
+      stampPositions(storedPositions.file, window, chosenPositions, planId)
+    }
+    let savedMatchesPlan = false
+    if (existsSync(savedPlan)) {
+      try {
+        savedMatchesPlan = planIdentity(parsePlan(readFileSync(savedPlan, 'utf8'))) === planId
+      } catch {
+        savedMatchesPlan = false
+      }
+    }
+    if (replacesSaved && !savedMatchesPlan) {
+      const acceptedText =
+        provisionalWritten && !coverageAdjusted && planIdentity(plan) === planIdentity(incomingPlan)
+          ? planText
+          : `${JSON.stringify(plan, null, 2)}\n`
+      persistPlan(savedPlan, acceptedText)
+    }
+    clearPendingSubmissions(options.root)
 
     const inventory = readInventory(options.command, repository).issues
 
@@ -2262,7 +2714,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const next: Progress = {
       ...progress,
       lastCutoff: window.to,
-      processed: { ...progress.processed, ...storedPositions.processed },
+      processed: { ...progress.processed, ...chosenPositions },
       quiet: { ...progress.quiet },
       recentWindows: [
         ...progress.recentWindows,
@@ -2282,6 +2734,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // plan, its rollback copy, and this window's own positions file are
     // consumed, while another window's file stays for it.
     rmSync(savedPlan, { force: true })
+    clearPendingSubmissions(options.root)
     if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}

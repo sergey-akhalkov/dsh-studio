@@ -13,8 +13,11 @@ import {
   type Command,
   defaultPlanFile,
   main,
+  parsePlan,
+  planIdentity,
   processCommand,
   releaseLock,
+  rememberPendingSubmission,
 } from './publisher.js'
 
 /**
@@ -186,10 +189,6 @@ function storePositions(
 ): void {
   const relative = positionsFile(window)
   const file = join(root, relative)
-  // A re-collection keeps the positions a saved recovery plan already covers;
-  // without such a plan they belong only to the collection that examined the
-  // events. If a repeat collection lost them, drop them from the committed
-  // positions and mark the window incomplete so it cannot count as quiet.
   let raw: string | undefined
   try {
     raw = readFileSync(file, 'utf8')
@@ -201,6 +200,7 @@ function storePositions(
     }
   }
   const existingProcessed: Record<string, number> = {}
+  let existingAccepted: { plan: string; processed: Record<string, number> } | undefined
   let incomplete = false
   if (raw !== undefined) {
     let existing: unknown
@@ -217,31 +217,78 @@ function storePositions(
         existingProcessed[session] = seq
       }
     }
+    if (isRecord(existing) && isRecord(existing.accepted)) {
+      const plan = existing.accepted.plan
+      const acceptedProcessed: Record<string, number> = {}
+      let valid = typeof plan === 'string' && /^[0-9a-f]{64}$/u.test(plan)
+      if (valid && isRecord(existing.accepted.processed)) {
+        for (const [session, seq] of Object.entries(existing.accepted.processed)) {
+          if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+            valid = false
+            break
+          }
+          acceptedProcessed[session] = seq
+        }
+      } else {
+        valid = false
+      }
+      if (valid && typeof plan === 'string')
+        existingAccepted = { plan, processed: acceptedProcessed }
+    }
+    if (
+      existingAccepted === undefined &&
+      isRecord(existing) &&
+      typeof existing.plan === 'string' &&
+      /^[0-9a-f]{64}$/u.test(existing.plan)
+    ) {
+      existingAccepted = { plan: existing.plan, processed: existingProcessed }
+    }
     if (isRecord(existing) && existing.incomplete === true) incomplete = true
   }
-  const lost = Object.entries(existingProcessed).some(
+  const previousCurrent: Record<string, number> = { ...existingProcessed }
+  const lostPrevious = Object.entries(previousCurrent).filter(
     ([session, seq]) => seq > (processed[session] ?? -1),
   )
-  const merged: Record<string, number> = { ...processed }
-  let covered = false
-  if (lost) {
+  let covered: Record<string, number> = {}
+  let preservedAccepted: { plan: string; processed: Record<string, number> } | undefined
+  if (lostPrevious.length > 0) {
+    let savedText: string | undefined
     try {
-      const parsed: unknown = JSON.parse(readFileSync(defaultPlanFile(root), 'utf8'))
-      covered =
-        isRecord(parsed) &&
-        isRecord(parsed.window) &&
-        (parsed.window.from ?? null) === window.from &&
-        parsed.window.to === window.to
-    } catch {
-      covered = false
+      savedText = readFileSync(defaultPlanFile(root), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(
+          `session-retro: the saved recovery plan could not be read (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the evidence positions are unchanged`,
+        )
+      }
     }
-    if (!covered) incomplete = true
+    if (savedText !== undefined) {
+      let saved: ReturnType<typeof parsePlan>
+      try {
+        saved = parsePlan(savedText)
+      } catch (error) {
+        throw new Error(
+          `session-retro: the saved recovery plan is unreadable (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the evidence positions are unchanged`,
+        )
+      }
+      if (saved.window.from === window.from && saved.window.to === window.to) {
+        if (existingAccepted === undefined) {
+          // No verified binding yet: the saved plan was built from these positions.
+          covered = previousCurrent
+        } else if (planIdentity(saved) === existingAccepted.plan) {
+          covered = existingAccepted.processed
+          preservedAccepted = existingAccepted
+        }
+      }
+    }
+  } else {
+    preservedAccepted = existingAccepted
   }
-  if (!lost || covered) {
-    for (const [session, seq] of Object.entries(existingProcessed)) {
-      const current = merged[session]
-      merged[session] = current === undefined ? seq : Math.max(current, seq)
-    }
+  const lostUnconfirmed = lostPrevious.some(([session, seq]) => seq > (covered[session] ?? -1))
+  if (lostUnconfirmed) incomplete = true
+  const merged: Record<string, number> = { ...processed }
+  for (const [session, seq] of Object.entries(covered)) {
+    merged[session] = Math.max(merged[session] ?? -1, seq)
   }
   try {
     mkdirSync(dirname(file), { recursive: true })
@@ -253,6 +300,7 @@ function storePositions(
           from: window.from,
           to: window.to,
           processed: merged,
+          ...(preservedAccepted === undefined ? {} : { accepted: preservedAccepted }),
           ...(incomplete ? { incomplete: true } : {}),
         },
         null,
@@ -503,31 +551,28 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
         writeFileSync(incoming, text, 'utf8')
         let lock: string | undefined
-        let minted = false
-        let sameWindow = false
-        const submitted = `${file}.submitted`
         try {
           lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now())
-          // Keep the new submission separate from the last accepted plan for
-          // this window. Only a window without a saved plan adopts the
-          // submission as its recovery copy if the token mint fails.
+          // Persist the submission before the token mint; the accepted plan at
+          // plan.json stays untouched, and the pending copy is retried by the
+          // publisher even if only preflight checks can run.
+          const current = rememberPendingSubmission(root, text, deps.now?.() ?? Date.now())
           const prior = existsSync(file) ? readFileSync(file, 'utf8') : undefined
-          sameWindow = prior !== undefined && samePlanWindow(prior, text)
-          replaceFile(submitted, text)
           let token: string
           try {
             token = await installationToken(deps, root)
           } catch (error) {
-            if (!sameWindow) replaceFile(file, text)
+            // Preserve a provisional first plan when there is no current accepted copy.
+            if (current && (prior === undefined || !samePlanWindow(prior, text))) {
+              replaceFile(file, text)
+            }
             throw error
           }
-          minted = true
           argv.push('--plan', incoming)
           return await runPublisher(deps, root, action, argv, { lockHeld: true, token })
         } finally {
           if (lock !== undefined) releaseLock(lock)
           rmSync(incoming, { force: true })
-          if (minted || !sameWindow) rmSync(submitted, { force: true })
         }
       }
       return runPublisher(deps, root, action, argv)
