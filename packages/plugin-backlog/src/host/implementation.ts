@@ -4841,6 +4841,11 @@ export async function openReleasePullRequest(
   const currentToken = async (): Promise<string> =>
     input.tokenProvider === undefined ? input.token : input.tokenProvider()
   const signal = input.signal === undefined ? {} : { signal: input.signal }
+  const describedBody = (merged: readonly number[]): string => {
+    const summary = input.body.trim()
+    const lines = merged.map((number) => `- #${String(number)}`).join('\n')
+    return lines === '' ? `${summary}\n` : `${summary}\n\nConfirmed merged implementations:\n${lines}\n`
+  }
   const releaseRefusal = (expected?: {
     readonly branch: string
     readonly revision: string
@@ -5073,7 +5078,51 @@ export async function openReleasePullRequest(
       return { ok: true, number }
     }
   }
-  const beforePrepare = await releaseRefusal({ branch, revision: initialHead })
+  // The existing release branch may predate newer merged fixes on the target.
+  // Include the current target by an ordinary history update before preparing
+  // the version files, so an unchanged version never confirms a stale branch.
+  let preparationBase = initialHead
+  if (action === 'update') {
+    const target = plan.head ?? ''
+    if (!COMMIT.test(target)) {
+      return {
+        ok: false,
+        reason:
+          'the target revision of the existing release branch could not be read; nothing was prepared',
+      }
+    }
+    const contains = await input.git.run('git', ['merge-base', '--is-ancestor', target, 'HEAD'], {
+      cwd: input.root,
+      ...signal,
+    })
+    if (contains.exitCode !== 0) {
+      const merged = await input.git.run('git', ['merge', '--no-edit', target], {
+        cwd: input.root,
+        ...signal,
+      })
+      if (merged.exitCode !== 0) {
+        await input.git.run('git', ['merge', '--abort'], { cwd: input.root, ...signal })
+        return {
+          ok: false,
+          reason: `the current target ${target.slice(0, 12)} could not be included in the existing release branch ${branch} by a normal merge: ${firstLine(merged.stderr)}; nothing was published`,
+        }
+      }
+    }
+    const afterMerge = await input.git.run('git', ['rev-parse', 'HEAD'], {
+      cwd: input.root,
+      ...signal,
+    })
+    const afterHead = afterMerge.stdout.trim()
+    if (afterMerge.exitCode !== 0 || !COMMIT.test(afterHead)) {
+      return {
+        ok: false,
+        reason:
+          'the release branch head could not be read after including the target; nothing was prepared',
+      }
+    }
+    preparationBase = afterHead
+  }
+  const beforePrepare = await releaseRefusal({ branch, revision: preparationBase })
   if (beforePrepare !== undefined) return { ok: false, reason: beforePrepare }
   // Recompute and write the shared version through the repository's own
   // release preparation, then commit only its prepared files on this branch.
@@ -5125,7 +5174,7 @@ export async function openReleasePullRequest(
       reason: `the prepared release tree did not pass validation: ${firstLine(validated.stdout || validated.stderr)}; nothing was committed`,
     }
   }
-  const beforeStage = await releaseRefusal({ branch, revision: initialHead })
+  const beforeStage = await releaseRefusal({ branch, revision: preparationBase })
   if (beforeStage !== undefined) return { ok: false, reason: beforeStage }
   if (changedPaths.length > 0) {
     const staged = await input.git.run('git', ['add', '--', ...changedPaths], {
@@ -5138,7 +5187,7 @@ export async function openReleasePullRequest(
         reason: `the prepared release files could not be staged: ${firstLine(staged.stderr)}`,
       }
     }
-    const beforeCommit = await releaseRefusal({ branch, revision: initialHead })
+    const beforeCommit = await releaseRefusal({ branch, revision: preparationBase })
     if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
     const committed = await input.git.run('git', ['commit', '-m', `Release v${input.version}`], {
       cwd: input.root,
@@ -5198,6 +5247,18 @@ export async function openReleasePullRequest(
     return {
       ok: false,
       reason: 'the release branch has uncommitted files after preparation; nothing was published',
+    }
+  }
+  const plannedTarget = plan.head ?? ''
+  const preparedContainsTarget = await input.git.run(
+    'git',
+    ['merge-base', '--is-ancestor', plannedTarget, preparedHead],
+    { cwd: input.root, ...signal },
+  )
+  if (!COMMIT.test(plannedTarget) || preparedContainsTarget.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the prepared release head ${preparedHead} does not contain the planned target ${plannedTarget}; nothing was published`,
     }
   }
   const beforePublish = await releaseRefusal({ branch, revision: preparedHead })
@@ -5262,8 +5323,19 @@ export async function openReleasePullRequest(
         reason: `the remote release branch ${branch} is ${observed ?? 'unreadable'}, not ${preparedHead}; the pull request was not updated`,
       }
     }
+    const publishedContainsTarget = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', plannedTarget, observed],
+      { cwd: input.root, ...signal },
+    )
+    if (publishedContainsTarget.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the published release head ${observed} does not contain the planned target ${plannedTarget}; the pull request was not confirmed`,
+      }
+    }
     const title = `Release v${input.version}`
-    const body = `${input.body.trim()}\n`
+    const body = describedBody(plan.merged)
     const beforeEdit = await releaseRefusal({ branch, revision: preparedHead })
     if (beforeEdit !== undefined) return { ok: false, reason: beforeEdit }
     const edited = await input.gh.run(
@@ -5354,6 +5426,17 @@ export async function openReleasePullRequest(
       reason: `the remote release branch ${branch} is ${observed ?? 'unreadable'}, not ${preparedHead}; the release pull request was not created`,
     }
   }
+  const publishedContainsTarget = await input.git.run(
+    'git',
+    ['merge-base', '--is-ancestor', plannedTarget, observed],
+    { cwd: input.root, ...signal },
+  )
+  if (publishedContainsTarget.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the published release head ${observed} does not contain the planned target ${plannedTarget}; the release pull request was not confirmed`,
+    }
+  }
   if (pushedClaim.state === 'attempted') {
     await confirmPublication(input.root, {
       runId,
@@ -5363,7 +5446,7 @@ export async function openReleasePullRequest(
     })
   }
   const title = `Release v${input.version}`
-  const body = `${input.body.trim()}\n`
+  const body = describedBody(plan.merged)
   const beforeCreate = await releaseRefusal({ branch, revision: preparedHead })
   if (beforeCreate !== undefined) return { ok: false, reason: beforeCreate }
   const prClaim = await beginPublication(input.root, {

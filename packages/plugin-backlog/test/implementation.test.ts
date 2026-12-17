@@ -4294,17 +4294,23 @@ function releaseSharedStub(input: {
   readonly preparedStatus?: CommandResult
   readonly preparedSetupVersion?: string
   readonly validationResult?: CommandResult
+  /** Existing release branch starts behind the target until a normal merge. */
+  readonly staleReleaseBranch?: boolean
+  /** Whether release-prepare leaves version files dirty. */
+  readonly prepareWrites?: boolean
 }): Stub {
   const base = 'b0'.repeat(20)
   const head = input.head ?? SHA
   const committedHead = 'c3'.repeat(20)
+  const mergeHead = 'e8'.repeat(20)
   const baseVersion = input.baseVersion ?? '1.2.3'
   const headVersion = input.headVersion ?? '1.2.3'
   const archived = input.archived ?? []
   let prepared = false
   let dirty = false
   let preparedVersion: string | undefined
-  let currentHead = head
+  let currentHead = input.staleReleaseBranch === true ? 'f0'.repeat(20) : head
+  let mergedTarget = false
   let viewNumber = 45
   let viewTitle = 'Release v1.2.4'
   let viewBody = 'Release batch\n'
@@ -4350,7 +4356,7 @@ function releaseSharedStub(input: {
       }
       if (args[0]?.replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) {
         prepared = true
-        dirty = true
+        dirty = input.prepareWrites !== false
         const versionIndex = args.indexOf('--version')
         preparedVersion = versionIndex >= 0 ? args[versionIndex + 1] : undefined
         return input.prepareResult ?? ok()
@@ -4434,7 +4440,27 @@ function releaseSharedStub(input: {
       if ((args[1] ?? '').endsWith('^{tree}')) return ok(`${'e7'.repeat(20)}\n`)
       return ok(`${currentHead}\n`)
     }
-    if (command === 'git' && args[0] === 'merge-base') return ok()
+    if (command === 'git' && args[0] === 'merge' && args.includes('--no-edit')) {
+      if (input.staleReleaseBranch === true) {
+        mergedTarget = true
+        currentHead = mergeHead
+      }
+      return ok()
+    }
+    if (command === 'git' && args[0] === 'merge-base') {
+      if (
+        input.staleReleaseBranch === true &&
+        args[1] === '--is-ancestor' &&
+        args[2] === head
+      ) {
+        const revision = args[3]
+        if (revision === 'HEAD') return mergedTarget ? ok() : { ...failed('not an ancestor') }
+        if (revision === mergeHead || revision === currentHead) {
+          return mergedTarget ? ok() : { ...failed('not an ancestor') }
+        }
+      }
+      return ok()
+    }
     if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
     if (command === 'git' && args[0] === 'ls-tree') {
       const path = args.at(-1) ?? ''
@@ -5076,6 +5102,64 @@ describe('release planning', () => {
     })
     expect(blocked.action).toBe('stop')
     expect(blocked.reason).toMatch(/no readable delta spec/u)
+  })
+
+  it('merges the target into an existing release branch for a second fix with an unchanged version', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const existingPr = {
+      number: 52,
+      headRefName: 'automation/release/1.2.4',
+      state: 'OPEN',
+      baseRefName: 'main',
+      title: 'Release v1.2.4',
+      body: 'Release batch\n',
+      author: { login: 'app/dsh-agent', id: 4242 },
+      headRepositoryOwner: { login: 'owner' },
+      headRefOid: 'f0'.repeat(20),
+    }
+    const stub = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
+      open: [existingPr],
+      staleReleaseBranch: true,
+      prepareWrites: false,
+    })
+    const opened = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(opened).toMatchObject({ ok: true, number: 52 })
+    const merge = stub.calls.find(
+      (call) => call.command === 'git' && call.args[0] === 'merge' && call.args.includes('--no-edit'),
+    )
+    expect(merge?.args).toContain(SHA)
+    expect(stub.calls.some((call) => call.command === 'git' && call.args[0] === 'push')).toBe(true)
+    const edit = stub.calls.find(
+      (call) => call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'edit',
+    )
+    const body = edit?.args[edit.args.indexOf('--body') + 1] ?? ''
+    expect(body).toContain('Confirmed merged implementations')
+    expect(body).toContain('#17')
+    const confirmed = ((await readJournal(root))?.entries ?? []).find(
+      (entry) =>
+        entry.kind === 'publication' &&
+        entry.phase === 'confirmed' &&
+        entry.data?.['destination'] === 'branch/release-update/1.2.4',
+    )
+    expect(confirmed?.data?.['revision']).toBe('e8'.repeat(20))
+    expect(confirmed?.data?.['merged']).toEqual([17])
+    expect(confirmed?.data?.['head']).toBe(SHA)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {
