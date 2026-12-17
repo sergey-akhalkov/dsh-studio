@@ -13,7 +13,6 @@ import { reviewInputTree } from '../../plugin-workflows/src/host/review-snapshot
 import {
   assignmentReviewStatus,
   type ReviewSettledEntry,
-  sectionVerdicts as workflowsSectionVerdicts,
 } from '../../plugin-workflows/src/host/review-status.ts'
 import { sectionRecordId, taskIdOf } from '../../plugin-workflows/src/host/tasks.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'

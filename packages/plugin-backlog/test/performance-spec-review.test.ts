@@ -277,70 +277,70 @@ describe('spec-review regressions', () => {
   it('bounds estimated and confirmed owner impact by the proven critical-path reduction', async () => {
     const collect = (basis: 'estimated' | 'confirmed') =>
       collectPerformanceEvidence(
-      { window: 'current' },
-      deps(
-        [
-          {
-            name: 'sessions',
-            required: true,
-            read: () =>
-              Promise.resolve({
-                ok: true as const,
-                observations: [12, 13, 14].map((minutes, index) => ({
-                  id: 'workflows:phase:review',
-                  component: 'workflows',
-                  lossClass: 'owner-wait',
-                  mechanism: 'review admission',
-                  source: 'sessions' as const,
-                  unit: 'ms',
-                  durations: [minutes * MINUTE],
-                  runId: `run-${String(index)}`,
-                  occurrences: 1,
-                })),
-              }),
-          },
-        ],
-        {
-          confirmations: [
+        { window: 'current' },
+        deps(
+          [
             {
-              candidateId: 'workflows:phase:review',
-              baseline: {
-                durationMs: 6 * MINUTE,
-                source: 'controlled',
-                attainable: true,
-                samples: 3,
-              },
-              ownerWaits: [
-                {
-                  from: T - 12 * MINUTE,
-                  to: T,
-                  recoverableMs: 6 * MINUTE,
-                  basis,
-                },
-              ],
-              taskGraphs: [
-                {
-                  id: 'task-1',
-                  operations: [
-                    {
-                      id: 'review',
-                      durationMs: 12 * MINUTE,
-                      dependsOn: [],
-                      candidateId: 'workflows:phase:review',
-                      baselineMs: 6 * MINUTE,
-                    },
-                    { id: 'tests', durationMs: 10 * MINUTE, dependsOn: [] },
-                  ],
-                },
-              ],
-              factors: { Q: { score: 2, evidence: 'q' }, A: { score: 2, evidence: 'a' } },
-              verification: 'compare next window',
-              coverage: 1,
+              name: 'sessions',
+              required: true,
+              read: () =>
+                Promise.resolve({
+                  ok: true as const,
+                  observations: [12, 13, 14].map((minutes, index) => ({
+                    id: 'workflows:phase:review',
+                    component: 'workflows',
+                    lossClass: 'owner-wait',
+                    mechanism: 'review admission',
+                    source: 'sessions' as const,
+                    unit: 'ms',
+                    durations: [minutes * MINUTE],
+                    runId: `run-${String(index)}`,
+                    occurrences: 1,
+                  })),
+                }),
             },
           ],
-        },
-      ),
-    )
+          {
+            confirmations: [
+              {
+                candidateId: 'workflows:phase:review',
+                baseline: {
+                  durationMs: 6 * MINUTE,
+                  source: 'controlled',
+                  attainable: true,
+                  samples: 3,
+                },
+                ownerWaits: [
+                  {
+                    from: T - 12 * MINUTE,
+                    to: T,
+                    recoverableMs: 6 * MINUTE,
+                    basis,
+                  },
+                ],
+                taskGraphs: [
+                  {
+                    id: 'task-1',
+                    operations: [
+                      {
+                        id: 'review',
+                        durationMs: 12 * MINUTE,
+                        dependsOn: [],
+                        candidateId: 'workflows:phase:review',
+                        baselineMs: 6 * MINUTE,
+                      },
+                      { id: 'tests', durationMs: 10 * MINUTE, dependsOn: [] },
+                    ],
+                  },
+                ],
+                factors: { Q: { score: 2, evidence: 'q' }, A: { score: 2, evidence: 'a' } },
+                verification: 'compare next window',
+                coverage: 1,
+              },
+            ],
+          },
+        ),
+      )
     const result = await collect('estimated')
     expect(result.ok).toBe(true)
     if (!result.ok) return

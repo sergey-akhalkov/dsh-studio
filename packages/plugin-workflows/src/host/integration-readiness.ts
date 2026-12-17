@@ -13,11 +13,7 @@ import {
   unmergedPaths,
 } from './git.js'
 import { readMergeState } from './merge-authorization.js'
-import {
-  bindingAcceptsProvider,
-  reviewerBinding,
-  strictPortableApprovalError,
-} from './parity.js'
+import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js'
 import { localRecordError } from './projection.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'

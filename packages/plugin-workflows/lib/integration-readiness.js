@@ -4,7 +4,7 @@ import { CHANGE_NAME } from './command-parse.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
 import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { readMergeState } from './merge-authorization.js';
-import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError, } from './parity.js';
+import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { numberedTasks } from './tasks.js';
