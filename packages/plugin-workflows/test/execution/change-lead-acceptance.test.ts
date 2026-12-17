@@ -212,6 +212,7 @@ async function repository(): Promise<{ readonly root: string; readonly container
   git(root, 'config', 'user.email', 'test@example.com')
   git(root, 'config', 'user.name', 'Test')
   await write(root, '.gitignore', '.dsh/\n.tmp/\n')
+  await write(root, '.gitattributes', '* -text\n')
   return { root, container }
 }
 
@@ -261,6 +262,21 @@ async function prepareArchivedCandidate(
   if (specDigest === undefined) throw new Error(`spec digest missing for ${change}`)
   const scopeDigest = await scopedCurrentWorktreeDigest(worktree, change, specDigest, defaultGit)
   if (scopeDigest === undefined) throw new Error(`scope digest missing for ${change}`)
+  await write(
+    worktree,
+    `.dsh/workflows/records/spec-review/${change}/spec.json`,
+    JSON.stringify({
+      rule: 'spec-review',
+      change,
+      phase: 'spec',
+      scope: 'whole',
+      digest: specDigest,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+  )
   await write(
     worktree,
     `.dsh/workflows/records/integration-review/${change}/integration.json`,
