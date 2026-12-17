@@ -3464,6 +3464,34 @@ describe('dependency publication P0 regressions', () => {
     expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
   })
 
+  it('runs an existing non-empty verification file for serena-agent after the global gate', async () => {
+    const testCase = ROW_CASES.find((row) => row.id === 'serena-agent') as RowCase
+    const verification = 'packages/plugin-dependencies/test/host/check-inventory.test.ts'
+    const { harness: harnessed, tool } = await checkoutFor(testCase, {
+      dirty: [DEFAULTS, INVENTORY],
+    })
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    const start = harnessed.calls.length
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: true, ready: true, pullRequest: 77 })
+    const openCalls = harnessed.calls.slice(start).map(normalization)
+    expect(openCalls.slice(0, 6)).toEqual([
+      'pnpm gen',
+      'pnpm check',
+      'pnpm gen:check',
+      'pnpm validate:repo',
+      'pnpm validate:composition',
+      'pnpm validate:installer',
+    ])
+    expect(openCalls[6]).toContain(`pnpm exec vitest run ${verification} --passWithNoTests=false`)
+    expect(existsSync(join(process.cwd(), verification))).toBe(true)
+  })
+
   it('rejects pre-staged unrelated files before committing or publishing', async () => {
     const testCase = ROW_CASES[2] as RowCase
     const { harness: harnessed, tool } = await checkoutFor(testCase, {

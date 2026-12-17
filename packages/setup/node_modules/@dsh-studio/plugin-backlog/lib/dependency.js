@@ -161,8 +161,8 @@ function vitestVerify(...paths) {
     return {
         kind: 'script',
         program: 'pnpm',
-        args: () => ['exec', 'vitest', 'run', ...paths],
-        label: () => `pnpm exec vitest run ${paths.join(' ')}`,
+        args: () => ['exec', 'vitest', 'run', ...paths, '--passWithNoTests=false'],
+        label: () => `pnpm exec vitest run ${paths.join(' ')} --passWithNoTests=false`,
     };
 }
 function commandVerify(program, args, label = `${program} ${args.join(' ')}`) {
@@ -182,7 +182,7 @@ const VERIFIES = {
     yaml: vitestVerify('packages/plugin-workflows/test'),
     schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
     'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
-    'serena-agent': vitestVerify('packages/plugin-dependencies/test/check-inventory.test.ts'),
+    'serena-agent': vitestVerify('packages/plugin-dependencies/test/host/check-inventory.test.ts'),
     'dsh-engine': commandVerify('pnpm', ['validate:repo']),
     node: commandVerify('node', ['--version']),
     pnpm: commandVerify('pnpm', ['--version']),
