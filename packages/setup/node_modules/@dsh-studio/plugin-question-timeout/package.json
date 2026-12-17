@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-question-timeout",
-  "version": "7.0.0-rc12",
+  "version": "7.0.0-rc13",
   "description": "Configurable question timeout and bounded skill-filesystem watch cache: the setup derives the timed ask_user_question row and watchMaxProjects limit of every preset from a watched settings file",
   "license": "MIT",
   "icon": "./icon.svg",
