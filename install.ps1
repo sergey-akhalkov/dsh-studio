@@ -857,8 +857,13 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
         if ($null -eq $selected) { $selected = $candidate; continue }
         $candidateProperty = $candidate.PSObject.Properties['publishTimestamp']
         $selectedProperty = $selected.PSObject.Properties['publishTimestamp']
-        $candidateStamp = if ($null -ne $candidateProperty -and $null -ne $candidateProperty.Value) { [long]$candidateProperty.Value } else { [long]0 }
-        $selectedStamp = if ($null -ne $selectedProperty -and $null -ne $selectedProperty.Value) { [long]$selectedProperty.Value } else { [long]0 }
+        $candidateHasStamp = $null -ne $candidateProperty -and $null -ne $candidateProperty.Value
+        $selectedHasStamp = $null -ne $selectedProperty -and $null -ne $selectedProperty.Value
+        if (-not $candidateHasStamp -and -not $selectedHasStamp) { continue }
+        if ($candidateHasStamp -and -not $selectedHasStamp) { $selected = $candidate; continue }
+        if (-not $candidateHasStamp -and $selectedHasStamp) { continue }
+        $candidateStamp = [long]$candidateProperty.Value
+        $selectedStamp = [long]$selectedProperty.Value
         if (
           $candidateStamp -gt $selectedStamp -or
           ($candidateStamp -eq $selectedStamp -and
