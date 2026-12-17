@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-integration-review-card-status",
+  "scope": "task",
+  "taskId": "b0b882673c9d185d",
+  "digest": "4f45ec1e345b6387061044111badc7a5ac8f6bd4f6bb51e691212a43ccf3394d",
+  "worktreeDigest": "c4a23a2b97ab5d856b44e5de144095deede8369b21c3ee39cd1be66a9dd80b35",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-17T10:08:41.526Z"
+}
