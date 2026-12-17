@@ -871,6 +871,9 @@ describe('section 2 review regressions', () => {
       'Explain how to implement add-alpha.',
       'Do not implement add-alpha; only research the options.',
       'How should add-alpha be implemented?',
+      'Could you explain how to implement add-alpha?',
+      'Can you explain how to implement add-alpha?',
+      'Would you describe how to implement add-alpha?',
     ].entries()) {
       const result = await service.recordOwnerEvent(
         ownerEvent({ eventId: `research-${String(index)}`, text }),
@@ -1212,6 +1215,172 @@ describe('section 2 review regressions', () => {
         .map((trigger) => trigger.triggerId)
       expect(replayIds).toEqual(stableIds)
       expect(stableIds).toHaveLength(1)
+    }
+  })
+
+  it('retains obligations when priority instructions forbid dropping them or a standalone task is added', async () => {
+    const fx = namedFixture()
+    const { service } = saved({ resolver: fx.resolver })
+    const first = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'keep-1',
+        text: 'Implement add-alpha, add-beta and add-gamma',
+      }),
+    )
+    expect(first.status).toBe('authorized')
+    if (first.status !== 'authorized') return
+    const followUp = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'keep-2',
+        originTurn: 2,
+        text: 'Implement add-alpha first. Do not drop any of the remaining changes.',
+      }),
+    )
+    expect(followUp.status).toBe('authorized')
+    if (followUp.status !== 'authorized') return
+    expect(followUp.scopeRevision).toBe(1)
+    expect(followUp.authorization.units).toEqual(['add-alpha', 'add-beta', 'add-gamma'])
+    const addedTask = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'keep-3',
+        originTurn: 3,
+        text: 'Also implement the widget in src/widget.ts',
+      }),
+    )
+    expect(addedTask.status).toBe('authorized')
+    if (addedTask.status !== 'authorized') return
+    expect(addedTask.authorization.units).toEqual(
+      expect.arrayContaining(['add-alpha', 'add-beta', 'add-gamma']),
+    )
+    expect(addedTask.authorization.units.some((unit) => unit.startsWith('task-'))).toBe(true)
+    expect(addedTask.scopeRevision).toBe(2)
+    const status = await service.status(OWNER, { executionId: first.executionId })
+    expect(status.ok).toBe(true)
+    if (status.ok) {
+      expect(status.units.map((unit) => unit.id)).toEqual(
+        expect.arrayContaining(['add-alpha', 'add-beta', 'add-gamma']),
+      )
+      expect(status.units.some((unit) => String(unit.id).startsWith('task-'))).toBe(true)
+    }
+  })
+
+  it('keeps unresolved owner obligations for another goal and accepts only linked clarifications', async () => {
+    const fx = namedFixture()
+    const { service, saved: persistedState } = saved({ resolver: fx.resolver })
+    const pending = await service.recordOwnerEvent(
+      ownerEvent({ eventId: 'goal-a-1', goalEpoch: 'g1:1:abc', text: 'Implement the widget' }),
+    )
+    expect(pending.status).toBe('unresolved')
+    const otherGoal = await service.recordOwnerEvent(
+      ownerEvent({ eventId: 'goal-b-1', goalEpoch: 'g2:1:def', text: 'Implement add-beta' }),
+    )
+    expect(otherGoal.status).toBe('authorized')
+    const state = persistedState() as
+      | (ExecutionRegistryState & {
+          readonly pendingIntakes?: Record<string, { readonly goalEpoch?: string }>
+        })
+      | undefined
+    expect(
+      Object.values(state?.pendingIntakes ?? {}).some((entry) => entry.goalEpoch === 'g1:1:abc'),
+    ).toBe(true)
+    const unlinked = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'unlinked-1',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 2,
+        goalEpoch: 'g1:1:abc',
+        text: 'Do not implement add-alpha.',
+      }),
+    )
+    expect(unlinked.status).toBe('ignored')
+    const wrongGoal = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'wrong-goal-1',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 2,
+        goalEpoch: 'g2:1:def',
+        text: 'src/widget.ts',
+      }),
+    )
+    expect(wrongGoal.status).toBe('ignored')
+    const linked = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'goal-a-2',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 2,
+        goalEpoch: 'g1:1:abc',
+        text: 'src/widget.ts',
+      }),
+    )
+    expect(linked.status).toBe('authorized')
+    if (linked.status === 'authorized') {
+      expect(Object.values(linked.authorization.allowedPaths).flat()).toContain('src/widget.ts')
+    }
+  })
+
+  it('inherits delegation restrictions through clarifications unless the owner explicitly relaxes them', async () => {
+    const fx = namedFixture()
+    const { service } = saved({ resolver: fx.resolver })
+    const restricted = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'restrict-1',
+        text: 'Implement add-alpha and add-beta. No subagents.',
+      }),
+    )
+    expect(restricted.status).toBe('authorized')
+    if (restricted.status !== 'authorized') return
+    expect(restricted.authorization.parallel).toBe(false)
+    const prioritized = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'restrict-2',
+        originTurn: 2,
+        text: 'Implement add-alpha first. Keep the remaining changes in scope.',
+      }),
+    )
+    expect(prioritized.status).toBe('authorized')
+    if (prioritized.status !== 'authorized') return
+    expect(prioritized.authorization.parallel).toBe(false)
+    expect(
+      (prioritized.authorization as { readonly childDelegation?: string }).childDelegation,
+    ).toBe('forbidden')
+    expect(prioritized.scopeRevision).toBe(1)
+    const relaxed = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'restrict-3',
+        originTurn: 3,
+        text: 'Implement add-alpha first. You may now use subagents.',
+      }),
+    )
+    expect(relaxed.status).toBe('authorized')
+    if (relaxed.status === 'authorized') {
+      expect(relaxed.authorization.parallel).toBe(true)
+      expect((relaxed.authorization as { readonly childDelegation?: string }).childDelegation).toBe(
+        'allowed',
+      )
+    }
+  })
+
+  it('ignores an unlinked prohibitive clarification reply and excludes read-only reference paths', async () => {
+    const fx = namedFixture()
+    const { service } = saved({ resolver: fx.resolver })
+    const forbidden = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'reply-1',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 1,
+        text: 'Do not implement add-alpha.',
+      }),
+    )
+    expect(forbidden.status).toBe('ignored')
+    const intake = await service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'readonly-1',
+        text: 'Implement the widget in src/widget.ts. Use src/example.ts only as a read-only reference.',
+      }),
+    )
+    expect(intake.status).toBe('authorized')
+    if (intake.status === 'authorized') {
+      expect(Object.values(intake.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
     }
   })
 })

@@ -1558,7 +1558,14 @@ describe('1.3 authorized lead return and delivery lifecycle', () => {
         implementationRevision,
         completedTaskIds: [taskId],
         changedPaths: ['src/core.ts'],
-        checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+        checks: [
+          {
+            command: 'targeted check',
+            passed: true,
+            result: 'ok',
+            revision: implementationRevision,
+          },
+        ],
         relinquished: true,
       }
       const handoff = await beginSiblingHandoff({
@@ -2985,7 +2992,9 @@ describe('1.5 reservations, races, handoff and assignment resolvers', () => {
       implementationRevision,
       completedTaskIds: [taskId],
       changedPaths: ['src/core.ts'],
-      checks: [{ command: 'targeted check', passed: true, result: 'ok' }],
+      checks: [
+        { command: 'targeted check', passed: true, result: 'ok', revision: implementationRevision },
+      ],
       relinquished: true,
     }
     const liveDenied = await beginSiblingHandoff({

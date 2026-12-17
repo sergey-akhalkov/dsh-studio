@@ -581,6 +581,9 @@ export async function submitAssignment(request) {
             throw new SubagentAssignmentError('PROVIDER_UNAVAILABLE', `subagent provider "${provider}" is not registered`);
         }
         const signal = request.signal ?? new AbortController().signal;
+        if (signal.aborted) {
+            throw new SubagentAssignmentError('EXECUTION_STOPPED', 'the activation was aborted before it was submitted');
+        }
         map.set(submission.attempt.assignmentId, initial);
         let activation;
         try {
@@ -601,6 +604,25 @@ export async function submitAssignment(request) {
             return fail(error);
         }
         const childId = String(activation.childId);
+        if (signal.aborted) {
+            try {
+                if (typeof runtime.interrupt === 'function') {
+                    runtime.interrupt(childId, { kind: 'user' });
+                }
+                else {
+                    void Promise.resolve(activation.dispose?.()).catch(() => undefined);
+                }
+            }
+            catch {
+                // The runtime refused the cancellation; the Host's post-ack check retries.
+            }
+            map.set(submission.attempt.assignmentId, {
+                ...initial,
+                status: 'failed',
+                error: 'the activation was aborted while it was being submitted',
+            });
+            throw new SubagentAssignmentError('EXECUTION_STOPPED', 'the activation was aborted while it was being submitted; the child was cancelled');
+        }
         const messageId = activation.messageId === undefined ? undefined : String(activation.messageId);
         // The submission owns the activation from publication; its result is observed by the Host.
         try {

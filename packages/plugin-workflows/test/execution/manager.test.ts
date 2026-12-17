@@ -501,7 +501,7 @@ describe('continuous execution manager adapter', () => {
       tag: `lane-tag: ${lane.id}`,
       generation: 1,
       startedAt: 1_000,
-      confirmedAt: 1_001,
+      confirmedAt: Date.now() + 5_000,
       metadata: { checkpointId: 'checkpoint-1-abcdefgh', originTurn: 1 },
     }
     const writeEnvelope = async (): Promise<void> => {
@@ -607,5 +607,155 @@ describe('continuous execution manager adapter', () => {
     expect(Object.keys(stored.state.waits).length).toBe(2)
     expect(fake.starts.length).toBe(6)
     expect(assignments.every((attempt) => attempt.attemptState === 'accepted')).toBe(true)
+  }, 60_000)
+
+  it('serializes runtime confirmations, keeps stopped executions unconfirmed, and scopes usage per execution', async () => {
+    const dir = await workspace()
+    const metrics = new ExecutionMetrics()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      metrics,
+      runtime: { runtime: () => fake.runtime as never, agent: () => undefined },
+    })
+    cleanups.push(() => manager.dispose())
+    const sessions = ['session-1', 'session-2', 'session-3']
+    const ids: string[] = []
+    for (const [index, sessionId] of sessions.entries()) {
+      const intake = await manager.recordOwnerEvent({
+        eventId: `event-${String(index)}`,
+        sourceKind: 'direct_owner_event',
+        rootSessionId: sessionId,
+        originTurn: 1,
+        workspaceId: dir,
+        repositoryId: dir,
+        scope: { kind: 'changes', changes: ['alpha'] },
+      })
+      expect(intake.status).toBe('authorized')
+      if (intake.status === 'authorized') ids.push(intake.executionId)
+    }
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      state: {
+        executions: Record<
+          string,
+          { state: string; lanes: Array<{ id: string; state: string; fingerprint: string }> }
+        >
+        assignments: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    for (const [index, executionId] of ids.entries()) {
+      const execution = envelope.state.executions[executionId]
+      expect(execution).toBeDefined()
+      if (execution === undefined) return
+      execution.state = 'running'
+      const lane = execution.lanes[0]
+      if (lane === undefined) return
+      lane.state = 'running'
+      envelope.state.assignments[`assignment-${String(index + 1)}`] = {
+        assignmentId: `assignment-${String(index + 1)}`,
+        executionId,
+        laneId: lane.id,
+        kind: 'activation',
+        attemptState: 'accepted',
+        parentSessionId: sessions[index],
+        childId: `child-${String(index + 1)}`,
+        runId: `run-${String(index + 1)}`,
+        root: dir,
+        fingerprint: lane.fingerprint,
+        tag: `lane-tag: ${lane.id}`,
+        generation: 1,
+        startedAt: 1_000,
+      }
+    }
+    envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+    await writeFile(file, JSON.stringify(envelope), 'utf8')
+
+    const fake = fakeRuntime()
+    const live = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      metrics,
+      runtime: { runtime: () => fake.runtime as never, agent: () => undefined },
+    })
+    cleanups.push(() => live.dispose())
+    await Promise.all([
+      live.observeRuntime(dir, {
+        childId: 'child-1',
+        runId: 'run-1',
+        parentSessionId: 'session-1',
+        cwd: dir,
+        accepted: true,
+      }),
+      live.observeRuntime(dir, {
+        childId: 'child-2',
+        runId: 'run-2',
+        parentSessionId: 'session-2',
+        cwd: dir,
+        accepted: true,
+      }),
+    ])
+    const confirmedState = JSON.parse(await readFile(file, 'utf8')) as typeof envelope
+    expect(confirmedState.state.assignments['assignment-1']?.attemptState).toBe('confirmed')
+    expect(confirmedState.state.assignments['assignment-2']?.attemptState).toBe('confirmed')
+
+    const stopped = await live.stop(
+      { sessionId: 'session-3', workspace: dir, repositoryId: dir },
+      { executionId: ids[2] as string },
+    )
+    expect(stopped.ok).toBe(true)
+    await live.observeRuntime(dir, {
+      childId: 'child-3',
+      runId: 'run-3',
+      parentSessionId: 'session-3',
+      cwd: dir,
+      accepted: true,
+    })
+    const lateState = JSON.parse(await readFile(file, 'utf8')) as typeof envelope
+    expect(lateState.state.assignments['assignment-3']?.attemptState).not.toBe('confirmed')
+    expect(
+      await live.resolveLaneStart({
+        workspace: dir,
+        sessionId: 'session-3',
+        turn: 1,
+        checkpointId: 'checkpoint-1-abcdefgh',
+        laneId: 'alpha#1',
+        kind: 'checkpoint',
+        arguments: {},
+      }),
+    ).toBeUndefined()
+
+    for (const index of [0, 1]) {
+      expect(
+        metrics.recordAssessment({
+          assessmentId: `assessment-${String(index)}`,
+          executionId: ids[index] as string,
+          workspace: dir,
+          triggers: [
+            { triggerId: `trigger-${String(index)}`, kind: 'turn_close', observedAt: 1_000 },
+          ],
+          validatedAt: 2_000,
+          route: 'flash',
+          usage: [{ inputTokens: 10 + index, outputTokens: 5 + index }],
+          examined: 1,
+          outstanding: 0,
+        }),
+      ).toBe(true)
+    }
+    const projection = (await live.projection(dir)) as unknown as {
+      executions: {
+        items: Array<{
+          executionId: string
+          assessments: { usage: { events: { runs: number; inputTokens: number } } }
+        }>
+      }
+    }
+    const first = projection.executions.items.find((item) => item.executionId === ids[0])
+    const second = projection.executions.items.find((item) => item.executionId === ids[1])
+    expect(first?.assessments.usage.events.inputTokens).toBe(10)
+    expect(second?.assessments.usage.events.inputTokens).toBe(11)
   }, 60_000)
 })

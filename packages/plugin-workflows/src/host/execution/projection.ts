@@ -534,6 +534,8 @@ export interface ExecutionObservations {
   readonly capacity?: ExecutionCapacityObservation
   readonly assessmentRoute?: AssessmentRouteObservation
   readonly usage?: ExecutionUsageObservation
+  /** Per-execution usage attribution; unattributed global metrics are never shown to a run. */
+  readonly usageByExecution?: Readonly<Record<string, ExecutionUsageObservation>>
   readonly leadObligations?: readonly LeadObligationObservation[]
   readonly decisions?: readonly PendingDecisionObservation[]
   readonly reviews?: readonly ReviewStageObservation[]
@@ -1156,7 +1158,9 @@ function projectExecution(
       : undefined
 
   const route = projectRoute(observations?.assessmentRoute)
-  const usage = projectUsage(observations?.usage)
+  const usage = projectUsage(
+    observations?.usageByExecution?.[summary.executionId] ?? observations?.usage,
+  )
   const intervalSeconds =
     finiteNumber(summary.assessmentIntervalSeconds) !== undefined &&
     (finiteNumber(summary.assessmentIntervalSeconds) ?? 0) > 0
