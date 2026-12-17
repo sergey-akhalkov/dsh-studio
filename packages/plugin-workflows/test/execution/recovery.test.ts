@@ -2881,6 +2881,7 @@ describe('Change Lead recovery', () => {
     })
     expect(stale.report.status).toBe('blocked')
     expect(stale.report.blockers.map((entry) => entry.code)).toContain('generation_stale')
+    expect(stale.assignment).toEqual(replaced.assignment)
     const ambiguous = recoverChangeLead({
       assignment: base,
       now: 33_000,

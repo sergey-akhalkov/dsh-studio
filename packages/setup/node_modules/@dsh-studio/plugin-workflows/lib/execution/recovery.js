@@ -2218,12 +2218,13 @@ export function recoverChangeLead(input) {
     const outstandingObligations = [...outstanding]
         .filter((id) => !completed.has(id))
         .sort(compareStrings);
-    if (next.delivery.outstanding.length !== outstandingObligations.length ||
-        next.delivery.outstanding.some((id, index) => id !== outstandingObligations[index]) ||
-        next.completedOperations.length !== completedOperations.length ||
-        next.completedOperations.some((id, index) => id !== completedOperations[index]) ||
-        next.obligations.length !== outstandingObligations.length ||
-        next.obligations.some((id, index) => id !== outstandingObligations[index])) {
+    if (!stale &&
+        (next.delivery.outstanding.length !== outstandingObligations.length ||
+            next.delivery.outstanding.some((id, index) => id !== outstandingObligations[index]) ||
+            next.completedOperations.length !== completedOperations.length ||
+            next.completedOperations.some((id, index) => id !== completedOperations[index]) ||
+            next.obligations.length !== outstandingObligations.length ||
+            next.obligations.some((id, index) => id !== outstandingObligations[index]))) {
         next = {
             ...next,
             completedOperations,
