@@ -379,6 +379,44 @@ function isValidRegistryState(value: unknown): value is ExecutionRegistryState {
   ) {
     return false
   }
+  if (value.changeLeads !== undefined) {
+    if (!isRecord(value.changeLeads)) return false
+    for (const [change, entry] of Object.entries(value.changeLeads)) {
+      if (
+        !isRecord(entry) ||
+        entry.change !== change ||
+        typeof entry.assignmentId !== 'string' ||
+        typeof entry.canonicalWorkspace !== 'string' ||
+        typeof entry.branch !== 'string' ||
+        !isNonNegativeInteger(entry.generation) ||
+        entry.generation < 1 ||
+        typeof entry.state !== 'string' ||
+        typeof entry.delivery !== 'object' ||
+        entry.delivery === null ||
+        !hasStringArray(entry.obligations) ||
+        !hasStringArray(entry.completedOperations)
+      ) {
+        return false
+      }
+    }
+  }
+  if (value.changeDependencies !== undefined && !isRecord(value.changeDependencies)) {
+    return false
+  }
+  if (value.integrationBatches !== undefined) {
+    if (!isRecord(value.integrationBatches)) return false
+    for (const entry of Object.values(value.integrationBatches)) {
+      if (
+        !isRecord(entry) ||
+        typeof entry.batchId !== 'string' ||
+        typeof entry.frozenRevision !== 'string' ||
+        !Array.isArray(entry.candidates) ||
+        !isNonNegativeInteger(entry.gateRequests)
+      ) {
+        return false
+      }
+    }
+  }
   for (const [id, entry] of Object.entries(value.executions)) {
     if (!isExecutionSummary(entry, id)) return false
   }
