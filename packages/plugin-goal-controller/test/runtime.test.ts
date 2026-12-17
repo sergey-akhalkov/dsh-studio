@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   coldSessionHasUnfinishedGoal,
@@ -12,6 +15,7 @@ import {
   MemoryRecordStore,
   type RecordStore,
   resolveConfig,
+  verifyMechanicalEvidence,
 } from '../lib/index.js'
 
 const T0 = 2_000_000
@@ -21,7 +25,7 @@ interface FakeAgent {
   status: 'idle' | 'running'
   session: {
     id: string
-    header: { origin?: string }
+    header: { origin?: string; cwd?: string }
     events: Array<Record<string, unknown>>
     snapshotEvents(): Array<Record<string, unknown>>
   }
@@ -887,6 +891,134 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
 })
 
 describe('goal-controller helpers', () => {
+  it('rejects stale duplicate goal messages from marking a replacement attempt admitted', async () => {
+    const h = createHarness()
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const first = h.agent.messages[0] as FakeAgent['messages'][number]
+    const admitted = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [first as never] },
+      async () => ({ kind: 'enter', messages: [first as never] }),
+    )
+    expect(admitted).toMatchObject({ kind: 'enter' })
+    // A second event whose source matches the round but whose message id is stale must not admit the attempt.
+    const before = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(before.attempt?.status).toBe('queued')
+    const forged = { ...first, id: 'stale-message-id' }
+    const event = { type: 'user/message', seq: 0, time: T0, data: forged }
+    h.runtime.onSessionEvent(h.agent.session as never, event as never)
+    await h.flush()
+    expect((h.runtime.record(h.agent.id) as ExecutionRecord).attempt?.status).toBe('queued')
+  })
+
+  it('replaces a stranded queued attempt when the agent is idle and removes the old inbox message', async () => {
+    const h = createHarness()
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const first = (h.runtime.record(h.agent.id) as ExecutionRecord).attempt
+    expect(first).toBeDefined()
+    expect(h.agent.inbox.nextTurn.map(item => item.id)).toContain(first?.messageId)
+    // The agent became idle without admitting the queued message; a timer reconciliation must re-claim once.
+    h.setNow(T0 + 2000)
+    await h.fireTimers()
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.attempt?.id).not.toBe(first?.id)
+    expect(record.attempt?.round).toBe(1)
+    expect(h.agent.messages).toHaveLength(2)
+    expect(h.agent.inbox.nextTurn.map(item => item.id)).not.toContain(first?.messageId)
+  })
+
+  it('verifies mechanical file and Workflows PASS-record evidence, including digests and traversal guards', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'gc-evidence-'))
+    try {
+      writeFileSync(join(workspace, 'artifact.txt'), 'verified artifact\n', 'utf8')
+      mkdirSync(join(workspace, '.dsh', 'workflows', 'records', 'review'), { recursive: true })
+      writeFileSync(join(workspace, '.dsh', 'workflows', 'records', 'review', 'pass.json'), JSON.stringify({ verdict: 'PASS' }), 'utf8')
+      writeFileSync(join(workspace, '.dsh', 'workflows', 'records', 'review', 'fail.json'), JSON.stringify({ verdict: 'FAIL' }), 'utf8')
+      const goal: GoalView = createGoal()
+      const criterion = goal.objective
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal,
+          criteria: [criterion],
+          evidence: [{ criterion, evidence: 'artifact', kind: 'file', ref: 'artifact.txt', current: true }],
+        }),
+      ).toEqual({ verified: true })
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal,
+          criteria: [criterion],
+          evidence: [
+            {
+              criterion,
+              evidence: 'workflow review',
+              kind: 'workflow',
+              ref: '.dsh/workflows/records/review/pass.json',
+              current: true,
+            },
+          ],
+        }),
+      ).toEqual({ verified: true })
+      const failedWorkflow = await verifyMechanicalEvidence({
+        workspace,
+        goal,
+        criteria: [criterion],
+        evidence: [
+          {
+            criterion,
+            evidence: 'workflow review',
+            kind: 'workflow',
+            ref: '.dsh/workflows/records/review/fail.json',
+            current: true,
+          },
+        ],
+      })
+      expect(failedWorkflow.verified).toBe(false)
+      expect(failedWorkflow.missing).toEqual([criterion])
+      for (const evidence of [
+        [{ criterion, evidence: 'missing', kind: 'file' as const, ref: 'missing.txt', current: true }],
+        [{ criterion, evidence: 'traversal', kind: 'file' as const, ref: '../outside.txt', current: true }],
+        [{ criterion, evidence: 'wrong digest', kind: 'file' as const, ref: 'artifact.txt', digest: 'deadbeef', current: true }],
+        [{ criterion, evidence: 'stale', kind: 'file' as const, ref: 'artifact.txt', current: true, revision: 99 }],
+        [{ criterion, evidence: 'self claim', kind: 'checkpoint' as const, current: true }],
+        [{ criterion, evidence: 'outside workflow path', kind: 'workflow' as const, ref: 'artifact.txt', current: true }],
+      ]) {
+        const result = await verifyMechanicalEvidence({ workspace, goal, criteria: [criterion], evidence })
+        expect(result.verified).toBe(false)
+        expect(result.missing).toEqual([criterion])
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('completes a goal only after the mechanical verifier accepts a current file artifact', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'gc-artifact-'))
+    try {
+      writeFileSync(join(workspace, 'done.txt'), 'objective artifact', 'utf8')
+      const h = createHarness()
+      h.agent.session.header.cwd = workspace
+      await h.runtime.attach(h.agent as never)
+      await h.flush()
+      await h.admit(1)
+      await h.runtime.submitCompletionProposal(h.agent as never, [
+        { criterion: 'Reach verified completion', evidence: 'done.txt written', kind: 'file', ref: 'done.txt', current: true, revision: 1 },
+      ])
+      await h.endTurn(1, { kind: 'completed' })
+      for (let attempt = 0; attempt < 50 && h.runtime.record(h.agent.id)?.state !== 'COMPLETED'; attempt += 1) {
+        await h.flush()
+      }
+      const record = h.runtime.record(h.agent.id) as ExecutionRecord
+      expect(record.state).toBe('COMPLETED')
+      expect(h.calls.some(call => call.op === 'complete')).toBe(true)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  })
+
   it('detects explicit owner round limits only from goal tool calls', () => {
     const events = [
       {

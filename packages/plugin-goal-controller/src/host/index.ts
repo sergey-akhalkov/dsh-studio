@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { GoalRef, GoalView } from '@deepseek-ai/dsh-goal'
@@ -17,7 +19,6 @@ import {
   type Decision,
   type DecisionOptions,
   decide,
-  defaultVerify,
   type ExecutionRecord,
   type GoalAction,
   type GoalLike,
@@ -215,6 +216,18 @@ export interface RuntimeHost {
 
 export interface RuntimeDeps {
   readonly store?: RecordStore
+  readonly storePromise?: Promise<RecordStore | undefined>
+  readonly externalVerifier?: () =>
+    | {
+        verify?: (input: {
+          readonly goal: GoalView
+          readonly record: ExecutionRecord
+          readonly criteria: readonly string[]
+          readonly evidence: readonly CompletionEvidence[]
+          readonly source: 'model' | 'checkpoint' | 'semantic'
+        }) => Promise<VerificationResult> | VerificationResult
+      }
+    | undefined
   readonly verify?: (input: {
     readonly goal: GoalView
     readonly record: ExecutionRecord
@@ -619,6 +632,73 @@ export interface GoalControllerService {
   record(sessionId: string): ExecutionRecord | undefined
 }
 
+function workspaceFilePath(workspace: string, ref: unknown): { absolute: string; relative: string } | undefined {
+  if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0')) return undefined
+  if (isAbsolute(ref)) return undefined
+  const root = resolve(workspace)
+  const absolute = resolve(root, ref)
+  const rel = relative(root, absolute)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  return { absolute, relative: rel.split(sep).join('/') }
+}
+
+async function digestMatches(absolute: string, expected: unknown): Promise<boolean> {
+  if (expected === undefined) return true
+  if (typeof expected !== 'string' || expected.trim() === '') return false
+  const data = await readFile(absolute)
+  const actual = createHash('sha256').update(data).digest('hex')
+  return actual === expected.trim().replace(/^sha256:/i, '').toLowerCase()
+}
+
+/** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
+export async function verifyMechanicalEvidence(input: {
+  readonly workspace: string
+  readonly goal: GoalLike
+  readonly criteria: readonly string[]
+  readonly evidence: readonly CompletionEvidence[]
+}): Promise<VerificationResult> {
+  const missing: string[] = []
+  for (const criterion of input.criteria) {
+    let covered = false
+    for (const entry of input.evidence) {
+      if (entry.current === false) continue
+      if (entry.revision !== undefined && entry.revision !== input.goal.revision) continue
+      if (entry.criterion !== criterion && entry.criterion !== '*') continue
+      if (entry.evidence.trim().length === 0) continue
+      if (entry.kind === 'file') {
+        const path = workspaceFilePath(input.workspace, entry.ref)
+        if (path === undefined) continue
+        try {
+          const info = await stat(path.absolute)
+          if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024) continue
+          if (!(await digestMatches(path.absolute, entry.digest))) continue
+          covered = true
+          break
+        } catch {
+          continue
+        }
+      } else if (entry.kind === 'workflow') {
+        const path = workspaceFilePath(input.workspace, entry.ref)
+        if (path === undefined || !path.relative.startsWith('.dsh/workflows/records/')) continue
+        try {
+          const info = await stat(path.absolute)
+          if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024) continue
+          if (!(await digestMatches(path.absolute, entry.digest))) continue
+          const record = JSON.parse(await readFile(path.absolute, 'utf8')) as unknown
+          if (typeof record !== 'object' || record === null || Array.isArray(record)) continue
+          if ((record as { verdict?: unknown }).verdict !== 'PASS') continue
+          covered = true
+          break
+        } catch {
+          continue
+        }
+      }
+    }
+    if (!covered) missing.push(criterion)
+  }
+  return missing.length === 0 ? { verified: true } : { verified: false, missing }
+}
+
 export class GoalControllerRuntime {
   readonly config: ResolvedConfig
   private readonly states = new Map<string, SessionRuntimeState>()
@@ -653,6 +733,8 @@ export class GoalControllerRuntime {
     if (deps.store !== undefined) {
       this.store = deps.store
       this.storePromise = Promise.resolve(deps.store)
+    } else if (deps.storePromise !== undefined) {
+      this.storePromise = deps.storePromise
     } else {
       this.storePromise = Promise.resolve(undefined)
     }
@@ -935,6 +1017,7 @@ export class GoalControllerRuntime {
       explicitRoundLimit,
       ...(admission === undefined ? {} : { admission }),
       inboxHasMessage: inboxHasMessage(agent, recordForAdmission?.attempt?.messageId),
+      agentRunning: agent.status === 'running',
       ...(blockerResolved === undefined ? {} : { blockerResolved }),
       ...(blockerCheck === undefined ? {} : { blockerCheck }),
       ...(trigger.options?.technicalWaitUntil === undefined
@@ -986,6 +1069,9 @@ export class GoalControllerRuntime {
 
     let record = decision.record
     const previousAttempt = previousRecord?.attempt
+    if (previousAttempt !== undefined && previousAttempt.id !== record.attempt?.id) {
+      this.removeInboxMessage(agent, previousAttempt.messageId)
+    }
     if (
       decision.cancelAttempt === true ||
       (previousAttempt !== undefined && record.attempt === undefined)
@@ -1265,16 +1351,25 @@ export class GoalControllerRuntime {
     }
     let result: VerificationResult
     try {
+      const external = this.deps.externalVerifier?.()
+      const verifier = external?.verify?.bind(external) ?? this.deps.verify
       result =
-        this.deps.verify !== undefined
-          ? await this.deps.verify({
+        verifier !== undefined
+          ? await verifier({
               goal,
               record,
               criteria: record.criteria,
               evidence: proposal.evidence,
               source: proposal.source,
             })
-          : defaultVerify(goalLike(goal), record.criteria, proposal)
+          : await verifyMechanicalEvidence({
+              workspace:
+                (agent.session as unknown as { header?: { cwd?: string } }).header?.cwd ??
+                process.cwd(),
+              goal: goalLike(goal),
+              criteria: record.criteria,
+              evidence: proposal.evidence,
+            })
       if (typeof result !== 'object' || result === null || typeof result.verified !== 'boolean') {
         result = { verified: false, malformed: true, missing: ['malformed verification output'] }
       }
@@ -1479,6 +1574,7 @@ export class GoalControllerRuntime {
         const attempt = state.record?.attempt
         if (
           attempt !== undefined &&
+          String((event.data as unknown as { id?: unknown }).id) === attempt.messageId &&
           attempt.goalId === source.goalId &&
           attempt.revision === source.revision &&
           attempt.round === source.round
@@ -1614,6 +1710,20 @@ export class GoalControllerRuntime {
     return this.states.get(sessionId)?.record
   }
 
+  async submitCompletionProposal(agent: Agent, evidence: readonly CompletionEvidence[]): Promise<void> {
+    const state = this.states.get(agent.id)
+    if (state === undefined) return
+    const goal = this.readGoal(agent)
+    if (goal === undefined) return
+    await this.enqueueWait(state, {
+      kind: 'completion-proposal',
+      source: 'model',
+      evidence,
+      goalId: goal.id,
+      revision: goal.revision,
+    })
+  }
+
   /** Cold-session discovery and automatic restoration for Hosts exposing the Session controller. */
   async discoverUnfinishedSessions(services: ColdDiscoveryServices): Promise<number> {
     if (this.discoveryStarted || this.stopped || !this.config.enabled) return 0
@@ -1707,9 +1817,119 @@ function registerGuidance(ctx: Context): void {
     if (prompt?.section === undefined) return
     prompt.section({
       name: 'tool:goal-controller',
-      text: 'Goal Controller owns automatic goal execution. Continue authorized work while a technical issue or question is pending and use reversible in-scope defaults. Propose blocked only when every remaining path depends on one owner-only action in payment, login/MFA, physical access, owner-held data, or authority beyond a grant; provide blocked_reason as a JSON object with category, action, ownerOnlyReason, alternativesChecked (non-empty array), dependentWork (non-empty array), evidence (non-empty array), and independentWorkRemaining (boolean). Completion and blocker reports are proposals until the Goal Controller validates current evidence. Omit max_goal_rounds unless the owner explicitly requests a round limit; never report a blocker or completion because an internal limit was reached.',
+      text: 'Goal Controller owns automatic goal execution. Continue authorized work while a technical issue or question is pending and use reversible in-scope defaults. Propose blocked only when every remaining path depends on one owner-only action in payment, login/MFA, physical access, owner-held data, or authority beyond a grant; provide blocked_reason as a JSON object with category, action, ownerOnlyReason, alternativesChecked (non-empty array), dependentWork (non-empty array), evidence (non-empty array), and independentWorkRemaining (boolean). Submit a completion proposal with goal_controller_propose_completion using current evidence for every accepted criterion: file evidence needs a workspace-relative ref to a non-empty artifact (optional sha256 digest); workflow evidence needs a ref under .dsh/workflows/records/ whose record verdict is PASS. Completion and blocker reports are proposals until the Goal Controller validates current evidence; update_goal complete/blocked and work_checkpoint done are proposals only. Omit max_goal_rounds unless the owner explicitly requests a round limit; never report a blocker or completion because an internal limit was reached.',
       retirement: 'The Goal Controller is inactive; its goal execution guidance no longer applies.',
     })
+  })
+}
+
+function parseCompletionEvidence(args: Record<string, unknown>): CompletionEvidence[] | undefined {
+  const raw = args['evidence']
+  if (!Array.isArray(raw)) return undefined
+  const evidence: CompletionEvidence[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return undefined
+    const entry = item as Record<string, unknown>
+    if (
+      typeof entry['criterion'] !== 'string' ||
+      typeof entry['evidence'] !== 'string' ||
+      typeof entry['kind'] !== 'string' ||
+      !['file', 'workflow', 'check', 'assessment'].includes(entry['kind'])
+    ) {
+      return undefined
+    }
+    if (entry['ref'] !== undefined && typeof entry['ref'] !== 'string') return undefined
+    if (entry['digest'] !== undefined && typeof entry['digest'] !== 'string') return undefined
+    if (entry['current'] !== undefined && typeof entry['current'] !== 'boolean') return undefined
+    if (
+      entry['revision'] !== undefined &&
+      (typeof entry['revision'] !== 'number' || !Number.isSafeInteger(entry['revision']))
+    ) {
+      return undefined
+    }
+    evidence.push({
+      criterion: entry['criterion'],
+      evidence: entry['evidence'],
+      kind: entry['kind'] as CompletionEvidence['kind'],
+      ...(typeof entry['ref'] === 'string' ? { ref: entry['ref'] } : {}),
+      ...(typeof entry['digest'] === 'string' ? { digest: entry['digest'] } : {}),
+      ...(typeof entry['current'] === 'boolean' ? { current: entry['current'] } : {}),
+      ...(typeof entry['revision'] === 'number' ? { revision: entry['revision'] } : {}),
+    })
+  }
+  return evidence
+}
+
+function installCompletionTool(ctx: Context, runtime: GoalControllerRuntime): void {
+  const tools = ctx.get('tools') as
+    | { register?: (definition: Record<string, unknown>) => unknown }
+    | undefined
+  if (tools?.register === undefined) return
+  tools.register({
+    name: 'goal_controller_propose_completion',
+    description:
+      'Submit a completion proposal for the current goal with current structured evidence for every accepted criterion. The Goal Controller verifies it; this tool never marks the goal complete. Use kind "file" with a workspace-relative non-empty artifact ref (optional sha256 digest) or kind "workflow" with a ref under .dsh/workflows/records/ whose verdict is PASS.',
+    parameters: {
+      type: 'object',
+      properties: {
+        goal_id: { type: 'string', description: 'Current goal id from get_goal.' },
+        revision: { type: 'integer', description: 'Current goal revision from get_goal.' },
+        evidence: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              criterion: { type: 'string' },
+              evidence: { type: 'string' },
+              kind: { type: 'string', enum: ['file', 'workflow', 'check', 'assessment'] },
+              ref: { type: 'string' },
+              digest: { type: 'string' },
+              current: { type: 'boolean' },
+              revision: { type: 'integer' },
+            },
+            required: ['criterion', 'evidence', 'kind'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['goal_id', 'revision', 'evidence'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args: unknown, value: unknown) => [
+        { type: 'text', text: String((value as { text?: unknown }).text ?? '') },
+      ],
+    },
+    execute: async (rawArgs: unknown, exec: { agent?: Agent }) => {
+      const agent = exec.agent
+      if (agent === undefined) throw new Error('goal_controller_propose_completion requires a calling agent')
+      const args = typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : undefined
+      if (args === undefined) throw new Error('goal_controller_propose_completion requires an object argument')
+      const goal = ctx.goals.get(agent as never)
+      if (goal === undefined) throw new Error('No current goal exists; nothing was proposed.')
+      if (args['goal_id'] !== goal.id || args['revision'] !== goal.revision) {
+        throw new Error(
+          `Stale goal reference; current goal is ${goal.id} revision ${goal.revision}. Refresh with get_goal and submit current evidence.`,
+        )
+      }
+      const evidence = parseCompletionEvidence(args)
+      if (evidence === undefined) {
+        throw new Error(
+          'evidence must be an array of objects with criterion, evidence, kind (file|workflow|check|assessment), and optional ref, digest, current, revision.',
+        )
+      }
+      await runtime.submitCompletionProposal(agent as never, evidence)
+      return {
+        text: `Completion proposal recorded for goal ${goal.id} revision ${goal.revision}; the Goal Controller will verify current evidence and return any unmet criteria.`,
+      }
+    },
   })
 }
 
@@ -1722,23 +1942,42 @@ function hostFromContext(ctx: Context): RuntimeHost {
   }
 }
 
-export async function apply(ctx: Context, config?: Config): Promise<void> {
+export function apply(ctx: Context, config?: Config): void {
   const resolved = resolveConfig(config)
   if (!resolved.enabled) return
-  let store: RecordStore | undefined
+  let resolveStore: (store: RecordStore | undefined) => void = () => undefined
+  const storePromise = new Promise<RecordStore | undefined>((resolve) => {
+    resolveStore = resolve
+  })
   const facility = ctx.get('storageDomain') as unknown as DomainFacilityLike | undefined
   if (facility !== undefined) {
-    try {
-      store = await DomainRecordStore.open(facility)
-    } catch (error) {
-      ctx.logger?.warn?.(`goal-controller: durable record domain unavailable: ${String(error)}`)
-    }
+    void DomainRecordStore.open(facility).then(
+      (opened) => {
+        resolveStore(opened)
+      },
+      (error: unknown) => {
+        ctx.logger?.warn?.(`goal-controller: durable record domain unavailable: ${String(error)}`)
+        resolveStore(undefined)
+      },
+    )
+  } else {
+    resolveStore(undefined)
   }
-  const runtime = new GoalControllerRuntime(
-    hostFromContext(ctx),
-    config,
-    store === undefined ? {} : { store },
-  )
+  const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
+    storePromise,
+    externalVerifier: () =>
+      ctx.get('goalControllerVerifier') as unknown as
+        | {
+            verify?: (input: {
+              readonly goal: GoalView
+              readonly record: ExecutionRecord
+              readonly criteria: readonly string[]
+              readonly evidence: readonly CompletionEvidence[]
+              readonly source: 'model' | 'checkpoint' | 'semantic'
+            }) => Promise<VerificationResult> | VerificationResult
+          }
+        | undefined,
+  })
   registerGuidance(ctx)
   const injectable = ctx as unknown as {
     inject?: (deps: string[], callback: (scope: Context) => void) => void
@@ -1753,6 +1992,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   } catch {
     // A duplicate provider is contained: the existing instance owns the service.
   }
+  installCompletionTool(ctx, runtime)
 
   ctx.on('agent/created', async ({ agent }) => {
     await runtime.attach(agent)
@@ -1784,7 +2024,7 @@ export async function apply(ctx: Context, config?: Config): Promise<void> {
   ctx.effect(
     () => () => {
       runtime.dispose()
-      void store?.close?.().catch(() => undefined)
+      void storePromise.then(store => store?.close?.()).catch(() => undefined)
     },
     'goal-controller lifecycle',
   )

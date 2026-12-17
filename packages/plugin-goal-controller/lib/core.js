@@ -1301,7 +1301,10 @@ export function decide(input) {
             if (admission?.state === 'not-admitted') {
                 // Retry an unaccepted intent safely: no admission exists in the session log.
                 // Keep the queued message while it remains pending in the live inbox.
-                if (options.inboxHasMessage === true && attempt.leaseExpiresAt > now) {
+                if (options.agentRunning === true ||
+                    (options.agentRunning !== false &&
+                        options.inboxHasMessage === true &&
+                        attempt.leaseExpiresAt > now)) {
                     return {
                         record,
                         changed,

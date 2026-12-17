@@ -317,6 +317,38 @@ describe('ordered decision policy and owner controls', () => {
     expect(competing.startAttempt).toBe(false)
     expect(competing.record?.attempt?.id).toBe(running.attempt?.id)
   })
+
+  it('preserves a queued claim while the agent is running and retries it when idle and unadmitted', () => {
+    const running = start()
+    const live = decide({
+      goal: goal(),
+      previous: running,
+      event: { kind: 'timer' },
+      options: options(T0 + 1, {
+        admission: { state: 'not-admitted' },
+        inboxHasMessage: false,
+        agentRunning: true,
+      }),
+    })
+    expect(live.startAttempt).toBe(false)
+    expect(live.record?.attempt?.id).toBe(running.attempt?.id)
+    expect(live.record?.attempt?.status).toBe('queued')
+
+    const stranded = decide({
+      goal: goal(),
+      previous: running,
+      event: { kind: 'timer' },
+      options: options(T0 + 2, {
+        admission: { state: 'not-admitted' },
+        inboxHasMessage: true,
+        agentRunning: false,
+      }),
+    })
+    expect(stranded.startAttempt).toBe(true)
+    expect(stranded.record?.state).toBe('RUNNING')
+    expect(stranded.record?.lastAttemptId).toBe(running.attempt?.id)
+    expect(stranded.record?.attempt?.round).toBe(1)
+  })
 })
 
 describe('round outcomes and continuation policy', () => {

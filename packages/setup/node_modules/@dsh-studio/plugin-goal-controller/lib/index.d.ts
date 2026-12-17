@@ -5,7 +5,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
-import { type AdmissionEvidence, type BlockerCheck, type CompletionEvidence, type ControllerEvent, type ExecutionRecord, type GoalStatusProjection, type VerificationResult } from './core.js';
+import { type AdmissionEvidence, type BlockerCheck, type CompletionEvidence, type ControllerEvent, type ExecutionRecord, type GoalLike, type GoalStatusProjection, type VerificationResult } from './core.js';
 export * from './core.js';
 export declare const name = "@dsh-studio/plugin-goal-controller";
 export declare const inject: string[];
@@ -84,6 +84,16 @@ export interface RuntimeHost {
 }
 export interface RuntimeDeps {
     readonly store?: RecordStore;
+    readonly storePromise?: Promise<RecordStore | undefined>;
+    readonly externalVerifier?: () => {
+        verify?: (input: {
+            readonly goal: GoalView;
+            readonly record: ExecutionRecord;
+            readonly criteria: readonly string[];
+            readonly evidence: readonly CompletionEvidence[];
+            readonly source: 'model' | 'checkpoint' | 'semantic';
+        }) => Promise<VerificationResult> | VerificationResult;
+    } | undefined;
     readonly verify?: (input: {
         readonly goal: GoalView;
         readonly record: ExecutionRecord;
@@ -155,6 +165,13 @@ export interface GoalControllerService {
     status(sessionId: string): GoalStatusProjection;
     record(sessionId: string): ExecutionRecord | undefined;
 }
+/** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
+export declare function verifyMechanicalEvidence(input: {
+    readonly workspace: string;
+    readonly goal: GoalLike;
+    readonly criteria: readonly string[];
+    readonly evidence: readonly CompletionEvidence[];
+}): Promise<VerificationResult>;
 export declare class GoalControllerRuntime {
     private readonly host;
     private readonly deps;
@@ -219,7 +236,8 @@ export declare class GoalControllerRuntime {
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
     record(sessionId: string): ExecutionRecord | undefined;
+    submitCompletionProposal(agent: Agent, evidence: readonly CompletionEvidence[]): Promise<void>;
     /** Cold-session discovery and automatic restoration for Hosts exposing the Session controller. */
     discoverUnfinishedSessions(services: ColdDiscoveryServices): Promise<number>;
 }
-export declare function apply(ctx: Context, config?: Config): Promise<void>;
+export declare function apply(ctx: Context, config?: Config): void;

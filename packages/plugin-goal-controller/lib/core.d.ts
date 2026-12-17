@@ -55,6 +55,8 @@ export interface CompletionEvidence {
     readonly criterion: string;
     readonly evidence: string;
     readonly kind: 'file' | 'check' | 'workflow' | 'assessment' | 'checkpoint';
+    readonly ref?: string;
+    readonly digest?: string;
     readonly current?: boolean;
     readonly revision?: number;
 }
@@ -190,6 +192,7 @@ export interface DecisionOptions {
     readonly explicitRoundLimit?: number;
     readonly admission?: AdmissionEvidence;
     readonly inboxHasMessage?: boolean;
+    readonly agentRunning?: boolean;
     readonly blockerCheck?: BlockerCheck;
     readonly blockerResolved?: boolean;
     readonly technicalWaitUntil?: number;
