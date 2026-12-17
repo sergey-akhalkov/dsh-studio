@@ -1,4 +1,4 @@
-import type { ExecutionRegistryState } from './contracts.js';
+import type { ChangeLeadAssignment, ExecutionRegistryState } from './contracts.js';
 /**
  * Durable cancellation boundaries. Persisting the stop record is the authority
  * for refusing every later admission, including wake deliveries, retries,
@@ -6,7 +6,7 @@ import type { ExecutionRegistryState } from './contracts.js';
  * transitions here let the registry own atomic persistence; callers provide
  * the queue and cancellation effects.
  */
-export type AdmissionKind = 'dispatch' | 'assessment' | 'wake' | 'retry' | 'continuation' | 'preparation' | 'handoff' | 'review' | 'integration';
+export type AdmissionKind = 'dispatch' | 'assessment' | 'wake' | 'retry' | 'continuation' | 'preparation' | 'handoff' | 'review' | 'integration' | 'subordinate';
 export interface AdmissionPermit {
     readonly executionId: string;
     readonly kind: AdmissionKind;
@@ -64,6 +64,43 @@ export declare function applyDurableStop(state: ExecutionRegistryState, executio
 export declare function admitOperation(state: ExecutionRegistryState, executionId: string, kind: AdmissionKind, expectedGeneration?: number): AdmissionDecision;
 /** Recheck a previously issued permit after an asynchronous boundary. */
 export declare function recheckAdmission(state: ExecutionRegistryState, permit: AdmissionPermit): AdmissionDecision;
+export type ChangeLeadAdmissionDecision = {
+    readonly allowed: true;
+    readonly assignment: ChangeLeadAssignment;
+} | {
+    readonly allowed: false;
+    readonly code: 'ASSIGNMENT_NOT_FOUND' | 'ASSIGNMENT_INACTIVE' | 'STALE_GENERATION' | 'EXECUTION_STOPPED' | 'EXECUTION_TERMINAL';
+    readonly reason: string;
+    readonly assignment?: ChangeLeadAssignment;
+};
+/**
+ * Authorize a subordinate admission (worker start, handoff, review request or
+ * dispatch) under the current logical Change Lead assignment. It fails closed
+ * after an owner stop and on any stale generation.
+ */
+export declare function admitChangeLeadSubordinate(state: ExecutionRegistryState, input: {
+    readonly change: string;
+    readonly generation: number;
+}): ChangeLeadAdmissionDecision;
+export type ChangeLeadStopResumeResult = {
+    readonly ok: true;
+    readonly state: ExecutionRegistryState;
+    readonly assignment: ChangeLeadAssignment;
+} | {
+    readonly ok: false;
+    readonly code: 'ASSIGNMENT_NOT_FOUND' | 'NOT_STOPPED' | 'AUTHORIZATION_REQUIRED' | 'AUTHORIZATION_STALE';
+    readonly reason: string;
+};
+/**
+ * Resume an owner-stopped Change Lead only under a valid renewed authorization
+ * covering its change. Completed operations, delivery progress and outstanding
+ * obligations are kept as they were; nothing is replayed by this transition.
+ */
+export declare function resumeStoppedChangeLead(state: ExecutionRegistryState, input: {
+    readonly change: string;
+    readonly authorizationId: string;
+    readonly now: number;
+}): ChangeLeadStopResumeResult;
 export type QueuedMessageKind = 'execution' | 'gate' | 'dispatch' | 'assessment' | 'wake' | 'retry' | 'continuation' | 'handoff' | 'review' | 'integration';
 export interface QueuedExecutionMessage {
     readonly messageId: string;

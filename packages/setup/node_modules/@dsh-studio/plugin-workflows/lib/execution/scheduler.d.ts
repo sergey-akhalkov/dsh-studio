@@ -1,4 +1,4 @@
-import type { AssignmentAttempt, CapacityWait, ExecutionLane, ExecutionRegistryState, ExecutionSummary, LaneMode } from './contracts.js';
+import type { AssignmentAttempt, CapacityWait, ChangeLeadAssignment, ExecutionLane, ExecutionRegistryState, ExecutionSummary, LaneMode } from './contracts.js';
 import { type AssignmentAttemptRecord, type AssignmentBinding, type AssignmentObservationOutcome, type AssignmentSubmission, type AssignmentSubmissionAck, type ManagedStartEvidence, type RuntimeAssignmentObservation, resolveManagedStart } from './dispatch.js';
 /**
  * Event-driven admission and five-second reconciliation for managed writing
@@ -28,7 +28,7 @@ export declare class ManualSchedulerClock implements SchedulerClock {
 export declare function createSystemSchedulerClock(): SchedulerClock;
 export type RuntimeOccupantKind = 'local' | 'external' | 'unknown';
 export type RuntimeOccupantPhase = 'materializing' | 'resident' | 'pending' | 'stopping' | 'cleanup';
-export type RuntimeOccupantRole = 'assessment' | 'review' | 'writing' | 'other';
+export type RuntimeOccupantRole = 'assessment' | 'review' | 'writing' | 'change_lead' | 'other';
 export interface RuntimeOccupant {
     readonly occupantId: string;
     readonly treeId: string;
@@ -245,3 +245,46 @@ export declare class ExecutionScheduler {
     private updateWaits;
 }
 export declare function resolveManagedStartTarget(query: Parameters<typeof resolveManagedStart>[0]): ManagedStartEvidence | undefined;
+export interface ReleaseInactiveChangeLeadsInput {
+    readonly state: ExecutionRegistryState;
+    /** Runtime-confirmed inactive lead sessions; absence of an observation is not release. */
+    readonly confirmedInactiveSessions: readonly string[];
+    /** Durable obligations already persisted before the physical session is released. */
+    readonly preservedObligations: Readonly<Record<string, readonly string[]>>;
+    readonly now: number;
+}
+export interface ReleaseInactiveChangeLeadsResult {
+    readonly state: ExecutionRegistryState;
+    readonly released: readonly ChangeLeadAssignment[];
+    readonly refused: readonly {
+        readonly assignmentId: string;
+        readonly reason: string;
+    }[];
+}
+/**
+ * Release confirmed inactive physical lead sessions while keeping the logical
+ * assignment and its obligations recoverable. A session without a confirmed
+ * inactivity observation never releases a slot.
+ */
+export declare function releaseInactiveChangeLeads(input: ReleaseInactiveChangeLeadsInput): ReleaseInactiveChangeLeadsResult;
+export type ResumeChangeLeadResult = {
+    readonly ok: true;
+    readonly state: ExecutionRegistryState;
+    readonly assignment: ChangeLeadAssignment;
+    readonly repeated: boolean;
+} | {
+    readonly ok: false;
+    readonly code: 'ASSIGNMENT_NOT_FOUND' | 'SESSION_STILL_ACTIVE' | 'AUTHORIZATION_REQUIRED' | 'ASSIGNMENT_TERMINAL';
+    readonly reason: string;
+};
+/**
+ * Resume a parked lead under a new physical session. Recovery never allows the
+ * new session to overlap a predecessor that is not confirmed inactive.
+ */
+export declare function resumeChangeLeadSession(input: {
+    readonly state: ExecutionRegistryState;
+    readonly change: string;
+    readonly leadSessionId: string;
+    readonly confirmedInactiveSessions?: readonly string[];
+    readonly now: number;
+}): ResumeChangeLeadResult;

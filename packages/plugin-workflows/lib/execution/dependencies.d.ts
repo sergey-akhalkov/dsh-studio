@@ -3,7 +3,8 @@
  * Prerequisites release at the earliest verified revision: a committed
  * contract can release interface consumers before producer behavior is done.
  */
-export type PrerequisiteKind = 'contract_committed' | 'implementation_ready' | 'review_passed' | 'integrated' | 'resource_released' | 'owner_decision_received';
+import type { ChangeDependency, ChangeDependencyKind } from './contracts.js';
+export type PrerequisiteKind = 'contract_committed' | 'implementation_ready' | 'review_passed' | 'integrated' | 'change_archived' | 'main_spec_accepted' | 'resource_released' | 'owner_decision_received';
 export interface LanePrerequisite {
     readonly kind: PrerequisiteKind;
     readonly targetId: string;
@@ -93,3 +94,77 @@ export type SharedOutputPolicy = {
 } | {
     readonly serializedIntegration: string;
 };
+export type ChangeOperation = 'implementation' | 'completion';
+export interface ChangeDependencyInput {
+    readonly change: string;
+    readonly dependencies?: readonly ChangeDependency[];
+}
+export interface ChangeReadiness {
+    readonly change: string;
+    readonly ready: boolean;
+    readonly implementationReady: boolean;
+    readonly completionReady: boolean;
+    readonly satisfied: readonly LanePrerequisite[];
+    readonly blockers: readonly PrerequisiteBlocker[];
+    readonly deferredOperations: readonly ChangeOperation[];
+}
+export interface ChangeReadinessReport {
+    readonly changes: readonly ChangeReadiness[];
+    readonly cycles: readonly (readonly string[])[];
+    readonly readyChangeIds: readonly string[];
+    readonly completionReadyChangeIds: readonly string[];
+    readonly missingPredecessors: readonly {
+        readonly change: string;
+        readonly predecessor: string;
+        readonly kind: ChangeDependencyKind;
+    }[];
+}
+/** Translate an explicit change dependency into lane prerequisite facts. */
+export declare function changePrerequisitesFor(dependency: ChangeDependency): readonly LanePrerequisite[];
+/**
+ * Evaluate change-level contract, implementation and completion prerequisites.
+ * Implementation waits only for contract/implementation inputs; completion
+ * additionally waits for the predecessor's verified archive and accepted main
+ * specification. Missing predecessors and cycles affect only their consumers.
+ */
+export declare function evaluateChangeDependencies(input: {
+    readonly changes: readonly ChangeDependencyInput[];
+    readonly world: DependencyWorld;
+}): ChangeReadinessReport;
+export interface TrackedChangeInput {
+    readonly consumer: string;
+    readonly predecessor: string;
+    readonly kind: ChangeDependencyKind;
+    readonly pinnedRevision?: string;
+    readonly inputPaths?: readonly string[];
+}
+export interface ParentRevisionObservation {
+    readonly change: string;
+    readonly previousRevision: string;
+    readonly newRevision: string;
+    readonly changedPaths?: readonly string[];
+}
+export interface AffectedConsumer {
+    readonly consumer: string;
+    readonly predecessor: string;
+    readonly kind: ChangeDependencyKind;
+    readonly previousRevision: string;
+    readonly newRevision: string;
+    readonly affectedPaths: readonly string[];
+    readonly requiresReconciliation: true;
+    readonly requiresFreshVerification: true;
+}
+export interface ReconcileConsumersResult {
+    readonly affected: readonly AffectedConsumer[];
+    readonly unaffected: readonly string[];
+    readonly alreadyReconciled: readonly string[];
+}
+/**
+ * Reconsider tracked consumers when a parent revision moves. A changed parent
+ * input affects only consumers pinned to the prior revision; independent work
+ * and consumers already pinned to the new revision retain their evidence.
+ */
+export declare function reconcileDependentInputs(input: {
+    readonly tracked: readonly TrackedChangeInput[];
+    readonly updates: readonly ParentRevisionObservation[];
+}): ReconcileConsumersResult;

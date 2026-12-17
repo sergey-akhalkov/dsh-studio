@@ -1,4 +1,4 @@
-import type { AssessmentResult, AssessmentTrigger, AssignmentAttempt, CompletionBoundary, ExecutionRegistryState, ExecutionState, LaneState } from './contracts.js';
+import type { AssessmentResult, AssessmentTrigger, AssignmentAttempt, ChangeLeadAssignment, CompletionBoundary, ExecutionRegistryState, ExecutionState, LaneState } from './contracts.js';
 /**
  * Conservative crash reconciliation. Callers provide verified Host, runtime,
  * Git/worktree, review, integration and parent observations; this module never
@@ -330,3 +330,64 @@ export interface RecoveryResult {
  * registry plus recovery actions. The input state is never mutated.
  */
 export declare function recoverExecution(input: RecoveryInput): RecoveryResult;
+export type ChangeLeadRecoveryAction = {
+    readonly kind: 'replace_lead';
+    readonly change: string;
+    readonly previousGeneration: number;
+    readonly generation: number;
+    readonly leadSessionId: string;
+} | {
+    readonly kind: 'resume_lead';
+    readonly change: string;
+    readonly generation: number;
+    readonly mode: 'cold_resume' | 'restore';
+    readonly coldResumeSupported: boolean;
+} | {
+    readonly kind: 'authorize_resume';
+    readonly change: string;
+    readonly authorizationId: string;
+    readonly executionId: string;
+} | {
+    readonly kind: 'none';
+    readonly reason: string;
+};
+export interface ChangeLeadRecoveryInput {
+    readonly assignment: ChangeLeadAssignment;
+    /** Generation the caller believes is current; mismatch is stale authority. */
+    readonly expectedGeneration?: number;
+    readonly now: number;
+    readonly runtime: readonly RuntimeChildObservation[];
+    readonly worktrees: Readonly<Record<string, WorktreeObservation>>;
+    readonly reviews?: readonly ReviewEvidence[];
+    readonly integrations?: readonly IntegrationEvidence[];
+    readonly completedOperations?: readonly string[];
+    readonly outstandingObligations?: readonly string[];
+    readonly authorization?: AuthorizationObservation;
+    readonly replacementLeadSessionId?: string;
+    readonly confirmedPriorInactive?: boolean;
+}
+export interface ChangeLeadRecoveryReport {
+    readonly assignmentId: string;
+    readonly change: string;
+    readonly generation: number;
+    readonly status: 'live' | 'paused' | 'resumable' | 'replaced' | 'blocked' | 'delivered';
+    readonly worktreeVerified: boolean;
+    readonly head?: string;
+    readonly completedOperations: readonly string[];
+    readonly outstandingObligations: readonly string[];
+    readonly outstandingReviews: readonly OutstandingReview[];
+    readonly recognizedReviews: readonly string[];
+    readonly recognizedIntegrations: readonly string[];
+    readonly blockers: readonly RecoveryBlocker[];
+    readonly actions: readonly ChangeLeadRecoveryAction[];
+}
+export interface ChangeLeadRecoveryResult {
+    readonly assignment: ChangeLeadAssignment;
+    readonly report: ChangeLeadRecoveryReport;
+}
+/**
+ * Reconcile one persisted logical Change Lead assignment with runtime
+ * ownership, Git/worktree observation, completed operations, reviews and
+ * integration evidence before resuming or replacing its physical session.
+ */
+export declare function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRecoveryResult;

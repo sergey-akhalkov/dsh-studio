@@ -9,6 +9,122 @@ export const CONTINUOUS_EXECUTION_DEFAULTS = {
     assessmentIntervalSeconds: 900,
 };
 export const ASSESSMENT_INTERVAL_LIMITS = { min: 1, max: 900 };
+function foldedWorkspace(value) {
+    const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+const ROOT_ONLY_CHANGE_LEAD_OPERATIONS = new Set([
+    'integration_merge',
+    'merge_authorize',
+    'owner_approval',
+    'scope_expand',
+]);
+/**
+ * Host-side authority check for delegated lead operations. Authority comes only
+ * from the persisted assignment record and its current generation; a claimed
+ * role name, prompt or self-report never grants it.
+ */
+export function authorizeChangeLeadOperation(assignment, request) {
+    if (ROOT_ONLY_CHANGE_LEAD_OPERATIONS.has(request.operation)) {
+        return {
+            allowed: false,
+            code: 'ROOT_ONLY',
+            reason: `operation "${request.operation}" remains root-only and cannot be delegated to a Change Lead`,
+        };
+    }
+    if (request.claimedRole === 'worker' || request.claimedRole === 'reviewer') {
+        return {
+            allowed: false,
+            code: 'SELF_GRANTED_AUTHORITY',
+            reason: `a ${request.claimedRole} cannot claim Change Lead authority`,
+        };
+    }
+    if (assignment === undefined) {
+        return {
+            allowed: false,
+            code: 'SELF_GRANTED_AUTHORITY',
+            reason: 'no authenticated Change Lead assignment exists for this operation',
+        };
+    }
+    if (assignment.change !== request.change) {
+        return {
+            allowed: false,
+            code: 'FOREIGN_CHANGE',
+            reason: `assignment "${assignment.assignmentId}" belongs to change "${assignment.change}", not "${request.change}"`,
+        };
+    }
+    if (request.generation !== assignment.generation) {
+        return {
+            allowed: false,
+            code: 'STALE_GENERATION',
+            reason: `Change Lead generation ${String(request.generation)} is stale; current generation is ${String(assignment.generation)}`,
+        };
+    }
+    if (request.workspace !== undefined &&
+        foldedWorkspace(request.workspace) !== foldedWorkspace(assignment.canonicalWorkspace)) {
+        return {
+            allowed: false,
+            code: 'FOREIGN_WORKSPACE',
+            reason: `operation ran in a foreign workspace; change "${assignment.change}" is owned in its canonical workspace`,
+        };
+    }
+    if (assignment.state !== 'active') {
+        return {
+            allowed: false,
+            code: 'INACTIVE_ASSIGNMENT',
+            reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}, not active`,
+        };
+    }
+    return {
+        allowed: true,
+        assignmentId: assignment.assignmentId,
+        change: assignment.change,
+        generation: assignment.generation,
+    };
+}
+/** Fail closed on runtime evidence before advertising managed nested delegation. */
+export function evaluateChangeLeadCapability(input) {
+    const maxDepth = typeof input.maxDepth === 'number' && Number.isSafeInteger(input.maxDepth)
+        ? input.maxDepth
+        : null;
+    const maxActiveSubagents = typeof input.maxActiveSubagents === 'number' && Number.isSafeInteger(input.maxActiveSubagents)
+        ? input.maxActiveSubagents
+        : null;
+    const missing = [];
+    if (!input.runtimeAvailable)
+        missing.push('runtime_unavailable');
+    if (input.supportsNestedDelegation === false || maxDepth === null || maxDepth < 2) {
+        missing.push('nested_delegation_unsupported');
+    }
+    if (maxActiveSubagents === null || maxActiveSubagents < 2) {
+        missing.push('shared_active_child_limit_insufficient');
+    }
+    if (input.supportsCancellation !== true)
+        missing.push('cancellation_unverified');
+    const hierarchical = input.runtimeAvailable &&
+        input.supportsNestedDelegation !== false &&
+        maxDepth !== null &&
+        maxDepth >= 2 &&
+        maxActiveSubagents !== null &&
+        maxActiveSubagents >= 2;
+    const safeContinuation = input.supportsSafeContinuation === true;
+    if (!safeContinuation)
+        missing.push('safe_continuation_unsupported');
+    const managed = hierarchical && input.supportsCancellation === true && safeContinuation;
+    return {
+        hierarchical,
+        managed,
+        fallback: managed ? 'managed' : 'manual',
+        maxDepth,
+        maxActiveSubagents,
+        missing,
+        ...(missing.length === 0
+            ? {}
+            : {
+                reason: `managed nested Change Lead execution is unavailable (${missing.join(', ')}); preserve obligations on the supported manual path`,
+            }),
+    };
+}
 export const EMPTY_EXECUTION_REGISTRY = {
     version: 1,
     generation: 0,

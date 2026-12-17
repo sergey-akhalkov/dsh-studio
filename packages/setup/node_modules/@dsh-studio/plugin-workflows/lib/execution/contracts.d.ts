@@ -198,6 +198,130 @@ export interface LeadContinuationDecision {
     readonly reason?: string;
     readonly executionId: string;
 }
+export type ChangeLeadPhase = 'planned' | 'implementing' | 'reviewing' | 'integrating' | 'archiving' | 'delivered' | 'blocked';
+export type ChangeLeadState = 'active' | 'parked' | 'suspended' | 'replaced' | 'stopped' | 'delivered';
+export type DeliveryMilestone = 'implementing' | 'prepared_for_verification' | 'ready_for_merge' | 'merged';
+export type ChangeDependencyKind = 'contract' | 'implementation' | 'completion';
+/** One explicit prerequisite between authorized changes. */
+export interface ChangeDependency {
+    readonly id: string;
+    readonly change: string;
+    readonly predecessor: string;
+    readonly kind: ChangeDependencyKind;
+    readonly prerequisite: string;
+    readonly requiredRevision?: string;
+}
+export interface ChangeDeliveryState {
+    readonly milestone: DeliveryMilestone;
+    readonly implementationRevision?: string;
+    readonly archivedRevision?: string;
+    readonly archivedPath?: string;
+    readonly verificationBatchId?: string;
+    readonly verificationRevision?: string;
+    readonly verificationInputDigest?: string;
+    readonly outstanding: readonly string[];
+}
+/** Logical accountable ownership of one change across physical lead sessions. */
+export interface ChangeLeadAssignment {
+    readonly assignmentId: string;
+    readonly change: string;
+    readonly repositoryId: string;
+    readonly rootExecutionId: string;
+    readonly rootSessionId: string;
+    readonly canonicalWorkspace: string;
+    readonly branch: string;
+    readonly generation: number;
+    readonly leadSessionId?: string;
+    readonly state: ChangeLeadState;
+    readonly phase: ChangeLeadPhase;
+    /** Whether the lead currently holds a repository writing reservation directly. */
+    readonly writing: boolean;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+    readonly sessionReleasedAt?: number;
+    readonly stoppedByExecutionId?: string;
+    readonly completedOperations: readonly string[];
+    readonly obligations: readonly string[];
+    readonly delivery: ChangeDeliveryState;
+}
+export interface IntegrationBatchCandidate {
+    readonly change: string;
+    readonly workspace: string;
+    readonly branch: string;
+    readonly head: string;
+    readonly obligations?: readonly string[];
+    readonly verificationInputs?: Readonly<Record<string, string>>;
+}
+export interface IntegrationBatchVerification {
+    readonly exitCode: number;
+    readonly verifiedRevision: string;
+    readonly verifiedBaseHead: string;
+    readonly verifiedHeads: Readonly<Record<string, string>>;
+    readonly coveredInputDigest: string;
+    readonly checkedAt: number;
+    readonly output?: string;
+}
+export interface IntegrationBatchFailure {
+    readonly exitCode: number;
+    readonly reason: string;
+    readonly failedAt: number;
+    readonly failedChanges?: readonly string[];
+}
+export interface IntegrationBatchRecord {
+    readonly batchId: string;
+    readonly targetBaseRef: string;
+    readonly targetBaseHead: string;
+    readonly candidates: readonly IntegrationBatchCandidate[];
+    readonly frozenRevision: string;
+    readonly status: 'frozen' | 'verifying' | 'passed' | 'failed';
+    readonly gateRequests: number;
+    readonly verification?: IntegrationBatchVerification;
+    readonly failure?: IntegrationBatchFailure;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+}
+export type ChangeLeadOperation = 'handoff' | 'task_tick' | 'review_request' | 'findings_repair' | 'integration_review' | 'archive' | 'report_merge_ready' | 'integration_merge' | 'merge_authorize' | 'owner_approval' | 'scope_expand';
+export type ChangeLeadAuthorityDecision = {
+    readonly allowed: true;
+    readonly assignmentId: string;
+    readonly change: string;
+    readonly generation: number;
+} | {
+    readonly allowed: false;
+    readonly code: 'ROOT_ONLY' | 'FOREIGN_CHANGE' | 'FOREIGN_WORKSPACE' | 'STALE_GENERATION' | 'INACTIVE_ASSIGNMENT' | 'SELF_GRANTED_AUTHORITY';
+    readonly reason: string;
+};
+/**
+ * Host-side authority check for delegated lead operations. Authority comes only
+ * from the persisted assignment record and its current generation; a claimed
+ * role name, prompt or self-report never grants it.
+ */
+export declare function authorizeChangeLeadOperation(assignment: ChangeLeadAssignment | undefined, request: {
+    readonly change: string;
+    readonly workspace?: string;
+    readonly generation: number;
+    readonly operation: ChangeLeadOperation;
+    readonly claimedRole?: 'root' | 'change_lead' | 'worker' | 'reviewer';
+}): ChangeLeadAuthorityDecision;
+export interface ChangeLeadRuntimeCapabilityInput {
+    readonly runtimeAvailable: boolean;
+    readonly maxDepth?: number | null;
+    readonly maxActiveSubagents?: number | null;
+    readonly supportsNestedDelegation?: boolean;
+    readonly supportsCancellation?: boolean;
+    readonly supportsSafeContinuation?: boolean;
+}
+export interface ChangeLeadRuntimeCapability {
+    readonly hierarchical: boolean;
+    readonly managed: boolean;
+    readonly fallback: 'managed' | 'manual';
+    readonly maxDepth: number | null;
+    readonly maxActiveSubagents: number | null;
+    readonly missing: readonly string[];
+    readonly reason?: string;
+}
+/** Fail closed on runtime evidence before advertising managed nested delegation. */
+export declare function evaluateChangeLeadCapability(input: ChangeLeadRuntimeCapabilityInput): ChangeLeadRuntimeCapability;
 export interface HandoffCheck {
     readonly command: string;
     readonly passed: boolean;
@@ -389,6 +513,9 @@ export interface ExecutionRegistryState {
         readonly generation: number;
         readonly at: number;
     }>>;
+    readonly changeLeads?: Readonly<Record<string, ChangeLeadAssignment>>;
+    readonly changeDependencies?: Readonly<Record<string, ChangeDependency>>;
+    readonly integrationBatches?: Readonly<Record<string, IntegrationBatchRecord>>;
 }
 export declare const EMPTY_EXECUTION_REGISTRY: ExecutionRegistryState;
 export interface ContinuousExecutionConfigIssue {

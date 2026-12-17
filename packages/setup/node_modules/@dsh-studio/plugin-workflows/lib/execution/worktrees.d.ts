@@ -76,3 +76,32 @@ export declare function verifyExecutionWorktree(request: ExecutionWorktreeReques
  * reservation. Failure never reserves the root and never removes contents.
  */
 export declare function prepareExecutionWorktree(request: PrepareExecutionWorktreeRequest): Promise<WorktreePreparation>;
+export interface ChangeLeadWorktreeRequest {
+    /** Any worktree of the repository; used only to resolve its shared context. */
+    readonly workspace: string;
+    readonly change: string;
+    readonly baseRevision?: string;
+    readonly branch?: string;
+    /** Optional explicit canonical worktree destination. */
+    readonly path?: string;
+}
+export interface ChangeLeadWorktreeVerified {
+    readonly ok: true;
+    /** Native canonical filesystem path of the canonical change workspace. */
+    readonly path: string;
+    /** Folded canonical root identity used for ownership equality. */
+    readonly root: string;
+    readonly branch: string;
+    readonly baseRevision: string;
+    readonly head: string;
+    readonly created: boolean;
+    readonly reused: boolean;
+    readonly dirty: boolean;
+}
+export type ChangeLeadWorktreeResult = ChangeLeadWorktreeVerified | WorktreeFailure;
+/**
+ * Resolve or create the one canonical workspace of a change. Existing progress
+ * on the canonical branch is preserved and reported; foreign paths, other
+ * branches and branch conflicts are refused without resetting anything.
+ */
+export declare function prepareChangeLeadWorkspace(request: ChangeLeadWorktreeRequest): Promise<ChangeLeadWorktreeResult>;

@@ -76,6 +76,18 @@ export function evaluatePrerequisite(prerequisite, world, laneId) {
     }
     if (prerequisite.kind === 'resource_released')
         return null;
+    if (prerequisite.kind === 'change_archived' || prerequisite.kind === 'main_spec_accepted') {
+        if (prerequisite.requiredRevision !== undefined &&
+            fact.revision !== prerequisite.requiredRevision) {
+            return {
+                code: 'PREREQUISITE_REVISION_MISMATCH',
+                prerequisite,
+                message: `${prerequisite.kind}:${prerequisite.targetId} is at ${fact.revision ?? 'no revision'}, required ${prerequisite.requiredRevision}`,
+                releaseCondition: releaseConditionFor(prerequisite),
+            };
+        }
+        return null;
+    }
     if (prerequisite.kind === 'integrated') {
         if (prerequisite.requiredRevision !== undefined &&
             fact.revision !== prerequisite.requiredRevision) {
@@ -320,4 +332,210 @@ export function analyzeWriteConflicts(claims, dependenciesByLane = {}) {
 }
 export function findWriteConflicts(claims) {
     return analyzeWriteConflicts(claims).conflicts;
+}
+/** Translate an explicit change dependency into lane prerequisite facts. */
+export function changePrerequisitesFor(dependency) {
+    switch (dependency.kind) {
+        case 'contract':
+            return [
+                {
+                    kind: 'contract_committed',
+                    targetId: dependency.predecessor,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: dependency.requiredRevision }),
+                },
+            ];
+        case 'implementation':
+            return [
+                {
+                    kind: 'implementation_ready',
+                    targetId: dependency.predecessor,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: dependency.requiredRevision }),
+                },
+            ];
+        case 'completion':
+            return [
+                {
+                    kind: 'change_archived',
+                    targetId: dependency.predecessor,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: dependency.requiredRevision }),
+                },
+                {
+                    kind: 'main_spec_accepted',
+                    targetId: dependency.predecessor,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: dependency.requiredRevision }),
+                },
+            ];
+    }
+}
+function evaluateChangeSubset(changes, world, include) {
+    const known = new Set(changes.map((entry) => entry.change));
+    const edges = {};
+    const blockers = new Map();
+    const satisfied = new Map();
+    for (const change of changes) {
+        edges[change.change] = [];
+        const changeBlockers = [];
+        const changeSatisfied = [];
+        for (const dependency of change.dependencies ?? []) {
+            if (!include(dependency.kind))
+                continue;
+            for (const prerequisite of changePrerequisitesFor(dependency)) {
+                const blocker = evaluatePrerequisite(prerequisite, world, change.change);
+                if (blocker === null) {
+                    changeSatisfied.push(prerequisite);
+                }
+                else {
+                    changeBlockers.push(blocker);
+                    if (known.has(dependency.predecessor)) {
+                        edges[change.change]?.push(dependency.predecessor);
+                    }
+                }
+            }
+        }
+        blockers.set(change.change, changeBlockers);
+        satisfied.set(change.change, changeSatisfied);
+    }
+    const cycles = findDependencyCycles(edges);
+    const cycleMembers = new Set();
+    for (const cycle of cycles)
+        for (const member of cycle)
+            cycleMembers.add(member);
+    return { blockers, satisfied, cycles, cycleMembers };
+}
+/**
+ * Evaluate change-level contract, implementation and completion prerequisites.
+ * Implementation waits only for contract/implementation inputs; completion
+ * additionally waits for the predecessor's verified archive and accepted main
+ * specification. Missing predecessors and cycles affect only their consumers.
+ */
+export function evaluateChangeDependencies(input) {
+    const implementation = evaluateChangeSubset(input.changes, input.world, (kind) => kind === 'contract' || kind === 'implementation');
+    const completion = evaluateChangeSubset(input.changes, input.world, () => true);
+    const known = new Set(input.changes.map((entry) => entry.change));
+    const missing = [];
+    const seenMissing = new Set();
+    for (const change of input.changes) {
+        for (const dependency of change.dependencies ?? []) {
+            if (known.has(dependency.predecessor))
+                continue;
+            const key = `${change.change}\u0000${dependency.predecessor}\u0000${dependency.kind}`;
+            if (seenMissing.has(key))
+                continue;
+            seenMissing.add(key);
+            missing.push({
+                change: change.change,
+                predecessor: dependency.predecessor,
+                kind: dependency.kind,
+            });
+        }
+    }
+    const changes = input.changes
+        .map((entry) => {
+        const implementationBlockers = implementation.blockers.get(entry.change) ?? [];
+        const completionBlockers = completion.blockers.get(entry.change) ?? [];
+        const implementationCycle = implementation.cycleMembers.has(entry.change);
+        const completionCycle = completion.cycleMembers.has(entry.change);
+        const implementationReady = !implementationCycle && implementationBlockers.length === 0;
+        const completionReady = !completionCycle && completionBlockers.length === 0;
+        const deferredOperations = [];
+        if (!implementationReady)
+            deferredOperations.push('implementation');
+        if (!completionReady)
+            deferredOperations.push('completion');
+        return {
+            change: entry.change,
+            ready: implementationReady,
+            implementationReady,
+            completionReady,
+            satisfied: [...new Set(completion.satisfied.get(entry.change) ?? [])],
+            blockers: [...implementationBlockers, ...completionBlockers],
+            deferredOperations,
+        };
+    })
+        .sort((left, right) => left.change.localeCompare(right.change));
+    const cycleKeys = new Set();
+    const cycles = [];
+    for (const cycle of [...implementation.cycles, ...completion.cycles]) {
+        const key = cycle.join('\u0000');
+        if (cycleKeys.has(key))
+            continue;
+        cycleKeys.add(key);
+        cycles.push(cycle);
+    }
+    return {
+        changes,
+        cycles,
+        readyChangeIds: changes
+            .filter((entry) => entry.implementationReady)
+            .map((entry) => entry.change),
+        completionReadyChangeIds: changes
+            .filter((entry) => entry.completionReady)
+            .map((entry) => entry.change),
+        missingPredecessors: missing,
+    };
+}
+/**
+ * Reconsider tracked consumers when a parent revision moves. A changed parent
+ * input affects only consumers pinned to the prior revision; independent work
+ * and consumers already pinned to the new revision retain their evidence.
+ */
+export function reconcileDependentInputs(input) {
+    const busy = new Map();
+    for (const update of input.updates) {
+        if (update.previousRevision === update.newRevision)
+            continue;
+        busy.set(update.change, update);
+    }
+    const affected = [];
+    const unaffected = [];
+    const alreadyReconciled = [];
+    for (const tracked of input.tracked) {
+        const update = busy.get(tracked.predecessor);
+        if (update === undefined) {
+            unaffected.push(tracked.consumer);
+            continue;
+        }
+        if (tracked.pinnedRevision === update.newRevision) {
+            alreadyReconciled.push(tracked.consumer);
+            continue;
+        }
+        if (tracked.pinnedRevision !== undefined &&
+            tracked.pinnedRevision !== update.previousRevision) {
+            unaffected.push(tracked.consumer);
+            continue;
+        }
+        const affectedPaths = tracked.inputPaths === undefined || update.changedPaths === undefined
+            ? [...(update.changedPaths ?? [])]
+            : update.changedPaths.filter((path) => tracked.inputPaths?.some((inputPath) => pathsOverlap(path, inputPath)));
+        if (tracked.inputPaths !== undefined &&
+            update.changedPaths !== undefined &&
+            affectedPaths.length === 0) {
+            unaffected.push(tracked.consumer);
+            continue;
+        }
+        affected.push({
+            consumer: tracked.consumer,
+            predecessor: tracked.predecessor,
+            kind: tracked.kind,
+            previousRevision: update.previousRevision,
+            newRevision: update.newRevision,
+            affectedPaths: [...affectedPaths].sort(),
+            requiresReconciliation: true,
+            requiresFreshVerification: true,
+        });
+    }
+    return {
+        affected: affected.sort((left, right) => left.consumer.localeCompare(right.consumer) ||
+            left.predecessor.localeCompare(right.predecessor)),
+        unaffected: [...new Set(unaffected)].sort(),
+        alreadyReconciled: [...new Set(alreadyReconciled)].sort(),
+    };
 }

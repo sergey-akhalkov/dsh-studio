@@ -1,4 +1,4 @@
-import type { AssessmentTrigger, AssignmentAttempt, CapacityWait, CoverageReference, ExecutionLane, ExecutionRegistryState, ExecutionState, ExecutionSummary, LaneMode, LaneState } from './contracts.js';
+import type { AssessmentTrigger, AssignmentAttempt, CapacityWait, ChangeLeadAssignment, CoverageReference, DeliveryMilestone, ExecutionLane, ExecutionRegistryState, ExecutionState, ExecutionSummary, LaneMode, LaneState } from './contracts.js';
 /**
  * Read-only projection of the continuous execution registry. The projection
  * is a pure function: it never writes registry state, starts a worker, or
@@ -366,7 +366,54 @@ export interface ExecutionProjection {
     readonly workspace: WorkspaceObservationsView;
     readonly capacity: ExecutionCapacityView;
     readonly foreignPressure: ForeignPressureView;
+    readonly changePortfolio?: ChangePortfolioView;
 }
+export interface ChangePortfolioEntryView {
+    readonly change: string;
+    readonly phase: ChangeLeadAssignment['phase'];
+    readonly state: 'active' | 'waiting' | 'blocked' | 'delivered';
+    readonly accountableLead?: string;
+    readonly assignmentId: string;
+    readonly generation: number;
+    readonly milestone: DeliveryMilestone;
+    readonly preparedForVerification: boolean;
+    readonly readyForMerge: boolean;
+    readonly merged: boolean;
+    readonly reviewState?: string;
+    readonly unmetDependency?: string;
+    readonly nextAction?: string;
+    readonly outstandingObligations: readonly string[];
+    readonly outstandingCount: number;
+}
+export interface ChangePortfolioView {
+    readonly generatedAt: number;
+    readonly totalChanges: number;
+    readonly progress: {
+        readonly delivered: number;
+        readonly merged: number;
+        readonly readyForMerge: number;
+        readonly preparedForVerification: number;
+        readonly active: number;
+        readonly waiting: number;
+        readonly blocked: number;
+        readonly outstandingObligations: number;
+    };
+    readonly complete: boolean;
+    readonly changes: ProjectedList<ChangePortfolioEntryView>;
+    readonly offset: number;
+    readonly limit: number;
+    readonly nextOffset?: number;
+}
+export interface ChangePortfolioOptions {
+    readonly now: number;
+    readonly workspaceId?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly change?: string;
+    readonly dependencyBlockers?: Readonly<Record<string, string>>;
+}
+/** Bounded portfolio projection over persisted logical Change Lead assignments. */
+export declare function projectChangePortfolio(state: ExecutionRegistryState, options: ChangePortfolioOptions): ChangePortfolioView;
 /** Observations with no confirmed execution attribution, kept workspace-scoped. */
 export interface WorkspaceObservationsView {
     readonly leadObligations: ProjectedList<LeadObligationView>;

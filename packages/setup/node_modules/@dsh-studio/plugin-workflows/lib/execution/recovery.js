@@ -1,3 +1,4 @@
+import { executionIdFor } from './contracts.js';
 import { isExecutionStopped } from './stop.js';
 /**
  * Conservative crash reconciliation. Callers provide verified Host, runtime,
@@ -1958,6 +1959,297 @@ export function recoverExecution(input) {
             integrations: integrationReports,
             invalidatedWaits,
             ...(parentRecovery === undefined ? {} : { parent: parentRecovery }),
+        },
+    };
+}
+function recoveryFoldPath(value) {
+    const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+/**
+ * Reconcile one persisted logical Change Lead assignment with runtime
+ * ownership, Git/worktree observation, completed operations, reviews and
+ * integration evidence before resuming or replacing its physical session.
+ */
+export function recoverChangeLead(input) {
+    const { assignment } = input;
+    const blockers = [];
+    const actions = [];
+    const completed = new Set([
+        ...assignment.completedOperations,
+        ...(input.completedOperations ?? []),
+    ]);
+    const outstanding = new Set([
+        ...assignment.obligations,
+        ...assignment.delivery.outstanding,
+        ...(input.outstandingObligations ?? []),
+    ]);
+    const outstandingReviews = [];
+    const recognizedReviews = [];
+    const recognizedIntegrations = [];
+    let changed = false;
+    let next = assignment;
+    let status = 'live';
+    let worktreeVerified = false;
+    let head;
+    const stale = input.expectedGeneration !== undefined && input.expectedGeneration !== assignment.generation;
+    if (stale) {
+        blockers.push({
+            code: 'generation_stale',
+            scope: 'assignment',
+            assignmentId: assignment.assignmentId,
+            message: `claimed generation ${String(input.expectedGeneration)} is stale; current generation is ${String(assignment.generation)}`,
+            requiresOwner: false,
+        });
+        status = 'blocked';
+        actions.push({ kind: 'none', reason: 'stale generation cannot advance the change' });
+    }
+    const worktreeEntry = Object.entries(input.worktrees).find(([root]) => recoveryFoldPath(root) === recoveryFoldPath(assignment.canonicalWorkspace))?.[1];
+    if (worktreeEntry === undefined ||
+        worktreeEntry.status !== 'verified' ||
+        recoveryFoldPath(worktreeEntry.root) !== recoveryFoldPath(assignment.canonicalWorkspace) ||
+        (worktreeEntry.branch !== undefined && worktreeEntry.branch !== assignment.branch)) {
+        blockers.push({
+            code: 'worktree_unverified',
+            scope: 'assignment',
+            assignmentId: assignment.assignmentId,
+            message: 'the canonical Change Lead workspace is missing, foreign or unverified',
+            requiresOwner: false,
+        });
+        if (status !== 'blocked')
+            status = 'blocked';
+        actions.push({ kind: 'none', reason: 'canonical workspace is not verified' });
+    }
+    else {
+        worktreeVerified = true;
+        head = worktreeEntry.head;
+    }
+    const observations = input.runtime.filter((entry) => entry.assignmentId === assignment.assignmentId ||
+        (assignment.leadSessionId !== undefined && entry.childId === assignment.leadSessionId));
+    const live = observations.find((entry) => entry.status === 'running');
+    const uncertain = observations.find((entry) => entry.status === 'unknown');
+    const ended = observations.find((entry) => entry.status === 'exited' || entry.status === 'failed');
+    for (const review of input.reviews ?? []) {
+        const current = review.verified &&
+            review.verdict === 'PASS' &&
+            (review.currentRevision === undefined ||
+                review.reviewedRevision === undefined ||
+                review.currentRevision === review.reviewedRevision);
+        if (current) {
+            recognizedReviews.push(review.unitId);
+            completed.add(`review:${review.unitId}`);
+        }
+        else {
+            outstandingReviews.push({
+                unitId: review.unitId,
+                status: review.reviewedRevision !== undefined &&
+                    review.currentRevision !== undefined &&
+                    review.reviewedRevision !== review.currentRevision
+                    ? 'stale'
+                    : review.verdict,
+                ...(review.runId === undefined ? {} : { runId: review.runId }),
+                taskIds: [...review.taskIds],
+            });
+            outstanding.add(`review:${review.unitId}`);
+        }
+    }
+    for (const integration of input.integrations ?? []) {
+        if (integration.status === 'completed' && integration.verified) {
+            recognizedIntegrations.push(integration.integrationId);
+            completed.add(`integration:${integration.integrationId}`);
+            continue;
+        }
+        outstanding.add(`integration:${integration.integrationId}`);
+        if (integration.status === 'failed') {
+            blockers.push({
+                code: 'integration_unverified',
+                scope: 'integration',
+                integrationId: integration.integrationId,
+                message: integration.reason ?? 'integration verification failed and remains returned to the lead',
+                requiresOwner: false,
+            });
+        }
+        else if (integration.status === 'running' ||
+            integration.status === 'unknown' ||
+            !integration.verified) {
+            blockers.push({
+                code: 'integration_unverified',
+                scope: 'integration',
+                integrationId: integration.integrationId,
+                message: 'an integration operation has an uncertain outcome; reconcile actual evidence before retrying',
+                releaseCondition: 'verify the integration result and persisted evidence',
+                requiresOwner: false,
+            });
+            if (status !== 'blocked')
+                status = 'blocked';
+            actions.push({
+                kind: 'none',
+                reason: 'uncertain integration outcome requires reconciliation before retry',
+            });
+        }
+    }
+    const inactiveConfirmed = ended !== undefined ||
+        input.confirmedPriorInactive === true ||
+        (observations.length === 0 &&
+            assignment.state !== 'active' &&
+            assignment.state !== 'suspended' &&
+            assignment.state !== 'stopped');
+    if (!stale && worktreeVerified) {
+        if (assignment.state === 'suspended' || assignment.state === 'stopped') {
+            const authorization = input.authorization;
+            if (authorization?.valid === true &&
+                authorization.authorizationId !== undefined &&
+                authorization.authorizationId.trim() !== '' &&
+                authorization.rootSessionId === assignment.rootSessionId) {
+                const executionId = executionIdFor({ authorizationId: authorization.authorizationId });
+                next = {
+                    ...next,
+                    state: 'active',
+                    rootExecutionId: executionId,
+                    updatedAt: input.now,
+                };
+                changed = true;
+                status = 'resumable';
+                actions.push({
+                    kind: 'authorize_resume',
+                    change: assignment.change,
+                    authorizationId: authorization.authorizationId,
+                    executionId,
+                });
+            }
+            else {
+                status = 'blocked';
+                blockers.push({
+                    code: 'parent_unavailable',
+                    scope: 'obligation',
+                    assignmentId: assignment.assignmentId,
+                    message: 'the Change Lead was stopped by its owner and requires renewed authorization',
+                    requiresOwner: true,
+                });
+                actions.push({
+                    kind: 'none',
+                    reason: 'owner stop blocks continuation until authorized resume',
+                });
+            }
+        }
+        else if (assignment.state === 'delivered') {
+            status = 'delivered';
+            actions.push({ kind: 'none', reason: 'the change is already delivered by its lead' });
+        }
+        else if (live !== undefined) {
+            status = 'live';
+            actions.push({ kind: 'none', reason: 'the recorded lead session is still running' });
+        }
+        else if (uncertain !== undefined) {
+            status = 'blocked';
+            blockers.push({
+                code: 'assignment_uncertain',
+                scope: 'assignment',
+                assignmentId: assignment.assignmentId,
+                message: 'runtime ownership of the lead session is uncertain; reconcile before resuming',
+                requiresOwner: false,
+            });
+            actions.push({ kind: 'none', reason: 'live occupant observation is ambiguous' });
+        }
+        else if (inactiveConfirmed) {
+            if (status === 'blocked') {
+                actions.push({
+                    kind: 'none',
+                    reason: 'reconcile uncertain outstanding operations before resuming or replacing the lead',
+                });
+            }
+            else if (input.replacementLeadSessionId !== undefined) {
+                if (input.replacementLeadSessionId.trim() === '') {
+                    status = 'blocked';
+                    actions.push({ kind: 'none', reason: 'the replacement lead session is empty' });
+                }
+                else {
+                    const updated = {
+                        ...next,
+                        generation: assignment.generation + 1,
+                        leadSessionId: input.replacementLeadSessionId,
+                        state: 'active',
+                        updatedAt: input.now,
+                    };
+                    const copy = { ...updated };
+                    delete copy.sessionReleasedAt;
+                    next = copy;
+                    changed = true;
+                    status = 'replaced';
+                    actions.push({
+                        kind: 'replace_lead',
+                        change: assignment.change,
+                        previousGeneration: assignment.generation,
+                        generation: next.generation,
+                        leadSessionId: input.replacementLeadSessionId,
+                    });
+                }
+            }
+            else if (assignment.state === 'active' || assignment.state === 'parked') {
+                const coldResumeSupported = ended?.coldResumeSupported === true;
+                if (assignment.state === 'active') {
+                    const updated = {
+                        ...next,
+                        state: 'parked',
+                        sessionReleasedAt: input.now,
+                        updatedAt: input.now,
+                    };
+                    const copy = { ...updated };
+                    delete copy.leadSessionId;
+                    next = copy;
+                    changed = true;
+                }
+                status = 'resumable';
+                actions.push({
+                    kind: 'resume_lead',
+                    change: assignment.change,
+                    generation: next.generation,
+                    mode: coldResumeSupported ? 'cold_resume' : 'restore',
+                    coldResumeSupported,
+                });
+            }
+            else {
+                status = 'paused';
+                actions.push({ kind: 'none', reason: 'the logical assignment is parked and recoverable' });
+            }
+        }
+    }
+    const completedOperations = [...completed].sort(compareStrings);
+    const outstandingObligations = [...outstanding]
+        .filter((id) => !completed.has(id))
+        .sort(compareStrings);
+    if (next.delivery.outstanding.length !== outstandingObligations.length ||
+        next.delivery.outstanding.some((id, index) => id !== outstandingObligations[index]) ||
+        next.completedOperations.length !== completedOperations.length ||
+        next.completedOperations.some((id, index) => id !== completedOperations[index]) ||
+        next.obligations.length !== outstandingObligations.length ||
+        next.obligations.some((id, index) => id !== outstandingObligations[index])) {
+        next = {
+            ...next,
+            completedOperations,
+            obligations: outstandingObligations,
+            delivery: { ...next.delivery, outstanding: outstandingObligations },
+            updatedAt: changed ? next.updatedAt : input.now,
+        };
+        changed = true;
+    }
+    void changed;
+    return {
+        assignment: next,
+        report: {
+            assignmentId: assignment.assignmentId,
+            change: assignment.change,
+            generation: next.generation,
+            status,
+            worktreeVerified,
+            ...(head === undefined ? {} : { head }),
+            completedOperations,
+            outstandingObligations,
+            outstandingReviews,
+            recognizedReviews,
+            recognizedIntegrations,
+            blockers,
+            actions,
         },
     };
 }

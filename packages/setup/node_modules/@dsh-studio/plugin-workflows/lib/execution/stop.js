@@ -1,3 +1,4 @@
+import { executionIdFor } from './contracts.js';
 function compareStrings(left, right) {
     return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -5,6 +6,12 @@ function compareStrings(left, right) {
 export function preservedWorktreesFor(state, executionId) {
     const roots = new Set();
     const execution = state.executions[executionId];
+    for (const assignment of Object.values(state.changeLeads ?? {})) {
+        if (assignment.rootExecutionId === executionId ||
+            (execution !== undefined && assignment.rootSessionId === execution.rootSessionId)) {
+            roots.add(assignment.canonicalWorkspace);
+        }
+    }
     for (const lane of Object.values(state.lanes)) {
         if (lane.executionId !== executionId)
             continue;
@@ -49,6 +56,13 @@ export function preservedEvidenceFor(state, executionId) {
     for (const wait of Object.values(state.waits)) {
         if (wait.executionId === executionId)
             references.add(`wait:${wait.laneId}:${wait.fingerprint}`);
+    }
+    const execution = state.executions[executionId];
+    for (const assignment of Object.values(state.changeLeads ?? {})) {
+        if (assignment.rootExecutionId === executionId ||
+            (execution !== undefined && assignment.rootSessionId === execution.rootSessionId)) {
+            references.add(`change-lead:${assignment.assignmentId}:${assignment.state}`);
+        }
     }
     return [...references].sort(compareStrings);
 }
@@ -119,11 +133,32 @@ export function applyDurableStop(state, executionId, at, reason) {
         cancellationGeneration: generation,
         nextAssessmentAt: null,
     };
+    const suspendedLeads = {};
+    let suspendedAny = false;
+    for (const [change, assignment] of Object.entries(state.changeLeads ?? {})) {
+        if (assignment.rootExecutionId !== executionId &&
+            assignment.rootSessionId !== execution.rootSessionId) {
+            continue;
+        }
+        if (assignment.state !== 'active' && assignment.state !== 'parked')
+            continue;
+        const copy = {
+            ...assignment,
+            state: 'suspended',
+            stoppedByExecutionId: executionId,
+            sessionReleasedAt: at,
+            updatedAt: at,
+        };
+        delete copy.leadSessionId;
+        suspendedLeads[change] = copy;
+        suspendedAny = true;
+    }
     const nextState = {
         ...state,
         generation: state.generation + 1,
         executions: { ...state.executions, [executionId]: nextSummary },
         stopped: { ...state.stopped, [executionId]: { generation, at } },
+        ...(suspendedAny ? { changeLeads: { ...state.changeLeads, ...suspendedLeads } } : {}),
     };
     return {
         ok: true,
@@ -191,6 +226,117 @@ export function admitOperation(state, executionId, kind, expectedGeneration) {
 /** Recheck a previously issued permit after an asynchronous boundary. */
 export function recheckAdmission(state, permit) {
     return admitOperation(state, permit.executionId, permit.kind, permit.cancellationGeneration);
+}
+/**
+ * Authorize a subordinate admission (worker start, handoff, review request or
+ * dispatch) under the current logical Change Lead assignment. It fails closed
+ * after an owner stop and on any stale generation.
+ */
+export function admitChangeLeadSubordinate(state, input) {
+    const assignment = state.changeLeads?.[input.change];
+    if (assignment === undefined) {
+        return {
+            allowed: false,
+            code: 'ASSIGNMENT_NOT_FOUND',
+            reason: `change "${input.change}" has no authenticated Change Lead assignment`,
+        };
+    }
+    if (input.generation !== assignment.generation) {
+        return {
+            allowed: false,
+            code: 'STALE_GENERATION',
+            reason: `Change Lead generation ${String(input.generation)} is stale; current generation is ${String(assignment.generation)}`,
+            assignment,
+        };
+    }
+    if (assignment.state !== 'active') {
+        return {
+            allowed: false,
+            code: 'ASSIGNMENT_INACTIVE',
+            reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}; no subordinate admission is allowed`,
+            assignment,
+        };
+    }
+    const decision = admitOperation(state, assignment.rootExecutionId, 'subordinate');
+    if (!decision.allowed) {
+        return {
+            allowed: false,
+            code: decision.reason === 'execution_terminal' ? 'EXECUTION_TERMINAL' : 'EXECUTION_STOPPED',
+            reason: `subordinate admission refused: ${decision.reason}`,
+            assignment,
+        };
+    }
+    return { allowed: true, assignment };
+}
+/**
+ * Resume an owner-stopped Change Lead only under a valid renewed authorization
+ * covering its change. Completed operations, delivery progress and outstanding
+ * obligations are kept as they were; nothing is replayed by this transition.
+ */
+export function resumeStoppedChangeLead(state, input) {
+    const assignment = state.changeLeads?.[input.change];
+    if (assignment === undefined) {
+        return {
+            ok: false,
+            code: 'ASSIGNMENT_NOT_FOUND',
+            reason: `change "${input.change}" has no Change Lead assignment`,
+        };
+    }
+    if (assignment.state !== 'suspended' && assignment.state !== 'stopped') {
+        return {
+            ok: false,
+            code: 'NOT_STOPPED',
+            reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}, not stopped`,
+        };
+    }
+    const authorization = state.authorizations[input.authorizationId];
+    if (authorization === undefined ||
+        authorization.rootSessionId !== assignment.rootSessionId ||
+        !authorization.units.includes(assignment.change)) {
+        return {
+            ok: false,
+            code: 'AUTHORIZATION_REQUIRED',
+            reason: 'resuming a stopped Change Lead requires renewed authorization from its root covering the change',
+        };
+    }
+    const executionId = executionIdFor(authorization);
+    if (state.stopped[executionId] !== undefined) {
+        return {
+            ok: false,
+            code: 'AUTHORIZATION_STALE',
+            reason: 'the renewed authorization resolves to a stopped execution',
+        };
+    }
+    const execution = state.executions[executionId];
+    if (execution !== undefined &&
+        (execution.state === 'stopped' ||
+            execution.state === 'stopping' ||
+            execution.state === 'completed' ||
+            execution.state === 'failed')) {
+        return {
+            ok: false,
+            code: 'AUTHORIZATION_STALE',
+            reason: `the renewed authorization execution is ${execution.state}`,
+        };
+    }
+    const copy = {
+        ...assignment,
+        state: 'active',
+        rootExecutionId: executionId,
+        updatedAt: input.now,
+    };
+    delete copy.stoppedByExecutionId;
+    delete copy.sessionReleasedAt;
+    const updated = copy;
+    return {
+        ok: true,
+        state: {
+            ...state,
+            generation: state.generation + 1,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+        },
+        assignment: updated,
+    };
 }
 /** Queue-side revocation: every queued message of this execution is obsolete. */
 export function revokeQueuedMessagesFor(messages, executionId) {

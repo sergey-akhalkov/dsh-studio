@@ -447,6 +447,55 @@ remain available. A published rollback follows the repository's existing version
 procedure. No rollback operation clears Harness homes, resets unrelated changes or removes
 unfinished worktrees.
 
+### Change Leads
+
+Each authorized OpenSpec change may have one accountable Change Lead assignment in the shared
+execution registry, bound to its canonical `change/<change>` branch and sibling worktree, owning root
+execution and current assignment generation. A second active claim on the same change, workspace or
+branch is refused and reports the existing assignment; an existing verified worktree is reused and
+its progress preserved. The root remains at depth zero, the Change Lead at depth one and workers or
+reviewers at depth two when the runtime supports that depth and reports its limits; otherwise the
+capability gap is explicit and obligations stay on the supported manual path.
+
+Delegated operations are checked against the persisted assignment, its change, canonical workspace
+and current generation. A worker, reviewer, prompt or self-reported role cannot obtain lead
+authority. The Change Lead accepts verified worker handoffs, owns lead-exclusive task ticks, requests
+independent task, spec and integration reviews, resolves findings and assembles lanes into the
+canonical branch before exit review. Root-only decisions, owner approval, scope changes and merge
+authorization remain outside the delegation; a Change Lead cannot merge its own change or operate
+another change. Stale generations and foreign workspaces are refused.
+
+Shared capacity counts all Change Leads, workers, reviewers and assessment agents through the same
+reservations: the effective runtime limit is shared by the whole execution tree, active writing
+leads count toward the repository writing ceiling, and review and assessment headroom stays
+reserved. A lead whose runtime session is confirmed inactive may be parked after its obligations are
+durably preserved; released slots refill eligible waiting work without duplicating the logical
+assignment, and a resumed session cannot overlap a predecessor that is not confirmed inactive.
+
+Change dependencies are explicit contract, implementation or completion prerequisites. Contract and
+implementation inputs pin the predecessor revision; completion additionally requires the
+predecessor archive and accepted main specification. Only operations needing an unmet prerequisite
+wait, missing predecessors and cycles name only their consumers, and a moved parent revision marks
+affected consumers for reconciliation and fresh verification while independent evidence stays valid.
+
+The root integration queue distinguishes `prepared_for_verification` revisions from archived
+`ready_for_merge` candidates. Compatible prepared heads on the current target base are assembled
+into a temporary frozen integration candidate without updating the target, and one configured-pool
+full gate result (with no live review that a build could interrupt) binds the tested base, heads,
+revision and declared verification inputs. Approved archives and verified administrative
+transitions may preserve coverage; implementation edits, changed inputs or failed verification need
+a replacement candidate. Batch failures return to the responsible leads.
+
+Recovery reconciles persisted logical assignments, runtime occupants, canonical Git heads,
+completed operations, reviews and integration evidence before resuming or replacing a lead. A
+replacement increments the generation only after the prior writing owner is confirmed inactive; an
+ambiguous or in-flight operation must be reconciled before retry, and stale operations cannot advance
+the change. An owner stop suspends subordinate admissions and preserves worktrees and obligations;
+resuming requires renewed authorization covering the change, and completed operations are not
+replayed. Execution status projects a bounded per-change portfolio with phase, lead, readiness,
+dependency blockers, review state and outstanding obligations, and root completion is refused while
+any authorized change remains undelivered, unverified, unarchived, unmerged or obligated.
+
 ## Review cycle measurements
 
 Each review step may persist a bounded optional `phases` object with seven epoch-millisecond

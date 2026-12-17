@@ -4,7 +4,12 @@ import { type ReviewRecord } from '../review.js';
 import { type FailureClass } from '../review-queue.js';
 import { type ReviewLiveEntry, type ReviewSettledEntry } from '../review-status.js';
 import { resolveTaskSection } from '../tasks.js';
-import type { ExecutionChild } from './contracts.js';
+import { type ChangeLeadAssignment, type ExecutionChild } from './contracts.js';
+export interface ChangeLeadBinding {
+    readonly assignment: ChangeLeadAssignment;
+    /** Claimed generation; omitted uses the assignment's recorded generation. */
+    readonly generation?: number;
+}
 export interface TaskDocumentBaseline {
     /** Heading/task text with checkbox states normalized away. */
     readonly shapeDigest: string;
@@ -111,6 +116,8 @@ export interface ManagedReviewSubmission {
 export interface ManagedReviewStartInput {
     readonly workspace: string;
     readonly targets: readonly ManagedReviewTarget[];
+    /** When supplied, every start is scoped to this authenticated Change Lead binding. */
+    readonly changeLead?: ChangeLeadBinding;
     /** The workspace's live and waiting reviews. */
     readonly live?: readonly ReviewLiveEntry[];
     /** The current settled reviews, retained for coverage identity only. */
@@ -161,6 +168,7 @@ export interface ManagedFindingsInput {
     readonly definition: Definition;
     readonly record: ReviewRecord;
     readonly accountableOwner: string;
+    readonly changeLead?: ChangeLeadBinding;
     readonly now?: number;
 }
 export type ManagedFindingsRouteResult = {
@@ -371,6 +379,7 @@ export interface BeginSiblingHandoffInput {
     readonly workspace: string;
     readonly report: WorkerHandoffReport;
     readonly leadSessionId: string;
+    readonly changeLead?: ChangeLeadBinding;
     readonly liveOwners?: readonly HandoffLiveOwner[];
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
@@ -387,6 +396,7 @@ export interface LeadTickInput {
     readonly workspace: string;
     readonly handoffId: string;
     readonly leadSessionId: string;
+    readonly changeLead?: ChangeLeadBinding;
     readonly taskIds?: readonly string[];
     readonly liveOwners?: readonly HandoffLiveOwner[];
     readonly runGit?: GitRunner;
@@ -413,6 +423,7 @@ export interface ReleaseSiblingHandoffInput {
     readonly workspace: string;
     readonly handoffId: string;
     readonly leadSessionId: string;
+    readonly changeLead?: ChangeLeadBinding;
     readonly now?: number;
 }
 export declare function releaseSiblingHandoff(input: ReleaseSiblingHandoffInput): Promise<{
@@ -441,6 +452,7 @@ export interface ResolveHandoffReviewInput {
     readonly leadSessionId: string;
     readonly definition: Definition;
     readonly change: string;
+    readonly changeLead?: ChangeLeadBinding;
     /** The one verified checkout containing every reconciled child subset. */
     readonly reviewWorkspace?: string;
     readonly liveOwners?: readonly HandoffLiveOwner[];
@@ -462,3 +474,89 @@ export type ResolveHandoffReviewResult = {
  * and one current section unit.
  */
 export declare function resolveHandoffReviewUnit(input: ResolveHandoffReviewInput): Promise<ResolveHandoffReviewResult>;
+/** Accept a verified worker handoff for the accountable physical lead session. */
+export declare function acceptChangeLeadHandoff(input: Omit<BeginSiblingHandoffInput, 'changeLead' | 'leadSessionId'> & {
+    readonly changeLead: ChangeLeadBinding;
+}): Promise<SiblingHandoffResult>;
+/** Apply lead-exclusive task ticks through the accountable Change Lead binding. */
+export declare function applyChangeLeadTick(input: Omit<LeadTickInput, 'changeLead' | 'leadSessionId'> & {
+    readonly changeLead: ChangeLeadBinding;
+}): Promise<LeadTickResult>;
+export interface AssembleChangeLeadLanesInput {
+    readonly workspace: string;
+    readonly change: string;
+    readonly changeLead: ChangeLeadBinding;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}
+export type AssembleChangeLeadLanesResult = {
+    readonly ok: true;
+    readonly head: string;
+    readonly included: readonly {
+        readonly handoffId: string;
+        readonly laneKey: string;
+        readonly revision: string;
+    }[];
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+    readonly handoffId?: string;
+};
+/**
+ * Assemble delivered sibling lane heads into the canonical change branch. A
+ * merge conflict is aborted and returned to the accountable lead; delivered
+ * lane heads are recorded for the existing readiness evaluator.
+ */
+export declare function assembleChangeLeadLanes(input: AssembleChangeLeadLanesInput): Promise<AssembleChangeLeadLanesResult>;
+export type ChangeLeadExitReadinessResult = {
+    readonly ok: true;
+    readonly head: string;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+    readonly remedy?: string;
+};
+/**
+ * Reuse the existing integration readiness evaluator before a Change Lead
+ * starts the exit integration review. Every active handoff needs a confirmed
+ * lead tick and an ancestry path into the assembled canonical branch.
+ */
+export declare function verifyChangeLeadExitReadiness(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly changeLead: ChangeLeadBinding;
+    readonly branch?: string;
+    readonly live?: readonly ReviewLiveEntry[];
+    readonly settled?: readonly ReviewSettledEntry[];
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<ChangeLeadExitReadinessResult>;
+export type ArchivedChangeLeadCandidateResult = {
+    readonly ok: true;
+    readonly change: string;
+    readonly archivedHead: string;
+    readonly archivedPath: string;
+    readonly canonicalWorkspace: string;
+    readonly readyForMergeReport: true;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
+/**
+ * Verify the lead's archived candidate before reporting merge readiness: the
+ * standard archive transition preserves the reviewed implementation, portable
+ * approvals and synchronized main specs, and the canonical workspace keeps the
+ * workspace-local integration PASS evidence.
+ */
+export declare function verifyArchivedChangeLeadCandidate(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly changeLead: ChangeLeadBinding;
+    readonly reviewedHead: string;
+    readonly archivedHead: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<ArchivedChangeLeadCandidateResult>;

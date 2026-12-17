@@ -2,7 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent';
 import { type ManagedLaneGateContext } from '../gates.js';
 import type { HostAuth } from '../host-auth.js';
-import { type ContinuousExecutionConfig, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary } from './contracts.js';
+import { type ChangeLeadAssignment, type ContinuousExecutionConfig, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary } from './contracts.js';
 import type { RuntimeAssignmentObservation } from './dispatch.js';
 import type { AssessmentMetricInput } from './metrics.js';
 import { type AssessmentRouteObservation, type ExecutionObservations, type ExecutionProjection } from './projection.js';
@@ -255,5 +255,76 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     resolveLaneStart(request: ManagedLaneStartInput): Promise<ManagedLaneStartResolution | undefined>;
     /** Shared current snapshot and authority context for every managed close path. */
     checkpointContext(workspace: string, sessionId: string, now?: number): Promise<ManagedLaneGateContext | undefined>;
+    /** Read one logical Change Lead assignment without mutating registry state. */
+    getChangeLead(workspace: string, change: string): Promise<ChangeLeadAssignment | undefined>;
+    /** Bounded read of all logical Change Lead assignments in this registry. */
+    listChangeLeads(workspace: string): Promise<readonly ChangeLeadAssignment[]>;
+    /**
+     * Establish or reuse the single authenticated Change Lead assignment for a
+     * change, preparing its canonical branch/worktree before persisting it.
+     */
+    assignChangeLead(workspace: string, input: AssignChangeLeadInput): Promise<AssignChangeLeadResult>;
+    /**
+     * Replace the physical lead session under a new generation after confirming
+     * the previous writing owner is inactive. The logical assignment survives.
+     */
+    replaceChangeLead(workspace: string, input: ReplaceChangeLeadInput): Promise<ReplaceChangeLeadResult>;
+    /** Release a confirmed inactive physical lead session; obligations stay logical. */
+    releaseChangeLead(workspace: string, input: ReleaseChangeLeadInput): Promise<ReleaseChangeLeadResult>;
 }
+export interface AssignChangeLeadInput {
+    readonly rootSessionId: string;
+    readonly rootExecutionId?: string;
+    readonly change: string;
+    readonly baseRevision?: string;
+    readonly branch?: string;
+    readonly worktree?: string;
+    readonly leadSessionId?: string;
+    readonly writing?: boolean;
+    readonly repositoryId?: string;
+}
+export type AssignChangeLeadResult = {
+    readonly ok: true;
+    readonly assignment: ChangeLeadAssignment;
+    readonly created: boolean;
+    readonly reused: boolean;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+    readonly existingAssignment?: ChangeLeadAssignment;
+};
+export interface ReplaceChangeLeadInput {
+    readonly change: string;
+    readonly expectedGeneration: number;
+    readonly leadSessionId: string;
+    readonly confirmedInactiveSessions?: readonly string[];
+    readonly writing?: boolean;
+    readonly now?: number;
+}
+export type ReplaceChangeLeadResult = {
+    readonly ok: true;
+    readonly assignment: ChangeLeadAssignment;
+    readonly previousGeneration: number;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+    readonly existingAssignment?: ChangeLeadAssignment;
+};
+export interface ReleaseChangeLeadInput {
+    readonly change: string;
+    readonly generation: number;
+    readonly confirmedInactiveSessions: readonly string[];
+    readonly preservedObligations: readonly string[];
+    readonly now?: number;
+}
+export type ReleaseChangeLeadResult = {
+    readonly ok: true;
+    readonly assignment: ChangeLeadAssignment;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly reason: string;
+};
 export declare function createContinuousExecutionManager(options: ContinuousExecutionManagerOptions): ContinuousExecutionManager;

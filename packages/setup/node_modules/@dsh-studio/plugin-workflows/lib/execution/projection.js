@@ -40,6 +40,124 @@ const WRITING_OCCUPYING_STATES = new Set([
     'recovering',
 ]);
 const ASSESSMENT_TIMER_REASONS = new Set(['owner_decision', 'external_wait']);
+const CHANGE_PORTFOLIO_DEFAULT_LIMIT = 10;
+const CHANGE_PORTFOLIO_MAX_LIMIT = 50;
+/** Bounded portfolio projection over persisted logical Change Lead assignments. */
+export function projectChangePortfolio(state, options) {
+    const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => options.workspaceId === undefined ||
+        assignment.rootSessionId === options.workspaceId ||
+        assignment.repositoryId === options.workspaceId);
+    const filtered = options.change === undefined
+        ? allAssignments
+        : allAssignments.filter((assignment) => assignment.change === options.change);
+    const sorted = [...filtered].sort((left, right) => compareText(left.change, right.change));
+    const limit = options.limit !== undefined && Number.isSafeInteger(options.limit) && options.limit > 0
+        ? Math.min(options.limit, CHANGE_PORTFOLIO_MAX_LIMIT)
+        : CHANGE_PORTFOLIO_DEFAULT_LIMIT;
+    const offset = options.offset !== undefined && Number.isSafeInteger(options.offset) && options.offset >= 0
+        ? options.offset
+        : 0;
+    const entries = sorted
+        .slice(offset, offset + limit)
+        .map((assignment) => {
+        const outstanding = [
+            ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
+        ].sort(compareText);
+        const dependency = options.dependencyBlockers?.[assignment.change];
+        const derivedState = assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
+            ? 'delivered'
+            : assignment.state === 'parked'
+                ? 'waiting'
+                : assignment.state === 'suspended' ||
+                    assignment.state === 'stopped' ||
+                    assignment.state === 'replaced'
+                    ? 'blocked'
+                    : 'active';
+        const reviewState = outstanding.some((entry) => entry.startsWith('review:'))
+            ? 'pending'
+            : assignment.phase === 'reviewing'
+                ? 'reviewing'
+                : undefined;
+        const nextAction = derivedState === 'delivered'
+            ? undefined
+            : dependency !== undefined
+                ? `unmet dependency: ${dependency}`
+                : outstanding[0] !== undefined
+                    ? `resolve obligation: ${outstanding[0]}`
+                    : assignment.state === 'parked'
+                        ? 'resume the Change Lead session'
+                        : assignment.state === 'suspended' || assignment.state === 'stopped'
+                            ? 'renewed owner authorization required to resume'
+                            : assignment.delivery.milestone === 'prepared_for_verification'
+                                ? 'shared full verification batch pending'
+                                : assignment.delivery.milestone === 'ready_for_merge'
+                                    ? 'root integration verification'
+                                    : undefined;
+        return {
+            change: safeIdentity(assignment.change) ?? '',
+            phase: assignment.phase,
+            state: derivedState,
+            ...(assignment.leadSessionId === undefined
+                ? {}
+                : { accountableLead: safeIdentity(assignment.leadSessionId) }),
+            assignmentId: safeIdentity(assignment.assignmentId) ?? '',
+            generation: assignment.generation,
+            milestone: assignment.delivery.milestone,
+            preparedForVerification: assignment.delivery.milestone === 'prepared_for_verification' ||
+                assignment.delivery.milestone === 'ready_for_merge' ||
+                assignment.delivery.milestone === 'merged',
+            readyForMerge: assignment.delivery.milestone === 'ready_for_merge' ||
+                assignment.delivery.milestone === 'merged',
+            merged: assignment.delivery.milestone === 'merged',
+            ...(reviewState === undefined ? {} : { reviewState }),
+            ...(dependency === undefined ? {} : { unmetDependency: safeText(dependency) }),
+            ...(nextAction === undefined ? {} : { nextAction: safeText(nextAction) }),
+            outstandingObligations: safeList(outstanding, 10),
+            outstandingCount: outstanding.length,
+        };
+    });
+    const allEntries = sorted.map((assignment) => {
+        const outstanding = new Set([...assignment.obligations, ...assignment.delivery.outstanding]);
+        return {
+            assignment,
+            outstanding: outstanding.size,
+        };
+    });
+    const nextOffset = offset + entries.length < sorted.length ? offset + entries.length : undefined;
+    const totalChanges = allAssignments.length;
+    const delivered = allAssignments.filter((assignment) => assignment.state === 'delivered' && assignment.delivery.milestone === 'merged').length;
+    return {
+        generatedAt: options.now,
+        totalChanges,
+        progress: {
+            delivered,
+            merged: allEntries.filter((entry) => entry.assignment.delivery.milestone === 'merged').length,
+            readyForMerge: allEntries.filter((entry) => entry.assignment.delivery.milestone === 'ready_for_merge').length,
+            preparedForVerification: allEntries.filter((entry) => entry.assignment.delivery.milestone === 'prepared_for_verification').length,
+            active: allEntries.filter((entry) => entry.assignment.state === 'active' &&
+                entry.assignment.delivery.milestone !== 'merged' &&
+                entry.assignment.delivery.milestone !== 'ready_for_merge').length,
+            waiting: allEntries.filter((entry) => entry.assignment.state === 'parked').length,
+            blocked: allEntries.filter((entry) => entry.assignment.state === 'suspended' ||
+                entry.assignment.state === 'stopped' ||
+                entry.assignment.state === 'replaced').length,
+            outstandingObligations: allEntries.reduce((sum, entry) => sum + entry.outstanding, 0),
+        },
+        complete: totalChanges > 0 &&
+            allAssignments.every((assignment) => assignment.state === 'delivered' &&
+                assignment.delivery.milestone === 'merged' &&
+                assignment.obligations.length === 0 &&
+                assignment.delivery.outstanding.length === 0),
+        changes: {
+            items: entries,
+            total: sorted.length,
+            truncated: sorted.length > offset + entries.length || offset > 0,
+        },
+        offset,
+        limit,
+        ...(nextOffset === undefined ? {} : { nextOffset }),
+    };
+}
 function compareText(left, right) {
     return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -1119,5 +1237,8 @@ export function projectExecutionStatus(source, scope) {
             queued: foreignQueued,
             blocked: foreignBlocked,
         },
+        ...(registry.changeLeads === undefined
+            ? {}
+            : { changePortfolio: projectChangePortfolio(registry, { now }) }),
     };
 }

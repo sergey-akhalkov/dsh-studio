@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { acquireFileLock } from '../admission-lock.js';
 import { decideArchiveAuthorization } from '../archive-authorization.js';
 import { CHANGE_NAME } from '../command-parse.js';
-import { verifyEvidence } from '../evidence.js';
+import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, verifyEvidence } from '../evidence.js';
 import { defaultGit, isAncestor, resolveCommit } from '../git.js';
 import { evaluateIntegrationReadiness, } from '../integration-readiness.js';
 import { readLaneHandoff } from '../lane-handoff.js';
 import { laneRootStoreRoot } from '../lane-roots.js';
-import { authorizeMerge } from '../merge-authorization.js';
+import { authorizeMerge, resolveChangeDirectory } from '../merge-authorization.js';
 import { numberedTasks } from '../tasks.js';
+import { pathsOverlap } from './dependencies.js';
 import { planShapeDigest, readSiblingHandoffs, verifyHandoffContentPreserved, } from './reviews.js';
 /**
  * Managed integration boundaries: serialization per shared target, live-input
@@ -440,4 +442,583 @@ export async function validatePinnedBoundaryEvidence(input) {
         }
     }
     return { ok: true, head };
+}
+/** Deterministic digest of the tested base, participating heads and declared inputs. */
+export function computeIntegrationBatchDigest(input) {
+    const hash = createHash('sha256');
+    hash.update(input.baseHead);
+    for (const candidate of [...input.candidates].sort((left, right) => left.change.localeCompare(right.change))) {
+        hash.update('\0change\0');
+        hash.update(candidate.change);
+        hash.update('\0head\0');
+        hash.update(candidate.head);
+        const inputs = candidate.verificationInputs ?? {};
+        for (const key of Object.keys(inputs).sort()) {
+            hash.update('\0input\0');
+            hash.update(key);
+            hash.update('\0');
+            hash.update(inputs[key] ?? '');
+        }
+    }
+    return hash.digest('hex');
+}
+function candidateConflicts(left, right) {
+    if (left.conflictsWith?.includes(right.change) === true)
+        return true;
+    if (right.conflictsWith?.includes(left.change) === true)
+        return true;
+    const leftPaths = left.paths ?? [];
+    const rightPaths = right.paths ?? [];
+    return leftPaths.some((path) => rightPaths.some((other) => pathsOverlap(path, other)));
+}
+/**
+ * Group compatible prepared revisions for one shared full verification. Only
+ * prepared milestones on the current target base participate, implementation
+ * work still in progress never blocks a ready batch, and overlapping declared
+ * write paths or explicit conflicts are split into separate batches.
+ */
+export function groupCompatiblePreparedRevisions(input) {
+    const groups = [];
+    const eligible = input.prepared
+        .filter((entry) => entry.milestone === 'prepared_for_verification' &&
+        entry.baseHead === input.targetBaseHead &&
+        entry.change.trim() !== '' &&
+        entry.head.trim() !== '')
+        .sort((left, right) => left.change.localeCompare(right.change));
+    for (const revision of eligible) {
+        let placed = false;
+        for (const group of groups) {
+            if (group.candidates.some((existing) => candidateConflicts(existing, revision)))
+                continue;
+            group.candidates.push(revision);
+            group.draft.candidates.push({
+                change: revision.change,
+                workspace: revision.workspace,
+                branch: revision.branch,
+                head: revision.head,
+                ...(revision.obligations === undefined ? {} : { obligations: revision.obligations }),
+                ...(revision.verificationInputs === undefined
+                    ? {}
+                    : { verificationInputs: revision.verificationInputs }),
+            });
+            placed = true;
+            break;
+        }
+        if (placed)
+            continue;
+        const candidate = {
+            change: revision.change,
+            workspace: revision.workspace,
+            branch: revision.branch,
+            head: revision.head,
+            ...(revision.obligations === undefined ? {} : { obligations: revision.obligations }),
+            ...(revision.verificationInputs === undefined
+                ? {}
+                : { verificationInputs: revision.verificationInputs }),
+        };
+        groups.push({
+            candidates: [revision],
+            draft: {
+                targetBaseRef: input.targetBaseRef,
+                targetBaseHead: input.targetBaseHead,
+                candidates: [candidate],
+            },
+        });
+    }
+    return groups.map((group) => group.draft);
+}
+/**
+ * Assemble the temporary integration candidate for a batch without updating
+ * the target branch. The frozen revision is the resulting merge commit of the
+ * verified base and participating heads; a conflict aborts and names the lead.
+ */
+export async function freezeIntegrationBatch(input) {
+    const runGit = input.runGit ?? defaultGit;
+    if (input.candidates.length === 0) {
+        return {
+            ok: false,
+            code: 'UNVERIFIABLE',
+            reason: 'an integration batch needs at least one candidate',
+        };
+    }
+    const base = await resolveCommit(input.workspace, input.targetBaseHead, runGit, input.signal);
+    if (base === undefined) {
+        return {
+            ok: false,
+            code: 'UNVERIFIABLE',
+            reason: `the target base "${input.targetBaseHead}" cannot be resolved`,
+        };
+    }
+    const resolvedCandidates = [];
+    for (const candidate of [...input.candidates].sort((left, right) => left.change.localeCompare(right.change))) {
+        const head = await resolveCommit(candidate.workspace, candidate.head, runGit, input.signal);
+        const branchHead = await resolveCommit(candidate.workspace, candidate.branch, runGit, input.signal);
+        if (head === undefined || branchHead === undefined || branchHead !== head) {
+            return {
+                ok: false,
+                code: 'STALE_HEAD',
+                reason: `change "${candidate.change}" branch "${candidate.branch}" does not resolve to its prepared head`,
+                failedChange: candidate.change,
+            };
+        }
+        resolvedCandidates.push({ ...candidate, head });
+    }
+    const temporary = await mkdtemp(join(tmpdir(), 'dsh-integration-batch-'));
+    let worktreeAdded = false;
+    try {
+        await runGit(['worktree', 'add', '--detach', temporary, base], input.workspace, input.signal);
+        worktreeAdded = true;
+        for (const candidate of resolvedCandidates) {
+            try {
+                await runGit(['merge', '--no-ff', '--no-edit', candidate.head], temporary, input.signal);
+            }
+            catch {
+                await runGit(['merge', '--abort'], temporary).catch(() => undefined);
+                return {
+                    ok: false,
+                    code: 'MERGE_CONFLICT',
+                    reason: `change "${candidate.change}" conflicts while assembling the frozen integration candidate; returned to its Change Lead`,
+                    failedChange: candidate.change,
+                };
+            }
+        }
+        const frozen = await resolveCommit(temporary, 'HEAD', runGit, input.signal);
+        if (frozen === undefined) {
+            return {
+                ok: false,
+                code: 'UNVERIFIABLE',
+                reason: 'the frozen integration revision cannot be resolved',
+            };
+        }
+        const batchId = `batch-${createHash('sha256')
+            .update(`${base}\0${input.candidates
+            .map((entry) => `${entry.change}:${entry.head}`)
+            .sort()
+            .join('\0')}`)
+            .digest('hex')
+            .slice(0, 20)}`;
+        return {
+            ok: true,
+            batch: {
+                batchId,
+                targetBaseRef: input.targetBaseRef,
+                targetBaseHead: base,
+                candidates: resolvedCandidates,
+                frozenRevision: frozen,
+                status: 'frozen',
+                gateRequests: 0,
+                createdAt: input.now,
+                updatedAt: input.now,
+            },
+        };
+    }
+    catch (error) {
+        return {
+            ok: false,
+            code: 'UNVERIFIABLE',
+            reason: error instanceof Error ? error.message : String(error),
+        };
+    }
+    finally {
+        if (worktreeAdded) {
+            await runGit(['worktree', 'remove', '--force', temporary], input.workspace).catch(() => undefined);
+        }
+        await rm(temporary, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => undefined);
+    }
+}
+/**
+ * Request one full configured-pool gate for a frozen integration batch. A
+ * batch already verifying, passed or failed is never sent to the gate again;
+ * a live review that a build could interrupt defers the request.
+ */
+export async function verifyIntegrationBatch(input) {
+    const { batch } = input;
+    if (batch.status === 'passed' && batch.verification !== undefined) {
+        return { ok: true, batch, ranGate: false };
+    }
+    if (batch.status === 'failed') {
+        return {
+            ok: false,
+            code: 'VERIFICATION_FAILED',
+            reason: batch.failure?.reason ?? 'the frozen batch verification failed',
+            batch,
+            ranGate: false,
+            ...(batch.failure?.failedChanges === undefined
+                ? {}
+                : { failedChanges: batch.failure.failedChanges }),
+        };
+    }
+    if (batch.status === 'verifying') {
+        return {
+            ok: false,
+            code: 'VERIFICATION_IN_PROGRESS',
+            reason: 'the frozen batch already has a verification request in flight',
+            batch,
+            ranGate: false,
+        };
+    }
+    const exclusion = evaluateLiveReviewExclusion({
+        live: input.live ?? [],
+        operation: 'build',
+    });
+    if (!exclusion.ok) {
+        return {
+            ok: false,
+            code: 'LIVE_REVIEW_IN_PROGRESS',
+            reason: exclusion.reason,
+            batch,
+            ranGate: false,
+        };
+    }
+    const heads = {};
+    for (const candidate of batch.candidates)
+        heads[candidate.change] = candidate.head;
+    const coveredInputDigest = computeIntegrationBatchDigest({
+        baseHead: batch.targetBaseHead,
+        candidates: batch.candidates,
+    });
+    let result;
+    try {
+        result = await input.runGate({
+            batchId: batch.batchId,
+            revision: batch.frozenRevision,
+            baseHead: batch.targetBaseHead,
+            heads,
+            workerPool: 'configured',
+            coveredInputDigest,
+        });
+    }
+    catch (error) {
+        result = {
+            exitCode: 1,
+            reason: error instanceof Error ? error.message : String(error),
+        };
+    }
+    const next = {
+        ...batch,
+        status: result.exitCode === 0 ? 'passed' : 'failed',
+        gateRequests: batch.gateRequests + 1,
+        updatedAt: input.now,
+        ...(result.exitCode === 0
+            ? {
+                verification: {
+                    exitCode: result.exitCode,
+                    verifiedRevision: batch.frozenRevision,
+                    verifiedBaseHead: batch.targetBaseHead,
+                    verifiedHeads: heads,
+                    coveredInputDigest,
+                    checkedAt: input.now,
+                    ...(result.output === undefined ? {} : { output: result.output }),
+                },
+            }
+            : {
+                failure: {
+                    exitCode: result.exitCode,
+                    reason: result.reason ?? result.output ?? 'the frozen batch verification failed',
+                    failedAt: input.now,
+                    ...(result.failedChanges === undefined ? {} : { failedChanges: result.failedChanges }),
+                },
+            }),
+    };
+    if (result.exitCode === 0)
+        return { ok: true, batch: next, ranGate: true };
+    return {
+        ok: false,
+        code: 'VERIFICATION_FAILED',
+        reason: next.failure?.reason ?? 'the frozen batch verification failed',
+        batch: next,
+        ranGate: true,
+        ...(result.failedChanges === undefined ? {} : { failedChanges: result.failedChanges }),
+    };
+}
+/** Leads that must receive a failed batch verification result. */
+export function batchFailureRecipients(batch) {
+    const named = batch.failure?.failedChanges;
+    const candidates = named === undefined || named.length === 0
+        ? batch.candidates
+        : batch.candidates.filter((candidate) => named.includes(candidate.change));
+    return candidates.map((candidate) => ({
+        change: candidate.change,
+        workspace: candidate.workspace,
+    }));
+}
+function allowedAdministrativePath(change, kind, path) {
+    if (kind === 'approval') {
+        return path.startsWith(`openspec/changes/${change}/reviews/`) && path.endsWith('.json');
+    }
+    if (kind === 'task_tick')
+        return path === `openspec/changes/${change}/tasks.md`;
+    const archived = new RegExp(`^openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${change}/`, 'u');
+    return (path.startsWith(`openspec/changes/${change}/`) ||
+        archived.test(path) ||
+        path.startsWith('openspec/specs/'));
+}
+/**
+ * Check whether one successful frozen-batch verification still covers a
+ * candidate. Tested base, heads, revision and verification inputs bind the
+ * result; verified administrative transitions may preserve it, while any
+ * implementation edit, changed input or failed verification needs a new batch.
+ */
+export function validateBatchCoverage(input) {
+    const { batch } = input;
+    if (batch.status !== 'passed' || batch.verification === undefined) {
+        return {
+            ok: false,
+            code: 'BATCH_NOT_PASSED',
+            reason: 'the integration batch has no successful full verification result',
+        };
+    }
+    if (batch.verification.exitCode !== 0) {
+        return {
+            ok: false,
+            code: 'BATCH_NOT_PASSED',
+            reason: 'the integration batch verification did not exit successfully',
+        };
+    }
+    const expectedDigest = computeIntegrationBatchDigest({
+        baseHead: batch.targetBaseHead,
+        candidates: batch.candidates,
+    });
+    if (batch.verification.coveredInputDigest !== expectedDigest ||
+        batch.verification.verifiedRevision !== batch.frozenRevision ||
+        batch.verification.verifiedBaseHead !== batch.targetBaseHead) {
+        return {
+            ok: false,
+            code: 'BATCH_UNVERIFIED',
+            reason: 'the stored verification binding does not match the frozen batch identity',
+        };
+    }
+    if (input.baseHead !== batch.targetBaseHead && input.verifiedBaseTransition !== true) {
+        return {
+            ok: false,
+            code: 'BASE_MOVED',
+            reason: 'the target base moved since batch verification; re-evaluate clean transition coverage or prepare a replacement batch',
+        };
+    }
+    const candidate = batch.candidates.find((entry) => entry.change === input.change);
+    if (candidate === undefined ||
+        (input.workspace !== undefined &&
+            foldPath(candidate.workspace) !== foldPath(input.workspace)) ||
+        candidate.branch !== input.branch) {
+        return {
+            ok: false,
+            code: candidate === undefined ? 'CHANGE_NOT_COVERED' : 'BRANCH_MISMATCH',
+            reason: `change "${input.change}" is not covered by batch "${batch.batchId}" in this workspace and branch`,
+        };
+    }
+    const expectedInputs = candidate.verificationInputs ?? {};
+    if (input.verificationInputs !== undefined) {
+        const providedKeys = Object.keys(input.verificationInputs).sort();
+        const expectedKeys = Object.keys(expectedInputs).sort();
+        if (providedKeys.length !== expectedKeys.length ||
+            providedKeys.some((key, index) => key !== expectedKeys[index] || input.verificationInputs?.[key] !== expectedInputs[key])) {
+            return {
+                ok: false,
+                code: 'INPUTS_CHANGED',
+                reason: 'verification inputs changed since the frozen batch was verified; renewed coverage is required',
+            };
+        }
+    }
+    const coveredObligations = candidate.obligations ?? [];
+    if (input.head === candidate.head) {
+        return { ok: true, coveredObligations, preservedByAdministration: false };
+    }
+    const transition = input.administrativeTransition;
+    if (transition === undefined) {
+        return {
+            ok: false,
+            code: 'IMPLEMENTATION_CHANGED',
+            reason: 'the candidate implementation revision changed after batch verification; prepare and verify a replacement candidate',
+        };
+    }
+    if (transition.verified !== true) {
+        return {
+            ok: false,
+            code: 'ADMIN_TRANSITION_UNVERIFIED',
+            reason: 'the post-verification transition is not verified',
+        };
+    }
+    if (transition.changedPaths.length === 0 ||
+        transition.changedPaths.some((path) => !allowedAdministrativePath(input.change, transition.kind, path))) {
+        return {
+            ok: false,
+            code: 'IMPLEMENTATION_CHANGED',
+            reason: 'the post-verification transition changed implementation or verification inputs',
+        };
+    }
+    return { ok: true, coveredObligations, preservedByAdministration: true };
+}
+/**
+ * Root-owned integration of one archived candidate: independently reconcile
+ * canonical evidence, dependency satisfaction, archive state and batch
+ * coverage, then serialize the target update and request the existing
+ * Workflows merge authorization for the exact pair immediately before merging.
+ * A lead completion report is never accepted as authority.
+ */
+export async function integrateRootCandidate(input) {
+    const runGit = input.runGit ?? defaultGit;
+    const fail = (code, reason, returnedToLead, extra = {}) => ({
+        ok: false,
+        code,
+        reason,
+        returnedToLead,
+        batchId: input.batch.batchId,
+        ...extra,
+    });
+    if (!CHANGE_NAME.test(input.change)) {
+        return fail('INVALID_CHANGE', 'the change name is invalid', false);
+    }
+    if (input.report !== undefined && input.report.change !== input.change) {
+        return fail('INVALID_REPORT', 'the completion report names another change', false);
+    }
+    if (input.dependenciesSatisfied !== true) {
+        return fail('DEPENDENCY_UNSATISFIED', `change "${input.change}" has an unmet change dependency; the candidate is held without updating the target`, true, { failedChange: input.change });
+    }
+    const branchHead = await resolveCommit(input.workspace, input.branch, runGit, input.signal);
+    const baseHead = await resolveCommit(input.workspace, input.base, runGit, input.signal);
+    if (branchHead === undefined || baseHead === undefined) {
+        return fail('UNVERIFIABLE', 'the candidate branch or target base cannot be resolved', true, {
+            failedChange: input.change,
+        });
+    }
+    const directory = await resolveChangeDirectory(input.workspace, input.change);
+    if (directory.candidates !== undefined) {
+        return fail('AMBIGUOUS_ARCHIVE', `change "${input.change}" has more than one archived directory`, true, { failedChange: input.change });
+    }
+    if (directory.archived === undefined || directory.active !== undefined) {
+        return fail('NOT_ARCHIVED', `change "${input.change}" is not an archived candidate ready for root integration`, true, { failedChange: input.change });
+    }
+    const coverage = validateBatchCoverage({
+        batch: input.batch,
+        change: input.change,
+        workspace: input.workspace,
+        branch: input.branch,
+        head: branchHead,
+        baseHead,
+        ...(input.verificationInputs === undefined
+            ? {}
+            : { verificationInputs: input.verificationInputs }),
+        ...(input.verifiedBaseTransition === undefined
+            ? {}
+            : { verifiedBaseTransition: input.verifiedBaseTransition }),
+        ...(input.administrativeTransition === undefined
+            ? {}
+            : { administrativeTransition: input.administrativeTransition }),
+    });
+    if (!coverage.ok) {
+        return fail(coverage.code, coverage.reason, true, { failedChange: input.change });
+    }
+    const integrationRecordPath = `.dsh/workflows/records/integration-review/${input.change}/integration.json`;
+    const integrationRecord = await readWorkspaceFile(input.workspace, integrationRecordPath, MAX_REVIEW_RECORD_BYTES);
+    if (integrationRecord === undefined) {
+        return fail('MISSING_INTEGRATION_PASS', 'the canonical workspace has no workspace-local integration review record', true, { failedChange: input.change });
+    }
+    let integrationParsed;
+    try {
+        integrationParsed = JSON.parse(integrationRecord.text);
+    }
+    catch {
+        integrationParsed = undefined;
+    }
+    if (typeof integrationParsed !== 'object' ||
+        integrationParsed === null ||
+        integrationParsed.verdict !== 'PASS' ||
+        integrationParsed.change !== input.change) {
+        return fail('MISSING_INTEGRATION_PASS', 'the canonical workspace integration review record is not a current PASS', true, { failedChange: input.change });
+    }
+    // Committed portable approvals in the archived candidate tree.
+    let approvalListing;
+    try {
+        approvalListing = await runGit(['ls-tree', '-r', '--name-only', branchHead, '--', 'openspec/changes/archive'], input.workspace, input.signal);
+    }
+    catch {
+        return fail('UNVERIFIABLE', 'the archived candidate tree cannot be read', true, {
+            failedChange: input.change,
+        });
+    }
+    const approvalPattern = new RegExp(`^openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${input.change}/reviews/[^/]+\\.json$`, 'u');
+    const approvalPaths = approvalListing
+        .toString('utf8')
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((path) => approvalPattern.test(path));
+    if (approvalPaths.length === 0) {
+        return fail('MISSING_APPROVAL', 'the archived candidate has no committed portable task approvals', true, { failedChange: input.change });
+    }
+    for (const approvalPath of approvalPaths) {
+        let content;
+        try {
+            content = await runGit(['show', `${branchHead}:${approvalPath}`], input.workspace, input.signal);
+        }
+        catch {
+            return fail('MISSING_APPROVAL', `committed approval "${approvalPath}" cannot be read`, true, {
+                failedChange: input.change,
+            });
+        }
+        let approval;
+        try {
+            approval = JSON.parse(content.toString('utf8'));
+        }
+        catch {
+            approval = undefined;
+        }
+        if (typeof approval !== 'object' ||
+            approval === null ||
+            approval.verdict !== 'PASS' ||
+            approval.change !== input.change) {
+            return fail('MISSING_APPROVAL', `committed approval "${approvalPath}" is not a current PASS for the change`, true, { failedChange: input.change });
+        }
+    }
+    return await withSerializedIntegrationTarget({ workspace: input.targetWorkspace, target: input.base }, async () => {
+        const liveBranch = await resolveCommit(input.workspace, input.branch, runGit, input.signal);
+        const liveBase = await resolveCommit(input.targetWorkspace, input.base, runGit, input.signal);
+        if (liveBranch !== branchHead || liveBase !== baseHead) {
+            return fail('STALE_HEADS', 'the candidate branch or target base moved before authorization; re-evaluate the new exact heads', false);
+        }
+        const targetHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal);
+        if (targetHead !== baseHead) {
+            return fail('TARGET_CHECKOUT_MISMATCH', 'the target checkout is not at the authorized base head; no merge was executed', false);
+        }
+        const authorized = await input.authorize({
+            workspace: input.workspace,
+            change: input.change,
+            branch: input.branch,
+            base: input.base,
+        });
+        if (!authorized.ok) {
+            return fail('MERGE_AUTHORIZATION_DENIED', authorized.reason ??
+                'the Workflows merge gate refused the exact change workspace, branch and base', true, { failedChange: input.change });
+        }
+        const [finalBranch, finalBase] = await Promise.all([
+            resolveCommit(input.workspace, input.branch, runGit, input.signal),
+            resolveCommit(input.targetWorkspace, input.base, runGit, input.signal),
+        ]);
+        if (finalBranch !== branchHead || finalBase !== baseHead) {
+            return fail('STALE_HEADS', 'the branch or base moved during authorization; no merge was executed', false);
+        }
+        try {
+            await runGit(['merge', '--no-ff', '--no-edit', branchHead], input.targetWorkspace, input.signal);
+        }
+        catch {
+            await runGit(['merge', '--abort'], input.targetWorkspace).catch(() => undefined);
+            return fail('MERGE_CONFLICT', `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`, true, { failedChange: input.change });
+        }
+        const mergedHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal);
+        if (mergedHead === undefined ||
+            mergedHead === baseHead ||
+            (await isAncestor(input.targetWorkspace, branchHead, mergedHead, runGit, input.signal)) !==
+                true ||
+            (await isAncestor(input.targetWorkspace, baseHead, mergedHead, runGit, input.signal)) !==
+                true) {
+            return fail('RESULT_UNVERIFIED', 'the target update could not be verified as containing both the base and the candidate', true, { failedChange: input.change });
+        }
+        return {
+            ok: true,
+            change: input.change,
+            branchHead,
+            baseHead,
+            mergedHead,
+            batchId: input.batch.batchId,
+        };
+    });
 }
