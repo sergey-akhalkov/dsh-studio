@@ -622,7 +622,7 @@ describe('direct openspec-apply entry regressions', () => {
   it('refuses direct entry when another existing plan already covers the issue', async () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
-    const files = { auth: completeFiles('Fixes #7\n') }
+    const files = { auth: completeFiles('Fixes #7\n') as Record<string, string> }
     const paths = Object.keys(files.auth).map((name) => `openspec/changes/auth/${name}`)
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
@@ -1025,7 +1025,12 @@ async function makeWorkspace(
     change,
     data: { sha: SHA },
   })
-  const state = {
+  const state: {
+    branch: string
+    revision: string
+    branchExists: boolean
+    files: Record<string, string>
+  } = {
     branch: 'main',
     revision: SHA,
     branchExists: false,
@@ -1457,7 +1462,7 @@ describe('implementation dispatch and publication regressions', () => {
     expect(status.reviews).toHaveLength(5)
     // Rewriting tasks.md on the integration branch does not drop the group's assignment.
     await settleForOpen(workspace)
-    state.files['tasks.md'] = titles
+    state.files['tasks.md'] = tasks
     verdicts['1'] = 'FINDINGS'
     const changed = (await tool.execute({ action: 'status', change }, EXEC)) as {
       advance: { done: boolean; stop?: { unit: string; verdict: string } }

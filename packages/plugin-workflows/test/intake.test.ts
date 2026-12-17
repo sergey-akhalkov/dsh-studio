@@ -1523,6 +1523,7 @@ describe('integration review conflict coverage', () => {
       values: { name: 'auth' },
       evidenceContext: { workspace, values: { name: 'auth' } },
       owned: new OwnedCalls(),
+      installedLegacy: new Set<string>(),
       now: 2_000,
     }
     expect((await advanceIntake(baseInput)).completed).toBe(true)
