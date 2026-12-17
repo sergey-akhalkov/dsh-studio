@@ -484,25 +484,8 @@ export class InMemoryExecutionService {
         };
         return authorization;
     }
-    async recordUnresolvedIntake(event, key, code, message, details = {}) {
-        const pendingIntakes = {
-            ...(this.registry.pendingIntakes ?? {}),
-            [key]: {
-                message: bounded(message, MAX_MESSAGE),
-                rootSessionId: event.rootSessionId,
-                workspaceId: event.workspaceId,
-                repositoryId: event.repositoryId,
-                observedAt: this.now(),
-                eventId: event.eventId,
-                ...(event.goalEpoch === undefined ? {} : { goalEpoch: event.goalEpoch }),
-                ...(Object.keys(details).length === 0 ? {} : { details }),
-            },
-        };
-        await this.commit({
-            ...this.registry,
-            generation: this.registry.generation + 1,
-            pendingIntakes,
-        });
+    recordUnresolvedIntake(code, message, details = {}) {
+        // Unrecognized owner text never creates a blocking pending lockout.
         return { status: 'unresolved', code, message, details };
     }
     withoutPending(pending, key) {
@@ -574,12 +557,6 @@ export class InMemoryExecutionService {
         let clarificationPendingKey;
         if (event.sourceKind === 'authenticated_clarification') {
             clarificationPendingKey = matchingPendingKey(this.registry.pendingIntakes, event);
-            if (event.scope === undefined && clarificationPendingKey === undefined) {
-                return {
-                    status: 'ignored',
-                    reason: 'the message is not an answer to a registered unresolved owner decision',
-                };
-            }
         }
         const pendingAfter = this.withoutPending(this.registry.pendingIntakes, clarificationPendingKey);
         const previousChild = previous?.childDelegation ?? 'allowed';
@@ -590,7 +567,7 @@ export class InMemoryExecutionService {
         if (event.scope !== undefined) {
             const normalized = normalizeScope(event.scope);
             if (!normalized.ok) {
-                return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', normalized.message);
+                return this.recordUnresolvedIntake('OWNER_DECISION_REQUIRED', normalized.message);
             }
             scopeInput = normalized.scope;
         }
@@ -600,7 +577,9 @@ export class InMemoryExecutionService {
                 return { status: 'ignored', reason: parsed.reason };
             }
             else if (parsed.kind === 'unresolved') {
-                return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', parsed.message);
+                return event.sourceKind === 'authenticated_clarification'
+                    ? { status: 'ignored', reason: parsed.message }
+                    : this.recordUnresolvedIntake('OWNER_DECISION_REQUIRED', parsed.message);
             }
             else {
                 scopeInput = parsed.scope;
@@ -656,11 +635,11 @@ export class InMemoryExecutionService {
                 ? 'implement'
                 : undefined);
         if (completion !== 'implement' && completion !== 'archive' && completion !== 'integrate') {
-            return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', 'the completion boundary must be implement, archive, or integrate');
+            return this.recordUnresolvedIntake('OWNER_DECISION_REQUIRED', 'the completion boundary must be implement, archive, or integrate');
         }
         const resolved = await resolveScopeInput(this.resolver, event.workspaceId, scopeInput);
         if (!resolved.ok) {
-            return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', resolved.message);
+            return this.recordUnresolvedIntake('OWNER_DECISION_REQUIRED', resolved.message);
         }
         let inventory = resolved.inventory;
         const boundaryRevision = event.boundaryRevision === true;
@@ -1165,9 +1144,6 @@ export class InMemoryExecutionService {
         else if (capacity.availableWriters === 0)
             idleReasons.push('writing capacity is fully occupied');
         const decisionNeeds = [];
-        const pending = this.registry.pendingIntakes?.[rootKeyOf(caller)];
-        if (pending !== undefined)
-            decisionNeeds.push(bounded(pending.message, 200));
         return {
             ok: true,
             executionId: summary.executionId,

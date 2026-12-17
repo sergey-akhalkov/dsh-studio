@@ -12350,17 +12350,6 @@ export function apply(
           callId: String(exec.callId),
         })
         if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
-        const executionWriteDecision = await executionService.executionWriteDecision(
-          workspace,
-          sessionId,
-          {
-            name: exec.name,
-            ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
-          },
-        )
-        if (executionWriteDecision?.kind === 'deny') {
-          return { kind: 'deny', reason: executionWriteDecision.reason }
-        }
         return await next()
       } catch (error) {
         return {

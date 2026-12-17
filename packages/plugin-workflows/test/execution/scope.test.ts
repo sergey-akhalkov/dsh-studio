@@ -923,7 +923,7 @@ describe('section 2 review regressions', () => {
       | undefined
     expect(Object.keys(persisted?.executions ?? {})).toEqual([])
     expect(Object.keys(persisted?.authorizations ?? {})).toEqual([])
-    expect(Object.values(persisted?.pendingIntakes ?? {})).toHaveLength(1)
+    expect(Object.values(persisted?.pendingIntakes ?? {})).toHaveLength(0)
     expect(JSON.stringify(persisted)).not.toContain('Ponytail/OpenSpec')
     expect(JSON.stringify(persisted)).not.toContain('build/gen')
     const begin = await service.begin(OWNER, {
@@ -1104,7 +1104,7 @@ describe('section 2 review regressions', () => {
     }
   })
 
-  it('persists an unresolved intake obligation until a structured clarification resolves it', async () => {
+  it('does not persist a blocking pending intake and accepts structured clarification', async () => {
     const fx = namedFixture()
     const first = saved({ resolver: fx.resolver })
     const unresolved = await first.service.recordOwnerEvent(
@@ -1119,9 +1119,7 @@ describe('section 2 review regressions', () => {
           readonly pendingIntakes?: Record<string, { readonly message: string }>
         })
       | undefined
-    expect(
-      persisted?.pendingIntakes?.['session-owner\u0000/workspace\u0000/workspace']?.message,
-    ).toContain('not a supported explicit scope')
+    expect(persisted?.pendingIntakes ?? {}).toEqual({})
     const restarted = saved({
       resolver: fx.resolver,
       state: first.saved() as ExecutionRegistryState,
@@ -1135,10 +1133,7 @@ describe('section 2 review regressions', () => {
         scope: null,
       }),
     )
-    expect(proseClarification.status).toBe('unresolved')
-    if (proseClarification.status === 'unresolved') {
-      expect(proseClarification.code).toBe('OWNER_DECISION_REQUIRED')
-    }
+    expect(proseClarification.status).toBe('ignored')
     const clarified = await restarted.service.recordOwnerEvent(
       ownerEvent({
         eventId: 'clarify-2',
@@ -1323,7 +1318,7 @@ describe('section 2 review regressions', () => {
     }
   })
 
-  it('keeps unresolved owner obligations for another goal and accepts only linked clarifications', async () => {
+  it('does not persist pending lockouts for another goal and accepts only structured clarifications', async () => {
     const fx = namedFixture()
     const { service, saved: persistedState } = saved({ resolver: fx.resolver })
     const pending = await service.recordOwnerEvent(
@@ -1348,9 +1343,7 @@ describe('section 2 review regressions', () => {
           readonly pendingIntakes?: Record<string, { readonly goalEpoch?: string }>
         })
       | undefined
-    expect(
-      Object.values(state?.pendingIntakes ?? {}).some((entry) => entry.goalEpoch === 'g1:1:abc'),
-    ).toBe(true)
+    expect(Object.values(state?.pendingIntakes ?? {})).toHaveLength(0)
     const unlinked = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'unlinked-1',

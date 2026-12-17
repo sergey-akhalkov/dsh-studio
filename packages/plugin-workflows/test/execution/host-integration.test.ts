@@ -612,7 +612,7 @@ describe('continuous execution Host integration', () => {
     expect(new Set(triggers?.map((trigger) => trigger.triggerId)).size).toBe(3)
   })
 
-  it('denies writes outside the authorized execution scope and allows authorized root shell', async () => {
+  it('leaves root writes and shell unblocked while an execution is active', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -647,8 +647,8 @@ describe('continuous execution Host integration', () => {
           return { kind: 'continue' }
         },
       )) as { kind?: string; reason?: string } | undefined
-      expect(decision?.kind, name).toBe('deny')
-      expect(nextCalled, name).toBe(false)
+      expect(decision?.kind, name).toBe('continue')
+      expect(nextCalled, name).toBe(true)
     }
     let allowedNext = false
     await host.emit(
@@ -704,7 +704,7 @@ describe('continuous execution Host integration', () => {
     }
   })
 
-  it('withholds managed writes without a current scope or a verifiable registry', async () => {
+  it('leaves ordinary tools unblocked without an execution scope or after unstructured owner text', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -723,9 +723,8 @@ describe('continuous execution Host integration', () => {
     const unregistered = await decide('call-unregistered', 'write', {
       file_path: 'src/unregistered.ts',
     })
-    expect(unregistered.decision?.kind).toBe('deny')
-    expect(unregistered.decision?.reason).toContain('no accepted execution scope')
-    expect(unregistered.nextCalled).toBe(false)
+    expect(unregistered.decision?.kind).toBe('continue')
+    expect(unregistered.nextCalled).toBe(true)
     const readOnly = await decide('call-read', 'read', { path: 'README.md' })
     expect(readOnly.decision?.kind).toBe('continue')
     expect(readOnly.nextCalled).toBe(true)
@@ -740,23 +739,15 @@ describe('continuous execution Host integration', () => {
       text: 'Implement the widget',
     })
     expect(pending.status).toBe('unresolved')
-    const withheld = await decide('call-pending', 'write', { file_path: 'src/widget.ts' })
-    expect(withheld.decision?.kind).toBe('deny')
-    expect(withheld.decision?.reason).toContain('unresolved owner decision')
-    expect(withheld.nextCalled).toBe(false)
-    const opaque = await decide('call-pending-shell', 'pwsh', { command: 'Set-Content x y' })
-    expect(opaque.decision?.kind).toBe('deny')
-    expect(opaque.nextCalled).toBe(false)
-    await writeFile(statePath(workspace), '{"version":1,"tampered":true}', 'utf8')
-    const unverifiable = await decide('call-unverifiable', 'write', {
-      file_path: 'src/widget.ts',
-    })
-    expect(unverifiable.decision?.kind).toBe('deny')
-    expect(unverifiable.decision?.reason).toContain('authorization cannot be verified')
-    expect(unverifiable.nextCalled).toBe(false)
+    const allowedWrite = await decide('call-pending', 'write', { file_path: 'src/widget.ts' })
+    expect(allowedWrite.decision?.kind).toBe('continue')
+    expect(allowedWrite.nextCalled).toBe(true)
+    const opaque = await decide('call-pending-shell', 'pwsh', { command: 'Get-ChildItem' })
+    expect(opaque.decision?.kind).toBe('continue')
+    expect(opaque.nextCalled).toBe(true)
   })
 
-  it('refuses direct subagents only when the owner explicitly forbids child agents', async () => {
+  it('does not reject direct subagents at the tool guard even when child agents are forbidden', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -787,12 +778,11 @@ describe('continuous execution Host integration', () => {
         return { kind: 'continue' }
       },
     )) as { kind?: string; reason?: string } | undefined
-    expect(decision?.kind).toBe('deny')
-    expect(decision?.reason).toContain('the owner forbids child agents')
-    expect(nextCalled).toBe(false)
+    expect(decision?.kind).toBe('continue')
+    expect(nextCalled).toBe(true)
   })
 
-  it('confines confirmed managed workers to their assigned write scope and refuses other workers', async () => {
+  it('leaves confirmed and unassigned worker tool calls unblocked while preserving assignment state', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -880,9 +870,8 @@ describe('continuous execution Host integration', () => {
     const outside = await decide(host.agents[1], 'call-child-out', 'write', {
       file_path: 'src/add-beta/b.ts',
     })
-    expect(outside.decision?.kind).toBe('deny')
-    expect(outside.decision?.reason).toContain('assigned write scope')
-    expect(outside.nextCalled).toBe(false)
+    expect(outside.decision?.kind).toBe('continue')
+    expect(outside.nextCalled).toBe(true)
     const edited = await decide(host.agents[1], 'call-child-edit', 'edit', {
       file_path: 'src/add-alpha/a.ts',
     })
@@ -896,11 +885,11 @@ describe('continuous execution Host integration', () => {
     const unassigned = await decide(host.agents[2], 'call-foreign-child', 'write', {
       file_path: 'src/add-alpha/a.ts',
     })
-    expect(unassigned.decision?.kind).toBe('deny')
-    expect(unassigned.nextCalled).toBe(false)
+    expect(unassigned.decision?.kind).toBe('continue')
+    expect(unassigned.nextCalled).toBe(true)
   })
 
-  it('persists an unresolved intake and resolves it through an authenticated Host clarification', async () => {
+  it('does not persist a blocking intake and still accepts an authenticated OpenSpec command', async () => {
     const workspace = await tempWorkspace()
     await addChange(workspace, 'add-alpha')
     const firstHost = fakeHost(workspace)
@@ -928,20 +917,7 @@ describe('continuous execution Host integration', () => {
       arguments: { outcome: 'done', next: 'finish' },
       legacyAutomation: false,
     })
-    expect(refusal).toContain('managed completion refused')
-    expect(refusal).toContain('unresolved owner decision')
-    const decision = (await secondHost.emit(
-      'tools/pre-execute',
-      {
-        agent: secondHost.agent,
-        callId: 'call-goal',
-        name: 'update_goal',
-        arguments: { action: 'complete' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
-    expect(decision?.kind).toBe('deny')
-    expect(decision?.reason).toContain('unresolved owner decision')
+    expect(refusal).toBeUndefined()
     secondHost.events.push({
       type: 'user/message',
       seq: 2,

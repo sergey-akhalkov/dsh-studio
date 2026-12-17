@@ -736,45 +736,6 @@ describe('continuous execution manager adapter', () => {
     ).toBe(false)
     expect(existsSync(stateFile)).toBe(true)
 
-    const allowedWrite = await manager.executionWriteDecision(worktree, childId, {
-      name: 'write',
-      arguments: { file_path: 'packages/alpha/a.ts' },
-    })
-    expect(allowedWrite).toBeUndefined()
-    const allowedEdit = await manager.executionWriteDecision(worktree, childId, {
-      name: 'edit',
-      arguments: { file_path: 'packages/alpha/a.ts' },
-    })
-    expect(allowedEdit).toBeUndefined()
-    for (const command of [
-      'Write-Output ok',
-      'pnpm exec vitest run packages/plugin-workflows/test/execution/scope.test.ts',
-      'git commit -m "feat(alpha): worker edit"',
-    ]) {
-      expect(
-        await manager.executionWriteDecision(worktree, childId, {
-          name: 'pwsh',
-          arguments: { command },
-        }),
-      ).toBeUndefined()
-    }
-    const outsideScope = await manager.executionWriteDecision(worktree, childId, {
-      name: 'write',
-      arguments: { file_path: 'packages/beta/b.ts' },
-    })
-    expect(outsideScope?.kind).toBe('deny')
-    expect(outsideScope?.reason).toContain('assigned write scope')
-    const outsideWorkdir = await manager.executionWriteDecision(worktree, childId, {
-      name: 'pwsh',
-      arguments: { command: 'Write-Output ok', workdir: '..' },
-    })
-    expect(outsideWorkdir?.kind).toBe('deny')
-    const directSubagent = await manager.executionWriteDecision(dir, 'session-owner', {
-      name: 'subagent',
-      arguments: { description: 'Inspect files', prompt: 'List the files.' },
-    })
-    expect(directSubagent).toBeUndefined()
-
     // Repeated observations neither revert the confirmed identity nor move it.
     await Promise.all([
       manager.observeRuntime(dir, {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { managedCompletionRefusal, recognizeFileWrite, workspaceRelativePath, } from '../gates.js';
+import { managedCompletionRefusal, } from '../gates.js';
 import { startTagsOf } from '../lanes.js';
 import { buildCheckpointCoverage, issueCapacityDeferral, resolveManagedStandaloneLane, } from '../parity.js';
 import { observeSubagentRuntime, SubagentAssignmentError, subagentRuntimeObservable, submitAssignment, } from '../subagent-adapter.js';
@@ -33,11 +33,6 @@ function isRecord(value) {
 function foldPath(value) {
     const normalized = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '');
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-}
-function pathWithinRoot(root, candidate) {
-    const foldedRoot = foldPath(root);
-    const foldedCandidate = foldPath(candidate);
-    return foldedCandidate === foldedRoot || foldedCandidate.startsWith(`${foldedRoot}/`);
 }
 function validState(value) {
     if (!isRecord(value))
@@ -945,239 +940,6 @@ export class ContinuousExecutionManager {
         catch (error) {
             return this.stateFailure(error);
         }
-    }
-    /**
-     * Pre-write enforcement for an active managed execution: direct writes must
-     * land inside the accepted write scope; confirmed workers may run commands
-     * in their assigned worktree, while an unresolved intake withholds root writes.
-     */
-    async executionWriteDecision(workspace, sessionId, exec) {
-        if (!this.enabled || this.disposed)
-            return undefined;
-        const workerTools = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow']);
-        const opaqueTools = new Set([
-            'run_code',
-            'pwsh',
-            'bash',
-            'shell',
-            'terminal_send',
-            'terminal_open',
-            'apply_patch',
-        ]);
-        const intent = recognizeFileWrite(exec);
-        const mutating = workerTools.has(exec.name) ||
-            opaqueTools.has(exec.name) ||
-            intent !== undefined ||
-            exec.name === 'write' ||
-            exec.name === 'edit';
-        if (!mutating)
-            return undefined;
-        const agent = this.options.runtime?.agent?.(sessionId);
-        const subagent = agent?.session.header.origin === 'subagent';
-        const stateKey = await this.stateFile(workspace).catch(() => undefined);
-        if (stateKey !== undefined) {
-            await this.flushDeferredObservations(workspace).catch(() => undefined);
-            await this.observationQueues.get(stateKey)?.catch(() => undefined);
-        }
-        const loaded = await this.readVerified(workspace);
-        if (loaded.status === 'missing') {
-            return {
-                kind: 'deny',
-                reason: subagent
-                    ? 'managed execution guard: this worker has no confirmed managed assignment; the write was refused'
-                    : 'managed execution guard: no accepted execution scope is registered for this session; resolve registration before writing',
-            };
-        }
-        if (loaded.status === 'unavailable') {
-            return {
-                kind: 'deny',
-                reason: `managed execution guard: ${loaded.reason}; the write was refused because authorization cannot be verified`,
-            };
-        }
-        const state = loaded.state;
-        const fold = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
-        const checkWriteScope = (writeIntent, allowed, label) => {
-            if (writeIntent === undefined) {
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: the write target cannot be verified against the ${label}; nothing was written`,
-                };
-            }
-            if (writeIntent.conflict) {
-                return {
-                    kind: 'deny',
-                    reason: 'managed execution guard: the write call names conflicting "path" and "file_path" targets; nothing was written',
-                };
-            }
-            for (const rawPath of writeIntent.paths) {
-                const relative = workspaceRelativePath(workspace, rawPath);
-                if (relative === undefined ||
-                    relative === '' ||
-                    relative.startsWith('/') ||
-                    /^[A-Za-z]:\//u.test(relative) ||
-                    relative === '..' ||
-                    relative.startsWith('../') ||
-                    relative.startsWith('..\\')) {
-                    return {
-                        kind: 'deny',
-                        reason: `managed execution guard: write target "${rawPath.slice(0, 120)}" escapes the workspace or the ${label}; nothing was written`,
-                    };
-                }
-                const foldedRelative = fold(relative);
-                const within = allowed.some((entry) => {
-                    const foldedAllowed = fold(entry);
-                    return foldedRelative === foldedAllowed || foldedRelative.startsWith(`${foldedAllowed}/`);
-                });
-                if (!within) {
-                    return {
-                        kind: 'deny',
-                        reason: `managed execution guard: write target "${relative.slice(0, 160)}" is outside the ${label}; nothing was written`,
-                    };
-                }
-            }
-            return undefined;
-        };
-        if (subagent) {
-            const attempt = Object.values(state.assignments).find((raw) => {
-                const candidate = raw;
-                return (candidate.attemptState === 'confirmed' &&
-                    (candidate.childId === sessionId || candidate.metadata?.childId === sessionId));
-            });
-            if (attempt === undefined) {
-                return {
-                    kind: 'deny',
-                    reason: 'managed execution guard: this worker has no confirmed managed assignment; the write was refused',
-                };
-            }
-            const execution = state.executions[attempt.executionId];
-            const authorization = execution === undefined ? undefined : state.authorizations[execution.authorizationId];
-            if (execution === undefined ||
-                authorization === undefined ||
-                state.stopped[execution.executionId] !== undefined ||
-                execution.state === 'stopping' ||
-                execution.state === 'stopped' ||
-                execution.state === 'completed' ||
-                execution.state === 'failed' ||
-                attempt.parentSessionId !== execution.rootSessionId ||
-                attempt.generation !== execution.generation ||
-                execution.generation !== authorization.generation ||
-                execution.scopeRevision !== authorization.scopeRevision) {
-                return {
-                    kind: 'deny',
-                    reason: 'managed execution guard: the worker assignment is not current for an active authorized execution; the write was refused',
-                };
-            }
-            if (workerTools.has(exec.name)) {
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: managed execution owns worker admission; a managed worker cannot call "${exec.name}"`,
-                };
-            }
-            const mode = attempt.metadata?.mode;
-            if (mode !== 'write' &&
-                (opaqueTools.has(exec.name) ||
-                    intent !== undefined ||
-                    exec.name === 'write' ||
-                    exec.name === 'edit')) {
-                return {
-                    kind: 'deny',
-                    reason: 'managed execution guard: this assignment has no write scope; the write was refused',
-                };
-            }
-            if (attempt.root === undefined || !pathWithinRoot(attempt.root, workspace)) {
-                return {
-                    kind: 'deny',
-                    reason: 'managed execution guard: this worker is not running in its assigned worktree; the write was refused',
-                };
-            }
-            if (opaqueTools.has(exec.name)) {
-                const args = isRecord(exec.arguments) ? exec.arguments : undefined;
-                const declared = typeof args?.workdir === 'string'
-                    ? args.workdir
-                    : typeof args?.cwd === 'string'
-                        ? args.cwd
-                        : undefined;
-                if (declared !== undefined &&
-                    declared !== '' &&
-                    !pathWithinRoot(attempt.root, resolve(attempt.root, declared))) {
-                    return {
-                        kind: 'deny',
-                        reason: `managed execution guard: the declared working directory "${declared.slice(0, 120)}" is outside the assigned worktree; nothing was written`,
-                    };
-                }
-                // shortcut: shell command internals are not parsed; the confirmed worker's cwd is bound to its assigned worktree
-                return undefined;
-            }
-            const scope = attempt.scope ?? attempt.metadata?.scope ?? [];
-            return checkWriteScope(intent, scope, 'assigned write scope');
-        }
-        const workspaceKey = await this.repositoryKey(workspace);
-        const active = [];
-        for (const summary of Object.values(state.executions)) {
-            if (summary.rootSessionId !== sessionId)
-                continue;
-            if (!(await this.matchesRepository(workspace, workspaceKey, summary)))
-                continue;
-            if (summary.state === 'stopped' ||
-                summary.state === 'stopping' ||
-                summary.state === 'completed' ||
-                summary.state === 'failed' ||
-                state.stopped[summary.executionId] !== undefined) {
-                continue;
-            }
-            active.push(summary);
-        }
-        if (active.length === 0) {
-            const pendingEntries = Object.values(state.pendingIntakes ?? {});
-            for (const pending of pendingEntries) {
-                if (pending.rootSessionId !== sessionId)
-                    continue;
-                if (!(await this.matchesRepository(workspace, workspaceKey, pending)))
-                    continue;
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: an unresolved owner decision is pending (${pending.message.slice(0, 200)}); resolve registration before writing`,
-                };
-            }
-            return {
-                kind: 'deny',
-                reason: 'managed execution guard: no accepted execution scope is registered for this session; resolve registration before writing',
-            };
-        }
-        const authorizations = active
-            .map((summary) => state.authorizations[summary.authorizationId])
-            .filter((entry) => entry !== undefined);
-        if (authorizations.length === 0) {
-            return {
-                kind: 'deny',
-                reason: 'managed execution guard: the active execution authorization is unavailable; the write was refused',
-            };
-        }
-        if (workerTools.has(exec.name)) {
-            const fullBan = authorizations.some((authorization) => authorization.childDelegation === 'forbidden');
-            const implementationBan = authorizations.some((authorization) => authorization.parallel === false);
-            if (fullBan) {
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: the owner forbids child agents; "${exec.name}" was refused`,
-                };
-            }
-            if (implementationBan) {
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: the owner forbids implementation delegation; "${exec.name}" was refused`,
-                };
-            }
-            return undefined;
-        }
-        if (opaqueTools.has(exec.name)) {
-            // shortcut: root shell command internals are not parsed; the accepted owner scope authorizes the session
-            return undefined;
-        }
-        const allowed = authorizations.flatMap((authorization) => Object.values(authorization.allowedPaths).flatMap((paths) => paths
-            .map((path) => path.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, ''))
-            .filter((path) => path !== '')));
-        return checkWriteScope(intent, allowed, 'authorized execution write scope');
     }
     async applyStopEffects(workspace, executionId) {
         for (const controller of this.activationControllers.get(executionId) ?? []) {
@@ -3017,18 +2779,6 @@ export class ContinuousExecutionManager {
         }
         const state = loaded.state;
         const workspaceKey = await this.repositoryKey(request.workspace);
-        for (const entry of Object.values(state.pendingIntakes ?? {})) {
-            if (entry.rootSessionId !== request.sessionId)
-                continue;
-            if (!(await this.matchesRepository(request.workspace, workspaceKey, entry)))
-                continue;
-            if (request.goalEpoch !== undefined &&
-                entry.goalEpoch !== undefined &&
-                entry.goalEpoch.split(':')[0] !== request.goalEpoch.split(':')[0]) {
-                continue;
-            }
-            return `managed completion refused: an unresolved owner decision is pending (${entry.message.slice(0, 200)})`;
-        }
         const summary = await this.summaryFor(state, request.workspace, request.sessionId, request.goalEpoch);
         const authorization = summary === undefined
             ? await this.authorizationFor(state, request.workspace, request.sessionId, request.goalEpoch)

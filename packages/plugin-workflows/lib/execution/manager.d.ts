@@ -195,18 +195,6 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;
-    /**
-     * Pre-write enforcement for an active managed execution: direct writes must
-     * land inside the accepted write scope; confirmed workers may run commands
-     * in their assigned worktree, while an unresolved intake withholds root writes.
-     */
-    executionWriteDecision(workspace: string, sessionId: string, exec: {
-        readonly name: string;
-        readonly arguments?: unknown;
-    }): Promise<{
-        readonly kind: 'deny';
-        readonly reason: string;
-    } | undefined>;
     private applyStopEffects;
     /** Stop every active managed execution owned by a root session. */
     stopSession(workspace: string, sessionId: string, reason?: string): Promise<void>;
