@@ -133,6 +133,12 @@ so this is a cold service read, not a cold-disk measurement.
 | Integration option (13 full plans) | 19,193.9 ms | 32,575.1 ms | 32,575.1 ms |
 | Baseline without integration option | 225.4 ms | 389.4 ms | 389.4 ms |
 
+An attempted re-measurement on 2026-12-17 at revision `15e5cb007` did not produce a controlled
+figure: the host stayed at 100% CPU with 9–20 concurrent `vitest` workers from other worktrees for
+over 25 minutes, so the throwaway worktree (all 15 active changes' plans fully checked and 15
+matching `scopeDigest` records) could not be timed without contention. The table above remains the
+last controlled cold-service measurement (revision `705c5624c`).
+
 ## Migration Plan
 
 Additive field with no migration. Rollback is a code revert; the engine and every client keep working
