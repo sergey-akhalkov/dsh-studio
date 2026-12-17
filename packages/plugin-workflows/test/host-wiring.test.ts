@@ -1132,9 +1132,9 @@ function fakeHost(
       for (const listener of agentListeners.get(name) ?? []) listener(...args)
     },
     async emit(name: string, ...args: unknown[]): Promise<unknown> {
-      // A pre-execute dispatch is a waterfall: each listener's `next` continues
-      // into the next listener, and the outermost decision wins.
-      if (name === 'tools/pre-execute') {
+      // A pre-execute or execute dispatch is a waterfall: each listener's `next`
+      // continues into the next listener, and the outermost decision wins.
+      if (name === 'tools/pre-execute' || name === 'tools/execute') {
         const [payload, finalNext] = args
         let next: () => unknown = finalNext as () => unknown
         for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
