@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { summarizeObservedUsage } from '../src/host/tokenomics-accounting.ts'
+import { canonicalFindingIdentity, selectNextEligible } from '../src/host/tokenomics-publication.ts'
 import {
+  currentExposureOf,
   dailySaving,
   evaluateBaseline,
   evaluateGuardrails,
@@ -112,6 +114,46 @@ describe('attainable baselines and daily saving', () => {
       byUnit: { tokens: 60, 'quota-units': 6 },
     })
     expect(mixed.saving).toBeUndefined()
+    // Overlapping records of the same execution or mechanism never add their saving twice.
+    expect(
+      dailySaving([
+        {
+          id: 'exec-1',
+          observedCost: 100,
+          baselineCost: 80,
+          unit: 'tokens',
+          overlappingMechanism: 'same',
+        },
+        {
+          id: 'exec-1',
+          observedCost: 100,
+          baselineCost: 80,
+          unit: 'tokens',
+          overlappingMechanism: 'same',
+        },
+      ]),
+    ).toMatchObject({ saving: 20, unit: 'tokens' })
+    expect(
+      dailySaving([
+        {
+          id: 'exec-1',
+          observedCost: 100,
+          baselineCost: 80,
+          unit: 'tokens',
+          overlappingMechanism: 'shared',
+        },
+        {
+          id: 'exec-2',
+          observedCost: 100,
+          baselineCost: 80,
+          unit: 'tokens',
+          overlappingMechanism: 'shared',
+        },
+      ]),
+    ).toMatchObject({ saving: 20 })
+    expect(
+      currentExposureOf({ currentOccurrences: 1, historicalOccurrences: 500, unit: 'tokens' }),
+    ).toBe(1)
     expect(mixed.unit).toBeUndefined()
     // Changing cache conditions invalidates a comparable candidate's baseline in qualification below.
     expect(
@@ -245,6 +287,16 @@ describe('evidence register and qualification policy', () => {
     )
     expect(bounds.estimatedSaving).toBe(400)
     expect(bounds.uncertainty).toBeCloseTo(0.25)
+    // Bounds contradicting the measured saving cannot verify an optimization.
+    const contradicting = tokenomicsCandidate({
+      id: 'negative-actual',
+      observedCost: 100,
+      baseline: { cost: 120, unit: 'tokens', source: 'controlled', samples: 3 },
+      supportedRange: { lower: 20, upper: 20 },
+    })
+    expect(qualifyCandidate(contradicting).level).not.toBe('verified')
+    expect(qualifyCandidate(contradicting).gates).toContain('nonpositive-observed-saving')
+    expect(selectFinding({ ranking: rankCandidates([contradicting]) }).outcome).toBe('quiet')
   })
 })
 
@@ -338,6 +390,76 @@ describe('deterministic ranking inside comparable populations', () => {
     const withEligible = selectFinding({ ranking: ranked, eligibleIds: ['next'] })
     expect(withEligible).toMatchObject({ outcome: 'optimization', rank: 2 })
     expect(withEligible.candidate?.id).toBe('next')
+    // A stale qualification object is recomputed from the current fields.
+    const qualified = qualifyCandidate(next)
+    expect(qualified.level).toBe('verified')
+    const degraded = { ...qualified, currentExposure: 0, coverage: 0.6, independentSamples: 1 }
+    const requalified = rankCandidates([degraded])
+    expect(requalified.order).toHaveLength(0)
+    expect(requalified.signals[0]?.level).toBe('signal')
+    expect(requalified.signals[0]?.gates).toContain('no-current-exposure')
+    expect(selectFinding({ ranking: requalified }).outcome).toBe('quiet')
+  })
+
+  it('never selects an optimization when the global winner is withheld or lies in another population', () => {
+    const resource = tokenomicsCandidate({
+      id: 'resource-opt',
+      supportedRange: { lower: 90, upper: 100 },
+    })
+    const estimated = tokenomicsCandidate({
+      id: 'estimated-opt',
+      mode: 'estimated',
+      currency: 'USD',
+      unit: 'USD',
+      baseline: { cost: 200, unit: 'USD', source: 'controlled', samples: 3 },
+      observedCost: 400,
+      supportedRange: { lower: 80, upper: 100 },
+    })
+    const withheld = rankCandidates([resource, estimated])
+    expect(withheld.withheldGlobalWinner).toBe(true)
+    expect(selectFinding({ ranking: withheld }).outcome).toBe('quiet')
+    const selectedGap = tokenomicsGap({ id: 'gap-after-withheld' })
+    expect(selectFinding({ ranking: withheld, gaps: [selectedGap] }).outcome).toBe(
+      'measurement-gap',
+    )
+    expect(selectNextEligible(withheld, [resource, estimated], [])).toBeUndefined()
+    const contextOnly = rankCandidates([resource, { ...estimated, material: false }])
+    expect(contextOnly.globalWinner?.id).toBe('resource-opt')
+    const selected = selectFinding({ ranking: contextOnly })
+    expect(selected.candidate?.id).toBe('resource-opt')
+    const eligible = selectNextEligible(
+      contextOnly,
+      [resource, { ...estimated, material: false }],
+      [
+        {
+          candidateId: 'resource-opt',
+          identity: canonicalFindingIdentity({
+            type: 'optimization',
+            component: resource.component,
+            mechanism: resource.mechanism,
+          }),
+          status: 'full',
+          action: 'none',
+          coverage: 'full',
+          reason: 'covered',
+          references: [],
+        },
+        {
+          candidateId: 'estimated-opt',
+          identity: canonicalFindingIdentity({
+            type: 'optimization',
+            component: estimated.component,
+            mechanism: estimated.mechanism,
+          }),
+          status: 'eligible',
+          action: 'create',
+          coverage: 'none',
+          reason: 'eligible context',
+          references: [],
+        },
+      ],
+    )
+    expect(eligible).toBeUndefined()
   })
 })
 
@@ -474,6 +596,55 @@ describe('quality, speed, verification, and autonomy guardrails', () => {
         guardrailInput({ hypotheses: [{ ...SYNTHETIC_HYPOTHESES[0], status: 'collecting' }] }),
       ).materialUnknown,
     ).toBe(true)
+    // A missing cut frequency is unknown even when failures are preserved, and vice versa.
+    const missingCuts = evaluateGuardrails(
+      guardrailInput({
+        completion: {
+          verifiedBefore: 0.5,
+          verifiedAfter: 0.5,
+          overallBefore: 0.6,
+          overallAfter: 0.6,
+          failedBefore: 0.1,
+          failedAfter: 0.1,
+        },
+      }),
+    )
+    expect(missingCuts.preserved).toBe(false)
+    expect(missingCuts.materialUnknown).toBe(true)
+    const missingFailures = evaluateGuardrails(
+      guardrailInput({
+        completion: {
+          verifiedBefore: 0.5,
+          verifiedAfter: 0.5,
+          overallBefore: 0.6,
+          overallAfter: 0.6,
+          cutBefore: 0.05,
+          cutAfter: 0.05,
+        },
+      }),
+    )
+    expect(missingFailures.preserved).toBe(false)
+    // A refuted hypothesis with a measured guardrail regression blocks preservation.
+    const measuredRegression = evaluateGuardrails(
+      guardrailInput({
+        hypotheses: [
+          {
+            metric: 'checkpoint-coverage',
+            status: 'refuted',
+            baseline: 1,
+            current: 0.3,
+            guardrail: {
+              metric: 'checkpoint-coverage',
+              regressed: false,
+              baseline: 1,
+              current: 0.3,
+            },
+          },
+        ],
+      }),
+    )
+    expect(measuredRegression.regressed).toBe(true)
+    expect(measuredRegression.preserved).toBe(false)
   })
 })
 
@@ -582,6 +753,10 @@ describe('finding selection and actionable measurement gaps', () => {
     expect(selectFinding({ ranking: rankCandidates([historicalOnly]), gaps: [] }).outcome).toBe(
       'quiet',
     )
+    expect(
+      selectFinding({ ranking: rankCandidates([]), gaps: [{ ...gap, currentExposure: 0 }] })
+        .outcome,
+    ).toBe('quiet')
     // Only the current qualifying gap enters selection, with unresolved ownership named.
     const selected = selectFinding({ ranking: rankCandidates([]), gaps: [gap] })
     expect(selected.outcome).toBe('measurement-gap')
@@ -603,6 +778,7 @@ describe('private follow-up verification', () => {
     unit: 'tokens',
     mode: 'resource' as const,
     acceptance: ['compare at least 3 independent observations'],
+    guardrails: preservedGuardrails(),
   }
   const observation = {
     comparable: true,
@@ -610,6 +786,7 @@ describe('private follow-up verification', () => {
     samples: 3,
     unit: 'tokens',
     mode: 'resource' as const,
+    guardrails: preservedGuardrails(),
   }
 
   it('distinguishes improvement, missed target, regression, and insufficient follow-up without closing or approval', () => {
@@ -661,6 +838,22 @@ describe('private follow-up verification', () => {
     // Lower token volume without a cost measurement is not success.
     expect(followUp(target, { ...observation, observedCost: undefined })).toMatchObject({
       status: 'pending',
+    })
+    expect(followUp(target, { ...observation, guardrails: undefined })).toMatchObject({
+      status: 'pending',
+      stopRecurrence: false,
+    })
+    expect(
+      followUp(target, {
+        ...observation,
+        guardrails: preservedGuardrails().map((entry) =>
+          entry.name === 'verification' ? { ...entry, status: 'unknown' as const } : entry,
+        ),
+      }),
+    ).toMatchObject({ status: 'pending', stopRecurrence: false })
+    expect(followUp(target, { ...observation, samples: 1 })).toMatchObject({
+      status: 'pending',
+      stopRecurrence: false,
     })
   })
 })
