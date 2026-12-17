@@ -228,6 +228,76 @@ describe('managed merge host services', () => {
     }
   })
 
+  it('refuses a managed merge when its initial classification changes before execution', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await mkdir(join(workspace, 'openspec', 'changes', 'other'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Auth task\n',
+      'utf8',
+    )
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'other', 'tasks.md'),
+      '- [ ] 1.1 Other task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    execFileSync('git', ['branch', 'lane/auth'], { cwd: workspace })
+    execFileSync('git', ['branch', 'change/other'], { cwd: workspace })
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      for (const command of ['git merge lane/auth', 'git merge refs/heads/lane/auth']) {
+        execFileSync('git', ['checkout', 'main'], { cwd: workspace, stdio: 'ignore' })
+        const callId = `call-classification-${command}`
+        const pre = await host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId,
+            name: 'pwsh',
+            arguments: { command },
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        expect(pre, command).toEqual({ kind: 'continue' })
+        execFileSync('git', ['checkout', 'change/other'], { cwd: workspace, stdio: 'ignore' })
+        let ordinary = false
+        const result = await host.emit(
+          'tools/execute',
+          {
+            agent: host.agent,
+            callId,
+            name: 'pwsh',
+            arguments: { command },
+            signal: new AbortController().signal,
+          },
+          async () => {
+            ordinary = true
+            return { isError: false }
+          },
+        )
+        expect(ordinary, command).toBe(false)
+        expect(result, command).toMatchObject({ isError: true })
+        expect(JSON.stringify(result), command).toContain('classification changed')
+      }
+    } finally {
+      gate.authorize = original
+    }
+  })
+
   it('refuses direct resume of an integration review that is not ready or covers another conflict', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -364,6 +434,191 @@ describe('managed merge host services', () => {
     expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
       'interrupted',
     )
+  })
+
+  it('refuses direct resume of a failed integration step while the change is not ready', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [ ] 1.1 Pending task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const created = runs.createRun({
+      definition: 'integration-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', explicitReview: true },
+      steps: ['review'],
+      now: 1_000,
+    })
+    let failed = runs.settleStep(created, 'review', 'failed', {
+      at: 1_100,
+      reason: 'earlier integration failure',
+    })
+    failed = runs.setRunStatus(failed, 'interrupted', 1_200, 'the host process ended')
+    await runs.writeRun(workspace, failed, auth)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (
+        args: Record<string, unknown>,
+        context: { agent: unknown; signal?: AbortSignal },
+      ) => Promise<{ text?: string }>
+    }
+    await expect(
+      tool.execute(
+        { action: 'resume', runId: created.id },
+        { agent: host.agent, signal: new AbortController().signal },
+      ),
+    ).rejects.toThrow(/not ready/u)
+    expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
+      'interrupted',
+    )
+  })
+
+  it('merges a reviewed change whose catalog exists only in its source worktree', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const baseDir = await tempWorkspace()
+    const workspace = join(baseDir, 'target')
+    const source = join(baseDir, 'source')
+    await mkdir(workspace, { recursive: true })
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(workspace, 'init', '-b', 'main')
+    git(workspace, 'config', 'user.email', 'test@example.com')
+    git(workspace, 'config', 'user.name', 'Test')
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(workspace, 'README.md'), 'target\n', 'utf8')
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-m', 'init')
+    const initial = git(workspace, 'rev-parse', 'HEAD')
+    git(workspace, 'worktree', 'add', '-b', 'lane/auth', source, 'main')
+    const taskText = 'Add the new change'
+    const taskId = createHash('sha256').update(taskText).digest('hex').slice(0, 16)
+    await mkdir(join(source, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    await mkdir(join(source, 'src'), { recursive: true })
+    await writeFile(
+      join(source, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [x] 1.1 ${taskText}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(source, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    await writeFile(join(source, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-m', 'reviewed change')
+    const reviewedHead = git(source, 'rev-parse', 'HEAD')
+    const { currentSpecDigest, scopedCurrentWorktreeDigest } = await import(
+      '../src/host/evidence.ts'
+    )
+    const { defaultGit } = await import('../src/host/git.ts')
+    const specDigest = await currentSpecDigest(source, 'auth')
+    if (specDigest === undefined) throw new Error('missing spec digest')
+    const scopeDigest = await scopedCurrentWorktreeDigest(source, 'auth', specDigest, defaultGit)
+    if (scopeDigest === undefined) throw new Error('missing scope digest')
+    const specDir = join(source, '.dsh', 'workflows', 'records', 'spec-review', 'auth')
+    const integrationDir = join(
+      source,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+    )
+    await mkdir(specDir, { recursive: true })
+    await mkdir(integrationDir, { recursive: true })
+    await writeFile(
+      join(specDir, 'spec.json'),
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    await writeFile(
+      join(integrationDir, 'integration.json'),
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest: scopeDigest,
+        scopeDigest,
+        reviewedHead,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const command = 'git merge lane/auth'
+    const pre = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-new-change-merge',
+        name: 'pwsh',
+        arguments: { command },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    expect(pre).toEqual({ kind: 'continue' })
+    let ordinary = false
+    const result = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-new-change-merge',
+        name: 'pwsh',
+        arguments: { command },
+        signal: new AbortController().signal,
+      },
+      async () => {
+        ordinary = true
+        return { isError: false }
+      },
+    )
+    expect(ordinary).toBe(false)
+    expect(result).toMatchObject({ isError: false })
+    expect(JSON.stringify(result)).toContain('managed merge')
+    const merged = git(workspace, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ')
+    expect(merged).toContain(initial)
+    expect(merged).toContain(reviewedHead)
   })
 })
 

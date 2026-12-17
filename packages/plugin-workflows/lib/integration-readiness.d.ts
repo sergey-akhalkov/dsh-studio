@@ -47,6 +47,18 @@ export declare function integrationLiveFallbackRefusal(input: {
     readonly signal?: AbortSignal;
 }): Promise<string | undefined>;
 /**
+ * The readiness prerequisites an archived candidate still owes at its reviewed
+ * active commit: the committed checked plan, its portable task approvals, and a
+ * whole-spec PASS for the same committed change artifacts.
+ */
+export declare function archivedChangeReadiness(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly reviewedHead: string;
+    readonly runGit: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<IntegrationReadiness>;
+/**
  * Whether a recorded conflict has a completed resolution on the branch: the
  * branch contains both the attempted head and the attempted base, the index has
  * no unmerged entries, and the head moved past the attempt.

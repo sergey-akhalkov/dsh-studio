@@ -544,59 +544,137 @@ function sameRef(source: string, wanted: string | undefined): boolean {
   return source === wanted || source === `refs/heads/${wanted}` || source === `heads/${wanted}`
 }
 
-/**
- * Recognize one bounded `git merge` command for a managed change integration.
- * The result distinguishes the lane assembly into the change branch, the base
- * update of that branch, and the final change-to-target merge. A merge-shaped
- * command whose source or options cannot be classified safely is `merge-unsafe`
- * so the caller can refuse it before execution; anything that is not a merge of
- * one known ref is left untouched.
- */
-export function parseMergeCommand(
+const GIT_GLOBAL_VALUE_OPTIONS = new Set([
+  '-c',
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+  '--attr-source',
+  '--super-prefix',
+])
+
+const GIT_WORKSPACE_OPTIONS = new Set([
+  '-c',
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+  '--attr-source',
+  '--super-prefix',
+])
+
+const GIT_GLOBAL_FLAGS = new Set([
+  '-p',
+  '--paginate',
+  '-P',
+  '--no-pager',
+  '--bare',
+  '--no-replace-objects',
+  '--literal-pathspecs',
+  '--glob-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
+  '--no-optional-locks',
+  '--no-lazy-fetch',
+  '--no-advice',
+  '--version',
+  '-v',
+  '--help',
+  '-h',
+  '--html-path',
+  '--man-path',
+  '--info-path',
+  '--exec-path',
+])
+
+/** Find the Git subcommand after its global options, and whether a workspace option appeared. */
+function gitSubcommandOf(
+  tokens: readonly string[],
+): { readonly index: number; readonly workspaceOption: boolean } | undefined {
+  let index = 1
+  let workspaceOption = false
+  while (index < tokens.length) {
+    const token = tokens[index] ?? ''
+    if (!token.startsWith('-')) return { index, workspaceOption }
+    if (token === '--') return { index: index + 1, workspaceOption }
+    const equals = token.startsWith('--') ? token.indexOf('=') : -1
+    const name = equals > 0 ? token.slice(0, equals) : token
+    if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
+      if (GIT_WORKSPACE_OPTIONS.has(name)) workspaceOption = true
+      if (equals < 0) index += 1
+      index += 1
+      continue
+    }
+    if (GIT_GLOBAL_FLAGS.has(name) || token.startsWith('-')) {
+      if (name === '--exec-path' && equals < 0) {
+        const value = tokens[index + 1]
+        if (value !== undefined && !value.startsWith('-')) index += 1
+      }
+      index += 1
+      continue
+    }
+    break
+  }
+  return undefined
+}
+
+/** Split shell command boundaries outside quotes, keeping quote-aware token data. */
+function splitShellCommands(
   command: string,
-  context: MergeCommandContext = {},
-): MergeCommandIntent | undefined {
-  const trimmed = command.trim()
-  if (trimmed === '') return undefined
-  // A compound command or a substitution can hide a second mutation; a merge
-  // behind one is never a managed merge.
-  if (isCompound(trimmed)) {
-    const tokens = tokenize(trimmed)
-    const git = (tokens?.[0] ?? '').toLowerCase().replace(/\.exe$/u, '') === 'git'
-    const hidesMerge =
-      git &&
-      ((tokens?.[1] ?? '').toLowerCase() === 'merge' ||
-        ['-c', '--git-dir', '--work-tree', '-C'].includes((tokens?.[1] ?? '').toLowerCase()))
-    return hidesMerge
-      ? { kind: 'merge-unsafe', detail: 'the command is compound or carries a shell control' }
-      : undefined
+): { readonly segments: string[]; readonly compound: boolean } | undefined {
+  const segments: string[] = []
+  let current = ''
+  let quote: string | undefined
+  let compound = false
+  for (const char of command) {
+    if (quote !== undefined) {
+      current += char
+      if (char === quote) quote = undefined
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      current += char
+      continue
+    }
+    if (char === ';' || char === '&' || char === '|' || char === '\n' || char === '\r') {
+      compound = true
+      if (current.trim() !== '') segments.push(current)
+      current = ''
+      continue
+    }
+    current += char
   }
-  const tokens = tokenize(trimmed)
-  if (tokens === undefined) return undefined
+  if (quote !== undefined) return undefined
+  if (current.trim() !== '') segments.push(current)
+  return { segments, compound }
+}
+
+/** Whether one shell segment invokes `git merge` (including after global options). */
+function isGitMergeSegment(segment: string): boolean {
+  const tokens = tokenize(segment.trim())
+  if (tokens === undefined) return false
   const name = (tokens[0] ?? '').toLowerCase().replace(/\.exe$/u, '')
-  if (name !== 'git') return undefined
-  if (tokens[1] !== 'merge') {
-    // `git -C <path> merge …` names a managed merge behind a Git directory
-    // option; it cannot be verified against this workspace.
-    const global = tokens[1]?.toLowerCase()
-    const hidesMerge =
-      global !== undefined &&
-      (global === '-c' || global === '--git-dir' || global === '--work-tree' || global === '-C') &&
-      tokens.slice(2).some((token) => token.toLowerCase() === 'merge')
-    return hidesMerge
-      ? {
-          kind: 'merge-unsafe',
-          detail: 'a merge behind a Git directory or work-tree option cannot be verified',
-        }
-      : undefined
-  }
+  if (name !== 'git') return false
+  const subcommand = gitSubcommandOf(tokens)
+  return subcommand !== undefined && (tokens[subcommand.index] ?? '').toLowerCase() === 'merge'
+}
+
+function parseMergeArguments(
+  tokens: readonly string[],
+  start: number,
+  context: MergeCommandContext,
+): MergeCommandIntent {
   let source: string | undefined
   let noFf = false
   let control: 'abort' | 'continue' | undefined
-  for (let index = 2; index < tokens.length; index += 1) {
+  for (let index = start; index < tokens.length; index += 1) {
     const token = tokens[index] ?? ''
     if (token === '--abort' || token === '--continue') {
-      if (tokens.length !== 3) {
+      if (tokens.length !== start + 1) {
         return { kind: 'merge-unsafe', detail: `"${token}" must stand alone` }
       }
       control = token === '--abort' ? 'abort' : 'continue'
@@ -660,4 +738,44 @@ export function parseMergeCommand(
     kind: 'merge-unsafe',
     detail: `the merge source "${source}" is neither the change branch, the base, nor a lane branch`,
   }
+}
+
+/**
+ * Recognize one bounded `git merge` command for a managed change integration.
+ * The result distinguishes the lane assembly into the change branch, the base
+ * update of that branch, and the final change-to-target merge. A merge-shaped
+ * command whose source or options cannot be classified safely is `merge-unsafe`
+ * so the caller can refuse it before execution; anything that is not a merge of
+ * one known ref is left untouched.
+ */
+export function parseMergeCommand(
+  command: string,
+  context: MergeCommandContext = {},
+): MergeCommandIntent | undefined {
+  const trimmed = command.trim()
+  if (trimmed === '') return undefined
+  const split = splitShellCommands(trimmed)
+  if (split === undefined) return undefined
+  // A compound command can hide a second mutation; any git merge in one is
+  // refused before a shell can execute it.
+  if (split.compound) {
+    return split.segments.some(isGitMergeSegment)
+      ? { kind: 'merge-unsafe', detail: 'the command is compound or carries a shell control' }
+      : undefined
+  }
+  const tokens = tokenize(trimmed)
+  if (tokens === undefined) return undefined
+  const name = (tokens[0] ?? '').toLowerCase().replace(/\.exe$/u, '')
+  if (name !== 'git') return undefined
+  const subcommand = gitSubcommandOf(tokens)
+  if (subcommand === undefined || (tokens[subcommand.index] ?? '').toLowerCase() !== 'merge') {
+    return undefined
+  }
+  if (subcommand.workspaceOption) {
+    return {
+      kind: 'merge-unsafe',
+      detail: 'a merge behind a Git directory or work-tree option cannot be verified',
+    }
+  }
+  return parseMergeArguments(tokens, subcommand.index + 1, context)
 }

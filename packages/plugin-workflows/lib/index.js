@@ -42,7 +42,7 @@ import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js
 import { registerActiveRunsContext } from './prompt.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
-import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumeRun } from './resume.js';
+import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
@@ -6001,6 +6001,24 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
+    const managedMergeDecisionKey = (decision) => {
+        switch (decision.kind) {
+            case 'ignore':
+                return 'ignore';
+            case 'deny':
+                return `deny:${decision.reason}`;
+            case 'lane-assembly':
+                return 'lane-assembly';
+            case 'base-update':
+                return `base-update:${decision.change}\u0000${decision.branch}\u0000${decision.base}`;
+            case 'change-merge':
+                return `change-merge:${decision.change}\u0000${decision.branch}\u0000${decision.base}\u0000${decision.changeWorkspace}`;
+        }
+    };
+    const managedMergeDecisions = new Map();
+    const managedMergeCallKey = (workspace, callId) => callId === undefined || String(callId) === ''
+        ? undefined
+        : `${workspace}\u0000${String(callId)}`;
     const managedChangeNames = async (workspace) => {
         const names = new Set();
         const active = await readdir(join(workspace, 'openspec', 'changes'), {
@@ -6023,32 +6041,45 @@ export function apply(ctx, config = {}, observers) {
         return [...names];
     };
     const changeFromBranch = (branch, changes) => {
+        const name = branchChangeName(branch);
+        return name !== undefined && changes.includes(name) ? name : undefined;
+    };
+    const branchChangeName = (branch) => {
         const bare = branch.replace(/^refs\/heads\//u, '');
         for (const prefix of ['automation/impl/', 'automation/change/', 'change/', 'chg/', 'lane/']) {
             if (bare.startsWith(prefix)) {
                 const name = bare.slice(prefix.length);
-                if (changes.includes(name))
+                if (CHANGE_NAME.test(name))
                     return name;
             }
         }
-        return changes.includes(bare) ? bare : undefined;
+        return CHANGE_NAME.test(bare) ? bare : undefined;
     };
-    const worktreeForBranch = async (workspace, branch) => {
+    const worktreeEntries = async (workspace) => {
         try {
             const raw = (await defaultGit(['worktree', 'list', '--porcelain'], workspace)).toString('utf8');
-            const wanted = branch.replace(/^refs\/heads\//u, '');
+            const entries = [];
             for (const block of raw.split(/\r?\n\r?\n/u)) {
                 const lines = block.split(/\r?\n/u);
                 const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length);
                 const ref = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length);
-                if (path !== undefined && ref === `refs/heads/${wanted}`)
-                    return path.trim();
+                if (path !== undefined && ref !== undefined) {
+                    entries.push({
+                        path: path.trim(),
+                        branch: ref.replace(/^refs\/heads\//u, '').trim(),
+                    });
+                }
             }
+            return entries;
         }
         catch {
             // No worktree mapping: authorization falls back to the session workspace.
+            return [];
         }
-        return undefined;
+    };
+    const worktreeForBranch = async (workspace, branch) => {
+        const wanted = branch.replace(/^refs\/heads\//u, '');
+        return (await worktreeEntries(workspace)).find((entry) => entry.branch === wanted)?.path;
     };
     const managedMergeDecision = async (workspace, command) => {
         let current;
@@ -6099,7 +6130,17 @@ export function apply(ctx, config = {}, observers) {
                 return { kind: 'base-update', change, branch: current, base: baseline.source };
             }
         }
-        for (const change of changes) {
+        const candidateChanges = new Set(changes);
+        for (const entry of await worktreeEntries(workspace)) {
+            if (entry.path === workspace)
+                continue;
+            const named = branchChangeName(entry.branch);
+            if (named === undefined || named === 'main' || named === 'master')
+                continue;
+            if ((await managedChangeNames(entry.path)).includes(named))
+                candidateChanges.add(named);
+        }
+        for (const change of candidateChanges) {
             for (const candidate of [
                 `automation/impl/${change}`,
                 `chg/${change}`,
@@ -6110,8 +6151,20 @@ export function apply(ctx, config = {}, observers) {
                 const parsed = parseMergeCommand(command, { branch: candidate, base: 'main' });
                 if (parsed?.kind !== 'managed-merge' || parsed.merge !== 'change-merge')
                     continue;
-                const base = current !== undefined && current !== candidate && current !== 'main' ? current : 'main';
-                const changeWorkspace = (await worktreeForBranch(workspace, parsed.source)) ?? workspace;
+                const sourceCommit = await resolveCommit(workspace, parsed.source, defaultGit);
+                if (sourceCommit === undefined)
+                    continue;
+                const sourceWorktree = await worktreeForBranch(workspace, parsed.source);
+                let changeWorkspace = workspace;
+                if (sourceWorktree !== undefined) {
+                    if (!(await managedChangeNames(sourceWorktree)).includes(change))
+                        continue;
+                    changeWorkspace = sourceWorktree;
+                }
+                else if (!changes.includes(change)) {
+                    continue;
+                }
+                const base = current !== undefined && current !== change && current !== 'main' ? current : 'main';
                 if (current === undefined || current === parsed.source) {
                     return {
                         kind: 'deny',
@@ -7755,28 +7808,25 @@ export function apply(ctx, config = {}, observers) {
                 if (!reviewAutostartAllows(explicitReview, config.reviewAutostart))
                     return undefined;
                 if (spec.scope !== 'task' && spec.phase === 'integration') {
-                    // A run bound to a conflict resolution must still match the current
-                    // conflict and readiness before any reviewer is admitted. A fresh
-                    // non-conflict round keeps its ordinary start/admission path.
+                    // Every integration attempt, with or without a conflict, must pass
+                    // the shared current readiness before any reviewer is admitted.
+                    const readiness = await integrationReadinessOf(workspace, change);
+                    if (!readiness.ready) {
+                        forgetResumedUnit();
+                        return settleStep(reviewRun, step.id, 'failed', {
+                            at: journal.time(),
+                            reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+                        });
+                    }
                     const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined);
                     const recordedConflict = reviewConflictOfRun(reviewRun);
-                    if (recordedConflict !== undefined || currentConflict !== undefined) {
-                        const readiness = await integrationReadinessOf(workspace, change);
-                        if (!readiness.ready) {
-                            forgetResumedUnit();
-                            return settleStep(reviewRun, step.id, 'failed', {
-                                at: journal.time(),
-                                reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
-                            });
-                        }
-                        if (recordedConflict?.baseHead !== currentConflict?.baseHead ||
-                            recordedConflict?.branchHead !== currentConflict?.branchHead) {
-                            forgetResumedUnit();
-                            return settleStep(reviewRun, step.id, 'failed', {
-                                at: journal.time(),
-                                reason: `integration review run ${reviewRun.id} covers another conflict resolution; start a fresh integration review`,
-                            });
-                        }
+                    if (recordedConflict?.baseHead !== currentConflict?.baseHead ||
+                        recordedConflict?.branchHead !== currentConflict?.branchHead) {
+                        forgetResumedUnit();
+                        return settleStep(reviewRun, step.id, 'failed', {
+                            at: journal.time(),
+                            reason: `integration review run ${reviewRun.id} covers another conflict resolution; start a fresh integration review`,
+                        });
                     }
                 }
                 if (!resolved.ok) {
@@ -9535,7 +9585,7 @@ export function apply(ctx, config = {}, observers) {
         await loadDefinitions(workspace);
         const definitions = definitionsByWorkspace.get(workspace) ?? [];
         const definition = definitions.find((entry) => entry.id === prior.definition.id);
-        const stepId = pendingStep(prior);
+        const stepId = resumableStep(prior);
         if (definition === undefined || stepId === undefined)
             return undefined;
         const step = definition.steps.find((entry) => entry.id === stepId);
@@ -9981,9 +10031,17 @@ export function apply(ctx, config = {}, observers) {
                                     },
                                     resumeRun: async (runId) => {
                                         const entryGeneration = sessionGenerationAtEntry;
+                                        let refusal;
                                         const committed = await withRunLock(workspace, runId, async () => {
                                             try {
                                                 const prior = await readAuthenticatedRun(workspace, runId, auth);
+                                                if (prior !== undefined) {
+                                                    const denied = await integrationResumeRefusal(workspace, prior);
+                                                    if (denied !== undefined) {
+                                                        refusal = denied;
+                                                        return undefined;
+                                                    }
+                                                }
                                                 const result = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
                                                 return await commitResume(workspace, result, prior, sessionId, auth, entryGeneration);
                                             }
@@ -9992,7 +10050,7 @@ export function apply(ctx, config = {}, observers) {
                                             }
                                         });
                                         if (committed === undefined) {
-                                            throw new Error('the run could not be resumed; retry');
+                                            throw new Error(refusal ?? 'the run could not be resumed; retry');
                                         }
                                         return { stepId: committed.stepId };
                                     },
@@ -10163,6 +10221,7 @@ export function apply(ctx, config = {}, observers) {
                     trace?.end(sharedHold);
                 await releaseAdmission();
             }
+            let pendingManagedMerge;
             if (command !== undefined) {
                 const declaredWorkdir = shellWorkdirOf(exec);
                 const resolvedWorkdir = declaredWorkdir === undefined
@@ -10271,6 +10330,7 @@ export function apply(ctx, config = {}, observers) {
                             return { kind: 'deny', reason: authorized.reason };
                     }
                 }
+                pendingManagedMerge = managedMerge;
             }
             // The goal must not complete while an involved change's checked task
             // has no portable PASS; another session's change never decides this goal.
@@ -10327,6 +10387,14 @@ export function apply(ctx, config = {}, observers) {
             });
             if (writeDecision?.kind === 'deny')
                 return { kind: 'deny', reason: writeDecision.reason };
+            if (pendingManagedMerge !== undefined) {
+                const callKey = managedMergeCallKey(workspace, exec.callId);
+                if (callKey !== undefined) {
+                    managedMergeDecisions.set(callKey, {
+                        key: managedMergeDecisionKey(pendingManagedMerge),
+                    });
+                }
+            }
             return await next();
         }
         catch (error) {
@@ -10361,6 +10429,16 @@ export function apply(ctx, config = {}, observers) {
                     !relWorkdir.startsWith('../') &&
                     !relWorkdir.startsWith('..\\'));
             const managed = await managedMergeDecision(workspace, command);
+            const callKey = managedMergeCallKey(workspace, exec.callId);
+            if (callKey !== undefined) {
+                const initial = managedMergeDecisions.get(callKey);
+                if (initial !== undefined) {
+                    managedMergeDecisions.delete(callKey);
+                    if (initial.key !== managedMergeDecisionKey(managed)) {
+                        return managedMergeFailure('the managed change merge classification changed before execution; no merge was executed');
+                    }
+                }
+            }
             if (managed.kind === 'deny')
                 return managedMergeFailure(managed.reason);
             if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {

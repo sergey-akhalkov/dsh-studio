@@ -10,7 +10,8 @@ env?: Record<string, string>,
 /** Bytes written to the child's stdin and closed; used for `--stdin` path lists. */
 stdin?: string | Buffer) => Promise<Buffer>;
 export declare class GitError extends Error {
-    constructor(message: string);
+    readonly exitCode?: number | null | undefined;
+    constructor(message: string, exitCode?: number | null | undefined);
 }
 /** The production runner: spawn git with the fixed argument list. */
 export declare function defaultGit(args: readonly string[], cwd: string, signal?: AbortSignal, env?: Record<string, string>, stdin?: string | Buffer): Promise<Buffer>;
@@ -58,6 +59,16 @@ export declare function unmergedPaths(cwd: string, runGit: GitRunner, signal?: A
  * rather than reading a partial result.
  */
 export declare function automaticMergeTree(cwd: string, left: string, right: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/** The automatic merge result: a tree, a confirmed conflict, or unavailability. */
+export type AutomaticMergeOutcome = {
+    readonly kind: 'tree';
+    readonly tree: string;
+} | {
+    readonly kind: 'conflict';
+} | {
+    readonly kind: 'unavailable';
+};
+export declare function automaticMergeOutcome(cwd: string, left: string, right: string, runGit: GitRunner, signal?: AbortSignal): Promise<AutomaticMergeOutcome>;
 /** One changed path between two commits: its status letter and path. */
 export interface CommitChange {
     readonly status: string;

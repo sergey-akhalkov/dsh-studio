@@ -106,6 +106,21 @@ export interface ResumeResult {
   readonly stepId: string
 }
 
+/** The failed step is reopened by resume: the pending step a resume would retry. */
+function reopenedForResume(run: WorkflowRun): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) =>
+      step.state === 'failed' ? { id: step.id, state: 'open' as const, attempts: 0 } : step,
+    ),
+  }
+}
+
+/** The step resume would retry, including a failed step reopened for the retry. */
+export function resumableStep(run: WorkflowRun): string | undefined {
+  return pendingStep(reopenedForResume(run))
+}
+
 /**
  * Resume one interrupted, blocked, or failed run at its pending step. A
  * completed, cancelled, or running run is refused.
@@ -134,12 +149,7 @@ export async function resumeRun(
   }
   // A failed step is reopened without its old failure evidence so the pending
   // step names the work the resume retries.
-  const reopened: WorkflowRun = {
-    ...run,
-    steps: run.steps.map((step) =>
-      step.state === 'failed' ? { id: step.id, state: 'open' as const, attempts: 0 } : step,
-    ),
-  }
+  const reopened = reopenedForResume(run)
   const stepId = pendingStep(reopened)
   if (stepId === undefined) {
     throw new Error(`run "${runId}" has no pending step; cancel it instead of resuming`)

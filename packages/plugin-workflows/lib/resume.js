@@ -64,6 +64,17 @@ export function pendingStep(run) {
     }
     return run.steps.find((step) => step.state === 'open' || step.state === 'blocked')?.id;
 }
+/** The failed step is reopened by resume: the pending step a resume would retry. */
+function reopenedForResume(run) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => step.state === 'failed' ? { id: step.id, state: 'open', attempts: 0 } : step),
+    };
+}
+/** The step resume would retry, including a failed step reopened for the retry. */
+export function resumableStep(run) {
+    return pendingStep(reopenedForResume(run));
+}
 /**
  * Resume one interrupted, blocked, or failed run at its pending step. A
  * completed, cancelled, or running run is refused.
@@ -81,10 +92,7 @@ export async function resumeRun(workspace, runId, auth, now = Date.now(), sessio
     }
     // A failed step is reopened without its old failure evidence so the pending
     // step names the work the resume retries.
-    const reopened = {
-        ...run,
-        steps: run.steps.map((step) => step.state === 'failed' ? { id: step.id, state: 'open', attempts: 0 } : step),
-    };
+    const reopened = reopenedForResume(run);
     const stepId = pendingStep(reopened);
     if (stepId === undefined) {
         throw new Error(`run "${runId}" has no pending step; cancel it instead of resuming`);

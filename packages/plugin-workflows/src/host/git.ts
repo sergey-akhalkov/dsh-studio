@@ -21,7 +21,10 @@ export type GitRunner = (
 ) => Promise<Buffer>
 
 export class GitError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly exitCode?: number | null,
+  ) {
     super(message)
     this.name = 'GitError'
   }
@@ -81,6 +84,7 @@ export function defaultGit(
       failed(
         new GitError(
           `git ${args[0] ?? 'command'} failed (exit ${code ?? 'unknown'})${detail ? `: ${detail}` : ''}`,
+          code,
         ),
       )
     })
@@ -386,16 +390,37 @@ export async function automaticMergeTree(
   runGit: GitRunner,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  if (!COMMIT_ID.test(left) || !COMMIT_ID.test(right)) return undefined
+  const outcome = await automaticMergeOutcome(cwd, left, right, runGit, signal)
+  return outcome.kind === 'tree' ? outcome.tree : undefined
+}
+
+/** The automatic merge result: a tree, a confirmed conflict, or unavailability. */
+export type AutomaticMergeOutcome =
+  | { readonly kind: 'tree'; readonly tree: string }
+  | { readonly kind: 'conflict' }
+  | { readonly kind: 'unavailable' }
+
+export async function automaticMergeOutcome(
+  cwd: string,
+  left: string,
+  right: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<AutomaticMergeOutcome> {
+  if (!COMMIT_ID.test(left) || !COMMIT_ID.test(right)) return { kind: 'unavailable' }
   try {
     const raw = (await runGit(['merge-tree', '--write-tree', left, right], cwd, signal))
       .toString('utf8')
       .trim()
     const tree = raw.split(/\s+/u)[0] ?? ''
-    return COMMIT_ID.test(tree) ? tree : undefined
-  } catch {
-    // A conflict exits non-zero; so does a pair Git cannot merge at all.
-    return undefined
+    return COMMIT_ID.test(tree) ? { kind: 'tree', tree } : { kind: 'unavailable' }
+  } catch (error) {
+    rethrowIfAborted(error, signal)
+    // `merge-tree --write-tree` exits 1 only for a conflict; any other exit
+    // means the comparison itself could not be computed.
+    return error instanceof GitError && error.exitCode === 1
+      ? { kind: 'conflict' }
+      : { kind: 'unavailable' }
   }
 }
 

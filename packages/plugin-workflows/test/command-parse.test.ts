@@ -649,4 +649,24 @@ describe('managed merge command parser', () => {
       expect(parseMergeCommand(command, context), command).toBeUndefined()
     }
   })
+
+  it('classifies compound and global-option merges without reading literal messages', () => {
+    expect(parseMergeCommand('git status && git merge chg/auth', context)).toMatchObject({
+      kind: 'merge-unsafe',
+    })
+    expect(parseMergeCommand('git --no-pager merge chg/auth', context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'change-merge',
+      source: 'chg/auth',
+    })
+    expect(parseMergeCommand('git --no-pager merge main', context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'base-update',
+      source: 'main',
+    })
+    expect(parseMergeCommand('git -C . commit -m "merge"', context)).toBeUndefined()
+    expect(
+      parseMergeCommand('git commit -m "status && git merge chg/auth"', context),
+    ).toBeUndefined()
+  })
 })
