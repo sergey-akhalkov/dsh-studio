@@ -1836,8 +1836,13 @@ export function decide(input: {
     }
   }
 
-  // 5. Pending verification requests verification, never a model round.
-  if (record.verification !== undefined && record.verification.result === undefined) {
+  // 5. Pending verification (including unavailable/malformed retries) never starts a model round.
+  const verificationNeedsRetry =
+    record.verification !== undefined &&
+    (record.verification.result === undefined ||
+      record.verification.result.unavailable === true ||
+      record.verification.result.malformed === true)
+  if (verificationNeedsRetry && record.verification !== undefined) {
     if (
       record.state === 'WAITING_USER' ||
       record.state === 'PAUSED' ||
@@ -1850,10 +1855,23 @@ export function decide(input: {
         reason: `verification suppressed in ${record.state}`,
       }
     }
+    if (record.state === 'RETRY_WAIT' && (record.nextDueAt ?? now) > now) {
+      return {
+        record,
+        changed,
+        startAttempt: false,
+        scheduleAt: record.nextDueAt,
+        reason: 'verification retry wait not due',
+      }
+    }
     const next = withDefined(record, {
       state: 'READY',
       nextDueAt: now,
       attempt: undefined,
+      verification:
+        record.verification.result === undefined
+          ? record.verification
+          : { ...record.verification, result: undefined },
       nextAction:
         'Verify the completion proposal against the accepted criteria for the current revision.',
     })
@@ -2186,26 +2204,23 @@ export function projectStatus(record: ExecutionRecord | undefined): GoalStatusPr
 export function validatePersistedRecord(value: unknown): value is ExecutionRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
-  if (record['v'] !== 1) return false
-  if (typeof record['sessionId'] !== 'string' || typeof record['goalId'] !== 'string') return false
+  if (record.v !== 1) return false
+  if (typeof record.sessionId !== 'string' || typeof record.goalId !== 'string') return false
   if (
-    typeof record['revision'] !== 'number' ||
-    !Number.isSafeInteger(record['revision']) ||
-    record['revision'] < 1
+    typeof record.revision !== 'number' ||
+    !Number.isSafeInteger(record.revision) ||
+    record.revision < 1
   )
     return false
-  if (typeof record['objective'] !== 'string' || !Array.isArray(record['criteria'])) return false
-  if (!Array.isArray(record['corrections']) || !Array.isArray(record['progress'])) return false
+  if (typeof record.objective !== 'string' || !Array.isArray(record.criteria)) return false
+  if (!Array.isArray(record.corrections) || !Array.isArray(record.progress)) return false
   if (
-    typeof record['state'] !== 'string' ||
-    !(EXECUTION_STATES as readonly string[]).includes(record['state'])
+    typeof record.state !== 'string' ||
+    !(EXECUTION_STATES as readonly string[]).includes(record.state)
   )
     return false
-  if (
-    typeof record['retryCount'] !== 'number' ||
-    typeof record['repeatedFailureCount'] !== 'number'
-  )
+  if (typeof record.retryCount !== 'number' || typeof record.repeatedFailureCount !== 'number')
     return false
-  if (typeof record['lastDecision'] !== 'object' || record['lastDecision'] === null) return false
+  if (typeof record.lastDecision !== 'object' || record.lastDecision === null) return false
   return true
 }

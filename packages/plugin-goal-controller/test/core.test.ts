@@ -822,6 +822,24 @@ describe('verified completion', () => {
       expect(retry.record?.state).toBe('RETRY_WAIT')
       expect(retry.startAttempt).toBe(false)
       expect(retry.record?.blocker).toBeUndefined()
+      const early = decide({
+        goal: goal(),
+        previous: retry.record,
+        event: { kind: 'timer' },
+        options: options(T0 + 3),
+      })
+      expect(early.verify).toBeUndefined()
+      expect(early.startAttempt).toBe(false)
+      const due = decide({
+        goal: goal(),
+        previous: retry.record,
+        event: { kind: 'timer' },
+        options: options(retry.record?.nextDueAt ?? T0 + 100),
+      })
+      expect(due.verify).toBe(true)
+      expect(due.startAttempt).toBe(false)
+      expect(due.record?.verification?.result).toBeUndefined()
+      expect(due.record?.verification?.attempt).toBe(2)
     }
   })
 

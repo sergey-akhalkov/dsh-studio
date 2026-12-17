@@ -44,6 +44,7 @@ export interface Config {
   leaseMs?: number
   reconcileIntervalMs?: number
   roundCeilingIncrement?: number
+  verificationTimeoutMs?: number
 }
 
 export interface ResolvedConfig {
@@ -52,6 +53,7 @@ export interface ResolvedConfig {
   readonly leaseMs: number
   readonly reconcileIntervalMs: number
   readonly roundCeilingIncrement: number
+  readonly verificationTimeoutMs: number
 }
 
 export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
@@ -60,6 +62,7 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   leaseMs: 120000,
   reconcileIntervalMs: 30000,
   roundCeilingIncrement: 1000,
+  verificationTimeoutMs: 60000,
 })
 
 export const Config: z<Config> = z.object({
@@ -68,6 +71,7 @@ export const Config: z<Config> = z.object({
   leaseMs: z.number().default(DEFAULT_CONFIG.leaseMs),
   reconcileIntervalMs: z.number().default(DEFAULT_CONFIG.reconcileIntervalMs),
   roundCeilingIncrement: z.number().default(DEFAULT_CONFIG.roundCeilingIncrement),
+  verificationTimeoutMs: z.number().default(DEFAULT_CONFIG.verificationTimeoutMs),
 })
 
 function positiveInteger(value: unknown, field: string): number {
@@ -94,6 +98,10 @@ export function resolveConfig(config?: Config): ResolvedConfig {
     roundCeilingIncrement: positiveInteger(
       config?.roundCeilingIncrement ?? DEFAULT_CONFIG.roundCeilingIncrement,
       'roundCeilingIncrement',
+    ),
+    verificationTimeoutMs: positiveInteger(
+      config?.verificationTimeoutMs ?? DEFAULT_CONFIG.verificationTimeoutMs,
+      'verificationTimeoutMs',
     ),
   })
 }
@@ -199,7 +207,7 @@ export interface AgentsLike {
 }
 
 export interface SessionsLike {
-  flush(session: Session): Promise<boolean | void> | boolean | void
+  flush(session: Session): Promise<boolean | undefined> | boolean | undefined
 }
 
 export interface LoggerLike {
@@ -482,11 +490,11 @@ export function detectExplicitRoundLimit(events: readonly SessionEvent[]): numbe
         args = undefined
       }
       if (data.name === 'create_goal') {
-        const value = args?.['max_goal_rounds']
+        const value = args?.max_goal_rounds
         pendingCreateLimit =
           typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
-      } else if (data.name === 'update_goal' && args?.['action'] === 'edit') {
-        const value = args?.['max_goal_rounds']
+      } else if (data.name === 'update_goal' && args?.action === 'edit') {
+        const value = args?.max_goal_rounds
         if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) explicit = value
       }
     } else if (event.type === 'goal/change') {
@@ -632,7 +640,10 @@ export interface GoalControllerService {
   record(sessionId: string): ExecutionRecord | undefined
 }
 
-function workspaceFilePath(workspace: string, ref: unknown): { absolute: string; relative: string } | undefined {
+function workspaceFilePath(
+  workspace: string,
+  ref: unknown,
+): { absolute: string; relative: string } | undefined {
   if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0')) return undefined
   if (isAbsolute(ref)) return undefined
   const root = resolve(workspace)
@@ -647,7 +658,13 @@ async function digestMatches(absolute: string, expected: unknown): Promise<boole
   if (typeof expected !== 'string' || expected.trim() === '') return false
   const data = await readFile(absolute)
   const actual = createHash('sha256').update(data).digest('hex')
-  return actual === expected.trim().replace(/^sha256:/i, '').toLowerCase()
+  return (
+    actual ===
+    expected
+      .trim()
+      .replace(/^sha256:/i, '')
+      .toLowerCase()
+  )
 }
 
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
@@ -674,9 +691,7 @@ export async function verifyMechanicalEvidence(input: {
           if (!(await digestMatches(path.absolute, entry.digest))) continue
           covered = true
           break
-        } catch {
-          continue
-        }
+        } catch {}
       } else if (entry.kind === 'workflow') {
         const path = workspaceFilePath(input.workspace, entry.ref)
         if (path === undefined || !path.relative.startsWith('.dsh/workflows/records/')) continue
@@ -689,9 +704,7 @@ export async function verifyMechanicalEvidence(input: {
           if ((record as { verdict?: unknown }).verdict !== 'PASS') continue
           covered = true
           break
-        } catch {
-          continue
-        }
+        } catch {}
       }
     }
     if (!covered) missing.push(criterion)
@@ -1355,13 +1368,17 @@ export class GoalControllerRuntime {
       const verifier = external?.verify?.bind(external) ?? this.deps.verify
       result =
         verifier !== undefined
-          ? await verifier({
-              goal,
-              record,
-              criteria: record.criteria,
-              evidence: proposal.evidence,
-              source: proposal.source,
-            })
+          ? await this.withVerificationTimeout(
+              Promise.resolve(
+                verifier({
+                  goal,
+                  record,
+                  criteria: record.criteria,
+                  evidence: proposal.evidence,
+                  source: proposal.source,
+                }),
+              ),
+            )
           : await verifyMechanicalEvidence({
               workspace:
                 (agent.session as unknown as { header?: { cwd?: string } }).header?.cwd ??
@@ -1383,6 +1400,28 @@ export class GoalControllerRuntime {
     this.enqueue(state, {
       event: { kind: 'verification-result', proposalRevision, result },
     })
+  }
+
+  private async withVerificationTimeout(
+    verification: Promise<VerificationResult>,
+  ): Promise<VerificationResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        verification,
+        new Promise<VerificationResult>((resolve) => {
+          timer = setTimeout(() => {
+            resolve({
+              verified: false,
+              unavailable: true,
+              missing: ['verifier timeout'],
+            })
+          }, this.config.verificationTimeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
   /** Handle `agent/pre-step` for goal-round admission fencing. */
@@ -1466,7 +1505,7 @@ export class GoalControllerRuntime {
     if (exec.name !== 'update_goal' || exec.agent === undefined) return next()
     const args = argsObject(exec.arguments)
     if (args === undefined) return next()
-    const action = args['action']
+    const action = args.action
     if (action !== 'complete' && action !== 'blocked') return next()
     const agent = exec.agent
     if (isSubagent(agent)) return next()
@@ -1477,8 +1516,8 @@ export class GoalControllerRuntime {
     if (goal === undefined) {
       return { kind: 'deny', reason: 'No current goal exists; the goal update was not applied.' }
     }
-    const goalId = args['goal_id']
-    const revision = args['revision']
+    const goalId = args.goal_id
+    const revision = args.revision
     if (goalId !== goal.id || revision !== goal.revision) {
       return {
         kind: 'deny',
@@ -1499,7 +1538,7 @@ export class GoalControllerRuntime {
           'Completion is a proposal for Goal Controller verification; it was not committed. Current evidence must satisfy every accepted criterion.',
       }
     }
-    const raw = args['blocked_reason']
+    const raw = args.blocked_reason
     await this.enqueueWait(state, {
       kind: 'blocker-proposal',
       raw,
@@ -1527,11 +1566,11 @@ export class GoalControllerRuntime {
     const state = this.states.get(exec.agent.id)
     if (state === undefined) return
     const args = argsObject(exec.arguments)
-    if (args?.['outcome'] !== 'done') return
+    if (args?.outcome !== 'done') return
     const goal = this.readGoal(exec.agent)
     if (goal === undefined || goal.phase !== 'active') return
-    const verified = Array.isArray(args['verified'])
-      ? args['verified'].filter((value): value is string => typeof value === 'string')
+    const verified = Array.isArray(args.verified)
+      ? args.verified.filter((value): value is string => typeof value === 'string')
       : []
     const evidence: CompletionEvidence[] = verified.map((text) => ({
       criterion: goal.objective,
@@ -1710,7 +1749,10 @@ export class GoalControllerRuntime {
     return this.states.get(sessionId)?.record
   }
 
-  async submitCompletionProposal(agent: Agent, evidence: readonly CompletionEvidence[]): Promise<void> {
+  async submitCompletionProposal(
+    agent: Agent,
+    evidence: readonly CompletionEvidence[],
+  ): Promise<void> {
     const state = this.states.get(agent.id)
     if (state === undefined) return
     const goal = this.readGoal(agent)
@@ -1824,37 +1866,37 @@ function registerGuidance(ctx: Context): void {
 }
 
 function parseCompletionEvidence(args: Record<string, unknown>): CompletionEvidence[] | undefined {
-  const raw = args['evidence']
+  const raw = args.evidence
   if (!Array.isArray(raw)) return undefined
   const evidence: CompletionEvidence[] = []
   for (const item of raw) {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) return undefined
     const entry = item as Record<string, unknown>
     if (
-      typeof entry['criterion'] !== 'string' ||
-      typeof entry['evidence'] !== 'string' ||
-      typeof entry['kind'] !== 'string' ||
-      !['file', 'workflow', 'check', 'assessment'].includes(entry['kind'])
+      typeof entry.criterion !== 'string' ||
+      typeof entry.evidence !== 'string' ||
+      typeof entry.kind !== 'string' ||
+      !['file', 'workflow', 'check', 'assessment'].includes(entry.kind)
     ) {
       return undefined
     }
-    if (entry['ref'] !== undefined && typeof entry['ref'] !== 'string') return undefined
-    if (entry['digest'] !== undefined && typeof entry['digest'] !== 'string') return undefined
-    if (entry['current'] !== undefined && typeof entry['current'] !== 'boolean') return undefined
+    if (entry.ref !== undefined && typeof entry.ref !== 'string') return undefined
+    if (entry.digest !== undefined && typeof entry.digest !== 'string') return undefined
+    if (entry.current !== undefined && typeof entry.current !== 'boolean') return undefined
     if (
-      entry['revision'] !== undefined &&
-      (typeof entry['revision'] !== 'number' || !Number.isSafeInteger(entry['revision']))
+      entry.revision !== undefined &&
+      (typeof entry.revision !== 'number' || !Number.isSafeInteger(entry.revision))
     ) {
       return undefined
     }
     evidence.push({
-      criterion: entry['criterion'],
-      evidence: entry['evidence'],
-      kind: entry['kind'] as CompletionEvidence['kind'],
-      ...(typeof entry['ref'] === 'string' ? { ref: entry['ref'] } : {}),
-      ...(typeof entry['digest'] === 'string' ? { digest: entry['digest'] } : {}),
-      ...(typeof entry['current'] === 'boolean' ? { current: entry['current'] } : {}),
-      ...(typeof entry['revision'] === 'number' ? { revision: entry['revision'] } : {}),
+      criterion: entry.criterion,
+      evidence: entry.evidence,
+      kind: entry.kind as CompletionEvidence['kind'],
+      ...(typeof entry.ref === 'string' ? { ref: entry.ref } : {}),
+      ...(typeof entry.digest === 'string' ? { digest: entry.digest } : {}),
+      ...(typeof entry.current === 'boolean' ? { current: entry.current } : {}),
+      ...(typeof entry.revision === 'number' ? { revision: entry.revision } : {}),
     })
   }
   return evidence
@@ -1907,14 +1949,17 @@ function installCompletionTool(ctx: Context, runtime: GoalControllerRuntime): vo
     },
     execute: async (rawArgs: unknown, exec: { agent?: Agent }) => {
       const agent = exec.agent
-      if (agent === undefined) throw new Error('goal_controller_propose_completion requires a calling agent')
-      const args = typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
-        ? (rawArgs as Record<string, unknown>)
-        : undefined
-      if (args === undefined) throw new Error('goal_controller_propose_completion requires an object argument')
+      if (agent === undefined)
+        throw new Error('goal_controller_propose_completion requires a calling agent')
+      const args =
+        typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
+          ? (rawArgs as Record<string, unknown>)
+          : undefined
+      if (args === undefined)
+        throw new Error('goal_controller_propose_completion requires an object argument')
       const goal = ctx.goals.get(agent as never)
       if (goal === undefined) throw new Error('No current goal exists; nothing was proposed.')
-      if (args['goal_id'] !== goal.id || args['revision'] !== goal.revision) {
+      if (args.goal_id !== goal.id || args.revision !== goal.revision) {
         throw new Error(
           `Stale goal reference; current goal is ${goal.id} revision ${goal.revision}. Refresh with get_goal and submit current evidence.`,
         )
@@ -2024,7 +2069,7 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.effect(
     () => () => {
       runtime.dispose()
-      void storePromise.then(store => store?.close?.()).catch(() => undefined)
+      void storePromise.then((store) => store?.close?.()).catch(() => undefined)
     },
     'goal-controller lifecycle',
   )

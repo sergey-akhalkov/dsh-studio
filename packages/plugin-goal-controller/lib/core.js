@@ -1437,8 +1437,12 @@ export function decide(input) {
             return { record, changed, startAttempt: false, reason: 'live attempt preserved' };
         }
     }
-    // 5. Pending verification requests verification, never a model round.
-    if (record.verification !== undefined && record.verification.result === undefined) {
+    // 5. Pending verification (including unavailable/malformed retries) never starts a model round.
+    const verificationNeedsRetry = record.verification !== undefined &&
+        (record.verification.result === undefined ||
+            record.verification.result.unavailable === true ||
+            record.verification.result.malformed === true);
+    if (verificationNeedsRetry && record.verification !== undefined) {
         if (record.state === 'WAITING_USER' ||
             record.state === 'PAUSED' ||
             record.state === 'COMPLETED') {
@@ -1449,10 +1453,22 @@ export function decide(input) {
                 reason: `verification suppressed in ${record.state}`,
             };
         }
+        if (record.state === 'RETRY_WAIT' && (record.nextDueAt ?? now) > now) {
+            return {
+                record,
+                changed,
+                startAttempt: false,
+                scheduleAt: record.nextDueAt,
+                reason: 'verification retry wait not due',
+            };
+        }
         const next = withDefined(record, {
             state: 'READY',
             nextDueAt: now,
             attempt: undefined,
+            verification: record.verification.result === undefined
+                ? record.verification
+                : { ...record.verification, result: undefined },
             nextAction: 'Verify the completion proposal against the accepted criteria for the current revision.',
         });
         return {

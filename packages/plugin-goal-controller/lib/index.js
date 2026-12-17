@@ -12,6 +12,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     leaseMs: 120000,
     reconcileIntervalMs: 30000,
     roundCeilingIncrement: 1000,
+    verificationTimeoutMs: 60000,
 });
 export const Config = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
@@ -19,6 +20,7 @@ export const Config = z.object({
     leaseMs: z.number().default(DEFAULT_CONFIG.leaseMs),
     reconcileIntervalMs: z.number().default(DEFAULT_CONFIG.reconcileIntervalMs),
     roundCeilingIncrement: z.number().default(DEFAULT_CONFIG.roundCeilingIncrement),
+    verificationTimeoutMs: z.number().default(DEFAULT_CONFIG.verificationTimeoutMs),
 });
 function positiveInteger(value, field) {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
@@ -39,6 +41,7 @@ export function resolveConfig(config) {
         leaseMs: positiveInteger(config?.leaseMs ?? DEFAULT_CONFIG.leaseMs, 'leaseMs'),
         reconcileIntervalMs: positiveInteger(config?.reconcileIntervalMs ?? DEFAULT_CONFIG.reconcileIntervalMs, 'reconcileIntervalMs'),
         roundCeilingIncrement: positiveInteger(config?.roundCeilingIncrement ?? DEFAULT_CONFIG.roundCeilingIncrement, 'roundCeilingIncrement'),
+        verificationTimeoutMs: positiveInteger(config?.verificationTimeoutMs ?? DEFAULT_CONFIG.verificationTimeoutMs, 'verificationTimeoutMs'),
     });
 }
 class DomainRecordStore {
@@ -1073,13 +1076,13 @@ export class GoalControllerRuntime {
             const verifier = external?.verify?.bind(external) ?? this.deps.verify;
             result =
                 verifier !== undefined
-                    ? await verifier({
+                    ? await this.withVerificationTimeout(Promise.resolve(verifier({
                         goal,
                         record,
                         criteria: record.criteria,
                         evidence: proposal.evidence,
                         source: proposal.source,
-                    })
+                    })))
                     : await verifyMechanicalEvidence({
                         workspace: agent.session.header?.cwd ??
                             process.cwd(),
@@ -1101,6 +1104,27 @@ export class GoalControllerRuntime {
         this.enqueue(state, {
             event: { kind: 'verification-result', proposalRevision, result },
         });
+    }
+    async withVerificationTimeout(verification) {
+        let timer;
+        try {
+            return await Promise.race([
+                verification,
+                new Promise((resolve) => {
+                    timer = setTimeout(() => {
+                        resolve({
+                            verified: false,
+                            unavailable: true,
+                            missing: ['verifier timeout'],
+                        });
+                    }, this.config.verificationTimeoutMs);
+                }),
+            ]);
+        }
+        finally {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
     }
     /** Handle `agent/pre-step` for goal-round admission fencing. */
     async preStep(payload, next) {

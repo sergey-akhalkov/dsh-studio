@@ -15,6 +15,7 @@ export interface Config {
     leaseMs?: number;
     reconcileIntervalMs?: number;
     roundCeilingIncrement?: number;
+    verificationTimeoutMs?: number;
 }
 export interface ResolvedConfig {
     readonly enabled: boolean;
@@ -22,6 +23,7 @@ export interface ResolvedConfig {
     readonly leaseMs: number;
     readonly reconcileIntervalMs: number;
     readonly roundCeilingIncrement: number;
+    readonly verificationTimeoutMs: number;
 }
 export declare const DEFAULT_CONFIG: ResolvedConfig;
 export declare const Config: z<Config>;
@@ -208,6 +210,7 @@ export declare class GoalControllerRuntime {
     private cancelAgent;
     private applyGoalAction;
     private runVerification;
+    private withVerificationTimeout;
     /** Handle `agent/pre-step` for goal-round admission fencing. */
     preStep(payload: {
         agent: Agent;

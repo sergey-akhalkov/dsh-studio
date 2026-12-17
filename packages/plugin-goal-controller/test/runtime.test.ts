@@ -14,6 +14,7 @@ import {
   inspectProgress,
   MemoryRecordStore,
   type RecordStore,
+  type ResolvedConfig,
   resolveConfig,
   verifyMechanicalEvidence,
 } from '../lib/index.js'
@@ -97,6 +98,7 @@ function createHarness(
     failFollowup?: boolean
     verify?: (input: unknown) => unknown
     resolveBlocker?: (input: unknown) => unknown
+    config?: Partial<ResolvedConfig>
   } = {},
 ) {
   const agent = makeAgent()
@@ -170,7 +172,7 @@ function createHarness(
       sessions: { flush: async () => true },
       logger: { warn: (message: string) => warnings.push(message) },
     } as never,
-    { ...DEFAULT_CONFIG, reconcileIntervalMs: 1000 },
+    { ...DEFAULT_CONFIG, reconcileIntervalMs: 1000, ...options.config },
     {
       store: spyStore,
       now: clock,
@@ -917,7 +919,7 @@ describe('goal-controller helpers', () => {
     await h.flush()
     const first = (h.runtime.record(h.agent.id) as ExecutionRecord).attempt
     expect(first).toBeDefined()
-    expect(h.agent.inbox.nextTurn.map(item => item.id)).toContain(first?.messageId)
+    expect(h.agent.inbox.nextTurn.map((item) => item.id)).toContain(first?.messageId)
     // The agent became idle without admitting the queued message; a timer reconciliation must re-claim once.
     h.setNow(T0 + 2000)
     await h.fireTimers()
@@ -926,7 +928,7 @@ describe('goal-controller helpers', () => {
     expect(record.attempt?.id).not.toBe(first?.id)
     expect(record.attempt?.round).toBe(1)
     expect(h.agent.messages).toHaveLength(2)
-    expect(h.agent.inbox.nextTurn.map(item => item.id)).not.toContain(first?.messageId)
+    expect(h.agent.inbox.nextTurn.map((item) => item.id)).not.toContain(first?.messageId)
   })
 
   it('verifies mechanical file and Workflows PASS-record evidence, including digests and traversal guards', async () => {
@@ -934,8 +936,16 @@ describe('goal-controller helpers', () => {
     try {
       writeFileSync(join(workspace, 'artifact.txt'), 'verified artifact\n', 'utf8')
       mkdirSync(join(workspace, '.dsh', 'workflows', 'records', 'review'), { recursive: true })
-      writeFileSync(join(workspace, '.dsh', 'workflows', 'records', 'review', 'pass.json'), JSON.stringify({ verdict: 'PASS' }), 'utf8')
-      writeFileSync(join(workspace, '.dsh', 'workflows', 'records', 'review', 'fail.json'), JSON.stringify({ verdict: 'FAIL' }), 'utf8')
+      writeFileSync(
+        join(workspace, '.dsh', 'workflows', 'records', 'review', 'pass.json'),
+        JSON.stringify({ verdict: 'PASS' }),
+        'utf8',
+      )
+      writeFileSync(
+        join(workspace, '.dsh', 'workflows', 'records', 'review', 'fail.json'),
+        JSON.stringify({ verdict: 'FAIL' }),
+        'utf8',
+      )
       const goal: GoalView = createGoal()
       const criterion = goal.objective
       expect(
@@ -943,7 +953,9 @@ describe('goal-controller helpers', () => {
           workspace,
           goal,
           criteria: [criterion],
-          evidence: [{ criterion, evidence: 'artifact', kind: 'file', ref: 'artifact.txt', current: true }],
+          evidence: [
+            { criterion, evidence: 'artifact', kind: 'file', ref: 'artifact.txt', current: true },
+          ],
         }),
       ).toEqual({ verified: true })
       expect(
@@ -979,14 +991,61 @@ describe('goal-controller helpers', () => {
       expect(failedWorkflow.verified).toBe(false)
       expect(failedWorkflow.missing).toEqual([criterion])
       for (const evidence of [
-        [{ criterion, evidence: 'missing', kind: 'file' as const, ref: 'missing.txt', current: true }],
-        [{ criterion, evidence: 'traversal', kind: 'file' as const, ref: '../outside.txt', current: true }],
-        [{ criterion, evidence: 'wrong digest', kind: 'file' as const, ref: 'artifact.txt', digest: 'deadbeef', current: true }],
-        [{ criterion, evidence: 'stale', kind: 'file' as const, ref: 'artifact.txt', current: true, revision: 99 }],
+        [
+          {
+            criterion,
+            evidence: 'missing',
+            kind: 'file' as const,
+            ref: 'missing.txt',
+            current: true,
+          },
+        ],
+        [
+          {
+            criterion,
+            evidence: 'traversal',
+            kind: 'file' as const,
+            ref: '../outside.txt',
+            current: true,
+          },
+        ],
+        [
+          {
+            criterion,
+            evidence: 'wrong digest',
+            kind: 'file' as const,
+            ref: 'artifact.txt',
+            digest: 'deadbeef',
+            current: true,
+          },
+        ],
+        [
+          {
+            criterion,
+            evidence: 'stale',
+            kind: 'file' as const,
+            ref: 'artifact.txt',
+            current: true,
+            revision: 99,
+          },
+        ],
         [{ criterion, evidence: 'self claim', kind: 'checkpoint' as const, current: true }],
-        [{ criterion, evidence: 'outside workflow path', kind: 'workflow' as const, ref: 'artifact.txt', current: true }],
+        [
+          {
+            criterion,
+            evidence: 'outside workflow path',
+            kind: 'workflow' as const,
+            ref: 'artifact.txt',
+            current: true,
+          },
+        ],
       ]) {
-        const result = await verifyMechanicalEvidence({ workspace, goal, criteria: [criterion], evidence })
+        const result = await verifyMechanicalEvidence({
+          workspace,
+          goal,
+          criteria: [criterion],
+          evidence,
+        })
         expect(result.verified).toBe(false)
         expect(result.missing).toEqual([criterion])
       }
@@ -1005,18 +1064,105 @@ describe('goal-controller helpers', () => {
       await h.flush()
       await h.admit(1)
       await h.runtime.submitCompletionProposal(h.agent as never, [
-        { criterion: 'Reach verified completion', evidence: 'done.txt written', kind: 'file', ref: 'done.txt', current: true, revision: 1 },
+        {
+          criterion: 'Reach verified completion',
+          evidence: 'done.txt written',
+          kind: 'file',
+          ref: 'done.txt',
+          current: true,
+          revision: 1,
+        },
       ])
       await h.endTurn(1, { kind: 'completed' })
-      for (let attempt = 0; attempt < 50 && h.runtime.record(h.agent.id)?.state !== 'COMPLETED'; attempt += 1) {
+      for (
+        let attempt = 0;
+        attempt < 50 && h.runtime.record(h.agent.id)?.state !== 'COMPLETED';
+        attempt += 1
+      ) {
         await h.flush()
       }
       const record = h.runtime.record(h.agent.id) as ExecutionRecord
       expect(record.state).toBe('COMPLETED')
-      expect(h.calls.some(call => call.op === 'complete')).toBe(true)
+      expect(h.calls.some((call) => call.op === 'complete')).toBe(true)
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }
+  })
+
+  it('retries unavailable and malformed verification results before accepting verified completion', async () => {
+    const results = [
+      { verified: false, unavailable: true, missing: ['quota exhausted'] },
+      { verified: false, malformed: true, missing: ['malformed result'] },
+      { verified: true },
+    ]
+    const h = createHarness({ verify: async () => results.shift() })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const messageCount = h.agent.messages.length
+    await h.runtime.submitCompletionProposal(h.agent as never, [
+      {
+        criterion: 'Reach verified completion',
+        evidence: 'artifact',
+        kind: 'file',
+        ref: 'done.txt',
+        current: true,
+        revision: 1,
+      },
+    ])
+    await h.endTurn(1, { kind: 'completed' })
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.verification?.result).toMatchObject({ unavailable: true })
+    expect(h.agent.messages).toHaveLength(messageCount)
+    for (let retry = 0; retry < 2; retry += 1) {
+      h.setNow((record.nextDueAt ?? T0) + 1)
+      await h.fireTimers()
+      record = h.runtime.record(h.agent.id) as ExecutionRecord
+    }
+    expect(record.state).toBe('COMPLETED')
+    expect(record.verification?.result).toEqual({ verified: true })
+    expect(h.agent.messages).toHaveLength(messageCount)
+    expect(h.calls.some((call) => call.op === 'complete')).toBe(true)
+  })
+
+  it('times out a hanging verifier and retries verification automatically', async () => {
+    let calls = 0
+    const h = createHarness({
+      config: { verificationTimeoutMs: 15 },
+      verify: async () => {
+        calls += 1
+        if (calls === 1) return new Promise(() => undefined)
+        return { verified: true }
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.submitCompletionProposal(h.agent as never, [
+      {
+        criterion: 'Reach verified completion',
+        evidence: 'artifact',
+        kind: 'file',
+        current: true,
+        revision: 1,
+      },
+    ])
+    await h.endTurn(1, { kind: 'completed' })
+    await new Promise((resolve) => setTimeout(resolve, 35))
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.verification?.result).toMatchObject({
+      unavailable: true,
+      missing: ['verifier timeout'],
+    })
+    h.setNow((record.nextDueAt ?? T0) + 1)
+    await h.fireTimers()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('COMPLETED')
+    expect(calls).toBe(2)
   })
 
   it('detects explicit owner round limits only from goal tool calls', () => {
@@ -1091,6 +1237,7 @@ describe('goal-controller helpers', () => {
     expect(() => resolveConfig({ retryDelaysMs: [] })).toThrow(/retryDelaysMs/u)
     expect(() => resolveConfig({ leaseMs: 0 })).toThrow(/leaseMs/u)
     expect(() => resolveConfig({ roundCeilingIncrement: 1.5 })).toThrow(/roundCeilingIncrement/u)
+    expect(() => resolveConfig({ verificationTimeoutMs: 0 })).toThrow(/verificationTimeoutMs/u)
     expect(() => resolveConfig({ enabled: true, reconcileIntervalMs: -1 })).toThrow(
       /reconcileIntervalMs/u,
     )
