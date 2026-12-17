@@ -15,6 +15,7 @@ import {
   repositoryRootStrict,
   resolveCommit,
 } from '../git.js'
+import { evaluateIntegrationReadiness } from '../integration-readiness.js'
 import { recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js'
 import {
   laneRootReservations,
@@ -24,6 +25,7 @@ import {
   reserveLaneRoot,
 } from '../lane-roots.js'
 import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js'
+import { verifyArchiveTransition } from '../merge-authorization.js'
 import {
   type ReviewRecord,
   reviewDigest,
@@ -51,7 +53,11 @@ import {
   taskLanes,
   taskSections,
 } from '../tasks.js'
-import type { ExecutionChild } from './contracts.js'
+import {
+  authorizeChangeLeadOperation,
+  type ChangeLeadAssignment,
+  type ExecutionChild,
+} from './contracts.js'
 
 /**
  * Managed review admission, findings routing, code-only corrections and the
@@ -108,6 +114,30 @@ function foldPath(value: string): string {
   }
   const unified = resolve(canonical).replaceAll('\\', '/').replace(/\/+$/u, '')
   return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+export interface ChangeLeadBinding {
+  readonly assignment: ChangeLeadAssignment
+  /** Claimed generation; omitted uses the assignment's recorded generation. */
+  readonly generation?: number
+}
+
+function changeLeadRefusal(
+  binding: ChangeLeadBinding,
+  request: {
+    readonly change: string
+    readonly workspace: string
+    readonly operation: Parameters<typeof authorizeChangeLeadOperation>[1]['operation']
+  },
+): { readonly code: string; readonly reason: string } | undefined {
+  const decision = authorizeChangeLeadOperation(binding.assignment, {
+    change: request.change,
+    workspace: request.workspace,
+    generation: binding.generation ?? binding.assignment.generation,
+    operation: request.operation,
+  })
+  if (decision.allowed) return undefined
+  return { code: decision.code.toLowerCase(), reason: decision.reason }
 }
 
 const queues = new Map<string, Promise<unknown>>()
@@ -333,6 +363,8 @@ export interface ManagedReviewSubmission {
 export interface ManagedReviewStartInput {
   readonly workspace: string
   readonly targets: readonly ManagedReviewTarget[]
+  /** When supplied, every start is scoped to this authenticated Change Lead binding. */
+  readonly changeLead?: ChangeLeadBinding
   /** The workspace's live and waiting reviews. */
   readonly live?: readonly ReviewLiveEntry[]
   /** The current settled reviews, retained for coverage identity only. */
@@ -519,6 +551,41 @@ export async function submitManagedReviewStarts(
     | { readonly kind: 'done'; readonly result: ManagedReviewSubmission }
   > = []
   for (const target of input.targets) {
+    if (input.changeLead !== undefined) {
+      const refusal = changeLeadRefusal(input.changeLead, {
+        change: target.change,
+        workspace: input.workspace,
+        operation: 'review_request',
+      })
+      if (refusal !== undefined) {
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+            reason: refusal.reason,
+          },
+        })
+        continue
+      }
+      if (
+        target.reviewWorkspace !== undefined &&
+        foldPath(target.reviewWorkspace) !==
+          foldPath(input.changeLead.assignment.canonicalWorkspace)
+      ) {
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+            reason: 'a Change Lead review start must read its canonical change workspace',
+          },
+        })
+        continue
+      }
+    }
     let markdown: string | undefined
     const spec = target.definition.steps.find((entry) => entry.executor === 'review')?.review
     if (spec?.scope === 'task') {
@@ -991,6 +1058,7 @@ export interface ManagedFindingsInput {
   readonly definition: Definition
   readonly record: ReviewRecord
   readonly accountableOwner: string
+  readonly changeLead?: ChangeLeadBinding
   readonly now?: number
 }
 
@@ -1008,6 +1076,23 @@ export async function routeManagedFindings(
 ): Promise<ManagedFindingsRouteResult> {
   const { workspace, change, definition, record } = input
   if (!CHANGE_NAME.test(change)) return { ok: false, reason: 'the change name is invalid' }
+  if (input.changeLead !== undefined) {
+    const refusal = changeLeadRefusal(input.changeLead, {
+      change,
+      workspace,
+      operation: 'findings_repair',
+    })
+    if (refusal !== undefined) return { ok: false, reason: refusal.reason }
+    if (
+      input.changeLead.assignment.leadSessionId !== undefined &&
+      input.accountableOwner !== input.changeLead.assignment.leadSessionId
+    ) {
+      return {
+        ok: false,
+        reason: 'findings must route to the accountable Change Lead session',
+      }
+    }
+  }
   if (record.change !== change) return { ok: false, reason: 'the record belongs to another change' }
   if (record.verdict !== 'FINDINGS') {
     return { ok: false, reason: 'only a settled FINDINGS verdict is routed for correction' }
@@ -2157,6 +2242,7 @@ export interface BeginSiblingHandoffInput {
   readonly workspace: string
   readonly report: WorkerHandoffReport
   readonly leadSessionId: string
+  readonly changeLead?: ChangeLeadBinding
   readonly liveOwners?: readonly HandoffLiveOwner[]
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
@@ -2175,6 +2261,24 @@ export async function beginSiblingHandoff(
   const { workspace, report } = input
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
+  if (input.changeLead !== undefined) {
+    const refusal = changeLeadRefusal(input.changeLead, {
+      change: report.change,
+      workspace: input.workspace,
+      operation: 'handoff',
+    })
+    if (refusal !== undefined) return { ok: false, code: refusal.code, reason: refusal.reason }
+    if (
+      input.changeLead.assignment.leadSessionId !== undefined &&
+      input.changeLead.assignment.leadSessionId !== input.leadSessionId
+    ) {
+      return {
+        ok: false,
+        code: 'not_change_lead',
+        reason: 'only the accountable Change Lead session may accept this handoff',
+      }
+    }
+  }
   if (!CHANGE_NAME.test(report.change)) {
     return { ok: false, code: 'change_invalid', reason: 'the handoff change name is invalid' }
   }
@@ -2559,6 +2663,7 @@ export interface LeadTickInput {
   readonly workspace: string
   readonly handoffId: string
   readonly leadSessionId: string
+  readonly changeLead?: ChangeLeadBinding
   readonly taskIds?: readonly string[]
   readonly liveOwners?: readonly HandoffLiveOwner[]
   readonly runGit?: GitRunner
@@ -2583,6 +2688,25 @@ export type LeadTickResult =
 export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResult> {
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
+  if (input.changeLead !== undefined) {
+    const assignment = input.changeLead.assignment
+    const refusal = changeLeadRefusal(input.changeLead, {
+      change: assignment.change,
+      workspace: input.workspace,
+      operation: 'task_tick',
+    })
+    if (refusal !== undefined) return { ok: false, code: refusal.code, reason: refusal.reason }
+    if (
+      assignment.leadSessionId !== undefined &&
+      assignment.leadSessionId !== input.leadSessionId
+    ) {
+      return {
+        ok: false,
+        code: 'not_change_lead',
+        reason: 'only the accountable Change Lead session may tick tasks',
+      }
+    }
+  }
   try {
     return await withHandoffStoreLock(input.workspace, async (): Promise<LeadTickResult> => {
       const read = await readHandoffStore(input.workspace)
@@ -2837,6 +2961,7 @@ export interface ReleaseSiblingHandoffInput {
   readonly workspace: string
   readonly handoffId: string
   readonly leadSessionId: string
+  readonly changeLead?: ChangeLeadBinding
   readonly now?: number
 }
 
@@ -2846,6 +2971,14 @@ export async function releaseSiblingHandoff(
   | { readonly ok: true; readonly handoff: SiblingHandoffRecord }
   | { readonly ok: false; readonly code: string; readonly reason: string }
 > {
+  if (input.changeLead !== undefined) {
+    const refusal = changeLeadRefusal(input.changeLead, {
+      change: input.changeLead.assignment.change,
+      workspace: input.workspace,
+      operation: 'handoff',
+    })
+    if (refusal !== undefined) return { ok: false, code: refusal.code, reason: refusal.reason }
+  }
   try {
     const result = await withHandoffStoreLock(
       input.workspace,
@@ -2915,6 +3048,7 @@ export interface ResolveHandoffReviewInput {
   readonly leadSessionId: string
   readonly definition: Definition
   readonly change: string
+  readonly changeLead?: ChangeLeadBinding
   /** The one verified checkout containing every reconciled child subset. */
   readonly reviewWorkspace?: string
   readonly liveOwners?: readonly HandoffLiveOwner[]
@@ -2937,6 +3071,14 @@ export async function resolveHandoffReviewUnit(
 ): Promise<ResolveHandoffReviewResult> {
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
+  if (input.changeLead !== undefined) {
+    const refusal = changeLeadRefusal(input.changeLead, {
+      change: input.change,
+      workspace: input.workspace,
+      operation: 'review_request',
+    })
+    if (refusal !== undefined) return { ok: false, code: refusal.code, reason: refusal.reason }
+  }
   if (input.handoffIds.length === 0 || new Set(input.handoffIds).size !== input.handoffIds.length) {
     return {
       ok: false,
@@ -3344,5 +3486,329 @@ export async function resolveHandoffReviewUnit(
       handoffIds: [...input.handoffIds],
       tickRevisions,
     },
+  }
+}
+
+/** Accept a verified worker handoff for the accountable physical lead session. */
+export async function acceptChangeLeadHandoff(
+  input: Omit<BeginSiblingHandoffInput, 'changeLead' | 'leadSessionId'> & {
+    readonly changeLead: ChangeLeadBinding
+  },
+): Promise<SiblingHandoffResult> {
+  const leadSessionId = input.changeLead.assignment.leadSessionId
+  if (leadSessionId === undefined) {
+    return {
+      ok: false,
+      code: 'inactive_assignment',
+      reason: 'the Change Lead has no active physical session to accept this handoff',
+    }
+  }
+  return beginSiblingHandoff({
+    ...input,
+    leadSessionId,
+    changeLead: input.changeLead,
+  })
+}
+
+/** Apply lead-exclusive task ticks through the accountable Change Lead binding. */
+export async function applyChangeLeadTick(
+  input: Omit<LeadTickInput, 'changeLead' | 'leadSessionId'> & {
+    readonly changeLead: ChangeLeadBinding
+  },
+): Promise<LeadTickResult> {
+  const leadSessionId = input.changeLead.assignment.leadSessionId
+  if (leadSessionId === undefined) {
+    return {
+      ok: false,
+      code: 'inactive_assignment',
+      reason: 'the Change Lead has no active physical session to tick tasks',
+    }
+  }
+  return applyLeadTick({
+    ...input,
+    leadSessionId,
+    changeLead: input.changeLead,
+  })
+}
+
+export interface AssembleChangeLeadLanesInput {
+  readonly workspace: string
+  readonly change: string
+  readonly changeLead: ChangeLeadBinding
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}
+
+export type AssembleChangeLeadLanesResult =
+  | {
+      readonly ok: true
+      readonly head: string
+      readonly included: readonly {
+        readonly handoffId: string
+        readonly laneKey: string
+        readonly revision: string
+      }[]
+    }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly reason: string
+      readonly handoffId?: string
+    }
+
+/**
+ * Assemble delivered sibling lane heads into the canonical change branch. A
+ * merge conflict is aborted and returned to the accountable lead; delivered
+ * lane heads are recorded for the existing readiness evaluator.
+ */
+export async function assembleChangeLeadLanes(
+  input: AssembleChangeLeadLanesInput,
+): Promise<AssembleChangeLeadLanesResult> {
+  const runGit = input.runGit ?? defaultGit
+  const signal = input.signal
+  const refusal = changeLeadRefusal(input.changeLead, {
+    change: input.change,
+    workspace: input.workspace,
+    operation: 'handoff',
+  })
+  if (refusal !== undefined) return { ok: false, ...refusal }
+  const read = await readSiblingHandoffs(input.workspace, input.change)
+  if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
+  const included: Array<{
+    readonly handoffId: string
+    readonly laneKey: string
+    readonly revision: string
+  }> = []
+  for (const handoff of read.handoffs
+    .filter((entry) => entry.status === 'active')
+    .sort(
+      (left, right) =>
+        left.createdAt - right.createdAt || left.handoffId.localeCompare(right.handoffId),
+    )) {
+    const branchHead = await resolveCommit(input.workspace, handoff.branch, runGit, signal)
+    const revision = branchHead ?? handoff.tickRevision ?? handoff.implementationRevision
+    const headBefore = await resolveCommit(input.workspace, 'HEAD', runGit, signal)
+    if (headBefore === undefined) {
+      return {
+        ok: false,
+        code: 'revision_unavailable',
+        reason: 'the canonical change branch HEAD cannot be resolved',
+        handoffId: handoff.handoffId,
+      }
+    }
+    const already = await isAncestor(input.workspace, revision, headBefore, runGit, signal)
+    if (already === true) {
+      included.push({ handoffId: handoff.handoffId, laneKey: handoff.laneKey, revision })
+      continue
+    }
+    try {
+      await runGit(['merge', '--no-ff', '--no-edit', revision], input.workspace, signal)
+    } catch {
+      await runGit(['merge', '--abort'], input.workspace).catch(() => undefined)
+      return {
+        ok: false,
+        code: 'MERGE_CONFLICT',
+        reason: `assembling handoff "${handoff.handoffId}" into the canonical change branch conflicted; the merge was aborted and returned to the Change Lead`,
+        handoffId: handoff.handoffId,
+      }
+    }
+    const merged = await resolveCommit(input.workspace, 'HEAD', runGit, signal)
+    if (merged === undefined) {
+      return {
+        ok: false,
+        code: 'revision_unavailable',
+        reason: 'the assembled change revision cannot be resolved',
+        handoffId: handoff.handoffId,
+      }
+    }
+    included.push({ handoffId: handoff.handoffId, laneKey: handoff.laneKey, revision })
+    await recordLaneDelivery(input.workspace, input.change, handoff.laneKey, merged)
+  }
+  const head = await resolveCommit(input.workspace, 'HEAD', runGit, signal)
+  if (head === undefined) {
+    return {
+      ok: false,
+      code: 'revision_unavailable',
+      reason: 'the assembled head cannot be resolved',
+    }
+  }
+  return { ok: true, head, included }
+}
+
+export type ChangeLeadExitReadinessResult =
+  | { readonly ok: true; readonly head: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string; readonly remedy?: string }
+
+/**
+ * Reuse the existing integration readiness evaluator before a Change Lead
+ * starts the exit integration review. Every active handoff needs a confirmed
+ * lead tick and an ancestry path into the assembled canonical branch.
+ */
+export async function verifyChangeLeadExitReadiness(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly changeLead: ChangeLeadBinding
+  readonly branch?: string
+  readonly live?: readonly ReviewLiveEntry[]
+  readonly settled?: readonly ReviewSettledEntry[]
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<ChangeLeadExitReadinessResult> {
+  const runGit = input.runGit ?? defaultGit
+  const signal = input.signal
+  const refusal = changeLeadRefusal(input.changeLead, {
+    change: input.change,
+    workspace: input.workspace,
+    operation: 'integration_review',
+  })
+  if (refusal !== undefined) return { ok: false, ...refusal }
+  const branch = input.branch ?? 'HEAD'
+  const head = await resolveCommit(input.workspace, branch, runGit, signal)
+  if (head === undefined) {
+    return {
+      ok: false,
+      code: 'UNVERIFIABLE',
+      reason: 'the assembled change branch cannot be resolved',
+    }
+  }
+  const read = await readSiblingHandoffs(input.workspace, input.change)
+  if (!read.ok) return { ok: false, code: 'UNVERIFIABLE', reason: read.reason }
+  const lanes: Array<{ readonly lane: string; readonly head?: string }> = []
+  for (const handoff of read.handoffs.filter((entry) => entry.status === 'active')) {
+    if (handoff.tickRevision === undefined) {
+      return {
+        ok: false,
+        code: 'MISSING_LEAD_TICK',
+        reason: `handoff "${handoff.handoffId}" has not confirmed its lead task ticks`,
+      }
+    }
+    const included = await isAncestor(
+      input.workspace,
+      handoff.implementationRevision,
+      head,
+      runGit,
+      signal,
+    )
+    if (included !== true) {
+      return {
+        ok: false,
+        code: 'INCOMPLETE_LANE_ANCESTRY',
+        reason: `handoff "${handoff.handoffId}" implementation revision is not included in the assembled change branch`,
+      }
+    }
+    lanes.push({ lane: handoff.laneKey, head: handoff.implementationRevision })
+  }
+  const readiness = await evaluateIntegrationReadiness({
+    workspace: input.workspace,
+    change: input.change,
+    branch: head,
+    lanes,
+    ...(input.live === undefined ? {} : { live: input.live }),
+    ...(input.settled === undefined ? {} : { settled: input.settled }),
+    runGit,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!readiness.ready) {
+    const code = /is (?:live|starting|waiting)\b/u.test(readiness.detail)
+      ? 'LIVE_REVIEW'
+      : /approval|PASS/u.test(readiness.detail)
+        ? 'MISSING_APPROVAL'
+        : readiness.state === 'unverifiable'
+          ? 'UNVERIFIABLE'
+          : 'NOT_READY'
+    return {
+      ok: false,
+      code,
+      reason: readiness.detail,
+      ...(readiness.remedy === '' ? {} : { remedy: readiness.remedy }),
+    }
+  }
+  return { ok: true, head }
+}
+
+export type ArchivedChangeLeadCandidateResult =
+  | {
+      readonly ok: true
+      readonly change: string
+      readonly archivedHead: string
+      readonly archivedPath: string
+      readonly canonicalWorkspace: string
+      readonly readyForMergeReport: true
+    }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
+/**
+ * Verify the lead's archived candidate before reporting merge readiness: the
+ * standard archive transition preserves the reviewed implementation, portable
+ * approvals and synchronized main specs, and the canonical workspace keeps the
+ * workspace-local integration PASS evidence.
+ */
+export async function verifyArchivedChangeLeadCandidate(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly changeLead: ChangeLeadBinding
+  readonly reviewedHead: string
+  readonly archivedHead: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<ArchivedChangeLeadCandidateResult> {
+  const runGit = input.runGit ?? defaultGit
+  const signal = input.signal
+  const refusal = changeLeadRefusal(input.changeLead, {
+    change: input.change,
+    workspace: input.workspace,
+    operation: 'archive',
+  })
+  if (refusal !== undefined) return { ok: false, ...refusal }
+  const transition = await verifyArchiveTransition({
+    workspace: input.workspace,
+    change: input.change,
+    reviewedHead: input.reviewedHead,
+    archivedHead: input.archivedHead,
+    runGit,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!transition.ok) {
+    return { ok: false, code: 'ARCHIVE_TRANSITION_INVALID', reason: transition.reason }
+  }
+  const recordPath = `.dsh/workflows/records/integration-review/${input.change}/integration.json`
+  const record = await readWorkspaceFile(input.workspace, recordPath, MAX_REVIEW_RECORD_BYTES)
+  if (record === undefined) {
+    return {
+      ok: false,
+      code: 'MISSING_INTEGRATION_PASS',
+      reason:
+        'the canonical workspace has no workspace-local integration review record; a copied record or claim cannot substitute',
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(record.text)
+  } catch {
+    return {
+      ok: false,
+      code: 'MISSING_INTEGRATION_PASS',
+      reason: 'the workspace-local integration review record is not valid JSON',
+    }
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.change !== input.change ||
+    parsed.rule !== 'integration-review' ||
+    parsed.verdict !== 'PASS'
+  ) {
+    return {
+      ok: false,
+      code: 'MISSING_INTEGRATION_PASS',
+      reason: 'the canonical workspace does not hold a current integration-review PASS',
+    }
+  }
+  return {
+    ok: true,
+    change: input.change,
+    archivedHead: input.archivedHead,
+    archivedPath: transition.archivedPath,
+    canonicalWorkspace: input.changeLead.assignment.canonicalWorkspace,
+    readyForMergeReport: true,
   }
 }

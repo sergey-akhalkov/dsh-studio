@@ -15,7 +15,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { type Definition, validateDefinition } from '../../src/host/definitions.ts'
 import { currentSpecDigest } from '../../src/host/evidence.ts'
 import {
+  acceptChangeLeadHandoff,
+  applyChangeLeadTick,
   applyLeadTick,
+  assembleChangeLeadLanes,
   beginSiblingHandoff,
   type CorrectionHandoffProof,
   childHandoffKey,
@@ -31,6 +34,8 @@ import {
   submitCodeOnlyCorrection,
   submitManagedReviewStarts,
   taskBaselineOf,
+  verifyArchivedChangeLeadCandidate,
+  verifyChangeLeadExitReadiness,
   verifyCodeOnlyCorrection,
   type WorkerHandoffReport,
 } from '../../src/host/execution/reviews.ts'
@@ -55,6 +60,7 @@ import {
   sectionSelector,
   taskIdOf,
 } from '../../src/host/tasks.ts'
+import { changeLeadAssignmentFixture } from './fixtures.ts'
 
 const containers: string[] = []
 
@@ -2680,5 +2686,408 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
       liveOwners: [{ root: wtR, owner: 'worker-other' }],
     })
     expect(liveReconciled).toMatchObject({ ok: false, code: 'live_owner' })
+  })
+})
+
+describe('Change Lead delivery, review handoffs and archive readiness', () => {
+  it('routes verified handoffs and lead-exclusive ticks to the accountable Change Lead and rejects forged work', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const wtAlpha = await addWorktree(root, container, 'wt-alpha', 'lane/alpha')
+    await write(wtAlpha, 'src/alpha/a.ts', 'export const alpha = 1\n')
+    const alphaHead = await commit(wtAlpha, 'alpha implementation')
+    const assignment = changeLeadAssignmentFixture({
+      change: 'auth',
+      canonicalWorkspace: await realpath(root),
+      leadSessionId: 'lead-1',
+      generation: 2,
+    })
+    const binding = { assignment, generation: 2 }
+    const report = reportFor({
+      root,
+      planKey: 'auth#1',
+      laneId: 'auth#1',
+      owner: 'worker-alpha',
+      baseHead,
+      implHead: alphaHead,
+      completedTaskIds: [alphaOne],
+      changedPaths: ['src/alpha/a.ts'],
+      branch: 'lane/alpha',
+      worktree: wtAlpha,
+    })
+    expect(
+      await acceptChangeLeadHandoff({
+        workspace: root,
+        report: { ...report, relinquished: false },
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false, code: 'worker_not_relinquished' })
+    expect(
+      await acceptChangeLeadHandoff({
+        workspace: root,
+        report,
+        changeLead: {
+          assignment: { ...assignment, canonicalWorkspace: '/worktrees/wt-foreign' },
+          generation: 2,
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'foreign_workspace' })
+    expect(
+      await acceptChangeLeadHandoff({
+        workspace: root,
+        report,
+        changeLead: { assignment, generation: 1 },
+      }),
+    ).toMatchObject({ ok: false, code: 'stale_generation' })
+    const accepted = await acceptChangeLeadHandoff({
+      workspace: root,
+      report,
+      changeLead: binding,
+    })
+    expect(accepted.ok).toBe(true)
+    if (!accepted.ok) return
+    expect(
+      await applyChangeLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        changeLead: { assignment, generation: 1 },
+      }),
+    ).toMatchObject({ ok: false, code: 'stale_generation' })
+    expect(
+      await applyLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        leadSessionId: 'worker-alpha',
+      }),
+    ).toMatchObject({ ok: false, code: 'not_lead' })
+    expect(
+      await applyChangeLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: true })
+
+    const wtForged = await addWorktree(root, container, 'wt-forged', 'lane/forged')
+    await write(
+      wtForged,
+      'openspec/changes/auth/reviews/aaaaaaaaaaaaaaaa.json',
+      '{"verdict":"PASS"}',
+    )
+    const forgedHead = await commit(wtForged, 'forged approval')
+    const forgedReport = reportFor({
+      root,
+      planKey: 'auth#1',
+      laneId: 'auth#1',
+      owner: 'worker-forged',
+      baseHead,
+      implHead: forgedHead,
+      completedTaskIds: [alphaOne],
+      changedPaths: ['openspec/changes/auth/reviews/aaaaaaaaaaaaaaaa.json'],
+      branch: 'lane/forged',
+      worktree: wtForged,
+    })
+    expect(
+      await acceptChangeLeadHandoff({
+        workspace: root,
+        report: forgedReport,
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false, code: 'worker_published_approval' })
+  })
+
+  it('connects the Change Lead to independent review starts and findings routing with scoped authority', async () => {
+    const { root } = await alphaRepo()
+    await write(
+      root,
+      'openspec/changes/auth/tasks.md',
+      `# Tasks
+
+## 1. Alpha (owns \`src/alpha/**\`)
+
+- [x] 1.1 Alpha one
+- [ ] 1.2 Alpha two
+
+## 2. Beta (owns \`src/beta/**\`)
+
+- [ ] 2.1 Beta one
+`,
+    )
+    await commit(root, 'checked task for review')
+    const assignment = changeLeadAssignmentFixture({
+      change: 'auth',
+      canonicalWorkspace: await realpath(root),
+      leadSessionId: 'lead-1',
+      generation: 1,
+    })
+    const definition = taskReviewDefinition()
+    const calls: ManagedReviewStartRequest[] = []
+    const submitted = await submitManagedReviewStarts({
+      workspace: root,
+      targets: [{ definition, change: 'auth', section: '1' }],
+      live: [],
+      settled: [],
+      changeLead: { assignment, generation: 1 },
+      start: async (request) => {
+        calls.push(request)
+        return { kind: 'started', runId: 'run-1' }
+      },
+    })
+    expect(submitted[0]).toMatchObject({ status: 'started', runId: 'run-1' })
+    expect(calls).toHaveLength(1)
+    const refusedCalls: ManagedReviewStartRequest[] = []
+    const foreign = await submitManagedReviewStarts({
+      workspace: root,
+      targets: [{ definition, change: 'other', section: '1' }],
+      live: [],
+      settled: [],
+      changeLead: { assignment, generation: 1 },
+      start: async (request) => {
+        refusedCalls.push(request)
+        return { kind: 'started' }
+      },
+    })
+    expect(foreign[0]).toMatchObject({ status: 'refused' })
+    expect(refusedCalls).toHaveLength(0)
+    const stale = await submitManagedReviewStarts({
+      workspace: root,
+      targets: [{ definition, change: 'auth', section: '1' }],
+      live: [],
+      settled: [],
+      changeLead: { assignment, generation: 0 },
+      start: async () => ({ kind: 'started' }),
+    })
+    expect(stale[0]).toMatchObject({ status: 'refused' })
+
+    const scenario = await findingsScenario()
+    const findingsBinding = {
+      assignment: changeLeadAssignmentFixture({
+        change: 'auth',
+        canonicalWorkspace: await realpath(scenario.root),
+        leadSessionId: 'lead-1',
+        generation: 1,
+      }),
+      generation: 1,
+    }
+    const replayed = await routeManagedFindings({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      accountableOwner: 'lead-1',
+      changeLead: findingsBinding,
+    })
+    expect(replayed.ok).toBe(true)
+    const wrongOwner = await routeManagedFindings({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      accountableOwner: 'worker-1',
+      changeLead: findingsBinding,
+    })
+    expect(wrongOwner.ok).toBe(false)
+    const staleFindings = await routeManagedFindings({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      accountableOwner: 'lead-1',
+      changeLead: { ...findingsBinding, generation: 0 },
+    })
+    expect(staleFindings.ok).toBe(false)
+  })
+
+  it('assembles lane heads, reuses integration readiness, and verifies archive before merge readiness', async () => {
+    const { root, container } = await repository()
+    const plan = `# Tasks
+
+## 1. Alpha (owns \`src/alpha/**\`)
+
+- [ ] 1.1 Alpha one
+`
+    await write(root, 'src/base.ts', 'export const base = 1\n')
+    await write(root, 'openspec/changes/auth/tasks.md', plan)
+    const baseHead = await commit(root, 'base')
+    const alphaOne = taskIdOf('Alpha one')
+    const assignment = changeLeadAssignmentFixture({
+      change: 'auth',
+      canonicalWorkspace: await realpath(root),
+      branch: 'main',
+      leadSessionId: 'lead-1',
+      generation: 1,
+    })
+    const binding = { assignment, generation: 1 }
+    const wtAlpha = await addWorktree(root, container, 'wt-alpha', 'lane/alpha')
+    await write(wtAlpha, 'src/alpha/a.ts', 'export const alpha = 1\n')
+    const alphaHead = await commit(wtAlpha, 'alpha implementation')
+    const accepted = await acceptChangeLeadHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-alpha',
+        baseHead,
+        implHead: alphaHead,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/alpha/a.ts'],
+        branch: 'lane/alpha',
+        worktree: wtAlpha,
+      }),
+      changeLead: binding,
+    })
+    expect(accepted.ok).toBe(true)
+    if (!accepted.ok) return
+    const ticked = await applyChangeLeadTick({
+      workspace: root,
+      handoffId: accepted.handoff.handoffId,
+      changeLead: binding,
+    })
+    expect(ticked.ok).toBe(true)
+    expect(
+      await verifyChangeLeadExitReadiness({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false, code: 'INCOMPLETE_LANE_ANCESTRY' })
+    const assembled = await assembleChangeLeadLanes({
+      workspace: root,
+      change: 'auth',
+      changeLead: binding,
+    })
+    expect(assembled.ok).toBe(true)
+    if (!assembled.ok) return
+    expect(assembled.included).toHaveLength(1)
+    expect(git(root, 'show', 'HEAD:openspec/changes/auth/tasks.md')).toContain(
+      '- [x] 1.1 Alpha one',
+    )
+    expect(
+      await verifyChangeLeadExitReadiness({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+
+    const portable = {
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task' as const,
+      taskId: alphaOne,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS' as const,
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    await write(root, `openspec/changes/auth/reviews/${alphaOne}.json`, JSON.stringify(portable))
+    const reviewedHead = await commit(root, 'portable approval')
+    const recordPath = '.dsh/workflows/records/spec-review/auth/spec.json'
+    await write(
+      root,
+      recordPath,
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: 'stale-digest',
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    expect(
+      await verifyChangeLeadExitReadiness({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    const specDigest = await currentSpecDigest(root, 'auth')
+    await write(
+      root,
+      recordPath,
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    const ready = await verifyChangeLeadExitReadiness({
+      workspace: root,
+      change: 'auth',
+      changeLead: binding,
+    })
+    expect(ready, JSON.stringify(ready)).toEqual({ ok: true, head: git(root, 'rev-parse', 'HEAD') })
+
+    const integrationRecordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
+    await write(
+      root,
+      integrationRecordPath,
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest: 'integration-digest',
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-12-17-auth')
+    const archivedHead = await commit(root, 'archive auth')
+    const archived = await verifyArchivedChangeLeadCandidate({
+      workspace: root,
+      change: 'auth',
+      changeLead: binding,
+      reviewedHead,
+      archivedHead,
+    })
+    expect(archived).toMatchObject({
+      ok: true,
+      change: 'auth',
+      archivedHead,
+      archivedPath: 'openspec/changes/archive/2026-12-17-auth',
+      readyForMergeReport: true,
+    })
+    await write(
+      root,
+      'openspec/changes/archive/2026-12-17-auth/reviews/aaaaaaaaaaaaaaaa.json',
+      '{"verdict":"PASS"}',
+    )
+    const tamperedHead = await commit(root, 'tamper archived approval')
+    expect(
+      await verifyArchivedChangeLeadCandidate({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+        reviewedHead,
+        archivedHead: tamperedHead,
+      }),
+    ).toMatchObject({ ok: false, code: 'ARCHIVE_TRANSITION_INVALID' })
+    await unlink(join(root, ...integrationRecordPath.split('/')))
+    expect(
+      await verifyArchivedChangeLeadCandidate({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+        reviewedHead,
+        archivedHead,
+      }),
+    ).toMatchObject({ ok: false, code: 'MISSING_INTEGRATION_PASS' })
   })
 })
