@@ -68,7 +68,15 @@ export function performanceObservation(
     source: 'sessions',
     durations: [10 * MINUTE, 12 * MINUTE, 14 * MINUTE],
     samples: 3,
-    ownerWaits: [{ from: T - 12 * MINUTE, to: T, recoverableMs: 2 * MINUTE, basis: 'confirmed' }],
+    ownerWaits: [
+      {
+        from: T - 12 * MINUTE,
+        to: T,
+        recoverableMs: 2 * MINUTE,
+        basis: 'confirmed',
+        taskId: 'task-1',
+      },
+    ],
     taskGraphs: [
       {
         id: 'task-1',

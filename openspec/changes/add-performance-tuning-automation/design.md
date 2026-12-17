@@ -110,9 +110,11 @@ ranking; tokens and tool calls are retained as separate resource observations wh
 remains explicitly unknown unless supported.
 
 For a window of `D` days, calculate owner impact as the difference between the durations of the observed
-and optimized interval unions divided by `D`. Before combining intervals, bound both confirmed and
-estimated owner savings by the proven reduction of the corresponding result's critical path; a
-confirmed wait for another result or a saving larger than that reduction is capped by the reduction.
+and optimized interval unions divided by `D`. Each `OwnerWait` names the engineering task (`taskId`) whose
+required result it waits for. Before combining intervals, bound each wait's recoverable range by the
+proven reduction of that task's critical path for the candidate; a wait with no matching task in the
+candidate's dependency graph contributes no owner saving and records an unknown. Apply this per-wait
+bound to confirmed and estimated waits separately, then union each capped set.
 
 Calculate engineering impact as the sum of task-level recoverable time divided by `D`. Count nested
 operations once within their owning task.
@@ -663,7 +665,7 @@ registry additions before applying the complete modified requirements.
 ## Round-four/five hardening (D3, D8, D10, D11, D12, D14, D16)
 
 - **D3/D8 investigation confirmations**: `performance_evidence` accepts `confirmations` keyed by a measured
-  candidate id. A confirmation supplies evidence fragments only — baseline, ownerWaits, task dependency
+  candidate id. A confirmation supplies evidence fragments only — baseline, task-bound ownerWaits, task dependency
   graphs, evidence-referenced factors, verification, coverage, interval/acceptance, resources, or explicit
   D8 gap justification. The Host merges them with production observations, recomputes impact/gates, and
   rejects unmatched ids; it never accepts a prebuilt candidate, title, or verified status. A five-minute

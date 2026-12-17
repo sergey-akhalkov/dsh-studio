@@ -49,7 +49,9 @@ committed contracts. The serial integration tail owns shared Host registration a
       of engineering savings, partial overlaps, owner-decision waits, increased resource use, and that
       `unit` is carried from observations/candidates so tokens/tool calls remain resources and only ms durations rank.
       Verify both confirmed and estimated owner savings are capped by the proven critical-path reduction,
-      including the 12/10/6-minute review/test case in either mode.
+      including the 12/10/6-minute review/test case in either mode. Verify two concurrent tasks with
+      unequal critical paths cap each task-bound wait before unioning intervals, yielding zero owner
+      saving and quiet selection in both modes, and that waits without a matching task stay unknown.
 - [x] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
       thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
       sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and

@@ -316,6 +316,7 @@ describe('spec-review regressions', () => {
                     to: T,
                     recoverableMs: 6 * MINUTE,
                     basis,
+                    taskId: 'task-1',
                   },
                 ],
                 taskGraphs: [
@@ -364,6 +365,166 @@ describe('spec-review regressions', () => {
         confirmed: { lowerMs: 2 * MINUTE, upperMs: 2 * MINUTE },
       },
     })
+  })
+
+  it('caps each owner wait by its own task critical path before unioning intervals', async () => {
+    const observations = [12, 13, 14].map((minutes, index) => ({
+      id: 'workflows:phase:review',
+      component: 'workflows',
+      lossClass: 'owner-wait',
+      mechanism: 'review admission',
+      source: 'workflows' as const,
+      unit: 'ms',
+      durations: [minutes * MINUTE],
+      runId: `run-${String(index)}`,
+      occurrences: 1,
+    }))
+    const taskGraphs = [
+      {
+        id: 'task-constrained',
+        operations: [
+          {
+            id: 'review',
+            durationMs: 12 * MINUTE,
+            dependsOn: [],
+            candidateId: 'workflows:phase:review',
+            baselineMs: 6 * MINUTE,
+          },
+          { id: 'tests', durationMs: 12 * MINUTE, dependsOn: [] },
+        ],
+      },
+      {
+        id: 'task-open',
+        operations: [
+          {
+            id: 'review',
+            durationMs: 12 * MINUTE,
+            dependsOn: [],
+            candidateId: 'workflows:phase:review',
+            baselineMs: 6 * MINUTE,
+          },
+          { id: 'tests', durationMs: 6 * MINUTE, dependsOn: [] },
+        ],
+      },
+    ]
+    const collect = (basis: 'confirmed' | 'estimated') =>
+      collectPerformanceEvidence(
+        { window: 'current' },
+        deps(
+          [
+            {
+              name: 'sessions',
+              required: true,
+              read: () => Promise.resolve({ ok: true as const, observations }),
+            },
+          ],
+          {
+            confirmations: [
+              {
+                candidateId: 'workflows:phase:review',
+                baseline: {
+                  durationMs: 6 * MINUTE,
+                  source: 'controlled',
+                  attainable: true,
+                  samples: 3,
+                },
+                ownerWaits: [
+                  {
+                    from: T - 12 * MINUTE,
+                    to: T,
+                    recoverableMs: 12 * MINUTE,
+                    basis,
+                    taskId: 'task-constrained',
+                  },
+                  {
+                    from: T - 12 * MINUTE,
+                    to: T,
+                    recoverableMs: 12 * MINUTE,
+                    basis,
+                    taskId: 'task-open',
+                  },
+                ],
+                taskGraphs,
+                factors: { Q: { score: 3, evidence: 'q' }, A: { score: 3, evidence: 'a' } },
+                verification: 'compare next window',
+                coverage: 1,
+              },
+            ],
+          },
+        ),
+      )
+    for (const basis of ['confirmed', 'estimated'] as const) {
+      const result = await collect(basis)
+      expect(result.ok).toBe(true)
+      if (!result.ok) continue
+      const candidate = result.candidates[0]
+      expect(candidate).toMatchObject({
+        gate: expect.arrayContaining(['no-positive-impact']),
+        impact: { [basis]: { lowerMs: 0, upperMs: 0 } },
+      })
+      const entries = register(result.candidates)
+      expect(
+        selectPerformanceFinding({
+          ranking: rankCandidates(entries),
+          entries,
+          reconciliations: [],
+        }).outcome,
+      ).toBe('quiet')
+    }
+  })
+
+  it('leaves owner impact unknown when a wait is not bound to a task', async () => {
+    const base = reviewObservations()[0] as PerformanceObservation
+    const result = await collectPerformanceEvidence(
+      { window: 'current' },
+      deps(
+        [
+          {
+            name: 'sessions',
+            required: true,
+            read: () => Promise.resolve({ ok: true as const, observations: reviewObservations() }),
+          },
+        ],
+        {
+          confirmations: [
+            {
+              candidateId: base.id,
+              baseline: {
+                durationMs: 6 * MINUTE,
+                source: 'controlled',
+                attainable: true,
+                samples: 3,
+              },
+              ownerWaits: [
+                { from: T - 12 * MINUTE, to: T, recoverableMs: 4 * MINUTE, basis: 'confirmed' },
+              ],
+              taskGraphs: [
+                {
+                  id: 'task-1',
+                  operations: [
+                    {
+                      id: 'review',
+                      durationMs: 12 * MINUTE,
+                      dependsOn: [],
+                      candidateId: base.id,
+                      baselineMs: 6 * MINUTE,
+                    },
+                  ],
+                },
+              ],
+              factors: { Q: { score: 2, evidence: 'q' }, A: { score: 2, evidence: 'a' } },
+              verification: 'compare next window',
+              coverage: 1,
+            },
+          ],
+        },
+      ),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const candidate = result.candidates[0]
+    expect(candidate?.impact?.confirmed).toBeUndefined()
+    expect(candidate?.impact?.unknown).toContain('owner-wait-unlinked:confirmed')
   })
 
   it('keeps temporal duration coverage independent of token usage coverage', async () => {
@@ -469,7 +630,13 @@ describe('spec-review regressions', () => {
         samples: 3,
       },
       ownerWaits: [
-        { from: T - 12 * MINUTE, to: T, recoverableMs: 4 * MINUTE, basis: 'confirmed' as const },
+        {
+          from: T - 12 * MINUTE,
+          to: T,
+          recoverableMs: 4 * MINUTE,
+          basis: 'confirmed' as const,
+          taskId: 'task',
+        },
       ],
       taskGraphs: [
         {

@@ -409,6 +409,20 @@ independently and MUST NOT combine them into a weighted score.
 - **THEN** confirmed owner impact is ten minutes and engineering impact is 100 task-minutes for that
   observation
 
+#### Scenario: Concurrent results have unequal critical paths
+
+- **WHEN** two concurrent tasks each review for 12 minutes with an attainable six-minute baseline, one
+  is followed by mandatory 12-minute tests and the other by six-minute tests, and the owner waits for
+  both results in confirmed or estimated mode
+- **THEN** each wait is capped by its own task's proven critical-path reduction before the intervals are
+  unioned, owner impact is zero, the candidate carries `no-positive-impact`, and selection is quiet
+
+#### Scenario: An owner wait has no task binding
+
+- **WHEN** a confirmed or estimated owner wait has no `taskId` or names no task in the candidate's
+  dependency graph
+- **THEN** it contributes no owner saving and the candidate records the wait as unknown
+
 #### Scenario: Resource consumption increases
 
 - **WHEN** an optimization shortens the critical path but increases measured CPU consumption

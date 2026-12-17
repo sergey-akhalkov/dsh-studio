@@ -111,7 +111,15 @@ function observation(overrides: Partial<PerformanceObservation> = {}): Performan
     source: 'sessions',
     durations: [10 * MINUTE, 12 * MINUTE, 14 * MINUTE],
     samples: 3,
-    ownerWaits: [{ from: T - 12 * MINUTE, to: T, recoverableMs: 2 * MINUTE, basis: 'confirmed' }],
+    ownerWaits: [
+      {
+        from: T - 12 * MINUTE,
+        to: T,
+        recoverableMs: 2 * MINUTE,
+        basis: 'confirmed',
+        taskId: 'task-1',
+      },
+    ],
     taskGraphs: [
       {
         id: 'task-1',
@@ -767,6 +775,7 @@ describe('review regressions', () => {
                   to: T + 5 * MINUTE,
                   recoverableMs: 5 * MINUTE,
                   basis: 'confirmed',
+                  taskId: 'task-1',
                 },
               ],
             }),

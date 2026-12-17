@@ -457,7 +457,9 @@ describe('performance host integration review regressions', () => {
     const confirmation = (basis: 'confirmed' | 'estimated') => ({
       candidateId: 'workflows:phase:tool:read',
       baseline: { durationMs: 6 * MINUTE, source: 'controlled', attainable: true, samples: 3 },
-      ownerWaits: [{ from: T - 12 * MINUTE, to: T, recoverableMs: 4 * MINUTE, basis }],
+      ownerWaits: [
+        { from: T - 12 * MINUTE, to: T, recoverableMs: 4 * MINUTE, basis, taskId: 'task-1' },
+      ],
       taskGraphs: [
         {
           id: 'task-1',

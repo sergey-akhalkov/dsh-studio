@@ -97,6 +97,11 @@ export interface EvidenceQuery {
 export interface OwnerWait {
   readonly from: number
   readonly to: number
+  /**
+   * The engineering task whose result this wait depends on. A wait without a
+   * matching task in the candidate's task graph has unknown owner impact.
+   */
+  readonly taskId?: string
   readonly recoverableMs: number
   readonly lowerMs?: number
   readonly upperMs?: number

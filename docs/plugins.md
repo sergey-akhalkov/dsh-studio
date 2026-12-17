@@ -2167,7 +2167,7 @@ remove the profile with `Remove-Item ~/.dsh/profiles/dev` (or wherever `DSH_HOME
 ### Performance round-six hardening
 
 - Publisher authorization now reads the clock at every external write (not once at tool entry), so an expired lease refuses create/reopen/label/comment even if it expires during GitHub reads.
-- Performance evidence confirmations require proven critical-path impact, preserve interval/acceptance with explicit conflicts, clip owner waits to the window, count recent direct repeats against confirmed baselines, and ignore unconfirmed gap exposure numbers. Registered Vitest evidence applies expanded session exclusions and unknown-origin reports fail closed when exclusions exist. Canonical titles use ASCII - consistently and freeze rejects date/version/percent suffixes; numeric boundaries include decimals; remainder reconciliation updates gap criteria; minimum phrases accept E2E/p95 modifiers.
+- Performance evidence confirmations require proven critical-path impact, bind each owner wait to its engineering task and cap it by that task's critical-path reduction before unioning intervals (unbound waits stay unknown), preserve interval/acceptance with explicit conflicts, clip owner waits to the window, count recent direct repeats against confirmed baselines, and ignore unconfirmed gap exposure numbers. Registered Vitest evidence applies expanded session exclusions and unknown-origin reports fail closed when exclusions exist. Canonical titles use ASCII - consistently and freeze rejects date/version/percent suffixes; numeric boundaries include decimals; remainder reconciliation updates gap criteria; minimum phrases accept E2E/p95 modifiers.
 
 
 ### Performance section3 follow-through

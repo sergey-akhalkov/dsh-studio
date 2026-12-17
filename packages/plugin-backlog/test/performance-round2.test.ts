@@ -1512,6 +1512,7 @@ describe('round2 production source regressions', () => {
                         to: base,
                         recoverableMs: 2 * MINUTE,
                         basis: 'confirmed',
+                        taskId: 'task-1',
                       },
                     ],
                     taskGraphs: [

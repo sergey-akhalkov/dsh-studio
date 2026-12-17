@@ -162,6 +162,9 @@ in the same section order.
   `D8` gap confirmation requires explicit `blockedDecision`, `missingMeasurement`, non-blank
   `checkedSources`/`acceptance`; exposure is derived from measured duration sum. Shared export
   `SUBSTANTIVE_GAP_MS = 300000` is the single floor for raw and ready gaps.
+- Each `OwnerWait` carries optional `taskId` naming an `EngineeringTask` in `taskGraphs`. Before owner-wait
+  intervals are unioned, its recoverable bounds are capped by that task's proven `taskRecoverableMs` for the
+  candidate; a missing or unmatched `taskId` contributes no owner saving and adds an unknown marker.
 - `performance_evidence` evidence sources: review records resolve runs by runId; Vitest reports expose
   optional `sessionId`/`dshSessionId`/`session` and `runId`; session hierarchy errors mark workflow/review
   sources unavailable with no observations, never silently unexcluded.

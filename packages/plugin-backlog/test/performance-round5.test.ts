@@ -477,6 +477,7 @@ describe('round5 schedule, window, ranking, and reconciliation regressions', () 
             to: T - DAY,
             recoverableMs: 4 * MINUTE,
             basis,
+            taskId: 'task-1',
           },
         ],
         taskGraphs: [

@@ -569,12 +569,47 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     }
   }
   const engineering = engineeringOf(merged.taskGraphs, first.id)
-  const observedConfirmed = ownerImpactRange(
-    merged.ownerWaits.filter((wait) => wait.basis === 'confirmed'),
-  )
-  const observedEstimated = ownerImpactRange(
-    merged.ownerWaits.filter((wait) => wait.basis === 'estimated'),
-  )
+  const taskById = new Map(merged.taskGraphs.map((task) => [task.id, task] as const))
+  const boundedWaits = (
+    basis: 'confirmed' | 'estimated',
+  ): { readonly waits: OwnerWait[]; readonly unknown: string[] } => {
+    const waits: OwnerWait[] = []
+    const unknown: string[] = []
+    for (const wait of merged.ownerWaits) {
+      if (wait.basis !== basis || wait.ownerDecision === true) continue
+      if (wait.taskId === undefined) {
+        const marker = `owner-wait-unlinked:${basis}`
+        if (!unknown.includes(marker)) unknown.push(marker)
+        continue
+      }
+      const task = taskById.get(wait.taskId)
+      if (task === undefined) {
+        const marker = `owner-wait-task-unresolved:${basis}`
+        if (!unknown.includes(marker)) unknown.push(marker)
+        continue
+      }
+      const recovery = taskRecoverableMs(task, first.id)
+      if (!recovery.supported) {
+        const marker = `owner-wait-unproven:${basis}`
+        if (!unknown.includes(marker)) unknown.push(marker)
+        continue
+      }
+      // Bind this wait to its own task's proven critical-path reduction before
+      // overlapping intervals are unioned.
+      const reduction = Math.max(0, recovery.recoverableMs ?? 0)
+      waits.push({
+        ...wait,
+        recoverableMs: Math.min(wait.recoverableMs, reduction),
+        lowerMs: Math.min(wait.lowerMs ?? wait.recoverableMs, reduction),
+        upperMs: Math.min(wait.upperMs ?? wait.recoverableMs, reduction),
+      })
+    }
+    return { waits, unknown }
+  }
+  const confirmedWaits = boundedWaits('confirmed')
+  const estimatedWaits = boundedWaits('estimated')
+  const observedConfirmed = ownerImpactRange(confirmedWaits.waits)
+  const observedEstimated = ownerImpactRange(estimatedWaits.waits)
   // Measured excess over the fastest attained comparable run is recorded as a
   // baseline signal. It never proves an optimization by itself: dependencies,
   // mechanism confidence, critical-path impact and verification still need
@@ -631,6 +666,8 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
   const estimated = boundedByCriticalPath(estimatedRange)
   const unknown = [
     ...engineering.unknown,
+    ...confirmedWaits.unknown,
+    ...estimatedWaits.unknown,
     ...(merged.conflictConfirmed ? ['owner-impact-conflict:confirmed'] : []),
     ...(merged.conflictEstimated ? ['owner-impact-conflict:estimated'] : []),
     ...(merged.intervalConflict ? ['interval-conflict'] : []),
