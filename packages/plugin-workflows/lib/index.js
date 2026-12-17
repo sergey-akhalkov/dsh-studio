@@ -10253,9 +10253,9 @@ export function apply(ctx, config = {}, observers) {
                     !relWorkdir.startsWith('../') &&
                     !relWorkdir.startsWith('..\\'));
             const managed = await managedMergeDecision(workspace, command);
-            if (managed.kind === 'ignore' ||
-                managed.kind === 'lane-assembly' ||
-                managed.kind === 'deny') {
+            if (managed.kind === 'deny')
+                return managedMergeFailure(managed.reason);
+            if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {
                 return await next();
             }
             if (!inside) {
