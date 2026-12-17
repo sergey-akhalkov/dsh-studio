@@ -1998,6 +1998,90 @@ describe('change-level dependency scheduling', () => {
       requiresFreshVerification: true,
     })
   })
+
+  it('reconciles across the full parent revision chain and requires reconciliation when the chain is incomplete', () => {
+    const tracked = [
+      {
+        consumer: 'daily',
+        predecessor: 'backlog',
+        kind: 'implementation' as const,
+        pinnedRevision: 'impl-v1',
+        inputPaths: ['packages/backlog/src'],
+      },
+    ]
+    const sequential = reconcileDependentInputs({
+      tracked,
+      updates: [
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v1',
+          newRevision: 'impl-v2',
+          changedPaths: ['packages/backlog/src/index.ts'],
+        },
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v2',
+          newRevision: 'impl-v3',
+          changedPaths: ['docs/backlog.md'],
+        },
+      ],
+    })
+    expect(sequential.affected).toEqual([
+      {
+        consumer: 'daily',
+        predecessor: 'backlog',
+        kind: 'implementation',
+        previousRevision: 'impl-v1',
+        newRevision: 'impl-v3',
+        affectedPaths: ['packages/backlog/src/index.ts'],
+        requiresReconciliation: true,
+        requiresFreshVerification: true,
+      },
+    ])
+    expect(sequential.unaffected).toEqual([])
+    expect(sequential.alreadyReconciled).toEqual([])
+
+    const incomplete = reconcileDependentInputs({
+      tracked,
+      updates: [
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v2',
+          newRevision: 'impl-v3',
+          changedPaths: ['docs/backlog.md'],
+        },
+      ],
+    })
+    expect(incomplete.affected).toHaveLength(1)
+    expect(incomplete.affected[0]).toMatchObject({
+      consumer: 'daily',
+      previousRevision: 'impl-v1',
+      newRevision: 'impl-v3',
+      requiresReconciliation: true,
+      requiresFreshVerification: true,
+    })
+    expect(incomplete.unaffected).toEqual([])
+
+    const alreadyCurrent = reconcileDependentInputs({
+      tracked: [{ ...tracked[0], pinnedRevision: 'impl-v2' }],
+      updates: [
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v1',
+          newRevision: 'impl-v2',
+          changedPaths: ['packages/backlog/src/index.ts'],
+        },
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v2',
+          newRevision: 'impl-v3',
+          changedPaths: ['docs/backlog.md'],
+        },
+      ],
+    })
+    expect(alreadyCurrent.affected).toEqual([])
+    expect(alreadyCurrent.unaffected).toEqual(['daily'])
+  })
 })
 
 describe('assessment triggers, deadlines and suspension', () => {
