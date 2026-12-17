@@ -286,7 +286,11 @@ function laneStatusApi(
 /** The implementation Host tool over one workspace and its command seams. */
 function implementationTool(
   root: string,
-  stubs: { readonly git: Stub; readonly gh: Stub; readonly openspec: Stub },
+  stubs: {
+    readonly git: CommandRunner
+    readonly gh: CommandRunner
+    readonly openspec: CommandRunner
+  },
   reviews: ReviewStatusApi = { summaries: () => Promise.resolve({}) },
   receipts: AutomationReceiptApi = receiptApi(),
   now: () => number = () => NOW,

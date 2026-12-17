@@ -2063,7 +2063,15 @@ describe('change-level dependency scheduling', () => {
     expect(incomplete.unaffected).toEqual([])
 
     const alreadyCurrent = reconcileDependentInputs({
-      tracked: [{ ...tracked[0], pinnedRevision: 'impl-v2' }],
+      tracked: [
+        {
+          consumer: 'daily',
+          predecessor: 'backlog',
+          kind: 'implementation',
+          pinnedRevision: 'impl-v2',
+          inputPaths: ['packages/backlog/src'],
+        },
+      ],
       updates: [
         {
           change: 'backlog',
