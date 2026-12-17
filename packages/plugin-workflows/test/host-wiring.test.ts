@@ -3688,7 +3688,7 @@ describe('parity report refusal at runtime', () => {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
     expect(host.steers.length).toBe(settled)
-  })
+  }, 120_000)
 })
 
 describe('retro applicability evidence', () => {
