@@ -2981,6 +2981,19 @@ export class ContinuousExecutionManager implements ExecutionService {
           current: true,
         })
       }
+      for (const attempt of Object.values(state.assignments)) {
+        if (attempt.executionId !== executionId || attempt.confirmedAt === undefined) continue
+        if (attempt.attemptState !== 'exited' && attempt.attemptState !== 'failed') continue
+        const obligationId = `${executionId}:worker_end:${attempt.assignmentId}`
+        if (managerState.leadObligations?.[obligationId] !== undefined) continue
+        obligations.push({
+          id: `handoff:${obligationId}`,
+          kind: 'handoff',
+          state: 'pending',
+          verified: false,
+          current: true,
+        })
+      }
     }
     const started =
       lanes.some((lane) => lane.state !== 'planned') ||
