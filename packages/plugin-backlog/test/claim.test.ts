@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { activeClaim, claimRef, createClaim, releaseClaim, renewClaim } from '../src/host/claim.ts'
 import type { GithubApi } from '../src/host/github.ts'
-import { readClaimRecord, writeClaimRecord } from '../src/host/state.ts'
+import { appendJournalEntry, readClaimRecord, writeClaimRecord } from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -69,7 +69,11 @@ describe('implementation claim', () => {
   it('renews a live claim and releases it only after confirmed handoff', async () => {
     const root = await tempRoot()
     const { api, requests } = fakeApi((request) =>
-      request.method === 'DELETE' ? { status: 204, data: {} } : created(),
+      request.method === 'DELETE'
+        ? { status: 204, data: {} }
+        : request.method === 'GET'
+          ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+          : created(),
     )
     const claim = await createClaim({
       root,
@@ -135,7 +139,7 @@ describe('implementation claim', () => {
       confirmHandoff: () => Promise.resolve(true),
     })
     expect(released.released).toBe(true)
-    expect(requests.map((entry) => entry.method)).toEqual(['POST', 'DELETE'])
+    expect(requests.map((entry) => entry.method)).toEqual(['POST', 'GET', 'DELETE'])
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
   })
 
@@ -328,6 +332,7 @@ describe('implementation claim', () => {
     const root = await tempRoot()
     let posts = 0
     let refPresent = true
+    let reads = 0
     const { api } = fakeApi((request) => {
       if (request.method === 'POST') {
         posts += 1
@@ -337,8 +342,13 @@ describe('implementation claim', () => {
         return { status: 201, data: { ref: claimRef('one'), object: { sha: SHA } } }
       }
       if (request.method === 'GET') {
+        reads += 1
         // The ref is still invisible to the read after the late create.
-        return { status: 404, data: {} }
+        return reads <= 2 && refPresent
+          ? { status: 404, data: {} }
+          : refPresent
+            ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+            : { status: 404, data: {} }
       }
       if (request.method === 'DELETE') {
         refPresent = false
@@ -372,7 +382,7 @@ describe('implementation claim', () => {
         token: 'app-token',
         api,
         runId: 'run-1',
-        now: 2_000,
+        now: 3_000,
       }),
     ).toEqual({ released: true })
     expect(refPresent).toBe(false)
@@ -531,7 +541,9 @@ describe('implementation claim', () => {
     const { api, requests } = fakeApi((request) =>
       request.method === 'DELETE'
         ? { status: 204, data: {} }
-        : { status: 201, data: { ref: claimRef('one'), object: { sha: SHA } } },
+        : request.method === 'GET'
+          ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+          : { status: 201, data: { ref: claimRef('one'), object: { sha: SHA } } },
     )
     const result = await createClaim({
       root,
@@ -546,6 +558,7 @@ describe('implementation claim', () => {
     })
     expect(result).toMatchObject({ created: true, claim: { runId: 'run-2' } })
     expect(requests.map((request) => `${request.method} ${request.path}`)).toEqual([
+      'GET /repos/owner/name/git/ref/heads/automation/claim/one',
       'DELETE /repos/owner/name/git/refs/heads/automation/claim/one',
       'POST /repos/owner/name/git/refs',
     ])
@@ -575,7 +588,11 @@ describe('implementation claim', () => {
 
   it('releases only its own live claim and deletes the ref', async () => {
     const root = await tempRoot()
-    const { api, requests } = fakeApi(() => ({ status: 204, data: {} }))
+    const { api, requests } = fakeApi((request) =>
+      request.method === 'GET'
+        ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+        : { status: 204, data: {} },
+    )
     await writeClaimRecord(root, {
       change: 'one',
       ref: claimRef('one'),
@@ -607,9 +624,10 @@ describe('implementation claim', () => {
         api,
         runId: 'run-1',
         now: 11_000,
+        confirmHandoff: () => Promise.resolve(true),
       }),
     ).toEqual({ released: true })
-    expect(requests[0]).toMatchObject({
+    expect(requests[1]).toMatchObject({
       method: 'DELETE',
       path: '/repos/owner/name/git/refs/heads/automation/claim/one',
     })
@@ -664,6 +682,11 @@ describe('implementation claim', () => {
         refSha = (request.body as { sha?: string }).sha
         return created(refSha)
       }
+      if (request.method === 'GET') {
+        return refSha === undefined
+          ? { status: 404, data: {} }
+          : { status: 200, data: { ref: claimRef('one'), object: { sha: refSha } } }
+      }
       if (request.method === 'DELETE') {
         const existed = refSha !== undefined
         refSha = undefined
@@ -716,8 +739,225 @@ describe('implementation claim', () => {
         runId: 'run-2',
         attempt: second.claim.attempt,
         now: 3_100,
+        confirmHandoff: () => Promise.resolve(true),
       }),
     ).resolves.toEqual({ released: true })
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
+  })
+
+  it('refuses to release a live claim without a confirmed handoff and keeps its ref', async () => {
+    const root = await tempRoot()
+    const { api, requests } = fakeApi((request) =>
+      request.method === 'GET'
+        ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+        : request.method === 'DELETE'
+          ? { status: 204, data: {} }
+          : created(),
+    )
+    const claim = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 1_000,
+    })
+    expect(claim.created).toBe(true)
+    expect(
+      await releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        now: 2_000,
+      }),
+    ).toEqual({ released: false, reason: 'unconfirmed' })
+    expect(
+      await releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        now: 2_000,
+        confirmHandoff: () => Promise.resolve(false),
+      }),
+    ).toEqual({ released: false, reason: 'unconfirmed' })
+    expect(requests.filter((request) => request.method === 'DELETE')).toHaveLength(0)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1', refSha: SHA })
+  })
+
+  it('renews the live lease when the owner run repeats its create', async () => {
+    const root = await tempRoot()
+    const { api, requests } = fakeApi(() => created())
+    const first = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 1_000,
+    })
+    expect(first.created).toBe(true)
+    const again = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 50_000,
+    })
+    expect(again).toMatchObject({ created: true, claim: { expiresAt: 110_000 } })
+    expect(requests).toHaveLength(1)
+    await expect(
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: 'b'.repeat(40),
+        runId: 'run-1',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now: 60_000,
+      }),
+    ).rejects.toThrow(/records commit/u)
+  })
+
+  it('keeps both sides when the expired claim ref moved to another commit', async () => {
+    const root = await tempRoot()
+    const other = 'b'.repeat(40)
+    const remote = { ref: claimRef('one'), sha: SHA }
+    const { api, requests } = fakeApi((request) => {
+      if (request.method === 'GET') {
+        return { status: 200, data: { ref: remote.ref, object: { sha: remote.sha } } }
+      }
+      if (request.method === 'DELETE') return { status: 204, data: {} }
+      remote.sha = (request.body as { sha?: string }).sha ?? SHA
+      return created(remote.sha)
+    })
+    const createdClaim = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 1_000,
+      token: 'app-token',
+      api,
+      now: 1_000,
+    })
+    if (!createdClaim.created) throw new Error('the first claim was not created')
+    remote.sha = other
+    const before = requests.length
+    await expect(
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: 'c'.repeat(40),
+        runId: 'run-2',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now: 61_000,
+      }),
+    ).rejects.toThrow(/points to .*not the recorded commit/u)
+    expect(
+      requests.slice(before).map((request) => `${request.method} ${request.path}`),
+    ).toEqual(['GET /repos/owner/name/git/ref/heads/automation/claim/one'])
+    expect(remote.sha).toBe(other)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({
+      runId: 'run-1',
+      attempt: createdClaim.claim.attempt,
+      sha: SHA,
+    })
+  })
+
+  it('refuses expired takeover while a publication of the change is unsettled', async () => {
+    const root = await tempRoot()
+    const { api, requests } = fakeApi(() => created())
+    await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 1_000,
+      token: 'app-token',
+      api,
+      now: 1_000,
+    })
+    await appendJournalEntry(root, {
+      kind: 'publication',
+      key: 'implementation-pr/one',
+      phase: 'attempted',
+      runId: 'run-1',
+      owner: { job: 'implementation', runId: 'run-1' },
+      attempt: 'pub-1',
+      change: 'one',
+      data: { destination: 'pr/implementation/one', revision: SHA, branch: 'automation/impl/one' },
+    })
+    const before = requests.length
+    await expect(
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-2',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now: 61_000,
+      }),
+    ).rejects.toThrow(/unfinished publication/u)
+    expect(requests.slice(before)).toEqual([])
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1' })
+    expect(await activeClaim(root, 'one', () => 2_000)).toBeUndefined()
+  })
+
+  it('releases an expired claim only while the remote ref still matches the record', async () => {
+    const root = await tempRoot()
+    const record = {
+      change: 'one',
+      ref: claimRef('one'),
+      sha: SHA,
+      runId: 'run-1',
+      attempt: 'attempt-1',
+      acquiredAt: 1_000,
+      expiresAt: 2_000,
+      refSha: SHA,
+    }
+    await writeClaimRecord(root, record)
+    const { api, requests } = fakeApi((request) =>
+      request.method === 'GET'
+        ? { status: 200, data: { ref: claimRef('one'), object: { sha: 'b'.repeat(40) } } }
+        : { status: 204, data: {} },
+    )
+    expect(
+      await releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        now: 3_000,
+      }),
+    ).toEqual({ released: false, reason: 'mismatch' })
+    expect(requests.map((request) => request.method)).toEqual(['GET'])
+    expect(await readClaimRecord(root, 'one')).toEqual(record)
   })
 })

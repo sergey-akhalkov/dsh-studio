@@ -1161,6 +1161,8 @@ export interface ClaimRecord {
   readonly attempt: string
   readonly acquiredAt: number
   readonly expiresAt: number
+  /** The lease duration renewed while the owner still holds the claim. */
+  readonly ttlMs?: number
   /** Set after the GitHub Create Reference response was read back. */
   readonly refSha?: string
 }
