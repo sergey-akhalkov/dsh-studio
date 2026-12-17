@@ -853,6 +853,18 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
+  // An interrupted archive cycle stays cancelled until restoration removes the
+  // archive record; confirming the reply closes only the remark, never the merge ban.
+  if (archive !== undefined && archive.interruptedAt !== undefined) {
+    return {
+      ...base,
+      action: 'unarchive',
+      reasons: [
+        'the archive transition was interrupted; restore the change, repeat reviews, and obtain fresh approval before another archive cycle',
+      ],
+      ignored,
+    }
+  }
   // Any unconfirmed owner remark blocks the approval-dependent path; neither an
   // approval nor an archive commit is evidence that the app replied to it.
   if (archive !== undefined && remarks.length > 0) {
@@ -2565,6 +2577,24 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           }
           // Deliver every outstanding owner remark to the original issue session(s)
           // whose exact backlinks the pull-request body names.
+          // Record the archive interruption before any remark is delivered, so a
+          // later confirm-reply can close only the remark and never restore merge authority.
+          for (const entry of refreshed.entries) {
+            const archive = entry.monitor?.archive
+            if (archive === undefined || archive.interruptedAt !== undefined) continue
+            const decision = decisions.find(
+              (candidate) => candidate.number === entry.pullRequest.number,
+            )
+            if (decision?.action !== 'unarchive' || (decision.remarks ?? []).length === 0) continue
+            await writeMonitorRecord(root, entry.pullRequest.number, {
+              ...entry.monitor,
+              archive: {
+                ...archive,
+                interruptedAt: new Date(now()).toISOString(),
+                interruption: (decision.remarks ?? []).map((remark) => remark.reason).join('; '),
+              },
+            })
+          }
           const remarkDeliveries: Array<Record<string, unknown>> = []
           const session = deps.sessions?.()
           if (
@@ -3940,7 +3970,19 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           }
           const lostBeforeArchive = await lostLease()
           if (lostBeforeArchive !== undefined) return lostBeforeArchive
-          if (action === 'unarchive') return unarchiveChange(io)
+          if (action === 'unarchive') {
+            if (records?.archive !== undefined && records.archive.interruptedAt === undefined) {
+              await writeMonitorRecord(root, number, {
+                ...records,
+                archive: {
+                  ...records.archive,
+                  interruptedAt: new Date(now()).toISOString(),
+                  interruption: 'archive interrupted by owner feedback',
+                },
+              })
+            }
+            return unarchiveChange(io)
+          }
           const h1 = typeof args.h1 === 'string' ? args.h1 : ''
           if (action === 'commit-archive') return commitArchive({ ...io, h1 })
           if (!COMMIT.test(h1)) {

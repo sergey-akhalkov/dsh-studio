@@ -3553,6 +3553,125 @@ describe('monitor P0 regressions', () => {
     expect(['approve', 'merge']).not.toContain(reviewBody?.action)
   })
 
+  it('keeps the archive merge cancelled after confirm-reply until restoration and fresh approval', async () => {
+    const ownerBody = 'Please revise the implementation before merging.'
+    const ownerRemark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 901,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: ownerBody,
+          },
+        ],
+      }),
+      IDENTITY,
+    ).find((remark) => remark.id === 'comment:901')
+    if (ownerRemark === undefined) throw new Error('missing owner remark')
+    const current = await harness({
+      headRefOid: NEXT,
+      headRefName: 'automation/impl/auth',
+      comments: [
+        {
+          id: 901,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: ownerBody,
+        },
+        {
+          id: 902,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Revised in the next revision.\n\n${replyMarker(ownerRemark)}`,
+        },
+      ],
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T01:30:00.000Z',
+      },
+    })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    let archiveAtDelivery: Record<string, unknown> | undefined
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: async () => {
+          archiveAtDelivery = (await readMonitorRecord(current.root, 5))?.archive as
+            | Record<string, unknown>
+            | undefined
+          return { accepted: true }
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    expect(archiveAtDelivery?.interruptedAt).toBeTypeOf('string')
+    expect((await readMonitorRecord(current.root, 5))?.archive?.interruptedAt).toBeTypeOf('string')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    const confirmed = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:901'] })
+    const afterReply = await readMonitorRecord(current.root, 5)
+    expect(afterReply?.processedRemarks?.['comment:901']).toBe(ownerRemark.revision)
+    expect(afterReply?.archive?.interruptedAt).toBeTypeOf('string')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(
+      current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge'),
+    ).toBe(false)
+  })
+
   it('identifies every inline review comment by its own id and confirms only its own thread', () => {
     const remarks = outstandingRemarks(
       entry({
