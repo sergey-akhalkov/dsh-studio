@@ -855,8 +855,10 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
       $selected = $null
       foreach ($candidate in $versions) {
         if ($null -eq $selected) { $selected = $candidate; continue }
-        $candidateStamp = [long]$candidate.publishTimestamp
-        $selectedStamp = [long]$selected.publishTimestamp
+        $candidateProperty = $candidate.PSObject.Properties['publishTimestamp']
+        $selectedProperty = $selected.PSObject.Properties['publishTimestamp']
+        $candidateStamp = if ($null -ne $candidateProperty -and $null -ne $candidateProperty.Value) { [long]$candidateProperty.Value } else { [long]0 }
+        $selectedStamp = if ($null -ne $selectedProperty -and $null -ne $selectedProperty.Value) { [long]$selectedProperty.Value } else { [long]0 }
         if (
           $candidateStamp -gt $selectedStamp -or
           ($candidateStamp -eq $selectedStamp -and
