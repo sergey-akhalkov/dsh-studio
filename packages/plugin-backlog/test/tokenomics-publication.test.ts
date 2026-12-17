@@ -993,7 +993,7 @@ describe('publisher wiring security regressions', () => {
         independentSamples: 3,
         coverage: '100%',
         baseline: 'controlled',
-        calculationMethod: 'observed minus baseline at the owner tariff',
+        calculationMethod: 'observed minus baseline',
         publicSafeValues: '1000000 uncached input tokens/day',
       },
       cause: 'Synthetic cause.',
@@ -1036,6 +1036,102 @@ describe('publisher wiring security regressions', () => {
     expect(records[0]?.rejection).toMatch(/reconstructible-disclosure|commercial-terms|disclosure/u)
   })
 
+  it('withholds an estimated draft that hides an absolute monetary value beside a percentage and resource quantities', async () => {
+    const root = await tempRoot()
+    const draft = buildPublicDraft({
+      type: 'optimization',
+      mode: 'estimated',
+      unit: 'USD',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      impact: {
+        supportedSaving: '2.5 (5%)',
+        observedExposure: '1000000 uncached input tokens/day',
+        affectedResults: 5,
+        evidenceQuality: 'measured',
+        causeConfidence: 'controlled',
+      },
+      selection: {
+        rationale: 'Synthetic rationale.',
+        candidates: [{ label: 'Candidate A', summary: 'repeated context', impact: '2.5 (5%)' }],
+      },
+      evidence: {
+        window: { from: '2026-12-07T04:00:00Z', to: '2026-12-14T04:00:00Z', label: 'recent' },
+        occurrences: 5,
+        independentSamples: 3,
+        coverage: '100%',
+        baseline: 'controlled',
+        calculationMethod: 'observed minus baseline',
+        publicSafeValues: '1000000 uncached input tokens/day',
+      },
+      cause: 'Synthetic cause.',
+      direction: 'Synthetic direction.',
+      acceptance: ['cost per verified result falls'],
+      guardrails: ['guardrails preserved'],
+    })
+    expect(
+      checkTokenomicsDisclosure({
+        title: draft.title,
+        body: draft.body,
+        labels: draft.labels,
+        mode: draft.mode,
+        type: draft.type,
+      }),
+    ).toMatchObject({ ok: false, rule: 'reconstructible-disclosure' })
+    for (const body of [
+      'Note: 2.5 (5%) saving; 1000000 input tokens/day.',
+      'Public-safe values: 2.5 (5%) per million tokens.',
+    ]) {
+      const result = checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+        body,
+        mode: 'estimated',
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(['reconstructible-disclosure', 'commercial-terms']).toContain(result.rule)
+      }
+    }
+    // A disclosure-safe relative improvement with resource quantities stays allowed.
+    expect(
+      checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+        body: `${SAFE_BODY}\n| Unit | USD |\n| Supported saving / observed exposure | 20% relative improvement; 1200 tokens/day |`,
+        mode: 'estimated',
+      }),
+    ).toEqual({ ok: true })
+    const intent = buildFrozenIntent({
+      window: { instant: T, from: T - DAY, to: T, label: 'current' },
+      mode: 'estimated',
+      type: 'optimization',
+      candidateId: 'candidate-estimated-percent',
+      title: draft.title,
+      runId: 'run-1',
+      intent: 'create',
+      body: draft.body,
+      labels: draft.labels,
+    })
+    await freezePending(root, intent)
+    const wiring = guardedPublishTool(root, { now: () => T + 60_000 })
+    await expect(
+      wiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: intent.title,
+          body: intent.body,
+          labels: ['tokenomics'],
+          occurrence: intent.occurrence,
+          runId: intent.runId,
+        },
+        sessionExec('session-1'),
+      ),
+    ).rejects.toThrow(/reconstructible-disclosure|withheld/u)
+    expect(wiring.ghCalls()).toBe(0)
+    expect(wiring.tokenCalls()).toBe(0)
+    const records = await readTokenomicsWindowRecords(root)
+    expect(records[0]).toMatchObject({ state: 'withheld', outcome: 'withheld' })
+  })
+
   it('binds the frozen logical runId and the owning Host session across takeover and replay', async () => {
     const root = await tempRoot()
     await writeIdentity(root, {
@@ -1074,6 +1170,38 @@ describe('publisher wiring security regressions', () => {
     ).rejects.toThrow(/does not match|no frozen/u)
     expect(mismatched.ghCalls()).toBe(0)
     expect(mismatched.tokenCalls()).toBe(0)
+    expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+  })
+
+  it('never substitutes a caller-supplied runId for the trusted Host session identity', async () => {
+    const root = await tempRoot()
+    const intent = frozenTokenomicsIntent({ runId: 'session-a' })
+    const claimed = await executeTokenomicsWindow(
+      { action: 'claim', runId: 'session-a', attempt: 'attempt-a', leaseTtlMs: 60_000 },
+      ctx(root, { callerSessionId: 'session-a', now: T + 60_000 }),
+    )
+    expect(claimed.ok).toBe(true)
+    const frozen = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'session-a', attempt: 'attempt-a', intent },
+      ctx(root, { callerSessionId: 'session-a', now: T + 60_100 }),
+    )
+    expect(frozen.ok).toBe(true)
+    const wiring = guardedPublishTool(root, { now: () => T + 60_200 })
+    await expect(
+      wiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: intent.title,
+          body: intent.body,
+          labels: ['tokenomics'],
+          occurrence: intent.occurrence,
+          runId: 'session-a',
+        },
+        { signal: new AbortController().signal } as unknown as ToolRunContext,
+      ),
+    ).rejects.toThrow(/trusted caller session/u)
+    expect(wiring.ghCalls()).toBe(0)
+    expect(wiring.tokenCalls()).toBe(0)
     expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
   })
 
