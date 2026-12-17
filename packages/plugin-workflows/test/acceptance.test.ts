@@ -115,7 +115,7 @@ function scriptedReviewer(): ScriptedReviewer {
       const round = (counts.get(key) ?? 0) + 1
       counts.set(key, round)
       // A focused prompt lists its prior ids; the verdict must confirm exactly them.
-      const focused = instruction.includes('## Previous findings')
+      const focused = /^## Previous findings$/mu.test(instruction)
       const priorIds = focused
         ? [...instruction.matchAll(/^- (f\d+) \[/gmu)].map((match) => match[1] as string)
         : []
@@ -138,7 +138,7 @@ function scriptedReviewer(): ScriptedReviewer {
             verdict === 'FINDINGS'
               ? [
                   {
-                    severity: 'P1',
+                    severity: 'P0',
                     class: 'docs-drift',
                     title: 'The lane one note is incomplete',
                     evidence: 'The scripted reviewer reported one P1 for lane one.',

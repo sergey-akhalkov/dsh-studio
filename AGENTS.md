@@ -106,7 +106,7 @@ parity report passes (`--check` in the release gate). Rollback is a version down
 A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; `archiveGate:
 true` also needs a current integration PASS covering conflicts. Each change has its
 branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
-tasks, approvals, spec PASS, lanes and index settle; independent changes overlap. Clean
+tasks, approvals, spec PASS, lanes and index settle. Keep the set. Reassign spare capacity until needed. Clean
 merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.
 Before managed merge call `workflowsMergeGate.authorize({workspace,change,branch,base})` for exact
 pair; stale evidence or moved heads execute nothing; archive click grants no merge permission. Audit

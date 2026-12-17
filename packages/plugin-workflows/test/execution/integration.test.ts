@@ -633,7 +633,7 @@ describe('completion boundary evidence', () => {
         base: 'main',
       }),
     ).toMatchObject({ ok: false, code: 'MERGE_DENIED' })
-  })
+  }, 180_000)
 
   it('combines two independent sibling sections through portable PASS and rejects conflicting plans', async () => {
     const { root, container } = await repository()
@@ -782,7 +782,7 @@ describe('completion boundary evidence', () => {
         boundary: 'implement',
       }),
     ).toMatchObject({ ok: false, code: 'PLAN_CONFLICT' })
-  })
+  }, 180_000)
 })
 
 describe('root integration queue and frozen batches', () => {

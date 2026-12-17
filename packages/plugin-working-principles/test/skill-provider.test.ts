@@ -258,6 +258,47 @@ describe('working-principles plugin', () => {
     expect(guidance).not.toContain("deferred to the change's `issues.md`")
   })
 
+  it('loads the laser focus rationale and preserves review obligations', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
+    if (provider === undefined || candidate === undefined) return
+
+    const definition = await provider.get(candidate, {})
+    const guidance = collapse(definition?.content ?? '')
+    expect(guidance).toContain('Keep the same set across checkpoints, handoffs and review rounds.')
+    expect(guidance).toContain('An idle worker alone is no reason to open another change.')
+    expect(guidance).toContain('Direct freed capacity to the remaining changes.')
+    expect(guidance).toContain(
+      'Carry each change through every required review, verification and integration gate.',
+    )
+    expect(guidance).toContain(
+      'If a resource cannot help the set now, use it for the smallest useful piece of other ready, authorized work, even while the set is progressing.',
+    )
+    expect(guidance).toContain(
+      'As soon as the set can use that resource again, return it at the first safe handoff.',
+    )
+    expect(guidance).toContain('Avoidable idle time is an anti-pattern.')
+    expect(guidance).toContain(
+      'A resource is needlessly idle when it could safely advance useful, authorized work that is ready now.',
+    )
+    expect(guidance).toContain('Apply each restriction only to the work it excludes.')
+    expect(guidance).toContain(
+      'While one operation is pending, assign all available resources to compatible work.',
+    )
+    expect(guidance).toContain(
+      'Before each wait, at checkpoints and whenever work or capacity changes,',
+    )
+    expect(guidance).toContain(
+      'When no compatible work is ready, observe the existing job or wait for the dependency to clear.',
+    )
+    expect(guidance).toContain('Never invent work, repeat a check or poll just to appear busy.')
+    expect(guidance).toContain('Never cancel a valid review merely to rearrange priorities.')
+    expect(guidance).not.toContain('Default to one active change.')
+  })
+
   it('returns nothing for a name it does not ship', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()

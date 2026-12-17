@@ -537,7 +537,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
     if (verdict !== 'PASS' && verdict !== 'FINDINGS') {
         return { ok: false, error: 'the verdict must be "PASS" or "FINDINGS"' };
     }
-    const rawFindings = value.findings ?? [];
+    const rawFindings = value.findings;
     if (!Array.isArray(rawFindings)) {
         return { ok: false, error: 'the verdict findings must be a list' };
     }

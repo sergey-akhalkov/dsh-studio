@@ -54,6 +54,43 @@ current main. Switch into that worktree before the first edit and keep edits, bu
 output, checks, and commits there. Never edit code in the main checkout; a read-only task may use the
 current checkout.
 
+## Laser focus
+
+Rotating through ten changes four at a time can leave all ten unfinished.
+Choose the smallest set of authorized changes that can use available
+capacity productively. Respect owner priorities and verified dependencies.
+Keep the same set across checkpoints, handoffs and review rounds.
+
+Carry each change through every required review, verification and
+integration gate. Release each independent result as soon as it is ready
+and publication is authorized. Direct freed capacity to the remaining
+changes.
+
+### Use all available capacity
+
+**Avoidable idle time is an anti-pattern.** A resource is needlessly idle
+when it could safely advance useful, authorized work that is ready now.
+Apply each restriction only to the work it excludes. While one operation
+is pending, assign all available resources to compatible work.
+
+Before each wait, at checkpoints and whenever work or capacity changes,
+check what each resource can safely do next. Give the selected set first
+use of every compatible resource. Split independent lanes, clear
+dependencies and advance eligible reviews.
+
+An idle worker alone is no reason to open another change. If a resource
+cannot help the set now, use it for the smallest useful piece of other
+ready, authorized work, even while the set is progressing. Prefer work
+already started. Keep the selected set unchanged.
+
+Choose work that can pause safely. As soon as the set can use that
+resource again, return it at the first safe handoff. Preserve progress,
+evidence and outstanding obligations on the temporary task.
+
+When no compatible work is ready, observe the existing job or wait for
+the dependency to clear. Never invent work, repeat a check or poll
+just to appear busy.
+
 ## Delegate only to parallelize
 
 A second context is a cost, not a default. A subagent or teammate pays only when the piece is
@@ -162,6 +199,10 @@ consequence, the remedy you recommend, and the route you can take meanwhile. If 
 remains, leave the state safe and report the exact blocker and the decision needed.
 
 ## Review and iteration budget
+
+When you can choose what to review next, favor the selected set. Preserve
+all review obligations and evidence, including those outside the set.
+Never cancel a valid review merely to rearrange priorities.
 
 Unbounded review is how a working change becomes an endless one: each round finds a new theoretical
 race, the fix moves the reviewed state, and the next round starts over. The budget keeps the

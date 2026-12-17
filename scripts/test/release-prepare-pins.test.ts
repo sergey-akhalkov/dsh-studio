@@ -105,7 +105,7 @@ async function prepareFixture(
 
 function pnpmInvocation(): { command: string; args: string[]; shell: boolean } {
   const execPath = process.env.npm_execpath ?? ''
-  if (execPath.endsWith('.cjs') || execPath.endsWith('.js')) {
+  if (execPath.endsWith('.cjs') || execPath.endsWith('.js') || execPath.endsWith('.mjs')) {
     return { command: process.execPath, args: [execPath], shell: false }
   }
   if (execPath !== '') return { command: execPath, args: [], shell: false }
