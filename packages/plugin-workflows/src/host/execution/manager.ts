@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
@@ -9,6 +11,7 @@ import {
   type ManagedLaneGateContext,
   managedCompletionRefusal,
 } from '../gates.js'
+import { defaultGit, isAncestor, resolveCommit } from '../git.js'
 import type { HostAuth } from '../host-auth.js'
 import { startTagsOf } from '../lanes.js'
 import {
@@ -21,6 +24,7 @@ import {
   type ManagedRemedyLineage,
   resolveManagedStandaloneLane,
 } from '../parity.js'
+import type { ReviewLiveEntry } from '../review-status.js'
 import {
   observeSubagentRuntime,
   SubagentAssignmentError,
@@ -33,20 +37,36 @@ import {
   type AssignmentAttempt,
   type AuthorizationRecord,
   type CapacityWait,
+  type ChangeDeliveryState,
   type ChangeLeadAssignment,
+  type ChangeLeadPhase,
   type ContinuousExecutionConfig,
+  type DeliveryMilestone,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutableUnit,
   type ExecutionLane,
   type ExecutionRegistryState,
   type ExecutionResponse,
   type ExecutionSummary,
+  type IntegrationBatchRecord,
 } from './contracts.js'
 import type {
   AssignmentSubmission,
   AssignmentSubmissionAck,
   RuntimeAssignmentObservation,
 } from './dispatch.js'
+import {
+  freezeIntegrationBatch,
+  groupCompatiblePreparedRevisions,
+  type IntegrationBatchGateRequest,
+  type IntegrationBatchGateResult,
+  integrateRootCandidate,
+  type PreparedChangeRevision,
+  type RootIntegrationAuthorizeInput,
+  type RootIntegrationResult,
+  verifyIntegrationBatch as runIntegrationBatchGate,
+  type VerifyIntegrationBatchResult,
+} from './integration.js'
 import type { AssessmentMetricInput } from './metrics.js'
 import {
   type AssessmentSchedule,
@@ -58,6 +78,7 @@ import {
   type AssessmentRouteObservation,
   type ExecutionObservations,
   type ExecutionProjection,
+  projectChangePortfolio,
   projectExecutionStatus,
   unavailableExecutionProjection,
 } from './projection.js'
@@ -90,6 +111,7 @@ import {
   type ScopeAuthorizationRecord,
   type ScopeResolver,
 } from './scope.js'
+import { admitChangeLeadSubordinate } from './stop.js'
 import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js'
 
 const STATE_VERSION = 1
@@ -3720,6 +3742,9 @@ export class ContinuousExecutionManager implements ExecutionService {
       blockedLaneIds: summary.lanes
         .filter((lane) => lane.state === 'blocked')
         .map((lane) => lane.id),
+      ...(state.changeLeads === undefined
+        ? {}
+        : { changePortfolio: projectChangePortfolio(state, { now: at }) }),
     }
   }
 
@@ -3932,7 +3957,11 @@ export class ContinuousExecutionManager implements ExecutionService {
           updatedAt: now,
           completedOperations: [],
           obligations: [],
-          delivery: { milestone: 'implementing', outstanding: [] },
+          delivery: {
+            milestone: 'implementing',
+            baseRevision: prepared.baseRevision,
+            outstanding: [],
+          },
         }
         return {
           state: {
@@ -4194,6 +4223,908 @@ export class ContinuousExecutionManager implements ExecutionService {
       throw error
     }
   }
+
+  /** Persist one authenticated Change Lead delivery milestone or evidence update. */
+  async updateChangeLeadDelivery(
+    workspace: string,
+    input: UpdateChangeLeadDeliveryInput,
+  ): Promise<UpdateChangeLeadDeliveryResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    try {
+      return await this.mutateLocked<UpdateChangeLeadDeliveryResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const existing = state.changeLeads?.[input.change]
+        if (existing === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_NOT_FOUND',
+              reason: `change "${input.change}" has no Change Lead assignment`,
+            },
+          }
+        }
+        if (existing.generation !== input.generation) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'STALE_GENERATION',
+              reason: `Change Lead generation ${String(input.generation)} is stale`,
+            },
+          }
+        }
+        if (existing.state === 'suspended' || existing.state === 'stopped') {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'INACTIVE_ASSIGNMENT',
+              reason: `Change Lead assignment "${existing.assignmentId}" is ${existing.state}`,
+            },
+          }
+        }
+        if (
+          input.leadSessionId !== undefined &&
+          existing.leadSessionId !== undefined &&
+          existing.leadSessionId !== input.leadSessionId
+        ) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'NOT_ACCOUNTABLE_LEAD',
+              reason: 'only the accountable physical Change Lead session may update delivery state',
+            },
+          }
+        }
+        const now = input.now ?? this.now()
+        const delivery: ChangeDeliveryState = {
+          ...existing.delivery,
+          ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
+          ...(input.baseRevision === undefined ? {} : { baseRevision: input.baseRevision }),
+          ...(input.implementationRevision === undefined
+            ? {}
+            : { implementationRevision: input.implementationRevision }),
+          ...(input.archivedRevision === undefined
+            ? {}
+            : { archivedRevision: input.archivedRevision }),
+          ...(input.archivedPath === undefined ? {} : { archivedPath: input.archivedPath }),
+          ...(input.mergedRevision === undefined ? {} : { mergedRevision: input.mergedRevision }),
+          ...(input.verificationBatchId === undefined
+            ? {}
+            : { verificationBatchId: input.verificationBatchId }),
+          ...(input.verificationRevision === undefined
+            ? {}
+            : { verificationRevision: input.verificationRevision }),
+          ...(input.verificationInputDigest === undefined
+            ? {}
+            : { verificationInputDigest: input.verificationInputDigest }),
+          ...(input.outstanding === undefined ? {} : { outstanding: [...input.outstanding] }),
+        }
+        const updated: ChangeLeadAssignment = {
+          ...existing,
+          ...(input.phase === undefined ? {} : { phase: input.phase }),
+          ...(input.obligations === undefined
+            ? {}
+            : { obligations: [...new Set(input.obligations)] }),
+          ...(input.completedOperations === undefined
+            ? {}
+            : { completedOperations: [...new Set(input.completedOperations)] }),
+          delivery,
+          updatedAt: now,
+        }
+        return {
+          state: {
+            ...base,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+          },
+          changed: true,
+          result: { ok: true, assignment: updated },
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  /** Resolve the current active Change Lead assignment bound to one session. */
+  async resolveChangeLeadBySession(
+    workspace: string,
+    sessionId: string,
+  ): Promise<ChangeLeadAssignment | undefined> {
+    if (sessionId.trim() === '') return undefined
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') return undefined
+    return Object.values(loaded.state.changeLeads ?? {}).find(
+      (assignment) => assignment.state === 'active' && assignment.leadSessionId === sessionId,
+    )
+  }
+
+  /**
+   * Admit one direct Change Lead write through the shared repository writing
+   * reservation. The slot is held durably on the logical assignment until the
+   * matching call releases it.
+   */
+  async admitChangeLeadWrite(
+    workspace: string,
+    input: AdmitChangeLeadWriteInput,
+  ): Promise<AdmitChangeLeadWriteResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    try {
+      return await this.mutateLocked<AdmitChangeLeadWriteResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const existing = state.changeLeads?.[input.change]
+        if (existing === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_NOT_FOUND',
+              reason: `change "${input.change}" has no Change Lead assignment`,
+            },
+          }
+        }
+        if (foldPath(workspace) !== foldPath(existing.canonicalWorkspace)) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'FOREIGN_WORKSPACE',
+              reason: 'a Change Lead may write only inside its canonical change workspace',
+            },
+          }
+        }
+        if (existing.leadSessionId !== input.leadSessionId) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'NOT_ACCOUNTABLE_LEAD',
+              reason: 'only the accountable Change Lead session may write for this change',
+            },
+          }
+        }
+        const admission = admitChangeLeadSubordinate(state, {
+          change: input.change,
+          generation: existing.generation,
+        })
+        if (!admission.allowed) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code:
+                admission.code === 'STALE_GENERATION' ? 'STALE_GENERATION' : 'INACTIVE_ASSIGNMENT',
+              reason: admission.reason,
+            },
+          }
+        }
+        if (existing.writing) {
+          if (existing.writingCallId === undefined || existing.writingCallId === input.callId) {
+            return {
+              state: base,
+              changed: false,
+              result: { ok: true, assignment: existing },
+            }
+          }
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'WRITE_IN_PROGRESS',
+              reason: `Change Lead direct-write reservation is already held by call "${existing.writingCallId}"`,
+            },
+          }
+        }
+        const capacity = computeSchedulingCapacity(state, {})
+        const repository = capacity.repositories[existing.repositoryId]
+        if (repository !== undefined && repository.available <= 0) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'CAPACITY_WAIT',
+              reason: `the repository writing limit ${String(repository.limit)} is saturated; Change Lead direct write "${input.callId}" waits for a released slot`,
+            },
+          }
+        }
+        const now = input.now ?? this.now()
+        const updated: ChangeLeadAssignment = {
+          ...existing,
+          writing: true,
+          writingCallId: input.callId,
+          updatedAt: now,
+        }
+        return {
+          state: {
+            ...base,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+          },
+          changed: true,
+          result: { ok: true, assignment: updated },
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  /** Release the direct-write reservation held by one completed Change Lead call. */
+  async releaseChangeLeadWrite(
+    workspace: string,
+    input: ReleaseChangeLeadWriteInput,
+  ): Promise<ReleaseChangeLeadWriteResult> {
+    if (this.disposed) return { ok: true, released: false }
+    try {
+      return await this.mutateLocked<ReleaseChangeLeadWriteResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const entry = Object.entries(state.changeLeads ?? {}).find(([change, assignment]) =>
+          input.change !== undefined
+            ? change === input.change
+            : input.leadSessionId !== undefined
+              ? assignment.leadSessionId === input.leadSessionId
+              : false,
+        )
+        if (entry === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: { ok: true, released: false },
+          }
+        }
+        const [change, existing] = entry
+        if (
+          !existing.writing ||
+          (input.callId !== undefined &&
+            existing.writingCallId !== undefined &&
+            existing.writingCallId !== input.callId)
+        ) {
+          return {
+            state: base,
+            changed: false,
+            result: { ok: true, released: false },
+          }
+        }
+        const copy: Record<string, unknown> = {
+          ...existing,
+          writing: false,
+          updatedAt: input.now ?? this.now(),
+        }
+        delete copy.writingCallId
+        return {
+          state: {
+            ...base,
+            changeLeads: {
+              ...(state.changeLeads ?? {}),
+              [change]: copy as unknown as ChangeLeadAssignment,
+            },
+          },
+          changed: true,
+          result: { ok: true, released: true },
+        }
+      })
+    } catch {
+      return { ok: true, released: false }
+    }
+  }
+
+  /** Freeze and persist compatible prepared change revisions into integration batches. */
+  async enqueueIntegrationBatches(
+    workspace: string,
+    input: EnqueueIntegrationBatchesInput,
+  ): Promise<EnqueueIntegrationBatchesResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') {
+      return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason }
+    }
+    const state = loaded.state
+    const targetBaseHead = await resolveCommit(workspace, input.targetBaseRef, defaultGit)
+    if (targetBaseHead === undefined) {
+      return {
+        ok: false,
+        code: 'INVALID_BASE',
+        reason: `the target base "${input.targetBaseRef}" cannot be resolved`,
+      }
+    }
+    const requested = input.changes === undefined ? undefined : new Set(input.changes)
+    const assignments = Object.values(state.changeLeads ?? {}).filter(
+      (assignment) =>
+        (requested === undefined || requested.has(assignment.change)) &&
+        assignment.delivery.milestone === 'prepared_for_verification',
+    )
+    if (requested !== undefined) {
+      for (const change of requested) {
+        const assignment = state.changeLeads?.[change]
+        if (assignment === undefined) {
+          return {
+            ok: false,
+            code: 'ASSIGNMENT_NOT_FOUND',
+            reason: `change "${change}" has no Change Lead assignment`,
+          }
+        }
+        if (assignment.delivery.milestone !== 'prepared_for_verification') {
+          return {
+            ok: false,
+            code: 'NOT_PREPARED',
+            reason: `change "${change}" is ${assignment.delivery.milestone}, not prepared_for_verification`,
+            failedChange: change,
+          }
+        }
+      }
+    }
+    if (assignments.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_PREPARED_CHANGES',
+        reason: 'no authorized change is prepared for shared verification',
+      }
+    }
+    const prepared: PreparedChangeRevision[] = []
+    for (const assignment of assignments) {
+      const head = await resolveCommit(assignment.canonicalWorkspace, assignment.branch, defaultGit)
+      if (head === undefined) {
+        return {
+          ok: false,
+          code: 'STALE_HEAD',
+          reason: `change "${assignment.change}" branch "${assignment.branch}" cannot be resolved`,
+          failedChange: assignment.change,
+        }
+      }
+      if (
+        assignment.delivery.implementationRevision !== undefined &&
+        assignment.delivery.implementationRevision !== head
+      ) {
+        return {
+          ok: false,
+          code: 'STALE_HEAD',
+          reason: `change "${assignment.change}" branch moved from its prepared revision`,
+          failedChange: assignment.change,
+        }
+      }
+      prepared.push({
+        change: assignment.change,
+        workspace: assignment.canonicalWorkspace,
+        branch: assignment.branch,
+        head,
+        milestone: assignment.delivery.milestone,
+        baseHead: assignment.delivery.baseRevision ?? targetBaseHead,
+        ...(assignment.obligations.length === 0 ? {} : { obligations: assignment.obligations }),
+      })
+    }
+    const groups = groupCompatiblePreparedRevisions({
+      prepared,
+      targetBaseRef: input.targetBaseRef,
+      targetBaseHead,
+    })
+    if (groups.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_COMPATIBLE_BATCH',
+        reason: 'prepared revisions are not on the current target base or have no compatible group',
+      }
+    }
+    const now = input.now ?? this.now()
+    const frozenBatches: IntegrationBatchRecord[] = []
+    for (const group of groups) {
+      const frozen = await freezeIntegrationBatch({
+        workspace,
+        targetBaseRef: input.targetBaseRef,
+        targetBaseHead,
+        candidates: group.candidates,
+        now,
+      })
+      if (!frozen.ok) {
+        return {
+          ok: false,
+          code: frozen.code,
+          reason: frozen.reason,
+          ...(frozen.failedChange === undefined ? {} : { failedChange: frozen.failedChange }),
+        }
+      }
+      frozenBatches.push(frozen.batch)
+    }
+    try {
+      const persisted = await this.mutateLocked(workspace, async (base) => {
+        const stateBase = base as ManagerRegistryState
+        const existing = stateBase.integrationBatches ?? {}
+        const added: IntegrationBatchRecord[] = []
+        let changed = false
+        const next = { ...existing }
+        for (const batch of frozenBatches) {
+          if (existing[batch.batchId] !== undefined) {
+            added.push(existing[batch.batchId] as IntegrationBatchRecord)
+            continue
+          }
+          next[batch.batchId] = batch
+          added.push(batch)
+          changed = true
+        }
+        return {
+          state: changed ? { ...base, integrationBatches: next } : base,
+          changed,
+          result: added,
+        }
+      })
+      return { ok: true, batches: persisted }
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  /** Bounded read of persisted integration batches. */
+  async listIntegrationBatches(workspace: string): Promise<readonly IntegrationBatchRecord[]> {
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') return []
+    return Object.values(loaded.state.integrationBatches ?? {}).sort(
+      (left, right) =>
+        left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId),
+    )
+  }
+
+  /** Queue status read for Host tools and status surfaces. */
+  async integrationQueueStatus(
+    workspace: string,
+    input: { readonly batchId?: string } = {},
+  ): Promise<IntegrationQueueStatusResult> {
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') {
+      return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason }
+    }
+    const batches = Object.values(loaded.state.integrationBatches ?? {}).sort(
+      (left, right) =>
+        left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId),
+    )
+    if (input.batchId === undefined) return { ok: true, batches }
+    const batch = batches.find((entry) => entry.batchId === input.batchId)
+    if (batch === undefined) {
+      return {
+        ok: false,
+        code: 'BATCH_NOT_FOUND',
+        reason: `integration batch "${input.batchId}" is not recorded`,
+      }
+    }
+    return { ok: true, batches: [batch], batch }
+  }
+
+  /** Run one gate request for a persisted frozen batch and persist its outcome. */
+  async verifyQueuedIntegrationBatch(
+    workspace: string,
+    input: VerifyQueuedIntegrationBatchInput,
+  ): Promise<VerifyQueuedIntegrationBatchResult> {
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') {
+      return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason }
+    }
+    const batch = loaded.state.integrationBatches?.[input.batchId]
+    if (batch === undefined) {
+      return {
+        ok: false,
+        code: 'BATCH_NOT_FOUND',
+        reason: `integration batch "${input.batchId}" is not recorded`,
+      }
+    }
+    const now = input.now ?? this.now()
+    const result = await runIntegrationBatchGate({
+      batch,
+      ...(input.live === undefined ? {} : { live: input.live }),
+      runGate: input.runGate ?? ((request) => runFrozenIntegrationGate(workspace, request)),
+      now,
+    })
+    if (result.batch !== batch) {
+      try {
+        await this.mutateLocked(workspace, async (base) => {
+          const existing = base.integrationBatches?.[result.batch.batchId]
+          if (
+            existing !== undefined &&
+            existing.status === result.batch.status &&
+            existing.gateRequests === result.batch.gateRequests &&
+            existing.updatedAt === result.batch.updatedAt
+          ) {
+            return { state: base, changed: false, result: undefined }
+          }
+          return {
+            state: {
+              ...base,
+              integrationBatches: {
+                ...(base.integrationBatches ?? {}),
+                [result.batch.batchId]: result.batch,
+              },
+            },
+            changed: true,
+            result: undefined,
+          }
+        })
+      } catch (error) {
+        if (error instanceof ManagerStateError) {
+          return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message }
+        }
+        throw error
+      }
+    }
+    return result
+  }
+
+  /**
+   * Root integration of one queued archived Change Lead candidate. The
+   * existing Workflows merge gate is called by the injected authorize callback
+   * immediately before the serialized target update; success marks the logical
+   * assignment delivered and merged.
+   */
+  async integrateQueuedChange(
+    workspace: string,
+    input: IntegrateQueuedChangeInput,
+  ): Promise<RootIntegrationResult> {
+    const fail = (
+      code: string,
+      reason: string,
+      extra: { readonly failedChange?: string; readonly batchId?: string } = {},
+    ): RootIntegrationResult => ({
+      ok: false,
+      code,
+      reason,
+      returnedToLead: true,
+      ...extra,
+    })
+    if (this.disposed) {
+      return fail('CAPABILITY_UNAVAILABLE', 'the execution service is disposed')
+    }
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') {
+      return fail('STATE_UNAVAILABLE', loaded.reason)
+    }
+    const state = loaded.state
+    const assignment = state.changeLeads?.[input.change]
+    if (assignment === undefined) {
+      return fail(
+        'ASSIGNMENT_NOT_FOUND',
+        `change "${input.change}" has no Change Lead assignment`,
+        {
+          failedChange: input.change,
+        },
+      )
+    }
+    if (assignment.state === 'suspended' || assignment.state === 'stopped') {
+      return fail('INACTIVE_ASSIGNMENT', `Change Lead assignment is ${assignment.state}`, {
+        failedChange: input.change,
+      })
+    }
+    if (assignment.delivery.milestone !== 'ready_for_merge') {
+      return fail(
+        'NOT_READY_FOR_MERGE',
+        `change "${input.change}" is ${assignment.delivery.milestone}, not an archived ready_for_merge candidate`,
+        { failedChange: input.change },
+      )
+    }
+    const batches = Object.values(state.integrationBatches ?? {})
+      .filter((batch) => batch.status === 'passed')
+      .sort((left, right) => right.createdAt - left.createdAt)
+    const batch =
+      input.batchId === undefined
+        ? batches.find((entry) =>
+            entry.candidates.some((candidate) => candidate.change === input.change),
+          )
+        : state.integrationBatches?.[input.batchId]
+    if (batch === undefined) {
+      return fail(
+        'BATCH_NOT_FOUND',
+        input.batchId === undefined
+          ? `no passed verification batch covers change "${input.change}"`
+          : `integration batch "${input.batchId}" is not recorded`,
+        { failedChange: input.change },
+      )
+    }
+    const dependencies = Object.values(state.changeDependencies ?? {}).filter(
+      (dependency) => dependency.change === input.change,
+    )
+    const dependenciesSatisfied = dependencies.every((dependency) => {
+      const predecessor = state.changeLeads?.[dependency.predecessor]
+      if (predecessor === undefined) return false
+      if (dependency.kind === 'completion') {
+        return (
+          predecessor.state === 'delivered' &&
+          predecessor.delivery.milestone === 'merged' &&
+          predecessor.delivery.archivedRevision !== undefined &&
+          (dependency.requiredRevision === undefined ||
+            predecessor.delivery.archivedRevision === dependency.requiredRevision)
+        )
+      }
+      return (
+        predecessor.delivery.implementationRevision !== undefined &&
+        (dependency.requiredRevision === undefined ||
+          predecessor.delivery.implementationRevision === dependency.requiredRevision)
+      )
+    })
+    const targetWorkspace = input.targetWorkspace ?? workspace
+    let verifiedBaseTransition = input.verifiedBaseTransition
+    if (verifiedBaseTransition === undefined && batch.status === 'passed') {
+      const currentBase = await resolveCommit(targetWorkspace, input.base, defaultGit)
+      if (currentBase === undefined) {
+        return fail('BASE_MOVED', `the target base "${input.base}" cannot be resolved`, {
+          failedChange: input.change,
+          batchId: batch.batchId,
+        })
+      }
+      if (currentBase !== batch.targetBaseHead) {
+        const cleanBase = await isAncestor(
+          targetWorkspace,
+          batch.targetBaseHead,
+          currentBase,
+          defaultGit,
+        )
+        if (cleanBase !== true) {
+          return fail(
+            'BASE_MOVED',
+            'the target base moved without a clean descendant transition from the tested base; renewed coverage is required',
+            { failedChange: input.change, batchId: batch.batchId },
+          )
+        }
+        verifiedBaseTransition = true
+      }
+    }
+    const result = await integrateRootCandidate({
+      workspace: assignment.canonicalWorkspace,
+      targetWorkspace,
+      change: input.change,
+      branch: assignment.branch,
+      base: input.base,
+      batch,
+      ...(verifiedBaseTransition === undefined ? {} : { verifiedBaseTransition }),
+      dependenciesSatisfied,
+      authorize: input.authorize,
+      runGit: defaultGit,
+    })
+    if (!result.ok) return result
+    const now = input.now ?? this.now()
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const baseState = base as ManagerRegistryState
+        const current = baseState.changeLeads?.[input.change]
+        if (current === undefined) {
+          return { state: base, changed: false, result: undefined }
+        }
+        const updated: ChangeLeadAssignment = {
+          ...current,
+          state: 'delivered',
+          phase: 'delivered',
+          writing: false,
+          updatedAt: now,
+          delivery: {
+            ...current.delivery,
+            milestone: 'merged',
+            mergedRevision: result.mergedHead,
+          },
+        }
+        const copy: Record<string, unknown> = { ...updated }
+        delete copy.writingCallId
+        return {
+          state: {
+            ...base,
+            changeLeads: {
+              ...(baseState.changeLeads ?? {}),
+              [input.change]: copy as unknown as ChangeLeadAssignment,
+            },
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch (error) {
+      return fail(
+        'STATE_UPDATE_FAILED',
+        `change "${input.change}" merged at ${result.mergedHead} but the delivery state could not be persisted: ${error instanceof Error ? error.message : String(error)}`,
+        { failedChange: input.change, batchId: batch.batchId },
+      )
+    }
+    return result
+  }
+}
+
+export interface UpdateChangeLeadDeliveryInput {
+  readonly change: string
+  readonly generation: number
+  readonly leadSessionId?: string
+  readonly phase?: ChangeLeadPhase
+  readonly milestone?: DeliveryMilestone
+  readonly baseRevision?: string
+  readonly implementationRevision?: string
+  readonly archivedRevision?: string
+  readonly archivedPath?: string
+  readonly mergedRevision?: string
+  readonly verificationBatchId?: string
+  readonly verificationRevision?: string
+  readonly verificationInputDigest?: string
+  readonly obligations?: readonly string[]
+  readonly completedOperations?: readonly string[]
+  readonly outstanding?: readonly string[]
+  readonly now?: number
+}
+
+export type UpdateChangeLeadDeliveryResult =
+  | { readonly ok: true; readonly assignment: ChangeLeadAssignment }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
+export interface EnqueueIntegrationBatchesInput {
+  readonly targetBaseRef: string
+  readonly changes?: readonly string[]
+  readonly now?: number
+}
+
+export type EnqueueIntegrationBatchesResult =
+  | { readonly ok: true; readonly batches: readonly IntegrationBatchRecord[] }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly reason: string
+      readonly failedChange?: string
+    }
+
+export interface AdmitChangeLeadWriteInput {
+  readonly change: string
+  readonly leadSessionId: string
+  readonly callId: string
+  readonly paths?: readonly string[]
+  readonly now?: number
+}
+
+export type AdmitChangeLeadWriteResult =
+  | { readonly ok: true; readonly assignment: ChangeLeadAssignment }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
+export interface ReleaseChangeLeadWriteInput {
+  readonly change?: string
+  readonly leadSessionId?: string
+  readonly callId?: string
+  readonly now?: number
+}
+
+export type ReleaseChangeLeadWriteResult =
+  | { readonly ok: true; readonly released: boolean }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
+export type IntegrationQueueStatusResult =
+  | {
+      readonly ok: true
+      readonly batches: readonly IntegrationBatchRecord[]
+      readonly batch?: IntegrationBatchRecord
+    }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
+export interface VerifyQueuedIntegrationBatchInput {
+  readonly batchId: string
+  readonly live?: readonly ReviewLiveEntry[]
+  readonly runGate?: (request: IntegrationBatchGateRequest) => Promise<IntegrationBatchGateResult>
+  readonly now?: number
+}
+
+export type VerifyQueuedIntegrationBatchResult =
+  | VerifyIntegrationBatchResult
+  | {
+      readonly ok: false
+      readonly code: 'STATE_UNAVAILABLE' | 'BATCH_NOT_FOUND'
+      readonly reason: string
+    }
+
+export interface IntegrateQueuedChangeInput {
+  readonly change: string
+  readonly base: string
+  readonly batchId?: string
+  readonly targetWorkspace?: string
+  readonly verifiedBaseTransition?: boolean
+  readonly authorize: (
+    input: RootIntegrationAuthorizeInput,
+  ) => Promise<{ readonly ok: boolean; readonly reason?: string }>
+  readonly now?: number
+}
+
+function runFrozenIntegrationGate(
+  workspace: string,
+  request: IntegrationBatchGateRequest,
+): Promise<IntegrationBatchGateResult> {
+  return (async (): Promise<IntegrationBatchGateResult> => {
+    const temporary = await mkdtemp(join(tmpdir(), 'dsh-integration-gate-'))
+    let added = false
+    try {
+      await defaultGit(['worktree', 'add', '--detach', temporary, request.revision], workspace)
+      added = true
+      const env: Record<string, string | undefined> = { ...process.env }
+      delete env.VITEST_MAX_WORKERS
+      const windows = process.platform === 'win32'
+      const command = windows ? (process.env.ComSpec ?? 'cmd.exe') : 'pnpm'
+      const args = windows ? ['/d', '/s', '/c', 'pnpm check'] : ['check']
+      return await new Promise<IntegrationBatchGateResult>((resolveGate) => {
+        let settled = false
+        const finish = (result: IntegrationBatchGateResult): void => {
+          if (settled) return
+          settled = true
+          resolveGate(result)
+        }
+        const child = spawn(command, args, {
+          cwd: temporary,
+          env,
+          windowsHide: true,
+          ...(windows ? { windowsVerbatimArguments: true } : {}),
+          timeout: 30 * 60 * 1000,
+        })
+        let output = ''
+        const append = (chunk: Buffer): void => {
+          if (output.length >= 8000) return
+          output += chunk.toString('utf8').slice(0, 8000 - output.length)
+        }
+        child.stdout?.on('data', append)
+        child.stderr?.on('data', append)
+        child.on('error', (error) => {
+          finish({ exitCode: 1, reason: error.message })
+        })
+        child.on('close', (code, signal) => {
+          const trimmed = output.trim()
+          if (code === 0) {
+            finish({ exitCode: 0, ...(trimmed === '' ? {} : { output: trimmed.slice(0, 2000) }) })
+            return
+          }
+          finish({
+            exitCode: code === null || code === 0 ? 1 : code,
+            reason:
+              trimmed.split('\n')[0]?.slice(0, 300) ??
+              `pnpm check failed (${String(signal ?? code ?? 'unknown')})`,
+            ...(trimmed === '' ? {} : { output: trimmed.slice(0, 2000) }),
+          })
+        })
+      })
+    } catch (error) {
+      return {
+        exitCode: 1,
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    } finally {
+      if (added) {
+        await defaultGit(['worktree', 'remove', '--force', temporary], workspace).catch(
+          () => undefined,
+        )
+      }
+      await rm(temporary, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(
+        () => undefined,
+      )
+    }
+  })()
 }
 
 export interface AssignChangeLeadInput {

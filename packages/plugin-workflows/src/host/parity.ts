@@ -16,6 +16,7 @@ import type {
   ExecutionLane,
   LaneMode,
 } from './execution/contracts.js'
+import type { ChangePortfolioView } from './execution/projection.js'
 import {
   adHocLaneFingerprint,
   LANE_ID,
@@ -1686,6 +1687,8 @@ export interface ManagedCheckpointSnapshot {
 }
 
 export interface ManagedCheckpointGateContext {
+  /** Bounded Change Lead portfolio for the orchestrated close surfaces. */
+  readonly changePortfolio?: ChangePortfolioView
   readonly snapshot?: ManagedCheckpointSnapshot
   readonly now?: number
   readonly state?: 'current' | 'stale' | 'unavailable' | 'inconsistent'
