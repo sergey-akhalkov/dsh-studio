@@ -9502,13 +9502,15 @@ export function apply(
         if (spec.scope !== 'task' && spec.phase === 'integration') {
           // Every integration attempt, with or without a conflict, must pass
           // the shared current readiness before any reviewer is admitted.
-          const readiness = await integrationReadinessOf(workspace, change)
-          if (!readiness.ready) {
-            forgetResumedUnit()
-            return settleStep(reviewRun, step.id, 'failed', {
-              at: journal.time(),
-              reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
-            })
+          if (reviewDefinition.id === 'integration-review') {
+            const readiness = await integrationReadinessOf(workspace, change)
+            if (!readiness.ready) {
+              forgetResumedUnit()
+              return settleStep(reviewRun, step.id, 'failed', {
+                at: journal.time(),
+                reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+              })
+            }
           }
           const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined)
           const recordedConflict = reviewConflictOfRun(reviewRun)
@@ -10913,6 +10915,7 @@ export function apply(
       return { kind: 'skipped' }
     }
     if (
+      input.definition.id === 'integration-review' &&
       input.step?.executor === 'review' &&
       input.step.review?.phase === 'integration' &&
       typeof input.context.name === 'string' &&
@@ -11655,7 +11658,13 @@ export function apply(
     const stepId = resumableStep(prior)
     if (definition === undefined || stepId === undefined) return undefined
     const step = definition.steps.find((entry) => entry.id === stepId)
-    if (step?.executor !== 'review' || step.review?.phase !== 'integration') return undefined
+    if (
+      definition.id !== 'integration-review' ||
+      step?.executor !== 'review' ||
+      step.review?.phase !== 'integration'
+    ) {
+      return undefined
+    }
     const change = prior.context.name
     if (typeof change !== 'string' || !CHANGE_NAME.test(change)) {
       return 'the integration review run names no valid change'
@@ -15796,7 +15805,10 @@ export function apply(
           }
           // The shared readiness gates an explicit integration start exactly as
           // it gates automatic admission.
-          if (reviewStep.review?.phase === 'integration') {
+          if (
+            definition.id === 'integration-review' &&
+            reviewStep.review?.phase === 'integration'
+          ) {
             const readiness = await integrationReadinessOf(workspace, selection.change)
             if (!readiness.ready) {
               throw new Error(
