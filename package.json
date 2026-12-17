@@ -1,6 +1,6 @@
 {
   "name": "dsh-studio",
-  "version": "7.0.0-rc13",
+  "version": "7.0.0-rc14",
   "private": true,
   "type": "module",
   "description": "A portable, installable DeepSeek Harness setup: plugin bundles, agent presets, and a static plugin market index",
