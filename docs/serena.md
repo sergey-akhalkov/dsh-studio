@@ -77,11 +77,11 @@ The always-on trigger is a hard budget, not a preference. The package test measu
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| Working contract                     | 6,300 bytes | ~1.6k tokens        |
+| Working contract                     | 6,900 bytes | ~1.7k tokens        |
 | RTK routing rule                     | 884 bytes   | ~0.2k tokens        |
 | Serena code-surface trigger          | 733 bytes   | ~0.2k tokens        |
 | Answer-page trigger                  | 592 bytes   | ~0.15k tokens       |
-| **All five, active**                 |             | **~2.85k tokens**   |
+| **All five, active**                 |             | **~2.95k tokens**   |
 
 The `serena-discipline` skill body is 2,914 bytes and loads only when invoked, so it is not in the
 per-step table. The measured values come from the package budget test and the asset files; update

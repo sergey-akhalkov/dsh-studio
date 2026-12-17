@@ -91,13 +91,13 @@ const registered = POLICY_CONFIGS.map((config) => ({
 const sectionBytes = Math.max(...registered.map((entry) => entry.bytes))
 const estimatedTokens = sectionBytes / 4
 
-const BUDGET_TOKENS = 1575
+const BUDGET_TOKENS = 1725
 const MINIMUM_BYTES = 3200
 // The documented ceiling is the registered section, footer included.
-const MAX_SECTION_BYTES = 6300
+const MAX_SECTION_BYTES = 6900
 
 describe('always-on contract budget', () => {
-  it('stays inside the 6,300-byte section budget for each actual policy rendering', () => {
+  it('stays inside the 6,900-byte section budget for each actual policy rendering', () => {
     for (const entry of registered) {
       expect(
         entry.bytes,
@@ -328,6 +328,19 @@ describe('always-on contract budget', () => {
     expect(contract).toContain('one-line fix needs none')
     expect(contract).toContain('Do not edit in plan mode')
     expect(contract).toContain('Stopped, done, one-line, single-turn requests adopt nothing')
+  })
+
+  it('forbids heuristic authority and requires a fresh sibling worktree for code changes', () => {
+    expect(contract).toContain(
+      'Never use heuristics, keyword lists, substring matching, or guessed intent as authority',
+    )
+    expect(contract).toContain('under any condition')
+    expect(contract).toContain('require explicit structured input or verified evidence')
+    expect(contract).toContain(
+      'Any code-changing task runs only in its own fresh sibling Git worktree',
+    )
+    expect(contract).toContain('switch into it before the first edit')
+    expect(contract).toContain('never edit code in the main checkout')
   })
 
   it('checks in at the configured step interval with a bottleneck and its remedy', () => {

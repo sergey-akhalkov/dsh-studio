@@ -154,6 +154,22 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('report the unmet gate')
   })
 
+  it('carries the no-heuristics and code-change worktree rules into the prompt', () => {
+    const { ctx, prompt } = fakeContext(true, 'operational')
+    apply(ctx)
+    const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
+    expect(assembled).toContain(
+      'Never use heuristics, keyword lists, substring matching, or guessed intent',
+    )
+    expect(assembled).toContain('under any condition')
+    expect(assembled).toContain('require explicit structured input or verified evidence')
+    expect(assembled).toContain(
+      'Any code-changing task runs only in its own fresh sibling Git worktree',
+    )
+    expect(assembled).toContain('switch into it before the first edit')
+    expect(assembled).toContain('never edit code in the main checkout')
+  })
+
   it('treats a timed-out foreground check as still running', () => {
     const { ctx, prompt } = fakeContext(true, 'operational')
     apply(ctx)

@@ -40,6 +40,20 @@ marginal or speculative wastes a slot and makes the real choice harder to see â€
 when only one path is genuinely viable, say that and take it rather than staging a fake choice. A
 question with no real alternatives is not a question; it is a status line.
 
+## No heuristics and worktrees
+
+Heuristics are guesses dressed as authority. Keyword lists, substring matches, and inferred intent
+drift with language and phrasing; a request can look like implementation while naming files that
+were only mentioned as examples. Never use them to decide scope, permission, routing, or state under
+any condition. Require explicit structured input or verified evidence, and leave an ambiguous or
+unrecognized request pending for the owner's decision instead of manufacturing a scope, path list,
+or policy.
+
+Any task that changes code runs only in its own fresh sibling Git worktree on a branch from the
+current main. Switch into that worktree before the first edit and keep edits, builds, generated
+output, checks, and commits there. Never edit code in the main checkout; a read-only task may use the
+current checkout.
+
 ## Delegate only to parallelize
 
 A second context is a cost, not a default. A subagent or teammate pays only when the piece is
