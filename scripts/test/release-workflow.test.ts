@@ -77,13 +77,14 @@ describe('release workflow', () => {
     expect(run).toContain('AUTOMATED')
     expect(run).toContain('NOTES="docs/release-notes/v${{ needs.gate.outputs.version }}.md"')
     expect(run).toContain('if [ ! -s "$NOTES" ]')
-    expect(run).toContain('gh release create "$TAG" --notes-file "$NOTES" --target "$GITHUB_SHA"')
-    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"')
+    expect(run).toContain('gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA"')
+    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"')
     expect(
       jobs.release?.steps?.some(
         (step) =>
-          step.env?.GITHUB_SHA === '${{ needs.gate.outputs.release_sha }}' &&
-          step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}',
+          step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
+          step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+          step.env?.GITHUB_SHA === undefined,
       ),
     ).toBe(true)
   })
@@ -189,9 +190,10 @@ describe('release workflow', () => {
     expect(run.indexOf('exists as an unpublished draft')).toBeGreaterThan(guard)
     expect(run.indexOf('elif [ "$TAG" = "v2.0.0" ]')).toBeGreaterThan(guard)
     expect(run).toContain(
-      'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$GITHUB_SHA"',
+      'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA"',
     )
-    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"')
+    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"')
+    expect(run).not.toContain('--target "$GITHUB_SHA"')
     expect(run).not.toContain('--verify-tag')
     expect(run).not.toContain('gh release edit')
     expect(
@@ -215,5 +217,23 @@ describe('release workflow', () => {
     expect(document.permissions?.contents).toBe('read')
     expect(jobs.publish?.permissions).toMatchObject({ pages: 'write', 'id-token': 'write' })
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
+  })
+
+  it('runs pnpm test unconditionally in the validate job', () => {
+    const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests')
+    expect(unit?.run).toBe('pnpm test')
+    expect(unit?.if).toBeUndefined()
+  })
+
+  it('authorizes the recovery gate to read push runs, Releases, and issues', () => {
+    expect(jobs.gate?.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      issues: 'read',
+    })
+    expect(runOf('gate', 'release-recover.ts')).not.toBe('')
+    const check = jobs.gate?.steps?.find((step) => step.id === 'check')
+    expect(check?.env?.GH_TOKEN).toBe('${{ github.token }}')
+    expect(check?.env?.GH_REPO).toBe('${{ github.repository }}')
   })
 })

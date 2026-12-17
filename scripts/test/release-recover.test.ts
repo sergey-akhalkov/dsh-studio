@@ -18,6 +18,8 @@ interface FixtureInput {
   readonly onMain?: boolean
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
+  readonly pushActors?: readonly string[]
+  readonly pushError?: string
 }
 
 function fixture(input: FixtureInput = {}): Command {
@@ -95,6 +97,24 @@ function fixture(input: FixtureInput = {}): Command {
           }
         : { status: 1, stdout: '', stderr: 'release not found' }
     }
+    if (command === 'gh' && args[0] === 'api' && args[1]?.includes('/actions/runs?') === true) {
+      if (input.pushError !== undefined) {
+        return { status: 1, stdout: '', stderr: input.pushError }
+      }
+      const actors = input.pushActors ?? ['owner']
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          total_count: actors.length,
+          workflow_runs: actors.map((login) => ({
+            head_sha: SHA,
+            event: 'push',
+            actor: { login },
+          })),
+        }),
+        stderr: '',
+      }
+    }
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
       const issue = Number(args[2])
       const value = input.issues?.[issue]
@@ -106,9 +126,13 @@ function fixture(input: FixtureInput = {}): Command {
   }
 }
 
+function check(input: Parameters<typeof recoverRelease>[0]) {
+  return recoverRelease({ repository: 'owner/repo', ...input })
+}
+
 describe('verified release recovery', () => {
   it('resumes only the release stage when the expected tag already points to the verified SHA', () => {
-    const result = recoverRelease({ sha: SHA, stage: 'release', command: fixture() })
+    const result = check({ sha: SHA, stage: 'release', command: fixture() })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({
       automated: 'true',
@@ -122,21 +146,21 @@ describe('verified release recovery', () => {
   })
 
   it('refuses a tag on another SHA without moving it, a missing tag, and an existing Release', () => {
-    const foreign = recoverRelease({
+    const foreign = check({
       sha: SHA,
       stage: 'release',
       command: fixture({ tags: { 'v1.2.3': BASE, 'v1.2.4': PARENT } }),
     })
     expect(foreign.code).toBe(1)
     expect(foreign.errors.join(' ')).toMatch(/not moved|does not exist/u)
-    const missing = recoverRelease({
+    const missing = check({
       sha: SHA,
       stage: 'release',
       command: fixture({ tags: { 'v1.2.3': BASE } }),
     })
     expect(missing.code).toBe(1)
     expect(missing.errors.join(' ')).toMatch(/does not exist|never creates/u)
-    const exists = recoverRelease({
+    const exists = check({
       sha: SHA,
       stage: 'release',
       command: fixture({ release: true }),
@@ -159,21 +183,21 @@ describe('verified release recovery', () => {
         7: { number: 7, state: 'OPEN', labels: [] },
       },
     })
-    const result = recoverRelease({ sha: SHA, stage: 'close-issues', command })
+    const result = check({ sha: SHA, stage: 'close-issues', command })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({
       version: '1.2.4',
       resume_stage: 'close-issues',
       closeout_issues: '7',
     })
-    const missingRelease = recoverRelease({
+    const missingRelease = check({
       sha: SHA,
       stage: 'close-issues',
       command: fixture({ release: false }),
     })
     expect(missingRelease.code).toBe(1)
     expect(missingRelease.errors.join(' ')).toMatch(/Release .* is missing/u)
-    const badIssue = recoverRelease({
+    const badIssue = check({
       sha: SHA,
       stage: 'close-issues',
       command: fixture({
@@ -193,7 +217,7 @@ describe('verified release recovery', () => {
   })
 
   it('uses the shared standalone Fixes rule for closeout recovery', () => {
-    const result = recoverRelease({
+    const result = check({
       sha: SHA,
       stage: 'close-issues',
       command: fixture({
@@ -216,45 +240,45 @@ describe('verified release recovery', () => {
   })
 
   it('validates the publication stage and refuses an existing Release or invalid stage/SHA', () => {
-    const publish = recoverRelease({
+    const publish = check({
       sha: SHA,
       stage: 'publish',
       command: fixture({ tags: { 'v1.2.3': BASE } }),
     })
     expect(publish.code).toBe(0)
     expect(publish.outputs).toMatchObject({ publish: 'true', resume_stage: 'publish' })
-    const notOnMain = recoverRelease({
+    const notOnMain = check({
       sha: SHA,
       stage: 'publish',
       command: fixture({ tags: { 'v1.2.3': BASE }, onMain: false }),
     })
     expect(notOnMain.code).toBe(1)
     expect(notOnMain.errors.join(' ')).toMatch(/main/u)
-    const draftPublish = recoverRelease({
+    const draftPublish = check({
       sha: SHA,
       stage: 'publish',
       command: fixture({ tags: { 'v1.2.3': BASE }, release: true, draft: true }),
     })
     expect(draftPublish.code).toBe(0)
     expect(draftPublish.outputs).toMatchObject({ publish: 'true' })
-    const draftCloseout = recoverRelease({
+    const draftCloseout = check({
       sha: SHA,
       stage: 'close-issues',
       command: fixture({ release: true, draft: true }),
     })
     expect(draftCloseout.code).toBe(1)
     expect(draftCloseout.errors.join(' ')).toMatch(/draft|missing/u)
-    const exists = recoverRelease({
+    const exists = check({
       sha: SHA,
       stage: 'publish',
       command: fixture({ release: true }),
     })
     expect(exists.code).toBe(1)
-    const invalidStage = recoverRelease({ sha: SHA, stage: 'archive', command: fixture() })
+    const invalidStage = check({ sha: SHA, stage: 'archive', command: fixture() })
     expect(invalidStage.code).toBe(1)
-    const invalidSha = recoverRelease({ sha: 'abc', stage: 'release', command: fixture() })
+    const invalidSha = check({ sha: 'abc', stage: 'release', command: fixture() })
     expect(invalidSha.code).toBe(1)
-    const malformed = recoverRelease({
+    const malformed = check({
       sha: SHA,
       stage: 'release',
       command: fixture({ message: 'release: 1.2.4\n\nBacklog-Release: 1.2.4\n' }),
@@ -264,7 +288,7 @@ describe('verified release recovery', () => {
   })
 
   it('accepts a manual version-changing release commit for recovery', () => {
-    const result = recoverRelease({
+    const result = check({
       sha: SHA,
       stage: 'release',
       command: fixture({
@@ -277,7 +301,7 @@ describe('verified release recovery', () => {
     })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
-    const historical = recoverRelease({
+    const historical = check({
       sha: SHA,
       stage: 'release',
       command: fixture({
@@ -290,5 +314,68 @@ describe('verified release recovery', () => {
     })
     expect(historical.code).toBe(0)
     expect(historical.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
+  })
+
+  it('rejects malformed automated recovery from the original push even when the dispatcher is the owner', () => {
+    const previous = process.env['GITHUB_ACTOR']
+    process.env['GITHUB_ACTOR'] = 'owner'
+    try {
+      const result = check({
+        sha: SHA,
+        stage: 'publish',
+        command: fixture({
+          message: 'release: 1.2.4\n',
+          tags: { 'v1.2.3': BASE },
+          pushActors: ['backlog[bot]'],
+        }),
+      })
+      expect(result.code).toBe(1)
+      expect(result.errors.join(' ')).toMatch(/malformed|without release trailers/u)
+      expect(result.outputs).toEqual({})
+    } finally {
+      if (previous === undefined) delete process.env['GITHUB_ACTOR']
+      else process.env['GITHUB_ACTOR'] = previous
+    }
+  })
+
+  it('keeps historical manual recovery when the original push was the owner even if the dispatcher is automated', () => {
+    const previous = process.env['GITHUB_ACTOR']
+    process.env['GITHUB_ACTOR'] = 'backlog[bot]'
+    try {
+      const result = check({
+        sha: SHA,
+        stage: 'publish',
+        command: fixture({
+          message: 'release: 6.1.0\n',
+          version: '6.1.0',
+          parentVersion: '6.0.1',
+          tags: { 'v6.0.1': BASE },
+          pushActors: ['owner'],
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '6.1.0' }),
+            'package.json': JSON.stringify({ version: '6.1.0' }),
+          },
+        }),
+      })
+      expect(result.code).toBe(0)
+      expect(result.outputs).toMatchObject({ automated: 'false', publish: 'true' })
+    } finally {
+      if (previous === undefined) delete process.env['GITHUB_ACTOR']
+      else process.env['GITHUB_ACTOR'] = previous
+    }
+  })
+
+  it('fails closed when no original push run confirms an ambiguous release commit sender', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        message: 'release: 1.2.4\n',
+        tags: { 'v1.2.3': BASE },
+        pushActors: [],
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.errors.join(' ')).toMatch(/no original push run confirms/u)
   })
 })
