@@ -18,6 +18,8 @@ const LANE_NAME = /^[A-Za-z0-9][A-Za-z0-9#._:-]*$/u
 interface LaneHandoffEntry {
   readonly lane: string
   readonly head?: string
+  /** The worker assignment that owns this dispatch; an older worker cannot deliver. */
+  readonly assignment?: string
 }
 
 interface LaneHandoff {
@@ -27,7 +29,10 @@ interface LaneHandoff {
 }
 
 export type LaneHandoffRead =
-  | { readonly ok: true; readonly deliveries: readonly IntegrationLaneDelivery[] }
+  | {
+      readonly ok: true
+      readonly deliveries: readonly (IntegrationLaneDelivery & { readonly assignment?: string })[]
+    }
   | { readonly ok: false; readonly reason: string }
 
 export function laneHandoffPath(change: string): string {
@@ -42,6 +47,14 @@ function validEntry(value: unknown): value is LaneHandoffEntry {
   if (!isRecord(value)) return false
   if (typeof value.lane !== 'string' || !LANE_NAME.test(value.lane)) return false
   if (value.head !== undefined && (typeof value.head !== 'string' || !COMMIT_ID.test(value.head))) {
+    return false
+  }
+  if (
+    value.assignment !== undefined &&
+    (typeof value.assignment !== 'string' ||
+      value.assignment.length > 200 ||
+      !LANE_NAME.test(value.assignment))
+  ) {
     return false
   }
   return true
@@ -81,6 +94,7 @@ export async function readLaneHandoff(workspace: string, change: string): Promis
     deliveries: raw.lanes.map((entry) => ({
       lane: entry.lane,
       ...(entry.head === undefined ? {} : { head: entry.head }),
+      ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
     })),
   }
 }
@@ -110,6 +124,7 @@ async function writeHandoff(
       ? read.deliveries.map((entry) => ({
           lane: entry.lane,
           ...(entry.head === undefined ? {} : { head: entry.head }),
+          ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
         }))
       : []
     // An unreadable handoff is never silently replaced by a clean dispatch.
@@ -138,10 +153,18 @@ export async function recordLaneDispatch(
   workspace: string,
   change: string,
   lane: string,
+  assignment?: string,
 ): Promise<void> {
   if (!LANE_NAME.test(lane)) return
+  const owner =
+    assignment !== undefined && assignment.length <= 200 && LANE_NAME.test(assignment)
+      ? assignment
+      : undefined
+  const fresh: LaneHandoffEntry = { lane, ...(owner === undefined ? {} : { assignment: owner }) }
   await writeHandoff(workspace, change, (lanes) =>
-    lanes.some((entry) => entry.lane === lane) ? lanes : [...lanes, { lane }],
+    lanes.some((entry) => entry.lane === lane)
+      ? lanes.map((entry) => (entry.lane === lane ? fresh : entry))
+      : [...lanes, fresh],
   )
 }
 
@@ -151,12 +174,22 @@ export async function recordLaneDelivery(
   change: string,
   lane: string,
   head: string,
+  assignment?: string,
 ): Promise<void> {
   if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head)) return
   await writeHandoff(workspace, change, (lanes) => {
     const found = lanes.some((entry) => entry.lane === lane)
-    return found
-      ? lanes.map((entry) => (entry.lane === lane ? { lane: entry.lane, head } : entry))
-      : [...lanes, { lane, head }]
+    if (!found) {
+      return [...lanes, { lane, head, ...(assignment === undefined ? {} : { assignment }) }]
+    }
+    return lanes.map((entry) => {
+      if (entry.lane !== lane) return entry
+      if (entry.assignment !== undefined && entry.assignment !== assignment) return entry
+      return {
+        lane: entry.lane,
+        head,
+        ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
+      }
+    })
   })
 }

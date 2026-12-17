@@ -4126,6 +4126,7 @@ describe('lane status through the tool', () => {
       kind: 'section',
       sectionKey: '2',
       headingOrdinal: 2,
+      startingRevision: SHA,
       assignedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma'), taskIdOf('Delta')],
     })
     // A current PASS that still omits the task assigned at dispatch cannot

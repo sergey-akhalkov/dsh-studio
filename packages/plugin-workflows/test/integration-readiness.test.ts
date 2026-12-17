@@ -5,7 +5,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
-import { evaluateIntegrationReadiness } from '../src/host/integration-readiness.ts'
+import {
+  evaluateIntegrationReadiness,
+  integrationLiveFallbackRefusal,
+} from '../src/host/integration-readiness.ts'
 import {
   readLaneHandoff,
   recordLaneDelivery,
@@ -200,6 +203,110 @@ describe('integration readiness', () => {
       runGit: defaultGit,
     })
     expect(readiness).toEqual({ ready: true, state: 'ready', detail: '', remedy: '' })
+  })
+
+  it('clears a delivered head on re-dispatch and rejects a delivery from the old assignment', async () => {
+    const { root, approvalHead } = await approvedChange()
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-old')
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    const delivered = await readLaneHandoff(root, 'auth')
+    expect(delivered).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: approvalHead, assignment: 'worker-old' }],
+    })
+    if (!delivered.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: delivered.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-new')
+    const redispatched = await readLaneHandoff(root, 'auth')
+    expect(redispatched).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'worker-new' }],
+    })
+    if (!redispatched.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: redispatched.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    // The previous worker's late exit cannot restore its old delivered head.
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    expect(await readLaneHandoff(root, 'auth')).toEqual(redispatched)
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-new')
+    const redelivered = await readLaneHandoff(root, 'auth')
+    expect(redelivered).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: approvalHead, assignment: 'worker-new' }],
+    })
+    if (!redelivered.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: redelivered.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+    // A restart reads the persisted assignment, and another dispatch clears the head again.
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-after-restart')
+    const restarted = await readLaneHandoff(root, 'auth')
+    expect(restarted).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'worker-after-restart' }],
+    })
+    if (!restarted.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: restarted.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+  })
+
+  it('refuses an integration live fallback when the snapshot saw unmerged-index or the recheck finds conflicts', async () => {
+    const root = await repository()
+    expect(
+      await integrationLiveFallbackRefusal({
+        workspace: root,
+        fallbackCategory: 'unmerged-index',
+        runGit: (async () => Buffer.from('')) as never,
+      }),
+    ).toContain('unresolved entries')
+    let reads = 0
+    const changing = (async (args: readonly string[]) => {
+      if (args[0] !== 'ls-files') throw new Error('unexpected git command')
+      reads += 1
+      return Buffer.from('100644 aaa 1\tconflict.txt\n')
+    }) as never
+    expect(await integrationLiveFallbackRefusal({ workspace: root, runGit: changing })).toContain(
+      'unresolved entries',
+    )
+    expect(reads).toBe(1)
+    expect(
+      await integrationLiveFallbackRefusal({
+        workspace: root,
+        runGit: (async () => {
+          throw new Error('git unavailable')
+        }) as never,
+      }),
+    ).toContain('cannot be read')
+    expect(
+      await integrationLiveFallbackRefusal({
+        workspace: root,
+        runGit: (async () => Buffer.from('')) as never,
+      }),
+    ).toBeUndefined()
   })
 
   it('refuses an empty plan, an incomplete plan, and a malformed checked line', async () => {
@@ -415,6 +522,61 @@ describe('integration readiness', () => {
         ],
       }),
     ).toMatchObject({ ready: true })
+  })
+
+  it('keeps FINDINGS for one covered set visible when another task set passes without unitKey', async () => {
+    const root = await repository()
+    const first = taskIdOf('First lane task')
+    const second = taskIdOf('Second lane task')
+    await plan(
+      root,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 First lane task\n- [x] 1.2 Second lane task\n',
+    )
+    await commit(root, 'plan')
+    await approval(root, 'First lane task')
+    await approval(root, 'Second lane task')
+    await commit(root, 'approvals')
+    await specPass(root)
+    const findings = settledEntry({
+      runId: 'record:first',
+      verdict: 'FINDINGS',
+      findings: 1,
+      covered: [first],
+      settledAt: '2026-01-01T00:00:00.000Z',
+    })
+    const foreignPass = settledEntry({
+      runId: 'record:second',
+      verdict: 'PASS',
+      findings: 0,
+      covered: [second],
+      settledAt: '2026-01-02T00:00:00.000Z',
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [findings, foreignPass],
+      }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('FINDINGS'),
+    })
+    const unidentifiedPass = settledEntry({
+      runId: 'record:legacy-pass',
+      verdict: 'PASS',
+      findings: 0,
+      settledAt: '2026-01-03T00:00:00.000Z',
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [findings, unidentifiedPass],
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('FINDINGS') })
   })
 
   it('refuses a live or settled unsuccessful task review', async () => {
