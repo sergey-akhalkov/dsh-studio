@@ -234,8 +234,8 @@ A due `integration-review` SHALL use a focused prompt when its latest authoritat
 frozen plan, and yields a complete diff from its reviewed tree to the current frozen tree within
 all existing bounds. A verified empty diff is eligible for a required post-conflict round.
 Otherwise the round SHALL be full. The prior verdict supplies context only. A focused `PASS`
-MUST bind the current digest and the resolution it reviewed, close every prior finding, and
-contain zero findings.
+MUST bind the current digest and any reviewed resolution, confirm all prior IDs, close every
+prior P0, and contain no new P0. Open and new P1 observations SHALL be permitted and recorded.
 
 #### Scenario: Small edit after a clean PASS
 
@@ -251,7 +251,7 @@ contain zero findings.
 
 #### Scenario: An open or new finding prevents focused PASS
 
-- **WHEN** a focused integration verdict claims `PASS` with an open prior ID or any finding, including a P1
+- **WHEN** a focused integration verdict claims `PASS` with an unresolved prior P0 or any new P0
 - **THEN** the executor rejects the verdict as invalid output and writes no `PASS`
 
 #### Scenario: First round or unusable baseline receives a full review
@@ -273,6 +273,23 @@ contain zero findings.
 
 - **WHEN** another reviewed input changes after the focused integration snapshot was captured
 - **THEN** the verdict binds only the captured digest, and a stale `PASS` cannot satisfy the agent archive gate for a complete, non-empty plan or authorize a managed merge
+
+#### Scenario: Open and new P1 observations permit focused PASS
+
+- **WHEN** every prior P0 is closed, a prior P1 is correctly confirmed and repeated, and the reviewer identifies a new P1 without a new P0
+- **THEN** the executor accepts `PASS` for the current digest and retains both P1 observations in the local record
+- **AND** neither observation requires another integration round
+
+#### Scenario: A clean baseline permits a new P1
+
+- **WHEN** a focused integration review has an empty prior inventory and identifies only a new P1
+- **THEN** the executor accepts a matching `PASS` with `previous: []` and the new P1 finding
+
+#### Scenario: Focused integration preserves severity across intermediate findings
+
+- **WHEN** a focused integration `FINDINGS` carries an unresolved prior P0 alongside another defect
+- **THEN** the same authoritative severity validation applies as for focused task and section reviews
+- **AND** an attempted downgrade cannot supply a valid baseline for a later integration `PASS`
 
 #### Scenario: Small conflict resolution receives focused review
 
