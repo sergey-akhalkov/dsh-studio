@@ -9,7 +9,7 @@ ordered continuation policy in DSH Host.
 The setup bundle applies three changes in its generated patch:
 
 - inserts `dsh-studio-goal-controller` with its retry schedule, lease,
-  reconciliation interval, and round-ceiling increment;
+  reconciliation interval, verification timeout, and round-ceiling increment;
 - sets `goal-round-driver` `disabled: true`;
 - sets `dsh-studio-goal-continuity` `supervise: false`, keeping the
   `work_checkpoint` tool and checkpoint close gates mounted for Workflows while
@@ -61,6 +61,14 @@ decision function in `lib/index.js` with table-driven tests.
 - Completion is a verification proposal. Current evidence must cover every
   accepted criterion for the current revision; missing evidence becomes
   corrective work and unavailable/malformed verification schedules a retry.
+- `goal_controller_propose_completion` submits structured current evidence for
+  the current goal id and revision. The default mechanical verifier accepts a
+  workspace-relative non-empty `file` artifact (optional sha256 `digest`) or a
+  `workflow` record under `.dsh/workflows/records/` with verdict `PASS`.
+  Non-mechanical assessment is supplied through the optional
+  `goalControllerVerifier` service; verification is bounded by
+  `verificationTimeoutMs` and a timeout, unavailable, quota-exhausted, or
+  malformed result is retried automatically without accepting completion.
 - UI Stop (`turn/end` aborted by user) and `/goal pause` persist `PAUSED`;
   ordinary messages, restarts, and edits do not silently lift it. Objective
   edits advance the revision and invalidate prior attempts, blockers, and
@@ -78,13 +86,34 @@ command names are refused.
 
 ## Feasibility and limits
 
-The isolated DSH 0.2.2-rc.2 probe evidence is recorded in
+The isolated DSH 0.2.2-rc.2 evidence is recorded in
 [feasibility.md](../openspec/changes/replace-goal-continuity-with-goal-controller/feasibility.md).
 It covers exclusive driver disabling, native attributed and journaled goal
 rounds, completion/blocker mediation, cold web-host session recovery without an
-owner message, and a live Goal Service edit raising a technical round ceiling.
-Real-process crash injection around admission, live continuation past the raised
-ceiling, full setup-profile composition checks, and the acceptance runs in
-section 7 remain open gates before production sign-off. The installed Desktop
-runtime observed on this machine is 0.3.0-rc.3, outside the repository's
-supported `enginesDsh` range, and was not used for the probes.
+owner message, live continuation past raised technical ceilings (151 admitted
+rounds with 50 provider failures and 100 intermediate answers), real process
+crashes before/after admission and after a side effect, durable owner Stop and
+objective-edit races, verifier outage retries, downgrade rehearsal, and
+verified end-to-end completion. Reproduction:
+
+```powershell
+$env:DSH_CLI = '<path to dsh 0.2.2-rc.2 CLI>'
+node scripts/goal-controller-acceptance.ts
+```
+
+The suite always creates throwaway `DSH_HOME` profiles and workspaces under the
+OS temp directory and never touches the live Desktop or dev-host profile.
+
+Known limits:
+
+- Stock `/goal` status shows phase, blocker message, rounds, and activation;
+  next-attempt time is exposed by `goalController.status()` rather than the
+  `/goal` text, which needs a DSH command-status extension.
+- Only mechanical evidence has a built-in verifier. A deployment needing
+  semantic assessment must provide the optional `goalControllerVerifier`
+  service; without it, `check`/`assessment`/`checkpoint` claims cannot complete.
+- Real owner-only login/MFA resolution cannot be exercised without an external
+  owner action; the isolated suite exercises structured blocker validation and
+  automatic resume with a simulated dependency-cleared notification.
+- The installed Desktop runtime observed on this machine is 0.3.0-rc.3, outside
+  the repository's supported `enginesDsh` range, and was not used for the probes.

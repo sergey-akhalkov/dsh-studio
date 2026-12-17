@@ -27,6 +27,8 @@ results, and reconciliation. Every unfinished goal outside `WAITING_USER` and
   routes them to verification or structured blocker validation.
 - Successful `work_checkpoint outcome=done` is a verification proposal, never a
   terminal transition.
+- `goal_controller_propose_completion` accepts current structured evidence for
+  every accepted criterion. Completion still commits only after verification.
 - UI Stop (`turn/end` with `aborted.user`) and `/goal pause` persist `PAUSED`;
   only explicit owner resume or verified dependency resolution clears the
   corresponding control. Ordinary messages do not resume a paused goal.
@@ -45,6 +47,7 @@ results, and reconciliation. Every unfinished goal outside `WAITING_USER` and
 | `leaseMs`               | `120000`                           | Attempt lease before reconciliation releases an unadmitted claim.         |
 | `reconcileIntervalMs`   | `30000`                            | Fallback reconciliation period for lost notifications and waiting checks. |
 | `roundCeilingIncrement` | `1000`                             | Added to a default technical DSH round ceiling.                           |
+| `verificationTimeoutMs` | `60000`                            | Bound on one verifier invocation before it is retried as unavailable.     |
 
 The generated setup layer disables `goal-round-driver` and sets
 `dsh-studio-goal-continuity` `supervise: false`. Rollback is a version downgrade
@@ -53,9 +56,14 @@ the durable execution record remains ignorable host data.
 
 ## Verification
 
-`verify` and `resolveBlocker` are injectable ports on the runtime. The default
-verifier accepts only current structured evidence covering every criterion for
-the current revision; checkpoint self-claims, stale revisions, and malformed or
-unavailable verification never complete a goal. Workflows-independent semantic
-assessment and real-Host acceptance evidence are tracked in the change's
-`feasibility.md` and `tasks.md`.
+`verify` and `resolveBlocker` are injectable ports on the runtime, and a mounted
+plugin may provide the optional `goalControllerVerifier` service for bounded
+independent semantic assessment. The default mechanical verifier accepts only
+current structured evidence covering every criterion for the current revision:
+workspace-relative non-empty `file` artifacts (optional sha256 `digest`) and
+`workflow` records under `.dsh/workflows/records/` with verdict `PASS`.
+Checkpoint self-claims, stale revisions, failed artifacts, and malformed,
+unavailable, quota-exhausted, or timed-out verification never complete a goal.
+The isolated real-Host acceptance suite is
+`scripts/goal-controller-acceptance.ts`; results are recorded in the change's
+`feasibility.md`.
