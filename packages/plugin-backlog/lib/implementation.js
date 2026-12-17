@@ -6,7 +6,7 @@ import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
-import { planReleaseWindow } from './release.js';
+import { attributedIssues, planReleaseWindow } from './release.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -1669,11 +1669,9 @@ export async function openImplementationPullRequest(input) {
                 fail(`the implementation pull request was not authored by the app ${identity.appLogin}; refusing the foreign resource`);
             }
         }
+        const referenced = attributedIssues(readBody);
         for (const issue of issues) {
-            const exactRef = readBody
-                .split(/\r?\n/u)
-                .some((line) => line.trim() === `Refs #${String(issue)}`);
-            if (!exactRef) {
+            if (!referenced.includes(issue)) {
                 fail(`the created pull request read back without "Refs #${String(issue)}"`);
             }
         }

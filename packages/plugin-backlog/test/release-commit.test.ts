@@ -103,6 +103,37 @@ describe('release commit message and closeout preview', () => {
     )
   })
 
+  it('records the daily occurrence trailer on the release commit', async () => {
+    expect(
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: HEAD,
+        occurrence: '2026-12-14',
+      }),
+    ).toBe(
+      `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`,
+    )
+    const { git, calls } = await stageFixture()
+    await stageAndCommitRelease({
+      root: '/automation',
+      git,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      occurrence: '2026-12-14',
+    })
+    const commit = calls.find((call) => call.args[0] === 'commit')
+    expect(commit?.args).toContain(
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: HEAD,
+        occurrence: '2026-12-14',
+      }),
+    )
+  })
+
   it('parses and compares the issue-close dry-run JSON with the canonical set', () => {
     expect(parseCloseoutPreview('[{"issue":8},{"issue":7}]')).toEqual({ ok: true, issues: [7, 8] })
     expect(parseCloseoutPreview('not json')).toMatchObject({ ok: false })

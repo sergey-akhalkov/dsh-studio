@@ -11,6 +11,7 @@ export interface ReleaseCommitMessageInput {
     readonly version: string;
     readonly baselineTag: string;
     readonly head: string;
+    readonly occurrence?: string;
 }
 /** The exact commit message of an automated release, with its three trailers. */
 export declare function releaseCommitMessage(input: ReleaseCommitMessageInput): string;
@@ -36,6 +37,7 @@ export interface StageAndCommitInput {
     readonly head: string;
     readonly version: string;
     readonly baselineTag: string;
+    readonly occurrence?: string;
     readonly signal?: AbortSignal;
 }
 export type StageAndCommitResult = {

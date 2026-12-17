@@ -229,9 +229,13 @@ describe('release commit message parsing', () => {
   })
 })
 
+function check(options: Parameters<typeof checkAutomatedRelease>[0] = {}) {
+  return checkAutomatedRelease({ repository: 'owner/repo', automatedSender: false, ...options })
+}
+
 describe('release workflow commit gate', () => {
   it('publishes a valid automated release commit on its tracked notes', () => {
-    const result = checkAutomatedRelease({
+    const result = check({
       command: fixture({
         message: messageFor(),
         tags: { 'v1.2.3': BASE },
@@ -261,7 +265,7 @@ describe('release workflow commit gate', () => {
       /not the sole child|does not match Release-Head/u,
     ],
   ])('refuses a malformed automated commit: %s', (_label, message, expected) => {
-    const result = checkAutomatedRelease({
+    const result = check({
       command: fixture({
         message,
         files:
@@ -281,7 +285,7 @@ describe('release workflow commit gate', () => {
   })
 
   it('fails when the released tag points at another commit and allows a same-SHA tag only without republishing', () => {
-    const foreign = checkAutomatedRelease({
+    const foreign = check({
       command: fixture({
         message: messageFor(),
         tags: { 'v1.2.3': BASE, 'v1.2.4': PARENT },
@@ -289,7 +293,7 @@ describe('release workflow commit gate', () => {
     })
     expect(foreign.code).toBe(1)
     expect(foreign.errors.join(' ')).toMatch(/points to/u)
-    const same = checkAutomatedRelease({
+    const same = check({
       command: fixture({
         message: messageFor(),
         tags: { 'v1.2.3': BASE, 'v1.2.4': SHA },
@@ -300,7 +304,7 @@ describe('release workflow commit gate', () => {
   })
 
   it('publishes a manual version-changing commit once and not a later ordinary push', () => {
-    const manual = checkAutomatedRelease({
+    const manual = check({
       command: fixture({
         message: 'Release v1.2.4\n',
         tags: { 'v1.2.3': BASE },
@@ -314,7 +318,7 @@ describe('release workflow commit gate', () => {
       release_sha: SHA,
       publish: 'true',
     })
-    const ordinary = checkAutomatedRelease({
+    const ordinary = check({
       command: fixture({
         message: 'docs: follow-up\n',
         version: '1.2.4',
@@ -332,7 +336,7 @@ describe('release workflow commit gate', () => {
   })
 
   it('keeps the historical manual release subject on the generated-notes path', () => {
-    const manual = checkAutomatedRelease({
+    const manual = check({
       command: fixture({
         message: 'release: 6.1.0\n',
         version: '6.1.0',
@@ -360,7 +364,7 @@ describe('release workflow commit gate', () => {
       '# dsh-studio 1.2.4\n\n## Comparison\n\n',
       NOTES.replace(`v1.2.3...${PARENT}`, `v1.2.2...${PARENT}`),
     ]) {
-      const result = checkAutomatedRelease({
+      const result = check({
         command: fixture({
           message: messageFor(),
           files: {
@@ -377,7 +381,7 @@ describe('release workflow commit gate', () => {
   })
 
   it('does not let an ordinary follow-up push claim an untagged pending release version', () => {
-    const followUp = checkAutomatedRelease({
+    const followUp = check({
       command: fixture({
         message: 'docs: follow-up\n',
         version: '1.2.4',
@@ -396,7 +400,7 @@ describe('release workflow commit gate', () => {
   })
 
   it('fails a manual version-changing push whose tag points at another commit', () => {
-    const foreign = checkAutomatedRelease({
+    const foreign = check({
       command: fixture({
         message: 'Release v1.2.4\n',
         tags: { 'v1.2.3': BASE, 'v1.2.4': PARENT },

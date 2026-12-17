@@ -210,12 +210,12 @@ function parsePullRequests(value, what) {
     return entries;
 }
 /** The issues one pull request body names with a standalone `Refs` line. */
-function attributedIssues(body) {
+export function attributedIssues(body) {
     const found = new Set();
-    for (const match of body.matchAll(/^Refs #(\d+)$/gmu)) {
-        const issue = match[1];
-        if (issue !== undefined)
-            found.add(Number(issue));
+    for (const line of body.split(/\r?\n/u)) {
+        const match = /^Refs #(\d+)$/u.exec(line.trim());
+        if (match?.[1] !== undefined)
+            found.add(Number(match[1]));
     }
     return [...found];
 }

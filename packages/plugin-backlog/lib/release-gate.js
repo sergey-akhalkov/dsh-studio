@@ -7,6 +7,7 @@ import { planReleaseWindow } from './release.js';
 import { stageAndCommitRelease } from './release-commit.js';
 import { releaseEvidence, releaseNotesPath, renderReleaseNotes, validateReleaseNotes, } from './release-notes.js';
 import { initialReleaseState, occurrenceOf, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { statusRelease } from './release-status.js';
 import { prepareReleaseTree } from './release-tree.js';
 import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './state.js';
 /**
@@ -180,7 +181,13 @@ function buildState(previous, input) {
         ...(input.lastErrorStage === undefined ? {} : { lastErrorStage: input.lastErrorStage }),
         ...(input.lastError === undefined ? {} : { lastError: input.lastError }),
     });
-    if (previous === undefined) {
+    const sameAttempt = previous !== undefined &&
+        activePhase(previous.phase) &&
+        previous.occurrence === input.occurrence &&
+        previous.head === input.head &&
+        previous.version === input.version &&
+        previous.baseline?.tag === input.baseline?.tag;
+    if (!sameAttempt) {
         return {
             ...initial,
             ...(input.preparedCommit === undefined ? {} : { preparedCommit: input.preparedCommit }),
@@ -268,6 +275,7 @@ export async function prepareRelease(input) {
     }
     const stopHeartbeat = holdCheckoutLock(input.root, runId, 'release', acquired.lock.attempt, 10 * 60_000, undefined, input.signal);
     let previous;
+    let attemptState;
     let treeStarted = false;
     let notesPath = '';
     let notesExisted = false;
@@ -311,6 +319,18 @@ export async function prepareRelease(input) {
             };
         }
         previous = await updateReleaseState(input.root, (current) => current);
+        if (previous === undefined && input.gh !== undefined) {
+            await statusRelease({
+                root: input.root,
+                git: input.git,
+                gh: input.gh,
+                token: input.token ?? '',
+                ...(input.repository === undefined ? {} : { repository: input.repository }),
+                now: nowMs,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
+            previous = await updateReleaseState(input.root, (current) => current);
+        }
         if (previous !== undefined) {
             if (activePhase(previous.phase)) {
                 return {
@@ -461,6 +481,7 @@ export async function prepareRelease(input) {
             version,
             baseline: plan.baseline,
         });
+        attemptState = planned;
         await updateReleaseState(input.root, () => planned);
         const switched = await input.git.run('git', ['switch', '--detach', plan.head], options);
         if (switched.exitCode !== 0) {
@@ -578,6 +599,7 @@ export async function prepareRelease(input) {
             head: plan.head,
             version,
             baselineTag,
+            occurrence,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!committed.ok) {
@@ -666,29 +688,32 @@ export async function prepareRelease(input) {
             stage: 'exception',
             reason,
         }).catch(() => undefined);
-        if (previous !== undefined || plannedHead !== '') {
-            const failed = {
-                ...(previous ??
-                    initialReleaseState({
-                        repository: '',
-                        occurrence,
-                        runId,
-                        head: plannedHead === '' ? '0'.repeat(40) : plannedHead,
-                        version: '',
-                        expectedIssues: [],
-                        phase: 'failed',
-                        now: nowMs,
-                    })),
+        const retained = attemptState ??
+            (previous !== undefined && activePhase(previous.phase) && previous.occurrence === occurrence
+                ? previous
+                : undefined);
+        if (retained !== undefined || plannedHead !== '') {
+            const initial = initialReleaseState({
+                repository: retained?.repository ?? '',
                 occurrence,
                 runId,
-                head: plannedHead === '' ? (previous?.head ?? '0'.repeat(40)) : plannedHead,
+                head: plannedHead === '' ? (retained?.head ?? '0'.repeat(40)) : plannedHead,
+                version: retained?.version ?? '',
+                expectedIssues: retained?.expectedIssues ?? [],
                 phase: 'failed',
+                now: nowMs,
+            });
+            const failed = {
+                ...initial,
+                ...(retained?.baseline === undefined ? {} : { baseline: retained.baseline }),
+                ...(retained?.preparedCommit === undefined
+                    ? {}
+                    : { preparedCommit: retained.preparedCommit }),
+                ...(retained?.preparedTree === undefined ? {} : { preparedTree: retained.preparedTree }),
+                ...(retained?.workflowRun === undefined ? {} : { workflowRun: retained.workflowRun }),
+                ...(retained?.escalation === undefined ? {} : { escalation: retained.escalation }),
                 timestamps: {
-                    ...(previous?.timestamps ?? {
-                        createdAt: nowIso,
-                        updatedAt: nowIso,
-                        phaseChangedAt: nowIso,
-                    }),
+                    ...(retained?.timestamps ?? initial.timestamps),
                     updatedAt: nowIso,
                     phaseChangedAt: nowIso,
                 },

@@ -1,13 +1,17 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import { parseBacklogConfig } from '../src/host/config.ts'
+import { publishPreparedRelease } from '../src/host/release-publish.ts'
 import {
   initialReleaseState,
   type ReleasePhase,
   readReleaseState,
+  releaseReportFile,
   updateReleaseState,
+  writeReleaseReport,
 } from '../src/host/release-state.ts'
 import { observeRelease, statusRelease } from '../src/host/release-status.ts'
 
@@ -45,7 +49,10 @@ function failed(stderr = 'not found'): CommandResult {
 class Stub implements CommandRunner {
   readonly calls: Array<{ readonly command: string; readonly args: readonly string[] }> = []
   constructor(
-    private readonly handle: (command: string, args: readonly string[]) => CommandResult,
+    private readonly handle: (
+      command: string,
+      args: readonly string[],
+    ) => CommandResult | Promise<CommandResult>,
   ) {}
   run(command: string, args: readonly string[]): Promise<CommandResult> {
     this.calls.push({ command, args: [...args] })
@@ -57,9 +64,9 @@ interface Scenario {
   readonly remoteMain?: string
   readonly tag?: string
   readonly presentOnMain?: boolean
-  readonly release?: { readonly url?: string } | undefined
+  readonly release?: { readonly url?: string; readonly draft?: boolean } | undefined
   readonly releaseError?: string
-  readonly run?: Readonly<Record<string, unknown>> | undefined
+  readonly run?: Readonly<Record<string, unknown>> | null | undefined
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
   readonly diffLog?: string
@@ -89,7 +96,9 @@ function fixture(input: Scenario = {}) {
       return failed('missing')
     }
     if (args[0] === 'merge-base') {
-      return input.presentOnMain === false ? failed('not ancestor') : ok()
+      return input.presentOnMain === false && remoteMainNow !== COMMIT
+        ? failed('not ancestor')
+        : ok()
     }
     if (args[0] === 'log') {
       return ok(args.includes('--diff-filter=A') ? (input.diffLog ?? '') : (input.log ?? ''))
@@ -114,7 +123,7 @@ function fixture(input: Scenario = {}) {
         JSON.stringify({
           tagName: 'v1.2.4',
           url: input.release.url ?? 'https://github.com/owner/repo/releases/tag/v1.2.4',
-          isDraft: false,
+          isDraft: input.release.draft === true,
         }),
       )
     }
@@ -267,6 +276,7 @@ describe('release reconciliation', () => {
     const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
     const stub = fixture({
       remoteMain: COMMIT,
+      tag: COMMIT,
       presentOnMain: true,
       log: `${COMMIT}\u001f${message}\u001e\n`,
       diffLog: `${proposal}\n`,
@@ -475,5 +485,235 @@ describe('release reconciliation', () => {
     expect(observation.phase).toBe('push_pending')
     const phases: ReleasePhase[] = ['push_pending']
     expect(phases).toContain(observation.phase as ReleasePhase)
+  })
+
+  it('reconstructs the occurrence trailer from a verified release commit', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(await readReleaseState(root)).toMatchObject({
+      occurrence: '2026-12-14',
+      preparedCommit: COMMIT,
+      version: '1.2.4',
+    })
+  })
+
+  it('retries reconciliation instead of overwriting a concurrent publish with stale state', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'prepared' }))
+    const stub = fixture({ remoteMain: HEAD, presentOnMain: false })
+    const baseGh = stub.gh
+    let published: Awaited<ReturnType<typeof publishPreparedRelease>> | undefined
+    let triggered = false
+    const gh: CommandRunner = {
+      async run(command, args) {
+        if (command === 'gh' && args[0] === 'release' && args[1] === 'view' && !triggered) {
+          triggered = true
+          stub.setRemote(COMMIT)
+          let remote = HEAD
+          const publishGit = new Stub((gitCommand, gitArgs) => {
+            if (gitCommand !== 'git') return failed(`unexpected ${gitCommand}`)
+            if (gitArgs[0] === 'rev-parse' && gitArgs[1] === '--abbrev-ref') return ok('HEAD\n')
+            if (gitArgs[0] === 'rev-parse' && gitArgs[1] === '--verify') return ok(`${COMMIT}\n`)
+            if (gitArgs[0] === 'rev-list') return ok(`${COMMIT} ${HEAD}\n`)
+            if (gitArgs[0] === 'rev-parse' && gitArgs[1] === `${COMMIT}^{tree}`) {
+              return ok(`${TREE}\n`)
+            }
+            if (gitArgs[0] === 'remote' && gitArgs[1] === 'get-url') {
+              return ok('https://github.com/owner/repo.git\n')
+            }
+            if (gitArgs[0] === 'ls-remote') {
+              const ref = gitArgs[2] ?? ''
+              if (ref === 'refs/heads/main') {
+                return ok(remote === '' ? '' : `${remote}\t${ref}\n`)
+              }
+              return ok('')
+            }
+            if (gitArgs[0] === '-c' && gitArgs[2] === 'push') {
+              remote = COMMIT
+              return ok()
+            }
+            if (gitArgs[0] === 'merge-base') {
+              return { exitCode: remote === COMMIT ? 0 : 1, stdout: '', stderr: '' }
+            }
+            return failed(`unexpected git ${gitArgs.join(' ')}`)
+          })
+          published = await publishPreparedRelease({
+            root,
+            git: publishGit,
+            token: 'token',
+            config: parseBacklogConfig(
+              JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }),
+              root,
+            ),
+            runId: 'run-1',
+            now: NOW + 1000,
+          })
+        }
+        return baseGh.run(command, args)
+      },
+    }
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 2000,
+    })
+    expect(published).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect(result.phase).toBe('ci_pending')
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('ci_pending')
+    expect(state?.timestamps.pushedAt).toBe(
+      published?.state?.timestamps.pushedAt ?? 'missing pushedAt',
+    )
+  })
+
+  it('keeps the prepare report when status runs with the same runId', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    await writeReleaseReport(root, 'run-1', {
+      action: 'prepare',
+      phase: 'prepared',
+      gate: { ok: true, stages: [{ name: 'pnpm build', ok: true }] },
+    })
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      runId: 'run-1',
+      now: NOW,
+    })
+    const prepare = JSON.parse(await readFile(releaseReportFile(root, 'run-1'), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(prepare).toMatchObject({ action: 'prepare', gate: { ok: true } })
+    const status = JSON.parse(
+      await readFile(releaseReportFile(root, 'run-1-status'), 'utf8'),
+    ) as Record<string, unknown>
+    expect(status.action).toBe('status')
+  })
+
+  it.each([
+    ['no_changes', undefined, undefined, 'none'],
+    ['deferred', 'competing-release-pr', 'a competing release pull request is open', 'none'],
+    ['blocked', 'plan', 'a removed capability needs owner review', 'escalate'],
+    ['failed', 'prepare', 'pnpm build failed', 'escalate'],
+  ] as const)(
+    'preserves the pre-commit %s outcome and its reason',
+    async (phase, stage, error, decision) => {
+      const root = await tempRoot()
+      await updateReleaseState(root, () => {
+        const base = stateFixture({
+          phase,
+          ...(stage === undefined ? {} : { lastErrorStage: stage }),
+          ...(error === undefined ? {} : { lastError: error }),
+        })
+        const { preparedCommit: _commit, preparedTree: _tree, ...rest } = base
+        return rest
+      })
+      const stub = fixture({
+        remoteMain: COMMIT,
+        tag: COMMIT,
+        release: {},
+        issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+      })
+      const result = await statusRelease({
+        root,
+        git: stub.git,
+        gh: stub.gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      })
+      expect(result.phase).toBe(phase)
+      if (error !== undefined) expect(result.reason).toContain(error)
+      expect(result.decision?.decision).toBe(decision)
+      expect(await readReleaseState(root)).toMatchObject({
+        phase,
+        ...(stage === undefined ? {} : { lastErrorStage: stage }),
+        ...(error === undefined ? {} : { lastError: error }),
+      })
+      expect((await readReleaseState(root))?.preparedCommit).toBeUndefined()
+      if (decision === 'none') expect(stub.counts().createCalls).toBe(0)
+    },
+  )
+
+  it('keeps the last confirmed phase when GitHub release or workflow evidence is uncertain', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'completed' }))
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      releaseError: 'api outage',
+      run: null,
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.observation.uncertain).toEqual(expect.arrayContaining(['release', 'workflow']))
+    expect(result.reason).toContain('could not be confirmed')
+    expect((await readReleaseState(root))?.phase).toBe('completed')
+  })
+
+  it('blocks completed closeout when the Release exists without its tag on the release commit', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'completed' }))
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: undefined,
+      presentOnMain: true,
+      release: {},
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('blocked')
+    expect(result.observation.incident).toBe('inconsistent')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'blocked',
+      lastErrorStage: 'inconsistent',
+    })
+    expect(stub.gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'close')).toBe(
+      false,
+    )
   })
 })

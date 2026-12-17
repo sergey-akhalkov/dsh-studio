@@ -110,6 +110,9 @@ function planStub(): CommandRunner {
       const ok = (stdout = ''): Promise<CommandResult> =>
         Promise.resolve({ exitCode: 0, stdout, stderr: '' })
       if (command === 'gh') {
+        if (args[0] === 'repo' && args[1] === 'view') {
+          return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+        }
         if (args[0] === 'release' && args[1] === 'list') {
           return ok(
             JSON.stringify([

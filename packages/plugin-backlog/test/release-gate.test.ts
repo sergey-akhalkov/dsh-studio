@@ -6,7 +6,11 @@ import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { commandInvocation } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
-import { readReleaseState } from '../src/host/release-state.ts'
+import {
+  initialReleaseState,
+  readReleaseState,
+  updateReleaseState,
+} from '../src/host/release-state.ts'
 import { acquireCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -285,6 +289,9 @@ describe('isolated release preparation preflight', () => {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
       }
       if (command === 'gh') {
+        if (args[0] === 'repo' && args[1] === 'view') {
+          return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+        }
         if (args[0] === 'release') {
           return ok(
             JSON.stringify([
@@ -349,5 +356,252 @@ describe('isolated release preparation preflight', () => {
       false,
     )
     expect(await readReleaseState(root)).toBeUndefined()
+  })
+
+  it.each([
+    {
+      label: 'a completed same-day release',
+      openIssue: false,
+      phase: 'completed',
+      reason: 'already concluded as completed',
+    },
+    {
+      label: 'an unfinished release with an open issue',
+      openIssue: true,
+      phase: 'closing_issues',
+      reason: 'is closing_issues',
+    },
+  ])('reconstructs missing state before prepare and blocks $label', async (scenario) => {
+    const root = await tempRoot()
+    const now = Date.parse('2026-12-14T06:15:00.000Z')
+    const occurrence = '2026-12-14'
+    const head = 'a1'.repeat(20)
+    const releaseCommit = 'b2'.repeat(20)
+    const releaseParent = 'c3'.repeat(20)
+    const releaseTree = 'd4'.repeat(20)
+    const baseline = 'e5'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${releaseParent}\nBacklog-Occurrence: ${occurrence}\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return failed(`unexpected ${command}`)
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+      if (args[0] === 'rev-parse' && args.includes('refs/tags/v1.2.3^{commit}')) {
+        return ok(`${baseline}\n`)
+      }
+      if (args[0] === 'rev-parse' && args.includes('refs/tags/v1.2.4^{commit}')) {
+        return ok(`${releaseCommit}\n`)
+      }
+      if (args[0] === 'rev-parse' && args[1] === `${releaseCommit}^{tree}`) {
+        return ok(`${releaseTree}\n`)
+      }
+      if (args[0] === 'rev-list' && args[1] === '--parents') {
+        return ok(`${releaseCommit} ${releaseParent}\n`)
+      }
+      if (args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok(scenario.openIssue ? `${proposal}\n` : '')
+        if (args.includes('origin/main')) return ok(`${releaseCommit}\u001f${message}\u001e\n`)
+        return ok('')
+      }
+      if (args[0] === 'show') {
+        const spec = args[1] ?? ''
+        if (spec === `${releaseCommit}:package.json`) {
+          return ok(JSON.stringify({ version: '1.2.4' }))
+        }
+        if (spec === `${releaseCommit}:${proposal}`) {
+          return ok('# Proposal\n\nFixes #7\n')
+        }
+        return failed(`unexpected show ${spec}`)
+      }
+      if (args[0] === 'status') return ok('')
+      return failed(`unexpected git ${args.join(' ')}`)
+    })
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: 'v1.2.4',
+            isDraft: false,
+            url: 'https://github.com/owner/repo/releases/tag/v1.2.4',
+          }),
+        )
+      }
+      if (args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'issue' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            number: 7,
+            state: scenario.openIssue ? 'OPEN' : 'CLOSED',
+            labels: [],
+          }),
+        )
+      }
+      if (args[0] === 'issue' && args[1] === 'list') return ok('[]')
+      return failed(`unexpected gh ${args.join(' ')}`)
+    })
+    const runner = new Stub(() => failed('the gate must not run'))
+    const result = await prepareRelease({
+      root,
+      git,
+      gh,
+      runner,
+      token: 'token',
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'new-run',
+      occurrence,
+      now,
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe(scenario.phase)
+    expect(result.reason).toContain(scenario.reason)
+    expect(await readReleaseState(root)).toMatchObject({
+      occurrence,
+      phase: scenario.phase,
+      version: '1.2.4',
+      preparedCommit: releaseCommit,
+    })
+    expect(runner.calls).toEqual([])
+    expect(git.calls.some((call) => call.args[0] === 'switch' || call.args[0] === 'commit')).toBe(
+      false,
+    )
+  })
+
+  it('creates a clean state when a new attempt fails after a completed release', async () => {
+    const root = await tempRoot()
+    const now = Date.parse('2026-12-14T06:15:00.000Z')
+    const oldAt = '2026-12-13T06:15:00.000Z'
+    const oldHead = 'a0'.repeat(20)
+    const oldCommit = 'b0'.repeat(20)
+    const oldTree = 'c0'.repeat(20)
+    const oldBase = 'd0'.repeat(20)
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-13',
+        runId: 'old-run',
+        baseline: { tag: 'v1.2.2', commit: oldBase, version: '1.2.2' },
+        head: oldHead,
+        version: '1.2.3',
+        expectedIssues: [3],
+        phase: 'completed',
+        now: Date.parse(oldAt),
+      }),
+      preparedCommit: oldCommit,
+      preparedTree: oldTree,
+      workflowRun: {
+        id: 77,
+        status: 'completed',
+        conclusion: 'success',
+        url: 'https://example.test/runs/77',
+      },
+      escalation: {
+        marker: 'old-marker',
+        issue: 42,
+        url: 'https://example.test/issues/42',
+        pending: false,
+        lastSubstantive: 'old',
+        updatedAt: oldAt,
+      },
+      timestamps: {
+        createdAt: oldAt,
+        updatedAt: oldAt,
+        phaseChangedAt: oldAt,
+        preparedAt: oldAt,
+        pushedAt: oldAt,
+      },
+    }))
+    const head = 'a1'.repeat(20)
+    const base = 'b0'.repeat(20)
+    const direct = 'c1'.repeat(20)
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return ok(`${head}\n`)
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
+      if (args[0] === 'rev-parse' && (args[1] ?? '').startsWith('refs/tags/'))
+        return ok(`${base}\n`)
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'merge-base') return ok()
+      if (args[0] === 'show') {
+        const spec = args[1] ?? ''
+        const path = spec.slice(spec.indexOf(':') + 1)
+        if (path === 'package.json' || path === 'packages/setup/package.json') {
+          return ok(JSON.stringify({ version: '1.2.3' }))
+        }
+        return failed('missing')
+      }
+      if (args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok('')
+        if ((args[1] ?? '').includes('%b')) return ok(`${direct}\u001f\u001e\n`)
+        return ok(`${direct}\u001f docs: prepare the next release\u001e\n`)
+      }
+      if (args[0] === 'diff' || args[0] === 'ls-tree' || args[0] === 'status') return ok('')
+      if (args[0] === 'tag') return ok('v1.2.3\n')
+      if (args[0] === 'reset' || args[0] === 'switch') return ok()
+      return ok()
+    })
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'repo' && args[1] === 'view') {
+        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+      }
+      if (args[0] === 'release' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            {
+              tagName: 'v1.2.3',
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        )
+      }
+      if (args[0] === 'pr' || args[0] === 'issue') return ok('[]')
+      return failed(`unexpected gh ${args.join(' ')}`)
+    })
+    const runner = new Stub((command, args) => {
+      if (command === process.execPath) {
+        if ((args[0] ?? '').endsWith('release-window.ts')) {
+          return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
+        }
+        if ((args[0] ?? '').endsWith('release-prepare.ts')) return ok()
+      }
+      return failed('later gate steps must not run')
+    })
+    const result = await prepareRelease({
+      root,
+      git,
+      gh,
+      runner,
+      token: 'token',
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'new-run',
+      now,
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    const state = await readReleaseState(root)
+    expect(state).toMatchObject({
+      occurrence: '2026-12-14',
+      version: '1.2.4',
+      phase: 'failed',
+      lastErrorStage: 'prepare',
+      baseline: { tag: 'v1.2.3', version: '1.2.3' },
+    })
+    expect(state?.preparedCommit).toBeUndefined()
+    expect(state?.preparedTree).toBeUndefined()
+    expect(state?.workflowRun).toBeUndefined()
+    expect(state?.escalation).toBeUndefined()
+    expect(state?.timestamps.pushedAt).toBeUndefined()
+    expect(state?.timestamps.createdAt).not.toBe(oldAt)
   })
 })

@@ -32,6 +32,7 @@ import {
   recordIssueStage,
 } from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
+import { attributedIssues } from './release.js'
 import { releaseMonitorDecision } from './release-monitor.js'
 import { readReleaseState } from './release-state.js'
 import { observeRelease } from './release-status.js'
@@ -222,13 +223,7 @@ function parseTime(value: string): number {
 
 /** The covered issue numbers from exact standalone `Refs #<n>` lines. */
 function coveredIssuesOf(body: string | undefined): number[] {
-  if (body === undefined) return []
-  const issues: number[] = []
-  for (const line of body.split(/\r?\n/u)) {
-    const match = /^Refs #(\d+)$/u.exec(line.trim())
-    if (match?.[1] !== undefined) issues.push(Number(match[1]))
-  }
-  return [...new Set(issues)]
+  return body === undefined ? [] : attributedIssues(body)
 }
 
 function sameIssueSet(left: readonly number[], right: readonly number[]): boolean {

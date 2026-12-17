@@ -76,11 +76,76 @@ function parseVersion(text: string): string | undefined {
   return undefined
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface ConfirmedSender {
+  readonly ok: boolean
+  readonly automated?: boolean
+  readonly reason?: string
+}
+
+/** Classify the sender of the original push for the selected SHA from GitHub's run evidence. */
+function confirmedPushSender(command: Command, repository: string, sha: string): ConfirmedSender {
+  if (repository === '') {
+    return {
+      ok: false,
+      reason: 'the original push sender cannot be confirmed without GITHUB_REPOSITORY',
+    }
+  }
+  const result = command('gh', [
+    'api',
+    `repos/${repository}/actions/runs?head_sha=${sha}&event=push&per_page=100`,
+  ])
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      reason: `the original push runs for ${sha} could not be read: ${detailOf(result)}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return { ok: false, reason: `the original push runs for ${sha} returned unreadable JSON` }
+  }
+  if (
+    !isRecord(parsed) ||
+    !Array.isArray(parsed.workflow_runs) ||
+    (typeof parsed.total_count === 'number' && parsed.total_count > parsed.workflow_runs.length)
+  ) {
+    return {
+      ok: false,
+      reason: `the original push runs for ${sha} did not return a complete list`,
+    }
+  }
+  const actors = new Set<string>()
+  for (const run of parsed.workflow_runs) {
+    if (!isRecord(run) || run.head_sha !== sha || run.event !== 'push') continue
+    const actor = isRecord(run.actor) && typeof run.actor.login === 'string' ? run.actor.login : ''
+    if (actor === '') {
+      return { ok: false, reason: `an original push run for ${sha} carries no readable actor` }
+    }
+    actors.add(actor)
+  }
+  if (actors.size === 0) {
+    return { ok: false, reason: `no original push run confirms the sender of ${sha}` }
+  }
+  const kinds = new Set([...actors].map((actor) => isAutomatedSender(actor)))
+  if (kinds.size !== 1) {
+    return {
+      ok: false,
+      reason: `the original push runs for ${sha} disagree on whether the sender is automated`,
+    }
+  }
+  return { ok: true, automated: kinds.has(true) }
+}
+
 /** Validate one explicit recovery stage for the original release commit. */
 export function recoverRelease(options: RecoverOptions): RecoverResult {
   const command = options.command ?? defaultCommand
   const repository = options.repository ?? process.env['GITHUB_REPOSITORY']?.trim() ?? ''
-  const automatedSender = options.automatedSender ?? isAutomatedSender(process.env['GITHUB_ACTOR'])
   const fail = (message: string): RecoverResult => ({ code: 1, outputs: {}, errors: [message] })
   const sha = options.sha.trim()
   if (!SHA.test(sha)) return fail('resume_sha must be the full 40-character release commit SHA')
@@ -133,7 +198,22 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       }
       previousVersion = parseVersion(previous.stdout) ?? ''
     }
-    const classified = parseReleaseCommitMessage(message.stdout, { automatedSender })
+    const automatedSender = options.automatedSender
+    const asAutomated = parseReleaseCommitMessage(message.stdout, { automatedSender: true })
+    const asManual = parseReleaseCommitMessage(message.stdout, { automatedSender: false })
+    let confirmedSender = automatedSender
+    if (
+      confirmedSender === undefined &&
+      asAutomated.kind === 'malformed' &&
+      asManual.kind === 'manual'
+    ) {
+      const confirmed = confirmedPushSender(command, repository, sha)
+      if (!confirmed.ok) return fail(confirmed.reason ?? 'the original push sender is unknown')
+      confirmedSender = confirmed.automated
+    }
+    const classified = parseReleaseCommitMessage(message.stdout, {
+      automatedSender: confirmedSender === true,
+    })
     if (classified.kind === 'malformed') {
       return fail(`the resume commit is a malformed automated release: ${classified.reason}`)
     }

@@ -81,6 +81,8 @@ export declare function classifyChangeText(text: string): ChangeClassification;
  * marker describes a breaking change.
  */
 export declare function declaredClassification(subject: string, body: string): 'breaking' | 'feature' | undefined;
+/** The issues one pull request body names with a standalone `Refs` line. */
+export declare function attributedIssues(body: string): number[];
 /**
  * The release plan for the pinned `origin/main` head.
  *
