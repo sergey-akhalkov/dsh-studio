@@ -1,0 +1,165 @@
+{
+  "task": "4.3",
+  "recordedAt": "2026-12-17T11:47:03.079Z",
+  "isolatedEnvironment": {
+    "dshVersion": "0.2.2-rc.2",
+    "dshHome": "throwaway .tmp/nuphus-removal-acceptance/acceptance-home",
+    "workspace": "throwaway .tmp/nuphus-removal-acceptance/acceptance-workspace (own local git repository)",
+    "fakeChange": "fake-nuphus-acceptance",
+    "fakeChangePresent": true,
+    "fakeTasks": {
+      "checked": "1.1 Checked fixture task for review state.",
+      "unchecked": "1.2 Open fixture task.",
+      "parsedChecked": true,
+      "parsedUnchecked": true
+    },
+    "isolatedWebHost": {
+      "started": true,
+      "boundLoopback": true,
+      "liveProfileUsed": false,
+      "liveHostRestartedOrReloaded": false
+    }
+  },
+  "computerUse": {
+    "platform": "windows",
+    "sessionLocked": false,
+    "permissions": {
+      "accessibility": true,
+      "screenRecording": true
+    },
+    "browser": "Microsoft Edge (Chromium-family), dedicated CUA-opened window",
+    "existingUserWindowTouched": false,
+    "windowAccessibilityTreeInspected": true,
+    "privateScreenshotsRecorded": false
+  },
+  "workflowsView": {
+    "selectedTab": "Workflows",
+    "healthyListenerObserved": true,
+    "definitionsCount": 6,
+    "definitions": [
+      "Integration review",
+      "Work checkpoint",
+      "Whole-spec review",
+      "Task review",
+      "Verification check",
+      "OpenSpec change intake"
+    ],
+    "definitionsMatchRoute": true,
+    "zeroRunsObserved": true,
+    "triggersMatchRoute": true,
+    "noContinuousExecutionObserved": true,
+    "engineGatesObserved": [
+      "Task progress",
+      "Lane assignment",
+      "Goal completion",
+      "Archive"
+    ],
+    "engineGatesPresent": true
+  },
+  "changeAndReviewState": {
+    "workflowsStatusSummaryObservedInChatView": true,
+    "workflowsStatusSummary": "definitions: 6; open runs: 0; receipts: 0 review units: change \"fake-nuphus-acceptance\" section \"1\": covered 1.1; missing a task-review PASS: 1.1 integration merge state: - fake-nuphus-acceptance: ready (incomplete: 1 numbered task(s) remain unchecked: 1.2)",
+    "expectedFromFixture": "fake-nuphus-acceptance section 1 has task 1.1 checked without a task-review PASS and task 1.2 unchecked, so integration readiness is incomplete.",
+    "reviewStateSurfaceNote": "No review run was started: /api/workflows/runs and /api/workflows/reviews/live are empty, matching the Workflows view zero-runs/no-run-yet state. The fake change review summary is exposed by the Workflows status command surface in the same session Chat view."
+  },
+  "routeData": {
+    "health": {
+      "state": "healthy",
+      "listenerCount": 6,
+      "journalWritable": true,
+      "triggerCount": 8,
+      "executionAvailability": "available",
+      "executionTotal": 0,
+      "executionItems": 0,
+      "workspaceReviewItems": 0,
+      "workspaceIntegrationItems": 0
+    },
+    "definitions": [
+      {
+        "id": "integration-review",
+        "name": "Integration review",
+        "mode": "active"
+      },
+      {
+        "id": "retro",
+        "name": "Work checkpoint",
+        "mode": "active"
+      },
+      {
+        "id": "spec-review",
+        "name": "Whole-spec review",
+        "mode": "active"
+      },
+      {
+        "id": "task-review",
+        "name": "Task review",
+        "mode": "active"
+      },
+      {
+        "id": "verify",
+        "name": "Verification check",
+        "mode": "active"
+      },
+      {
+        "id": "change-intake",
+        "name": "OpenSpec change intake",
+        "mode": "active"
+      }
+    ],
+    "runs": {
+      "runCount": 0,
+      "definitionStats": []
+    },
+    "receipts": 0,
+    "definitionTriggerCounts": [
+      {
+        "id": "definition:integration-review",
+        "matched": 0,
+        "total": 0
+      },
+      {
+        "id": "definition:retro",
+        "matched": 0,
+        "total": 0
+      },
+      {
+        "id": "definition:spec-review",
+        "matched": 0,
+        "total": 0
+      },
+      {
+        "id": "definition:task-review",
+        "matched": 0,
+        "total": 0
+      },
+      {
+        "id": "definition:verify",
+        "matched": 0,
+        "total": 0
+      },
+      {
+        "id": "definition:change-intake",
+        "matched": 0,
+        "total": 0
+      }
+    ],
+    "reviewsLive": {
+      "live": 0,
+      "settled": 0,
+      "due": 0
+    }
+  },
+  "routeConsistency": {
+    "health": true,
+    "definitions": true,
+    "runs": true,
+    "triggers": true,
+    "execution": true,
+    "gates": true
+  },
+  "liveProfileIsolation": {
+    "liveDesktopProfileWrittenByThisAcceptance": false,
+    "liveDevHostRestartedOrReloaded": false
+  },
+  "passed": true
+}
