@@ -9440,27 +9440,30 @@ export function apply(
           reviewRun.context.explicitReviewConsumed !== true
         if (!reviewAutostartAllows(explicitReview, config.reviewAutostart)) return undefined
         if (spec.scope !== 'task' && spec.phase === 'integration') {
-          // A previously opened or resumed integration run must still be ready
-          // for the current conflict identity before any reviewer is admitted.
-          const readiness = await integrationReadinessOf(workspace, change)
-          if (!readiness.ready) {
-            forgetResumedUnit()
-            return settleStep(reviewRun, step.id, 'failed', {
-              at: journal.time(),
-              reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
-            })
-          }
+          // A run bound to a conflict resolution must still match the current
+          // conflict and readiness before any reviewer is admitted. A fresh
+          // non-conflict round keeps its ordinary start/admission path.
           const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined)
           const recordedConflict = reviewConflictOfRun(reviewRun)
-          if (
-            recordedConflict?.baseHead !== currentConflict?.baseHead ||
-            recordedConflict?.branchHead !== currentConflict?.branchHead
-          ) {
-            forgetResumedUnit()
-            return settleStep(reviewRun, step.id, 'failed', {
-              at: journal.time(),
-              reason: `integration review run ${reviewRun.id} covers another conflict resolution; start a fresh integration review`,
-            })
+          if (recordedConflict !== undefined || currentConflict !== undefined) {
+            const readiness = await integrationReadinessOf(workspace, change)
+            if (!readiness.ready) {
+              forgetResumedUnit()
+              return settleStep(reviewRun, step.id, 'failed', {
+                at: journal.time(),
+                reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+              })
+            }
+            if (
+              recordedConflict?.baseHead !== currentConflict?.baseHead ||
+              recordedConflict?.branchHead !== currentConflict?.branchHead
+            ) {
+              forgetResumedUnit()
+              return settleStep(reviewRun, step.id, 'failed', {
+                at: journal.time(),
+                reason: `integration review run ${reviewRun.id} covers another conflict resolution; start a fresh integration review`,
+              })
+            }
           }
         }
         if (!resolved.ok) {

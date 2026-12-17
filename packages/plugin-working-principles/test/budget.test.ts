@@ -121,6 +121,19 @@ describe('always-on contract budget', () => {
     expect(contract).toContain('state/take a sole viable operational option')
   })
 
+  it('states laser focus in the existing delegation section', () => {
+    const delegation = (
+      contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
+    ).replace(/\s+/g, ' ')
+    expect(delegation).toContain(
+      'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
+    )
+    expect(delegation).toContain(
+      'Use all spare capacity on other ready, authorized work until the set needs it.',
+    )
+    expect(delegation).toContain('One agent is the default.')
+  })
+
   it('names no invocation the Harness does not provide', () => {
     expect(contract).not.toMatch(/`\/[a-z-]+/)
   })
