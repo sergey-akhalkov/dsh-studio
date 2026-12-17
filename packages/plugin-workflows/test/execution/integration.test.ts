@@ -6,10 +6,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Definition, validateDefinition } from '../../src/host/definitions.ts'
 import { currentSpecDigest, scopedCurrentWorktreeDigest } from '../../src/host/evidence.ts'
 import {
+  batchFailureRecipients,
+  computeIntegrationBatchDigest,
   evaluateLiveReviewExclusion,
+  freezeIntegrationBatch,
+  groupCompatiblePreparedRevisions,
+  integrateRootCandidate,
+  type PreparedChangeRevision,
+  validateBatchCoverage,
   validatePinnedBoundaryEvidence,
   verifyBoundaryEvidence,
   verifyCombinedHandoffs,
+  verifyIntegrationBatch,
   withSerializedIntegrationTarget,
 } from '../../src/host/execution/integration.ts'
 import {
@@ -775,4 +783,700 @@ describe('completion boundary evidence', () => {
       }),
     ).toMatchObject({ ok: false, code: 'PLAN_CONFLICT' })
   })
+})
+
+describe('root integration queue and frozen batches', () => {
+  async function preparedRepository(): Promise<{
+    readonly root: string
+    readonly container: string
+    readonly base: string
+    readonly wtAlpha: string
+    readonly alphaHead: string
+    readonly wtBeta: string
+    readonly betaHead: string
+  }> {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    const base = await commit(root, 'base')
+    const wtAlpha = join(container, 'wt-alpha')
+    git(root, 'worktree', 'add', '-b', 'change/alpha', wtAlpha, base)
+    await write(wtAlpha, 'src/alpha.ts', 'export const alpha = 1\n')
+    const alphaHead = await commit(wtAlpha, 'alpha')
+    const wtBeta = join(container, 'wt-beta')
+    git(root, 'worktree', 'add', '-b', 'change/beta', wtBeta, base)
+    await write(wtBeta, 'src/beta.ts', 'export const beta = 1\n')
+    const betaHead = await commit(wtBeta, 'beta')
+    return { root, container, base, wtAlpha, alphaHead, wtBeta, betaHead }
+  }
+
+  it('groups compatible prepared revisions, freezes one candidate without updating the target, and gates each frozen batch once', async () => {
+    const { root, container, base, wtAlpha, alphaHead, wtBeta, betaHead } =
+      await preparedRepository()
+    const prepared: PreparedChangeRevision[] = [
+      {
+        change: 'alpha',
+        workspace: wtAlpha,
+        branch: 'change/alpha',
+        head: alphaHead,
+        milestone: 'prepared_for_verification',
+        baseHead: base,
+        paths: ['src/alpha'],
+        obligations: ['check:alpha'],
+      },
+      {
+        change: 'beta',
+        workspace: wtBeta,
+        branch: 'change/beta',
+        head: betaHead,
+        milestone: 'prepared_for_verification',
+        baseHead: base,
+        paths: ['src/beta'],
+      },
+      {
+        change: 'gamma',
+        workspace: '/worktrees/wt-gamma',
+        branch: 'change/gamma',
+        head: 'g'.repeat(40),
+        milestone: 'prepared_for_verification',
+        baseHead: base,
+        paths: ['src/alpha/shared'],
+      },
+      {
+        change: 'zeta',
+        workspace: '/worktrees/wt-zeta',
+        branch: 'change/zeta',
+        head: 'z'.repeat(40),
+        milestone: 'prepared_for_verification',
+        baseHead: base,
+        paths: ['src/zeta'],
+        conflictsWith: ['beta'],
+      },
+      {
+        change: 'delta',
+        workspace: '/worktrees/wt-delta',
+        branch: 'change/delta',
+        head: 'd'.repeat(40),
+        milestone: 'implementing',
+        baseHead: base,
+        paths: ['src/delta'],
+      },
+      {
+        change: 'epsilon',
+        workspace: '/worktrees/wt-epsilon',
+        branch: 'change/epsilon',
+        head: 'e'.repeat(40),
+        milestone: 'prepared_for_verification',
+        baseHead: 'old-base',
+        paths: ['src/epsilon'],
+      },
+    ]
+    const groups = groupCompatiblePreparedRevisions({
+      prepared,
+      targetBaseRef: 'main',
+      targetBaseHead: base,
+    })
+    expect(groups).toHaveLength(2)
+    expect(groups[0]?.candidates.map((entry) => entry.change)).toEqual(['alpha', 'beta'])
+    expect(groups[1]?.candidates.map((entry) => entry.change)).toEqual(['gamma', 'zeta'])
+    expect(groups.flatMap((group) => group.candidates.map((entry) => entry.change))).not.toContain(
+      'delta',
+    )
+    expect(groups.flatMap((group) => group.candidates.map((entry) => entry.change))).not.toContain(
+      'epsilon',
+    )
+
+    const frozen = await freezeIntegrationBatch({
+      workspace: root,
+      targetBaseRef: 'main',
+      targetBaseHead: base,
+      candidates: [
+        {
+          change: 'alpha',
+          workspace: wtAlpha,
+          branch: 'change/alpha',
+          head: alphaHead,
+          obligations: ['check:alpha'],
+        },
+        {
+          change: 'beta',
+          workspace: wtBeta,
+          branch: 'change/beta',
+          head: betaHead,
+        },
+      ],
+      now: 10_000,
+    })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(base)
+    expect(frozen.batch.frozenRevision).not.toBe(base)
+    expect(frozen.batch.status).toBe('frozen')
+    expect(frozen.batch.gateRequests).toBe(0)
+    expect(git(root, 'worktree', 'list', '--porcelain')).not.toContain('dsh-integration-batch-')
+    expect(
+      git(
+        frozen.batch.frozenRevision === base ? root : root,
+        'show',
+        `${frozen.batch.frozenRevision}:src/alpha.ts`,
+      ),
+    ).toContain('alpha')
+    // Both candidate heads are ancestors of the frozen revision.
+    expect(
+      git(root, 'merge-base', '--is-ancestor', alphaHead, frozen.batch.frozenRevision).trim(),
+    ).toBe('')
+    expect(
+      git(root, 'merge-base', '--is-ancestor', betaHead, frozen.batch.frozenRevision).trim(),
+    ).toBe('')
+
+    const gateCalls: unknown[] = []
+    const runGate = async (request: unknown) => {
+      gateCalls.push(request)
+      return { exitCode: 0, output: 'checks passed' }
+    }
+    const blocked = await verifyIntegrationBatch({
+      batch: frozen.batch,
+      live: [liveEntry({ runId: 'run-build', reviewMode: 'live' })],
+      runGate,
+      now: 11_000,
+    })
+    expect(blocked).toMatchObject({ ok: false, code: 'LIVE_REVIEW_IN_PROGRESS', ranGate: false })
+    expect(gateCalls).toHaveLength(0)
+    const blockedSnapshot = await verifyIntegrationBatch({
+      batch: frozen.batch,
+      live: [liveEntry({ runId: 'run-snapshot', reviewMode: 'snapshot' })],
+      runGate,
+      now: 12_000,
+    })
+    expect(blockedSnapshot).toMatchObject({
+      ok: false,
+      code: 'LIVE_REVIEW_IN_PROGRESS',
+      ranGate: false,
+    })
+    expect(gateCalls).toHaveLength(0)
+    const passedReady = await verifyIntegrationBatch({
+      batch: frozen.batch,
+      live: [],
+      runGate,
+      now: 12_500,
+    })
+    expect(passedReady.ok).toBe(true)
+    if (!passedReady.ok) return
+    const passed = passedReady
+    expect(gateCalls).toHaveLength(1)
+    expect(gateCalls[0]).toMatchObject({
+      batchId: frozen.batch.batchId,
+      revision: frozen.batch.frozenRevision,
+      baseHead: base,
+      workerPool: 'configured',
+      heads: { alpha: alphaHead, beta: betaHead },
+    })
+    expect(passed.batch).toMatchObject({ status: 'passed', gateRequests: 1 })
+    expect(passed.batch.verification).toMatchObject({
+      exitCode: 0,
+      verifiedRevision: frozen.batch.frozenRevision,
+      verifiedBaseHead: base,
+      verifiedHeads: { alpha: alphaHead, beta: betaHead },
+    })
+    const repeated = await verifyIntegrationBatch({
+      batch: passed.batch,
+      runGate,
+      now: 13_000,
+    })
+    expect(repeated).toMatchObject({ ok: true, ranGate: false, batch: { gateRequests: 1 } })
+    expect(gateCalls).toHaveLength(1)
+
+    // Failed verification is bound to the frozen batch, never retried on the same batch.
+    const failedBatch = await freezeIntegrationBatch({
+      workspace: root,
+      targetBaseRef: 'main',
+      targetBaseHead: base,
+      candidates: [{ change: 'beta', workspace: wtBeta, branch: 'change/beta', head: betaHead }],
+      now: 14_000,
+    })
+    expect(failedBatch.ok).toBe(true)
+    if (!failedBatch.ok) return
+    const failedCalls: unknown[] = []
+    const failed = await verifyIntegrationBatch({
+      batch: failedBatch.batch,
+      runGate: async (request) => {
+        failedCalls.push(request)
+        return { exitCode: 2, output: 'gate failed', failedChanges: ['beta'] }
+      },
+      now: 15_000,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      code: 'VERIFICATION_FAILED',
+      ranGate: true,
+      failedChanges: ['beta'],
+      batch: { status: 'failed', gateRequests: 1 },
+    })
+    if (failed.batch) {
+      expect(batchFailureRecipients(failed.batch)).toEqual([{ change: 'beta', workspace: wtBeta }])
+      const replayFailed = await verifyIntegrationBatch({
+        batch: failed.batch,
+        runGate: async (request) => {
+          failedCalls.push(request)
+          return { exitCode: 0 }
+        },
+        now: 16_000,
+      })
+      expect(replayFailed).toMatchObject({ ok: false, ranGate: false })
+      expect(failedCalls).toHaveLength(1)
+    }
+
+    // Conflicting prepared heads abort the temporary assembly and keep the target untouched.
+    const wtConflictA = join(container, 'wt-conflict-a')
+    git(root, 'worktree', 'add', '-b', 'change/conflict-a', wtConflictA, base)
+    await write(wtConflictA, 'shared.txt', 'candidate a\n')
+    const conflictAHead = await commit(wtConflictA, 'conflict a')
+    const wtConflictB = join(container, 'wt-conflict-b')
+    git(root, 'worktree', 'add', '-b', 'change/conflict-b', wtConflictB, base)
+    await write(wtConflictB, 'shared.txt', 'candidate b\n')
+    const conflictBHead = await commit(wtConflictB, 'conflict b')
+    const conflict = await freezeIntegrationBatch({
+      workspace: root,
+      targetBaseRef: 'main',
+      targetBaseHead: base,
+      candidates: [
+        {
+          change: 'conflict-a',
+          workspace: wtConflictA,
+          branch: 'change/conflict-a',
+          head: conflictAHead,
+        },
+        {
+          change: 'conflict-b',
+          workspace: wtConflictB,
+          branch: 'change/conflict-b',
+          head: conflictBHead,
+        },
+      ],
+      now: 17_000,
+    })
+    expect(conflict).toMatchObject({
+      ok: false,
+      code: 'MERGE_CONFLICT',
+      failedChange: 'conflict-b',
+    })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+    expect(git(root, 'status', '--porcelain')).toBe('')
+  }, 120_000)
+
+  it('binds verification coverage to tested base, heads, revision and inputs while verified administrative transitions preserve it', async () => {
+    const { root, base, wtAlpha, alphaHead } = await preparedRepository()
+    const frozen = await freezeIntegrationBatch({
+      workspace: root,
+      targetBaseRef: 'main',
+      targetBaseHead: base,
+      candidates: [
+        {
+          change: 'alpha',
+          workspace: wtAlpha,
+          branch: 'change/alpha',
+          head: alphaHead,
+          obligations: ['check:alpha', 'check:shared'],
+          verificationInputs: {
+            'pnpm-lock.yaml': 'lock-v1',
+            'packages/setup/cordis.patch.yml': 'gen-v1',
+          },
+        },
+      ],
+      now: 20_000,
+    })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+    const passed = await verifyIntegrationBatch({
+      batch: frozen.batch,
+      runGate: async () => ({ exitCode: 0 }),
+      now: 21_000,
+    })
+    expect(passed.ok).toBe(true)
+    if (!passed.ok) return
+    const batch = passed.batch
+    expect(batch.verification?.coveredInputDigest).toBe(
+      computeIntegrationBatchDigest({ baseHead: base, candidates: batch.candidates }),
+    )
+    const baseRequest = {
+      batch,
+      change: 'alpha',
+      workspace: wtAlpha,
+      branch: 'change/alpha',
+      head: alphaHead,
+      baseHead: base,
+      verificationInputs: {
+        'pnpm-lock.yaml': 'lock-v1',
+        'packages/setup/cordis.patch.yml': 'gen-v1',
+      },
+    }
+    expect(validateBatchCoverage(baseRequest)).toEqual({
+      ok: true,
+      coveredObligations: ['check:alpha', 'check:shared'],
+      preservedByAdministration: false,
+    })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        head: 'admin-approval-head',
+        administrativeTransition: {
+          kind: 'approval',
+          verified: true,
+          changedPaths: ['openspec/changes/alpha/reviews/task-1.json'],
+        },
+      }),
+    ).toMatchObject({ ok: true, preservedByAdministration: true })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        head: 'admin-tick-head',
+        administrativeTransition: {
+          kind: 'task_tick',
+          verified: true,
+          changedPaths: ['openspec/changes/alpha/tasks.md'],
+        },
+      }),
+    ).toMatchObject({ ok: true, preservedByAdministration: true })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        head: 'admin-archive-head',
+        administrativeTransition: {
+          kind: 'archive',
+          verified: true,
+          changedPaths: [
+            'openspec/changes/alpha/tasks.md',
+            'openspec/changes/archive/2026-12-17-alpha/tasks.md',
+            'openspec/specs/workflows/spec.md',
+          ],
+        },
+      }),
+    ).toMatchObject({ ok: true, preservedByAdministration: true })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        head: 'admin-unverified',
+        administrativeTransition: {
+          kind: 'approval',
+          verified: false,
+          changedPaths: ['openspec/changes/alpha/reviews/task-1.json'],
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'ADMIN_TRANSITION_UNVERIFIED' })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        head: 'implementation-edit',
+        administrativeTransition: {
+          kind: 'approval',
+          verified: true,
+          changedPaths: ['src/alpha.ts'],
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'IMPLEMENTATION_CHANGED' })
+    expect(validateBatchCoverage({ ...baseRequest, head: 'implementation-edit' })).toMatchObject({
+      ok: false,
+      code: 'IMPLEMENTATION_CHANGED',
+    })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        verificationInputs: {
+          'pnpm-lock.yaml': 'lock-v2',
+          'packages/setup/cordis.patch.yml': 'gen-v1',
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'INPUTS_CHANGED' })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        verificationInputs: { 'pnpm-lock.yaml': 'lock-v2' },
+      }),
+    ).toMatchObject({ ok: false, code: 'INPUTS_CHANGED' })
+    expect(validateBatchCoverage({ ...baseRequest, baseHead: 'moved-base' })).toMatchObject({
+      ok: false,
+      code: 'BASE_MOVED',
+    })
+    expect(
+      validateBatchCoverage({
+        ...baseRequest,
+        baseHead: 'moved-base',
+        verifiedBaseTransition: true,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(validateBatchCoverage({ ...baseRequest, change: 'uncovered' })).toMatchObject({
+      ok: false,
+      code: 'CHANGE_NOT_COVERED',
+    })
+    // A failed batch never covers anything.
+    const failedBatch = {
+      ...batch,
+      status: 'failed' as const,
+      verification: undefined,
+      failure: { exitCode: 1, reason: 'failed', failedAt: 22_000 },
+    }
+    expect(validateBatchCoverage({ ...baseRequest, batch: failedBatch })).toMatchObject({
+      ok: false,
+      code: 'BATCH_NOT_PASSED',
+    })
+  })
+
+  async function archivedCandidate(
+    root: string,
+    container: string,
+    change: string,
+    files: Readonly<Record<string, string>>,
+  ): Promise<{ readonly worktree: string; readonly head: string }> {
+    const worktree = join(container, `wt-${change}`)
+    git(root, 'worktree', 'add', '-b', `change/${change}`, worktree, 'main')
+    for (const [path, content] of Object.entries(files)) await write(worktree, path, content)
+    const taskId = 'a'.repeat(16)
+    await write(
+      worktree,
+      `openspec/changes/${change}/tasks.md`,
+      `# Tasks\n\n## 1. Lane (owns \`src/**\`)\n\n- [x] 1.1 Done\n`,
+    )
+    await write(
+      worktree,
+      `openspec/changes/${change}/reviews/${taskId}.json`,
+      JSON.stringify({
+        rule: 'task-review',
+        change,
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    await commit(worktree, `${change} implementation and approval`)
+    await mkdir(join(worktree, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(
+      worktree,
+      'mv',
+      `openspec/changes/${change}`,
+      `openspec/changes/archive/2026-12-17-${change}`,
+    )
+    const head = await commit(worktree, `${change} archive`)
+    await write(
+      worktree,
+      `.dsh/workflows/records/integration-review/${change}/integration.json`,
+      JSON.stringify({
+        rule: 'integration-review',
+        change,
+        phase: 'integration',
+        scope: 'whole',
+        digest: 'scope',
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    return { worktree, head }
+  }
+
+  async function passedBatchFor(
+    root: string,
+    baseHead: string,
+    candidates: readonly { change: string; workspace: string; branch: string; head: string }[],
+  ) {
+    const frozen = await freezeIntegrationBatch({
+      workspace: root,
+      targetBaseRef: 'main',
+      targetBaseHead: baseHead,
+      candidates,
+      now: 30_000,
+    })
+    if (!frozen.ok) throw new Error(frozen.reason)
+    const verified = await verifyIntegrationBatch({
+      batch: frozen.batch,
+      runGate: async () => ({ exitCode: 0 }),
+      now: 31_000,
+    })
+    if (!verified.ok) throw new Error(verified.reason)
+    return verified.batch
+  }
+
+  it('independently reconciles archived evidence and exact heads, refuses reports alone, and returns conflicts without blocking unaffected candidates', async () => {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    await write(root, 'src/shared.ts', 'export const shared = 1\n')
+    await write(root, 'src/gamma.ts', 'export const gamma = 1\n')
+    const base = await commit(root, 'base')
+    const auth = await archivedCandidate(root, container, 'auth', {
+      'src/shared.ts': 'export const shared = 2\n',
+    })
+    const gamma = await archivedCandidate(root, container, 'gamma', {
+      'src/gamma.ts': 'export const gamma = 2\n',
+    })
+    const activeBetaWorktree = join(container, 'wt-beta')
+    git(root, 'worktree', 'add', '-b', 'change/beta', activeBetaWorktree, 'main')
+    await write(activeBetaWorktree, 'src/beta.ts', 'export const beta = 1\n')
+    await write(
+      activeBetaWorktree,
+      'openspec/changes/beta/tasks.md',
+      `# Tasks\n\n## 1. Lane (owns \`src/**\`)\n\n- [x] 1.1 Done\n`,
+    )
+    const activeBetaHead = await commit(activeBetaWorktree, 'beta implementation')
+    await write(
+      activeBetaWorktree,
+      '.dsh/workflows/records/integration-review/beta/integration.json',
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'beta',
+        phase: 'integration',
+        scope: 'whole',
+        digest: 'scope',
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    const authBatch = await passedBatchFor(root, base, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    const gammaBatch = await passedBatchFor(root, base, [
+      { change: 'gamma', workspace: gamma.worktree, branch: 'change/gamma', head: gamma.head },
+    ])
+    const betaBatch = await passedBatchFor(root, base, [
+      {
+        change: 'beta',
+        workspace: activeBetaWorktree,
+        branch: 'change/beta',
+        head: activeBetaHead,
+      },
+    ])
+
+    // A completion report without archived evidence executes no merge and no authorization.
+    const noCalls: string[] = []
+    const reportOnly = await integrateRootCandidate({
+      workspace: activeBetaWorktree,
+      targetWorkspace: root,
+      change: 'beta',
+      branch: 'change/beta',
+      base: 'main',
+      batch: betaBatch,
+      report: { change: 'beta', completed: true, message: 'done' },
+      dependenciesSatisfied: true,
+      authorize: async (request) => {
+        noCalls.push(request.change)
+        return { ok: true }
+      },
+    })
+    expect(reportOnly).toMatchObject({ ok: false, code: 'NOT_ARCHIVED', returnedToLead: true })
+    expect(noCalls).toEqual([])
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
+    const denied = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      authorize: async () => ({ ok: false, reason: 'fresh covering review required' }),
+    })
+    expect(denied).toMatchObject({
+      ok: false,
+      code: 'MERGE_AUTHORIZATION_DENIED',
+      returnedToLead: true,
+    })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
+    const dependencyBlocked = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: false,
+      authorize: async () => ({ ok: true }),
+    })
+    expect(dependencyBlocked).toMatchObject({ ok: false, code: 'DEPENDENCY_UNSATISFIED' })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
+    // Advance the target in a way that conflicts with auth but not with gamma.
+    await write(root, 'src/shared.ts', 'export const shared = 3\n')
+    const advancedBase = await commit(root, 'advance target')
+    const authorizeCalls: unknown[] = []
+    const conflict = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      verifiedBaseTransition: true,
+      authorize: async (request) => {
+        authorizeCalls.push(request)
+        return { ok: true }
+      },
+    })
+    expect(conflict).toMatchObject({
+      ok: false,
+      code: 'MERGE_CONFLICT',
+      returnedToLead: true,
+      failedChange: 'auth',
+    })
+    expect(authorizeCalls).toEqual([
+      { workspace: auth.worktree, change: 'auth', branch: 'change/auth', base: 'main' },
+    ])
+    expect(git(root, 'rev-parse', 'main')).toBe(advancedBase)
+    expect(git(root, 'status', '--porcelain')).toBe('')
+
+    // The unaffected compatible candidate proceeds on the advanced target.
+    const gammaAuthorize: unknown[] = []
+    const integrated = await integrateRootCandidate({
+      workspace: gamma.worktree,
+      targetWorkspace: root,
+      change: 'gamma',
+      branch: 'change/gamma',
+      base: 'main',
+      batch: gammaBatch,
+      dependenciesSatisfied: true,
+      verifiedBaseTransition: true,
+      authorize: async (request) => {
+        gammaAuthorize.push(request)
+        return { ok: true }
+      },
+    })
+    expect(integrated.ok).toBe(true)
+    if (!integrated.ok) return
+    expect(gammaAuthorize).toEqual([
+      { workspace: gamma.worktree, change: 'gamma', branch: 'change/gamma', base: 'main' },
+    ])
+    expect(integrated.baseHead).toBe(advancedBase)
+    expect(integrated.mergedHead).toBe(git(root, 'rev-parse', 'main'))
+    expect(git(root, 'show', `${integrated.mergedHead}:src/gamma.ts`)).toContain('gamma = 2')
+    expect(git(root, 'show', `${integrated.mergedHead}:src/shared.ts`)).toContain('shared = 3')
+    expect(git(root, 'status', '--porcelain')).toBe('')
+
+    // Implementation edits after batch verification require renewed coverage.
+    const edited = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: {
+        ...authBatch,
+        candidates: authBatch.candidates.map((entry) => ({ ...entry, head: '0'.repeat(40) })),
+      },
+      dependenciesSatisfied: true,
+      authorize: async () => ({ ok: true }),
+    })
+    expect(edited.ok).toBe(false)
+    if (!edited.ok) {
+      expect(['BATCH_UNVERIFIED', 'IMPLEMENTATION_CHANGED', 'STALE_HEADS']).toContain(edited.code)
+      expect(edited.returnedToLead).toBe(true)
+    }
+    expect(git(root, 'rev-parse', 'main')).toBe(integrated.mergedHead)
+  }, 120_000)
 })
