@@ -1756,7 +1756,9 @@ export function projectStatus(record) {
         phase: projectPhase(record.state),
         ...(record.nextDueAt === undefined ? {} : { nextDueAt: record.nextDueAt }),
         ...(record.nextAction === undefined ? {} : { nextAction: record.nextAction }),
-        ...(record.blocker === undefined ? {} : { requiredOwnerAction: record.blocker.action }),
+        ...(record.state === 'WAITING_USER' && record.blocker !== undefined
+            ? { requiredOwnerAction: record.blocker.action }
+            : {}),
         ...(record.attempt === undefined ? {} : { attemptId: record.attempt.id }),
         revision: record.revision,
     };
@@ -1765,25 +1767,24 @@ export function validatePersistedRecord(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return false;
     const record = value;
-    if (record['v'] !== 1)
+    if (record.v !== 1)
         return false;
-    if (typeof record['sessionId'] !== 'string' || typeof record['goalId'] !== 'string')
+    if (typeof record.sessionId !== 'string' || typeof record.goalId !== 'string')
         return false;
-    if (typeof record['revision'] !== 'number' ||
-        !Number.isSafeInteger(record['revision']) ||
-        record['revision'] < 1)
+    if (typeof record.revision !== 'number' ||
+        !Number.isSafeInteger(record.revision) ||
+        record.revision < 1)
         return false;
-    if (typeof record['objective'] !== 'string' || !Array.isArray(record['criteria']))
+    if (typeof record.objective !== 'string' || !Array.isArray(record.criteria))
         return false;
-    if (!Array.isArray(record['corrections']) || !Array.isArray(record['progress']))
+    if (!Array.isArray(record.corrections) || !Array.isArray(record.progress))
         return false;
-    if (typeof record['state'] !== 'string' ||
-        !EXECUTION_STATES.includes(record['state']))
+    if (typeof record.state !== 'string' ||
+        !EXECUTION_STATES.includes(record.state))
         return false;
-    if (typeof record['retryCount'] !== 'number' ||
-        typeof record['repeatedFailureCount'] !== 'number')
+    if (typeof record.retryCount !== 'number' || typeof record.repeatedFailureCount !== 'number')
         return false;
-    if (typeof record['lastDecision'] !== 'object' || record['lastDecision'] === null)
+    if (typeof record.lastDecision !== 'object' || record.lastDecision === null)
         return false;
     return true;
 }

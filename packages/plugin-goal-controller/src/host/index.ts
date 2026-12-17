@@ -1742,7 +1742,13 @@ export class GoalControllerRuntime {
   }
 
   status(sessionId: string): GoalStatusProjection {
-    return projectStatus(this.states.get(sessionId)?.record)
+    const live = this.states.get(sessionId)
+    if (live !== undefined) return projectStatus(live.record)
+    try {
+      return projectStatus(this.store?.get(sessionId))
+    } catch {
+      return projectStatus(undefined)
+    }
   }
 
   record(sessionId: string): ExecutionRecord | undefined {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   coldSessionHasUnfinishedGoal,
+  createRecord,
   DEFAULT_CONFIG,
   detectExplicitRoundLimit,
   detectOwnerStop,
@@ -389,6 +390,117 @@ describe('GoalControllerRuntime dispatch and fencing', () => {
     expect(h.agent.messages[1]?.source.round).toBe(2)
   })
 
+  it('projects active states onto Goal Service phases and status exposes the next action without side effects', async () => {
+    const h = createHarness()
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(h.goal.phase).toBe('active')
+    expect(h.runtime.status(h.agent.id)).toEqual({
+      state: 'RUNNING',
+      phase: 'active',
+      attemptId: record.attempt?.id,
+      nextAction: record.nextAction,
+      revision: 1,
+    })
+    const calls = h.calls.length
+    const puts = h.putOrder.length
+    const timerIds = [...h.timers.keys()]
+    const frozen = JSON.stringify(record)
+    expect(h.runtime.status(h.agent.id)).toEqual(h.runtime.status(h.agent.id))
+    expect(h.calls).toHaveLength(calls)
+    expect(h.putOrder).toHaveLength(puts)
+    expect([...h.timers.keys()]).toEqual(timerIds)
+    expect(JSON.stringify(h.runtime.record(h.agent.id))).toBe(frozen)
+
+    await h.admit(1)
+    await h.endTurn(1, {
+      kind: 'error',
+      error: { code: 'TEMPORARY', message: 'provider unavailable' },
+    })
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(h.goal.phase).toBe('active')
+    const retryStatus = h.runtime.status(h.agent.id)
+    expect(retryStatus).toEqual({
+      state: 'RETRY_WAIT',
+      phase: 'active',
+      nextDueAt: record.nextDueAt,
+      nextAction: record.nextAction,
+      revision: 1,
+    })
+    expect(record.nextDueAt).toBeGreaterThan(h.agent.session.events.at(-1)?.time as number)
+    expect(retryStatus.nextAction).toContain('provider-error')
+    const retryCalls = h.calls.length
+    const retryPuts = h.putOrder.length
+    const retryTimers = [...h.timers.entries()].map(([id, timer]) => [id, timer.at])
+    expect(h.runtime.status(h.agent.id)).toEqual(retryStatus)
+    expect(h.calls).toHaveLength(retryCalls)
+    expect(h.putOrder).toHaveLength(retryPuts)
+    expect([...h.timers.entries()].map(([id, timer]) => [id, timer.at])).toEqual(retryTimers)
+  })
+
+  it('projects pause and completion phases and keeps unattached status reads side-effect free', async () => {
+    const h = createHarness()
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    h.runtime.onGoalChanged(
+      h.agent as never,
+      {
+        operation: 'pause',
+        ref: { id: h.goal.id, revision: h.goal.revision },
+        goal: { ...h.goal, phase: 'paused' },
+      } as never,
+    )
+    await h.flush()
+    const paused = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(paused.state).toBe('PAUSED')
+    expect(h.calls.some((call) => call.op === 'pause')).toBe(true)
+    expect(h.goal.phase).toBe('paused')
+    const pausedStatus = {
+      state: 'PAUSED',
+      phase: 'paused',
+      revision: paused.revision,
+    }
+    expect(h.runtime.status(h.agent.id)).toEqual(pausedStatus)
+    const calls = h.calls.length
+    const puts = h.putOrder.length
+    expect(h.runtime.status(h.agent.id)).toEqual(pausedStatus)
+    expect(h.calls).toHaveLength(calls)
+    expect(h.putOrder).toHaveLength(puts)
+
+    const store = new MemoryRecordStore()
+    const stored: ExecutionRecord = {
+      ...createRecord('stored-session', createGoal({ id: 'stored-goal' }), T0),
+      state: 'WAITING_USER',
+      nextAction: undefined,
+      blocker: {
+        category: 'payment',
+        action: 'Top up the provider balance',
+        ownerOnlyReason: 'Only the owner can pay',
+        alternativesChecked: ['no automatic recovery remains'],
+        dependentWork: ['run the paid endpoint'],
+        evidence: ['HTTP 402 payment required'],
+        validatedAt: T0,
+        revision: 1,
+      },
+    }
+    await store.put(stored)
+    const cold = createHarness({ store })
+    expect(cold.runtime.status('stored-session')).toEqual({
+      state: 'WAITING_USER',
+      phase: 'blocked',
+      requiredOwnerAction: 'Top up the provider balance',
+      revision: 1,
+    })
+    expect(cold.calls).toHaveLength(0)
+    expect(cold.putOrder).toHaveLength(0)
+    expect(cold.timers.size).toBe(0)
+    expect(cold.agent.messages).toHaveLength(0)
+  })
+
   it('persists durable Stop on an aborted goal round and does not resume on ordinary input', async () => {
     const h = createHarness()
     await h.runtime.attach(h.agent as never)
@@ -491,14 +603,21 @@ describe('GoalControllerRuntime tool mediation and verification', () => {
     expect(h.goal.phase).toBe('blocked')
     expect(h.goal.blockedReason?.code).toBe('owner-action-required')
     expect(h.goal.blockedReason?.message).toContain('Sign in to the provider portal')
+    expect(h.goal.blockedReason?.message).toContain('owner holds the credentials and MFA device')
 
     // No model rounds while waiting, and status reads are side-effect free.
     const before = JSON.stringify(h.runtime.record(h.agent.id))
+    const callsBefore = h.calls.length
+    const putsBefore = h.putOrder.length
+    const timerIdsBefore = [...h.timers.keys()]
     expect(h.runtime.status(h.agent.id)).toMatchObject({
       state: 'WAITING_USER',
       phase: 'blocked',
       requiredOwnerAction: 'Sign in to the provider portal and complete MFA',
     })
+    expect(h.calls).toHaveLength(callsBefore)
+    expect(h.putOrder).toHaveLength(putsBefore)
+    expect([...h.timers.keys()]).toEqual(timerIdsBefore)
     expect(JSON.stringify(h.runtime.record(h.agent.id))).toBe(before)
     expect(h.agent.messages).toHaveLength(1)
   })
@@ -605,6 +724,11 @@ describe('GoalControllerRuntime tool mediation and verification', () => {
     expect(record.state).toBe('COMPLETED')
     expect(h.calls.some((call) => call.op === 'complete')).toBe(true)
     expect(h.goal.phase).toBe('complete')
+    expect(h.runtime.status(h.agent.id)).toEqual({
+      state: 'COMPLETED',
+      phase: 'complete',
+      revision: record.revision,
+    })
     await h.fireTimers()
     await h.flush()
     expect(h.agent.messages).toHaveLength(1)

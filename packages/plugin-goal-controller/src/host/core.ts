@@ -2195,7 +2195,9 @@ export function projectStatus(record: ExecutionRecord | undefined): GoalStatusPr
     phase: projectPhase(record.state),
     ...(record.nextDueAt === undefined ? {} : { nextDueAt: record.nextDueAt }),
     ...(record.nextAction === undefined ? {} : { nextAction: record.nextAction }),
-    ...(record.blocker === undefined ? {} : { requiredOwnerAction: record.blocker.action }),
+    ...(record.state === 'WAITING_USER' && record.blocker !== undefined
+      ? { requiredOwnerAction: record.blocker.action }
+      : {}),
     ...(record.attempt === undefined ? {} : { attemptId: record.attempt.id }),
     revision: record.revision,
   }

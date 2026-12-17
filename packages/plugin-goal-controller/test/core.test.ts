@@ -1208,19 +1208,58 @@ describe('technical round ceiling', () => {
 })
 
 describe('read-only status projection', () => {
-  it('projects state, next due, and required owner action without mutation', () => {
-    const record = createRecord('session-1', goal(), T0)
-    const frozen = JSON.stringify(record)
-    const status = projectStatus(record)
-    expect(status).toEqual({
+  it('projects all six states onto phases, next attempt, and required owner action without mutation', () => {
+    const initial = createRecord('session-1', goal(), T0)
+    const frozen = JSON.stringify(initial)
+    expect(projectStatus(initial)).toEqual({
       state: 'READY',
       phase: 'active',
-      nextAction: record.nextAction,
+      nextAction: initial.nextAction,
       revision: 1,
     })
+
+    const running = decide({
+      goal: goal(),
+      event: { kind: 'startup' },
+      options: options(T0 + 1),
+    }).record as ExecutionRecord
+    expect(projectStatus(running)).toEqual({
+      state: 'RUNNING',
+      phase: 'active',
+      attemptId: running.attempt?.id,
+      nextAction: running.nextAction,
+      revision: 1,
+    })
+
+    const admitted = decide({
+      goal: goal(),
+      previous: running,
+      event: { kind: 'attempt-admitted', attemptId: running.attempt?.id },
+      options: options(T0 + 2),
+    }).record as ExecutionRecord
+    const retry = decide({
+      goal: goal({ roundsStarted: 1 }),
+      previous: admitted,
+      event: {
+        kind: 'round-end',
+        attemptId: running.attempt?.id,
+        outcome: 'provider-error',
+        detail: 'temporary outage',
+      },
+      options: options(T0 + 3),
+    }).record as ExecutionRecord
+    expect(retry.state).toBe('RETRY_WAIT')
+    expect(projectStatus(retry)).toEqual({
+      state: 'RETRY_WAIT',
+      phase: 'active',
+      nextDueAt: retry.nextDueAt,
+      nextAction: retry.nextAction,
+      revision: 1,
+    })
+
     const waiting = decide({
       goal: goal(),
-      previous: record,
+      previous: initial,
       event: {
         kind: 'blocker-proposal',
         raw: {
@@ -1235,8 +1274,42 @@ describe('read-only status projection', () => {
       },
       options: options(T0 + 1),
     }).record as ExecutionRecord
-    expect(projectStatus(waiting).requiredOwnerAction).toBe('Log in to the provider portal')
+    expect(projectStatus(waiting)).toEqual({
+      state: 'WAITING_USER',
+      phase: 'blocked',
+      requiredOwnerAction: 'Log in to the provider portal',
+      revision: 1,
+    })
+
+    const paused = decide({
+      goal: goal(),
+      previous: waiting,
+      event: { kind: 'owner-stop' },
+      options: options(T0 + 2),
+    }).record as ExecutionRecord
+    expect(paused.state).toBe('PAUSED')
+    expect(paused.blocker).toBeDefined()
+    expect(projectStatus(paused)).toEqual({
+      state: 'PAUSED',
+      phase: 'paused',
+      revision: 1,
+    })
+
+    expect(
+      projectStatus({
+        ...initial,
+        state: 'COMPLETED',
+        nextAction: undefined,
+        nextDueAt: undefined,
+        completedAt: T0 + 5,
+      }),
+    ).toEqual({
+      state: 'COMPLETED',
+      phase: 'complete',
+      revision: 1,
+    })
+
     expect(projectStatus(undefined)).toEqual({ state: 'absent', phase: 'absent' })
-    expect(JSON.stringify(record)).toBe(frozen)
+    expect(JSON.stringify(initial)).toBe(frozen)
   })
 })

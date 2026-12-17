@@ -262,12 +262,12 @@ export function detectExplicitRoundLimit(events) {
                 args = undefined;
             }
             if (data.name === 'create_goal') {
-                const value = args?.['max_goal_rounds'];
+                const value = args?.max_goal_rounds;
                 pendingCreateLimit =
                     typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
             }
-            else if (data.name === 'update_goal' && args?.['action'] === 'edit') {
-                const value = args?.['max_goal_rounds'];
+            else if (data.name === 'update_goal' && args?.action === 'edit') {
+                const value = args?.max_goal_rounds;
                 if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
                     explicit = value;
             }
@@ -408,7 +408,11 @@ async function digestMatches(absolute, expected) {
         return false;
     const data = await readFile(absolute);
     const actual = createHash('sha256').update(data).digest('hex');
-    return actual === expected.trim().replace(/^sha256:/i, '').toLowerCase();
+    return (actual ===
+        expected
+            .trim()
+            .replace(/^sha256:/i, '')
+            .toLowerCase());
 }
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
@@ -437,9 +441,7 @@ export async function verifyMechanicalEvidence(input) {
                     covered = true;
                     break;
                 }
-                catch {
-                    continue;
-                }
+                catch { }
             }
             else if (entry.kind === 'workflow') {
                 const path = workspaceFilePath(input.workspace, entry.ref);
@@ -459,9 +461,7 @@ export async function verifyMechanicalEvidence(input) {
                     covered = true;
                     break;
                 }
-                catch {
-                    continue;
-                }
+                catch { }
             }
         }
         if (!covered)
@@ -1199,7 +1199,7 @@ export class GoalControllerRuntime {
         const args = argsObject(exec.arguments);
         if (args === undefined)
             return next();
-        const action = args['action'];
+        const action = args.action;
         if (action !== 'complete' && action !== 'blocked')
             return next();
         const agent = exec.agent;
@@ -1213,8 +1213,8 @@ export class GoalControllerRuntime {
         if (goal === undefined) {
             return { kind: 'deny', reason: 'No current goal exists; the goal update was not applied.' };
         }
-        const goalId = args['goal_id'];
-        const revision = args['revision'];
+        const goalId = args.goal_id;
+        const revision = args.revision;
         if (goalId !== goal.id || revision !== goal.revision) {
             return {
                 kind: 'deny',
@@ -1234,7 +1234,7 @@ export class GoalControllerRuntime {
                 reason: 'Completion is a proposal for Goal Controller verification; it was not committed. Current evidence must satisfy every accepted criterion.',
             };
         }
-        const raw = args['blocked_reason'];
+        const raw = args.blocked_reason;
         await this.enqueueWait(state, {
             kind: 'blocker-proposal',
             raw,
@@ -1261,13 +1261,13 @@ export class GoalControllerRuntime {
         if (state === undefined)
             return;
         const args = argsObject(exec.arguments);
-        if (args?.['outcome'] !== 'done')
+        if (args?.outcome !== 'done')
             return;
         const goal = this.readGoal(exec.agent);
         if (goal === undefined || goal.phase !== 'active')
             return;
-        const verified = Array.isArray(args['verified'])
-            ? args['verified'].filter((value) => typeof value === 'string')
+        const verified = Array.isArray(args.verified)
+            ? args.verified.filter((value) => typeof value === 'string')
             : [];
         const evidence = verified.map((text) => ({
             criterion: goal.objective,
@@ -1407,7 +1407,15 @@ export class GoalControllerRuntime {
         });
     }
     status(sessionId) {
-        return projectStatus(this.states.get(sessionId)?.record);
+        const live = this.states.get(sessionId);
+        if (live !== undefined)
+            return projectStatus(live.record);
+        try {
+            return projectStatus(this.store?.get(sessionId));
+        }
+        catch {
+            return projectStatus(undefined);
+        }
     }
     record(sessionId) {
         return this.states.get(sessionId)?.record;
@@ -1520,7 +1528,7 @@ function registerGuidance(ctx) {
     });
 }
 function parseCompletionEvidence(args) {
-    const raw = args['evidence'];
+    const raw = args.evidence;
     if (!Array.isArray(raw))
         return undefined;
     const evidence = [];
@@ -1528,30 +1536,30 @@ function parseCompletionEvidence(args) {
         if (typeof item !== 'object' || item === null || Array.isArray(item))
             return undefined;
         const entry = item;
-        if (typeof entry['criterion'] !== 'string' ||
-            typeof entry['evidence'] !== 'string' ||
-            typeof entry['kind'] !== 'string' ||
-            !['file', 'workflow', 'check', 'assessment'].includes(entry['kind'])) {
+        if (typeof entry.criterion !== 'string' ||
+            typeof entry.evidence !== 'string' ||
+            typeof entry.kind !== 'string' ||
+            !['file', 'workflow', 'check', 'assessment'].includes(entry.kind)) {
             return undefined;
         }
-        if (entry['ref'] !== undefined && typeof entry['ref'] !== 'string')
+        if (entry.ref !== undefined && typeof entry.ref !== 'string')
             return undefined;
-        if (entry['digest'] !== undefined && typeof entry['digest'] !== 'string')
+        if (entry.digest !== undefined && typeof entry.digest !== 'string')
             return undefined;
-        if (entry['current'] !== undefined && typeof entry['current'] !== 'boolean')
+        if (entry.current !== undefined && typeof entry.current !== 'boolean')
             return undefined;
-        if (entry['revision'] !== undefined &&
-            (typeof entry['revision'] !== 'number' || !Number.isSafeInteger(entry['revision']))) {
+        if (entry.revision !== undefined &&
+            (typeof entry.revision !== 'number' || !Number.isSafeInteger(entry.revision))) {
             return undefined;
         }
         evidence.push({
-            criterion: entry['criterion'],
-            evidence: entry['evidence'],
-            kind: entry['kind'],
-            ...(typeof entry['ref'] === 'string' ? { ref: entry['ref'] } : {}),
-            ...(typeof entry['digest'] === 'string' ? { digest: entry['digest'] } : {}),
-            ...(typeof entry['current'] === 'boolean' ? { current: entry['current'] } : {}),
-            ...(typeof entry['revision'] === 'number' ? { revision: entry['revision'] } : {}),
+            criterion: entry.criterion,
+            evidence: entry.evidence,
+            kind: entry.kind,
+            ...(typeof entry.ref === 'string' ? { ref: entry.ref } : {}),
+            ...(typeof entry.digest === 'string' ? { digest: entry.digest } : {}),
+            ...(typeof entry.current === 'boolean' ? { current: entry.current } : {}),
+            ...(typeof entry.revision === 'number' ? { revision: entry.revision } : {}),
         });
     }
     return evidence;
@@ -1611,7 +1619,7 @@ function installCompletionTool(ctx, runtime) {
             const goal = ctx.goals.get(agent);
             if (goal === undefined)
                 throw new Error('No current goal exists; nothing was proposed.');
-            if (args['goal_id'] !== goal.id || args['revision'] !== goal.revision) {
+            if (args.goal_id !== goal.id || args.revision !== goal.revision) {
                 throw new Error(`Stale goal reference; current goal is ${goal.id} revision ${goal.revision}. Refresh with get_goal and submit current evidence.`);
             }
             const evidence = parseCompletionEvidence(args);
@@ -1696,7 +1704,7 @@ export function apply(ctx, config) {
     });
     ctx.effect(() => () => {
         runtime.dispose();
-        void storePromise.then(store => store?.close?.()).catch(() => undefined);
+        void storePromise.then((store) => store?.close?.()).catch(() => undefined);
     }, 'goal-controller lifecycle');
     const startDiscovery = () => {
         const discovery = ctx.get('sessionController');

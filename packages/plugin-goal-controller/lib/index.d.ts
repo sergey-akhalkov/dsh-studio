@@ -72,7 +72,7 @@ export interface AgentsLike {
     withoutInitiator?<T>(task: () => T | Promise<T>): T | Promise<T>;
 }
 export interface SessionsLike {
-    flush(session: Session): Promise<boolean | void> | boolean | void;
+    flush(session: Session): Promise<boolean | undefined> | boolean | undefined;
 }
 export interface LoggerLike {
     warn?(message: string, ...args: unknown[]): void;
