@@ -665,9 +665,16 @@ function observationMatchesAttempt(
   attempts: readonly AssignmentAttempt[],
 ): boolean {
   if (observation.parentSessionId !== attempt.parentSessionId) return false
+  const attemptStarted = attempt.startedAt ?? attempt.confirmedAt
+  if (
+    observation.startedAt !== undefined &&
+    attemptStarted !== undefined &&
+    observation.startedAt < attemptStarted
+  ) {
+    return false
+  }
   if (observation.endedAt !== undefined) {
-    const started = attempt.startedAt ?? attempt.confirmedAt
-    if (started !== undefined && observation.endedAt < started) return false
+    if (attemptStarted !== undefined && observation.endedAt < attemptStarted) return false
   }
   if (observation.assignmentId !== undefined && observation.assignmentId !== attempt.assignmentId) {
     return false
@@ -720,13 +727,31 @@ function observationMatchesAttempt(
     observation.childId !== undefined &&
     attempt.childId !== undefined &&
     observation.childId === attempt.childId
+  const sharedChild =
+    observation.childId !== undefined &&
+    attempts.some(
+      (other) =>
+        other.assignmentId !== attempt.assignmentId && other.childId === observation.childId,
+    )
+  const exactRun =
+    observation.runId !== undefined &&
+    attempt.runId !== undefined &&
+    observation.runId === attempt.runId
+  const exactStart =
+    observation.startedAt !== undefined &&
+    attempt.startedAt !== undefined &&
+    observation.startedAt === attempt.startedAt &&
+    (observation.runId === undefined ||
+      attempt.runId === undefined ||
+      observation.runId === attempt.runId)
+  if (sharedChild && !exactAssignment && !exactRun && !exactStart) return false
   const tagged =
     observation.assignmentId === undefined &&
     observation.tag === attempt.tag &&
     observation.fingerprint === attempt.fingerprint &&
     observation.parentSessionId === attempt.parentSessionId &&
     observation.root !== undefined
-  return exactAssignment || boundChild || tagged
+  return exactAssignment || exactRun || boundChild || tagged
 }
 
 function observationStronglyMatchesAttempt(
@@ -1578,14 +1603,48 @@ export function recoverExecution(input: RecoveryInput): RecoveryResult {
     }
     return observation.head
   }
+  const integrationLaneIds = (integration: IntegrationEvidence): string[] =>
+    [...new Set(integration.laneIds ?? executionLanes.map((lane) => lane.id))].sort(compareStrings)
   const integrationCoversCurrentInputs = (integration: IntegrationEvidence): boolean => {
     if (integration.target.trim() === '') return false
-    const covered = integration.laneIds ?? executionLanes.map((lane) => lane.id)
+    const covered = integrationLaneIds(integration)
     if (covered.length === 0) return false
-    return covered.every((laneId) => {
+    const heads: string[] = []
+    for (const laneId of covered) {
       const head = currentHeadForLane(laneId)
-      return head !== undefined && integration.inputDigests.includes(head)
-    })
+      if (head === undefined) return false
+      heads.push(head)
+    }
+    const expected = [...new Set(heads)].sort(compareStrings)
+    const actual = [...new Set(integration.inputDigests)].sort(compareStrings)
+    return (
+      expected.length === actual.length && expected.every((head, index) => head === actual[index])
+    )
+  }
+  const integrationIsOutstanding = (integration: IntegrationEvidence): boolean =>
+    integration.status !== 'completed' || !integration.verified
+  const integrationMatchesCurrentObligation = (candidate: IntegrationEvidence): boolean => {
+    const covered = integrationLaneIds(candidate)
+    if (covered.length === 0) return false
+    for (const other of integrations) {
+      if (
+        other.integrationId === candidate.integrationId ||
+        other.target !== candidate.target ||
+        !integrationIsOutstanding(other)
+      ) {
+        continue
+      }
+      const otherLanes = integrationLaneIds(other)
+      if (!otherLanes.some((laneId) => covered.includes(laneId))) continue
+      if (
+        otherLanes.length !== covered.length ||
+        otherLanes.some((laneId, index) => laneId !== covered[index]) ||
+        !integrationCoversCurrentInputs(other)
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   const executionAssignments = Object.values(registry.assignments)
@@ -1978,6 +2037,7 @@ export function recoverExecution(input: RecoveryInput): RecoveryResult {
         integration.status === 'completed' &&
         integration.verified &&
         integrationCoversCurrentInputs(integration) &&
+        integrationMatchesCurrentObligation(integration) &&
         (currentIntegrationTargets.size === 0 || currentIntegrationTargets.has(integration.target)),
     )
     if (completedIntegration !== undefined) {

@@ -1447,7 +1447,8 @@ function waitCompatible(wait, snapshot, queued) {
             released: true,
         };
     }
-    const occupied = new Set(snapshot.occupiedReservationIds);
+    const resourceOccupancy = snapshot.occupiedByResource?.[wait.requiredResource];
+    const occupied = new Set(resourceOccupancy ?? snapshot.occupiedReservationIds);
     if (!wait.occupyingReservationIds.every((id) => occupied.has(id))) {
         return {
             ok: false,

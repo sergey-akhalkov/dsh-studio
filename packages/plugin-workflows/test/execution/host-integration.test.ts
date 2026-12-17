@@ -1537,4 +1537,71 @@ describe('continuous execution Host integration', () => {
       expect(stopped.host.steered).toHaveLength(0)
     }
   })
+
+  it('transitions a confirmed worker to exited from the real cwd-less subagent/end event', async () => {
+    const workspace = await tempWorkspace()
+    await addChange(workspace, 'add-alpha')
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'lead-cwdless-end',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const executionId = String(intake.executionId)
+    await mutateSignedState(workspace, (state) => {
+      const executions = state.executions as Record<
+        string,
+        { state: string; lanes: Array<Record<string, unknown>> }
+      >
+      const summary = executions[executionId]
+      if (summary === undefined) return
+      summary.state = 'running'
+      const lane = summary.lanes[0]
+      if (lane !== undefined) {
+        lane.state = 'running'
+        lane.worktree = workspace
+      }
+      state.assignments = {
+        'assignment-end': {
+          assignmentId: 'assignment-end',
+          executionId,
+          laneId: lane?.id,
+          kind: 'activation',
+          attemptState: 'confirmed',
+          parentSessionId: 'session-1',
+          childId: 'child-end',
+          runId: 'run-end',
+          root: workspace,
+          fingerprint: lane?.fingerprint,
+          tag: `lane-tag: ${String(lane?.id)}`,
+          generation: (summary as { generation?: number }).generation ?? 1,
+          startedAt: 1,
+          confirmedAt: 2,
+        },
+      }
+    })
+    await host.emit('agent/created', { agent: host.agent })
+    await host.emitAgent('subagent/end', {
+      id: 'child-end',
+      runId: 'run-end',
+      provider: 'spawn',
+      stopReason: 'completed',
+    })
+    await waitFor(() => host.steered.length > 0, 5_000)
+    const stored = await signedState(workspace)
+    const assignments = stored.state.assignments as Record<string, { attemptState: string }>
+    expect(assignments['assignment-end']?.attemptState).toBe('exited')
+    expect(host.steered).toHaveLength(1)
+    expect((host.steered[0] as { source?: { kind?: string } }).source?.kind).toBe(
+      'workflows-lead-return',
+    )
+  })
 })

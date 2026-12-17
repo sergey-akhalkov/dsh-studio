@@ -37,7 +37,7 @@ import {
 import { defaultGit } from '../../src/host/git.ts'
 import { apply as applyHost } from '../../src/host/index.ts'
 import { readLaneHandoff } from '../../src/host/lane-handoff.ts'
-import { laneRootStoreRoot } from '../../src/host/lane-roots.ts'
+import { laneRootStoreRoot, reserveLaneRoot } from '../../src/host/lane-roots.ts'
 import { definitionsRegistry } from '../../src/host/registry.ts'
 import {
   DEFAULT_REVIEW_QUEUE,
@@ -1225,6 +1225,64 @@ describe('findings routing and code-only corrections', () => {
     })
     expect(publishedReplay).toMatchObject({ status: 'published', verdict: 'PASS' })
     expect(starts).toBe(3)
+  })
+
+  it('never adopts an active review at the superseded digest as the corrected round', async () => {
+    const scenario = await findingsScenario()
+    const handoff = correctionHandoff({
+      root: scenario.root,
+      record: scenario.record,
+      routeUnitKey: scenario.routeUnitKey,
+      findingsDigest: scenario.findingsDigest,
+      baseHead: scenario.baseHead,
+      correctedHead: scenario.fixHead,
+      changedPaths: ['src/app.ts'],
+    })
+    const verified = await verifyCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+    })
+    expect(verified.ok).toBe(true)
+    if (!verified.ok) throw new Error(verified.reason)
+    const starts: ManagedReviewStartRequest[] = []
+    const result = await submitCodeOnlyCorrection({
+      workspace: scenario.root,
+      change: 'auth',
+      definition: scenario.definition,
+      record: scenario.record,
+      handoff,
+      leadSessionId: 'lead-1',
+      live: [
+        liveEntryFor({
+          change: 'auth',
+          definition: 'task-review',
+          unitKey: scenario.routeUnitKey,
+          covered: scenario.record.taskIds ?? [],
+          digest: scenario.record.digest,
+          runId: 'run-old-active',
+        }),
+      ],
+      start: async (request) => {
+        starts.push(request)
+        return { kind: 'started', runId: 'run-corrected-fresh' }
+      },
+    })
+    expect(result).toMatchObject({
+      status: 'started',
+      correctedDigest: verified.correctedDigest,
+      runId: 'run-corrected-fresh',
+    })
+    expect(starts).toHaveLength(1)
+    expect(starts[0]?.digest).toBe(verified.correctedDigest)
+    const stored = await readFile(
+      join(scenario.root, '.dsh', 'workflows', 'execution-review-corrections.json'),
+      'utf8',
+    )
+    expect(stored).not.toContain('run-old-active')
   })
 
   it('reconciles a settled corrected round and distinguishes transport errors', async () => {
@@ -2596,6 +2654,22 @@ describe('sibling handoffs, lead ticks, and section review units', () => {
     })
     expect(reconciled.unit.reviewWorkspace).toBe(await realpath(wtR))
     expect(reconciled.unit.command).toContain('section:')
+    const thirdCopy = await reserveLaneRoot(root, {
+      root: await realpath(wtR),
+      callId: 'worker-third-copy',
+      laneKey: 'other-lane',
+      session: 'worker-third',
+    })
+    expect(thirdCopy.ok).toBe(true)
+    const implicitlyOwned = await resolveHandoffReviewUnit({
+      workspace: root,
+      handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],
+      leadSessionId: 'lead-1',
+      definition,
+      change: 'auth',
+      reviewWorkspace: wtR,
+    })
+    expect(implicitlyOwned).toMatchObject({ ok: false, code: 'live_owner' })
     const liveReconciled = await resolveHandoffReviewUnit({
       workspace: root,
       handoffIds: [handoffC.handoff.handoffId, handoffD.handoff.handoffId],

@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { goalCompletionRefusal } from '../../src/host/engine-gates.ts'
 import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import type { ScopeResolver } from '../../src/host/execution/scope.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { verifyCapacityWait } from '../../src/host/parity.ts'
 import { capturedAssignmentIdForChild } from '../../src/host/subagent-adapter.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -671,7 +673,7 @@ describe('continuous execution manager adapter', () => {
     }
     const rootAgent = {
       id: 'session-owner',
-      session: { id: 'session-1', header: { origin: 'root', cwd: dir } },
+      session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
       ctx: { on: () => () => {} },
     }
     const workerAgent = {
@@ -786,6 +788,95 @@ describe('continuous execution manager adapter', () => {
     expect(
       (await runGit('git', ['log', '-1', '--pretty=%s'], { cwd: worktree })).stdout.trim(),
     ).toBe('feat(alpha): worker edit')
+  }, 60_000)
+
+  it('invalidates a writing wait once a live lane becomes read-only', async () => {
+    const dir = await gitWorkspace()
+    const changes = Array.from({ length: 7 }, (_, index) => `change-${String(index + 1)}`)
+    const fake = fakeRuntime()
+    fake.runtime.config.maxActiveSubagents = { get: () => 12 }
+    const manager = createContinuousExecutionManager({
+      config: { ...CONFIG, maxWriteLanes: 6 },
+      resolver: {
+        activeChanges: () => changes,
+        readChange: (_workspace, change) => ({
+          tasks: [{ id: `${change}-task`, text: `Task ${change}` }],
+          paths: [`packages/${change}/`],
+        }),
+      },
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => fake.runtime as never,
+        agent: () =>
+          ({
+            id: 'session-owner',
+            session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
+          }) as never,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-read-mode',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(fake.starts).toHaveLength(6)
+    const file = join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      state: {
+        executions: Record<
+          string,
+          {
+            lanes: Array<{ id: string; mode: string; state: string }>
+          }
+        >
+        assignments: Record<
+          string,
+          {
+            attemptState: string
+            laneId: string
+            metadata?: { mode?: string }
+          }
+        >
+        waits: Record<string, { laneId: string; requiredResource: string }>
+      }
+      signature: string
+    }
+    const execution = envelope.state.executions[intake.executionId]
+    expect(execution).toBeDefined()
+    if (execution === undefined) return
+    const waits = Object.values(envelope.state.waits)
+    expect(waits).toHaveLength(1)
+    const waitingLaneId = waits[0]?.laneId
+    expect(waitingLaneId).toBeDefined()
+    const liveAttempt = Object.values(envelope.state.assignments).find(
+      (attempt) =>
+        (attempt.attemptState === 'accepted' || attempt.attemptState === 'confirmed') &&
+        attempt.laneId !== waitingLaneId,
+    )
+    expect(liveAttempt).toBeDefined()
+    if (liveAttempt === undefined) return
+    const liveLane = execution.lanes.find((lane) => lane.id === liveAttempt.laneId)
+    expect(liveLane).toBeDefined()
+    if (liveLane === undefined) return
+    liveLane.mode = 'read'
+    if (liveAttempt.metadata !== undefined) liveAttempt.metadata.mode = 'read'
+    envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+    await writeFile(file, JSON.stringify(envelope), 'utf8')
+    const context = await manager.checkpointContext(dir, 'session-owner', 10_000)
+    expect(context?.snapshot).toBeDefined()
+    if (context?.snapshot === undefined) return
+    expect(context.snapshot.queued.some((entry) => entry.laneId === waitingLaneId)).toBe(false)
+    expect(verifyCapacityWait(waits[0] as never, context.snapshot)).toMatchObject({
+      ok: false,
+      released: true,
+    })
   }, 60_000)
 
   it('serializes runtime confirmations, keeps stopped executions unconfirmed, and scopes usage per execution', async () => {
@@ -937,4 +1028,928 @@ describe('continuous execution manager adapter', () => {
     expect(first?.assessments.usage.events.inputTokens).toBe(10)
     expect(second?.assessments.usage.events.inputTokens).toBe(11)
   }, 60_000)
+
+  it('rejects stale assignment evidence and records a cwd-less subagent exit', async () => {
+    const dir = await workspace()
+    const writer = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => writer.dispose())
+    const intake = await writer.recordOwnerEvent({
+      eventId: 'event-stale-exit',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    interface Envelope {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          { state: string; generation: number; lanes: Array<Record<string, unknown>> }
+        >
+        assignments: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const read = async (): Promise<Envelope> => JSON.parse(await readFile(file, 'utf8')) as Envelope
+    const write = async (envelope: Envelope): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    const envelope = await read()
+    const execution = envelope.state.executions[intake.executionId]
+    const lane = execution?.lanes[0]
+    expect(execution).toBeDefined()
+    expect(lane).toBeDefined()
+    if (execution === undefined || lane === undefined) return
+    execution.state = 'running'
+    lane.state = 'running'
+    lane.worktree = dir
+    const fingerprint = String(lane.fingerprint)
+    const assignmentId = 'assignment-exit'
+    envelope.state.assignments[assignmentId] = {
+      assignmentId,
+      executionId: intake.executionId,
+      laneId: lane.id,
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      childId: 'child-exit',
+      runId: 'run-exit',
+      root: dir,
+      fingerprint,
+      tag: `lane-tag: ${String(lane.id)}`,
+      generation: execution.generation,
+      startedAt: 100,
+      confirmedAt: 120,
+      owner: 'session-owner',
+      scope: lane.paths,
+      metadata: {
+        mode: 'write',
+        owner: 'session-owner',
+        scope: lane.paths,
+        checkpointId: 'checkpoint-1-abcdefgh',
+        originTurn: 1,
+      },
+    }
+    await write(envelope)
+    const fake = fakeRuntime()
+    const live = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: { runtime: () => fake.runtime as never, agent: () => undefined },
+    })
+    cleanups.push(() => live.dispose())
+    const resolution = {
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      laneId: String(lane.id),
+      kind: 'plan' as const,
+      change: 'alpha',
+      n: 1,
+      arguments: {},
+    }
+    lane.fingerprint = 'fingerprint-changed'
+    await write(envelope)
+    const staleContext = await live.checkpointContext(dir, 'session-owner', 5_000)
+    expect(staleContext?.snapshot?.live).toEqual([])
+    expect(await live.resolveLaneStart(resolution)).toBeUndefined()
+
+    lane.fingerprint = fingerprint
+    await write(envelope)
+    await live.observeRuntime(dir, {
+      childId: 'child-exit',
+      runId: 'run-exit',
+      parentSessionId: 'session-owner',
+      exited: true,
+      stopReason: 'completed',
+    })
+    const after = await read()
+    expect(after.state.assignments[assignmentId]?.attemptState).toBe('exited')
+    const exitedContext = await live.checkpointContext(dir, 'session-owner', 5_000)
+    expect(exitedContext?.snapshot?.live).toEqual([])
+    expect(await live.resolveLaneStart(resolution)).toBeUndefined()
+  })
+
+  it('persists the assignment intent before activation and does not duplicate a restored snapshot', async () => {
+    const dir = await gitWorkspace()
+    let activated: Record<string, unknown> | undefined
+    let starts = 0
+    const resident = new Map<string, Record<string, unknown>>()
+    const runtime = {
+      manager: { resident, materializations: new Set<unknown>() },
+      config: { maxActiveSubagents: { get: () => 8 } },
+      getProvider: () => ({ name: 'spawn' }),
+      async startActivation(spec: { parent: { id: string } }) {
+        starts += 1
+        const childId = 'child-durable'
+        const runId = 'run-durable'
+        const raw = JSON.parse(
+          await readFile(
+            join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json'),
+            'utf8',
+          ),
+        ) as { state: Record<string, unknown> }
+        activated = structuredClone(raw.state)
+        resident.set(childId, {
+          childId,
+          runId,
+          provider: 'spawn',
+          root: { id: spec.parent.id },
+          accepted: true,
+          kind: 'local',
+        })
+        return {
+          childId,
+          messageId: 'message-durable',
+          result: Promise.resolve({ stopReason: 'completed' }),
+          dispose: async () => {
+            resident.delete(childId)
+          },
+        }
+      },
+    }
+    const rootAgent = {
+      id: 'session-owner',
+      session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
+      ctx: { on: () => () => {} },
+    }
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: { runtime: () => runtime as never, agent: () => rootAgent as never },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-durable-intent',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(starts).toBe(1)
+    const snapshot = activated as
+      | {
+          assignments?: Record<string, { laneId: string; attemptState: string }>
+        }
+      | undefined
+    const recorded = Object.values(snapshot?.assignments ?? {}).find(
+      (attempt) => attempt.laneId === 'alpha#1',
+    )
+    expect(recorded).toBeDefined()
+    expect(['intent', 'submitted']).toContain(recorded?.attemptState)
+    const file = join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json')
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        state: snapshot,
+        signature: AUTH.sign(STATE_DOMAIN, snapshot),
+      }),
+      'utf8',
+    )
+    const restarted = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: { runtime: () => runtime as never, agent: () => rootAgent as never },
+    })
+    cleanups.push(() => restarted.dispose())
+    await restarted.recordRecovery(dir, 'session-owner')
+    await restarted.reconcileNow(dir)
+    expect(starts).toBe(1)
+  }, 60_000)
+
+  it('refuses managed completion for pending handoffs and missing authorized outcomes', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-completion',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+      completion: 'implement',
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    interface Envelope {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          {
+            state: string
+            generation: number
+            assessmentsDue: unknown[]
+            lanes: Array<{ id: string; state: string; fingerprint: string }>
+            units: Array<{ id: string }>
+          }
+        >
+        assignments: Record<string, Record<string, unknown>>
+        leadObligations?: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as Envelope
+    const execution = envelope.state.executions[intake.executionId]
+    expect(execution).toBeDefined()
+    if (execution === undefined) return
+    const write = async (): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    execution.state = 'running'
+    execution.assessmentsDue = []
+    for (const lane of execution.lanes) {
+      lane.state = 'completed'
+      envelope.state.assignments[`done-${lane.id}`] = {
+        assignmentId: `done-${lane.id}`,
+        executionId: intake.executionId,
+        laneId: lane.id,
+        kind: 'activation',
+        attemptState: 'exited',
+        parentSessionId: 'session-owner',
+        childId: `child-${lane.id}`,
+        runId: `run-${lane.id}`,
+        root: dir,
+        fingerprint: lane.fingerprint,
+        tag: `lane-tag: ${lane.id}`,
+        generation: execution.generation,
+        startedAt: 100,
+        confirmedAt: 120,
+        endedAt: 200,
+      }
+    }
+    const obligationId = `${intake.executionId}:worker_end:done-alpha#1`
+    envelope.state.leadObligations = {
+      [obligationId]: {
+        obligationId,
+        executionId: intake.executionId,
+        rootSessionId: 'session-owner',
+        workspace: dir,
+        laneId: 'alpha#1',
+        kind: 'worker_completion',
+        state: 'pending',
+        attempts: 0,
+        maxAttempts: 3,
+        generation: execution.generation,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    }
+    await write()
+    const request = {
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-done',
+      outcome: 'done' as const,
+      arguments: { outcome: 'done', next: 'finish' },
+      legacyAutomation: false,
+    }
+    const pendingHandoff = await manager.completionRefusal(request)
+    expect(pendingHandoff).toContain('managed completion refused')
+    expect(pendingHandoff).toContain('handoff')
+    const goalRefusal = await goalCompletionRefusal({
+      workspace: dir,
+      definitions: [],
+      exec: { name: 'update_goal', arguments: { action: 'complete' } },
+      involved: async () => new Set(),
+      managedCompletion: async () => manager.completionRefusal(request),
+    })
+    expect(goalRefusal).toContain('managed completion refused')
+
+    for (const [id, obligation] of Object.entries(envelope.state.leadObligations)) {
+      if (id === obligationId)
+        envelope.state.leadObligations[id] = { ...obligation, state: 'delivered' }
+    }
+    execution.units = execution.units.filter((unit) => unit.id !== 'beta')
+    execution.lanes = execution.lanes.filter((lane) => !lane.id.startsWith('beta'))
+    await write()
+    const missingOutcome = await manager.completionRefusal(request)
+    expect(missingOutcome).toContain('managed completion refused')
+    expect(missingOutcome).toContain('beta')
+  })
+
+  it('authorizes the same plan for a different goal as a separate linked execution', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const first = await manager.recordOwnerEvent({
+      eventId: 'event-goal-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      goalEpoch: 'goal-1:epoch-1',
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    const second = await manager.recordOwnerEvent({
+      eventId: 'event-goal-2',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 2,
+      goalEpoch: 'goal-2:epoch-1',
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(first.status).toBe('authorized')
+    expect(second.status).toBe('authorized')
+    if (first.status !== 'authorized' || second.status !== 'authorized') return
+    expect(second.executionId).not.toBe(first.executionId)
+    expect(first.authorization.goalEpoch).toBe('goal-1:epoch-1')
+    expect(second.authorization.goalEpoch).toBe('goal-2:epoch-1')
+    const refusal = await manager.completionRefusal({
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 2,
+      checkpointId: 'checkpoint-2-abcdefgh',
+      callId: 'call-goal-2',
+      outcome: 'done',
+      arguments: { outcome: 'done', next: 'finish' },
+      legacyAutomation: false,
+      goalEpoch: 'goal-2:epoch-1',
+    })
+    expect(refusal).toContain('managed completion refused')
+  })
+
+  it('exposes execution children and verified dependencies in checkpointContext', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-children',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    interface Envelope {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          {
+            state: string
+            generation: number
+            lanes: Array<Record<string, unknown>>
+          }
+        >
+        assignments: Record<string, Record<string, unknown>>
+        lanes: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as Envelope
+    const execution = envelope.state.executions[intake.executionId]
+    const parent = execution?.lanes[0]
+    expect(execution).toBeDefined()
+    expect(parent).toBeDefined()
+    if (execution === undefined || parent === undefined) return
+    const child = (childId: string, state: string) => ({
+      id: childId,
+      executionId: intake.executionId,
+      unitId: parent.unitId,
+      kind: 'child',
+      state,
+      owner: 'session-owner',
+      taskCoverage: ['task-1'],
+      paths: ['packages/alpha/'],
+      mode: 'write',
+      dependencies: [],
+      fingerprint: `fp-${childId}`,
+      worktree: dir,
+      child: {
+        childId,
+        parentPlanKey: parent.id,
+        parentHeadingFingerprint: 'heading-fp',
+        partitionRevision: 1,
+        taskIds: ['task-1'],
+        deliverableSubsets: [childId],
+        paths: ['packages/alpha/'],
+        mode: 'write',
+        fingerprint: `fp-${childId}`,
+      },
+    })
+    const childA = child('alpha-child-a', 'running')
+    const childB = child('alpha-child-b', 'planned')
+    execution.state = 'running'
+    parent.state = 'running'
+    execution.lanes = [parent, childA, childB]
+    envelope.state.lanes[`${intake.executionId}\u0000alpha-child-a`] = childA
+    envelope.state.lanes[`${intake.executionId}\u0000alpha-child-b`] = childB
+    envelope.state.assignments['child-assignment'] = {
+      assignmentId: 'child-assignment',
+      executionId: intake.executionId,
+      laneId: 'alpha-child-a',
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      childId: 'child-a',
+      runId: 'run-a',
+      root: dir,
+      fingerprint: 'fp-alpha-child-a',
+      tag: `lane-tag: ${String(parent.id)}`,
+      generation: execution.generation,
+      startedAt: 100,
+      confirmedAt: 120,
+      metadata: {
+        mode: 'write',
+        owner: 'session-owner',
+        scope: ['packages/alpha/'],
+        checkpointId: 'checkpoint-1-abcdefgh',
+        originTurn: 1,
+        childId: 'alpha-child-a',
+      },
+    }
+    envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+    await writeFile(file, JSON.stringify(envelope), 'utf8')
+    const context = await manager.checkpointContext(dir, 'session-owner', 5_000)
+    expect(context?.lanes?.map((lane) => lane.id)).toEqual([
+      String(parent.id),
+      'alpha-child-a',
+      'alpha-child-b',
+    ])
+    expect(context?.children?.map((entry) => entry.childId)).toEqual([
+      'alpha-child-a',
+      'alpha-child-b',
+    ])
+    expect(context?.snapshot?.live).toContainEqual(
+      expect.objectContaining({ laneId: 'alpha-child-a', childId: 'alpha-child-a' }),
+    )
+  })
+
+  it('refuses remedy lineage when the started lane fingerprint differs from the original declaration', async () => {
+    const dir = await workspace()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-remedy',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    interface Envelope {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          {
+            state: string
+            generation: number
+            scopeRevision: number
+            maxWriteLanes: number
+            writingLimit: number
+            lanes: Array<Record<string, unknown>>
+          }
+        >
+        assignments: Record<string, Record<string, unknown>>
+        waits: Record<string, Record<string, unknown>>
+        lanes: Record<string, Record<string, unknown>>
+      }
+      signature: string
+    }
+    const read = async (): Promise<Envelope> => JSON.parse(await readFile(file, 'utf8')) as Envelope
+    const write = async (envelope: Envelope): Promise<void> => {
+      envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+      await writeFile(file, JSON.stringify(envelope), 'utf8')
+    }
+    const envelope = await read()
+    const execution = envelope.state.executions[intake.executionId]
+    const alphaLane = execution?.lanes.find((lane) => lane.id === 'alpha#1')
+    const betaLane = execution?.lanes.find((lane) => lane.id === 'beta#1')
+    expect(execution).toBeDefined()
+    expect(alphaLane).toBeDefined()
+    expect(betaLane).toBeDefined()
+    if (execution === undefined || alphaLane === undefined || betaLane === undefined) return
+    execution.state = 'running'
+    execution.maxWriteLanes = 1
+    execution.writingLimit = 1
+    const alphaFingerprint = String(alphaLane.fingerprint)
+    const betaFingerprint = String(betaLane.fingerprint)
+    alphaLane.state = 'running'
+    alphaLane.paths = ['packages/alpha/']
+    alphaLane.worktree = dir
+    betaLane.state = 'capacity_wait'
+    betaLane.paths = ['packages/beta/']
+    betaLane.worktree = `${dir}-wt-beta`
+    betaLane.fingerprint = betaFingerprint
+    envelope.state.assignments['assignment-1'] = {
+      assignmentId: 'assignment-1',
+      executionId: intake.executionId,
+      laneId: 'alpha#1',
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      childId: 'child-a',
+      runId: 'run-a',
+      root: dir,
+      fingerprint: alphaFingerprint,
+      tag: 'lane-tag: alpha#1',
+      generation: execution.generation,
+      startedAt: 100,
+      confirmedAt: 120,
+      owner: 'session-owner',
+      scope: ['packages/alpha/'],
+      metadata: {
+        mode: 'write',
+        owner: 'session-owner',
+        scope: ['packages/alpha/'],
+        checkpointId: 'checkpoint-1-abcdefgh',
+        originTurn: 1,
+      },
+    }
+    envelope.state.waits[`${intake.executionId}\u0000beta#1`] = {
+      laneId: 'beta#1',
+      executionId: intake.executionId,
+      scopeRevision: execution.scopeRevision,
+      ownerSessionId: 'session-owner',
+      workspaceId: dir,
+      fingerprint: betaFingerprint,
+      mode: 'write',
+      requiredResource: 'writing',
+      effectiveLimit: 1,
+      occupyingReservationIds: ['assignment-1'],
+      firstWaitingAt: 1_000,
+      releaseCondition: 'a writing reservation is released below the repository limit 1',
+    }
+    await write(envelope)
+    await manager.recordHostObservation(dir, 'session-owner', 'call-10', 10, {
+      kind: 'checkpoint',
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-11', 11, {
+      kind: 'worker_start',
+      arguments: { description: 'lane-tag: beta#1' },
+    })
+    await manager.recordHostObservation(dir, 'session-owner', 'call-12', 12, {
+      kind: 'checkpoint',
+    })
+    const request = {
+      workspace: dir,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-10',
+      outcome: 'continue' as const,
+      arguments: {
+        outcome: 'continue',
+        bottleneck: {
+          id: 'bottleneck-1',
+          action: 'worker_start',
+          blockingLanes: ['beta#1'],
+        },
+      },
+      legacyAutomation: false,
+      now: 5_000,
+    }
+    await manager.prepareCheckpoint(request)
+    const second = await read()
+    const secondExecution = second.state.executions[intake.executionId]
+    const secondAlpha = secondExecution?.lanes.find((lane) => lane.id === 'alpha#1')
+    const secondBeta = secondExecution?.lanes.find((lane) => lane.id === 'beta#1')
+    expect(secondExecution).toBeDefined()
+    if (secondExecution === undefined || secondAlpha === undefined || secondBeta === undefined) {
+      return
+    }
+    secondAlpha.state = 'completed'
+    second.state.assignments['assignment-1'] = {
+      ...(second.state.assignments['assignment-1'] ?? {}),
+      attemptState: 'exited',
+      endedAt: 6_000,
+    }
+    delete second.state.waits[`${intake.executionId}\u0000beta#1`]
+    secondBeta.state = 'running'
+    secondBeta.fingerprint = 'fp-beta-changed'
+    second.state.assignments['assignment-2'] = {
+      assignmentId: 'assignment-2',
+      executionId: intake.executionId,
+      laneId: 'beta#1',
+      kind: 'activation',
+      attemptState: 'confirmed',
+      parentSessionId: 'session-owner',
+      childId: 'child-b',
+      runId: 'run-b',
+      root: `${dir}-wt-beta`,
+      fingerprint: 'fp-beta-changed',
+      tag: 'lane-tag: beta#1',
+      generation: secondExecution.generation,
+      startedAt: 9_000,
+      confirmedAt: 9_100,
+      hostStartSequence: 11,
+      owner: 'session-owner',
+      scope: ['packages/beta/'],
+      metadata: {
+        mode: 'write',
+        owner: 'session-owner',
+        scope: ['packages/beta/'],
+        checkpointId: 'checkpoint-1-abcdefgh',
+        originTurn: 1,
+      },
+    }
+    await write(second)
+    const changed = await manager.prepareCheckpoint({
+      ...request,
+      callId: 'call-12',
+      previousRecord: { callId: 'call-10', managedDigest: 'a'.repeat(64) },
+      now: 12_000,
+    })
+    expect(changed?.remedyLineage).toBeUndefined()
+
+    secondBeta.fingerprint = 'fp-beta-changed'
+    const matchedAttempt = second.state.assignments['assignment-2'] as Record<string, unknown>
+    matchedAttempt.fingerprint = 'fp-beta-changed'
+    await write(second)
+    const changedAgain = await manager.prepareCheckpoint({
+      ...request,
+      callId: 'call-12',
+      previousRecord: { callId: 'call-10', managedDigest: 'a'.repeat(64) },
+      now: 12_000,
+    })
+    expect(changedAgain?.remedyLineage).toBeUndefined()
+    // A start whose own fingerprint matches the original declaration still earns lineage.
+    const matched = await read()
+    const matchedExecution = matched.state.executions[intake.executionId]
+    const matchedBeta = matchedExecution?.lanes.find((lane) => lane.id === 'beta#1')
+    if (matchedExecution === undefined || matchedBeta === undefined) return
+    matchedBeta.fingerprint = betaFingerprint
+    const matchedAssignment = matched.state.assignments['assignment-2'] as Record<string, unknown>
+    matchedAssignment.fingerprint = betaFingerprint
+    await write(matched)
+    const lineage = await manager.prepareCheckpoint({
+      ...request,
+      callId: 'call-12',
+      previousRecord: { callId: 'call-10', managedDigest: 'a'.repeat(64) },
+      now: 12_000,
+    })
+    expect(lineage?.remedyLineage).toMatchObject({
+      originalCallId: 'call-10',
+      confirmedAttemptId: 'assignment-2',
+      targetFingerprint: betaFingerprint,
+    })
+  })
+
+  it('keeps assessment usage isolated between workspaces sharing one metrics instance', async () => {
+    const alphaDir = await workspace()
+    const betaDir = await workspace()
+    const metrics = new ExecutionMetrics()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      metrics,
+    })
+    cleanups.push(() => manager.dispose())
+    const alpha = await manager.recordOwnerEvent({
+      eventId: 'event-alpha-metrics',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-alpha',
+      originTurn: 1,
+      workspaceId: alphaDir,
+      repositoryId: alphaDir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    const beta = await manager.recordOwnerEvent({
+      eventId: 'event-beta-metrics',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-beta',
+      originTurn: 1,
+      workspaceId: betaDir,
+      repositoryId: betaDir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(alpha.status).toBe('authorized')
+    expect(beta.status).toBe('authorized')
+    if (alpha.status !== 'authorized' || beta.status !== 'authorized') return
+    const record = (
+      workspace: string,
+      executionId: string,
+      assessmentId: string,
+      inputTokens: number,
+    ): boolean =>
+      metrics.recordAssessment({
+        assessmentId,
+        executionId,
+        workspace,
+        triggers: [
+          { triggerId: `trigger-${assessmentId}`, kind: 'goal_change', observedAt: 1_000 },
+        ],
+        validatedAt: 2_000,
+        route: 'spawn:deepseek-flash',
+        usage: [{ inputTokens, outputTokens: 1 }],
+        examined: 1,
+        outstanding: 0,
+      })
+    expect(record(alphaDir, alpha.executionId, 'alpha-1', 10)).toBe(true)
+    expect(record(betaDir, beta.executionId, 'beta-1', 99)).toBe(true)
+    const viewUsage = async (
+      workspace: string,
+      executionId: string,
+    ): Promise<number | undefined> => {
+      const projection = (await manager.projection(workspace)) as unknown as {
+        executions: {
+          items: Array<{
+            executionId: string
+            assessments: { usage: { events: { inputTokens: number | null } } }
+          }>
+        }
+      }
+      return (
+        projection.executions.items.find((item) => item.executionId === executionId)?.assessments
+          .usage.events.inputTokens ?? undefined
+      )
+    }
+    expect(await viewUsage(alphaDir, alpha.executionId)).toBe(10)
+    expect(await viewUsage(betaDir, beta.executionId)).toBe(99)
+    expect(record(betaDir, beta.executionId, 'beta-2', 50)).toBe(true)
+    expect(await viewUsage(alphaDir, alpha.executionId)).toBe(10)
+    expect(await viewUsage(betaDir, beta.executionId)).toBe(149)
+  })
+
+  it('serializes lead delivery with an accepted stop and revokes a delivered message', async () => {
+    const dir = await workspace()
+    const writer = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+    })
+    cleanups.push(() => writer.dispose())
+    const intake = await writer.recordOwnerEvent({
+      eventId: 'event-lead-race',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    interface Envelope {
+      version: 1
+      state: {
+        executions: Record<
+          string,
+          { state: string; generation: number; lanes: Array<Record<string, unknown>> }
+        >
+        assignments: Record<string, Record<string, unknown>>
+        stopped?: Record<string, unknown>
+      }
+      signature: string
+    }
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as Envelope
+    const execution = envelope.state.executions[intake.executionId]
+    const lane = execution?.lanes[0]
+    expect(execution).toBeDefined()
+    expect(lane).toBeDefined()
+    if (execution === undefined || lane === undefined) return
+    execution.state = 'running'
+    lane.state = 'running'
+    lane.worktree = dir
+    envelope.state.assignments['assignment-a'] = {
+      assignmentId: 'assignment-a',
+      executionId: intake.executionId,
+      laneId: lane.id,
+      kind: 'activation',
+      attemptState: 'exited',
+      parentSessionId: 'session-owner',
+      childId: 'child-a',
+      runId: 'run-a',
+      root: dir,
+      fingerprint: lane.fingerprint,
+      tag: `lane-tag: ${String(lane.id)}`,
+      generation: execution.generation,
+      startedAt: 1,
+      confirmedAt: 2,
+      endedAt: 3,
+    }
+    envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+    await writeFile(file, JSON.stringify(envelope), 'utf8')
+    const steered: Array<{ id: string }> = []
+    const removed: string[] = []
+    const agent = {
+      id: 'session-owner',
+      status: 'idle',
+      steer: (message: { id: string }) => {
+        steered.push(message)
+      },
+      inbox: {
+        remove: (id: string) => {
+          removed.push(id)
+          return true
+        },
+      },
+    }
+    let releaseGate: () => void = () => {}
+    const gate = new Promise<void>((resolveWait) => {
+      releaseGate = resolveWait
+    })
+    let gateReached: () => void = () => {}
+    const reached = new Promise<void>((resolveWait) => {
+      gateReached = resolveWait
+    })
+    let checks = 0
+    const first = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => undefined,
+        agent: (id) => (id === 'session-owner' ? (agent as never) : undefined),
+      },
+      continuationAllowed: async () => {
+        checks += 1
+        if (checks === 2) {
+          gateReached()
+          await gate
+        }
+        return true
+      },
+    })
+    const second = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => undefined,
+        agent: (id) => (id === 'session-owner' ? (agent as never) : undefined),
+      },
+    })
+    cleanups.push(
+      () => first.dispose(),
+      () => second.dispose(),
+    )
+    const delivery = first.deliverLeadReturns(dir)
+    await reached
+    const stopPromise = second.stop(
+      { sessionId: 'session-owner', workspace: dir, repositoryId: dir },
+      { executionId: intake.executionId },
+    )
+    releaseGate()
+    await delivery
+    const stopped = await stopPromise
+    expect(stopped.ok).toBe(true)
+    expect(steered).toHaveLength(1)
+    expect(removed).toContain(steered[0]?.id)
+    const after = JSON.parse(await readFile(file, 'utf8')) as Envelope
+    expect(after.state.stopped?.[intake.executionId]).toBeDefined()
+    const status = await second.status(
+      { sessionId: 'session-owner', workspace: dir, repositoryId: dir },
+      { executionId: intake.executionId },
+    )
+    expect(status.ok).toBe(true)
+    if (status.ok) expect(status.state).toBe('stopped')
+  })
 })
