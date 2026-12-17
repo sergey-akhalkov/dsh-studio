@@ -280,6 +280,20 @@ describe('working-principles plugin', () => {
     expect(guidance).toContain(
       'As soon as the set can use that resource again, return it at the first safe handoff.',
     )
+    expect(guidance).toContain('Avoidable idle time is an anti-pattern.')
+    expect(guidance).toContain(
+      'A resource is needlessly idle when it could safely advance useful, authorized work that is ready now.',
+    )
+    expect(guidance).toContain('Apply each restriction only to the work it excludes.')
+    expect(guidance).toContain(
+      'While one operation is pending, assign all available resources to compatible work.',
+    )
+    expect(guidance).toContain(
+      'Before each wait, at checkpoints and whenever work or capacity changes,',
+    )
+    expect(guidance).toContain(
+      'When no compatible work is ready, observe the existing job or wait for the dependency to clear.',
+    )
     expect(guidance).toContain('Never invent work, repeat a check or poll just to appear busy.')
     expect(guidance).toContain('Never cancel a valid review merely to rearrange priorities.')
     expect(guidance).not.toContain('Default to one active change.')

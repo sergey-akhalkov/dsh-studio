@@ -297,6 +297,16 @@ At each checkpoint, reconsider lane boundaries, assignments and bottlenecks whil
 the selected changes. Redirect freed capacity toward completing the remaining work before
 opening another set. Separate packages alone do not justify expanding the active set.
 
+- **Prevent avoidable idle time.** Whenever useful, authorized work is ready, assign every
+  available compatible resource that can advance it. Reassess capacity before each wait and
+  whenever assignments, dependencies or resource availability change.
+
+  Apply restrictions narrowly. A blocked lane, pending decision, running operation or unavailable
+  reviewer does not suspend independent work. Preserve required reservations, ownership and
+  verification boundaries.
+
+  Waiting is justified only when no additional compatible assignment can productively advance
+  authorized work.
 - **Split independent work within the selected set.** Independent sections of a change and
   independent changes already in the selected set can run in parallel. Write down lanes, owners
   and scopes before the first edit and update them at every checkpoint.

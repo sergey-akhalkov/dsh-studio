@@ -86,6 +86,13 @@ interval, scheduler limit, utilization quota or new execution mechanism. The exi
 `avoidableSlotSeconds` metric in the workflow execution code already expresses this idea for
 execution slots.
 
+The principle applies to every execution resource and every cause of waiting. Evaluate
+availability against the specific work a resource could advance. A restriction on one operation
+can coexist with productive work elsewhere; expanding that restriction beyond its actual scope
+creates avoidable idle time. Background jobs, review waits and external dependencies illustrate
+the same failure mode. Their operational details belong in examples; the governing rule remains
+independent of any particular tool, operation or execution mechanism.
+
 ### 6. Preserve execution and review mechanics
 
 Focus applies wherever the agent chooses what work to advance. Existing lane ownership, checkpoint

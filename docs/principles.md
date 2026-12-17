@@ -40,7 +40,7 @@ policy renderings (operational, reversible, disabled) measures 6,893 bytes, or a
 tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
 because it is paid on every step of every session.
 
-The three skills cost only their catalog descriptions. `working-principles` is 15,198 bytes,
+The three skills cost only their catalog descriptions. `working-principles` is 15,483 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
 invoked.
 
@@ -65,6 +65,20 @@ soon as their quality gates pass and publication is authorized.
 The target is zero avoidable idle time. Continuously reassess available
 workers, review capacity and other execution resources. Give the selected
 changes first priority whenever compatible work is ready.
+
+Avoidable idle time is an anti-pattern regardless of its cause.
+Whenever an available worker, reviewer or execution resource can safely
+advance useful, authorized work, direct it to that work.
+
+A dependency, reservation or operational restriction applies only to
+the resources and activities it actually affects. Reassess the remaining
+capacity independently. Waiting for one operation never justifies
+leaving compatible work unattended.
+
+For example, a running background check may prevent live review while
+independent analysis or implementation remains possible. Repeatedly
+waiting for its output while compatible workers remain idle violates
+this principle.
 
 If a resource cannot advance any selected change, assign it to the
 smallest useful piece of other authorized work. Prefer continuing an

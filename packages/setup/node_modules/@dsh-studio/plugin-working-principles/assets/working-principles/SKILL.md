@@ -68,7 +68,12 @@ changes.
 
 ### Use all available capacity
 
-Before waiting, at checkpoints and whenever work or capacity changes,
+**Avoidable idle time is an anti-pattern.** A resource is needlessly idle
+when it could safely advance useful, authorized work that is ready now.
+Apply each restriction only to the work it excludes. While one operation
+is pending, assign all available resources to compatible work.
+
+Before each wait, at checkpoints and whenever work or capacity changes,
 check what each resource can safely do next. Give the selected set first
 use of every compatible resource. Split independent lanes, clear
 dependencies and advance eligible reviews.

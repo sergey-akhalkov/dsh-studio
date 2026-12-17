@@ -100,3 +100,31 @@ cancellation.
 
 - **WHEN** the selected set could use capacity occupied by a valid review
 - **THEN** the guidance preserves the review and reconsiders capacity when it becomes safely available
+
+### Requirement: Avoidable idle time
+
+The working-principles guidance SHALL identify avoidable idle time as an anti-pattern whenever an
+available resource can safely advance ready, authorized work. It SHALL apply restrictions only to
+the affected resources and activities; waiting for one operation MUST NOT justify leaving other
+compatible capacity unused. Preserve reservations, ownership, review obligations, verification
+boundaries, gates and publication authorization; never require artificial work or duplicate
+checks.
+
+#### Scenario: Avoidable idle capacity
+
+- **WHEN** an available resource can advance ready, authorized and compatible work
+- **THEN** the guidance directs its productive assignment
+- **AND** identifies leaving it idle as an anti-pattern
+
+#### Scenario: A restriction affects only part of the work
+
+- **WHEN** a dependency, pending operation or resource restriction prevents some activities while others remain compatible
+- **THEN** the guidance preserves the restriction
+- **AND** directs available capacity toward unaffected work
+
+#### Scenario: No productive assignment exists
+
+- **WHEN** all remaining work is blocked, incompatible, unauthorized or already adequately staffed
+- **THEN** the guidance permits unused capacity
+- **AND** requires reassessment when conditions change
+- **AND** requires no artificial work or duplicate execution

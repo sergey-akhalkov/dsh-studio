@@ -20,6 +20,8 @@ keep the same selected set focused until delivery.
   rather than rotating through unfinished changes merely for parallelism.
 - Require productive use of all compatible capacity, including temporary assignments outside the
   selected set and prompt return when selected work becomes runnable again.
+- Explicitly classify avoidable idle time as an anti-pattern across all compatible resources,
+  regardless of the cause of waiting.
 - Existing review, verification, integration and publication obligations SHALL remain unchanged.
 
 ## Capabilities
@@ -30,8 +32,8 @@ None.
 
 ### Modified Capabilities
 
-- `session-guidance` adds the `Laser focus` and `Productive use of available capacity` requirements
-  for the existing always-on working contract.
+- `session-guidance` adds the `Laser focus`, `Productive use of available capacity`, and
+  `Avoidable idle time` requirements for the existing always-on working contract.
 
 ## Impact
 
