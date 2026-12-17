@@ -108,6 +108,263 @@ describe('managed merge host services', () => {
     expect(headAfter).toBe(headBefore)
     await expect(readFile(join(workspace, '.git', 'MERGE_HEAD'), 'utf8')).rejects.toThrow()
   })
+
+  it('denies an unauthorized final lane/<change> merge but permits lane assembly in the change branch', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    execFileSync('git', ['branch', 'lane/auth'], { cwd: workspace })
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    for (const command of ['git merge lane/auth', 'git merge refs/heads/lane/auth']) {
+      const decision = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-${command}`,
+          name: 'pwsh',
+          arguments: { command },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      expect(decision).toMatchObject({ kind: 'deny' })
+      expect((decision as { reason?: string }).reason).toContain('managed merge is refused')
+    }
+    expect(
+      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim(),
+    ).toBe(headBefore)
+    // Inside the change branch, a lane worker branch is ordinary lane assembly.
+    execFileSync('git', ['checkout', '-qb', 'change/auth'], { cwd: workspace, stdio: 'ignore' })
+    let nextCalled = false
+    const assembly = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-lane-assembly',
+        name: 'pwsh',
+        arguments: { command: 'git merge lane/auth-1' },
+      },
+      async () => {
+        nextCalled = true
+        return { kind: 'continue' }
+      },
+    )
+    expect(assembly, JSON.stringify(assembly)).toEqual({ kind: 'continue' })
+    expect(nextCalled).toBe(true)
+  })
+
+  it('refuses a managed merge whose checkout moved before execution without invoking next', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace })
+    execFileSync('git', ['branch', 'automation/impl/auth'], { cwd: workspace })
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const pre = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-managed-execute',
+          name: 'pwsh',
+          arguments: { command: 'git merge automation/impl/auth' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      expect(pre).toEqual({ kind: 'continue' })
+      // The checkout loses its branch after the pre-execute authorization.
+      execFileSync('git', ['checkout', '--detach'], { cwd: workspace, stdio: 'ignore' })
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-managed-execute',
+          name: 'pwsh',
+          arguments: { command: 'git merge automation/impl/auth' },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: true })
+      expect(JSON.stringify(result)).toContain('managed change merge')
+    } finally {
+      gate.authorize = original
+    }
+  })
+
+  it('refuses direct resume of an integration review that is not ready or covers another conflict', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    const taskText = 'Integration task'
+    const taskId = createHash('sha256').update(taskText).digest('hex').slice(0, 16)
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [x] 1.1 ${taskText}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: workspace })
+    const baseHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    await mkdir(join(workspace, 'src'), { recursive: true })
+    await writeFile(join(workspace, 'src', 'resolved.ts'), 'export const resolved = 1\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: workspace })
+    execFileSync('git', ['commit', '-m', 'resolution'], { cwd: workspace })
+    const currentHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const { currentSpecDigest } = await import('../src/host/evidence.ts')
+    const specDigest = await currentSpecDigest(workspace, 'auth')
+    if (specDigest === undefined) throw new Error('missing spec digest')
+    const specDir = join(workspace, '.dsh', 'workflows', 'records', 'spec-review', 'auth')
+    await mkdir(specDir, { recursive: true })
+    await writeFile(
+      join(specDir, 'spec.json'),
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const conflictA = { baseHead, branchHead: baseHead }
+    const mergeDir = join(workspace, '.dsh', 'workflows', 'records', 'integration-review', 'auth')
+    await mkdir(mergeDir, { recursive: true })
+    const writeConflict = async (conflict: { baseHead: string; branchHead: string }) =>
+      writeFile(
+        join(mergeDir, 'merge.json'),
+        JSON.stringify({
+          version: 1,
+          baseRef: 'main',
+          baseHead: conflict.baseHead,
+          branchHead: baseHead,
+          state: 'review-required',
+          conflictAt: conflict,
+        }),
+        'utf8',
+      )
+    await writeConflict(conflictA)
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const created = runs.createRun({
+      definition: 'integration-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', explicitReview: true, resolutionConflict: conflictA },
+      steps: ['review'],
+      now: 1_000,
+    })
+    await runs.writeRun(
+      workspace,
+      { ...created, status: 'interrupted', reason: 'the host process ended' },
+      auth,
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (
+        args: Record<string, unknown>,
+        context: { agent: unknown; signal?: AbortSignal },
+      ) => Promise<{ text?: string }>
+    }
+    const tasksFile = join(workspace, 'openspec', 'changes', 'auth', 'tasks.md')
+    const checkedPlan = `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [x] 1.1 ${taskText}\n`
+    // Not ready: the checked plan is incomplete, so direct resume is refused.
+    await writeFile(
+      tasksFile,
+      `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [ ] 1.1 ${taskText}\n`,
+      'utf8',
+    )
+    await expect(
+      tool.execute(
+        { action: 'resume', runId: created.id },
+        { agent: host.agent, signal: new AbortController().signal },
+      ),
+    ).rejects.toThrow(/not ready/u)
+    expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
+      'interrupted',
+    )
+    await writeFile(tasksFile, checkedPlan, 'utf8')
+    // Ready, but the stored run names conflict A while the workspace moved to B.
+    const conflictB = { baseHead, branchHead: currentHead }
+    await writeConflict(conflictB)
+    await expect(
+      tool.execute(
+        { action: 'resume', runId: created.id },
+        { agent: host.agent, signal: new AbortController().signal },
+      ),
+    ).rejects.toThrow(/another conflict resolution/u)
+    expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
+      'interrupted',
+    )
+  })
 })
 
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'

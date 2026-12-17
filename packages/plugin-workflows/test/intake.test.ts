@@ -1438,6 +1438,121 @@ it('renders the resolved record task id in a main steer', () => {
   expect(text).not.toContain('{taskId}')
 })
 
+describe('integration review conflict coverage', () => {
+  it('does not settle an old PASS in intake while a new conflict resolution is uncovered', async () => {
+    const workspace = await tempWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'integration-review',
+      name: 'Integration review',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'active', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'integration-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the whole worktree',
+          executor: 'review',
+          review: {
+            target: 'codex',
+            instruction: 'review-integration',
+            scope: 'whole',
+            phase: 'integration',
+          },
+          evidence: {
+            kind: 'record',
+            rule: 'integration-review',
+            change: '{name}',
+            phase: 'integration',
+            scope: 'whole',
+            verdicts: ['PASS', 'ERROR'],
+            digest: 'current',
+            path: '.dsh/workflows/records/integration-review/{name}/integration.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Lane\n\n- [x] 1.1 Task\n',
+      'utf8',
+    )
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('missing spec digest')
+    const recordDir = join(workspace, '.dsh', 'workflows', 'records', 'integration-review', 'auth')
+    await mkdir(recordDir, { recursive: true })
+    await writeFile(
+      join(recordDir, 'integration.json'),
+      JSON.stringify({
+        definition: 'integration-review',
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest,
+        verdict: 'PASS',
+        findings: [],
+        reviewedHead: 'a'.repeat(40),
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const run = createRun({
+      definition: definition.id,
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review'],
+      now: 1_000,
+    })
+    const baseInput = {
+      run,
+      definition,
+      values: { name: 'auth' },
+      evidenceContext: { workspace, values: { name: 'auth' } },
+      owned: new OwnedCalls(),
+      now: 2_000,
+    }
+    expect((await advanceIntake(baseInput)).completed).toBe(true)
+    const conflict = { baseHead: 'b'.repeat(40), branchHead: 'c'.repeat(40) }
+    await writeFile(
+      join(recordDir, 'merge.json'),
+      JSON.stringify({
+        version: 1,
+        baseRef: 'main',
+        baseHead: conflict.baseHead,
+        branchHead: conflict.branchHead,
+        state: 'review-required',
+        conflictAt: conflict,
+      }),
+      'utf8',
+    )
+    let reviewStarts = 0
+    const result = await advanceIntake({
+      ...baseInput,
+      reviewStep: async () => {
+        reviewStarts += 1
+        return undefined
+      },
+    })
+    expect(reviewStarts).toBe(1)
+    expect(result.completed).toBe(false)
+    expect(result.run.steps.find((step) => step.id === 'review')?.state).not.toBe('done')
+  })
+})
+
 describe('task-review dispatch lifecycle', () => {
   // The retained tool-step dispatch path (a legacy `delegate` start step) is
   // still supported for a profile's local definition; the shipped task-review

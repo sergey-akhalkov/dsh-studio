@@ -73,6 +73,26 @@ export function settledTaskUnitKey(entry: Pick<ReviewSettledEntry, 'unitKey' | '
   return 'tasks'
 }
 
+/** Refuse an integration review's live fallback while the index is conflicted or unreadable. */
+export async function integrationLiveFallbackRefusal(input: {
+  readonly workspace: string
+  readonly fallbackCategory?: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  if (input.fallbackCategory === 'unmerged-index') {
+    return 'the Git index has unresolved entries; complete or abort the merge before the integration review'
+  }
+  const unmerged = await unmergedPaths(input.workspace, input.runGit, input.signal)
+  if (unmerged === undefined) {
+    return 'the Git index state of the change worktree cannot be read; repair the repository and retry'
+  }
+  if (unmerged.length > 0) {
+    return `the Git index has unresolved entries (${unmerged.slice(0, 5).join(', ')}); complete or abort the merge before the integration review`
+  }
+  return undefined
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -354,7 +374,7 @@ export async function evaluateIntegrationReadiness(
   })
   const latestByUnit = new Map<string, ReviewSettledEntry>()
   for (const entry of relevantSettled) {
-    const key = entry.unitKey ?? 'tasks'
+    const key = settledTaskUnitKey(entry)
     const previous = latestByUnit.get(key)
     if (previous === undefined || Date.parse(entry.settledAt) >= Date.parse(previous.settledAt)) {
       latestByUnit.set(key, entry)
