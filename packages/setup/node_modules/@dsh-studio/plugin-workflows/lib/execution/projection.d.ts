@@ -459,6 +459,8 @@ export interface ExecutionObservations {
     readonly capacity?: ExecutionCapacityObservation;
     readonly assessmentRoute?: AssessmentRouteObservation;
     readonly usage?: ExecutionUsageObservation;
+    /** Per-execution usage attribution; unattributed global metrics are never shown to a run. */
+    readonly usageByExecution?: Readonly<Record<string, ExecutionUsageObservation>>;
     readonly leadObligations?: readonly LeadObligationObservation[];
     readonly decisions?: readonly PendingDecisionObservation[];
     readonly reviews?: readonly ReviewStageObservation[];

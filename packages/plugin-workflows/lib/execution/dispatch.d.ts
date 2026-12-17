@@ -151,6 +151,8 @@ export interface RuntimeAssignmentObservation {
     readonly exited?: boolean;
     readonly stopReason?: string;
     readonly assignmentId?: string;
+    readonly messageId?: string;
+    readonly deliveryId?: string;
     readonly tag?: string;
     readonly provider?: string;
 }

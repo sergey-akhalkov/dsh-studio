@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent';
+import { type ManagedLaneGateContext } from '../gates.js';
 import type { HostAuth } from '../host-auth.js';
-import { type ManagedCheckpointGateContext } from '../parity.js';
 import { type ContinuousExecutionConfig, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary } from './contracts.js';
 import type { RuntimeAssignmentObservation } from './dispatch.js';
 import type { AssessmentMetricInput } from './metrics.js';
@@ -24,6 +24,20 @@ export interface LeadReturnObligation {
     readonly deliveredAt?: number;
     readonly messageId?: string;
     readonly reason?: string;
+}
+export interface WorkerStartDeclaration {
+    readonly sessionId: string;
+    readonly callId: string;
+    readonly sequence: number;
+    readonly tag?: string;
+    readonly at: number;
+}
+export interface RemedyDeclaration {
+    readonly callId: string;
+    readonly bottleneckId: string;
+    readonly laneId: string;
+    readonly fingerprint: string;
+    readonly sequence?: number;
 }
 export interface ManagedCheckpointHostBinding {
     readonly coverage?: unknown;
@@ -95,6 +109,21 @@ export interface ContinuousExecutionHostAdapter {
 }
 export interface MetricsObservationSource {
     recordAssessment?(input: AssessmentMetricInput): boolean;
+    usageFor?(executionId: string): {
+        readonly timer: {
+            readonly runs: number;
+            readonly inputTokens: number;
+            readonly outputTokens: number;
+            readonly unknown: boolean;
+        };
+        readonly events: {
+            readonly runs: number;
+            readonly inputTokens: number;
+            readonly outputTokens: number;
+            readonly unknown: boolean;
+        };
+        readonly unknown: boolean;
+    } | undefined;
     snapshot(): {
         readonly assessments: {
             readonly buckets: {
@@ -135,6 +164,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private readonly writeQueues;
     private readonly knownWorkspaces;
     private readonly reconcileQueues;
+    private readonly activationControllers;
     private disposed;
     private readonly onExecution?;
     private timer;
@@ -177,9 +207,9 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     /** Stop every active managed execution owned by a root session. */
     stopSession(workspace: string, sessionId: string, reason?: string): Promise<void>;
     private ensureLeadObligations;
+    private executionClosed;
     /** Deliver at most one confirmed lead return per persisted obligation. */
     deliverLeadReturns(workspace: string): Promise<void>;
-    private claimLeadObligation;
     private updateLeadObligation;
     recordMilestone(executionId: string, kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1], observedAt?: number, attemptKey?: string): Promise<ExecutionResponse<ExecutionSummary>>;
     /** Record one Host milestone for every active execution owned by a session. */
@@ -229,6 +259,6 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     completionRefusal(request: ManagedCompletionGuardInput): Promise<string | undefined>;
     resolveLaneStart(request: ManagedLaneStartInput): Promise<ManagedLaneStartResolution | undefined>;
     /** Shared current snapshot and authority context for every managed close path. */
-    checkpointContext(workspace: string, sessionId: string, now?: number): Promise<ManagedCheckpointGateContext | undefined>;
+    checkpointContext(workspace: string, sessionId: string, now?: number): Promise<ManagedLaneGateContext | undefined>;
 }
 export declare function createContinuousExecutionManager(options: ContinuousExecutionManagerOptions): ContinuousExecutionManager;

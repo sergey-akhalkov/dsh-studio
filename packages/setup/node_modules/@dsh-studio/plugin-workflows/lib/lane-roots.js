@@ -424,6 +424,14 @@ export async function laneRootStoreRoot(workspace) {
     });
     return found;
 }
+/** All durable root reservations in this repository's shared store. */
+export async function laneRootReservations(workspace) {
+    let found = [];
+    await transaction(workspace, async (reservations) => {
+        found = reservations.map((entry) => ({ ...entry }));
+    });
+    return found;
+}
 function git(cwd, args) {
     return new Promise((resolvePromise) => {
         execFile('git', ['-C', cwd, ...args], { windowsHide: true, timeout: 15_000 }, (error, stdout) => {

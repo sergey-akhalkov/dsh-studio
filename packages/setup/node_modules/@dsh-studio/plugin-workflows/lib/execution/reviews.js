@@ -9,7 +9,7 @@ import { reviewIdentityOf } from '../definitions.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from '../evidence.js';
 import { defaultGit, ignoredForDigest, isAncestor, repositoryRootStrict, resolveCommit, } from '../git.js';
 import { recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js';
-import { laneRootStoreRoot, linkedWorktreeRoot, releaseLaneRoot, reserveLaneRoot, } from '../lane-roots.js';
+import { laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, releaseLaneRoot, reserveLaneRoot, } from '../lane-roots.js';
 import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js';
 import { reviewDigest, sectionReviewDigest, } from '../review.js';
 import { classifyFailure } from '../review-queue.js';
@@ -32,6 +32,18 @@ const CORRECTION_STATE_PATH = '.dsh/workflows/execution-review-corrections.json'
 const HANDOFF_FILE = 'review-handoffs.json';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/** Code-only corrections require the full content identity; a scoped digest alone is not proof. */
+function correctionReviewMatches(entry, correctedDigest) {
+    if (entry.digest !== undefined)
+        return entry.digest === correctedDigest;
+    return entry.scopeDigest === correctedDigest;
+}
+/** A manual start with no recorded identity still blocks a duplicate start; a recorded digest is authoritative. */
+function correctionManualMatches(entry, correctedDigest) {
+    if (entry.digest === undefined && entry.scopeDigest === undefined)
+        return true;
+    return correctionReviewMatches(entry, correctedDigest);
 }
 function hashParts(parts) {
     const hash = createHash('sha256');
@@ -1133,14 +1145,22 @@ export async function submitCodeOnlyCorrection(input) {
             (entry.definition === input.definition.id || entry.store === input.definition.id) &&
             entry.unit === 'tasks' &&
             entry.unitKey === verdict.unitKey &&
-            (entry.digest === verdict.correctedDigest || entry.scopeDigest === verdict.correctedDigest));
-        if (settledMatch !== undefined &&
-            (settledMatch.verdict === 'PASS' ||
-                settledMatch.verdict === 'FINDINGS' ||
-                (settledMatch.verdict === 'ERROR' && settledMatch.failureClass === 'invalid-output'))) {
+            correctionReviewMatches(entry, verdict.correctedDigest) &&
+            (entry.verdict === 'PASS' ||
+                entry.verdict === 'FINDINGS' ||
+                (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')));
+        if (settledMatch !== undefined) {
             return adopt('published', settledMatch.runId, settledMatch.verdict, 'published');
         }
+        const live = input.live ?? [];
+        const liveEntry = live.find((entry) => entry.change === input.change &&
+            (entry.definition === input.definition.id || entry.store === input.definition.id) &&
+            entry.unitKey === verdict.unitKey &&
+            entry.expired !== true &&
+            correctionReviewMatches(entry, verdict.correctedDigest));
+        const existingLiveIsStale = existing?.status === 'live' && (liveEntry === undefined || liveEntry.runId !== existing.runId);
         if (existing !== undefined &&
+            !existingLiveIsStale &&
             (existing.status === 'started' ||
                 existing.status === 'duplicate' ||
                 existing.status === 'live')) {
@@ -1151,29 +1171,16 @@ export async function submitCodeOnlyCorrection(input) {
                 ...(existing.runId === undefined ? {} : { runId: existing.runId }),
             };
         }
-        const row = {
-            session: '',
-            change: input.change,
-            definition: input.definition.id,
-            unit: 'tasks',
-            unitKey: verdict.unitKey,
-            command: '',
-            covered: input.record.taskIds ?? [verdict.taskId],
-            digest: verdict.correctedDigest,
-        };
-        const live = input.live ?? [];
-        const liveEntry = live.find((entry) => liveReviewCovers(entry, row));
         const manual = (input.manualStarts ?? []).find((entry) => entry.change === input.change &&
             entry.definitionId === input.definition.id &&
             entry.unitKey === verdict.unitKey &&
             entry.status !== 'settled' &&
-            (entry.digest === undefined || entry.digest === verdict.correctedDigest) &&
-            (entry.scopeDigest === undefined || entry.scopeDigest === verdict.correctedDigest));
+            correctionManualMatches(entry, verdict.correctedDigest));
         const manualSettled = (input.manualStarts ?? []).find((entry) => entry.change === input.change &&
             entry.definitionId === input.definition.id &&
             entry.unitKey === verdict.unitKey &&
             entry.status === 'settled' &&
-            entry.digest === verdict.correctedDigest &&
+            correctionReviewMatches(entry, verdict.correctedDigest) &&
             (entry.verdict === 'PASS' || entry.verdict === 'FINDINGS' || entry.verdict === 'ERROR'));
         if (liveEntry !== undefined) {
             return adopt('live', liveEntry.runId, undefined, 'already_live');
@@ -1632,6 +1639,36 @@ export async function beginSiblingHandoff(input) {
         };
     }
     const shapeDigest = planShapeDigest(markdown);
+    const currentMarkdown = await readPlan(workspace, report.change);
+    if (currentMarkdown !== undefined && planShapeDigest(currentMarkdown) !== shapeDigest) {
+        return {
+            ok: false,
+            code: 'plan_conflict',
+            reason: 'the handoff plan shape differs from the workspace plan',
+        };
+    }
+    let verifiedBase;
+    try {
+        const mergeBase = await runGit(['merge-base', 'HEAD', implementation], workspace, signal);
+        verifiedBase = mergeBase.toString('utf8').trim();
+    }
+    catch {
+        verifiedBase = undefined;
+    }
+    if (verifiedBase === undefined || verifiedBase === '') {
+        return {
+            ok: false,
+            code: 'base_mismatch',
+            reason: 'the verified branch point of the handoff implementation cannot be determined',
+        };
+    }
+    if (verifiedBase !== base) {
+        return {
+            ok: false,
+            code: 'base_mismatch',
+            reason: 'the reported base revision is not the verified branch point of the implementation',
+        };
+    }
     const tickDigest = taskTickDigest(markdown);
     const sectionInfo = sectionForPlanKey(markdown, report.planKey);
     if (sectionInfo === undefined) {
@@ -1678,6 +1715,23 @@ export async function beginSiblingHandoff(input) {
             code: 'checks_failed',
             reason: 'the handoff verification checks did not pass for the handed-off revision',
         };
+    }
+    if (report.checks.some((check) => typeof check.revision !== 'string' || check.revision.trim() === '')) {
+        return {
+            ok: false,
+            code: 'checks_missing_revision',
+            reason: 'the handoff checks are not bound to a verified implementation revision',
+        };
+    }
+    for (const check of report.checks) {
+        const checkRevision = await resolveCommit(worktree, check.revision ?? '', runGit, signal);
+        if (checkRevision !== implementation) {
+            return {
+                ok: false,
+                code: 'checks_stale_revision',
+                reason: 'a handoff check was verified against another revision than the implementation',
+            };
+        }
     }
     if (!Array.isArray(report.completedTaskIds) || report.completedTaskIds.length === 0) {
         return { ok: false, code: 'no_completed_tasks', reason: 'the handoff names no completed tasks' };
@@ -2129,6 +2183,27 @@ export async function resolveHandoffReviewUnit(input) {
     }
     if (!read.ok)
         return { ok: false, code: 'store_unreadable', reason: read.reason };
+    let reservedOwners;
+    try {
+        const reservations = await laneRootReservations(input.workspace);
+        const handoffCalls = new Set(Object.values(read.store.handoffs).map((entry) => `lead-handoff:${entry.handoffId}`));
+        reservedOwners = reservations
+            .filter((entry) => !handoffCalls.has(entry.callId))
+            .map((entry) => ({
+            root: entry.root,
+            laneKey: entry.laneKey,
+            owner: entry.session,
+            ...(entry.child === undefined ? {} : { childId: entry.child }),
+        }));
+    }
+    catch {
+        return {
+            ok: false,
+            code: 'worktree_invalid',
+            reason: 'the lane-root reservation store cannot be verified',
+        };
+    }
+    const liveOwners = [...(input.liveOwners ?? []), ...reservedOwners];
     const records = [];
     for (const handoffId of input.handoffIds) {
         const record = read.store.handoffs[handoffId];
@@ -2160,7 +2235,7 @@ export async function resolveHandoffReviewUnit(input) {
                 reason: `handoff "${handoffId}" has been released`,
             };
         }
-        for (const owner of input.liveOwners ?? []) {
+        for (const owner of liveOwners) {
             const conflict = (owner.root !== undefined && foldPath(owner.root) === foldPath(record.worktree)) ||
                 (owner.laneKey !== undefined && owner.laneKey === record.laneKey) ||
                 (owner.laneId !== undefined && owner.laneId === record.laneId) ||
@@ -2256,7 +2331,7 @@ export async function resolveHandoffReviewUnit(input) {
             reason: 'the repository relationship cannot be verified',
         };
     }
-    for (const owner of input.liveOwners ?? []) {
+    for (const owner of liveOwners) {
         if (owner.root !== undefined && foldPath(owner.root) === foldPath(reviewWorkspace)) {
             return {
                 ok: false,

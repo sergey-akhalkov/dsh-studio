@@ -247,25 +247,54 @@ function authorizationDigestOf(authorization) {
     });
 }
 function parseDelegationRestriction(text) {
-    if (text === undefined)
-        return { parallel: true, childDelegation: 'allowed' };
+    if (text === undefined) {
+        return {
+            parallel: true,
+            childDelegation: 'allowed',
+            explicitRestriction: false,
+            explicitRelaxation: false,
+        };
+    }
     if (/\b(?:no|without|never|don't|do\s+not)\s+(?:use\s+)?(?:any\s+)?(?:subagents?|child(?:ren)?|delegat\w*|helpers?|parallelism)\b/iu.test(text)) {
-        return { parallel: false, childDelegation: 'forbidden' };
+        return {
+            parallel: false,
+            childDelegation: 'forbidden',
+            explicitRestriction: true,
+            explicitRelaxation: false,
+        };
     }
     if (/\b(?:alone|lead[- ]only|single[- ]agent|one\s+agent|sequentially|by\s+yourself|yourself)\b/iu.test(text)) {
-        return { parallel: false, childDelegation: 'allowed' };
+        return {
+            parallel: false,
+            childDelegation: 'allowed',
+            explicitRestriction: true,
+            explicitRelaxation: false,
+        };
     }
-    return { parallel: true, childDelegation: 'allowed' };
+    const relaxation = /\b(?:(?:you\s+)?(?:may|can)\s+(?:now\s+)?(?:use\s+|spawn\s+|delegate\s+to\s+)?(?:subagents?|children|helpers?|parallel\w*)|(?:subagents?|children|delegation|parallel\w*)\s+(?:are|is)\s+(?:now\s+)?(?:allowed|permitted|okay|fine)|(?:allow|permit|enable)\s+(?:subagents?|children|delegation|parallel\w*)|(?:lift|relax|remove)\s+(?:the\s+)?(?:\w+\s+)?restriction\b|feel\s+free\s+to\s+(?:use\s+)?(?:subagents?|delegate|parallelize))\b/iu.test(text);
+    return {
+        parallel: true,
+        childDelegation: 'allowed',
+        explicitRestriction: false,
+        explicitRelaxation: relaxation,
+    };
 }
 function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 const IMPLEMENTATION_VERB = /\b(implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace|apply)\b/iu;
 const IMPLEMENTATION_PROHIBITION = /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't)\s+(?:implement|apply|archive|propose|explore|make\s+(?:any\s+)?changes?|edit|modify|write\s+(?:any\s+)?code|change\s+(?:any\s+)?(?:files?|code)|start\s+(?:implement\w*|coding))\b|\bwithout\s+(?:implementing|making\s+(?:any\s+)?changes?|editing|writing\s+code)\b|\bno\s+implementation\b/iu;
-const RESEARCH_PREFIX = /^\s*(?:please\s+)?(?:explain|describe|research|investigate|analy[sz]e|review|compare|summari[sz]e|discuss|tell\s+me|show\s+me|list|what|why|how|where|which|when|propose|suggest|outline|plan|design)\b/iu;
+const RESEARCH_PREFIX = /^\s*(?:(?:could|can|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:explain|describe|research|investigate|analy[sz]e|review|compare|summari[sz]e|discuss|tell\s+me|show\s+me|list|what|why|how|where|which|when|propose|suggest|outline|plan|design)\b/iu;
+const RESEARCH_VERB = /\b(?:explain|describe|research|investigate|analy[sz]e|compare|summari[sz]e|discuss|how\s+(?:to|do|should|can|would)|what\s+(?:is|are|would|should)|why\b|which\b|options?\s+for|propose|suggest)\b/iu;
+const IMPLEMENTATION_DIRECTIVE = /^\s*(?:(?:and|also|then|now|first|please|kindly|go\s+ahead\s+and|i\s+need\s+you\s+to|i\s+want\s+you\s+to|you\s+should|you\s+must|(?:could|can|would|will)\s+you\s+(?:please\s+)?)\s+)*(?:implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace)\b/iu;
 const OPENSPEC_COMMAND = /(?:^|[\s`"'(])\/?openspec-[a-z][a-z-]*\b/iu;
 const ARCHIVE_REQUEST = /(?:^|[\s`"'(])\/?openspec-archive(?:-change)?\b|^\s*(?:please\s+)?archive\b/iu;
 const EXPLICIT_BOUNDARY_REVISION = /\b(?:(?:only|just)\s+(?:implement|do|work\s+on|handle)|(?:drop|remove|cancel|exclude|defer|out\s+of\s+scope|no\s+longer|stop\s+work(?:ing)?\s+on))\b/iu;
+const NEGATED_BOUNDARY_REVISION = /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|without)\s+(?:drop|remove|cancel|exclude|defer|stop\s+working\s+on)\b/giu;
+const READ_ONLY_REFERENCE = /\b(?:read[- ]?only|reference\s+only|only\s+(?:as\s+)?(?:a\s+)?(?:read[- ]?only\s+)?(?:reference|context)|for\s+reference|(?:do\s+not|don't|never)\s+(?:modify|edit|change|write|touch)|without\s+(?:modifying|editing|changing))\b/iu;
+function explicitBoundaryRevision(text) {
+    return EXPLICIT_BOUNDARY_REVISION.test(text.replace(NEGATED_BOUNDARY_REVISION, ' '));
+}
 const STANDALONE_PATH = /(?:^|[\s`"'(])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]*\/?|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt))\b/gu;
 const PATH_EXTENSION = /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt)$/iu;
 function standalonePaths(text) {
@@ -281,6 +310,33 @@ function standalonePaths(text) {
             paths.push(path);
     }
     return paths.sort();
+}
+function writableStandalonePaths(text) {
+    const paths = [];
+    for (const clause of text.split(/(?<=[.!?;])\s+/u)) {
+        if (READ_ONLY_REFERENCE.test(clause))
+            continue;
+        for (const path of standalonePaths(clause)) {
+            if (!paths.includes(path))
+                paths.push(path);
+        }
+    }
+    return paths.sort();
+}
+function matchingPendingKey(pending, event) {
+    if (pending === undefined)
+        return undefined;
+    for (const [key, entry] of Object.entries(pending)) {
+        if (entry.rootSessionId === event.rootSessionId &&
+            (entry.workspaceId === event.workspaceId || entry.repositoryId === event.repositoryId) &&
+            (event.goalEpoch === undefined ||
+                entry.goalEpoch === undefined ||
+                entry.goalEpoch === event.goalEpoch ||
+                entry.goalEpoch.split(':')[0] === event.goalEpoch.split(':')[0])) {
+            return key;
+        }
+    }
+    return undefined;
 }
 async function parseOwnerText(resolver, workspace, text) {
     const trimmed = text.trim();
@@ -299,6 +355,15 @@ async function parseOwnerText(resolver, workspace, text) {
         };
     }
     const command = OPENSPEC_COMMAND.test(trimmed);
+    const verb = IMPLEMENTATION_VERB.test(trimmed);
+    if (!command && (!verb || !IMPLEMENTATION_DIRECTIVE.test(trimmed))) {
+        if (/\?\s*$/u.test(trimmed) || RESEARCH_VERB.test(trimmed)) {
+            return {
+                kind: 'ignored',
+                reason: 'the owner message asks a question or requests research, not an unambiguous implementation directive',
+            };
+        }
+    }
     if (/\bactive\s+changes?\b/iu.test(trimmed)) {
         return { kind: 'scope', scope: { kind: 'active_changes' } };
     }
@@ -314,14 +379,14 @@ async function parseOwnerText(resolver, workspace, text) {
     if (matched.length > 0) {
         return { kind: 'scope', scope: { kind: 'changes', changes: matched } };
     }
-    const paths = standalonePaths(trimmed);
+    const paths = writableStandalonePaths(trimmed);
     if (paths.length > 0) {
         return {
             kind: 'scope',
             scope: { kind: 'task', description: bounded(trimmed, MAX_DESCRIPTION), paths },
         };
     }
-    if (!command && !IMPLEMENTATION_VERB.test(trimmed)) {
+    if (!command && !verb) {
         return { kind: 'ignored', reason: 'the owner message is not an implementation request' };
     }
     return {
@@ -346,7 +411,7 @@ async function parseClarificationScope(resolver, workspace, text) {
         .map((entry) => entry.name);
     if (matched.length > 0)
         return { kind: 'changes', changes: matched };
-    const paths = standalonePaths(trimmed);
+    const paths = writableStandalonePaths(trimmed);
     if (paths.length > 0) {
         return {
             kind: 'task',
@@ -494,7 +559,8 @@ export class InMemoryExecutionService {
     async revalidatePlan(authorization) {
         if (authorization.scopeKind === 'task')
             return { ok: true };
-        const changes = authorization.units.filter((change) => CHANGE_NAME.test(change));
+        const taskUnits = new Set(authorization.taskUnits ?? []);
+        const changes = authorization.units.filter((change) => CHANGE_NAME.test(change) && !taskUnits.has(change));
         if (changes.length === 0)
             return { ok: false };
         const facts = [];
@@ -538,6 +604,14 @@ export class InMemoryExecutionService {
             parallel,
             childDelegation,
             generation,
+            ...(inventory.units.some((unit) => unit.change === undefined)
+                ? {
+                    taskUnits: inventory.units
+                        .filter((unit) => unit.change === undefined)
+                        .map((unit) => unit.id)
+                        .sort(),
+                }
+                : {}),
         };
         return authorization;
     }
@@ -563,7 +637,7 @@ export class InMemoryExecutionService {
         return { status: 'unresolved', code, message, details };
     }
     withoutPending(pending, key) {
-        if (pending === undefined || pending[key] === undefined)
+        if (pending === undefined || key === undefined || pending[key] === undefined)
             return pending;
         const next = { ...pending };
         delete next[key];
@@ -597,7 +671,7 @@ export class InMemoryExecutionService {
         }
         const key = rootKeyOf(event);
         const eventKey = `${event.rootSessionId}\u0000${event.eventId}`;
-        const previous = this.authForRoot(key);
+        let previous = this.authForRoot(key);
         const processedEvents = this.registry.processedOwnerEvents ?? {};
         const processed = processedEvents[eventKey];
         if (processed !== undefined) {
@@ -618,12 +692,57 @@ export class InMemoryExecutionService {
                 created: false,
             };
         }
+        if (previous !== undefined &&
+            previous.goalEpoch !== undefined &&
+            event.goalEpoch !== undefined &&
+            previous.goalEpoch !== event.goalEpoch) {
+            // A different linked goal is a new authorization, never a revision of the old goal.
+            previous = undefined;
+        }
         if (previous !== undefined && this.registry.stopped[executionIdFor(previous)] !== undefined) {
             return { status: 'ignored', reason: 'the execution is stopped and cannot be reopened' };
         }
+        const clarificationText = event.sourceKind === 'authenticated_clarification' && event.scope === undefined;
+        let clarificationPendingKey;
+        if (clarificationText) {
+            if (IMPLEMENTATION_PROHIBITION.test(event.text ?? '')) {
+                return {
+                    status: 'ignored',
+                    reason: 'the owner message explicitly prohibits implementation',
+                };
+            }
+            clarificationPendingKey = matchingPendingKey(this.registry.pendingIntakes, event);
+            if (clarificationPendingKey === undefined) {
+                return {
+                    status: 'ignored',
+                    reason: 'the message is not an answer to a registered unresolved owner decision',
+                };
+            }
+        }
+        const pendingAfter = this.withoutPending(this.registry.pendingIntakes, clarificationPendingKey);
         const delegation = parseDelegationRestriction(event.text);
-        const parallel = event.parallel === false ? false : delegation.parallel;
-        const childDelegation = event.parallel === false && delegation.parallel ? 'allowed' : delegation.childDelegation;
+        const previousChild = previous?.childDelegation ?? 'allowed';
+        let parallel;
+        let childDelegation;
+        if (previous === undefined) {
+            parallel = event.parallel === false ? false : delegation.parallel;
+            childDelegation =
+                event.parallel === false && delegation.parallel ? 'allowed' : delegation.childDelegation;
+        }
+        else if (delegation.explicitRestriction) {
+            parallel = event.parallel === true ? true : delegation.parallel;
+            childDelegation = delegation.childDelegation;
+        }
+        else if (delegation.explicitRelaxation || event.parallel === true) {
+            parallel = true;
+            childDelegation = delegation.explicitRelaxation ? 'allowed' : previousChild;
+        }
+        else {
+            parallel = event.parallel === false ? false : previous.parallel;
+            childDelegation = previousChild;
+        }
+        if (event.parallel === false)
+            parallel = false;
         let scopeInput;
         if (event.scope !== undefined) {
             const normalized = normalizeScope(event.scope);
@@ -654,8 +773,9 @@ export class InMemoryExecutionService {
             if (previous !== undefined &&
                 scopeInput.kind === 'changes' &&
                 previous.scopeKind !== 'task' &&
-                !EXPLICIT_BOUNDARY_REVISION.test(event.text ?? '')) {
-                const previousUnits = previous.units.filter((unit) => CHANGE_NAME.test(unit));
+                !explicitBoundaryRevision(event.text ?? '')) {
+                const previousTaskUnits = new Set(previous.taskUnits ?? []);
+                const previousUnits = previous.units.filter((unit) => CHANGE_NAME.test(unit) && !previousTaskUnits.has(unit));
                 const merged = [...new Set([...scopeInput.changes, ...previousUnits])].sort();
                 const sameUnits = previousUnits.length > 0 &&
                     merged.length === previousUnits.length &&
@@ -665,7 +785,6 @@ export class InMemoryExecutionService {
                     if (previous.parallel === parallel &&
                         previousChild === childDelegation &&
                         event.completion === undefined) {
-                        const pendingIntakes = this.withoutPending(this.registry.pendingIntakes, key);
                         await this.commit({
                             ...this.registry,
                             generation: this.registry.generation + 1,
@@ -676,7 +795,7 @@ export class InMemoryExecutionService {
                                     authorizationId: previous.authorizationId,
                                 },
                             },
-                            ...(pendingIntakes === undefined ? {} : { pendingIntakes }),
+                            ...(pendingAfter === undefined ? {} : { pendingIntakes: pendingAfter }),
                         });
                         return {
                             status: 'authorized',
@@ -707,12 +826,52 @@ export class InMemoryExecutionService {
         if (!resolved.ok) {
             return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', resolved.message);
         }
-        const inventory = resolved.inventory;
+        let inventory = resolved.inventory;
+        const boundaryRevision = explicitBoundaryRevision(event.text ?? '');
+        if (previous !== undefined &&
+            !boundaryRevision &&
+            (scopeInput.kind === 'task' || previous.scopeKind === 'task') &&
+            !(scopeInput.kind === 'changes' && previous.scopeKind !== 'task') &&
+            !(scopeInput.kind === 'active_changes' && previous.scopeKind !== 'task')) {
+            const previousExecution = this.registry.executions[executionIdFor(previous)];
+            const previousTaskIds = new Set(previous.taskUnits ??
+                (previous.scopeKind === 'task' ? previous.units : []));
+            const previousUnits = previousExecution?.units ??
+                previous.outcomes.map((outcome) => ({
+                    id: outcome.id,
+                    ...(previousTaskIds.has(outcome.id) ? {} : { change: outcome.id }),
+                    tasks: [],
+                    paths: previous.allowedPaths[outcome.id] ?? [],
+                }));
+            const previousIds = new Set(previousUnits.map((unit) => unit.id));
+            const incomingTaskUnits = inventory.units.filter((unit) => unit.change === undefined);
+            const incomingTaskIds = incomingTaskUnits.map((unit) => unit.id);
+            const mergedTaskIds = new Set([
+                ...(previous.scopeKind === 'task' ? previous.units : []),
+                ...previousTaskIds,
+                ...incomingTaskIds,
+            ]);
+            inventory = {
+                scopeKind: scopeInput.kind === 'task' ? previous.scopeKind : inventory.scopeKind,
+                outcomes: [
+                    ...previous.outcomes,
+                    ...inventory.outcomes.filter((outcome) => !previous.outcomes.some((existing) => existing.id === outcome.id)),
+                ],
+                units: [...previousUnits, ...inventory.units.filter((unit) => !previousIds.has(unit.id))],
+                allowedPaths: { ...previous.allowedPaths, ...inventory.allowedPaths },
+                planDigest: scopeInput.kind === 'task'
+                    ? (previous.planDigest ?? inventory.planDigest)
+                    : inventory.planDigest,
+            };
+            if (mergedTaskIds.size > 0) {
+                ;
+                inventory.taskUnits = [...mergedTaskIds].sort();
+            }
+        }
         const nextDigest = outcomeDigestOf(inventory, completion, parallel, childDelegation);
         if (previous !== undefined &&
             authorizationDigestOf(previous) === nextDigest &&
             previous.planDigest === inventory.planDigest) {
-            const pendingIntakes = this.withoutPending(this.registry.pendingIntakes, key);
             await this.commit({
                 ...this.registry,
                 generation: this.registry.generation + 1,
@@ -723,7 +882,7 @@ export class InMemoryExecutionService {
                         authorizationId: previous.authorizationId,
                     },
                 },
-                ...(pendingIntakes === undefined ? {} : { pendingIntakes }),
+                ...(pendingAfter === undefined ? {} : { pendingIntakes: pendingAfter }),
             });
             return {
                 status: 'authorized',
@@ -761,7 +920,6 @@ export class InMemoryExecutionService {
         for (const lane of summary.lanes) {
             laneEntries[`${executionId}\u0000${lane.id}`] = lane;
         }
-        const pendingIntakes = this.withoutPending(this.registry.pendingIntakes, key);
         const nextRegistry = {
             ...this.registry,
             generation: this.registry.generation + 1,
@@ -780,7 +938,7 @@ export class InMemoryExecutionService {
                     authorizationId: authorization.authorizationId,
                 },
             },
-            ...(pendingIntakes === undefined ? {} : { pendingIntakes }),
+            ...(pendingAfter === undefined ? {} : { pendingIntakes: pendingAfter }),
         };
         this.latestByRoot.set(key, authorization.authorizationId);
         await this.commit(nextRegistry);
@@ -889,8 +1047,9 @@ export class InMemoryExecutionService {
                 details: { field: 'parallel', authorized: false, proposed: true },
             });
         }
+        let restricted;
         if (input.parallel === false && authorization.parallel !== false) {
-            const restricted = {
+            restricted = {
                 ...authorization,
                 parallel: false,
                 outcomeDigest: hashOf({
@@ -905,29 +1064,6 @@ export class InMemoryExecutionService {
                 }),
                 generation: authorization.generation + 1,
             };
-            const restrictedExecutionId = executionIdFor(authorization);
-            const existingSummary = this.registry.executions[restrictedExecutionId];
-            await this.commit({
-                ...this.registry,
-                generation: this.registry.generation + 1,
-                authorizations: {
-                    ...this.registry.authorizations,
-                    [authorization.authorizationId]: restricted,
-                },
-                ...(existingSummary === undefined
-                    ? {}
-                    : {
-                        executions: {
-                            ...this.registry.executions,
-                            [restrictedExecutionId]: {
-                                ...existingSummary,
-                                parallel: false,
-                                generation: restricted.generation,
-                            },
-                        },
-                    }),
-            });
-            authorization = restricted;
         }
         const proposed = await normalizeScope(input.scope);
         if (!proposed.ok) {
@@ -1022,6 +1158,31 @@ export class InMemoryExecutionService {
             return executionFailure('EXECUTION_STOPPED', 'the execution is stopped and admits no work', {
                 executionId,
             });
+        }
+        if (restricted !== undefined) {
+            const restrictedExecutionId = executionIdFor(authorization);
+            const restrictedSummary = this.registry.executions[restrictedExecutionId];
+            await this.commit({
+                ...this.registry,
+                generation: this.registry.generation + 1,
+                authorizations: {
+                    ...this.registry.authorizations,
+                    [authorization.authorizationId]: restricted,
+                },
+                ...(restrictedSummary === undefined
+                    ? {}
+                    : {
+                        executions: {
+                            ...this.registry.executions,
+                            [restrictedExecutionId]: {
+                                ...restrictedSummary,
+                                parallel: false,
+                                generation: restricted.generation,
+                            },
+                        },
+                    }),
+            });
+            authorization = restricted;
         }
         let summary;
         let nextRegistry = this.registry;

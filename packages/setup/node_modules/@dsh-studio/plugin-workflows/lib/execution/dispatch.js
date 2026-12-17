@@ -435,19 +435,31 @@ export function applyRuntimeObservation(attempts, observation, context) {
     if (matched.childId !== undefined && matched.childId !== observation.childId) {
         return reject('wrong_child', assignmentId);
     }
+    if (observation.assignmentId !== undefined && observation.assignmentId !== matched.assignmentId) {
+        return reject('wrong_assignment', assignmentId);
+    }
     const observedRoot = observation.cwd ?? observation.root;
     const expectedRoot = matched.root ?? context.root;
-    if (observedRoot === undefined || observedRoot === '') {
-        return reject('missing_root', assignmentId);
-    }
-    if (expectedRoot === undefined || !sameRoot(observedRoot, expectedRoot)) {
-        return reject('wrong_root', assignmentId);
-    }
     if (observation.exited === true) {
         if (matched.runId !== undefined &&
             observation.runId !== undefined &&
             matched.runId !== observation.runId) {
             return reject('stale_run', assignmentId);
+        }
+        if (matched.runId !== undefined &&
+            (observation.runId === undefined || observation.runId === '')) {
+            return reject('missing_run', assignmentId);
+        }
+        if (observedRoot !== undefined &&
+            observedRoot !== '' &&
+            expectedRoot !== undefined &&
+            !sameRoot(observedRoot, expectedRoot)) {
+            return reject('wrong_root', assignmentId);
+        }
+        if (matched.parentSessionId !== undefined &&
+            observation.parentSessionId !== undefined &&
+            observation.parentSessionId !== matched.parentSessionId) {
+            return reject('wrong_parent', assignmentId);
         }
         const updated = {
             ...matched,
@@ -464,6 +476,12 @@ export function applyRuntimeObservation(attempts, observation, context) {
             updated,
         };
     }
+    if (observedRoot === undefined || observedRoot === '') {
+        return reject('missing_root', assignmentId);
+    }
+    if (expectedRoot === undefined || !sameRoot(observedRoot, expectedRoot)) {
+        return reject('wrong_root', assignmentId);
+    }
     if (observation.parentSessionId === undefined) {
         return reject('missing_parent', assignmentId);
     }
@@ -478,6 +496,22 @@ export function applyRuntimeObservation(attempts, observation, context) {
     }
     if (matched.kind === 'continuation' && matched.runId === undefined) {
         return reject('missing_expected_run', assignmentId);
+    }
+    if (matched.kind === 'continuation') {
+        if (observation.assignmentId !== matched.assignmentId) {
+            return reject('missing_assignment_receipt', assignmentId);
+        }
+        const expectedDelivery = matched.deliveryId ?? matched.messageId;
+        const observedDelivery = observation.deliveryId ?? observation.messageId;
+        if (expectedDelivery === undefined || observedDelivery !== expectedDelivery) {
+            return reject('missing_delivery_receipt', assignmentId);
+        }
+    }
+    if (matched.kind === 'cold_resume') {
+        const existingRunId = matched.metadata?.existingRunId;
+        if (existingRunId !== undefined && observation.runId === existingRunId) {
+            return reject('stale_run', assignmentId);
+        }
     }
     if (matched.attemptState === 'confirmed') {
         if (matched.childId === observation.childId && matched.runId === observation.runId) {

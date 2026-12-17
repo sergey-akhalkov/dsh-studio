@@ -40,6 +40,8 @@ export interface AssessmentSplitOutcome {
 }
 export interface AssessmentMetricInput {
     readonly assessmentId: string;
+    readonly executionId?: string;
+    readonly workspace?: string;
     readonly triggers: readonly AssessmentTriggerSample[];
     readonly validatedAt: number;
     readonly route: string;
@@ -159,6 +161,7 @@ export declare function avoidableSlotSeconds(durationMs: number, unusedCompatibl
 export declare function measureDrift(samples: readonly DriftSample[]): DriftMeasurement;
 /** Accumulates delivery measurements without double-charging repeated ids. */
 export declare class ExecutionMetrics {
+    private readonly usageByExecution;
     private readonly durationSamples;
     private readonly seenAssessments;
     private readonly seenTriggerIds;
@@ -191,6 +194,21 @@ export declare class ExecutionMetrics {
     recordIdleInterval(input: IdleCapacityInput): number;
     recordAssessment(input: AssessmentMetricInput): boolean;
     recordDrift(runId: string, samples: readonly DriftSample[]): DriftMeasurement;
+    usageFor(executionId: string): {
+        readonly timer: {
+            readonly runs: number;
+            readonly inputTokens: number;
+            readonly outputTokens: number;
+            readonly unknown: boolean;
+        };
+        readonly events: {
+            readonly runs: number;
+            readonly inputTokens: number;
+            readonly outputTokens: number;
+            readonly unknown: boolean;
+        };
+        readonly unknown: boolean;
+    } | undefined;
     recordOverhead(kind: string, amount: number): void;
     recordDelivery(intakeAt: number, completedAt: number): void;
     snapshot(): MetricsSnapshot;
