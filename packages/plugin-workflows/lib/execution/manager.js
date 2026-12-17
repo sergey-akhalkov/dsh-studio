@@ -10,11 +10,12 @@ import { buildCheckpointCoverage, issueCapacityDeferral, resolveManagedStandalon
 import { observeSubagentRuntime, SubagentAssignmentError, subagentRuntimeObservable, submitAssignment, } from '../subagent-adapter.js';
 import { assessBottlenecks } from './bottlenecks.js';
 import { EMPTY_EXECUTION_REGISTRY, } from './contracts.js';
+import { reconcileDependentInputs } from './dependencies.js';
 import { freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, } from './integration.js';
 import { captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, } from './planning.js';
 import { projectChangePortfolio, projectExecutionStatus, unavailableExecutionProjection, } from './projection.js';
 import { executionCoordinationPaths } from './registry.js';
-import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, verifyCapacityWait, } from './scheduler.js';
+import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
 import { createInMemoryExecutionService, executionFailure, } from './scope.js';
 import { admitChangeLeadSubordinate } from './stop.js';
 import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js';
@@ -267,6 +268,125 @@ function mergePreservingStops(previous, proposed) {
 }
 function sleep(milliseconds) {
     return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
+}
+function inputReconciliationObligationIds(predecessor, revision) {
+    return [`reconcile:${predecessor}@${revision}`, `reverify:${predecessor}@${revision}`];
+}
+function isInputReconciliationObligation(id) {
+    return id.startsWith('reconcile:') || id.startsWith('reverify:');
+}
+function parentInputRevisionFor(kind, delivery) {
+    if (kind === 'completion')
+        return delivery.archivedRevision ?? delivery.mergedRevision;
+    return delivery.implementationRevision ?? delivery.archivedRevision ?? delivery.mergedRevision;
+}
+function withInputReconciliationObligations(assignment, predecessor, revision, now) {
+    const added = inputReconciliationObligationIds(predecessor, revision);
+    const obligations = [...new Set([...assignment.obligations, ...added])];
+    const outstanding = [...new Set([...assignment.delivery.outstanding, ...added])];
+    const delivery = {
+        ...assignment.delivery,
+        milestone: assignment.delivery.milestone === 'prepared_for_verification' ||
+            assignment.delivery.milestone === 'ready_for_merge'
+            ? 'implementing'
+            : assignment.delivery.milestone,
+        outstanding,
+    };
+    delete delivery.verificationBatchId;
+    delete delivery.verificationRevision;
+    delete delivery.verificationInputDigest;
+    return {
+        ...assignment,
+        obligations,
+        delivery: delivery,
+        updatedAt: now,
+    };
+}
+function applyParentInputReconciliation(input) {
+    const leads = { ...(input.state.changeLeads ?? {}) };
+    const dependencies = Object.values(input.state.changeDependencies ?? {}).filter((dependency) => dependency.predecessor === input.parentChange);
+    if (dependencies.length === 0)
+        return { changeLeads: leads, changed: false };
+    const affectedConsumers = new Map();
+    const addAffected = (consumer, predecessor, newRevision) => {
+        const entries = affectedConsumers.get(consumer) ?? [];
+        if (!entries.some((entry) => entry.predecessor === predecessor && entry.newRevision === newRevision)) {
+            entries.push({ predecessor, newRevision });
+        }
+        affectedConsumers.set(consumer, entries);
+    };
+    const observations = [];
+    if (input.updated.implementationRevision !== undefined &&
+        input.previous.implementationRevision !== input.updated.implementationRevision) {
+        observations.push({
+            kinds: ['contract', 'implementation'],
+            update: {
+                change: input.parentChange,
+                previousRevision: input.previous.implementationRevision ?? '',
+                newRevision: input.updated.implementationRevision,
+            },
+        });
+    }
+    if (input.updated.archivedRevision !== undefined &&
+        input.previous.archivedRevision !== input.updated.archivedRevision) {
+        observations.push({
+            kinds: ['completion'],
+            update: {
+                change: input.parentChange,
+                previousRevision: input.previous.archivedRevision ?? '',
+                newRevision: input.updated.archivedRevision,
+            },
+        });
+    }
+    for (const observation of observations) {
+        const tracked = dependencies
+            .filter((dependency) => observation.kinds.includes(dependency.kind) && leads[dependency.change] !== undefined)
+            .map((dependency) => ({
+            consumer: dependency.change,
+            predecessor: dependency.predecessor,
+            kind: dependency.kind,
+            ...(dependency.requiredRevision === undefined
+                ? {}
+                : { pinnedRevision: dependency.requiredRevision }),
+        }));
+        if (tracked.length === 0)
+            continue;
+        const result = reconcileDependentInputs({ tracked, updates: [observation.update] });
+        for (const affected of result.affected) {
+            addAffected(affected.consumer, affected.predecessor, affected.newRevision);
+        }
+    }
+    for (const dependency of dependencies) {
+        const parentRevision = parentInputRevisionFor(dependency.kind, input.updated);
+        if (parentRevision === undefined || dependency.requiredRevision === undefined)
+            continue;
+        if (dependency.requiredRevision === parentRevision)
+            continue;
+        const consumer = leads[dependency.change];
+        if (consumer === undefined)
+            continue;
+        const obligations = inputReconciliationObligationIds(dependency.predecessor, parentRevision);
+        const completed = new Set(consumer.completedOperations);
+        if (obligations.every((id) => completed.has(id)))
+            continue;
+        addAffected(dependency.change, dependency.predecessor, parentRevision);
+    }
+    let changed = false;
+    for (const [consumerChange, entries] of affectedConsumers) {
+        let current = leads[consumerChange];
+        if (current === undefined || current.state === 'delivered' || current.state === 'replaced') {
+            continue;
+        }
+        for (const entry of entries) {
+            const next = withInputReconciliationObligations(current, entry.predecessor, entry.newRevision, input.now);
+            if (JSON.stringify(next) !== JSON.stringify(current)) {
+                current = next;
+                leads[consumerChange] = next;
+                changed = true;
+            }
+        }
+    }
+    return { changeLeads: leads, changed };
 }
 const localQueues = new Map();
 function serialize(key, action) {
@@ -1488,7 +1608,53 @@ export class ContinuousExecutionManager {
     }
     /** Drive one reconciliation pass for a workspace (event or timer path). */
     async reconcileNow(workspace) {
+        await this.reconcileChangeLeadInputs(workspace);
         await this.requestReconcile(workspace);
+    }
+    /** Persist reconciliation obligations for consumers pinned to a moved parent input. */
+    async reconcileChangeLeadInputs(workspace) {
+        if (this.disposed)
+            return;
+        try {
+            await this.mutateLocked(workspace, async (base) => {
+                const state = base;
+                const leads = { ...(state.changeLeads ?? {}) };
+                let changed = false;
+                const now = this.now();
+                for (const dependency of Object.values(state.changeDependencies ?? {})) {
+                    const consumer = leads[dependency.change];
+                    const parent = leads[dependency.predecessor];
+                    if (consumer === undefined ||
+                        parent === undefined ||
+                        consumer.state === 'delivered' ||
+                        consumer.state === 'replaced') {
+                        continue;
+                    }
+                    const parentRevision = parentInputRevisionFor(dependency.kind, parent.delivery);
+                    if (parentRevision === undefined || dependency.requiredRevision === undefined)
+                        continue;
+                    if (dependency.requiredRevision === parentRevision)
+                        continue;
+                    const obligations = inputReconciliationObligationIds(dependency.predecessor, parentRevision);
+                    const completed = new Set(consumer.completedOperations);
+                    if (obligations.every((id) => completed.has(id)))
+                        continue;
+                    const next = withInputReconciliationObligations(consumer, dependency.predecessor, parentRevision, now);
+                    if (JSON.stringify(next) !== JSON.stringify(consumer)) {
+                        leads[dependency.change] = next;
+                        changed = true;
+                    }
+                }
+                return {
+                    state: changed ? { ...base, changeLeads: leads } : base,
+                    changed,
+                    result: undefined,
+                };
+            });
+        }
+        catch {
+            // Unavailable or unverifiable state never breaks reconciliation.
+        }
     }
     /** Record a recovery milestone for restored active executions of a session. */
     async recordRecovery(workspace, sessionId) {
@@ -3338,19 +3504,6 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                if (existing.leadSessionId !== undefined &&
-                    !(input.confirmedInactiveSessions ?? []).includes(existing.leadSessionId)) {
-                    return {
-                        state: base,
-                        changed: false,
-                        result: {
-                            ok: false,
-                            code: 'SESSION_STILL_ACTIVE',
-                            reason: `prior lead session "${existing.leadSessionId}" is not confirmed inactive`,
-                            existingAssignment: existing,
-                        },
-                    };
-                }
                 if (existing.leadSessionId === input.leadSessionId) {
                     return {
                         state: base,
@@ -3363,44 +3516,43 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                for (const other of Object.values(state.changeLeads ?? {})) {
-                    if (other.change === input.change)
-                        continue;
-                    if (other.leadSessionId === input.leadSessionId &&
-                        (other.state === 'active' || other.state === 'parked')) {
-                        return {
-                            state: base,
-                            changed: false,
-                            result: {
-                                ok: false,
-                                code: 'ASSIGNMENT_CONFLICT',
-                                reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
-                                existingAssignment: other,
-                            },
-                        };
-                    }
-                }
                 const now = input.now ?? this.now();
-                const updated = {
-                    ...existing,
-                    generation: existing.generation + 1,
-                    leadSessionId: input.leadSessionId,
-                    state: 'active',
-                    writing: input.writing ?? existing.writing,
-                    updatedAt: now,
+                const environment = {
+                    ...(this.runtimeEnvironment(workspace, state) ?? {}),
+                    repositoryWritingLimit: this.options.config.maxWriteLanes,
                 };
-                const copy = { ...updated };
-                delete copy.sessionReleasedAt;
-                const nextAssignment = copy;
+                const replaced = replaceChangeLeadOwner({
+                    state,
+                    change: input.change,
+                    leadSessionId: input.leadSessionId,
+                    confirmedInactiveSessions: input.confirmedInactiveSessions ?? [],
+                    ...(input.confirmedInactiveAssignmentIds === undefined
+                        ? {}
+                        : { confirmedInactiveAssignmentIds: input.confirmedInactiveAssignmentIds }),
+                    writing: input.writing ?? false,
+                    environment,
+                    now,
+                });
+                if (!replaced.ok) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: replaced.code,
+                            reason: replaced.reason,
+                            ...(replaced.existingAssignment === undefined
+                                ? {}
+                                : { existingAssignment: replaced.existingAssignment }),
+                        },
+                    };
+                }
                 return {
-                    state: {
-                        ...base,
-                        changeLeads: { ...(state.changeLeads ?? {}), [input.change]: nextAssignment },
-                    },
+                    state: replaced.state,
                     changed: true,
                     result: {
                         ok: true,
-                        assignment: nextAssignment,
+                        assignment: replaced.assignment,
                         previousGeneration: existing.generation,
                     },
                 };
@@ -3459,15 +3611,20 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                if (existing.leadSessionId !== undefined &&
-                    !input.confirmedInactiveSessions.includes(existing.leadSessionId)) {
+                const confirmedInactive = existing.leadSessionId !== undefined
+                    ? input.confirmedInactiveSessions.includes(existing.leadSessionId)
+                    : input.confirmedInactiveSessions.includes(existing.assignmentId) ||
+                        (input.confirmedInactiveAssignmentIds ?? []).includes(existing.assignmentId);
+                if (!confirmedInactive) {
                     return {
                         state: base,
                         changed: false,
                         result: {
                             ok: false,
                             code: 'SESSION_STILL_ACTIVE',
-                            reason: `lead session "${existing.leadSessionId}" is not confirmed inactive`,
+                            reason: existing.leadSessionId !== undefined
+                                ? `lead session "${existing.leadSessionId}" is not confirmed inactive`
+                                : `assignment "${existing.assignmentId}" has no runtime-confirmed inactive owner`,
                         },
                     };
                 }
@@ -3475,12 +3632,14 @@ export class ContinuousExecutionManager {
                 const updated = {
                     ...existing,
                     state: 'parked',
+                    writing: false,
                     sessionReleasedAt: now,
                     updatedAt: now,
                     obligations: [...new Set([...existing.obligations, ...input.preservedObligations])],
                 };
                 const copy = { ...updated };
                 delete copy.leadSessionId;
+                delete copy.writingCallId;
                 const nextAssignment = copy;
                 return {
                     state: {
@@ -3559,6 +3718,28 @@ export class ContinuousExecutionManager {
                     };
                 }
                 const now = input.now ?? this.now();
+                const existingPending = [
+                    ...new Set([...existing.obligations, ...existing.delivery.outstanding]),
+                ].filter(isInputReconciliationObligation);
+                const nextCompleted = new Set(input.completedOperations ?? existing.completedOperations);
+                const remainingPending = existingPending.filter((id) => !nextCompleted.has(id));
+                if (remainingPending.length > 0 &&
+                    (input.verificationBatchId !== undefined ||
+                        input.verificationRevision !== undefined ||
+                        input.verificationInputDigest !== undefined ||
+                        input.archivedRevision !== undefined ||
+                        input.milestone === 'prepared_for_verification' ||
+                        input.milestone === 'ready_for_merge')) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'RECONCILIATION_REQUIRED',
+                            reason: `pending input reconciliation obligations (${remainingPending.join(', ')}) must be completed before verification or completion confirmation`,
+                        },
+                    };
+                }
                 const delivery = {
                     ...existing.delivery,
                     ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
@@ -3580,24 +3761,46 @@ export class ContinuousExecutionManager {
                     ...(input.verificationInputDigest === undefined
                         ? {}
                         : { verificationInputDigest: input.verificationInputDigest }),
-                    ...(input.outstanding === undefined ? {} : { outstanding: [...input.outstanding] }),
+                    ...(input.outstanding === undefined
+                        ? remainingPending.length > 0
+                            ? {
+                                outstanding: [
+                                    ...new Set([...existing.delivery.outstanding, ...remainingPending]),
+                                ],
+                            }
+                            : {}
+                        : { outstanding: [...new Set([...input.outstanding, ...remainingPending])] }),
                 };
+                const nextObligations = input.obligations === undefined
+                    ? remainingPending.length > 0
+                        ? [...new Set([...existing.obligations, ...remainingPending])]
+                        : existing.obligations
+                    : [...new Set([...input.obligations, ...remainingPending])];
                 const updated = {
                     ...existing,
                     ...(input.phase === undefined ? {} : { phase: input.phase }),
-                    ...(input.obligations === undefined
-                        ? {}
-                        : { obligations: [...new Set(input.obligations)] }),
+                    ...(nextObligations === existing.obligations ? {} : { obligations: nextObligations }),
                     ...(input.completedOperations === undefined
                         ? {}
                         : { completedOperations: [...new Set(input.completedOperations)] }),
                     delivery,
                     updatedAt: now,
                 };
+                const parentState = {
+                    ...base,
+                    changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+                };
+                const reconciled = applyParentInputReconciliation({
+                    state: parentState,
+                    parentChange: input.change,
+                    previous: existing.delivery,
+                    updated: delivery,
+                    now,
+                });
                 return {
                     state: {
-                        ...base,
-                        changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+                        ...parentState,
+                        ...(reconciled.changed ? { changeLeads: reconciled.changeLeads } : {}),
                     },
                     changed: true,
                     result: { ok: true, assignment: updated },
@@ -3703,7 +3906,9 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                const capacity = computeSchedulingCapacity(state, {});
+                const capacity = computeSchedulingCapacity(state, {
+                    repositoryWritingLimit: this.options.config.maxWriteLanes,
+                });
                 const repository = capacity.repositories[existing.repositoryId];
                 if (repository !== undefined && repository.available <= 0) {
                     return {

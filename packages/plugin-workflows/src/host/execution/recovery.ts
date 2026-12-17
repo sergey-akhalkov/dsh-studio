@@ -2958,10 +2958,12 @@ export function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRec
             generation: assignment.generation + 1,
             leadSessionId: input.replacementLeadSessionId,
             state: 'active',
+            writing: false,
             updatedAt: input.now,
           }
           const copy: Record<string, unknown> = { ...updated }
           delete copy.sessionReleasedAt
+          delete copy.writingCallId
           next = copy as unknown as ChangeLeadAssignment
           changed = true
           status = 'replaced'
@@ -2979,11 +2981,13 @@ export function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRec
           const updated: ChangeLeadAssignment = {
             ...next,
             state: 'parked',
+            writing: false,
             sessionReleasedAt: input.now,
             updatedAt: input.now,
           }
           const copy: Record<string, unknown> = { ...updated }
           delete copy.leadSessionId
+          delete copy.writingCallId
           next = copy as unknown as ChangeLeadAssignment
           changed = true
         }

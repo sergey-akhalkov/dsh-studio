@@ -9,9 +9,11 @@ import { goalCompletionRefusal } from '../../src/host/engine-gates.ts'
 import {
   authorizeChangeLeadOperation,
   EMPTY_EXECUTION_REGISTRY,
+  type ExecutionRegistryState,
 } from '../../src/host/execution/contracts.ts'
 import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
+import { executionCoordinationPaths } from '../../src/host/execution/registry.ts'
 import type { ScopeResolver } from '../../src/host/execution/scope.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { verifyCapacityWait } from '../../src/host/parity.ts'
@@ -2194,5 +2196,174 @@ describe('Change Lead ownership lifecycle', () => {
     // Empty registries remain valid and do not acquire Change Lead fields.
     expect(EMPTY_EXECUTION_REGISTRY.changeLeads).toBeUndefined()
     expect(container).toContain('dsh-execution-manager-')
+  })
+
+  it('persists reconciliation and fresh verification obligations when a parent revision moves while preserving independent evidence', async () => {
+    const { repo, base } = await leadRepository()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 20_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'reconcile-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta', 'gamma'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    for (const change of ['alpha', 'beta', 'gamma']) {
+      const assigned = await manager.assignChangeLead(repo, {
+        rootSessionId: 'session-owner',
+        rootExecutionId: intake.executionId,
+        change,
+        baseRevision: base,
+        leadSessionId: `lead-${change}`,
+      })
+      expect(assigned.ok).toBe(true)
+    }
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v1',
+        now: 21_000,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        baseRevision: base,
+        implementationRevision: 'impl-consumer',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-1',
+        verificationRevision: 'impl-v1',
+        verificationInputDigest: 'digest-1',
+        now: 22_000,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        baseRevision: base,
+        implementationRevision: 'impl-gamma',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-2',
+        verificationRevision: 'impl-gamma',
+        verificationInputDigest: 'digest-2',
+        now: 22_100,
+      }),
+    ).toMatchObject({ ok: true })
+
+    const file = join((await executionCoordinationPaths(repo)).directory, 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      readonly version: 1
+      readonly state: ExecutionRegistryState
+      readonly signature: string
+    }
+    const withDependency: ExecutionRegistryState = {
+      ...envelope.state,
+      changeDependencies: {
+        'beta->alpha': {
+          id: 'beta->alpha',
+          change: 'beta',
+          predecessor: 'alpha',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-v1',
+        },
+      },
+    }
+    await writeFile(
+      file,
+      `${JSON.stringify({
+        version: 1,
+        state: withDependency,
+        signature: AUTH.sign(STATE_DOMAIN, withDependency),
+      })}\n`,
+      'utf8',
+    )
+
+    const moved = await manager.updateChangeLeadDelivery(repo, {
+      change: 'alpha',
+      generation: 1,
+      leadSessionId: 'lead-alpha',
+      implementationRevision: 'impl-v2',
+      now: 23_000,
+    })
+    expect(moved).toMatchObject({ ok: true })
+    const beta = await manager.getChangeLead(repo, 'beta')
+    const gamma = await manager.getChangeLead(repo, 'gamma')
+    expect(beta?.obligations).toEqual(
+      expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    )
+    expect(beta?.delivery.outstanding).toEqual(
+      expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    )
+    expect(beta?.delivery).toMatchObject({ milestone: 'implementing' })
+    expect(beta?.delivery.verificationBatchId).toBeUndefined()
+    expect(beta?.delivery.verificationRevision).toBeUndefined()
+    expect(beta?.delivery.verificationInputDigest).toBeUndefined()
+    expect(gamma).toMatchObject({
+      obligations: [],
+      delivery: {
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-2',
+        verificationRevision: 'impl-gamma',
+        verificationInputDigest: 'digest-2',
+      },
+    })
+
+    const stale = await manager.updateChangeLeadDelivery(repo, {
+      change: 'beta',
+      generation: 1,
+      leadSessionId: 'lead-beta',
+      milestone: 'prepared_for_verification',
+      verificationBatchId: 'batch-3',
+      verificationRevision: 'impl-v2',
+      verificationInputDigest: 'digest-3',
+      now: 23_500,
+    })
+    expect(stale).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
+    expect(
+      (await manager.getChangeLead(repo, 'beta'))?.delivery.verificationBatchId,
+    ).toBeUndefined()
+
+    const refreshed = await manager.updateChangeLeadDelivery(repo, {
+      change: 'beta',
+      generation: 1,
+      leadSessionId: 'lead-beta',
+      milestone: 'prepared_for_verification',
+      verificationBatchId: 'batch-3',
+      verificationRevision: 'impl-v2',
+      verificationInputDigest: 'digest-3',
+      obligations: [],
+      outstanding: [],
+      completedOperations: ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
+      now: 24_000,
+    })
+    expect(refreshed).toMatchObject({ ok: true })
+    const confirmed = await manager.getChangeLead(repo, 'beta')
+    expect(confirmed).toMatchObject({
+      obligations: [],
+      delivery: {
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-3',
+        verificationRevision: 'impl-v2',
+        verificationInputDigest: 'digest-3',
+        outstanding: [],
+      },
+    })
   })
 })

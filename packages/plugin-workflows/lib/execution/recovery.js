@@ -2169,10 +2169,12 @@ export function recoverChangeLead(input) {
                         generation: assignment.generation + 1,
                         leadSessionId: input.replacementLeadSessionId,
                         state: 'active',
+                        writing: false,
                         updatedAt: input.now,
                     };
                     const copy = { ...updated };
                     delete copy.sessionReleasedAt;
+                    delete copy.writingCallId;
                     next = copy;
                     changed = true;
                     status = 'replaced';
@@ -2191,11 +2193,13 @@ export function recoverChangeLead(input) {
                     const updated = {
                         ...next,
                         state: 'parked',
+                        writing: false,
                         sessionReleasedAt: input.now,
                         updatedAt: input.now,
                     };
                     const copy = { ...updated };
                     delete copy.leadSessionId;
+                    delete copy.writingCallId;
                     next = copy;
                     changed = true;
                 }

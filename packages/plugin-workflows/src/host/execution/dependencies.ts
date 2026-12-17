@@ -688,42 +688,106 @@ export function reconcileDependentInputs(input: {
   readonly tracked: readonly TrackedChangeInput[]
   readonly updates: readonly ParentRevisionObservation[]
 }): ReconcileConsumersResult {
-  const busy = new Map<string, ParentRevisionObservation>()
+  const updatesByChange = new Map<string, ParentRevisionObservation[]>()
   for (const update of input.updates) {
     if (update.previousRevision === update.newRevision) continue
-    busy.set(update.change, update)
+    const list = updatesByChange.get(update.change) ?? []
+    list.push(update)
+    updatesByChange.set(update.change, list)
+  }
+  const follow = (
+    updates: readonly ParentRevisionObservation[],
+    start: string,
+  ): ParentRevisionObservation[] | undefined => {
+    const byPrevious = new Map<string, ParentRevisionObservation[]>()
+    for (const update of updates) {
+      const list = byPrevious.get(update.previousRevision) ?? []
+      list.push(update)
+      byPrevious.set(update.previousRevision, list)
+    }
+    if (!byPrevious.has(start)) return undefined
+    const visited = new Set<string>([start])
+    const used = new Set<ParentRevisionObservation>()
+    const pending = [start]
+    while (pending.length > 0) {
+      const current = pending.pop()
+      if (current === undefined) continue
+      for (const update of byPrevious.get(current) ?? []) {
+        if (used.has(update)) continue
+        used.add(update)
+        if (!visited.has(update.newRevision)) {
+          visited.add(update.newRevision)
+          pending.push(update.newRevision)
+        }
+      }
+    }
+    return used.size > 0 ? updates.filter((update) => used.has(update)) : undefined
+  }
+  const affectedPathsOf = (
+    updates: readonly ParentRevisionObservation[],
+    inputPaths: readonly string[] | undefined,
+    filter: boolean,
+  ): { readonly paths: string[]; readonly known: boolean } => {
+    const known = updates.every((update) => update.changedPaths !== undefined)
+    const changed = updates.flatMap((update) => update.changedPaths ?? [])
+    if (filter && known && inputPaths !== undefined) {
+      return {
+        known,
+        paths: changed
+          .filter((path) => inputPaths.some((inputPath) => pathsOverlap(path, inputPath)))
+          .sort(),
+      }
+    }
+    return { known, paths: [...new Set(changed)].sort() }
   }
   const affected: AffectedConsumer[] = []
   const unaffected: string[] = []
   const alreadyReconciled: string[] = []
   for (const tracked of input.tracked) {
-    const update = busy.get(tracked.predecessor)
-    if (update === undefined) {
+    const updates = updatesByChange.get(tracked.predecessor)
+    if (updates === undefined || updates.length === 0) {
       unaffected.push(tracked.consumer)
       continue
     }
-    if (tracked.pinnedRevision === update.newRevision) {
+    const tips = updates.filter(
+      (update) =>
+        !updates.some(
+          (other) =>
+            other.previousRevision === update.newRevision &&
+            other.newRevision !== update.newRevision,
+        ),
+    )
+    const currentRevision = (tips.at(-1) ?? updates.at(-1))?.newRevision
+    if (currentRevision === undefined) {
+      unaffected.push(tracked.consumer)
+      continue
+    }
+    if (tracked.pinnedRevision === currentRevision) {
       alreadyReconciled.push(tracked.consumer)
       continue
     }
-    if (
-      tracked.pinnedRevision !== undefined &&
-      tracked.pinnedRevision !== update.previousRevision
-    ) {
-      unaffected.push(tracked.consumer)
+    const chain =
+      tracked.pinnedRevision === undefined ? updates : follow(updates, tracked.pinnedRevision)
+    const complete =
+      chain !== undefined &&
+      (tracked.pinnedRevision === undefined ||
+        chain.some((update) => update.newRevision === currentRevision))
+    if (!complete) {
+      const observed = affectedPathsOf(updates, tracked.inputPaths, false)
+      affected.push({
+        consumer: tracked.consumer,
+        predecessor: tracked.predecessor,
+        kind: tracked.kind,
+        previousRevision: tracked.pinnedRevision ?? updates[0]?.previousRevision ?? '',
+        newRevision: currentRevision,
+        affectedPaths: observed.paths,
+        requiresReconciliation: true,
+        requiresFreshVerification: true,
+      })
       continue
     }
-    const affectedPaths =
-      tracked.inputPaths === undefined || update.changedPaths === undefined
-        ? [...(update.changedPaths ?? [])]
-        : update.changedPaths.filter((path) =>
-            tracked.inputPaths?.some((inputPath) => pathsOverlap(path, inputPath)),
-          )
-    if (
-      tracked.inputPaths !== undefined &&
-      update.changedPaths !== undefined &&
-      affectedPaths.length === 0
-    ) {
+    const aggregated = affectedPathsOf(chain, tracked.inputPaths, true)
+    if (aggregated.known && tracked.inputPaths !== undefined && aggregated.paths.length === 0) {
       unaffected.push(tracked.consumer)
       continue
     }
@@ -731,9 +795,9 @@ export function reconcileDependentInputs(input: {
       consumer: tracked.consumer,
       predecessor: tracked.predecessor,
       kind: tracked.kind,
-      previousRevision: update.previousRevision,
-      newRevision: update.newRevision,
-      affectedPaths: [...affectedPaths].sort(),
+      previousRevision: tracked.pinnedRevision ?? updates[0]?.previousRevision ?? '',
+      newRevision: currentRevision,
+      affectedPaths: aggregated.paths,
       requiresReconciliation: true,
       requiresFreshVerification: true,
     })
