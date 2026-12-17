@@ -1039,6 +1039,11 @@ async function taskAssignmentStatus(input) {
                 : `the recorded review run is ${row.runId}, not ${request.runId}`, { ...baseExtra, ...(row.runId === undefined ? {} : { runId: row.runId }) });
         }
     }
+    if (row.verdict === 'PASS' &&
+        request.startingRevision !== undefined &&
+        request.runId === undefined) {
+        return result('pending', 'the assignment has no recorded workflow run id to confirm this PASS', baseExtra);
+    }
     const covered = new Set(row.covered ?? []);
     if (covered.size !== input.checked.length || !input.checked.every((id) => covered.has(id))) {
         return result('stale', 'the settled review covered another checked task set', {
