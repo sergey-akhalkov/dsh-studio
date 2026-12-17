@@ -1,0 +1,61 @@
+# @dsh-studio/plugin-goal-controller
+
+Host-only Goal Controller for DeepSeek Harness. It is the single automatic
+goal-round starter when the setup composition disables the stock
+`goal-round-driver` and runs the legacy goal-continuity supervisor in
+checkpoint-only mode (`supervise: false`).
+
+## Model
+
+Six execution states (`READY`, `RUNNING`, `RETRY_WAIT`, `WAITING_USER`,
+`PAUSED`, `COMPLETED`) are projections over the DSH Goal Service phases and the
+owning session log. The controller keeps one durable execution record per
+session (`storageDomain` domain `goal_controller`, table `executions`) and
+reconciles it against authoritative session history on startup and every
+notification.
+
+One pure ordered decision function (`decide` in `lib/index.js`) handles owner
+commands, revisions, round outcomes, technical failures, worker/checkpoint
+notifications, timers, completion proposals, blocker proposals, verification
+results, and reconciliation. Every unfinished goal outside `WAITING_USER` and
+`PAUSED` has either a live attempt or a scheduled automatic action.
+
+- `agent/pre-step` fences goal-source messages: only the controller's persisted
+  attempt (message id, goal id, revision, next round) may enter; forged or stale
+  goal messages are rejected.
+- `tools/pre-execute` denies model `update_goal complete/blocked` mutations and
+  routes them to verification or structured blocker validation.
+- Successful `work_checkpoint outcome=done` is a verification proposal, never a
+  terminal transition.
+- UI Stop (`turn/end` with `aborted.user`) and `/goal pause` persist `PAUSED`;
+  only explicit owner resume or verified dependency resolution clears the
+  corresponding control. Ordinary messages do not resume a paused goal.
+- Backoff is bounded: 5s, 15s, 1m, 5m, 15m with ±10% jitter, then repeated at the
+  cap; known reset times and external waits schedule a timer without model calls.
+- Explicit owner round limits are read from goal tool calls and remain binding.
+  Default technical ceilings are raised by `roundCeilingIncrement` through a
+  Goal Service edit that preserves the objective.
+
+## Configuration
+
+| Option                  | Default                            | Meaning                                                                   |
+| ----------------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| `enabled`               | `true`                             | Mount the controller.                                                     |
+| `retryDelaysMs`         | `[5000,15000,60000,300000,900000]` | Bounded retry schedule in milliseconds.                                   |
+| `leaseMs`               | `120000`                           | Attempt lease before reconciliation releases an unadmitted claim.         |
+| `reconcileIntervalMs`   | `30000`                            | Fallback reconciliation period for lost notifications and waiting checks. |
+| `roundCeilingIncrement` | `1000`                             | Added to a default technical DSH round ceiling.                           |
+
+The generated setup layer disables `goal-round-driver` and sets
+`dsh-studio-goal-continuity` `supervise: false`. Rollback is a version downgrade
+to the previous setup; goal history and owner data stay in the session log and
+the durable execution record remains ignorable host data.
+
+## Verification
+
+`verify` and `resolveBlocker` are injectable ports on the runtime. The default
+verifier accepts only current structured evidence covering every criterion for
+the current revision; checkpoint self-claims, stale revisions, and malformed or
+unavailable verification never complete a goal. Workflows-independent semantic
+assessment and real-Host acceptance evidence are tracked in the change's
+`feasibility.md` and `tasks.md`.

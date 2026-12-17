@@ -1,0 +1,19 @@
+# Composition fragment for @dsh-studio/plugin-goal-controller.
+#
+# `dsh-studio/scripts/generate.ts` reads every package's fragment and generates
+# both this package's own bundle patch and the aggregated setup patch. Row ids
+# are global: they must start with `dsh-studio-` and stay unique across the
+# repository, so two bundles can never mount competing entries under one id.
+rows:
+  - id: dsh-studio-goal-controller
+    config:
+      enabled: true
+      retryDelaysMs:
+        - 5000
+        - 15000
+        - 60000
+        - 300000
+        - 900000
+      leaseMs: 120000
+      reconcileIntervalMs: 30000
+      roundCeilingIncrement: 1000
