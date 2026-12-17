@@ -593,6 +593,254 @@ describe('assignment-aware review status', () => {
     expect(task.checkedTaskIds).toEqual([taskId('One')])
     expect(task.digest).toBe(taskValue)
   }, 120_000)
+
+  it('keeps an older PASS hidden while a newer applicable run is interrupted with an unfinished review', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(1) })
+    const auth = HostAuth.fromKey('test-review-status-interrupted-key')
+    const context = {
+      name: CHANGE,
+      taskId: sectionRecordId('Runtime'),
+      section: 'Runtime',
+      sectionTitle: 'Runtime',
+      taskIds: [taskId('One')],
+    }
+    const first = createRun({
+      definition: { id: 'task-review', name: 'Task review', version: 1 },
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context,
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      id: runIdFor(1),
+    })
+    await writeRun(
+      workspace,
+      {
+        ...first,
+        status: 'completed',
+        steps: first.steps.map((step) => ({ ...step, state: 'done' })),
+      },
+      auth,
+    )
+    const second = createRun({
+      definition: { id: 'task-review', name: 'Task review', version: 1 },
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context,
+      steps: ['review', 'complete-review'],
+      now: 2_000,
+      id: runIdFor(2),
+    })
+    await writeRun(workspace, second, auth)
+    const options = {
+      runGit: defaultGit,
+      definitions: shipped,
+      authenticatedRun: async (target: string, runId: string) =>
+        readAuthenticatedRun(target, runId, auth),
+    }
+    const request = {
+      change: CHANGE,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      reviewedInputsDigest: digest,
+    }
+    for (const runId of [undefined, runIdFor(1), runIdFor(2)]) {
+      expect(
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, ...(runId === undefined ? {} : { runId }) },
+          options,
+        ),
+      ).toMatchObject({ status: 'pending', runId: runIdFor(2) })
+    }
+    await writeRun(
+      workspace,
+      {
+        ...second,
+        status: 'interrupted',
+        reason: 'the host process ended while this run was unfinished',
+      },
+      auth,
+    )
+    for (const runId of [undefined, runIdFor(1), runIdFor(2)]) {
+      const status = await assignmentReviewStatus(
+        workspace,
+        { ...request, ...(runId === undefined ? {} : { runId }) },
+        options,
+      )
+      expect(status).toMatchObject({ status: 'pending', runId: runIdFor(2) })
+      expect(status.current).toBe(false)
+    }
+    await writeRun(workspace, { ...second, status: 'cancelled', reason: 'cancelled' }, auth)
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('current-pass')
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(1) }, options)).status,
+    ).toBe('current-pass')
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(2) }, options)).status,
+    ).toBe('stale')
+  }, 120_000)
+
+  it('requires an explicit runId to match the PASS publication for section and whole-spec reviews', async () => {
+    const workspace = await tempWorkspace()
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    await writeTasks(workspace, markdown)
+    gitRepo(workspace)
+    const digest = await sectionDigest(workspace, markdown)
+    const auth = HostAuth.fromKey('test-review-status-explicit-run-key')
+    const context = {
+      name: CHANGE,
+      taskId: sectionRecordId('Runtime'),
+      section: 'Runtime',
+      sectionTitle: 'Runtime',
+      taskIds: [taskId('One')],
+    }
+    for (const index of [1, 2]) {
+      const run = createRun({
+        definition: { id: 'task-review', name: 'Task review', version: 1 },
+        trigger: 'fs.change',
+        session: 'session-1',
+        workspace,
+        context,
+        steps: ['review', 'complete-review'],
+        now: index * 1_000,
+        id: runIdFor(index),
+      })
+      await writeRun(
+        workspace,
+        {
+          ...run,
+          status: 'completed',
+          steps: run.steps.map((step) => ({ ...step, state: 'done' })),
+        },
+        auth,
+      )
+    }
+    const options = {
+      runGit: defaultGit,
+      definitions: shipped,
+      authenticatedRun: async (target: string, runId: string) =>
+        readAuthenticatedRun(target, runId, auth),
+    }
+    const request = {
+      change: CHANGE,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      reviewedInputsDigest: digest,
+    }
+    await sectionRecord(workspace, digest, 'FINDINGS', [taskId('One')], { runId: runIdFor(1) })
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(2) })
+    expect((await assignmentReviewStatus(workspace, request, options)).runId).toBe(runIdFor(2))
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(1) }, options)).status,
+    ).toBe('stale')
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(2) }, options)).status,
+    ).toBe('current-pass')
+    await sectionRecord(workspace, digest, 'PASS', [taskId('One')], { runId: runIdFor(1) })
+    await sectionRecord(workspace, digest, 'FINDINGS', [taskId('One')], { runId: runIdFor(2) })
+    for (const runId of [undefined, runIdFor(1), runIdFor(2)]) {
+      expect(
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, ...(runId === undefined ? {} : { runId }) },
+          options,
+        ),
+      ).toMatchObject({ status: 'current-findings', runId: runIdFor(2) })
+    }
+    // Whole-spec shares the same explicit-run contract.
+    const whole = await tempWorkspace()
+    const wholeDigest = await currentChange(whole)
+    const wholeRun = async (index: number): Promise<void> => {
+      const run = createRun({
+        definition: { id: 'spec-review', name: 'Spec review', version: 1 },
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace: whole,
+        context: { name: CHANGE },
+        steps: ['review'],
+        now: index * 1_000,
+        id: runIdFor(index),
+      })
+      await writeRun(
+        whole,
+        {
+          ...run,
+          status: 'completed',
+          steps: run.steps.map((step) => ({ ...step, state: 'done' })),
+        },
+        auth,
+      )
+    }
+    await wholeRun(1)
+    await wholeRun(2)
+    const wholeOptions = {
+      runGit: defaultGit,
+      definitions: shipped,
+      authenticatedRun: async (target: string, runId: string) =>
+        readAuthenticatedRun(target, runId, auth),
+    }
+    const wholeFields = {
+      workspace: whole,
+      reviewedWorktree: whole,
+      reviewedRevision: wholeDigest,
+    }
+    await writeRecord(whole, wholeDigest, {
+      ...wholeFields,
+      verdict: 'FINDINGS',
+      findings: [{ severity: 'P1', class: 'missing-test', title: 'f', evidence: 'e', fix: 'x' }],
+      runId: runIdFor(1),
+    })
+    await writeRecord(whole, wholeDigest, {
+      ...wholeFields,
+      verdict: 'PASS',
+      findings: [],
+      runId: runIdFor(2),
+    })
+    const wholeRequest = {
+      change: CHANGE,
+      kind: 'whole-spec' as const,
+      reviewedInputsDigest: wholeDigest,
+    }
+    expect((await assignmentReviewStatus(whole, wholeRequest, wholeOptions)).runId).toBe(
+      runIdFor(2),
+    )
+    expect(
+      (await assignmentReviewStatus(whole, { ...wholeRequest, runId: runIdFor(1) }, wholeOptions))
+        .status,
+    ).toBe('stale')
+    expect(
+      (await assignmentReviewStatus(whole, { ...wholeRequest, runId: runIdFor(2) }, wholeOptions))
+        .status,
+    ).toBe('current-pass')
+    await writeRecord(whole, wholeDigest, {
+      ...wholeFields,
+      verdict: 'PASS',
+      findings: [],
+      runId: runIdFor(1),
+    })
+    await writeRecord(whole, wholeDigest, {
+      ...wholeFields,
+      verdict: 'FINDINGS',
+      findings: [{ severity: 'P1', class: 'missing-test', title: 'f', evidence: 'e', fix: 'x' }],
+      runId: runIdFor(2),
+    })
+    expect(
+      (await assignmentReviewStatus(whole, { ...wholeRequest, runId: runIdFor(1) }, wholeOptions))
+        .status,
+    ).toBe('current-findings')
+  }, 120_000)
 })
 
 async function tempWorkspace(): Promise<string> {

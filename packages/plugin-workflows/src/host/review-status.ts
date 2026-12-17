@@ -1086,8 +1086,14 @@ function rowOrder(
   return [Number.isFinite(settled) ? settled : 0, 0]
 }
 
-function isActiveReviewRun(run: WorkflowRun): boolean {
-  if (run.status === 'cancelled' || run.status === 'interrupted') return false
+function isActiveReviewRun(run: WorkflowRun, definitions: readonly Definition[]): boolean {
+  if (run.status === 'cancelled') return false
+  if (run.status === 'interrupted') {
+    // An interrupted round with its review step still unfinished keeps the unit
+    // pending: it must not restore an older PASS until it settles or is cancelled.
+    const step = reviewRunStep(run, definitions)
+    return step?.state === 'open' || step?.state === 'blocked'
+  }
   return true
 }
 
@@ -1202,7 +1208,7 @@ export async function assignmentReviewStatus(
   }
   const applicableRuns: Array<{ readonly run: WorkflowRun; readonly unitKey?: string }> = []
   for (const run of runsById.values()) {
-    if (!isActiveReviewRun(run)) continue
+    if (!isActiveReviewRun(run, definitions)) continue
     if (typeof run.context.name !== 'string' || run.context.name !== request.change) continue
     const kind = assignmentKindOfRun(run, definitions)
     if (kind === undefined || kind.kind !== request.kind) continue
@@ -1318,7 +1324,7 @@ export async function assignmentReviewStatus(
       verdict: unit.verdict,
       settledAt: unit.at,
     }
-    if (request.runId !== undefined && row.runId !== undefined && row.runId !== request.runId) {
+    if (request.runId !== undefined && row.runId !== request.runId) {
       if (newestRun !== undefined && request.runId === newestRun.id) {
         // The requested run has not published its own record yet.
         return result('pending', `the review run ${request.runId} has no published record yet`, {
@@ -1326,10 +1332,14 @@ export async function assignmentReviewStatus(
           runId: request.runId,
         })
       }
-      if (!requestedRunIsApplicable) {
-        return result('stale', `no recorded review run ${request.runId} matches this assignment`, {
-          ...revisionExtra,
-        })
+      if (row.verdict === 'PASS') {
+        return result(
+          'stale',
+          row.runId === undefined
+            ? `no recorded review run ${request.runId} matches this assignment`
+            : `the recorded review run is ${row.runId}, not ${request.runId}`,
+          { ...revisionExtra, ...(row.runId === undefined ? {} : { runId: row.runId }) },
+        )
       }
     }
     if (
@@ -1617,11 +1627,14 @@ async function taskAssignmentStatus(input: TaskAssignmentInput): Promise<Assignm
   }
   const row = newestRow as ReviewSettledEntry
   if (request.runId !== undefined && row.runId !== request.runId) {
-    if (!input.requestedRunIsApplicable) {
-      return result('stale', `the recorded review run is ${row.runId}, not ${request.runId}`, {
-        ...baseExtra,
-        runId: row.runId,
-      })
+    if (row.verdict === 'PASS') {
+      return result(
+        'stale',
+        row.runId === undefined
+          ? `no recorded review run ${request.runId} matches this assignment`
+          : `the recorded review run is ${row.runId}, not ${request.runId}`,
+        { ...baseExtra, ...(row.runId === undefined ? {} : { runId: row.runId }) },
+      )
     }
   }
   const covered = new Set(row.covered ?? [])

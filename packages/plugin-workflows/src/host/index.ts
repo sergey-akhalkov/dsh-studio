@@ -9212,45 +9212,83 @@ export function apply(
           TASK_ID_PATTERN.test(taskId)
             ? taskOf(workspace, change, taskId)
             : undefined
+        const recordId = section?.recordId ?? task?.id
+        const storedStep = reviewRun.steps.find((entry) => entry.id === step.id)
+        const recordedRoundDigest =
+          storedStep?.evidence?.kind === 'record' ? storedStep.evidence.digest : undefined
+        const unitKeyOf = (resolved: SectionReview | undefined): string =>
+          reviewUnitKey({
+            change,
+            scope: spec.scope,
+            ...(spec.phase === undefined ? {} : { phase: spec.phase }),
+            ...(task === undefined ? {} : { task: { id: task.id } }),
+            ...(resolved === undefined && section === undefined
+              ? {}
+              : { section: resolved ?? section }),
+          })
         // A section run cannot write an ERROR record without its resolved
         // coverage, so resolve it before any failure can publish one.
         let sectionValue: SectionReview | undefined
+        // The resume hint is only the admission window's liveness. Any settling
+        // exit before the scheduler handoff must forget it, or the next start
+        // treats the blocked run as a live review and activates no reviewer.
+        const forgetResumedUnit = (): void => {
+          const marker = `${workspace}\u0000${reviewRun.definition.id}\u0000${unitKeyOf(sectionValue)}`
+          if (resumedReviewUnits.get(marker) === reviewRun.id) resumedReviewUnits.delete(marker)
+        }
         if (section !== undefined) {
+          let livePlan: string | undefined
           try {
-            sectionValue = resolveSectionReview(
-              await readTasksPlan(workspace, change),
-              section,
-              change,
-              false,
-            )
+            livePlan = await readTasksPlan(workspace, change)
+            sectionValue = resolveSectionReview(livePlan, section, change, false)
           } catch (error) {
             if (aborted()) return undefined
+            // An older section run whose submitted checked set is a strict subset
+            // of the live plan retires once a newer round covers the expanded set.
+            // Check that before strict coverage resolution rejects the old set.
+            if (livePlan !== undefined) {
+              const planSection = taskSections(livePlan).find((entry) => entry.key === section.key)
+              const planCovered = (planSection?.covered ?? []).map((entry) => entry.id)
+              const submitted = section.taskIds
+              if (
+                planCovered.length > submitted.length &&
+                submitted.every((id) => planCovered.includes(id))
+              ) {
+                const widened = await readSettledReviewRound({
+                  workspace,
+                  definition: reviewDefinition,
+                  step,
+                  change,
+                  ...(recordId === undefined ? {} : { recordId }),
+                  settlingRunId: reviewRun.id,
+                  ...(recordedRoundDigest === undefined
+                    ? {}
+                    : { roundDigest: recordedRoundDigest }),
+                })
+                if (
+                  widened !== undefined &&
+                  widened.covered.length > submitted.length &&
+                  submitted.every((id) => widened.covered.includes(id))
+                ) {
+                  const reason =
+                    'the section coverage expanded; the newer round covers this run’s checked tasks and carries the verdict'
+                  forgetResumedUnit()
+                  return setRunStatus(
+                    settleStep(reviewRun, step.id, 'cancelled', { at: journal.time(), reason }),
+                    'cancelled',
+                    journal.time(),
+                    reason,
+                  )
+                }
+              }
+            }
             return settleStep(reviewRun, step.id, 'failed', {
               at: journal.time(),
               reason: error instanceof Error ? error.message : String(error),
             })
           }
         }
-        const unitKey = reviewUnitKey({
-          change,
-          scope: spec.scope,
-          ...(spec.phase === undefined ? {} : { phase: spec.phase }),
-          ...(task === undefined ? {} : { task: { id: task.id } }),
-          ...(sectionValue === undefined && section === undefined
-            ? {}
-            : { section: sectionValue ?? section }),
-        })
-        const recordId = section?.recordId ?? task?.id
-        // The resume hint is only the admission window's liveness. Any settling
-        // exit before the scheduler handoff must forget it, or the next start
-        // treats the blocked run as a live review and activates no reviewer.
-        const forgetResumedUnit = (): void => {
-          const marker = `${workspace}\u0000${reviewRun.definition.id}\u0000${unitKey}`
-          if (resumedReviewUnits.get(marker) === reviewRun.id) resumedReviewUnits.delete(marker)
-        }
-        const storedStep = reviewRun.steps.find((entry) => entry.id === step.id)
-        const recordedRoundDigest =
-          storedStep?.evidence?.kind === 'record' ? storedStep.evidence.digest : undefined
+        const unitKey = unitKeyOf(sectionValue)
         // A stored verdict settles this unit before any reviewer starts. A
         // whole-scope round is due only at its live prepared digest; a task or
         // section round is historical and is matched by the record at the unit's

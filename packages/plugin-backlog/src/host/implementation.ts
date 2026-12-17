@@ -1683,6 +1683,8 @@ export async function laneReviews(input: {
             kind: 'task',
             taskId,
             assignedTaskIds: [taskId],
+            startingRevision: assignment.sha,
+            ...(typeof data?.['reviewRunId'] === 'string' ? { runId: data['reviewRunId'] } : {}),
           }
         : {
             change: input.change,
@@ -1691,6 +1693,8 @@ export async function laneReviews(input: {
             sectionKey: assigned.title,
             headingOrdinal,
             assignedTaskIds: expectedTaskIds,
+            startingRevision: assignment.sha,
+            ...(typeof data?.['reviewRunId'] === 'string' ? { runId: data['reviewRunId'] } : {}),
           },
     )
     const checked = status.checkedTaskIds ?? []
