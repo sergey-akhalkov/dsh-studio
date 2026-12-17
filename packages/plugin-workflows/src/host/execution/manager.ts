@@ -68,6 +68,7 @@ import {
   type RuntimeOccupantRole,
   type SchedulerEnvironment,
   type SchedulerEvent,
+  verifyCapacityWait,
 } from './scheduler.js'
 import {
   createInMemoryExecutionService,
@@ -3081,7 +3082,10 @@ export class ContinuousExecutionManager implements ExecutionService {
     request?: Partial<ManagedCheckpointPrepareInput>,
   ): ManagedCheckpointSnapshot {
     const live = this.liveLanes(state, summary)
-    const queued = this.queuedLanes(state, summary)
+    const schedulerEnvironment = this.runtimeEnvironment(summary.workspaceId, state) ?? {}
+    const queued = this.queuedLanes(state, summary).filter(
+      (entry) => verifyCapacityWait(entry.wait, state, schedulerEnvironment).ok,
+    )
     const obligations = this.completionObligations(
       state,
       summary,
@@ -3132,13 +3136,13 @@ export class ContinuousExecutionManager implements ExecutionService {
       .filter((entry) => entry.sessionId === summary.rootSessionId && entry.tag !== undefined)
       .sort((left, right) => left.sequence - right.sequence)
     const usedSequences = new Set<number>()
-    const occupiedCapacity = computeSchedulingCapacity(
-      state,
-      this.runtimeEnvironment(summary.workspaceId, state) ?? {},
-      {},
-    )
+    const occupiedCapacity = computeSchedulingCapacity(state, schedulerEnvironment, {})
     const occupiedRepository = occupiedCapacity.repositories[summary.repositoryId]
     const occupiedTree = occupiedCapacity.trees[summary.rootSessionId]
+    const occupiedByResource: Record<string, readonly string[]> = {
+      ...(occupiedRepository === undefined ? {} : { writing: occupiedRepository.occupyingIds }),
+      ...(occupiedTree === undefined ? {} : { runtime_child: occupiedTree.occupyingIds }),
+    }
     const occupiedReservationIds = [
       ...new Set([
         ...(occupiedRepository?.occupyingIds ?? []),
@@ -3199,6 +3203,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       remaining,
       inventory,
       occupiedReservationIds,
+      occupiedByResource,
       confirmedStarts,
       assessmentCurrent,
       assessmentDeadline: deadline,

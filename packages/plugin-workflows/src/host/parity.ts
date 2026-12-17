@@ -1670,6 +1670,8 @@ export interface ManagedCheckpointSnapshot {
   readonly inventory: readonly ManagedCheckpointObligation[]
   readonly checkpointReferencedLaneIds?: readonly string[]
   readonly occupiedReservationIds?: readonly string[]
+  /** Occupancy verified against the same resource class the wait requires. */
+  readonly occupiedByResource?: Readonly<Record<string, readonly string[]>>
   readonly confirmedStarts?: readonly ManagedConfirmedStart[]
   readonly assessmentCurrent?: boolean
   readonly assessmentDeadline?: number
@@ -2099,7 +2101,8 @@ function waitCompatible(
       released: true,
     }
   }
-  const occupied = new Set(snapshot.occupiedReservationIds)
+  const resourceOccupancy = snapshot.occupiedByResource?.[wait.requiredResource]
+  const occupied = new Set(resourceOccupancy ?? snapshot.occupiedReservationIds)
   if (!wait.occupyingReservationIds.every((id) => occupied.has(id))) {
     return {
       ok: false,

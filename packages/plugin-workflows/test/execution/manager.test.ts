@@ -9,6 +9,7 @@ import { createContinuousExecutionManager } from '../../src/host/execution/manag
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import type { ScopeResolver } from '../../src/host/execution/scope.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { verifyCapacityWait } from '../../src/host/parity.ts'
 import { capturedAssignmentIdForChild } from '../../src/host/subagent-adapter.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -786,6 +787,95 @@ describe('continuous execution manager adapter', () => {
     expect(
       (await runGit('git', ['log', '-1', '--pretty=%s'], { cwd: worktree })).stdout.trim(),
     ).toBe('feat(alpha): worker edit')
+  }, 60_000)
+
+  it('invalidates a writing wait once a live lane becomes read-only', async () => {
+    const dir = await gitWorkspace()
+    const changes = Array.from({ length: 7 }, (_, index) => `change-${String(index + 1)}`)
+    const fake = fakeRuntime()
+    fake.runtime.config.maxActiveSubagents = { get: () => 12 }
+    const manager = createContinuousExecutionManager({
+      config: { ...CONFIG, maxWriteLanes: 6 },
+      resolver: {
+        activeChanges: () => changes,
+        readChange: (_workspace, change) => ({
+          tasks: [{ id: `${change}-task`, text: `Task ${change}` }],
+          paths: [`packages/${change}/`],
+        }),
+      },
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => fake.runtime as never,
+        agent: () =>
+          ({
+            id: 'session-owner',
+            session: { id: 'session-owner', header: { origin: 'root', cwd: dir } },
+          }) as never,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-read-mode',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(fake.starts).toHaveLength(6)
+    const file = join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      state: {
+        executions: Record<
+          string,
+          {
+            lanes: Array<{ id: string; mode: string; state: string }>
+          }
+        >
+        assignments: Record<
+          string,
+          {
+            attemptState: string
+            laneId: string
+            metadata?: { mode?: string }
+          }
+        >
+        waits: Record<string, { laneId: string; requiredResource: string }>
+      }
+      signature: string
+    }
+    const execution = envelope.state.executions[intake.executionId]
+    expect(execution).toBeDefined()
+    if (execution === undefined) return
+    const waits = Object.values(envelope.state.waits)
+    expect(waits).toHaveLength(1)
+    const waitingLaneId = waits[0]?.laneId
+    expect(waitingLaneId).toBeDefined()
+    const liveAttempt = Object.values(envelope.state.assignments).find(
+      (attempt) =>
+        (attempt.attemptState === 'accepted' || attempt.attemptState === 'confirmed') &&
+        attempt.laneId !== waitingLaneId,
+    )
+    expect(liveAttempt).toBeDefined()
+    if (liveAttempt === undefined) return
+    const liveLane = execution.lanes.find((lane) => lane.id === liveAttempt.laneId)
+    expect(liveLane).toBeDefined()
+    if (liveLane === undefined) return
+    liveLane.mode = 'read'
+    if (liveAttempt.metadata !== undefined) liveAttempt.metadata.mode = 'read'
+    envelope.signature = AUTH.sign(STATE_DOMAIN, envelope.state)
+    await writeFile(file, JSON.stringify(envelope), 'utf8')
+    const context = await manager.checkpointContext(dir, 'session-owner', 10_000)
+    expect(context?.snapshot).toBeDefined()
+    if (context?.snapshot === undefined) return
+    expect(context.snapshot.queued.some((entry) => entry.laneId === waitingLaneId)).toBe(false)
+    expect(verifyCapacityWait(waits[0] as never, context.snapshot)).toMatchObject({
+      ok: false,
+      released: true,
+    })
   }, 60_000)
 
   it('serializes runtime confirmations, keeps stopped executions unconfirmed, and scopes usage per execution', async () => {
