@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { publicationWindowBounds } from '../src/host/publication-window.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
+import { writePublication } from '../src/host/state.ts'
 import {
   executeTokenomicsWindow,
   readTokenomicsWindowRecords,
@@ -463,6 +464,95 @@ describe('durable window claim, freeze, complete, and replay', () => {
       context(root, { now: T + DAY + 32 * 60_000 }),
     )
     expect(quiet.ok && quiet.record?.report).toBe('quiet-report')
+  })
+
+  it('matches a rejection by its unique occurrence without requiring the logical run id to equal the Host session id', async () => {
+    const root = await tempCheckout()
+    await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+      context(root, { now: T + 60_000, callerSessionId: 'session-1' }),
+    )
+    const intent = frozenTokenomicsIntent({ runId: 'run-1' })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent },
+      context(root, { now: T + 60_100, callerSessionId: 'session-1' }),
+    )
+    const rejected = await recordTokenomicsRejection({
+      checkoutPath: root,
+      occurrence: intent.occurrence,
+      runId: 'session-1',
+      reason: 'sanitizer rejected the frozen draft: machine path',
+    })
+    expect(rejected.ok).toBe(true)
+    if (!rejected.ok) return
+    expect(rejected.record).toMatchObject({ state: 'withheld', outcome: 'withheld' })
+  })
+
+  it('never withholds a pending window whose publication is confirmed or may already have been sent', async () => {
+    const root = await tempCheckout()
+    await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+      context(root, { now: T + 60_000 }),
+    )
+    const intent = frozenTokenomicsIntent({ runId: 'run-1' })
+    await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent },
+      context(root, { now: T + 60_100 }),
+    )
+    const startedAt = new Date(T + 60_200).toISOString()
+    const variants = [
+      {
+        findings: {
+          [intent.fingerprint]: {
+            issue: 1,
+            lastOccurrence: intent.occurrence,
+            occurrences: [intent.occurrence],
+            updatedAt: startedAt,
+          },
+        },
+        runs: {},
+      },
+      {
+        findings: {},
+        runs: {},
+        pending: {
+          [intent.fingerprint]: {
+            runId: 'run-1',
+            occurrence: intent.occurrence,
+            startedAt,
+            title: intent.title,
+            labels: intent.labels,
+          },
+        },
+      },
+      {
+        findings: {},
+        runs: {},
+        pendingEvents: [
+          {
+            fingerprint: intent.fingerprint,
+            occurrence: intent.occurrence,
+            startedAt,
+            labels: intent.labels,
+          },
+        ],
+      },
+    ]
+    for (const publication of variants) {
+      await writePublication(root, 'tokenomics', publication)
+      const rejected = await recordTokenomicsRejection({
+        checkoutPath: root,
+        occurrence: intent.occurrence,
+        runId: 'session-1',
+        reason: 'disclosure rejected the frozen draft: commercial-terms',
+      })
+      expect(rejected.ok).toBe(false)
+      expect((await readTokenomicsWindowRecords(root))[0]).toMatchObject({
+        state: 'pending',
+        outcome: 'pending',
+        selection: intent,
+      })
+    }
   })
 })
 

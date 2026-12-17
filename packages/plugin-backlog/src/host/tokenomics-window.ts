@@ -852,16 +852,39 @@ export async function recordTokenomicsRejection(input: {
         (record) =>
           record.state === 'pending' &&
           record.selection !== undefined &&
-          (occurrence === undefined || record.selection.occurrence === occurrence) &&
-          (runId === undefined ||
-            record.selection.runId === runId ||
-            record.owner?.runId === runId),
+          (occurrence !== undefined
+            ? record.selection.occurrence === occurrence
+            : runId !== undefined &&
+              (record.selection.runId === runId || record.owner?.runId === runId)),
       )
       const record = candidates.length === 1 ? candidates[0] : undefined
       if (record === undefined) {
         return failure(
           'no-window',
           'There is no single matching pending tokenomics window to withhold',
+        )
+      }
+      if (record.selection === undefined) {
+        return failure('no-window', 'The pending tokenomics window has no frozen selection')
+      }
+      if (await defaultConfirmed(input.checkoutPath, record.selection)) {
+        return failure(
+          'confirmed',
+          'The frozen tokenomics intent is already confirmed; the window stays pending and must be completed as published',
+        )
+      }
+      const publication = await readPublication(input.checkoutPath, TOKENOMICS_JOB)
+      if (
+        publication?.pending?.[record.selection.fingerprint] !== undefined ||
+        (publication?.pendingEvents ?? []).some(
+          (entry) =>
+            entry.fingerprint === record.selection?.fingerprint &&
+            entry.occurrence === record.selection?.occurrence,
+        )
+      ) {
+        return failure(
+          'external-write',
+          'A tokenomics publication write may already have been sent; the window stays pending and must be reconciled instead of withheld',
         )
       }
       const withheld: TokenomicsWindowRecord = {

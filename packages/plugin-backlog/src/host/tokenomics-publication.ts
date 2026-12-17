@@ -1045,27 +1045,18 @@ const MONETARY_CLAIM =
   /\b(?:tariff|subscription amount|allocated cost|allocated expenditure|billing record|invoice|confirmed charge|provider charge|unit price|price per|rate per|cost per million)\b/iu
 const COMMERCIAL_NUMBER =
   /\b(?:cost|saving|savings|expense|expenditure|charge|payment|price|rate|allocated)\b[^.\n]{0,40}(?:[$€£₽¥]|\b\d+(?:\.\d+)?\s*(?:currency|monetary|cash)\b)/iu
-const MONETARY_UNIT = /\b(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD)\b|[$€£₽¥]|\bcurrency\b/iu
-const ABSOLUTE_NUMBER = /\d[\d,._]*/u
-const RELATIVE_OR_NATURAL =
-  /%|\b\d[\d,._]*\s*(?:percent|tokens?|requests?|calls?|minutes?|hours?|days?|count)\b/iu
+const MONETARY_CONTEXT =
+  /\b(?:cost|costs|saving|savings|saved|saves|expense|expenditure|spend|spending|charge|charges|payment|payments|price|prices|discount|discounts|reduction|reductions)\b/iu
+const RATE_CONTEXT =
+  /\b(?:per\s+million|per\s+1[,\s]?000[,\s]?000|\/\s*(?:M|1e6)|per\s+token|per\s+1[,\s]?000\s+tokens?)\b/iu
+const RELATIVE_OR_NATURAL_TOKEN =
+  /\b\d[\d,._]*\s*(?:%|percent\b|tokens?\b|requests?\b|calls?\b|minutes?\b|hours?\b|days?\b|count\b)/giu
 const RESOURCE_QUANTITY =
   /\b\d[\d,._]*\s*(?:[A-Za-z-]+\s+){0,3}tokens?\b|\btokens?\b[^.\n]{0,20}\b\d[\d,._]*\b/iu
 
-function declaredMonetaryUnit(text: string): boolean {
-  if (MONETARY_UNIT.test(text)) return true
-  return text.split('\n').some((line) => {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('|')) return false
-    const cells = trimmed
-      .split('|')
-      .slice(1, -1)
-      .map((cell) => cell.trim())
-    return (
-      cells[0]?.toLowerCase() === 'unit' &&
-      /^(?:USD|EUR|GBP|RUB|CNY|JPY|CHF|CAD|AUD)$/iu.test(cells[1] ?? '')
-    )
-  })
+/** An absolute number not fully qualified as a relative or natural quantity. */
+function hasUnqualifiedAbsoluteNumber(value: string): boolean {
+  return /\d/u.test(value.replace(RELATIVE_OR_NATURAL_TOKEN, ''))
 }
 
 function tableHasAbsoluteMonetaryAmount(text: string): boolean {
@@ -1090,11 +1081,11 @@ function tableHasAbsoluteMonetaryAmount(text: string): boolean {
     const label = (cells[0] ?? '').toLowerCase()
     if (/supported saving|savings?\b|\bcost\b|\bprice\b|\bamount\b|\bexpense\b/u.test(label)) {
       const value = cells[1] ?? ''
-      if (ABSOLUTE_NUMBER.test(value) && !RELATIVE_OR_NATURAL.test(value)) return true
+      if (hasUnqualifiedAbsoluteNumber(value)) return true
     }
     if (impactColumn >= 0) {
       const value = cells[impactColumn] ?? ''
-      if (ABSOLUTE_NUMBER.test(value) && !RELATIVE_OR_NATURAL.test(value)) return true
+      if (hasUnqualifiedAbsoluteNumber(value)) return true
     }
   }
   return false
@@ -1210,8 +1201,14 @@ export function checkTokenomicsDisclosure(input: DisclosureInput): DisclosureRes
     }
   }
   if (input.mode !== undefined && input.mode !== 'resource') {
-    const monetaryAmount =
-      CURRENCY.test(text) || (declaredMonetaryUnit(text) && tableHasAbsoluteMonetaryAmount(text))
+    const lineAmount = text
+      .split('\n')
+      .some(
+        (line) =>
+          (MONETARY_CONTEXT.test(line) || RATE_CONTEXT.test(line)) &&
+          hasUnqualifiedAbsoluteNumber(line),
+      )
+    const monetaryAmount = CURRENCY.test(text) || tableHasAbsoluteMonetaryAmount(text) || lineAmount
     if (monetaryAmount) {
       if (RESOURCE_QUANTITY.test(text)) {
         return fail('reconstructible-disclosure', [
@@ -1220,15 +1217,6 @@ export function checkTokenomicsDisclosure(input: DisclosureInput): DisclosureRes
       }
       return fail('commercial-terms', [
         'monetary mode content must use disclosure-safe resource or relative values',
-      ])
-    }
-    if (
-      RESOURCE_QUANTITY.test(text) &&
-      /supported impact|supported saving/iu.test(text) &&
-      tableHasAbsoluteMonetaryAmount(text)
-    ) {
-      return fail('reconstructible-disclosure', [
-        'an absolute impact paired with a resource quantity could reveal a private commercial term',
       ])
     }
   }

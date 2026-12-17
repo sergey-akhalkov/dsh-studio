@@ -1054,7 +1054,7 @@ export interface PublishInput {
   }) => Promise<void> | void
   /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
   readonly logicalRunId?: string
-  /** Host session executing this call (same as runId when called through the tool). */
+  /** Trusted Host session executing this call, never a caller-supplied run id. */
   readonly callerSessionId?: string
   /** Clock function evaluated freshly for every ownership authorization. */
   readonly guardNow?: () => number
@@ -2186,7 +2186,8 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         typeof record.runId === 'string' && record.runId.trim() !== ''
           ? record.runId.trim()
           : undefined
-      const runId = sessionRunId(exec) ?? logicalRunId
+      const sessionId = sessionRunId(exec)
+      const runId = sessionId ?? logicalRunId
       const jobId = typeof record.job === 'string' ? record.job : ''
       const title = typeof record.title === 'string' ? record.title : ''
       const body = typeof record.body === 'string' ? record.body : ''
@@ -2202,7 +2203,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),
-        ...(runId === undefined ? {} : { callerSessionId: runId }),
+        ...(sessionId === undefined ? {} : { callerSessionId: sessionId }),
         now: (deps.now ?? Date.now)(),
       }
       if (deps.guard !== undefined) {
@@ -2219,7 +2220,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         title,
         body,
         ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
-        ...(runId === undefined ? {} : { callerSessionId: runId }),
+        ...(sessionId === undefined ? {} : { callerSessionId: sessionId }),
         guardNow: deps.now ?? (() => Date.now()),
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
