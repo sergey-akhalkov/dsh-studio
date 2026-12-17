@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { appTokenEnv } from './github.js';
 import { ensureReleaseIncident } from './release-incident.js';
 import { releaseMonitorDecision } from './release-monitor.js';
@@ -67,11 +68,22 @@ function releaseTrailers(body) {
     const version = field('Backlog-Release');
     const baselineTag = field('Release-Base');
     const head = field('Release-Head');
+    const occurrence = field('Backlog-Occurrence');
     if (version === undefined || baselineTag === undefined || head === undefined)
         return undefined;
     if (!VERSION.test(version) || !STABLE_TAG.test(baselineTag) || !SHA.test(head))
         return undefined;
-    return { version, baselineTag, head };
+    if (occurrence !== undefined) {
+        const parsed = /^\d{4}-\d{2}-\d{2}$/u.test(occurrence)
+            ? new Date(`${occurrence}T00:00:00Z`)
+            : undefined;
+        if (parsed === undefined ||
+            Number.isNaN(parsed.getTime()) ||
+            parsed.toISOString().slice(0, 10) !== occurrence) {
+            return undefined;
+        }
+    }
+    return { version, baselineTag, head, ...(occurrence === undefined ? {} : { occurrence }) };
 }
 function logRecords(text) {
     const records = [];
@@ -182,7 +194,7 @@ async function reconstructState(input) {
         return {
             schemaVersion: 1,
             repository: input.repository,
-            occurrence: 'recovered',
+            occurrence: trailers.occurrence ?? 'recovered',
             runId: 'recovered',
             baseline: {
                 tag: trailers.baselineTag,
@@ -266,6 +278,24 @@ export async function observeRelease(input) {
             uncertain: [],
         };
     }
+    if (state.preparedCommit === undefined &&
+        (state.phase === 'no_changes' ||
+            state.phase === 'deferred' ||
+            state.phase === 'blocked' ||
+            state.phase === 'failed')) {
+        return {
+            found: true,
+            phase: state.phase,
+            reason: state.lastError ??
+                (state.phase === 'failed'
+                    ? 'the release failed before a release commit was created'
+                    : `the release concluded as ${state.phase}`),
+            head: remoteMain,
+            ...(state.workflowRun === undefined ? {} : { workflowRun: state.workflowRun }),
+            uncertain: [],
+            state,
+        };
+    }
     const uncertain = [];
     const commit = state.preparedCommit;
     const version = state.version;
@@ -304,8 +334,8 @@ export async function observeRelease(input) {
     if (viewed.exitCode === 0) {
         try {
             const parsed = JSON.parse(viewed.stdout);
-            if (isRecord(parsed)) {
-                const exists = typeof parsed.tagName === 'string' && parsed.isDraft !== true;
+            if (isRecord(parsed) && parsed.tagName === tagName && typeof parsed.isDraft === 'boolean') {
+                const exists = parsed.isDraft !== true;
                 release = {
                     exists,
                     ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}),
@@ -359,7 +389,41 @@ export async function observeRelease(input) {
         }
     }
     const workflowForState = workflowRun ?? state.workflowRun;
-    if (release.exists && release.uncertain !== true) {
+    if (uncertain.length > 0) {
+        return {
+            found: true,
+            phase: state.phase,
+            reason: `the remote GitHub state could not be confirmed (${uncertain.join(', ')}); keeping the last confirmed phase ${state.phase} until reconciliation succeeds`,
+            head: remoteMain,
+            tag,
+            release,
+            ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+            uncertain,
+            state,
+        };
+    }
+    const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit;
+    if (release.exists && !tagAtCommit) {
+        const reason = `the GitHub Release ${tagName} exists but the tag does not point to the intended release commit ${commit ?? 'unknown'}; reconcile the release evidence`;
+        const next = withObservedPhase(state, 'blocked', nowIso, {
+            workflowRun: workflowForState,
+            lastErrorStage: 'inconsistent',
+            lastError: reason,
+        });
+        return {
+            found: true,
+            phase: 'blocked',
+            reason,
+            head: remoteMain,
+            tag,
+            release,
+            ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+            incident: 'inconsistent',
+            uncertain,
+            state: next,
+        };
+    }
+    if (release.exists) {
         const expected = [...state.expectedIssues];
         const open = [];
         const closed = [];
@@ -420,7 +484,6 @@ export async function observeRelease(input) {
             state: next,
         };
     }
-    const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit;
     let contains = remoteMain === commit;
     if (!contains && commit !== undefined) {
         const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', commit, remoteMain], options);
@@ -510,30 +573,42 @@ export async function observeRelease(input) {
 }
 /** Reconcile one release, persist its phase and report, and ensure one incident if needed. */
 export async function statusRelease(input) {
-    const observation = await observeRelease(input);
-    if (!observation.found || observation.state === undefined) {
-        return {
-            ok: true,
-            found: false,
-            phase: 'none',
-            reason: observation.reason,
-            observation,
-        };
-    }
-    const observed = observation.state;
     const nowMs = input.now ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const stored = await updateReleaseState(input.root, (current) => {
-        if (current !== undefined &&
-            (current.runId !== observed.runId ||
-                current.version !== observed.version ||
-                current.preparedCommit !== observed.preparedCommit ||
-                current.occurrence !== observed.occurrence)) {
-            return current;
+    let settled;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const initial = await readReleaseState(input.root);
+        const observation = await observeRelease({
+            ...input,
+            ...(initial === undefined ? {} : { state: initial }),
+        });
+        if (!observation.found || observation.state === undefined) {
+            return {
+                ok: true,
+                found: false,
+                phase: 'none',
+                reason: observation.reason,
+                observation,
+            };
         }
-        return observed;
-    });
-    const current = stored ?? observed;
+        const observed = observation.state;
+        let conflicted = false;
+        const stored = await updateReleaseState(input.root, (current) => {
+            if (!isDeepStrictEqual(current, initial)) {
+                conflicted = true;
+                return current;
+            }
+            return observed;
+        });
+        if (!conflicted) {
+            settled = { observation, current: stored ?? observed };
+            break;
+        }
+    }
+    if (settled === undefined) {
+        fail('the durable release state changed while status was observing it; retry reconciliation');
+    }
+    const { observation, current } = settled;
     const decision = releaseMonitorDecision(current, nowMs);
     let incident;
     let finalState = current;
@@ -586,7 +661,7 @@ export async function statusRelease(input) {
                 finalState = saved;
         }
     }
-    const reportRunId = input.runId ?? `${current.runId}-status`;
+    const reportRunId = `${input.runId?.trim() || current.runId}-status`;
     await writeReleaseReport(input.root, reportRunId, {
         action: 'status',
         phase: finalState.phase,

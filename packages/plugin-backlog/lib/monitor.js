@@ -7,6 +7,7 @@ import { appTokenEnv, isAppAccount, isAppLogin, } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, prepareArchive, pushEnvironment, resolveChangeWorkspace, unarchiveChange, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
+import { attributedIssues } from './release.js';
 import { releaseMonitorDecision } from './release-monitor.js';
 import { readReleaseState } from './release-state.js';
 import { observeRelease } from './release-status.js';
@@ -36,15 +37,7 @@ function parseTime(value) {
 }
 /** The covered issue numbers from exact standalone `Refs #<n>` lines. */
 function coveredIssuesOf(body) {
-    if (body === undefined)
-        return [];
-    const issues = [];
-    for (const line of body.split(/\r?\n/u)) {
-        const match = /^Refs #(\d+)$/u.exec(line.trim());
-        if (match?.[1] !== undefined)
-            issues.push(Number(match[1]));
-    }
-    return [...new Set(issues)];
+    return body === undefined ? [] : attributedIssues(body);
 }
 function sameIssueSet(left, right) {
     const a = [...new Set(left)].sort((x, y) => x - y);

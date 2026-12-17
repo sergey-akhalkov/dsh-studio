@@ -1,7 +1,18 @@
 import { parseStatus, releaseOutputProblems } from './release-tree.js';
 /** The exact commit message of an automated release, with its three trailers. */
 export function releaseCommitMessage(input) {
-    return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n`;
+    if (input.occurrence !== undefined) {
+        const parsed = /^\d{4}-\d{2}-\d{2}$/u.test(input.occurrence)
+            ? new Date(`${input.occurrence}T00:00:00Z`)
+            : undefined;
+        if (parsed === undefined ||
+            Number.isNaN(parsed.getTime()) ||
+            parsed.toISOString().slice(0, 10) !== input.occurrence) {
+            throw new Error(`backlog release: occurrence "${input.occurrence}" is not a YYYY-MM-DD date`);
+        }
+    }
+    const occurrence = input.occurrence === undefined ? '' : `Backlog-Occurrence: ${input.occurrence}\n`;
+    return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}`;
 }
 /** Parse the machine-readable dry-run plan of `scripts/close-issues.ts`. */
 export function parseCloseoutPreview(text) {
@@ -137,6 +148,7 @@ export async function stageAndCommitRelease(input) {
             version: input.version,
             baselineTag: input.baselineTag,
             head: input.head,
+            ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
         }),
     ], options);
     if (committed.exitCode !== 0) {
