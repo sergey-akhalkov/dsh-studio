@@ -1534,6 +1534,48 @@ describe('conservative assignment recovery', () => {
     }
   })
 
+  it('keeps a reused child reserved when an incomplete old exit cannot name the current attempt', () => {
+    const successors = ['submitted', 'accepted'] as const
+    for (const attemptState of successors) {
+      for (const startedAt of [100, undefined]) {
+        const original = attemptFixture({
+          assignmentId: 'assign-1',
+          attemptState: 'exited',
+          endedAt: 200,
+        })
+        const lane = laneFixture({ state: 'recovering' })
+        const successor = attemptFixture({
+          assignmentId: 'assign-2',
+          kind: 'cold_resume',
+          attemptState,
+          childId: 'child-1',
+          runId: undefined,
+          startedAt: 1_000,
+          confirmedAt: undefined,
+          endedAt: undefined,
+          failure: undefined,
+        })
+        const state = makeState({ lanes: [lane], assignments: [original, successor] })
+        const staleExit = exitedObservation({
+          assignmentId: undefined,
+          childId: 'child-1',
+          runId: undefined,
+          endedAt: undefined,
+          ...(startedAt === undefined ? { startedAt: undefined } : { startedAt }),
+        })
+        const result = recoverExecution(recoverInput(state, { runtime: [staleExit], reviews: [] }))
+        expect(result.registry.assignments['assign-2']?.attemptState).toBe(attemptState)
+        expect(
+          result.report.assignments.find((entry) => entry.assignmentId === 'assign-2'),
+        ).toMatchObject({ status: 'uncertain', released: false })
+        expect(result.report.actions).toEqual([])
+        expect(activeAttemptForLane(result.registry, EXECUTION_ID, LANE_ID)?.assignmentId).toBe(
+          'assign-2',
+        )
+      }
+    }
+  })
+
   it('requires acceptance of the new attempt before confirming a continuation', () => {
     const lane = laneFixture({ state: 'running' })
     const attempt = attemptFixture({
@@ -1766,6 +1808,125 @@ describe('conservative assignment recovery', () => {
     expect(
       done.report.integrations.find((entry) => entry.integrationId === 'integrate-1')?.credited,
     ).toBe(true)
+  })
+
+  it('does not let historical per-lane integrations close an unfinished shared integration', () => {
+    const alphaLane = laneFixture({
+      id: 'auth#1',
+      taskCoverage: ['t1'],
+      paths: ['packages/plugin-auth/'],
+    })
+    const betaLane = laneFixture({
+      id: 'auth#2',
+      taskCoverage: ['t2'],
+      paths: ['packages/plugin-beta/'],
+      fingerprint: 'fp-lane-2',
+      worktree: '/worktrees/wt-auth-2',
+      branch: 'lane/auth/2',
+    })
+    const alphaAttempt = attemptFixture()
+    const betaAttempt = attemptFixture({
+      assignmentId: 'assign-2',
+      laneId: 'auth#2',
+      childId: 'child-2',
+      runId: 'run-2',
+      root: '/worktrees/wt-auth-2',
+      fingerprint: 'fp-lane-2',
+      tag: 'lane-tag: auth#2',
+    })
+    const state = makeState({
+      lanes: [alphaLane, betaLane],
+      assignments: [alphaAttempt, betaAttempt],
+      auth: authRecord({ completion: 'archive' }),
+      summary: {
+        completion: 'archive',
+        units: [
+          { id: 'auth', change: 'auth', tasks: ['t1', 't2'], paths: ['packages/plugin-auth/'] },
+        ],
+      },
+    })
+    const shared: IntegrationEvidence = {
+      integrationId: 'integrate-shared',
+      target: 'main',
+      laneIds: ['auth#1', 'auth#2'],
+      inputDigests: ['head-2', 'head-b'],
+      status: 'running',
+      verified: true,
+      attempts: 1,
+    }
+    const historical: IntegrationEvidence[] = [
+      {
+        integrationId: 'integrate-alpha',
+        target: 'main',
+        laneIds: ['auth#1'],
+        inputDigests: ['head-2'],
+        status: 'completed',
+        verified: true,
+        resultRevision: 'integrated-alpha',
+      },
+      {
+        integrationId: 'integrate-beta',
+        target: 'main',
+        laneIds: ['auth#2'],
+        inputDigests: ['head-b'],
+        status: 'completed',
+        verified: true,
+        resultRevision: 'integrated-beta',
+      },
+    ]
+    const run = (integrations: readonly IntegrationEvidence[]) =>
+      recoverExecution(
+        recoverInput(state, {
+          authorization: validAuthorization({ completion: 'archive' }),
+          runtime: [
+            exitedObservation(),
+            exitedObservation({
+              assignmentId: 'assign-2',
+              childId: 'child-2',
+              runId: 'run-2',
+              tag: 'lane-tag: auth#2',
+              fingerprint: 'fp-lane-2',
+              root: '/worktrees/wt-auth-2',
+            }),
+          ],
+          worktrees: {
+            [WORKTREE]: verifiedWorktree({ head: 'head-2' }),
+            '/worktrees/wt-auth-2': verifiedWorktree({
+              root: '/worktrees/wt-auth-2',
+              branch: 'lane/auth/2',
+              head: 'head-b',
+            }),
+          },
+          reviews: [
+            passReview({ laneId: 'auth#1', taskIds: ['t1'], unitId: 'task-review:auth#1' }),
+            passReview({
+              laneId: 'auth#2',
+              taskIds: ['t2'],
+              unitId: 'task-review:auth#2',
+              reviewedRevision: 'head-b',
+              currentRevision: 'head-b',
+            }),
+          ],
+          integrations,
+        }),
+      )
+    const runningOnly = run([shared])
+    expect(runningOnly.registry.lanes['auth#1']?.state).toBe('awaiting_integration')
+    expect(runningOnly.registry.lanes['auth#2']?.state).toBe('awaiting_integration')
+    const withHistory = run([...historical, shared])
+    expect(withHistory.registry.lanes['auth#1']?.state).toBe('awaiting_integration')
+    expect(withHistory.registry.lanes['auth#2']?.state).toBe('awaiting_integration')
+    for (const entry of withHistory.report.integrations.filter((item) =>
+      historical.some((history) => history.integrationId === item.integrationId),
+    )) {
+      expect(entry.credited).toBe(false)
+    }
+    const partialSettled = run([
+      ...historical,
+      { ...shared, status: 'failed', attempts: 1, maxAttempts: 3 },
+    ])
+    expect(partialSettled.registry.lanes['auth#1']?.state).toBe('awaiting_integration')
+    expect(partialSettled.registry.lanes['auth#2']?.state).toBe('awaiting_integration')
   })
 
   it('does not retry a stale integration failure while a later attempt is running', () => {
