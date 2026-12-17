@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appInstallationToken, installationTokenEnv } from './app-token.js';
 import { collectEvidence, serializeDigest } from './evidence.js';
-import { acquirePublisherLock, defaultPlanFile, main, processCommand, releaseLock, } from './publisher.js';
+import { acquirePublisherLock, defaultPlanFile, main, parsePlan, planIdentity, processCommand, releaseLock, rememberPendingSubmission, } from './publisher.js';
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill, the
  * on-demand evidence tool, and the bundled publisher tool. Registration starts
@@ -154,10 +154,6 @@ function positionsFile(window) {
 function storePositions(root, window, processed) {
     const relative = positionsFile(window);
     const file = join(root, relative);
-    // A re-collection keeps the positions a saved recovery plan already covers;
-    // without such a plan they belong only to the collection that examined the
-    // events. If a repeat collection lost them, drop them from the committed
-    // positions and mark the window incomplete so it cannot count as quiet.
     let raw;
     try {
         raw = readFileSync(file, 'utf8');
@@ -168,6 +164,7 @@ function storePositions(root, window, processed) {
         }
     }
     const existingProcessed = {};
+    let existingAccepted;
     let incomplete = false;
     if (raw !== undefined) {
         let existing;
@@ -184,32 +181,77 @@ function storePositions(root, window, processed) {
                 existingProcessed[session] = seq;
             }
         }
+        if (isRecord(existing) && isRecord(existing.accepted)) {
+            const plan = existing.accepted.plan;
+            const acceptedProcessed = {};
+            let valid = typeof plan === 'string' && /^[0-9a-f]{64}$/u.test(plan);
+            if (valid && isRecord(existing.accepted.processed)) {
+                for (const [session, seq] of Object.entries(existing.accepted.processed)) {
+                    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+                        valid = false;
+                        break;
+                    }
+                    acceptedProcessed[session] = seq;
+                }
+            }
+            else {
+                valid = false;
+            }
+            if (valid && typeof plan === 'string')
+                existingAccepted = { plan, processed: acceptedProcessed };
+        }
+        if (existingAccepted === undefined &&
+            isRecord(existing) &&
+            typeof existing.plan === 'string' &&
+            /^[0-9a-f]{64}$/u.test(existing.plan)) {
+            existingAccepted = { plan: existing.plan, processed: existingProcessed };
+        }
         if (isRecord(existing) && existing.incomplete === true)
             incomplete = true;
     }
-    const lost = Object.entries(existingProcessed).some(([session, seq]) => seq > (processed[session] ?? -1));
-    const merged = { ...processed };
-    let covered = false;
-    if (lost) {
+    const previousCurrent = { ...existingProcessed };
+    const lostPrevious = Object.entries(previousCurrent).filter(([session, seq]) => seq > (processed[session] ?? -1));
+    let covered = {};
+    let preservedAccepted;
+    if (lostPrevious.length > 0) {
+        let savedText;
         try {
-            const parsed = JSON.parse(readFileSync(defaultPlanFile(root), 'utf8'));
-            covered =
-                isRecord(parsed) &&
-                    isRecord(parsed.window) &&
-                    (parsed.window.from ?? null) === window.from &&
-                    parsed.window.to === window.to;
+            savedText = readFileSync(defaultPlanFile(root), 'utf8');
         }
-        catch {
-            covered = false;
+        catch (error) {
+            if (error.code !== 'ENOENT') {
+                throw new Error(`session-retro: the saved recovery plan could not be read (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the evidence positions are unchanged`);
+            }
         }
-        if (!covered)
-            incomplete = true;
+        if (savedText !== undefined) {
+            let saved;
+            try {
+                saved = parsePlan(savedText);
+            }
+            catch (error) {
+                throw new Error(`session-retro: the saved recovery plan is unreadable (${error instanceof Error ? error.message : String(error)}); the collection is stopped and the evidence positions are unchanged`);
+            }
+            if (saved.window.from === window.from && saved.window.to === window.to) {
+                if (existingAccepted === undefined) {
+                    // No verified binding yet: the saved plan was built from these positions.
+                    covered = previousCurrent;
+                }
+                else if (planIdentity(saved) === existingAccepted.plan) {
+                    covered = existingAccepted.processed;
+                    preservedAccepted = existingAccepted;
+                }
+            }
+        }
     }
-    if (!lost || covered) {
-        for (const [session, seq] of Object.entries(existingProcessed)) {
-            const current = merged[session];
-            merged[session] = current === undefined ? seq : Math.max(current, seq);
-        }
+    else {
+        preservedAccepted = existingAccepted;
+    }
+    const lostUnconfirmed = lostPrevious.some(([session, seq]) => seq > (covered[session] ?? -1));
+    if (lostUnconfirmed)
+        incomplete = true;
+    const merged = { ...processed };
+    for (const [session, seq] of Object.entries(covered)) {
+        merged[session] = Math.max(merged[session] ?? -1, seq);
     }
     try {
         mkdirSync(dirname(file), { recursive: true });
@@ -218,6 +260,7 @@ function storePositions(root, window, processed) {
             from: window.from,
             to: window.to,
             processed: merged,
+            ...(preservedAccepted === undefined ? {} : { accepted: preservedAccepted }),
             ...(incomplete ? { incomplete: true } : {}),
         }, null, 2)}\n`, 'utf8');
         renameSync(temporary, file);
@@ -422,27 +465,24 @@ export function buildPublishTool(deps) {
                 const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
                 writeFileSync(incoming, text, 'utf8');
                 let lock;
-                let minted = false;
-                let sameWindow = false;
-                const submitted = `${file}.submitted`;
                 try {
                     lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now());
-                    // Keep the new submission separate from the last accepted plan for
-                    // this window. Only a window without a saved plan adopts the
-                    // submission as its recovery copy if the token mint fails.
+                    // Persist the submission before the token mint; the accepted plan at
+                    // plan.json stays untouched, and the pending copy is retried by the
+                    // publisher even if only preflight checks can run.
+                    const current = rememberPendingSubmission(root, text, deps.now?.() ?? Date.now());
                     const prior = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
-                    sameWindow = prior !== undefined && samePlanWindow(prior, text);
-                    replaceFile(submitted, text);
                     let token;
                     try {
                         token = await installationToken(deps, root);
                     }
                     catch (error) {
-                        if (!sameWindow)
+                        // Preserve a provisional first plan when there is no current accepted copy.
+                        if (current && (prior === undefined || !samePlanWindow(prior, text))) {
                             replaceFile(file, text);
+                        }
                         throw error;
                     }
-                    minted = true;
                     argv.push('--plan', incoming);
                     return await runPublisher(deps, root, action, argv, { lockHeld: true, token });
                 }
@@ -450,8 +490,6 @@ export function buildPublishTool(deps) {
                     if (lock !== undefined)
                         releaseLock(lock);
                     rmSync(incoming, { force: true });
-                    if (minted || !sameWindow)
-                        rmSync(submitted, { force: true });
                 }
             }
             return runPublisher(deps, root, action, argv);
