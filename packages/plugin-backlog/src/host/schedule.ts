@@ -240,11 +240,14 @@ function isOldRetroTask(task: ScheduleTask, managed: (task: ScheduleTask) => boo
   if (!isActiveTask(task) || managed(task)) return false
   const text = `${task.title}\n${task.prompt ?? ''}`
   const prompt = task.prompt ?? ''
+  const directMethod =
+    /\b(?:run|execute|invoke|load|use|follow)\s+(?:(?:the|a)\s+)?(?:weekly\s+)?(?:[`"']?skill[`"']?\s+)?[`"']?\/?session-retro(?![A-Za-z0-9_-])[`"']?(?:\s+(?:skill|method)\b)?/iu
+  const methodFile =
+    /\b(?:run|execute|invoke|load|follow)\s+(?:the\s+)?[`"']?(?:[A-Za-z0-9._~@+:-]+[\\/])+[\\/]?session-retro(?![A-Za-z0-9_-])(?:[\\/][^\s`"']*)?[`"']?(?:\s+(?:skill|method)\b)?/iu
   const explicit =
     /^(?:weekly\s+)?session-retro$/iu.test(task.title.trim()) ||
-    /\b(?:run|invoke|load|use|follow)\s+(?:the\s+)?(?:[`"']?skill[`"']?\s+)?[`"']?(?:[A-Za-z0-9._~@+:-]+[\\/])*(?:[\\/])?session-retro(?![A-Za-z0-9_-])(?:[\\/][^\s`"']*)?[`"']?(?:\s+(?:skill|method)\b)?/iu.test(
-      prompt,
-    )
+    directMethod.test(prompt) ||
+    methodFile.test(prompt)
   if (!explicit) return false
   return weeklyCadence(task.rrule ?? '') || /\bweekly\b/iu.test(text)
 }
