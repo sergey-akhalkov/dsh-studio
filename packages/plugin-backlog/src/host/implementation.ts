@@ -5,7 +5,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { appTokenEnv, isAppLogin } from './github.js'
+import { type GithubAccount, appTokenEnv, isAppAccount, isAppLogin } from './github.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -3601,6 +3601,37 @@ async function checkoutImplementationBranch(input: ArchiveIo, checkout?: string)
   return head.stdout.trim()
 }
 
+/** The owner/name of the GitHub origin remote of this checkout. */
+async function originRepository(input: {
+  readonly root: string
+  readonly git: CommandRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const remote = await input.git.run('git', ['remote', 'get-url', 'origin'], {
+    cwd: input.root,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (remote.exitCode !== 0) return undefined
+  const url = githubHttpsUrl(remote.stdout)
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\.git$/u.exec(url ?? '')
+  return match?.[1] !== undefined && match[2] !== undefined ? `${match[1]}/${match[2]}` : undefined
+}
+
+/** Whether the live pull-request check rollup reported by gh is non-empty and green. */
+function archiveChecksGreen(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false
+  return value.every((entry) => {
+    if (!isRecord(entry)) return false
+    if (entry.__typename === 'StatusContext' || (entry.state !== undefined && entry.status === undefined)) {
+      return String(entry.state).toUpperCase() === 'SUCCESS'
+    }
+    return (
+      String(entry.status).toUpperCase() === 'COMPLETED' &&
+      ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(String(entry.conclusion).toUpperCase())
+    )
+  })
+}
+
 /**
  * The one H1 binding both archive stages require: the owner's review on the
  * presented head, the local head, the live GitHub head, and the receipt at that
@@ -3648,7 +3679,13 @@ async function confirmArchiveHead(
   }
   const viewed = await input.gh.run(
     'gh',
-    ['pr', 'view', String(input.pullRequest), '--json', 'headRefName,headRefOid,state,reviews'],
+    [
+      'pr',
+      'view',
+      String(input.pullRequest),
+      '--json',
+      'headRefName,headRefOid,baseRefName,state,reviews,author,headRepository,headRepositoryOwner,statusCheckRollup',
+    ],
     {
       cwd: input.root,
       env: appTokenEnv(input.token),
@@ -3674,9 +3711,9 @@ async function confirmArchiveHead(
       reason: `the implementation pull request head is ${live.headRefOid}, not the owner-approved head ${input.h1}; archive nothing`,
     }
   }
-  // The local approval record is not the authority: the owner may have dismissed
-  // the H1 review after the monitor recorded it. Both archive stages ask GitHub
-  // for the reviews of the presented head on every call.
+  // The live pull request must still be the app's own pull request against the
+  // expected repository pair and target branch, with green checks. A changed
+  // base branch or foreign repository never inherits the H1 approval.
   const identity = await readIdentity(input.root)
   if (identity === undefined) {
     return {
@@ -3684,6 +3721,67 @@ async function confirmArchiveHead(
       reason: 'the app and owner identities are not recorded; the owner review cannot be verified',
     }
   }
+  const expectedRepository = await originRepository(input)
+  const [expectedOwner = '', expectedName = ''] = (expectedRepository ?? '').toLowerCase().split('/')
+  const authorAccount = isRecord(live.author) ? (live.author as GithubAccount) : undefined
+  if (
+    expectedOwner === '' ||
+    expectedName === '' ||
+    authorAccount === undefined ||
+    typeof authorAccount.login !== 'string' ||
+    !isAppAccount(
+      authorAccount,
+      {
+        login: identity.appLogin,
+        ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+      },
+      { isBot: authorAccount.is_bot === true || authorAccount.type === 'Bot' },
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `implementation pull request #${String(input.pullRequest)} is not the configured app's pull request in the verified repository; archive nothing`,
+    }
+  }
+  const headRepo =
+    isRecord(live.headRepository) && typeof live.headRepository.nameWithOwner === 'string'
+      ? live.headRepository.nameWithOwner.toLowerCase()
+      : typeof live.headRepository === 'string'
+        ? live.headRepository.toLowerCase()
+        : undefined
+  const headOwner =
+    isRecord(live.headRepositoryOwner) && typeof live.headRepositoryOwner.login === 'string'
+      ? live.headRepositoryOwner.login.toLowerCase()
+      : undefined
+  const baseRepo =
+    isRecord(live.baseRepository) && typeof live.baseRepository.nameWithOwner === 'string'
+      ? live.baseRepository.nameWithOwner.toLowerCase()
+      : undefined
+  if (
+    headOwner !== expectedOwner ||
+    headRepo !== `${expectedOwner}/${expectedName}` ||
+    (baseRepo !== undefined && baseRepo !== `${expectedOwner}/${expectedName}`)
+  ) {
+    return {
+      ok: false,
+      reason: `implementation pull request #${String(input.pullRequest)} does not belong to the repository pair of ${expectedRepository ?? ''}; archive nothing`,
+    }
+  }
+  if (live.baseRefName !== TARGET_BRANCH) {
+    return {
+      ok: false,
+      reason: `implementation pull request #${String(input.pullRequest)} targets "${String(live.baseRefName ?? '')}", not the expected "${TARGET_BRANCH}" branch; archive nothing`,
+    }
+  }
+  if (!archiveChecksGreen(live.statusCheckRollup)) {
+    return {
+      ok: false,
+      reason: `implementation pull request #${String(input.pullRequest)} has no green check set; archive nothing`,
+    }
+  }
+  // The local approval record is not the authority: the owner may have dismissed
+  // the H1 review after the monitor recorded it. Both archive stages ask GitHub
+  // for the reviews of the presented head on every call.
   const reviews: OwnerReview[] = []
   if (Array.isArray(live.reviews)) {
     for (const entry of live.reviews) {
@@ -3737,7 +3835,8 @@ async function confirmArchiveHead(
         review.login === identity.ownerLogin &&
         !isAppLogin(review.login, identity.appLogin) &&
         (review.state === 'CHANGES_REQUESTED' ||
-          (review.state === 'COMMENTED' && (review.body ?? '').trim() !== '')) &&
+          ((review.state === 'COMMENTED' || review.state === 'APPROVED') &&
+            (review.body ?? '').trim() !== '')) &&
         reviewTime(review.submittedAt) > approvalAt,
     )
   ) {

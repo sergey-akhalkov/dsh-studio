@@ -2105,6 +2105,8 @@ describe('archive path', () => {
       readonly changeFiles?: Readonly<Record<string, string>>
       readonly mainSpecBefore?: string
       readonly mainSpecAfter?: string
+      readonly onCommit?: () => void
+      readonly liveOverride?: () => Record<string, unknown>
     } = {},
   ): Promise<{
     root: string
@@ -2158,6 +2160,7 @@ describe('archive path', () => {
       }
       if (command === 'git' && args[0] === 'commit') {
         state.committed = true
+        options.onCommit?.()
         if (state.phase === 'unarchive') state.restored = true
         if (options.revokeOnCommit === true) {
           state.reviews = [
@@ -2304,8 +2307,16 @@ describe('archive path', () => {
           JSON.stringify({
             headRefName: 'automation/impl/auth',
             headRefOid: state.remoteHead,
+            baseRefName: 'main',
             state: 'OPEN',
             reviews: state.reviews,
+            author: { login: 'app/dsh-agent', is_bot: true },
+            headRepository: { nameWithOwner: 'owner/repo' },
+            headRepositoryOwner: { login: 'owner' },
+            statusCheckRollup: [
+              { __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            ],
+            ...(options.liveOverride?.() ?? {}),
           }),
         )
       }
@@ -3197,6 +3208,86 @@ describe('archive path', () => {
     expect(rejected.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
     const accepted = await scenario(synced)
     expect(accepted.result).toMatchObject({ ok: true, h2: H2 })
+  })
+
+  it('refuses to publish the archive after the base branch changes from main to develop', async () => {
+    let baseRefName = 'main'
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      liveOverride: () => ({ baseRefName }),
+    })
+    const input = {
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    }
+    expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    baseRefName = 'develop'
+    const committed = await commitArchive({ ...input, h1: H1 })
+    expect(committed.ok).toBe(false)
+    if (committed.ok === false) expect(committed.reason).toMatch(/targets "develop"/u)
+    expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('refuses the archive push when a substantive APPROVED review arrives after the local archive commit', async () => {
+    let pushReview: (() => void) | undefined
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      onCommit: () => pushReview?.(),
+    })
+    const input = {
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    }
+    expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    pushReview = () => {
+      state.reviews.push({
+        id: 9,
+        author: { login: 'owner' },
+        state: 'APPROVED',
+        commit: { oid: H1 },
+        submittedAt: '2026-01-01T02:30:00.000Z',
+        body: 'Please change the implementation before merging.',
+      })
+    }
+    const committed = await commitArchive({ ...input, h1: H1 })
+    expect(committed.ok).toBe(false)
+    if (committed.ok === false) expect(committed.reason).toMatch(/new remark after approving h1/u)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
   })
 
   it('refuses restoration with conflicting archive differences and resumes after restart', async () => {
