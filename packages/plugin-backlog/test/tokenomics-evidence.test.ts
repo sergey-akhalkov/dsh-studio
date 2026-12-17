@@ -980,7 +980,7 @@ describe('tokenomics evidence hardening regressions', () => {
     const failing = baseDeps({
       source: {
         collectProjectUsageEvidence: async () => {
-          throw new Error('ENOENT: private synthetic path C:/Users/owner/session.jsonl')
+          throw new Error('ENOENT: private synthetic path /synthetic/owner/session.jsonl')
         },
       },
     })
