@@ -524,6 +524,23 @@ describe('implementation selection and claims regressions', () => {
       /inventory|incomplete|truncated/u,
     )
   })
+
+  it('selects more than a hundred active changes without a file or change cap', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const files = Object.fromEntries(
+      Array.from({ length: 101 }, (_, index) => {
+        const name = `change-${String(index).padStart(3, '0')}`
+        return [name, completeFiles(`Fixes #${String(index + 1)}\n`)]
+      }),
+    )
+    const git = selectionStub(files)
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    const selected = (await tool.execute({ action: 'select', runId: 'run-1' }, EXEC)) as {
+      candidates: Array<{ change: string }>
+    }
+    expect(selected.candidates).toHaveLength(101)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1503,6 +1520,26 @@ describe('implementation dispatch and publication regressions', () => {
     expect(
       workspace.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'create'),
     ).toBe(false)
+  })
+
+  it('dispatches individual tasks outside sections alongside their section with unique lane ids', async () => {
+    const workspace = await makeWorkspace({
+      tasks: '- [ ] 1.1 Loose\n\n## 2. Section\n\n- [ ] 2.1 Inside\n',
+    })
+    const { change, tool } = workspace
+    const dispatched = (await tool.execute(
+      { action: 'dispatch', change, sha: SHA, runId: 'run-1', lanes: ['2. Section'] },
+      EXEC,
+    )) as {
+      lanes: Array<{ tag: string; kind?: string; title: string }>
+      reviewStarts: Array<{ section?: string; task?: string }>
+    }
+    expect(dispatched.lanes).toHaveLength(2)
+    expect(new Set(dispatched.lanes.map((lane) => lane.tag)).size).toBe(2)
+    expect(dispatched.lanes.map((lane) => lane.kind).sort()).toEqual(['section', 'task'])
+    expect(dispatched.reviewStarts).toHaveLength(2)
+    expect(dispatched.reviewStarts.some((start) => start.section === '2. Section')).toBe(true)
+    expect(dispatched.reviewStarts.some((start) => typeof start.task === 'string')).toBe(true)
   })
 
   it('refuses pull-request confirmation when GitHub reports another head commit', async () => {
