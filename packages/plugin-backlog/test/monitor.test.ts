@@ -893,12 +893,17 @@ describe('monitor context and successor rules', () => {
     await mkdir(join(current.root, '.dsh', 'backlog', 'archives'), { recursive: true })
     await writeFile(
       join(current.root, '.dsh', 'backlog', 'archives', '5.json'),
-      `${JSON.stringify({ change: 'auth', pullRequest: 5, h1: HEAD, preparedAt: new Date(APPROVED_AT).toISOString() })}\n`,
+      `${JSON.stringify({ change: 'auth', pullRequest: 5, h1: HEAD, reviewId: 5, digest: 'a'.repeat(64), preparedAt: new Date(APPROVED_AT).toISOString() })}\n`,
       'utf8',
     )
     await mkdir(join(current.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
+    await writeFile(
+      join(current.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
     const nowHolder = { value: NOW }
     const { acquireCheckoutLock } = await import('../src/host/state.ts')
     const lockGit = new Stub((command, args) =>
@@ -914,12 +919,27 @@ describe('monitor context and successor rules', () => {
       now: () => NOW,
     })
     const slowGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
       if (command === 'git' && args[0] === 'rev-parse') {
         nowHolder.value = NOW + 5_000
         return ok(`${HEAD}\n`)
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        if (revision === HEAD && prefix === 'openspec/changes/auth') {
+          return ok('openspec/changes/auth/proposal.md\0')
+        }
+        return ok('')
+      }
+      if (command === 'git' && args[0] === 'show') {
+        if (args[1] === `${HEAD}:openspec/changes/auth/proposal.md`) return ok('Fixes #7\n')
+        return ok('')
       }
       if (command === 'git' && args[0] === 'status') {
         return ok(
@@ -949,7 +969,14 @@ describe('monitor context and successor rules', () => {
           JSON.stringify({
             headRefName: 'automation/impl/auth',
             headRefOid: HEAD,
+            baseRefName: 'main',
             state: 'OPEN',
+            author: { login: 'app/dsh-agent', is_bot: true },
+            headRepository: { nameWithOwner: 'owner/repo' },
+            headRepositoryOwner: { login: 'owner' },
+            statusCheckRollup: [
+              { __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            ],
             reviews: [
               {
                 id: 5,
@@ -2731,6 +2758,14 @@ describe('monitor write actions', () => {
     ])
     const applied: string[] = []
     let head = H2
+    const changeFiles: Readonly<Record<string, string>> = {
+      'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+      'openspec/changes/auth/specs/auth/spec.md':
+        '## ADDED Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n',
+    }
+    const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
+    const specBefore = '# Auth Specification\n\n## Purpose\nAuth.\n\n## Requirements\n'
+    const specAfter = `${specBefore}\n### Requirement: Auth\n\nThe system SHALL authenticate.\n`
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('automation/impl/auth\n')
@@ -2738,7 +2773,50 @@ describe('monitor write actions', () => {
       if (args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
+      if (args[0] === 'rev-list') return ok(`${H2} ${H1}\n`)
+      if (args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+        if (revision === H1) {
+          return ok(
+            Object.keys(changeFiles)
+              .filter((path) => path.startsWith(normalized))
+              .map((path) => `${path}\0`)
+              .join(''),
+          )
+        }
+        if (revision === H2 && prefix === 'openspec/changes/archive') {
+          return ok(
+            Object.keys(changeFiles)
+              .map((path) => `${archiveBase}/${path.slice('openspec/changes/auth/'.length)}\0`)
+              .join(''),
+          )
+        }
+        return ok('')
+      }
+      if (args[0] === 'show') {
+        const shown = args[1] ?? ''
+        if (shown === `${H1}:openspec/specs/auth/spec.md`) return ok(specBefore)
+        if (shown === `${H2}:openspec/specs/auth/spec.md`) return ok(specAfter)
+        for (const [path, content] of Object.entries(changeFiles)) {
+          const relative = path.slice('openspec/changes/auth/'.length)
+          if (shown === `${H1}:${path}`) return ok(content)
+          if (shown === `${H2}:${archiveBase}/${relative}`) return ok(content)
+        }
+        return ok('')
+      }
       if (args[0] === 'diff') {
+        if (args.includes('--name-status')) {
+          return ok(
+            [
+              `R100\topenspec/changes/auth/proposal.md\t${archiveBase}/proposal.md`,
+              `R100\topenspec/changes/auth/specs/auth/spec.md\t${archiveBase}/specs/auth/spec.md`,
+              'M\topenspec/specs/auth/spec.md',
+              '',
+            ].join('\n'),
+          )
+        }
         const patch = patches.get(`${args[1]} ${args[2]}`)
         return patch === undefined
           ? { exitCode: 1, stdout: '', stderr: 'unexpected diff range' }
@@ -2755,6 +2833,10 @@ describe('monitor write actions', () => {
       if (args[0] === 'commit') {
         head = H4
         return ok()
+      }
+      if (args[0] === 'push') return ok()
+      if (args[0] === 'ls-remote') {
+        return ok(`${head}\trefs/heads/automation/impl/auth\n`)
       }
       return ok()
     })
@@ -2878,6 +2960,8 @@ describe('monitor write actions', () => {
       'Fixes #7\n',
       'utf8',
     )
+    await mkdir(join(current.root, 'openspec', 'specs', 'auth'), { recursive: true })
+    await writeFile(join(current.root, 'openspec', 'specs', 'auth', 'spec.md'), specBefore, 'utf8')
     const restored = (await tool.execute(
       { action: 'unarchive', pullRequest: 5, runId: 'run-1' },
       EXEC,
@@ -3195,7 +3279,8 @@ describe('monitor write actions', () => {
         submitted_at: '2026-01-01T03:00:00.000Z',
       },
     ]
-    const headHolder = { value: HEAD }
+    const restoredHead = 'c'.repeat(40)
+    const headHolder = { value: NEXT }
     const {
       root,
       gh,
@@ -3223,7 +3308,7 @@ describe('monitor write actions', () => {
         change: 'auth',
         pullRequest: 5,
         h1: HEAD,
-        h2: HEAD,
+        h2: NEXT,
         archivedAt: '2026-01-01T02:00:00.000Z',
       },
     })
@@ -3247,6 +3332,8 @@ describe('monitor write actions', () => {
       'Fixes #7\n',
       'utf8',
     )
+    await mkdir(join(root, 'openspec', 'specs', 'auth'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'specs', 'auth', 'spec.md'), ARCHIVE_SPEC_BEFORE, 'utf8')
     const { acquireCheckoutLock } = await import('../src/host/state.ts')
     const lockGit = new Stub((command, args) =>
       command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
@@ -3260,15 +3347,26 @@ describe('monitor write actions', () => {
       waitMs: 0,
       now: () => NOW,
     })
-    const restoreGit = new Stub((command, args) =>
-      command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref'
-        ? ok('automation/impl/auth\n')
-        : command === 'git' && args[0] === 'rev-parse'
-          ? ok(`${NEXT}\n`)
-          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
-            ? ok('https://github.com/owner/repo.git\n')
-            : ok(),
-    )
+    let restoreHead = NEXT
+    const restoreGit = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/auth\n')
+      }
+      if (args[0] === 'rev-parse') return ok(`${restoreHead}\n`)
+      if (args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (args[0] === 'commit') {
+        restoreHead = restoredHead
+        return ok()
+      }
+      if (args[0] === 'push' || args[0] === 'mv') return ok()
+      if (args[0] === 'ls-remote') {
+        return ok(`${restoreHead}\trefs/heads/automation/impl/auth\n`)
+      }
+      return archiveSuccessorGitResult(args) ?? ok()
+    })
     const restoreTool = buildMonitorTool({
       resolveRoot: () => root,
       gh,
@@ -3282,9 +3380,9 @@ describe('monitor write actions', () => {
     })
     expect(
       await restoreTool.execute({ action: 'unarchive', pullRequest: 5, runId: 'run-1' }, EXEC),
-    ).toMatchObject({ ok: true, head: NEXT })
+    ).toMatchObject({ ok: true, head: restoredHead })
     expect(restoreGit.calls.some((call) => call.args[0] === 'mv')).toBe(true)
-    headHolder.value = NEXT
+    headHolder.value = restoredHead
     const after = (await restoreTool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
