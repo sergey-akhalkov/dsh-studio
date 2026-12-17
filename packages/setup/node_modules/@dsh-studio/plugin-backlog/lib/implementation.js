@@ -865,36 +865,79 @@ export function implementationBranch(change) {
 export function laneHandoffFile(workspace, change) {
     return join(workspace, '.dsh', 'workflows', 'lane-handoff', `${change}.json`);
 }
-/**
- * Resolve the dedicated change worktree that owns the implementation branch,
- * keeping the automation root for claims, receipts, and monitor records.
- */
-export async function resolveChangeWorkspace(input) {
-    if (!CHANGE_NAME.test(input.change))
-        return input.root;
-    const listing = await input.git
-        .run('git', ['worktree', 'list', '--porcelain'], {
-        cwd: input.root,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-        .catch(() => undefined);
-    if (listing === undefined || listing.exitCode !== 0)
-        return input.root;
-    const wanted = `refs/heads/${implementationBranch(input.change)}`;
-    for (const block of listing.stdout.split(/\r?\n\r?\n/u)) {
+function parseWorktreeList(stdout) {
+    const entries = [];
+    for (const block of stdout.split(/\r?\n\r?\n/u)) {
         const lines = block.split(/\r?\n/u);
         const path = lines
             .find((line) => line.startsWith('worktree '))
             ?.slice('worktree '.length)
             .trim();
-        const ref = lines
+        const branch = lines
             .find((line) => line.startsWith('branch '))
             ?.slice('branch '.length)
             .trim();
-        if (path !== undefined && path !== '' && ref === wanted)
-            return path;
+        if (path !== undefined && path !== '') {
+            entries.push({ path, ...(branch === undefined || branch === '' ? {} : { branch }) });
+        }
     }
-    return input.root;
+    return entries;
+}
+function implementationWorktreePath(root, change) {
+    return join(dirname(root), `${basename(root)}-change-${change}`);
+}
+export async function resolveChangeWorkspace(input) {
+    if (!CHANGE_NAME.test(input.change))
+        fail(`"${input.change}" is not a change name`);
+    const signal = input.signal === undefined ? {} : { signal: input.signal };
+    const listing = await input.git
+        .run('git', ['worktree', 'list', '--porcelain'], { cwd: input.root, ...signal })
+        .catch(() => undefined);
+    if (listing === undefined || listing.exitCode !== 0) {
+        fail(`the git worktree mapping for "${input.change}" could not be read: ${listing === undefined ? 'git worktree list failed' : firstLine(listing.stderr) || 'git worktree list failed'}`);
+    }
+    const branch = implementationBranch(input.change);
+    const wanted = `refs/heads/${branch}`;
+    const matches = parseWorktreeList(listing.stdout).filter((entry) => entry.branch === wanted);
+    if (matches.length > 1) {
+        fail(`more than one worktree claims refs/heads/${branch}; reconcile the worktree mapping before continuing`);
+    }
+    const match = matches[0];
+    if (match !== undefined)
+        return match.path;
+    fail(`no dedicated implementation worktree for ${branch} was found; dispatch the change to create it or repair the git worktree mapping`);
+}
+async function ensureImplementationWorktree(input) {
+    const signal = input.signal === undefined ? {} : { signal: input.signal };
+    const branch = implementationBranch(input.change);
+    const wanted = `refs/heads/${branch}`;
+    const listing = await input.git
+        .run('git', ['worktree', 'list', '--porcelain'], { cwd: input.root, ...signal })
+        .catch(() => undefined);
+    if (listing === undefined || listing.exitCode !== 0) {
+        fail(`the git worktree mapping for "${input.change}" could not be read: ${listing === undefined ? 'git worktree list failed' : firstLine(listing.stderr) || 'git worktree list failed'}`);
+    }
+    const matches = parseWorktreeList(listing.stdout).filter((entry) => entry.branch === wanted);
+    if (matches.length > 1) {
+        fail(`more than one worktree claims refs/heads/${branch}; reconcile the worktree mapping before dispatch`);
+    }
+    const existing = matches[0];
+    if (existing !== undefined)
+        return existing.path;
+    const path = implementationWorktreePath(input.root, input.change);
+    const pathExists = await access(path).then(() => true, () => false);
+    if (pathExists) {
+        fail(`the implementation worktree path ${path} exists without branch ${branch}; local work is preserved and the dispatch stops`);
+    }
+    await input.guard('implementation worktree creation');
+    const added = await input.git.run('git', ['worktree', 'add', path, branch], {
+        cwd: input.root,
+        ...signal,
+    });
+    if (added.exitCode !== 0) {
+        fail(`the implementation worktree could not be created: ${firstLine(added.stderr)}`);
+    }
+    return path;
 }
 /** Record the dispatched lanes and, when readable, their delivered lane heads. */
 export async function writeLaneHandoff(input) {
@@ -908,8 +951,8 @@ export async function writeLaneHandoff(input) {
         let head;
         if (entry.worktree !== undefined) {
             const result = await input.git
-                .run('git', ['-C', entry.worktree, 'rev-parse', 'HEAD'], {
-                cwd: input.workspace,
+                .run('git', ['rev-parse', 'HEAD'], {
+                cwd: entry.worktree,
                 ...(input.signal === undefined ? {} : { signal: input.signal }),
             })
                 .catch(() => undefined);
@@ -1138,6 +1181,15 @@ export async function dispatchLanes(input) {
         }
         baseRevision = tip;
     }
+    // The assembled implementation branch gets its own worktree before any lane
+    // assignment; the automation root keeps the lock, claims, and records.
+    const workspace = await ensureImplementationWorktree({
+        root: input.root,
+        change: input.change,
+        git: input.git,
+        guard: guardRefs,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
     if (isDirect)
         preparedRevision = baseRevision;
     if (isDirect) {
@@ -1416,12 +1468,7 @@ export async function dispatchLanes(input) {
         ...(queued.length === 0 ? {} : { queued }),
     });
     await writeLaneHandoff({
-        workspace: await resolveChangeWorkspace({
-            root: input.root,
-            change: input.change,
-            git: input.git,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        }),
+        workspace,
         change: input.change,
         git: input.git,
         lanes: allLanes.map((dispatch) => ({ tag: dispatch.tag })),
@@ -2255,10 +2302,10 @@ async function verifyIntegratedReviews(input) {
                 ...(fact === undefined ? {} : { fact }),
             });
         }
-        const status = await assignmentStatus(input.root, kind === 'task' && taskId !== undefined
+        const status = await assignmentStatus(assigned.worktree, kind === 'task' && taskId !== undefined
             ? {
                 change: input.change,
-                worktree: input.root,
+                worktree: assigned.worktree,
                 startingRevision,
                 kind: 'task',
                 taskId,
@@ -2267,7 +2314,7 @@ async function verifyIntegratedReviews(input) {
             }
             : {
                 change: input.change,
-                worktree: input.root,
+                worktree: assigned.worktree,
                 startingRevision,
                 kind: 'section',
                 sectionKey,
@@ -2284,6 +2331,34 @@ async function verifyIntegratedReviews(input) {
             fail(`the integrated inputs of "${input.change}" (${assigned.title}) do not match a current task-review PASS (${status.reason}); run the affected task review again before publication`);
         }
     }
+    // The assembled branch must include every delivered lane head recorded in
+    // the shared handoff; a local review record in another worktree is never
+    // required here.
+    const handoff = await readStateJson(laneHandoffFile(input.workspace, input.change));
+    const delivered = new Map();
+    for (const lane of handoff?.lanes ?? []) {
+        if (isRecord(lane) &&
+            typeof lane.lane === 'string' &&
+            typeof lane.head === 'string' &&
+            COMMIT.test(lane.head)) {
+            delivered.set(lane.lane, lane.head);
+        }
+    }
+    for (const assigned of assignment.lanes) {
+        if (!isRecord(assigned) || typeof assigned.tag !== 'string')
+            continue;
+        const head = delivered.get(assigned.tag);
+        if (head === undefined) {
+            fail(`the lane handoff of "${input.change}" carries no readable delivered head for ${assigned.tag}; deliver the lane commits before publication`);
+        }
+        const included = await input.git.run('git', ['merge-base', '--is-ancestor', head, input.assembledHead], {
+            cwd: input.workspace,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (included.exitCode !== 0) {
+            fail(`the delivered lane head ${head} of ${assigned.tag} is not included in the assembled branch ${input.assembledHead}; merge the lane before publication`);
+        }
+    }
 }
 export async function openImplementationPullRequest(input) {
     const change = input.change.trim();
@@ -2294,14 +2369,21 @@ export async function openImplementationPullRequest(input) {
         fail('an implementation pull request needs the run that holds the checkout lock');
     }
     const branch = implementationBranch(change);
+    const workspace = await resolveChangeWorkspace({
+        root: input.root,
+        change,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
     const options = {
-        cwd: input.root,
+        cwd: workspace,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
     // The lock is the publication authority: a run that lost the shared checkout
     // publishes nothing, and the checkout must still be on the branch it pushes.
     const refused = await checkoutRefusal({
         root: input.root,
+        checkout: workspace,
         runId,
         git: input.git,
         job: PUBLICATION_JOB,
@@ -2376,7 +2458,7 @@ export async function openImplementationPullRequest(input) {
     if (status.stdout.trim() !== '') {
         fail('the implementation branch has uncommitted files; commit the code and generated files first');
     }
-    const changeDirectory = join(input.root, 'openspec', 'changes', change);
+    const changeDirectory = join(workspace, 'openspec', 'changes', change);
     const proposal = await readFile(join(changeDirectory, 'proposal.md'), 'utf8').catch(() => fail(`the implementation branch carries no plan for "${change}"`));
     const tasks = await readFile(join(changeDirectory, 'tasks.md'), 'utf8').catch(() => fail(`the implementation branch carries no tasks for "${change}"`));
     if (/^\s*[-*+]\s*\[ \]/mu.test(tasks)) {
@@ -2389,7 +2471,7 @@ export async function openImplementationPullRequest(input) {
     // A non-empty reviews directory is not evidence: every checked task needs the
     // current PASS the workflows status reports, so a FINDINGS, missing, or
     // partial record stops the push and the pull request.
-    const summary = await input.reviews.summaries(input.root, [change]);
+    const summary = await input.reviews.summaries(workspace, [change]);
     const coverage = isRecord(summary[change]) ? summary[change].tasks : undefined;
     if (!isRecord(coverage) ||
         typeof coverage.checked !== 'number' ||
@@ -2401,12 +2483,12 @@ export async function openImplementationPullRequest(input) {
         const missing = coverage.missing.map((entry) => String(entry));
         fail(`the checked tasks${missing.length === 0 ? '' : ` ${missing.join(', ')}`} of "${change}" have no current task-review PASS; the implementation pull request opens only after every checked task passes`);
     }
-    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === change);
+    const archived = (await changeNames(join(workspace, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === change);
     if (archived.length > 0) {
         fail('the implementation pull request already carries the archive; it opens before the archive');
     }
     const fetched = await input.git.run('git', ['fetch', '--quiet', 'origin', TARGET_BRANCH], {
-        cwd: input.root,
+        cwd: workspace,
         env: pushEnvironment(input.token),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
@@ -2416,7 +2498,7 @@ export async function openImplementationPullRequest(input) {
     const version = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:package.json`], options);
     if (version.exitCode !== 0)
         fail(`the target package.json could not be read: ${firstLine(version.stderr)}`);
-    const localVersion = await readFile(join(input.root, 'package.json'), 'utf8');
+    const localVersion = await readFile(join(workspace, 'package.json'), 'utf8');
     const versionOf = (text) => {
         try {
             const parsed = JSON.parse(text);
@@ -2531,26 +2613,25 @@ export async function openImplementationPullRequest(input) {
     // The integrated branch is what the owner reviews: every assigned unit must
     // still match its review evidence on these inputs, not only in the lane
     // worktree it was dispatched to originally.
-    const currentAssignment = (await readStateJson(laneAssignmentFile(input.root, change))) ?? assignment;
-    await verifyIntegratedReviews({
-        root: input.root,
-        change,
-        assignment: currentAssignment,
-        reviews: input.reviews,
-    });
     await writeLaneHandoff({
-        workspace: await resolveChangeWorkspace({
-            root: input.root,
-            change,
-            git: input.git,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        }),
+        workspace,
         change,
         git: input.git,
         lanes: assignment.lanes.map((lane) => ({
             tag: lane.tag,
             worktree: lane.worktree,
         })),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    const currentAssignment = (await readStateJson(laneAssignmentFile(input.root, change))) ?? assignment;
+    await verifyIntegratedReviews({
+        root: input.root,
+        workspace,
+        assembledHead: baseHead,
+        change,
+        assignment: currentAssignment,
+        reviews: input.reviews,
+        git: input.git,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     // Consumed evidence binds this PASS to the journal's confirmed assignment:
@@ -2600,6 +2681,7 @@ export async function openImplementationPullRequest(input) {
     };
     const beforePush = await checkoutRefusal({
         root: input.root,
+        checkout: workspace,
         runId,
         git: input.git,
         job: PUBLICATION_JOB,
@@ -2631,6 +2713,7 @@ export async function openImplementationPullRequest(input) {
     const pullRequestBody = body === '' ? `${refs}\n` : `${body}\n\n${refs}\n`;
     const beforeCreate = await checkoutRefusal({
         root: input.root,
+        checkout: workspace,
         runId,
         git: input.git,
         job: PUBLICATION_JOB,
@@ -2671,7 +2754,7 @@ export async function openImplementationPullRequest(input) {
         '--label',
         input.config.labels.changeApplying,
     ], {
-        cwd: input.root,
+        cwd: workspace,
         env: appTokenEnv(input.token),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
@@ -3331,15 +3414,28 @@ async function verifyRestorationCommit(input) {
             path: specPath,
             ...signal,
         });
-        const expectedMap = requirementBlocks(base ?? '');
-        const currentMap = requirementBlocks(current ?? '');
-        if ((base === undefined && current !== undefined && currentMap.size > 0) ||
-            (base !== undefined && current === undefined) ||
-            !sameRequirements(expectedMap, currentMap) ||
-            specOutsideRequirements(base ?? '') !== specOutsideRequirements(current ?? '')) {
+        if (base === undefined) {
+            if (current !== undefined) {
+                return {
+                    ok: false,
+                    reason: `the restored main spec ${specPath} at ${input.head} should not exist before the archive created it; the archive record is preserved`,
+                };
+            }
+            continue;
+        }
+        const parent = await gitFileAt({
+            git: input.git,
+            workspace: input.workspace,
+            revision: `${input.head}^`,
+            path: specPath,
+            ...signal,
+        });
+        if (current === undefined ||
+            parent === undefined ||
+            !specSynchronizationMatches(current, entry.delta, parent)) {
             return {
                 ok: false,
-                reason: `the restored main spec ${specPath} at ${input.head} still differs from the pre-archive spec; the archive record is preserved`,
+                reason: `the restored main spec ${specPath} at ${input.head} does not reverse only the verified archive synchronization; the archive record is preserved`,
             };
         }
     }
@@ -4342,6 +4438,11 @@ export async function unarchiveChange(input) {
     const moved = await input.git.run('git', ['mv', repositoryPath(`archive/${archivedDirectory}`), repositoryPath(input.change)], { cwd: workspace });
     if (moved.exitCode !== 0)
         return { ok: false, reason: firstLine(moved.stderr) };
+    const specsBeforeRestore = new Map();
+    for (const entry of deltas) {
+        const specPath = `openspec/specs/${entry.capability}/spec.md`;
+        specsBeforeRestore.set(specPath, await readFile(join(workspace, specPath), 'utf8').catch(() => undefined));
+    }
     if (diff.stdout.trim() !== '') {
         const patch = join(input.root, '.dsh', 'backlog', `unarchive-${String(input.pullRequest)}.patch`);
         const beforeApply = await lockRefusal(input, 'unarchive', { branch, revision: baseHead }, workspace);
@@ -4372,14 +4473,22 @@ export async function unarchiveChange(input) {
             ...signal,
         });
         const currentSpec = await readFile(join(workspace, specPath), 'utf8').catch(() => undefined);
-        if ((base === undefined && currentSpec !== undefined) ||
-            (base !== undefined &&
-                (currentSpec === undefined ||
-                    !sameRequirements(requirementBlocks(base), requirementBlocks(currentSpec)) ||
-                    specOutsideRequirements(base) !== specOutsideRequirements(currentSpec)))) {
+        const beforeSpec = specsBeforeRestore.get(specPath);
+        if (base === undefined) {
+            if (currentSpec !== undefined) {
+                return {
+                    ok: false,
+                    reason: `the restored main spec ${specPath} should not exist before the archive created it; the archive record is preserved`,
+                };
+            }
+            continue;
+        }
+        if (currentSpec === undefined ||
+            beforeSpec === undefined ||
+            !specSynchronizationMatches(currentSpec, entry.delta, beforeSpec)) {
             return {
                 ok: false,
-                reason: `the restored main spec ${specPath} does not match the pre-archive spec; the archive record is preserved`,
+                reason: `the restored main spec ${specPath} does not reverse only the verified archive synchronization; the archive record is preserved`,
             };
         }
     }

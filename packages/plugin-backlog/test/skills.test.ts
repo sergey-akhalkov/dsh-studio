@@ -15,7 +15,7 @@ function prose(text: string): string {
 }
 
 describe('backlog job skills', () => {
-  it('rejects obsolete change quotas and H2 approval instructions', () => {
+  it('rejects obsolete change quotas and single-approval archive instructions', () => {
     for (const name of [
       'backlog',
       'backlog-proposal',
@@ -29,6 +29,9 @@ describe('backlog job skills', () => {
       expect(text).not.toContain('H2 approval are the merge permission')
       expect(text).not.toContain("waits for the owner's `APPROVED` review on H2")
       expect(text).not.toContain('the implementation H1/H2 approvals')
+      expect(text).not.toMatch(
+        /single[- ]approval|one approval|no H2 approval|never requests H2 approval|without asking for a second approval|standing H1 approval authorizes/iu,
+      )
     }
     for (const name of [
       'backlog',
@@ -38,8 +41,17 @@ describe('backlog job skills', () => {
     ]) {
       const text = prose(skill(name))
       expect(text).toMatch(/openspec-(explore|propose|apply)/u)
+      if (name === 'backlog-proposal') {
+        expect(text).toContain('no per-run or change-count cap')
+      }
+      if (name === 'backlog-implementation') {
+        expect(text).toContain('no change-count cap')
+      }
+    }
+    for (const name of ['backlog', 'backlog-implementation', 'backlog-monitor']) {
+      const text = prose(skill(name))
       expect(text).toMatch(
-        /no change-count cap|uncapped|never requests H2 approval|single approval|one approval|single-approval/u,
+        /separate (?:`APPROVED` review|archive-head approval|approval)|its own approval|separate approvals/iu,
       )
     }
     expect(prose(skill('backlog'))).toContain('target: new_once')

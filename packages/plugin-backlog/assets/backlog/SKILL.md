@@ -147,7 +147,7 @@ never modifies provider billing.
   label events request a stage; status labels grant no authority. The preflight requires all nine
   plus the existing approval, automation, discovery, and priority labels.
 
-## Issue sessions and single-approval archive
+## Issue sessions and the two archive approvals
 
 Each participating issue gets one persistent Harness task (`target: new_once`) and one unique
 repository/issue/task/session binding in the automation checkout. The first delivery records the
@@ -156,11 +156,13 @@ serialized per issue and parallel across issues. The optional public `sessionId`
 description is maintained only by the Host marker operation (preserving owner text and unrelated
 markers), is verified against local ownership before delivery, and never grants authority.
 
-One owner approval of the presented implementation head H1 authorizes the archive-only successor H2
-and its merge while the approval remains live; no H2 approval is requested. The monitor rechecks the
-H1 approval before archive publication and before merge, restores the active change on a late remark
-or revoked approval, and reports incompatible branch protection without bypass. Release pull
-requests remain owner-merged; removals stop for the owner's major decision.
+The owner's approval of the presented implementation head H1 authorizes archiving H1 only. The
+monitor then presents the current archive head (H2 or a verified clean base successor) and waits
+for the owner's separate APPROVED review on that presented commit, in addition to green checks and
+the verified H1 adoption receipt and archive-only transition. It restores the active change on a
+late remark or revoked approval, reports incompatible branch protection without bypass, and never
+merges an archive head without its own approval. Release pull requests remain owner-merged;
+removals stop for the owner's major decision.
 
 ## Writes, claims, and state
 
@@ -229,4 +231,3 @@ Rejected drafts stay private and are never retried or replaced for that occurren
 
 ### Final performance notes
 - Comment authorization recognizes bare CLI app login only with viewerDidAuthor/app identity; unknown bare logins preserve pending comments. Incomplete app/ issue authors stay unknown. Terminal recovery preserves report and researchSessions. Remainders re-check all four existing-work sources, criteria, and D8 materiality. Minimum operators cover word/digit counts and colon forms.
-

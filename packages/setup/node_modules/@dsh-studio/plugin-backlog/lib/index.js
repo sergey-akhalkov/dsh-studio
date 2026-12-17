@@ -80,12 +80,12 @@ const SKILLS = [
     {
         name: 'backlog-implementation',
         directory: 'backlog-implementation',
-        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the single-approval archive-only H2 merge on green, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive, obtain the separate archive-head approval on H2 or its verified clean successor, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
     },
     {
         name: 'backlog-monitor',
         directory: 'backlog-monitor',
-        description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+        description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the H1 archive approval and separate archive-head approval flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
     },
     {
         name: 'backlog-dependency-update',
@@ -257,7 +257,33 @@ export function apply(ctx) {
     /** The workflows services are optional; the job stops with a remedy when absent. */
     const reviews = () => {
         try {
-            return ctx.get('workflowsReviewStatus');
+            const service = ctx.get('workflowsReviewStatus');
+            if (!isRecord(service) || typeof service.summaries !== 'function')
+                return undefined;
+            const summaries = service.summaries.bind(service);
+            return {
+                summaries,
+                ...(typeof service.integrationPass === 'function'
+                    ? {
+                        integrationPass: service.integrationPass.bind(service),
+                    }
+                    : {}),
+                ...(typeof service.integrationStatus === 'function'
+                    ? {
+                        integrationStatus: service.integrationStatus.bind(service),
+                    }
+                    : {}),
+                ...(typeof service.sectionVerdicts === 'function'
+                    ? {
+                        sectionVerdicts: service.sectionVerdicts.bind(service),
+                    }
+                    : {}),
+                ...(typeof service.assignmentStatus === 'function'
+                    ? {
+                        assignmentStatus: service.assignmentStatus.bind(service),
+                    }
+                    : {}),
+            };
         }
         catch {
             return undefined;
@@ -265,7 +291,18 @@ export function apply(ctx) {
     };
     const receipts = () => {
         try {
-            return ctx.get('workflowsAutomationReceipt');
+            const service = ctx.get('workflowsAutomationReceipt');
+            if (!isRecord(service) ||
+                typeof service.verify !== 'function' ||
+                typeof service.planDigest !== 'function' ||
+                typeof service.issue !== 'function') {
+                return undefined;
+            }
+            return {
+                verify: service.verify.bind(service),
+                planDigest: service.planDigest.bind(service),
+                issue: service.issue.bind(service),
+            };
         }
         catch {
             return undefined;
@@ -285,7 +322,16 @@ export function apply(ctx) {
     };
     const mergeGate = () => {
         try {
-            return ctx.get('workflowsMergeGate');
+            const service = ctx.get('workflowsMergeGate');
+            if (!isRecord(service) ||
+                typeof service.authorize !== 'function' ||
+                typeof service.baseUpdate !== 'function') {
+                return undefined;
+            }
+            return {
+                authorize: service.authorize.bind(service),
+                baseUpdate: service.baseUpdate.bind(service),
+            };
         }
         catch {
             return undefined;
