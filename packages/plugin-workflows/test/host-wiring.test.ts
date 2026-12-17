@@ -13047,6 +13047,8 @@ describe('restart supersede through the fresh round', () => {
       process.env.DSH_WORKFLOWS_HOST_KEY = KEY
       const workspace = await tempWorkspace()
       const change = join(workspace, 'openspec', 'changes', 'auth')
+      const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
+      const taskId = taskIdOf('Only task')
       await mkdir(join(change, 'specs', 'auth'), { recursive: true })
       await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
       await writeFile(join(change, 'proposal.md'), '# Proposal\n', 'utf8')
@@ -13056,6 +13058,24 @@ describe('restart supersede through the fresh round', () => {
         '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n',
         'utf8',
       )
+      if (entry.definition === 'integration-review') {
+        await mkdir(join(change, 'reviews'), { recursive: true })
+        await writeFile(
+          join(change, 'reviews', `${taskId}.json`),
+          JSON.stringify({
+            rule: 'task-review',
+            change: 'auth',
+            scope: 'task',
+            taskId,
+            digest: 'a'.repeat(64),
+            verdict: 'PASS',
+            findings: [],
+            target: { provider: 'spawn' },
+            time: '2026-01-01T00:00:00.000Z',
+          }),
+          'utf8',
+        )
+      }
       const git = (...args: string[]): void => {
         execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
       }
@@ -13064,6 +13084,29 @@ describe('restart supersede through the fresh round', () => {
       git('config', 'user.email', 'review@example.test')
       git('add', '-A')
       git('commit', '-m', 'init')
+      if (entry.definition === 'integration-review') {
+        const { currentSpecDigest } = await import('../src/host/evidence.ts')
+        const digest = await currentSpecDigest(workspace, 'auth')
+        if (digest === undefined) throw new Error('missing spec digest')
+        await mkdir(join(workspace, '.dsh', 'workflows', 'records', 'spec-review', 'auth'), {
+          recursive: true,
+        })
+        await writeFile(
+          join(workspace, '.dsh', 'workflows', 'records', 'spec-review', 'auth', 'spec.json'),
+          JSON.stringify({
+            rule: 'spec-review',
+            change: 'auth',
+            phase: 'spec',
+            scope: 'whole',
+            digest,
+            verdict: 'PASS',
+            findings: [],
+            target: { provider: 'spawn' },
+            time: '2026-01-01T00:00:00.000Z',
+          }),
+          'utf8',
+        )
+      }
       const releases: Array<() => void> = []
       const runtime = {
         getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
@@ -13086,9 +13129,8 @@ describe('restart supersede through the fresh round', () => {
       await new Promise((resolve) => setTimeout(resolve, 200))
       const runs = await import('../src/host/runs.ts')
       const { HostAuth } = await import('../src/host/host-auth.ts')
-      const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-      const context = entry.context(taskIdOf('Only task'), sectionRecordId('1'))
+      const context = entry.context(taskId, sectionRecordId('1'))
       // Recovery left the predecessor interrupted with its review step open; the
       // fresh round for the same unit is the next close's dispatch.
       const predecessor = runs.setRunStatus(
@@ -13134,7 +13176,7 @@ describe('restart supersede through the fresh round', () => {
       // The supersede writes no review record; the fresh round is still held.
       expect(
         await readdir(join(workspace, '.dsh', 'workflows', 'records')).catch(() => []),
-      ).toEqual([])
+      ).toEqual(entry.definition === 'integration-review' ? ['spec-review'] : [])
       expect(releases.length).toBe(1)
       releases.shift()?.()
     }
