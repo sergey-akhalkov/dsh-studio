@@ -55,7 +55,12 @@ const ENABLED = {
   assessmentIntervalSeconds: 900,
 } as const
 
-function ownerEvent(overrides: Partial<OwnerEventInput> = {}): OwnerEventInput {
+type OwnerEventOverrides = Omit<Partial<OwnerEventInput>, 'scope'> & {
+  readonly scope?: OwnerEventInput['scope'] | null
+}
+
+function ownerEvent(overrides: OwnerEventOverrides = {}): OwnerEventInput {
+  const { scope, ...rest } = overrides
   return {
     eventId: 'event-1',
     sourceKind: 'direct_owner_event',
@@ -64,7 +69,10 @@ function ownerEvent(overrides: Partial<OwnerEventInput> = {}): OwnerEventInput {
     workspaceId: '/workspace',
     repositoryId: '/workspace',
     text: 'implement alpha, beta and gamma',
-    ...overrides,
+    ...(scope === null
+      ? {}
+      : { scope: scope ?? { kind: 'changes', changes: ['alpha', 'beta', 'gamma'] } }),
+    ...rest,
   }
 }
 
@@ -280,7 +288,12 @@ describe('automatic owner intake and complete scope reconciliation', () => {
 
   it('rejects first-call expansion of targets, paths, completion and delegation without admission', async () => {
     const { service, counts } = setup()
-    const intake = await service.recordOwnerEvent(ownerEvent({ text: 'implement alpha' }))
+    const intake = await service.recordOwnerEvent(
+      ownerEvent({
+        text: 'implement alpha',
+        scope: { kind: 'changes', changes: ['alpha'] },
+      }),
+    )
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
     const addedTarget = await service.begin(OWNER, {
@@ -358,7 +371,12 @@ describe('automatic owner intake and complete scope reconciliation', () => {
 
     const restricted = setup()
     const restrictedAuth = await restricted.service.recordOwnerEvent(
-      ownerEvent({ text: 'implement alpha alone without subagents' }),
+      ownerEvent({
+        text: 'implement alpha alone without subagents',
+        scope: { kind: 'changes', changes: ['alpha'] },
+        parallel: false,
+        childDelegation: 'forbidden',
+      }),
     )
     expect(restrictedAuth.status).toBe('authorized')
     if (restrictedAuth.status !== 'authorized') return
@@ -385,7 +403,7 @@ describe('automatic owner intake and complete scope reconciliation', () => {
   it('pins the active-changes inventory at authorization time', async () => {
     const { service, changes } = setup()
     const pinned = await service.recordOwnerEvent(
-      ownerEvent({ text: 'implement all active changes' }),
+      ownerEvent({ text: 'implement all active changes', scope: { kind: 'active_changes' } }),
     )
     expect(pinned.status).toBe('authorized')
     if (pinned.status !== 'authorized') return
@@ -418,7 +436,7 @@ describe('automatic owner intake and complete scope reconciliation', () => {
   it('records an unresolved owner decision and accepts authenticated clarification', async () => {
     const { service } = setup()
     const ambiguous = await service.recordOwnerEvent(
-      ownerEvent({ text: 'implement the workflow somehow' }),
+      ownerEvent({ text: 'implement the workflow somehow', scope: null }),
     )
     expect(ambiguous.status).toBe('unresolved')
     if (ambiguous.status === 'unresolved') {
@@ -456,7 +474,7 @@ describe('automatic owner intake and complete scope reconciliation', () => {
     expect(accepted.lanes[0]?.kind).toBe('adhoc')
   })
 
-  it('ignores non-owner provenance and exploration requests without creating executions', async () => {
+  it('ignores non-owner provenance and keeps unrecognized owner text pending', async () => {
     const { service, counts } = setup()
     for (const sourceKind of [
       'delegated_message',
@@ -471,9 +489,16 @@ describe('automatic owner intake and complete scope reconciliation', () => {
       expect(ignored.status).toBe('ignored')
     }
     const exploration = await service.recordOwnerEvent(
-      ownerEvent({ eventId: 'explore-1', text: 'Explore the codebase and propose options' }),
+      ownerEvent({
+        eventId: 'explore-1',
+        text: 'Explore the codebase and propose options',
+        scope: null,
+      }),
     )
-    expect(exploration.status).toBe('ignored')
+    expect(exploration.status).toBe('unresolved')
+    if (exploration.status === 'unresolved') {
+      expect(exploration.code).toBe('OWNER_DECISION_REQUIRED')
+    }
     const begin = await service.begin(OWNER, {
       scope: { kind: 'changes', changes: ['alpha'] },
       completion: 'implement',
@@ -485,10 +510,15 @@ describe('automatic owner intake and complete scope reconciliation', () => {
 
   it('is idempotent on replay, rejects foreign callers, and refuses stale authority or plans', async () => {
     const { service, changes, counts } = setup()
-    const first = await service.recordOwnerEvent(ownerEvent({ text: 'implement alpha' }))
+    const alphaScope = { kind: 'changes', changes: ['alpha'] } as const
+    const first = await service.recordOwnerEvent(
+      ownerEvent({ text: 'implement alpha', scope: alphaScope }),
+    )
     expect(first.status).toBe('authorized')
     if (first.status !== 'authorized') return
-    const replay = await service.recordOwnerEvent(ownerEvent({ text: 'implement alpha' }))
+    const replay = await service.recordOwnerEvent(
+      ownerEvent({ text: 'implement alpha', scope: alphaScope }),
+    )
     expect(replay.status).toBe('authorized')
     if (replay.status === 'authorized') {
       expect(replay.created).toBe(false)
@@ -542,7 +572,9 @@ describe('automatic owner intake and complete scope reconciliation', () => {
     if (revision.status !== 'authorized') return
     expect(revision.scopeRevision).toBe(2)
     expect(revision.executionId).toBe(first.executionId)
-    const oldReplay = await service.recordOwnerEvent(ownerEvent({ text: 'implement alpha' }))
+    const oldReplay = await service.recordOwnerEvent(
+      ownerEvent({ text: 'implement alpha', scope: alphaScope }),
+    )
     expect(oldReplay.status).toBe('unresolved')
     if (oldReplay.status === 'unresolved') expect(oldReplay.code).toBe('SCOPE_REVISION_STALE')
   })
@@ -863,28 +895,37 @@ describe('section 2 review regressions', () => {
     }
   }
 
-  it('ignores research requests and explicit implementation prohibitions before intake', async () => {
+  it('never turns owner prose or non-English text into a standalone scope', async () => {
     const fx = namedFixture()
-    const { service, counts } = saved({ resolver: fx.resolver })
+    const { service, counts, saved: savedState } = saved({ resolver: fx.resolver })
     for (const [index, text] of [
+      'Срочно исправь корневой баг: довести до 100% ВСЕ доступные OpenSpec-изменения Ponytail/OpenSpec build/gen origin/main stash/revert/commit',
+      'Implement the widget in src/widget.ts',
+      'Fix add-alpha',
       'Explain how to implement add-alpha. Do not implement anything.',
-      'Explain how to implement add-alpha.',
-      'Do not implement add-alpha; only research the options.',
-      'How should add-alpha be implemented?',
-      'Could you explain how to implement add-alpha?',
-      'Can you explain how to implement add-alpha?',
-      'Would you describe how to implement add-alpha?',
+      'Do not apply /openspec-apply-change add-alpha',
+      '/openspec-explore add-gamma',
+      '/openspec-propose add-beta',
+      'Archive add-gamma',
     ].entries()) {
       const result = await service.recordOwnerEvent(
-        ownerEvent({ eventId: `research-${String(index)}`, text }),
+        ownerEvent({ eventId: `prose-${String(index)}`, text, scope: null }),
       )
-      expect(result.status, text).toBe('ignored')
+      expect(result.status, text).toBe('unresolved')
+      if (result.status === 'unresolved') expect(result.code).toBe('OWNER_DECISION_REQUIRED')
     }
-    const ambiguous = await service.recordOwnerEvent(
-      ownerEvent({ eventId: 'ambiguous-1', text: 'Implement the workflow somehow' }),
-    )
-    expect(ambiguous.status).toBe('unresolved')
-    if (ambiguous.status === 'unresolved') expect(ambiguous.code).toBe('OWNER_DECISION_REQUIRED')
+    const persisted = savedState() as
+      | (ExecutionRegistryState & {
+          readonly executions: Record<string, unknown>
+          readonly authorizations: Record<string, unknown>
+          readonly pendingIntakes?: Record<string, { readonly message: string }>
+        })
+      | undefined
+    expect(Object.keys(persisted?.executions ?? {})).toEqual([])
+    expect(Object.keys(persisted?.authorizations ?? {})).toEqual([])
+    expect(Object.values(persisted?.pendingIntakes ?? {})).toHaveLength(1)
+    expect(JSON.stringify(persisted)).not.toContain('Ponytail/OpenSpec')
+    expect(JSON.stringify(persisted)).not.toContain('build/gen')
     const begin = await service.begin(OWNER, {
       scope: { kind: 'changes', changes: ['add-alpha'] },
       completion: 'implement',
@@ -893,13 +934,14 @@ describe('section 2 review regressions', () => {
     expect(counts().admits).toBe(0)
   })
 
-  it('registers a standalone task scope from an explicit owner path', async () => {
+  it('accepts only an explicit structured standalone task scope', async () => {
     const fx = namedFixture()
     const { service } = saved({ resolver: fx.resolver })
     const intake = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'standalone-1',
-        text: 'Implement the widget in src/widget.ts',
+        text: 'Implement the widget',
+        scope: { kind: 'task', description: 'Implement the widget', paths: ['src/widget.ts'] },
       }),
     )
     expect(intake.status).toBe('authorized')
@@ -909,67 +951,55 @@ describe('section 2 review regressions', () => {
     expect(Object.values(intake.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
   })
 
-  it('recognizes ordinary fix, add and update implementation requests automatically', async () => {
-    for (const [index, text] of [
-      'Fix add-alpha',
-      'Add tests for add-beta',
-      'Update add-gamma documentation',
+  it('recognizes only supported OpenSpec apply and archive commands', async () => {
+    for (const [index, [text, completion, change]] of [
+      ['/openspec-apply-change add-alpha', 'implement', 'add-alpha'],
+      ['/openspec-archive-change add-beta', 'archive', 'add-beta'],
+      ['/openspec-archive add-gamma', 'archive', 'add-gamma'],
     ].entries()) {
       const fx = namedFixture()
       const { service } = saved({ resolver: fx.resolver })
       const intake = await service.recordOwnerEvent(
-        ownerEvent({ eventId: `ordinary-${String(index)}`, text }),
-      )
-      expect(intake.status, text).toBe('authorized')
-      if (intake.status === 'authorized') expect(intake.authorization.units).toHaveLength(1)
-    }
-  })
-
-  it('recognizes OpenSpec slash commands and maps archive requests to the archive boundary', async () => {
-    for (const [index, [text, completion]] of [
-      ['/openspec-apply-change add-alpha', 'implement'],
-      ['/openspec-propose add-beta', 'implement'],
-      ['/openspec-explore add-gamma', 'implement'],
-      ['/openspec-archive-change add-alpha', 'archive'],
-      ['/openspec-archive add-beta', 'archive'],
-      ['Archive add-gamma', 'archive'],
-    ].entries()) {
-      const fx = namedFixture()
-      const { service } = saved({ resolver: fx.resolver })
-      const intake = await service.recordOwnerEvent(
-        ownerEvent({ eventId: `command-${String(index)}`, text }),
+        ownerEvent({ eventId: `command-${String(index)}`, text, scope: null }),
       )
       expect(intake.status, text).toBe('authorized')
       if (intake.status !== 'authorized') continue
-      expect(intake.authorization.units, text).toHaveLength(1)
-      expect(intake.authorization.completion, text).toBe(completion)
+      expect(intake.authorization.units).toEqual([change])
+      expect(intake.authorization.completion).toBe(completion)
     }
   })
 
-  it('recognizes an explicit owner target without an English verb', async () => {
+  it('accepts localized text only together with an explicit structured scope', async () => {
     const fx = namedFixture()
     const change = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
-      ownerEvent({ eventId: 'localized-change', text: 'Примени изменение add-alpha' }),
+      ownerEvent({
+        eventId: 'localized-change',
+        text: 'Примени изменение add-alpha',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
+      }),
     )
     expect(change.status).toBe('authorized')
     if (change.status === 'authorized') {
       expect(change.authorization.units).toEqual(['add-alpha'])
       expect(change.authorization.completion).toBe('implement')
     }
-    const path = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
-      ownerEvent({ eventId: 'localized-path', text: 'Поправь src/widget.ts' }),
+    const prose = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
+      ownerEvent({ eventId: 'localized-path', text: 'Поправь src/widget.ts', scope: null }),
     )
-    expect(path.status).toBe('authorized')
-    if (path.status === 'authorized') {
-      expect(path.authorization.scopeKind).toBe('task')
-      expect(Object.values(path.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
+    expect(prose.status).toBe('unresolved')
+    if (prose.status === 'unresolved') {
+      expect(prose.code).toBe('OWNER_DECISION_REQUIRED')
     }
   })
 
   it('surfaces an OpenSpec command without a resolvable target as an owner decision', async () => {
     const fx = namedFixture()
     const unknown = await saved({ resolver: fx.resolver }).service.recordOwnerEvent(
-      ownerEvent({ eventId: 'command-unknown', text: '/openspec-propose add-new-change' }),
+      ownerEvent({
+        eventId: 'command-unknown',
+        text: '/openspec-apply-change add-new-change',
+        scope: null,
+      }),
     )
     expect(unknown.status).toBe('unresolved')
     if (unknown.status === 'unresolved') expect(unknown.code).toBe('OWNER_DECISION_REQUIRED')
@@ -977,9 +1007,13 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'command-prohibited',
         text: 'Do not apply /openspec-apply-change add-alpha',
+        scope: null,
       }),
     )
-    expect(prohibited.status).toBe('ignored')
+    expect(prohibited.status).toBe('unresolved')
+    if (prohibited.status === 'unresolved') {
+      expect(prohibited.code).toBe('OWNER_DECISION_REQUIRED')
+    }
   })
 
   it('retains previous obligations on a priority clarification', async () => {
@@ -988,7 +1022,7 @@ describe('section 2 review regressions', () => {
     const first = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'priority-1',
-        text: 'Implement add-alpha, add-beta and add-gamma',
+        scope: { kind: 'changes', changes: ['add-alpha', 'add-beta', 'add-gamma'] },
       }),
     )
     expect(first.status).toBe('authorized')
@@ -997,7 +1031,7 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'priority-2',
         originTurn: 2,
-        text: 'Implement add-alpha first. Keep the remaining changes in scope.',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
       }),
     )
     expect(followUp.status).toBe('authorized')
@@ -1018,7 +1052,7 @@ describe('section 2 review regressions', () => {
     const replay = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'priority-1',
-        text: 'Implement add-alpha, add-beta and add-gamma',
+        scope: { kind: 'changes', changes: ['add-alpha', 'add-beta', 'add-gamma'] },
       }),
     )
     expect(replay.status).toBe('authorized')
@@ -1030,7 +1064,7 @@ describe('section 2 review regressions', () => {
     fx.changes.delete('add-gamma')
     const first = saved({ resolver: fx.resolver })
     const initial = await first.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'active-1', text: 'Implement all active changes' }),
+      ownerEvent({ eventId: 'active-1', scope: { kind: 'active_changes' } }),
     )
     expect(initial.status).toBe('authorized')
     if (initial.status !== 'authorized') return
@@ -1041,7 +1075,7 @@ describe('section 2 review regressions', () => {
       state: first.saved() as ExecutionRegistryState,
     })
     const replay = await restarted.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'active-1', text: 'Implement all active changes' }),
+      ownerEvent({ eventId: 'active-1', scope: { kind: 'active_changes' } }),
     )
     expect(replay.status).toBe('authorized')
     if (replay.status !== 'authorized') return
@@ -1060,7 +1094,7 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'active-2',
         originTurn: 2,
-        text: 'Implement all active changes',
+        scope: { kind: 'active_changes' },
       }),
     )
     expect(revision.status).toBe('authorized')
@@ -1070,11 +1104,11 @@ describe('section 2 review regressions', () => {
     }
   })
 
-  it('persists an unresolved intake obligation until an authenticated clarification resolves it', async () => {
+  it('persists an unresolved intake obligation until a structured clarification resolves it', async () => {
     const fx = namedFixture()
     const first = saved({ resolver: fx.resolver })
     const unresolved = await first.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'pending-1', text: 'Implement the widget' }),
+      ownerEvent({ eventId: 'pending-1', text: 'Implement the widget', scope: null }),
     )
     expect(unresolved.status).toBe('unresolved')
     if (unresolved.status === 'unresolved') {
@@ -1087,17 +1121,30 @@ describe('section 2 review regressions', () => {
       | undefined
     expect(
       persisted?.pendingIntakes?.['session-owner\u0000/workspace\u0000/workspace']?.message,
-    ).toContain('does not identify')
+    ).toContain('not a supported explicit scope')
     const restarted = saved({
       resolver: fx.resolver,
       state: first.saved() as ExecutionRegistryState,
     })
-    const clarified = await restarted.service.recordOwnerEvent(
+    const proseClarification = await restarted.service.recordOwnerEvent(
       ownerEvent({
         eventId: 'clarify-1',
         sourceKind: 'authenticated_clarification',
         originTurn: 2,
         text: 'src/widget.ts',
+        scope: null,
+      }),
+    )
+    expect(proseClarification.status).toBe('unresolved')
+    if (proseClarification.status === 'unresolved') {
+      expect(proseClarification.code).toBe('OWNER_DECISION_REQUIRED')
+    }
+    const clarified = await restarted.service.recordOwnerEvent(
+      ownerEvent({
+        eventId: 'clarify-2',
+        sourceKind: 'authenticated_clarification',
+        originTurn: 2,
+        scope: { kind: 'task', description: 'Fix the widget', paths: ['src/widget.ts'] },
       }),
     )
     expect(clarified.status).toBe('authorized')
@@ -1114,7 +1161,11 @@ describe('section 2 review regressions', () => {
     const fx = namedFixture()
     const implementationOnly = saved({ resolver: fx.resolver })
     const alone = await implementationOnly.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'alone-1', text: 'Implement add-alpha alone' }),
+      ownerEvent({
+        eventId: 'alone-1',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
+        parallel: false,
+      }),
     )
     expect(alone.status).toBe('authorized')
     if (alone.status === 'authorized') {
@@ -1125,7 +1176,12 @@ describe('section 2 review regressions', () => {
     }
     const fullBan = saved({ resolver: fx.resolver })
     const noChildren = await fullBan.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'ban-1', text: 'Implement add-alpha and add-beta. No subagents.' }),
+      ownerEvent({
+        eventId: 'ban-1',
+        scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
+        parallel: false,
+        childDelegation: 'forbidden',
+      }),
     )
     expect(noChildren.status).toBe('authorized')
     if (noChildren.status === 'authorized') {
@@ -1136,7 +1192,10 @@ describe('section 2 review regressions', () => {
     }
     const restricted = saved({ resolver: fx.resolver })
     const initial = await restricted.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'begin-1', text: 'Implement add-alpha' }),
+      ownerEvent({
+        eventId: 'begin-1',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
+      }),
     )
     expect(initial.status).toBe('authorized')
     if (initial.status !== 'authorized') return
@@ -1165,7 +1224,7 @@ describe('section 2 review regressions', () => {
     const fx = namedFixture()
     const first = saved({ resolver: fx.resolver })
     const intake = await first.service.recordOwnerEvent(
-      ownerEvent({ eventId: 'ids-1', text: 'Implement add-alpha' }),
+      ownerEvent({ eventId: 'ids-1', scope: { kind: 'changes', changes: ['add-alpha'] } }),
     )
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -1224,7 +1283,7 @@ describe('section 2 review regressions', () => {
     const first = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'keep-1',
-        text: 'Implement add-alpha, add-beta and add-gamma',
+        scope: { kind: 'changes', changes: ['add-alpha', 'add-beta', 'add-gamma'] },
       }),
     )
     expect(first.status).toBe('authorized')
@@ -1233,7 +1292,7 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'keep-2',
         originTurn: 2,
-        text: 'Implement add-alpha first. Do not drop any of the remaining changes.',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
       }),
     )
     expect(followUp.status).toBe('authorized')
@@ -1244,7 +1303,7 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'keep-3',
         originTurn: 3,
-        text: 'Also implement the widget in src/widget.ts',
+        scope: { kind: 'task', description: 'Fix the widget', paths: ['src/widget.ts'] },
       }),
     )
     expect(addedTask.status).toBe('authorized')
@@ -1268,11 +1327,20 @@ describe('section 2 review regressions', () => {
     const fx = namedFixture()
     const { service, saved: persistedState } = saved({ resolver: fx.resolver })
     const pending = await service.recordOwnerEvent(
-      ownerEvent({ eventId: 'goal-a-1', goalEpoch: 'g1:1:abc', text: 'Implement the widget' }),
+      ownerEvent({
+        eventId: 'goal-a-1',
+        goalEpoch: 'g1:1:abc',
+        text: 'Implement the widget',
+        scope: null,
+      }),
     )
     expect(pending.status).toBe('unresolved')
     const otherGoal = await service.recordOwnerEvent(
-      ownerEvent({ eventId: 'goal-b-1', goalEpoch: 'g2:1:def', text: 'Implement add-beta' }),
+      ownerEvent({
+        eventId: 'goal-b-1',
+        goalEpoch: 'g2:1:def',
+        scope: { kind: 'changes', changes: ['add-beta'] },
+      }),
     )
     expect(otherGoal.status).toBe('authorized')
     const state = persistedState() as
@@ -1290,6 +1358,7 @@ describe('section 2 review regressions', () => {
         originTurn: 2,
         goalEpoch: 'g1:1:abc',
         text: 'Do not implement add-alpha.',
+        scope: null,
       }),
     )
     expect(unlinked.status).toBe('ignored')
@@ -1300,6 +1369,7 @@ describe('section 2 review regressions', () => {
         originTurn: 2,
         goalEpoch: 'g2:1:def',
         text: 'src/widget.ts',
+        scope: null,
       }),
     )
     expect(wrongGoal.status).toBe('ignored')
@@ -1309,7 +1379,7 @@ describe('section 2 review regressions', () => {
         sourceKind: 'authenticated_clarification',
         originTurn: 2,
         goalEpoch: 'g1:1:abc',
-        text: 'src/widget.ts',
+        scope: { kind: 'task', description: 'Fix the widget', paths: ['src/widget.ts'] },
       }),
     )
     expect(linked.status).toBe('authorized')
@@ -1324,7 +1394,9 @@ describe('section 2 review regressions', () => {
     const restricted = await service.recordOwnerEvent(
       ownerEvent({
         eventId: 'restrict-1',
-        text: 'Implement add-alpha and add-beta. No subagents.',
+        scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
+        parallel: false,
+        childDelegation: 'forbidden',
       }),
     )
     expect(restricted.status).toBe('authorized')
@@ -1334,7 +1406,7 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'restrict-2',
         originTurn: 2,
-        text: 'Implement add-alpha first. Keep the remaining changes in scope.',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
       }),
     )
     expect(prioritized.status).toBe('authorized')
@@ -1348,7 +1420,9 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'restrict-3',
         originTurn: 3,
-        text: 'Implement add-alpha first. You may now use subagents.',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
+        parallel: true,
+        childDelegation: 'allowed',
       }),
     )
     expect(relaxed.status).toBe('authorized')
@@ -1360,7 +1434,7 @@ describe('section 2 review regressions', () => {
     }
   })
 
-  it('ignores an unlinked prohibitive clarification reply and excludes read-only reference paths', async () => {
+  it('ignores an unlinked clarification reply and never derives paths from prose', async () => {
     const fx = namedFixture()
     const { service } = saved({ resolver: fx.resolver })
     const forbidden = await service.recordOwnerEvent(
@@ -1369,6 +1443,7 @@ describe('section 2 review regressions', () => {
         sourceKind: 'authenticated_clarification',
         originTurn: 1,
         text: 'Do not implement add-alpha.',
+        scope: null,
       }),
     )
     expect(forbidden.status).toBe('ignored')
@@ -1376,11 +1451,13 @@ describe('section 2 review regressions', () => {
       ownerEvent({
         eventId: 'readonly-1',
         text: 'Implement the widget in src/widget.ts. Use src/example.ts only as a read-only reference.',
+        scope: null,
       }),
     )
-    expect(intake.status).toBe('authorized')
-    if (intake.status === 'authorized') {
-      expect(Object.values(intake.authorization.allowedPaths).flat()).toEqual(['src/widget.ts'])
+    expect(intake.status).toBe('unresolved')
+    if (intake.status === 'unresolved') {
+      expect(intake.code).toBe('OWNER_DECISION_REQUIRED')
     }
+    expect(JSON.stringify(intake)).not.toContain('src/widget.ts')
   })
 })

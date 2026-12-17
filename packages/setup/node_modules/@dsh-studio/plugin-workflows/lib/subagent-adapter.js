@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { exactStartTag } from './lanes.js';
 import { ConfigError, ProviderStartError } from './review.js';
 import { buildReviewNotice, deliverReviewNotice } from './review-notice.js';
@@ -552,8 +553,19 @@ export async function submitAssignment(request) {
     const map = capturedMap(runtime);
     const kind = submission.kind;
     const label = (request.label ?? submission.tag).slice(0, 120);
+    const provider = kind === 'activation' ? (request.provider ?? submission.provider ?? '') : '';
+    const providerSpec = provider !== '' && typeof runtime.getProvider === 'function'
+        ? runtime.getProvider(provider)
+        : undefined;
+    const reservedChildId = kind === 'activation' &&
+        providerSpec !== undefined &&
+        typeof providerSpec.prepareContinuable ===
+            'function'
+        ? randomUUID()
+        : undefined;
     const initial = {
         ...submission.metadata,
+        ...(reservedChildId === undefined ? {} : { childId: reservedChildId }),
         kind,
         status: 'submitting',
         label,
@@ -570,7 +582,6 @@ export async function submitAssignment(request) {
         throw error;
     };
     if (kind === 'activation') {
-        const provider = request.provider ?? submission.provider ?? '';
         if (provider === '') {
             throw new SubagentAssignmentError('PROVIDER_REQUIRED', 'a fresh assignment needs a subagent provider');
         }
@@ -591,6 +602,7 @@ export async function submitAssignment(request) {
                 provider,
                 label,
                 parent,
+                ...(reservedChildId === undefined ? {} : { childId: reservedChildId }),
                 prompt: [{ type: 'text', text: submission.prompt }],
                 cwd: submission.root,
                 signal,
@@ -604,6 +616,9 @@ export async function submitAssignment(request) {
             return fail(error);
         }
         const childId = String(activation.childId);
+        if (reservedChildId !== undefined && childId !== reservedChildId) {
+            throw new SubagentAssignmentError('CHILD_MISMATCH', 'the runtime started a child other than the reserved managed identity');
+        }
         if (signal.aborted) {
             try {
                 if (typeof runtime.interrupt === 'function') {
@@ -699,9 +714,9 @@ function runtimeManager(runtime) {
 export function subagentRuntimeObservable(runtime) {
     return runtimeManager(runtime) !== undefined;
 }
-function capturedAssignmentIdForChild(runtime, childId) {
+export function capturedAssignmentIdForChild(runtime, childId) {
     for (const [assignmentId, captured] of capturedMap(runtime)) {
-        if (captured.status !== 'accepted')
+        if (captured.status !== 'submitting' && captured.status !== 'accepted')
             continue;
         if (captured.childId === childId)
             return assignmentId;

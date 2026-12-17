@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -8,6 +9,7 @@ import { createContinuousExecutionManager } from '../../src/host/execution/manag
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import type { ScopeResolver } from '../../src/host/execution/scope.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { capturedAssignmentIdForChild } from '../../src/host/subagent-adapter.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -102,6 +104,7 @@ describe('continuous execution manager adapter', () => {
       workspaceId: dir,
       repositoryId: dir,
       text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -154,6 +157,7 @@ describe('continuous execution manager adapter', () => {
       workspaceId: dir,
       repositoryId: dir,
       text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -276,6 +280,7 @@ describe('continuous execution manager adapter', () => {
       workspaceId: dir,
       repositoryId: dir,
       text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(alpha.status).toBe('authorized')
     if (alpha.status !== 'authorized') return
@@ -431,6 +436,7 @@ describe('continuous execution manager adapter', () => {
       workspaceId: dir,
       repositoryId: dir,
       text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -467,6 +473,7 @@ describe('continuous execution manager adapter', () => {
       workspaceId: dir,
       repositoryId: dir,
       text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -607,6 +614,217 @@ describe('continuous execution manager adapter', () => {
     expect(Object.keys(stored.state.waits).length).toBe(2)
     expect(fake.starts.length).toBe(6)
     expect(assignments.every((attempt) => attempt.attemptState === 'accepted')).toBe(true)
+  }, 60_000)
+
+  it('confirms a managed worker before its start receipt settles and lets it use its assigned worktree', async () => {
+    const dir = await gitWorkspace()
+    let manager: ReturnType<typeof createContinuousExecutionManager>
+    const starts: Array<{ childId: string; runId: string; root: string }> = []
+    const resident = new Map<string, Record<string, unknown>>()
+    const runtime = {
+      manager: { resident, materializations: new Set<unknown>() },
+      config: { maxActiveSubagents: { get: () => 8 } },
+      getProvider: () => ({ name: 'spawn', prepareContinuable: async () => ({}) }),
+      async startActivation(spec: {
+        parent: { id: string }
+        prompt: Array<{ text?: string }>
+        cwd?: string
+        childId?: string
+      }) {
+        const childId = spec.childId ?? 'child-unreserved'
+        const runId = 'run-worker-1'
+        const root = spec.cwd ?? dir
+        starts.push({ childId, runId, root })
+        resident.set(childId, {
+          childId,
+          runId,
+          provider: 'spawn',
+          root: { id: spec.parent.id },
+          accepted: true,
+          kind: 'local',
+        })
+        const assignmentId = capturedAssignmentIdForChild(runtime as never, childId)
+        const observation = {
+          ...(assignmentId === undefined ? {} : { assignmentId }),
+          childId,
+          runId,
+          parentSessionId: spec.parent.id,
+          cwd: root,
+          accepted: true,
+          active: true,
+        }
+        // DSH publishes subagent/start synchronously inside startActivation,
+        // before the assignment acknowledgment is returned to the scheduler.
+        await Promise.all([
+          manager.observeRuntime(dir, observation),
+          manager.observeRuntime(dir, observation),
+        ])
+        return {
+          childId,
+          messageId: 'message-worker-1',
+          result: Promise.resolve({ stopReason: 'completed', output: [] }),
+          dispose: async () => {
+            resident.delete(childId)
+          },
+        }
+      },
+    }
+    const rootAgent = {
+      id: 'session-owner',
+      session: { id: 'session-1', header: { origin: 'root', cwd: dir } },
+      ctx: { on: () => () => {} },
+    }
+    const workerAgent = {
+      id: 'worker-child',
+      session: {
+        id: 'worker-child',
+        header: {
+          origin: 'subagent',
+          get cwd() {
+            return starts[0]?.root ?? dir
+          },
+        },
+      },
+      ctx: { on: () => () => {} },
+    }
+    manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: resolver(),
+      auth: async () => AUTH,
+      runtime: {
+        runtime: () => runtime as never,
+        agent: (sessionId) => (sessionId === starts[0]?.childId ? workerAgent : rootAgent) as never,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-worker',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(starts).toHaveLength(1)
+    const childId = starts[0]?.childId ?? ''
+    const stateFile = join(dir, '.git', 'dsh-studio', 'execution', 'workflows-state.json')
+    let attempt: Record<string, unknown> | undefined
+    for (let index = 0; index < 100; index += 1) {
+      try {
+        const stored = JSON.parse(await readFile(stateFile, 'utf8')) as {
+          state: { assignments: Record<string, Record<string, unknown>> }
+        }
+        attempt = Object.values(stored.state.assignments)[0]
+        if (attempt?.attemptState === 'confirmed' && typeof attempt.root === 'string') break
+      } catch {
+        // The state write may still be settling.
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+    }
+    expect(attempt).toMatchObject({
+      attemptState: 'confirmed',
+      childId,
+      runId: 'run-worker-1',
+    })
+    const worktree = String(attempt?.root)
+    expect(worktree).not.toBe(dir)
+    expect(
+      existsSync(join(worktree, '.dsh', 'workflows', 'execution', 'workflows-state.json')),
+    ).toBe(false)
+    expect(existsSync(stateFile)).toBe(true)
+
+    const allowedWrite = await manager.executionWriteDecision(worktree, childId, {
+      name: 'write',
+      arguments: { file_path: 'packages/alpha/a.ts' },
+    })
+    expect(allowedWrite).toBeUndefined()
+    const allowedEdit = await manager.executionWriteDecision(worktree, childId, {
+      name: 'edit',
+      arguments: { file_path: 'packages/alpha/a.ts' },
+    })
+    expect(allowedEdit).toBeUndefined()
+    for (const command of [
+      'Write-Output ok',
+      'pnpm exec vitest run packages/plugin-workflows/test/execution/scope.test.ts',
+      'git commit -m "feat(alpha): worker edit"',
+    ]) {
+      expect(
+        await manager.executionWriteDecision(worktree, childId, {
+          name: 'pwsh',
+          arguments: { command },
+        }),
+      ).toBeUndefined()
+    }
+    const outsideScope = await manager.executionWriteDecision(worktree, childId, {
+      name: 'write',
+      arguments: { file_path: 'packages/beta/b.ts' },
+    })
+    expect(outsideScope?.kind).toBe('deny')
+    expect(outsideScope?.reason).toContain('assigned write scope')
+    const outsideWorkdir = await manager.executionWriteDecision(worktree, childId, {
+      name: 'pwsh',
+      arguments: { command: 'Write-Output ok', workdir: '..' },
+    })
+    expect(outsideWorkdir?.kind).toBe('deny')
+    const directSubagent = await manager.executionWriteDecision(dir, 'session-owner', {
+      name: 'subagent',
+      arguments: { description: 'Inspect files', prompt: 'List the files.' },
+    })
+    expect(directSubagent).toBeUndefined()
+
+    // Repeated observations neither revert the confirmed identity nor move it.
+    await Promise.all([
+      manager.observeRuntime(dir, {
+        assignmentId: String(attempt?.assignmentId),
+        childId,
+        runId: 'run-worker-1',
+        parentSessionId: 'session-owner',
+        cwd: worktree,
+        accepted: true,
+        active: true,
+      }),
+      manager.observeRuntime(dir, {
+        assignmentId: String(attempt?.assignmentId),
+        childId,
+        runId: 'run-worker-1',
+        parentSessionId: 'session-owner',
+        cwd: worktree,
+        accepted: true,
+        active: true,
+      }),
+    ])
+    const after = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      state: { assignments: Record<string, { attemptState: string; childId?: string }> }
+    }
+    expect(Object.values(after.state.assignments)[0]).toMatchObject({
+      attemptState: 'confirmed',
+      childId,
+    })
+
+    await mkdir(join(worktree, 'packages', 'alpha'), { recursive: true })
+    await writeFile(join(worktree, 'packages', 'alpha', 'a.ts'), 'export const a = 1\n', 'utf8')
+    await writeFile(join(worktree, 'packages', 'alpha', 'a.ts'), 'export const a = 2\n', 'utf8')
+    await runGit('node', ['-e', "process.stdout.write('ok')"], { cwd: worktree })
+    await runGit('git', ['add', 'packages/alpha/a.ts'], { cwd: worktree })
+    await runGit(
+      'git',
+      [
+        '-c',
+        'user.name=Execution Fixture',
+        '-c',
+        'user.email=execution-fixture@example.test',
+        'commit',
+        '-m',
+        'feat(alpha): worker edit',
+      ],
+      { cwd: worktree },
+    )
+    expect(
+      (await runGit('git', ['log', '-1', '--pretty=%s'], { cwd: worktree })).stdout.trim(),
+    ).toBe('feat(alpha): worker edit')
   }, 60_000)
 
   it('serializes runtime confirmations, keeps stopped executions unconfirmed, and scopes usage per execution', async () => {

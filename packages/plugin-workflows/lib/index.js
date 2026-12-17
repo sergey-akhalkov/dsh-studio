@@ -52,7 +52,7 @@ import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
-import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
+import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntents, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
@@ -5518,8 +5518,13 @@ export function apply(ctx, config = {}, observers) {
                         const childCwd = childAgent === undefined
                             ? undefined
                             : (childAgent.session.header.cwd ?? sessionCwd(services, childAgent.session));
+                        const subagentRuntime = optionalService('subagents');
+                        const assignmentId = subagentRuntime === undefined
+                            ? undefined
+                            : capturedAssignmentIdForChild(subagentRuntime, String(info.id));
                         void executionService
                             .observeRuntime(workspace, {
+                            ...(assignmentId === undefined ? {} : { assignmentId }),
                             childId: String(info.id),
                             runId: String(info.runId),
                             parentSessionId: parent,
@@ -5591,8 +5596,13 @@ export function apply(ctx, config = {}, observers) {
                             const endedCwd = endedChild === undefined
                                 ? undefined
                                 : (endedChild.session.header.cwd ?? sessionCwd(services, endedChild.session));
+                            const subagentRuntime = optionalService('subagents');
+                            const assignmentId = subagentRuntime === undefined
+                                ? undefined
+                                : capturedAssignmentIdForChild(subagentRuntime, String(info.id));
                             void executionService
                                 .observeRuntime(endWorkspace, {
+                                ...(assignmentId === undefined ? {} : { assignmentId }),
                                 childId: String(info.id),
                                 runId: String(info.runId),
                                 parentSessionId: endParent,

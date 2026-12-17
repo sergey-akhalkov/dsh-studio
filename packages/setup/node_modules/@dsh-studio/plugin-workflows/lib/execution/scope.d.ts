@@ -61,6 +61,8 @@ export interface OwnerEventInput {
     readonly scope?: ScopeInput;
     readonly completion?: CompletionBoundary;
     readonly parallel?: boolean;
+    readonly childDelegation?: ChildDelegationPolicy;
+    readonly boundaryRevision?: boolean;
 }
 export type OwnerIntakeResult = {
     readonly status: 'authorized';

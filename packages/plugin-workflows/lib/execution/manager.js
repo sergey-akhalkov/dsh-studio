@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { managedCompletionRefusal, recognizeFileWrite, workspaceRelativePath, } from '../gates.js';
 import { startTagsOf } from '../lanes.js';
 import { buildCheckpointCoverage, issueCapacityDeferral, resolveManagedStandaloneLane, } from '../parity.js';
@@ -29,6 +29,15 @@ class ManagerStateError extends Error {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function foldPath(value) {
+    const normalized = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+function pathWithinRoot(root, candidate) {
+    const foldedRoot = foldPath(root);
+    const foldedCandidate = foldPath(candidate);
+    return foldedCandidate === foldedRoot || foldedCandidate.startsWith(`${foldedRoot}/`);
 }
 function validState(value) {
     if (!isRecord(value))
@@ -330,6 +339,10 @@ export class ContinuousExecutionManager {
     enabled;
     options;
     stateFiles = new Map();
+    repositoryKeys = new Map();
+    observationQueues = new Map();
+    deferredObservations = new Map();
+    flushingObservations = new Set();
     writeQueues = new Map();
     knownWorkspaces = new Set();
     reconcileQueues = new Map();
@@ -361,11 +374,42 @@ export class ContinuousExecutionManager {
             directory = (await executionCoordinationPaths(workspace)).directory;
         }
         catch {
+            const hasGit = await stat(join(workspace, '.git'))
+                .then(() => true)
+                .catch(() => false);
+            if (hasGit)
+                throw new Error('the execution state location is unavailable');
             directory = join(workspace, '.dsh', 'workflows', 'execution');
         }
         const file = join(directory, STATE_FILE);
         this.stateFiles.set(workspace, file);
         return file;
+    }
+    repositoryKey(workspace) {
+        const cached = this.repositoryKeys.get(workspace);
+        if (cached !== undefined)
+            return cached;
+        const key = (async () => {
+            try {
+                return foldPath((await executionCoordinationPaths(workspace)).commonDir);
+            }
+            catch {
+                return foldPath(workspace);
+            }
+        })();
+        this.repositoryKeys.set(workspace, key);
+        return key;
+    }
+    async matchesRepository(workspace, workspaceKey, target) {
+        for (const candidate of [target.workspaceId, target.repositoryId]) {
+            if (candidate === undefined || candidate === '')
+                continue;
+            if (candidate === workspace || foldPath(candidate) === foldPath(workspace))
+                return true;
+            if ((await this.repositoryKey(candidate)) === workspaceKey)
+                return true;
+        }
+        return false;
     }
     async signer() {
         try {
@@ -904,10 +948,8 @@ export class ContinuousExecutionManager {
     }
     /**
      * Pre-write enforcement for an active managed execution: direct writes must
-     * land inside the accepted write scope, and opaque or delegated mutation
-     * channels are refused because their destination cannot be verified. Workers
-     * are confined to their confirmed assignment scope; root writes need a
-     * registered scope and an unresolved intake withholds them.
+     * land inside the accepted write scope; confirmed workers may run commands
+     * in their assigned worktree, while an unresolved intake withholds root writes.
      */
     async executionWriteDecision(workspace, sessionId, exec) {
         if (!this.enabled || this.disposed)
@@ -932,6 +974,11 @@ export class ContinuousExecutionManager {
             return undefined;
         const agent = this.options.runtime?.agent?.(sessionId);
         const subagent = agent?.session.header.origin === 'subagent';
+        const stateKey = await this.stateFile(workspace).catch(() => undefined);
+        if (stateKey !== undefined) {
+            await this.flushDeferredObservations(workspace).catch(() => undefined);
+            await this.observationQueues.get(stateKey)?.catch(() => undefined);
+        }
         const loaded = await this.readVerified(workspace);
         if (loaded.status === 'missing') {
             return {
@@ -993,7 +1040,8 @@ export class ContinuousExecutionManager {
         if (subagent) {
             const attempt = Object.values(state.assignments).find((raw) => {
                 const candidate = raw;
-                return candidate.childId === sessionId && candidate.attemptState === 'confirmed';
+                return (candidate.attemptState === 'confirmed' &&
+                    (candidate.childId === sessionId || candidate.metadata?.childId === sessionId));
             });
             if (attempt === undefined) {
                 return {
@@ -1025,33 +1073,67 @@ export class ContinuousExecutionManager {
                     reason: `managed execution guard: managed execution owns worker admission; a managed worker cannot call "${exec.name}"`,
                 };
             }
-            if (opaqueTools.has(exec.name)) {
-                return {
-                    kind: 'deny',
-                    reason: `managed execution guard: "${exec.name}" cannot be confined to the assigned write scope; the call was refused`,
-                };
-            }
             const mode = attempt.metadata?.mode;
-            if (mode !== 'write') {
+            if (mode !== 'write' &&
+                (opaqueTools.has(exec.name) ||
+                    intent !== undefined ||
+                    exec.name === 'write' ||
+                    exec.name === 'edit')) {
                 return {
                     kind: 'deny',
                     reason: 'managed execution guard: this assignment has no write scope; the write was refused',
                 };
             }
+            if (attempt.root === undefined || !pathWithinRoot(attempt.root, workspace)) {
+                return {
+                    kind: 'deny',
+                    reason: 'managed execution guard: this worker is not running in its assigned worktree; the write was refused',
+                };
+            }
+            if (opaqueTools.has(exec.name)) {
+                const args = isRecord(exec.arguments) ? exec.arguments : undefined;
+                const declared = typeof args?.workdir === 'string'
+                    ? args.workdir
+                    : typeof args?.cwd === 'string'
+                        ? args.cwd
+                        : undefined;
+                if (declared !== undefined &&
+                    declared !== '' &&
+                    !pathWithinRoot(attempt.root, resolve(attempt.root, declared))) {
+                    return {
+                        kind: 'deny',
+                        reason: `managed execution guard: the declared working directory "${declared.slice(0, 120)}" is outside the assigned worktree; nothing was written`,
+                    };
+                }
+                // shortcut: shell command internals are not parsed; the confirmed worker's cwd is bound to its assigned worktree
+                return undefined;
+            }
             const scope = attempt.scope ?? attempt.metadata?.scope ?? [];
             return checkWriteScope(intent, scope, 'assigned write scope');
         }
-        const active = Object.values(state.executions).filter((summary) => summary.rootSessionId === sessionId &&
-            (summary.workspaceId === workspace || summary.repositoryId === workspace) &&
-            summary.state !== 'stopped' &&
-            summary.state !== 'stopping' &&
-            summary.state !== 'completed' &&
-            summary.state !== 'failed' &&
-            state.stopped[summary.executionId] === undefined);
+        const workspaceKey = await this.repositoryKey(workspace);
+        const active = [];
+        for (const summary of Object.values(state.executions)) {
+            if (summary.rootSessionId !== sessionId)
+                continue;
+            if (!(await this.matchesRepository(workspace, workspaceKey, summary)))
+                continue;
+            if (summary.state === 'stopped' ||
+                summary.state === 'stopping' ||
+                summary.state === 'completed' ||
+                summary.state === 'failed' ||
+                state.stopped[summary.executionId] !== undefined) {
+                continue;
+            }
+            active.push(summary);
+        }
         if (active.length === 0) {
-            const pending = Object.values(state.pendingIntakes ?? {}).find((entry) => entry.rootSessionId === sessionId &&
-                (entry.workspaceId === workspace || entry.repositoryId === workspace));
-            if (pending !== undefined) {
+            const pendingEntries = Object.values(state.pendingIntakes ?? {});
+            for (const pending of pendingEntries) {
+                if (pending.rootSessionId !== sessionId)
+                    continue;
+                if (!(await this.matchesRepository(workspace, workspaceKey, pending)))
+                    continue;
                 return {
                     kind: 'deny',
                     reason: `managed execution guard: an unresolved owner decision is pending (${pending.message.slice(0, 200)}); resolve registration before writing`,
@@ -1074,17 +1156,22 @@ export class ContinuousExecutionManager {
         if (workerTools.has(exec.name)) {
             const fullBan = authorizations.some((authorization) => authorization.childDelegation === 'forbidden');
             const implementationBan = authorizations.some((authorization) => authorization.parallel === false);
-            return {
-                kind: 'deny',
-                reason: fullBan
-                    ? `managed execution guard: the owner forbids child agents; "${exec.name}" was refused`
-                    : implementationBan
-                        ? `managed execution guard: the owner forbids implementation delegation; "${exec.name}" was refused`
-                        : `managed execution guard: managed execution owns worker admission; direct "${exec.name}" was refused`,
-            };
+            if (fullBan) {
+                return {
+                    kind: 'deny',
+                    reason: `managed execution guard: the owner forbids child agents; "${exec.name}" was refused`,
+                };
+            }
+            if (implementationBan) {
+                return {
+                    kind: 'deny',
+                    reason: `managed execution guard: the owner forbids implementation delegation; "${exec.name}" was refused`,
+                };
+            }
+            return undefined;
         }
         if (opaqueTools.has(exec.name)) {
-            // shortcut: root shell is unrestricted inside an accepted owner scope, workers stay confined until commands can be verified
+            // shortcut: root shell command internals are not parsed; the accepted owner scope authorizes the session
             return undefined;
         }
         const allowed = authorizations.flatMap((authorization) => Object.values(authorization.allowedPaths).flatMap((paths) => paths
@@ -2141,6 +2228,9 @@ export class ContinuousExecutionManager {
             catch {
                 // An unavailable auth/runtime never overwrites the signed state.
             }
+            finally {
+                await this.flushDeferredObservations(workspace).catch(() => undefined);
+            }
         });
         this.writeQueues.set(workspace, next.catch(() => undefined));
         void change;
@@ -2150,15 +2240,79 @@ export class ContinuousExecutionManager {
     async observeRuntime(workspace, observation) {
         if (!this.enabled || this.disposed || this.options.runtime === undefined)
             return;
+        let key;
+        try {
+            key = await this.stateFile(workspace);
+        }
+        catch {
+            return;
+        }
+        const previous = this.observationQueues.get(key) ?? Promise.resolve();
+        const next = previous
+            .catch(() => undefined)
+            .then(() => this.applyRuntimeObservation(workspace, key, observation));
+        this.observationQueues.set(key, next.catch(() => undefined));
+        return next;
+    }
+    deferObservation(key, observation) {
+        const pending = this.deferredObservations.get(key) ?? [];
+        if (pending.some((entry) => entry.childId === observation.childId &&
+            entry.runId === observation.runId &&
+            entry.exited === observation.exited &&
+            entry.assignmentId === observation.assignmentId)) {
+            return;
+        }
+        pending.push(observation);
+        this.deferredObservations.set(key, pending);
+    }
+    async flushDeferredObservations(workspace) {
+        let key;
+        try {
+            key = await this.stateFile(workspace);
+        }
+        catch {
+            return;
+        }
+        if (this.flushingObservations.has(key))
+            return;
+        const pending = this.deferredObservations.get(key);
+        if (pending === undefined || pending.length === 0)
+            return;
+        this.deferredObservations.delete(key);
+        this.flushingObservations.add(key);
+        try {
+            for (const observation of pending)
+                await this.observeRuntime(workspace, observation);
+            await this.observationQueues.get(key);
+        }
+        catch {
+            // A deferred observation is retried after the next state write.
+        }
+        finally {
+            this.flushingObservations.delete(key);
+        }
+    }
+    async applyRuntimeObservation(workspace, key, observation) {
         let seen = false;
+        let deferred = false;
         try {
             await this.mutateLocked(workspace, async (base) => {
-                const present = Object.values(base.assignments).some((attempt) => (observation.assignmentId !== undefined &&
-                    attempt.assignmentId === observation.assignmentId) ||
-                    (observation.childId !== '' && attempt.childId === observation.childId));
-                if (!present)
+                const attempt = Object.values(base.assignments).find((candidate) => (observation.assignmentId !== undefined &&
+                    candidate.assignmentId === observation.assignmentId) ||
+                    (observation.childId !== '' && candidate.childId === observation.childId) ||
+                    (observation.runId !== undefined &&
+                        observation.runId !== '' &&
+                        candidate.runId === observation.runId));
+                if (attempt === undefined) {
+                    deferred = true;
                     return { state: base, changed: false, result: undefined };
+                }
                 seen = true;
+                const observed = observation.cwd === undefined &&
+                    observation.root === undefined &&
+                    attempt.root !== undefined
+                    ? { ...observation, root: attempt.root }
+                    : observation;
                 const scheduler = new ExecutionScheduler({
                     clock: createSystemSchedulerClock(),
                     state: base,
@@ -2168,7 +2322,7 @@ export class ContinuousExecutionManager {
                     },
                 });
                 try {
-                    scheduler.applyObservations([observation]);
+                    scheduler.applyObservations([observed]);
                     const next = scheduler.snapshot();
                     if (next === base)
                         return { state: base, changed: false, result: undefined };
@@ -2182,8 +2336,10 @@ export class ContinuousExecutionManager {
         catch {
             // An unverifiable observation never damages the signed registry.
         }
+        if (deferred)
+            this.deferObservation(key, observation);
         if (seen)
-            await this.requestReconcile(workspace);
+            void this.requestReconcile(workspace).catch(() => undefined);
     }
     /**
      * Record the Host observation sequence of a checkpoint or worker-start tool
@@ -2260,27 +2416,42 @@ export class ContinuousExecutionManager {
             }
         }
     }
-    summaryFor(state, workspace, sessionId, goalEpoch) {
-        const candidates = Object.values(state.executions)
-            .filter((summary) => summary.rootSessionId === sessionId &&
-            (summary.workspaceId === workspace || summary.repositoryId === workspace) &&
-            (goalEpoch === undefined ||
-                state.authorizations[summary.authorizationId]?.goalEpoch === undefined ||
-                state.authorizations[summary.authorizationId]?.goalEpoch?.split(':')[0] ===
-                    goalEpoch.split(':')[0]))
-            .sort((left, right) => right.generation - left.generation ||
+    async summaryFor(state, workspace, sessionId, goalEpoch) {
+        const workspaceKey = await this.repositoryKey(workspace);
+        const candidates = [];
+        for (const summary of Object.values(state.executions)) {
+            if (summary.rootSessionId !== sessionId)
+                continue;
+            if (!(await this.matchesRepository(workspace, workspaceKey, summary)))
+                continue;
+            const authorization = state.authorizations[summary.authorizationId];
+            if (goalEpoch !== undefined &&
+                authorization?.goalEpoch !== undefined &&
+                authorization.goalEpoch.split(':')[0] !== goalEpoch.split(':')[0]) {
+                continue;
+            }
+            candidates.push(summary);
+        }
+        return candidates.sort((left, right) => right.generation - left.generation ||
             right.scopeRevision - left.scopeRevision ||
-            right.cancellationGeneration - left.cancellationGeneration);
-        return candidates[0];
+            right.cancellationGeneration - left.cancellationGeneration)[0];
     }
-    authorizationFor(state, workspace, sessionId, goalEpoch) {
-        return Object.values(state.authorizations)
-            .filter((authorization) => authorization.rootSessionId === sessionId &&
-            (authorization.workspaceId === workspace || authorization.repositoryId === workspace) &&
-            (goalEpoch === undefined ||
-                authorization.goalEpoch === undefined ||
-                authorization.goalEpoch.split(':')[0] === goalEpoch.split(':')[0]))
-            .sort((left, right) => right.generation - left.generation || right.scopeRevision - left.scopeRevision)[0];
+    async authorizationFor(state, workspace, sessionId, goalEpoch) {
+        const workspaceKey = await this.repositoryKey(workspace);
+        const candidates = [];
+        for (const authorization of Object.values(state.authorizations)) {
+            if (authorization.rootSessionId !== sessionId)
+                continue;
+            if (!(await this.matchesRepository(workspace, workspaceKey, authorization)))
+                continue;
+            if (goalEpoch !== undefined &&
+                authorization.goalEpoch !== undefined &&
+                authorization.goalEpoch.split(':')[0] !== goalEpoch.split(':')[0]) {
+                continue;
+            }
+            candidates.push(authorization);
+        }
+        return candidates.sort((left, right) => right.generation - left.generation || right.scopeRevision - left.scopeRevision)[0];
     }
     liveLanes(state, summary) {
         const laneIndex = new Map(summary.lanes.map((lane) => [lane.id, lane]));
@@ -2679,7 +2850,7 @@ export class ContinuousExecutionManager {
         if (loaded.status !== 'ok')
             return undefined;
         const state = loaded.state;
-        const summary = this.summaryFor(state, request.workspace, request.sessionId);
+        const summary = await this.summaryFor(state, request.workspace, request.sessionId);
         if (summary === undefined)
             return undefined;
         const snapshot = this.snapshotFor(state, summary, request.now, request);
@@ -2845,17 +3016,22 @@ export class ContinuousExecutionManager {
             return `managed completion refused: ${loaded.reason}; the completion cannot be verified`;
         }
         const state = loaded.state;
-        const pendingIntake = Object.values(state.pendingIntakes ?? {}).find((entry) => entry.rootSessionId === request.sessionId &&
-            (entry.workspaceId === request.workspace || entry.repositoryId === request.workspace) &&
-            (request.goalEpoch === undefined ||
-                entry.goalEpoch === undefined ||
-                entry.goalEpoch.split(':')[0] === request.goalEpoch.split(':')[0]));
-        if (pendingIntake !== undefined) {
-            return `managed completion refused: an unresolved owner decision is pending (${pendingIntake.message.slice(0, 200)})`;
+        const workspaceKey = await this.repositoryKey(request.workspace);
+        for (const entry of Object.values(state.pendingIntakes ?? {})) {
+            if (entry.rootSessionId !== request.sessionId)
+                continue;
+            if (!(await this.matchesRepository(request.workspace, workspaceKey, entry)))
+                continue;
+            if (request.goalEpoch !== undefined &&
+                entry.goalEpoch !== undefined &&
+                entry.goalEpoch.split(':')[0] !== request.goalEpoch.split(':')[0]) {
+                continue;
+            }
+            return `managed completion refused: an unresolved owner decision is pending (${entry.message.slice(0, 200)})`;
         }
-        const summary = this.summaryFor(state, request.workspace, request.sessionId, request.goalEpoch);
+        const summary = await this.summaryFor(state, request.workspace, request.sessionId, request.goalEpoch);
         const authorization = summary === undefined
-            ? this.authorizationFor(state, request.workspace, request.sessionId, request.goalEpoch)
+            ? await this.authorizationFor(state, request.workspace, request.sessionId, request.goalEpoch)
             : state.authorizations[summary.authorizationId];
         if (summary === undefined && authorization === undefined)
             return undefined;
@@ -2907,8 +3083,7 @@ export class ContinuousExecutionManager {
                 expectedGeneration,
                 ownerAuthorized: authorization !== undefined &&
                     authorization.rootSessionId === request.sessionId &&
-                    (authorization.workspaceId === request.workspace ||
-                        authorization.repositoryId === request.workspace),
+                    (await this.matchesRepository(request.workspace, workspaceKey, authorization)),
             },
             completion,
             obligations: obligated,
@@ -2920,7 +3095,7 @@ export class ContinuousExecutionManager {
         if (loaded.status !== 'ok')
             return undefined;
         const state = loaded.state;
-        const summary = this.summaryFor(state, request.workspace, request.sessionId);
+        const summary = await this.summaryFor(state, request.workspace, request.sessionId);
         if (summary === undefined)
             return undefined;
         const authorization = state.authorizations[summary.authorizationId];
@@ -3054,7 +3229,7 @@ export class ContinuousExecutionManager {
         if (loaded.status === 'missing')
             return undefined;
         const state = loaded.state;
-        const summary = this.summaryFor(state, workspace, sessionId);
+        const summary = await this.summaryFor(state, workspace, sessionId);
         if (summary === undefined)
             return undefined;
         const at = now ?? this.now();

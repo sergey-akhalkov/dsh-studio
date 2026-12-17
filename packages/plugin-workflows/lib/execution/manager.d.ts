@@ -161,6 +161,10 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     readonly enabled: boolean;
     private readonly options;
     private readonly stateFiles;
+    private readonly repositoryKeys;
+    private readonly observationQueues;
+    private readonly deferredObservations;
+    private readonly flushingObservations;
     private readonly writeQueues;
     private readonly knownWorkspaces;
     private readonly reconcileQueues;
@@ -171,6 +175,8 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     constructor(options: ContinuousExecutionManagerOptions);
     private now;
     private stateFile;
+    private repositoryKey;
+    private matchesRepository;
     private signer;
     /** Pure verified read: no lock directory, no mkdir, no cache creation. */
     private readVerified;
@@ -191,10 +197,8 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;
     /**
      * Pre-write enforcement for an active managed execution: direct writes must
-     * land inside the accepted write scope, and opaque or delegated mutation
-     * channels are refused because their destination cannot be verified. Workers
-     * are confined to their confirmed assignment scope; root writes need a
-     * registered scope and an unresolved intake withholds them.
+     * land inside the accepted write scope; confirmed workers may run commands
+     * in their assigned worktree, while an unresolved intake withholds root writes.
      */
     executionWriteDecision(workspace: string, sessionId: string, exec: {
         readonly name: string;
@@ -238,6 +242,9 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private enqueueSchedulerStateWrite;
     /** Feed one actual runtime observation (start/end/confirmation) into scheduling. */
     observeRuntime(workspace: string, observation: RuntimeAssignmentObservation): Promise<void>;
+    private deferObservation;
+    private flushDeferredObservations;
+    private applyRuntimeObservation;
     /**
      * Record the Host observation sequence of a checkpoint or worker-start tool
      * call in the same sequence space the checkpoint gates compare. This is

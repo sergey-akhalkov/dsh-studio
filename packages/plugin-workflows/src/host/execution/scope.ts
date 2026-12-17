@@ -134,6 +134,8 @@ export interface OwnerEventInput {
   readonly scope?: ScopeInput
   readonly completion?: CompletionBoundary
   readonly parallel?: boolean
+  readonly childDelegation?: ChildDelegationPolicy
+  readonly boundaryRevision?: boolean
 }
 
 export type OwnerIntakeResult =
@@ -542,111 +544,26 @@ function authorizationDigestOf(authorization: AuthorizationRecord): string {
   })
 }
 
-interface DelegationRestriction {
-  readonly parallel: boolean
-  readonly childDelegation: ChildDelegationPolicy
-  readonly explicitRestriction: boolean
-  readonly explicitRelaxation: boolean
-}
+const OWNER_COMMAND =
+  /^\/(openspec-(?:apply-change|archive-change|archive))\s+([a-z0-9][a-z0-9-]*)\s*$/u
 
-function parseDelegationRestriction(text: string | undefined): DelegationRestriction {
-  if (text === undefined) {
-    return {
-      parallel: true,
-      childDelegation: 'allowed',
-      explicitRestriction: false,
-      explicitRelaxation: false,
+function parseOwnerCommand(text: string):
+  | {
+      readonly kind: 'command'
+      readonly scope: ScopeInput
+      readonly completion: CompletionBoundary
     }
-  }
-  if (
-    /\b(?:no|without|never|don't|do\s+not)\s+(?:use\s+)?(?:any\s+)?(?:subagents?|child(?:ren)?|delegat\w*|helpers?|parallelism)\b/iu.test(
-      text,
-    )
-  ) {
-    return {
-      parallel: false,
-      childDelegation: 'forbidden',
-      explicitRestriction: true,
-      explicitRelaxation: false,
-    }
-  }
-  if (
-    /\b(?:alone|lead[- ]only|single[- ]agent|one\s+agent|sequentially|by\s+yourself|yourself)\b/iu.test(
-      text,
-    )
-  ) {
-    return {
-      parallel: false,
-      childDelegation: 'allowed',
-      explicitRestriction: true,
-      explicitRelaxation: false,
-    }
-  }
-  const relaxation =
-    /\b(?:(?:you\s+)?(?:may|can)\s+(?:now\s+)?(?:use\s+|spawn\s+|delegate\s+to\s+)?(?:subagents?|children|helpers?|parallel\w*)|(?:subagents?|children|delegation|parallel\w*)\s+(?:are|is)\s+(?:now\s+)?(?:allowed|permitted|okay|fine)|(?:allow|permit|enable)\s+(?:subagents?|children|delegation|parallel\w*)|(?:lift|relax|remove)\s+(?:the\s+)?(?:\w+\s+)?restriction\b|feel\s+free\s+to\s+(?:use\s+)?(?:subagents?|delegate|parallelize))\b/iu.test(
-      text,
-    )
+  | undefined {
+  const match = OWNER_COMMAND.exec(text.trim())
+  if (match === null) return undefined
+  const command = match[1]
+  const change = match[2]
+  if (command === undefined || change === undefined) return undefined
   return {
-    parallel: true,
-    childDelegation: 'allowed',
-    explicitRestriction: false,
-    explicitRelaxation: relaxation,
+    kind: 'command',
+    scope: { kind: 'changes', changes: [change] },
+    completion: command === 'openspec-apply-change' ? 'implement' : 'archive',
   }
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-}
-
-const IMPLEMENTATION_VERB =
-  /\b(implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace|apply)\b/iu
-const IMPLEMENTATION_PROHIBITION =
-  /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't)\s+(?:implement|apply|archive|propose|explore|make\s+(?:any\s+)?changes?|edit|modify|write\s+(?:any\s+)?code|change\s+(?:any\s+)?(?:files?|code)|start\s+(?:implement\w*|coding))\b|\bwithout\s+(?:implementing|making\s+(?:any\s+)?changes?|editing|writing\s+code)\b|\bno\s+implementation\b/iu
-const RESEARCH_PREFIX =
-  /^\s*(?:(?:could|can|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:explain|describe|research|investigate|analy[sz]e|review|compare|summari[sz]e|discuss|tell\s+me|show\s+me|list|what|why|how|where|which|when|propose|suggest|outline|plan|design)\b/iu
-const RESEARCH_VERB =
-  /\b(?:explain|describe|research|investigate|analy[sz]e|compare|summari[sz]e|discuss|how\s+(?:to|do|should|can|would)|what\s+(?:is|are|would|should)|why\b|which\b|options?\s+for|propose|suggest)\b/iu
-const IMPLEMENTATION_DIRECTIVE =
-  /^\s*(?:(?:and|also|then|now|first|please|kindly|go\s+ahead\s+and|i\s+need\s+you\s+to|i\s+want\s+you\s+to|you\s+should|you\s+must|(?:could|can|would|will)\s+you\s+(?:please\s+)?)\s+)*(?:implement|build|complete|finish|ship|deliver|fix|add|update|refactor|create|remove|rename|migrate|repair|patch|optimi[sz]e|correct|rewrite|replace)\b/iu
-const OPENSPEC_COMMAND = /(?:^|[\s`"'(])\/?openspec-[a-z][a-z-]*\b/iu
-const ARCHIVE_REQUEST =
-  /(?:^|[\s`"'(])\/?openspec-archive(?:-change)?\b|^\s*(?:please\s+)?archive\b/iu
-const EXPLICIT_BOUNDARY_REVISION =
-  /\b(?:(?:only|just)\s+(?:implement|do|work\s+on|handle)|(?:drop|remove|cancel|exclude|defer|out\s+of\s+scope|no\s+longer|stop\s+work(?:ing)?\s+on))\b/iu
-const NEGATED_BOUNDARY_REVISION =
-  /\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|without)\s+(?:drop|remove|cancel|exclude|defer|stop\s+working\s+on)\b/giu
-const READ_ONLY_REFERENCE =
-  /\b(?:read[- ]?only|reference\s+only|only\s+(?:as\s+)?(?:a\s+)?(?:read[- ]?only\s+)?(?:reference|context)|for\s+reference|(?:do\s+not|don't|never)\s+(?:modify|edit|change|write|touch)|without\s+(?:modifying|editing|changing))\b/iu
-
-function explicitBoundaryRevision(text: string): boolean {
-  return EXPLICIT_BOUNDARY_REVISION.test(text.replace(NEGATED_BOUNDARY_REVISION, ' '))
-}
-const STANDALONE_PATH =
-  /(?:^|[\s`"'(])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]*\/?|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt))\b/gu
-const PATH_EXTENSION =
-  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|py|rs|go|yml|yaml|toml|txt)$/iu
-
-function standalonePaths(text: string): string[] {
-  const paths: string[] = []
-  for (const match of text.matchAll(STANDALONE_PATH)) {
-    const raw = (match[1] ?? '').replace(/[.,;:!?]+$/u, '')
-    const path = canonicalPath(raw)
-    if (path === undefined) continue
-    if (!raw.includes('/') && !PATH_EXTENSION.test(raw)) continue
-    if (!paths.includes(path)) paths.push(path)
-  }
-  return paths.sort()
-}
-
-function writableStandalonePaths(text: string): string[] {
-  const paths: string[] = []
-  for (const clause of text.split(/(?<=[.!?;])\s+/u)) {
-    if (READ_ONLY_REFERENCE.test(clause)) continue
-    for (const path of standalonePaths(clause)) {
-      if (!paths.includes(path)) paths.push(path)
-    }
-  }
-  return paths.sort()
 }
 
 function matchingPendingKey(
@@ -669,108 +586,27 @@ function matchingPendingKey(
   return undefined
 }
 
-async function parseOwnerText(
-  resolver: ScopeResolver,
-  workspace: string,
-  text: string,
-): Promise<
+function parseOwnerText(text: string):
   | { readonly kind: 'ignored'; readonly reason: string }
   | { readonly kind: 'unresolved'; readonly message: string }
-  | { readonly kind: 'scope'; readonly scope: ScopeInput }
-> {
+  | {
+      readonly kind: 'scope'
+      readonly scope: ScopeInput
+      readonly completion: CompletionBoundary
+    } {
   const trimmed = text.trim()
   if (trimmed === '') {
-    return { kind: 'ignored', reason: 'the owner message is not an implementation request' }
+    return { kind: 'ignored', reason: 'the owner message is empty' }
   }
-  if (IMPLEMENTATION_PROHIBITION.test(trimmed)) {
-    return { kind: 'ignored', reason: 'the owner message explicitly prohibits implementation' }
-  }
-  const research =
-    RESEARCH_PREFIX.test(trimmed) &&
-    !/\b(?:and|then|also)\s+(?:implement|build|complete|finish|ship|deliver)\b/iu.test(trimmed)
-  if (research) {
-    return {
-      kind: 'ignored',
-      reason: 'the owner message asks for explanation or research, not implementation',
-    }
-  }
-  const command = OPENSPEC_COMMAND.test(trimmed)
-  const verb = IMPLEMENTATION_VERB.test(trimmed)
-  if (!command && (!verb || !IMPLEMENTATION_DIRECTIVE.test(trimmed))) {
-    if (/\?\s*$/u.test(trimmed) || RESEARCH_VERB.test(trimmed)) {
-      return {
-        kind: 'ignored',
-        reason:
-          'the owner message asks a question or requests research, not an unambiguous implementation directive',
-      }
-    }
-  }
-  if (/\bactive\s+changes?\b/iu.test(trimmed)) {
-    return { kind: 'scope', scope: { kind: 'active_changes' } }
-  }
-  const active = [...new Set(await resolver.activeChanges(workspace))].filter((name) =>
-    CHANGE_NAME.test(name),
-  )
-  const matched = active
-    .map((name) => {
-      const match = new RegExp(`(^|[^a-z0-9-])${escapeRegExp(name)}([^a-z0-9-]|$)`, 'iu').exec(
-        trimmed,
-      )
-      return { name, index: match === null ? Number.POSITIVE_INFINITY : match.index }
-    })
-    .filter((entry) => Number.isFinite(entry.index))
-    .sort((left, right) => left.index - right.index || left.name.localeCompare(right.name))
-    .map((entry) => entry.name)
-  if (matched.length > 0) {
-    return { kind: 'scope', scope: { kind: 'changes', changes: matched } }
-  }
-  const paths = writableStandalonePaths(trimmed)
-  if (paths.length > 0) {
-    return {
-      kind: 'scope',
-      scope: { kind: 'task', description: bounded(trimmed, MAX_DESCRIPTION), paths },
-    }
-  }
-  if (!command && !verb) {
-    return { kind: 'ignored', reason: 'the owner message is not an implementation request' }
+  const command = parseOwnerCommand(trimmed)
+  if (command !== undefined) {
+    return { kind: 'scope', scope: command.scope, completion: command.completion }
   }
   return {
     kind: 'unresolved',
-    message: 'the owner request does not identify a known active change or standalone write paths',
+    message:
+      'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>',
   }
-}
-
-async function parseClarificationScope(
-  resolver: ScopeResolver,
-  workspace: string,
-  text: string,
-): Promise<ScopeInput | undefined> {
-  const trimmed = text.trim()
-  if (trimmed === '') return undefined
-  if (/\bactive\s+changes?\b/iu.test(trimmed)) return { kind: 'active_changes' }
-  const active = [...new Set(await resolver.activeChanges(workspace))].filter((name) =>
-    CHANGE_NAME.test(name),
-  )
-  const matched = active
-    .map((name) => {
-      const match = new RegExp(`(^|[^a-z0-9-])${escapeRegExp(name)}([^a-z0-9-]|$)`, 'iu').exec(
-        trimmed,
-      )
-      return { name, index: match === null ? Number.POSITIVE_INFINITY : match.index }
-    })
-    .filter((entry) => Number.isFinite(entry.index))
-    .sort((left, right) => left.index - right.index || left.name.localeCompare(right.name))
-    .map((entry) => entry.name)
-  if (matched.length > 0) return { kind: 'changes', changes: matched }
-  const paths = writableStandalonePaths(trimmed)
-  if (paths.length > 0) {
-    return {
-      kind: 'task',
-      description: bounded(trimmed, MAX_DESCRIPTION),
-      paths,
-    }
-  }
-  return undefined
 }
 
 function gapDetails(
@@ -1127,18 +963,10 @@ export class InMemoryExecutionService implements ExecutionService {
     if (previous !== undefined && this.registry.stopped[executionIdFor(previous)] !== undefined) {
       return { status: 'ignored', reason: 'the execution is stopped and cannot be reopened' }
     }
-    const clarificationText =
-      event.sourceKind === 'authenticated_clarification' && event.scope === undefined
     let clarificationPendingKey: string | undefined
-    if (clarificationText) {
-      if (IMPLEMENTATION_PROHIBITION.test(event.text ?? '')) {
-        return {
-          status: 'ignored',
-          reason: 'the owner message explicitly prohibits implementation',
-        }
-      }
+    if (event.sourceKind === 'authenticated_clarification') {
       clarificationPendingKey = matchingPendingKey(this.registry.pendingIntakes, event)
-      if (clarificationPendingKey === undefined) {
+      if (event.scope === undefined && clarificationPendingKey === undefined) {
         return {
           status: 'ignored',
           reason: 'the message is not an answer to a registered unresolved owner decision',
@@ -1146,28 +974,13 @@ export class InMemoryExecutionService implements ExecutionService {
       }
     }
     const pendingAfter = this.withoutPending(this.registry.pendingIntakes, clarificationPendingKey)
-    const delegation = parseDelegationRestriction(event.text)
     const previousChild =
       (previous as ScopeAuthorizationRecord | undefined)?.childDelegation ?? 'allowed'
-    let parallel: boolean
-    let childDelegation: ChildDelegationPolicy
-    if (previous === undefined) {
-      parallel = event.parallel === false ? false : delegation.parallel
-      childDelegation =
-        event.parallel === false && delegation.parallel ? 'allowed' : delegation.childDelegation
-    } else if (delegation.explicitRestriction) {
-      parallel = event.parallel === true ? true : delegation.parallel
-      childDelegation = delegation.childDelegation
-    } else if (delegation.explicitRelaxation || event.parallel === true) {
-      parallel = true
-      childDelegation = delegation.explicitRelaxation ? 'allowed' : previousChild
-    } else {
-      parallel = event.parallel === false ? false : previous.parallel
-      childDelegation = previousChild
-    }
-    if (event.parallel === false) parallel = false
+    const parallel = event.parallel ?? previous?.parallel ?? true
+    const childDelegation = event.childDelegation ?? previousChild
 
     let scopeInput: ScopeInput
+    let commandCompletion: CompletionBoundary | undefined
     if (event.scope !== undefined) {
       const normalized = normalizeScope(event.scope)
       if (!normalized.ok) {
@@ -1180,79 +993,70 @@ export class InMemoryExecutionService implements ExecutionService {
       }
       scopeInput = normalized.scope
     } else {
-      const parsed = await parseOwnerText(this.resolver, event.workspaceId, event.text ?? '')
+      const parsed = parseOwnerText(event.text ?? '')
       if (parsed.kind === 'ignored') {
-        if (event.sourceKind === 'authenticated_clarification') {
-          const clarified = await parseClarificationScope(
-            this.resolver,
-            event.workspaceId,
-            event.text ?? '',
-          )
-          if (clarified === undefined) return { status: 'ignored', reason: parsed.reason }
-          scopeInput = clarified
-        } else {
-          return { status: 'ignored', reason: parsed.reason }
-        }
+        return { status: 'ignored', reason: parsed.reason }
       } else if (parsed.kind === 'unresolved') {
         return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', parsed.message)
       } else {
         scopeInput = parsed.scope
+        commandCompletion = parsed.completion
       }
-      if (
-        previous !== undefined &&
-        scopeInput.kind === 'changes' &&
-        previous.scopeKind !== 'task' &&
-        !explicitBoundaryRevision(event.text ?? '')
-      ) {
-        const previousTaskUnits = new Set((previous as ScopeAuthorizationRecord).taskUnits ?? [])
-        const previousUnits = previous.units.filter(
-          (unit) => CHANGE_NAME.test(unit) && !previousTaskUnits.has(unit),
-        )
-        const merged = [...new Set([...scopeInput.changes, ...previousUnits])].sort()
-        const sameUnits =
-          previousUnits.length > 0 &&
-          merged.length === previousUnits.length &&
-          previousUnits.every((unit) => merged.includes(unit))
-        if (sameUnits) {
-          const previousChild = (previous as ScopeAuthorizationRecord).childDelegation ?? 'allowed'
-          if (
-            previous.parallel === parallel &&
-            previousChild === childDelegation &&
-            event.completion === undefined
-          ) {
-            await this.commit({
-              ...this.registry,
-              generation: this.registry.generation + 1,
-              processedOwnerEvents: {
-                ...processedEvents,
-                [eventKey]: {
-                  scopeRevision: previous.scopeRevision,
-                  authorizationId: previous.authorizationId,
-                },
+    }
+    if (
+      previous !== undefined &&
+      scopeInput.kind === 'changes' &&
+      previous.scopeKind !== 'task' &&
+      event.boundaryRevision !== true
+    ) {
+      const previousTaskUnits = new Set((previous as ScopeAuthorizationRecord).taskUnits ?? [])
+      const previousUnits = previous.units.filter(
+        (unit) => CHANGE_NAME.test(unit) && !previousTaskUnits.has(unit),
+      )
+      const merged = [...new Set([...scopeInput.changes, ...previousUnits])].sort()
+      const sameUnits =
+        previousUnits.length > 0 &&
+        merged.length === previousUnits.length &&
+        previousUnits.every((unit) => merged.includes(unit))
+      if (sameUnits) {
+        const previousChild = (previous as ScopeAuthorizationRecord).childDelegation ?? 'allowed'
+        if (
+          previous.parallel === parallel &&
+          previousChild === childDelegation &&
+          event.completion === undefined &&
+          commandCompletion === undefined
+        ) {
+          await this.commit({
+            ...this.registry,
+            generation: this.registry.generation + 1,
+            processedOwnerEvents: {
+              ...processedEvents,
+              [eventKey]: {
+                scopeRevision: previous.scopeRevision,
+                authorizationId: previous.authorizationId,
               },
-              ...(pendingAfter === undefined ? {} : { pendingIntakes: pendingAfter }),
-            })
-            return {
-              status: 'authorized',
-              authorization: previous,
-              executionId: executionIdFor(previous),
-              scopeRevision: previous.scopeRevision,
-              created: false,
-            }
+            },
+            ...(pendingAfter === undefined ? {} : { pendingIntakes: pendingAfter }),
+          })
+          return {
+            status: 'authorized',
+            authorization: previous,
+            executionId: executionIdFor(previous),
+            scopeRevision: previous.scopeRevision,
+            created: false,
           }
-          scopeInput = { kind: 'changes', changes: merged }
-        } else if (merged.length > scopeInput.changes.length) {
-          scopeInput = { kind: 'changes', changes: merged }
         }
+        scopeInput = { kind: 'changes', changes: merged }
+      } else if (merged.length > scopeInput.changes.length) {
+        scopeInput = { kind: 'changes', changes: merged }
       }
     }
     const completion =
       event.completion ??
+      commandCompletion ??
       (event.sourceKind === 'direct_owner_event' ||
       event.sourceKind === 'authenticated_clarification'
-        ? ARCHIVE_REQUEST.test(event.text ?? '')
-          ? ('archive' as const)
-          : ('implement' as const)
+        ? ('implement' as const)
         : undefined)
     if (completion !== 'implement' && completion !== 'archive' && completion !== 'integrate') {
       return this.recordUnresolvedIntake(
@@ -1267,7 +1071,7 @@ export class InMemoryExecutionService implements ExecutionService {
       return this.recordUnresolvedIntake(event, key, 'OWNER_DECISION_REQUIRED', resolved.message)
     }
     let inventory = resolved.inventory
-    const boundaryRevision = explicitBoundaryRevision(event.text ?? '')
+    const boundaryRevision = event.boundaryRevision === true
     if (
       previous !== undefined &&
       !boundaryRevision &&

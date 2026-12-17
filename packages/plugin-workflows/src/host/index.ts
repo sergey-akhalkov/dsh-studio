@@ -335,7 +335,10 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js'
+import {
+  hostSubagentRunner as buildSubagentRunner,
+  capturedAssignmentIdForChild,
+} from './subagent-adapter.js'
 import {
   checkedTaskIds,
   findTaskOf,
@@ -6810,8 +6813,14 @@ export function apply(
                 childAgent === undefined
                   ? undefined
                   : (childAgent.session.header.cwd ?? sessionCwd(services, childAgent.session))
+              const subagentRuntime = optionalService<SubagentRuntime>('subagents')
+              const assignmentId =
+                subagentRuntime === undefined
+                  ? undefined
+                  : capturedAssignmentIdForChild(subagentRuntime, String(info.id))
               void executionService
                 .observeRuntime(workspace, {
+                  ...(assignmentId === undefined ? {} : { assignmentId }),
                   childId: String(info.id),
                   runId: String(info.runId),
                   parentSessionId: parent,
@@ -6898,8 +6907,14 @@ export function apply(
                   endedChild === undefined
                     ? undefined
                     : (endedChild.session.header.cwd ?? sessionCwd(services, endedChild.session))
+                const subagentRuntime = optionalService<SubagentRuntime>('subagents')
+                const assignmentId =
+                  subagentRuntime === undefined
+                    ? undefined
+                    : capturedAssignmentIdForChild(subagentRuntime, String(info.id))
                 void executionService
                   .observeRuntime(endWorkspace, {
+                    ...(assignmentId === undefined ? {} : { assignmentId }),
                     childId: String(info.id),
                     runId: String(info.runId),
                     parentSessionId: endParent,

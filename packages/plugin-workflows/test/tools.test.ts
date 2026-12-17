@@ -1249,6 +1249,7 @@ describe('workflows execution tool actions', () => {
       workspaceId: '/workspace',
       repositoryId: '/workspace',
       text: `implement alpha and beta with credential ${secret}`,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return

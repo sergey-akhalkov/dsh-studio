@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
@@ -715,8 +716,21 @@ export async function submitAssignment(
   const map = capturedMap(runtime)
   const kind = submission.kind
   const label = (request.label ?? submission.tag).slice(0, 120)
+  const provider = kind === 'activation' ? (request.provider ?? submission.provider ?? '') : ''
+  const providerSpec =
+    provider !== '' && typeof runtime.getProvider === 'function'
+      ? runtime.getProvider(provider)
+      : undefined
+  const reservedChildId =
+    kind === 'activation' &&
+    providerSpec !== undefined &&
+    typeof (providerSpec as { readonly prepareContinuable?: unknown }).prepareContinuable ===
+      'function'
+      ? randomUUID()
+      : undefined
   const initial: CapturedAssignmentStart = {
     ...submission.metadata,
+    ...(reservedChildId === undefined ? {} : { childId: reservedChildId }),
     kind,
     status: 'submitting',
     label,
@@ -733,7 +747,6 @@ export async function submitAssignment(
     throw error
   }
   if (kind === 'activation') {
-    const provider = request.provider ?? submission.provider ?? ''
     if (provider === '') {
       throw new SubagentAssignmentError(
         'PROVIDER_REQUIRED',
@@ -766,6 +779,7 @@ export async function submitAssignment(
         provider,
         label,
         parent,
+        ...(reservedChildId === undefined ? {} : { childId: reservedChildId as SessionId }),
         prompt: [{ type: 'text', text: submission.prompt }],
         cwd: submission.root,
         signal,
@@ -778,6 +792,12 @@ export async function submitAssignment(
       return fail(error)
     }
     const childId = String(activation.childId)
+    if (reservedChildId !== undefined && childId !== reservedChildId) {
+      throw new SubagentAssignmentError(
+        'CHILD_MISMATCH',
+        'the runtime started a child other than the reserved managed identity',
+      )
+    }
     if (signal.aborted) {
       try {
         if (typeof runtime.interrupt === 'function') {
@@ -912,12 +932,12 @@ export function subagentRuntimeObservable(runtime: SubagentRuntime): boolean {
   return runtimeManager(runtime) !== undefined
 }
 
-function capturedAssignmentIdForChild(
+export function capturedAssignmentIdForChild(
   runtime: SubagentRuntime,
   childId: string,
 ): string | undefined {
   for (const [assignmentId, captured] of capturedMap(runtime)) {
-    if (captured.status !== 'accepted') continue
+    if (captured.status !== 'submitting' && captured.status !== 'accepted') continue
     if (captured.childId === childId) return assignmentId
   }
   return undefined

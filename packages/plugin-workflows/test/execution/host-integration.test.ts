@@ -461,7 +461,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement add-alpha, add-beta and add-gamma',
+      scope: { kind: 'changes', changes: ['add-alpha', 'add-beta', 'add-gamma'] },
     })
     expect(first.status).toBe('authorized')
     const followUp = await service.recordOwnerEvent({
@@ -471,7 +471,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 2,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement add-alpha first. Keep the remaining changes in scope.',
+      scope: { kind: 'changes', changes: ['add-alpha'] },
     })
     expect(followUp.status).toBe('authorized')
     if (first.status !== 'authorized' || followUp.status !== 'authorized') return
@@ -540,7 +540,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement all active changes',
+      scope: { kind: 'active_changes' },
     })
     expect(first.status).toBe('authorized')
     if (first.status !== 'authorized') return
@@ -555,7 +555,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement all active changes',
+      scope: { kind: 'active_changes' },
     })
     expect(replay.status).toBe('authorized')
     if (replay.status !== 'authorized') return
@@ -632,7 +632,6 @@ describe('continuous execution Host integration', () => {
       ['write', { file_path: 'src/add-beta/a.md' }],
       ['edit', { file_path: 'src/add-beta/a.md' }],
       ['write', { path: 'src/add-alpha/../add-beta/a.md' }],
-      ['subagent', { prompt: 'write outside', description: 'lane-tag: add-beta#1' }],
     ] as const) {
       let nextCalled = false
       const decision = (await host.emit(
@@ -666,6 +665,22 @@ describe('continuous execution Host integration', () => {
       },
     )
     expect(allowedNext).toBe(true)
+    let directNext = false
+    const directSubagent = (await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-direct-subagent',
+        name: 'subagent',
+        arguments: { description: 'Inspect the repository', prompt: 'List the files.' },
+      },
+      async () => {
+        directNext = true
+        return { kind: 'continue' }
+      },
+    )) as { kind?: string; reason?: string } | undefined
+    expect(directSubagent?.kind).toBe('continue')
+    expect(directNext).toBe(true)
     for (const [name, args] of [
       ['run_code', { code: 'require("fs").readFileSync("x", "utf8")' }],
       ['pwsh', { command: 'Get-ChildItem' }],
@@ -739,6 +754,42 @@ describe('continuous execution Host integration', () => {
     expect(unverifiable.decision?.kind).toBe('deny')
     expect(unverifiable.decision?.reason).toContain('authorization cannot be verified')
     expect(unverifiable.nextCalled).toBe(false)
+  })
+
+  it('refuses direct subagents only when the owner explicitly forbids child agents', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'child-ban',
+      sourceKind: 'structured_owner_action',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'task', description: 'Change alpha', paths: ['src/alpha'] },
+      completion: 'implement',
+      childDelegation: 'forbidden',
+    })
+    expect(intake.status).toBe('authorized')
+    let nextCalled = false
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-forbidden-subagent',
+        name: 'subagent',
+        arguments: { description: 'Inspect files', prompt: 'List the files.' },
+      },
+      async () => {
+        nextCalled = true
+        return { kind: 'continue' }
+      },
+    )) as { kind?: string; reason?: string } | undefined
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).toContain('the owner forbids child agents')
+    expect(nextCalled).toBe(false)
   })
 
   it('confines confirmed managed workers to their assigned write scope and refuses other workers', async () => {
@@ -832,11 +883,16 @@ describe('continuous execution Host integration', () => {
     expect(outside.decision?.kind).toBe('deny')
     expect(outside.decision?.reason).toContain('assigned write scope')
     expect(outside.nextCalled).toBe(false)
-    const shell = await decide(host.agents[1], 'call-child-shell', 'pwsh', {
-      command: 'Set-Content src/add-alpha/a.ts x',
+    const edited = await decide(host.agents[1], 'call-child-edit', 'edit', {
+      file_path: 'src/add-alpha/a.ts',
     })
-    expect(shell.decision?.kind).toBe('deny')
-    expect(shell.nextCalled).toBe(false)
+    expect(edited.decision?.kind).toBe('continue')
+    expect(edited.nextCalled).toBe(true)
+    const shell = await decide(host.agents[1], 'call-child-shell', 'pwsh', {
+      command: 'Write-Output ok',
+    })
+    expect(shell.decision?.kind).toBe('continue')
+    expect(shell.nextCalled).toBe(true)
     const unassigned = await decide(host.agents[2], 'call-foreign-child', 'write', {
       file_path: 'src/add-alpha/a.ts',
     })
@@ -892,7 +948,7 @@ describe('continuous execution Host integration', () => {
       data: {
         turn: 1,
         source: { kind: 'user-question-reply', callId: 'ask-1' },
-        text: 'Implement the widget in src/widget.ts',
+        text: '/openspec-apply-change add-alpha',
       },
     })
     await secondHost.emit(
@@ -913,8 +969,10 @@ describe('continuous execution Host integration', () => {
     }
     expect(state.pendingIntakes ?? {}).toEqual({})
     const authorization = Object.values(state.authorizations)[0]
-    expect(authorization?.scopeKind).toBe('task')
-    expect(Object.values(authorization?.allowedPaths ?? {}).flat()).toEqual(['src/widget.ts'])
+    expect(authorization?.scopeKind).toBe('changes')
+    expect(Object.values(authorization?.allowedPaths ?? {}).flat()).toEqual([
+      'openspec/changes/add-alpha',
+    ])
     expect(Object.keys(state.executions)).toHaveLength(1)
   })
 
@@ -931,7 +989,9 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: restrictedWorkspace,
       repositoryId: restrictedWorkspace,
-      text: 'Implement add-alpha and add-beta. No subagents.',
+      scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
+      parallel: false,
+      childDelegation: 'forbidden',
     })
     expect(restricted.status).toBe('authorized')
     if (restricted.status !== 'authorized') return
@@ -961,7 +1021,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: positiveWorkspace,
       repositoryId: positiveWorkspace,
-      text: 'Implement add-alpha',
+      scope: { kind: 'changes', changes: ['add-alpha'] },
     })
     expect(positive.status).toBe('authorized')
     await mutateSignedState(positiveWorkspace, (state) => {
@@ -991,7 +1051,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: beginWorkspace,
       repositoryId: beginWorkspace,
-      text: 'Implement add-alpha and add-beta',
+      scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
     })
     expect(beginIntake.status).toBe('authorized')
     if (beginIntake.status !== 'authorized') return
@@ -1048,7 +1108,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement add-alpha',
+      scope: { kind: 'changes', changes: ['add-alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -1092,7 +1152,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: cancelWorkspace,
       repositoryId: cancelWorkspace,
-      text: 'Implement add-beta',
+      scope: { kind: 'changes', changes: ['add-beta'] },
     })
     expect(cancelIntake.status).toBe('authorized')
     if (cancelIntake.status !== 'authorized') return
@@ -1181,7 +1241,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement add-alpha',
+      scope: { kind: 'changes', changes: ['add-alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -1229,7 +1289,7 @@ describe('continuous execution Host integration', () => {
       originTurn: 1,
       workspaceId: workspace,
       repositoryId: workspace,
-      text: 'Implement add-alpha',
+      scope: { kind: 'changes', changes: ['add-alpha'] },
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -1383,7 +1443,7 @@ describe('continuous execution Host integration', () => {
         originTurn: 1,
         workspaceId: workspace,
         repositoryId: workspace,
-        text: 'Implement add-alpha',
+        scope: { kind: 'changes', changes: ['add-alpha'] },
       })
       expect(intake.status).toBe('authorized')
       if (intake.status !== 'authorized') return undefined

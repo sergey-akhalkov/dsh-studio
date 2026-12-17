@@ -46,6 +46,7 @@ export interface SubmitAssignmentRequest {
 export declare function submitAssignment(request: SubmitAssignmentRequest): Promise<AssignmentSubmissionAck>;
 /** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
 export declare function subagentRuntimeObservable(runtime: SubagentRuntime): boolean;
+export declare function capturedAssignmentIdForChild(runtime: SubagentRuntime, childId: string): string | undefined;
 /**
  * Observe actual child occupancy from the DSH runtime's residency table. The
  * adapter reads the private manager shape defensively; an unavailable runtime
