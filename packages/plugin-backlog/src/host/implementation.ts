@@ -1074,7 +1074,7 @@ export async function startDirectImplementation(input: DirectImplementationInput
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   for (const entry of openPullRequests) {
-    const overlap = referencedIssues(entry.body).filter((issue) => requestedIssues.includes(issue))
+    const overlap = attributedIssues(entry.body).filter((issue) => requestedIssues.includes(issue))
     if (entry.headRefName === branch || overlap.length > 0) {
       return {
         ok: false,
