@@ -10,6 +10,7 @@ import {
   ASSESSMENT_INTERVAL_LIMITS,
   type AuthorizationRecord,
   type AuthorizationSourceKind,
+  type ChangeLeadAssignment,
   CONTINUOUS_EXECUTION_DEFAULTS,
   type CompletionBoundary,
   type ContinuousExecutionConfig,
@@ -728,6 +729,7 @@ interface PersistedChildRecord {
 
 export interface ControlledRuntimeSnapshot {
   readonly maxActiveSubagents: number
+  readonly maxDepth?: number
   readonly providers: readonly ControlledProviderOptions[]
   readonly roots: readonly {
     readonly id: string
@@ -764,6 +766,7 @@ export const LEGAL_AGENT_NAME = NAME_PATTERN
  */
 export class ControlledRuntime {
   readonly maxActiveSubagents: number
+  readonly maxDepth?: number
   readonly clock: ProbeClock
   readonly events: ControlledRuntimeEvent[] = []
   readonly agents = new Map<string, ControlledAgent>()
@@ -790,8 +793,15 @@ export class ControlledRuntime {
   private messageSequence = 0
   private draining = false
 
-  constructor(options: { readonly maxActiveSubagents?: number; readonly clock?: ProbeClock } = {}) {
+  constructor(
+    options: {
+      readonly maxActiveSubagents?: number
+      readonly maxDepth?: number
+      readonly clock?: ProbeClock
+    } = {},
+  ) {
     this.maxActiveSubagents = options.maxActiveSubagents ?? PROBE_LIMITS.defaultMaxActiveSubagents
+    if (options.maxDepth !== undefined) this.maxDepth = options.maxDepth
     this.clock = options.clock ?? createProbeClock()
   }
 
@@ -967,6 +977,12 @@ export class ControlledRuntime {
       throw new ControlledRuntimeError(
         'subagent creation requires the exact live parent agent',
         'UNAUTHORIZED',
+      )
+    }
+    if (this.maxDepth !== undefined && parent.depth + 1 > this.maxDepth) {
+      throw new ControlledRuntimeError(
+        `subagent depth limit reached (max depth ${String(this.maxDepth)}); nested delegation is unavailable`,
+        'DEPTH_LIMIT_REACHED',
       )
     }
     this.assertAdmittingRoot(parent.rootId)
@@ -1416,6 +1432,7 @@ export class ControlledRuntime {
     }
     return {
       maxActiveSubagents: this.maxActiveSubagents,
+      ...(this.maxDepth === undefined ? {} : { maxDepth: this.maxDepth }),
       providers,
       roots,
       children: [...this.history.values()].map((entry) => ({ ...entry })),
@@ -1428,6 +1445,7 @@ export class ControlledRuntime {
   ): ControlledRuntime {
     const runtime = new ControlledRuntime({
       maxActiveSubagents: snapshot.maxActiveSubagents,
+      ...(snapshot.maxDepth === undefined ? {} : { maxDepth: snapshot.maxDepth }),
       ...(options.clock === undefined ? {} : { clock: options.clock }),
     })
     for (const provider of snapshot.providers) runtime.registerProvider(provider)
@@ -2550,4 +2568,42 @@ export function taskReviewDefinition(): Definition {
       },
     ],
   })
+}
+
+/** Shared Change Lead assignment fixture for ownership, capacity and recovery tests. */
+export function changeLeadAssignmentFixture(
+  overrides: Partial<ChangeLeadAssignment> & {
+    readonly change: string
+    readonly canonicalWorkspace: string
+  },
+): ChangeLeadAssignment {
+  const generation = overrides.generation ?? 1
+  return {
+    assignmentId: `change-lead:${overrides.change}`,
+    change: overrides.change,
+    repositoryId: overrides.repositoryId ?? 'repo-test',
+    rootExecutionId: overrides.rootExecutionId ?? 'exec-root',
+    rootSessionId: overrides.rootSessionId ?? 'root-session',
+    canonicalWorkspace: overrides.canonicalWorkspace,
+    branch: overrides.branch ?? `change/${overrides.change}`,
+    generation,
+    ...(overrides.leadSessionId === undefined ? {} : { leadSessionId: overrides.leadSessionId }),
+    state: overrides.state ?? 'active',
+    phase: overrides.phase ?? 'implementing',
+    writing: overrides.writing ?? false,
+    createdAt: overrides.createdAt ?? 1_000,
+    updatedAt: overrides.updatedAt ?? 1_000,
+    ...(overrides.sessionReleasedAt === undefined
+      ? {}
+      : { sessionReleasedAt: overrides.sessionReleasedAt }),
+    ...(overrides.stoppedByExecutionId === undefined
+      ? {}
+      : { stoppedByExecutionId: overrides.stoppedByExecutionId }),
+    completedOperations: overrides.completedOperations ?? [],
+    obligations: overrides.obligations ?? [],
+    delivery: overrides.delivery ?? {
+      milestone: 'implementing',
+      outstanding: [],
+    },
+  }
 }

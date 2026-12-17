@@ -21,6 +21,7 @@ import {
   type ReviewEvidence,
   type RuntimeChildObservation,
   reconcileAssessmentObligations,
+  recoverChangeLead,
   recoverExecution,
   type WorkerReportObservation,
   type WorktreeObservation,
@@ -41,6 +42,7 @@ import {
   type StopExecutionDeps,
   stoppedGeneration,
 } from '../../src/host/execution/stop.ts'
+import { changeLeadAssignmentFixture } from './fixtures.ts'
 
 const EXECUTION_ID = 'exec-auth'
 const AUTH_ID = 'auth-1'
@@ -2674,5 +2676,299 @@ describe('durable stop and cancellation races', () => {
     })
     expect(lateEvent.report.preservedWorktrees).toContain(WORKTREE)
     expect(lateEvent.report.preservedEvidence).toContain('trigger:intake-1')
+  })
+})
+
+describe('Change Lead recovery', () => {
+  const LEAD_WORKSPACE = '/worktrees/wt-alpha'
+  const verifiedWorktree = (): Record<string, WorktreeObservation> => ({
+    [LEAD_WORKSPACE]: {
+      root: LEAD_WORKSPACE,
+      status: 'verified',
+      branch: 'change/alpha',
+      head: 'head-verified',
+    },
+  })
+
+  function assignment(overrides: Partial<Parameters<typeof changeLeadAssignmentFixture>[0]> = {}) {
+    return changeLeadAssignmentFixture({
+      change: 'alpha',
+      canonicalWorkspace: LEAD_WORKSPACE,
+      leadSessionId: 'lead-1',
+      generation: 2,
+      obligations: ['tick:alpha#2', 'review:spec'],
+      completedOperations: ['handoff-lane-1'],
+      delivery: { milestone: 'implementing', outstanding: ['review:spec'] },
+      ...overrides,
+    })
+  }
+
+  it('reconciles restart evidence, duplicate deliveries and review obligations without losing progress', () => {
+    const result = recoverChangeLead({
+      assignment: assignment(),
+      now: 20_000,
+      runtime: [],
+      worktrees: verifiedWorktree(),
+      completedOperations: ['handoff-lane-1', 'handoff-lane-1'],
+      reviews: [
+        {
+          unitId: 'task-alpha#1',
+          taskIds: ['t1'],
+          verdict: 'PASS',
+          verified: true,
+          reviewedRevision: 'r1',
+          currentRevision: 'r1',
+        },
+        {
+          unitId: 'spec-alpha',
+          taskIds: [],
+          verdict: 'PASS',
+          verified: true,
+          reviewedRevision: 'old-spec',
+          currentRevision: 'new-spec',
+        },
+        {
+          unitId: 'task-alpha#2',
+          taskIds: ['t2'],
+          verdict: 'FINDINGS',
+          verified: true,
+        },
+      ],
+      integrations: [
+        {
+          integrationId: 'integration-complete',
+          target: 'main',
+          inputDigests: ['head-verified'],
+          status: 'completed',
+          verified: true,
+          resultRevision: 'merged-1',
+        },
+      ],
+      confirmedPriorInactive: true,
+    })
+    expect(result.report).toMatchObject({
+      status: 'resumable',
+      worktreeVerified: true,
+      head: 'head-verified',
+      recognizedReviews: ['task-alpha#1'],
+      recognizedIntegrations: ['integration-complete'],
+    })
+    expect(result.report.completedOperations).toEqual([
+      'handoff-lane-1',
+      'integration:integration-complete',
+      'review:task-alpha#1',
+    ])
+    expect(result.report.outstandingObligations).toEqual([
+      'review:spec',
+      'review:spec-alpha',
+      'review:task-alpha#2',
+      'tick:alpha#2',
+    ])
+    expect(result.report.outstandingReviews).toEqual([
+      expect.objectContaining({ unitId: 'spec-alpha', status: 'stale' }),
+      expect.objectContaining({ unitId: 'task-alpha#2', status: 'FINDINGS' }),
+    ])
+    expect(result.report.actions).toEqual([
+      {
+        kind: 'resume_lead',
+        change: 'alpha',
+        generation: 2,
+        mode: 'restore',
+        coldResumeSupported: false,
+      },
+    ])
+    expect(result.assignment).toMatchObject({
+      state: 'parked',
+      generation: 2,
+      obligations: result.report.outstandingObligations,
+      completedOperations: result.report.completedOperations,
+      delivery: { milestone: 'implementing', outstanding: result.report.outstandingObligations },
+    })
+    expect(result.assignment.leadSessionId).toBeUndefined()
+
+    // Duplicate recovered delivery is idempotent: no duplicate obligations or operations.
+    const replay = recoverChangeLead({
+      assignment: result.assignment,
+      now: 21_000,
+      runtime: [],
+      worktrees: verifiedWorktree(),
+      completedOperations: ['handoff-lane-1', 'integration:integration-complete'],
+      reviews: [],
+      integrations: [],
+      confirmedPriorInactive: true,
+    })
+    expect(replay.assignment.completedOperations).toEqual(result.assignment.completedOperations)
+    expect(replay.report.outstandingObligations).toEqual(result.report.outstandingObligations)
+  })
+
+  it('replaces a lost or context-exhausted lead only under a new generation after confirmed inactivity', () => {
+    const base = assignment()
+    const exited: RuntimeChildObservation = {
+      parentSessionId: 'root-session',
+      childId: 'lead-1',
+      assignmentId: base.assignmentId,
+      status: 'exited',
+      contextExhausted: true,
+      coldResumeSupported: true,
+    }
+    const live = recoverChangeLead({
+      assignment: base,
+      now: 30_000,
+      runtime: [{ ...exited, status: 'running' }],
+      worktrees: verifiedWorktree(),
+    })
+    expect(live.report.status).toBe('live')
+    expect(live.report.actions).toEqual([
+      { kind: 'none', reason: 'the recorded lead session is still running' },
+    ])
+    const uncertain = recoverChangeLead({
+      assignment: base,
+      now: 30_000,
+      runtime: [{ ...exited, status: 'unknown' }],
+      worktrees: verifiedWorktree(),
+    })
+    expect(uncertain.report.status).toBe('blocked')
+    expect(uncertain.report.blockers.map((entry) => entry.code)).toContain('assignment_uncertain')
+    expect(uncertain.report.actions.every((entry) => entry.kind === 'none')).toBe(true)
+
+    const cold = recoverChangeLead({
+      assignment: base,
+      now: 30_000,
+      runtime: [exited],
+      worktrees: verifiedWorktree(),
+    })
+    expect(cold.report.actions).toEqual([
+      {
+        kind: 'resume_lead',
+        change: 'alpha',
+        generation: 2,
+        mode: 'cold_resume',
+        coldResumeSupported: true,
+      },
+    ])
+
+    const replaced = recoverChangeLead({
+      assignment: base,
+      now: 31_000,
+      runtime: [exited],
+      worktrees: verifiedWorktree(),
+      replacementLeadSessionId: 'lead-2',
+    })
+    expect(replaced.report.status).toBe('replaced')
+    expect(replaced.report.actions).toEqual([
+      {
+        kind: 'replace_lead',
+        change: 'alpha',
+        previousGeneration: 2,
+        generation: 3,
+        leadSessionId: 'lead-2',
+      },
+    ])
+    expect(replaced.assignment).toMatchObject({
+      generation: 3,
+      leadSessionId: 'lead-2',
+      state: 'active',
+      completedOperations: base.completedOperations,
+      obligations: ['review:spec', 'tick:alpha#2'],
+    })
+    // Stale generation and ambiguous integration outcomes never advance or retry.
+    const stale = recoverChangeLead({
+      assignment: replaced.assignment,
+      expectedGeneration: 2,
+      now: 32_000,
+      runtime: [],
+      worktrees: verifiedWorktree(),
+    })
+    expect(stale.report.status).toBe('blocked')
+    expect(stale.report.blockers.map((entry) => entry.code)).toContain('generation_stale')
+    const ambiguous = recoverChangeLead({
+      assignment: base,
+      now: 33_000,
+      runtime: [exited],
+      worktrees: verifiedWorktree(),
+      integrations: [
+        {
+          integrationId: 'integration-uncertain',
+          target: 'main',
+          inputDigests: ['head-verified'],
+          status: 'running',
+          verified: false,
+        },
+      ],
+    })
+    expect(ambiguous.report.status).toBe('blocked')
+    expect(ambiguous.report.blockers.map((entry) => entry.code)).toContain('integration_unverified')
+    expect(ambiguous.report.actions).toContainEqual({
+      kind: 'none',
+      reason: 'uncertain integration outcome requires reconciliation before retry',
+    })
+    expect(ambiguous.report.outstandingObligations).toContain('integration:integration-uncertain')
+    expect(ambiguous.report.actions.some((entry) => entry.kind === 'replace_lead')).toBe(false)
+  })
+
+  it('requires verified canonical ownership and renewed authorization after an owner stop', () => {
+    const foreign = recoverChangeLead({
+      assignment: assignment(),
+      now: 40_000,
+      runtime: [],
+      worktrees: {
+        [LEAD_WORKSPACE]: {
+          root: '/worktrees/wt-other',
+          status: 'foreign',
+          branch: 'change/alpha',
+        },
+      },
+    })
+    expect(foreign.report.status).toBe('blocked')
+    expect(foreign.report.blockers.map((entry) => entry.code)).toContain('worktree_unverified')
+    expect(foreign.assignment.state).toBe('active')
+
+    const stopped = assignment({
+      state: 'suspended',
+      stoppedByExecutionId: 'exec-old',
+    })
+    const withoutAuthorization = recoverChangeLead({
+      assignment: stopped,
+      now: 41_000,
+      runtime: [],
+      worktrees: verifiedWorktree(),
+    })
+    expect(withoutAuthorization.report.status).toBe('blocked')
+    expect(withoutAuthorization.report.blockers.map((entry) => entry.code)).toContain(
+      'parent_unavailable',
+    )
+    expect(withoutAuthorization.assignment.state).toBe('suspended')
+
+    const authorized = recoverChangeLead({
+      assignment: stopped,
+      now: 42_000,
+      runtime: [],
+      worktrees: verifiedWorktree(),
+      authorization: {
+        valid: true,
+        authorizationId: 'auth-renewed',
+        rootSessionId: 'root-session',
+        repositoryId: 'repo-test',
+        workspaceId: '/repo',
+        scopeRevision: 1,
+        generation: 1,
+        completion: 'archive',
+        parallel: true,
+      },
+    })
+    expect(authorized.report.status).toBe('resumable')
+    expect(authorized.report.actions).toEqual([
+      {
+        kind: 'authorize_resume',
+        change: 'alpha',
+        authorizationId: 'auth-renewed',
+        executionId: 'exec-auth-renewed',
+      },
+    ])
+    expect(authorized.assignment).toMatchObject({
+      state: 'active',
+      rootExecutionId: 'exec-auth-renewed',
+      obligations: ['review:spec', 'tick:alpha#2'],
+    })
   })
 })

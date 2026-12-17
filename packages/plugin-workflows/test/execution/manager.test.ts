@@ -6,6 +6,10 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { goalCompletionRefusal } from '../../src/host/engine-gates.ts'
+import {
+  authorizeChangeLeadOperation,
+  EMPTY_EXECUTION_REGISTRY,
+} from '../../src/host/execution/contracts.ts'
 import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import type { ScopeResolver } from '../../src/host/execution/scope.ts'
@@ -1951,5 +1955,244 @@ describe('continuous execution manager adapter', () => {
     )
     expect(status.ok).toBe(true)
     if (status.ok) expect(status.state).toBe('stopped')
+  })
+})
+
+describe('Change Lead ownership lifecycle', () => {
+  async function leadRepository(): Promise<{
+    readonly container: string
+    readonly repo: string
+    readonly base: string
+  }> {
+    const container = await workspace()
+    const repo = join(container, 'repo')
+    await mkdir(repo, { recursive: true })
+    await runGit('git', ['init', '-b', 'main'], { cwd: repo })
+    await runGit('git', ['config', 'user.email', 'test@example.test'], { cwd: repo })
+    await runGit('git', ['config', 'user.name', 'Test'], { cwd: repo })
+    await writeFile(join(repo, 'README.md'), 'change lead fixture\n', 'utf8')
+    await runGit('git', ['add', 'README.md'], { cwd: repo })
+    await runGit('git', ['commit', '-m', 'fixture'], { cwd: repo })
+    const base = (await runGit('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim()
+    return { container, repo, base }
+  }
+
+  const leadResolver: ScopeResolver = {
+    activeChanges: () => ['alpha', 'beta', 'gamma'],
+    readChange: (_workspace, change) => ({
+      tasks: [{ id: `${change}-1`, text: `${change} task` }],
+      paths: [`src/${change}/**`],
+    }),
+  }
+
+  it('establishes concurrent assignments, reuses canonical workspaces and refuses conflicts and stale generations', async () => {
+    const { container, repo, base } = await leadRepository()
+    const clock = 10_000
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => clock,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'lead-event-1',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-owner',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta', 'gamma'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+
+    const [alpha, beta] = await Promise.all([
+      manager.assignChangeLead(repo, {
+        rootSessionId: 'session-owner',
+        rootExecutionId: intake.executionId,
+        change: 'alpha',
+        baseRevision: base,
+        leadSessionId: 'lead-alpha',
+        writing: true,
+      }),
+      manager.assignChangeLead(repo, {
+        rootSessionId: 'session-owner',
+        rootExecutionId: intake.executionId,
+        change: 'beta',
+        baseRevision: base,
+        leadSessionId: 'lead-beta',
+        writing: false,
+      }),
+    ])
+    expect(alpha.ok).toBe(true)
+    expect(beta.ok).toBe(true)
+    if (!alpha.ok || !beta.ok) return
+    expect(alpha.assignment.branch).toBe('change/alpha')
+    expect(beta.assignment.branch).toBe('change/beta')
+    expect(alpha.assignment.canonicalWorkspace).not.toBe(beta.assignment.canonicalWorkspace)
+    expect(alpha.created).toBe(true)
+    expect(beta.created).toBe(true)
+    expect(alpha.assignment.generation).toBe(1)
+    expect(existsSync(alpha.assignment.canonicalWorkspace)).toBe(true)
+    expect(existsSync(beta.assignment.canonicalWorkspace)).toBe(true)
+    const branches = (
+      await runGit('git', ['branch', '--list', 'change/alpha', 'change/beta'], { cwd: repo })
+    ).stdout
+    expect(branches).toContain('change/alpha')
+    expect(branches).toContain('change/beta')
+
+    const reused = await manager.assignChangeLead(repo, {
+      rootSessionId: 'session-owner',
+      rootExecutionId: intake.executionId,
+      change: 'alpha',
+      baseRevision: base,
+      leadSessionId: 'lead-alpha',
+    })
+    expect(reused).toMatchObject({
+      ok: true,
+      reused: true,
+      created: false,
+      assignment: { assignmentId: alpha.assignment.assignmentId, generation: 1 },
+    })
+
+    const conflicting = await manager.assignChangeLead(repo, {
+      rootSessionId: 'session-owner',
+      rootExecutionId: intake.executionId,
+      change: 'gamma',
+      baseRevision: base,
+      worktree: alpha.assignment.canonicalWorkspace,
+      leadSessionId: 'lead-gamma',
+    })
+    expect(conflicting).toMatchObject({
+      ok: false,
+      code: 'ASSIGNMENT_CONFLICT',
+      existingAssignment: { change: 'alpha' },
+    })
+
+    const secondRoot = await manager.recordOwnerEvent({
+      eventId: 'lead-event-2',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-other',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(secondRoot.status).toBe('authorized')
+    if (secondRoot.status !== 'authorized') return
+    const duplicate = await manager.assignChangeLead(repo, {
+      rootSessionId: 'session-other',
+      rootExecutionId: secondRoot.executionId,
+      change: 'alpha',
+      baseRevision: base,
+      leadSessionId: 'lead-alpha-other',
+    })
+    expect(duplicate).toMatchObject({ ok: false, code: 'ASSIGNMENT_CONFLICT' })
+
+    const tooEarly = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 1,
+      leadSessionId: 'lead-alpha-2',
+      confirmedInactiveSessions: [],
+      now: 11_000,
+    })
+    expect(tooEarly).toMatchObject({ ok: false, code: 'SESSION_STILL_ACTIVE' })
+    const stale = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 0,
+      leadSessionId: 'lead-alpha-2',
+      confirmedInactiveSessions: ['lead-alpha'],
+    })
+    expect(stale).toMatchObject({ ok: false, code: 'STALE_GENERATION' })
+    const replaced = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 1,
+      leadSessionId: 'lead-alpha-2',
+      confirmedInactiveSessions: ['lead-alpha'],
+      now: 12_000,
+    })
+    expect(replaced).toMatchObject({
+      ok: true,
+      previousGeneration: 1,
+      assignment: {
+        assignmentId: alpha.assignment.assignmentId,
+        generation: 2,
+        leadSessionId: 'lead-alpha-2',
+        canonicalWorkspace: alpha.assignment.canonicalWorkspace,
+      },
+    })
+    if (!replaced.ok) return
+    expect(
+      authorizeChangeLeadOperation(replaced.assignment, {
+        change: 'alpha',
+        workspace: alpha.assignment.canonicalWorkspace,
+        generation: 1,
+        operation: 'task_tick',
+      }),
+    ).toMatchObject({ allowed: false, code: 'STALE_GENERATION' })
+
+    const stillActive = await manager.releaseChangeLead(repo, {
+      change: 'alpha',
+      generation: 2,
+      confirmedInactiveSessions: [],
+      preservedObligations: ['review:spec'],
+    })
+    expect(stillActive).toMatchObject({ ok: false, code: 'SESSION_STILL_ACTIVE' })
+    const released = await manager.releaseChangeLead(repo, {
+      change: 'alpha',
+      generation: 2,
+      confirmedInactiveSessions: ['lead-alpha-2'],
+      preservedObligations: ['review:spec'],
+      now: 13_000,
+    })
+    expect(released).toMatchObject({
+      ok: true,
+      assignment: {
+        state: 'parked',
+        obligations: ['review:spec'],
+        canonicalWorkspace: alpha.assignment.canonicalWorkspace,
+      },
+    })
+    if (!released.ok) return
+    expect(released.assignment.leadSessionId).toBeUndefined()
+    expect(released.assignment.generation).toBe(2)
+
+    const resumed = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 2,
+      leadSessionId: 'lead-alpha-3',
+      confirmedInactiveSessions: [],
+      now: 14_000,
+    })
+    expect(resumed).toMatchObject({
+      ok: true,
+      previousGeneration: 2,
+      assignment: { generation: 3, state: 'active', leadSessionId: 'lead-alpha-3' },
+    })
+
+    const restored = await manager.getChangeLead(repo, 'alpha')
+    expect(restored?.generation).toBe(3)
+    expect((await manager.listChangeLeads(repo)).map((entry) => entry.change)).toEqual([
+      'alpha',
+      'beta',
+    ])
+
+    const refusal = await manager.completionRefusal({
+      workspace: repo,
+      sessionId: 'session-owner',
+      turn: 1,
+      checkpointId: 'checkpoint-1-abcdefgh',
+      callId: 'call-1',
+      outcome: 'done',
+      arguments: { outcome: 'done', next: 'finish' },
+      legacyAutomation: false,
+    })
+    expect(refusal).toContain('managed completion refused')
+    expect(refusal).toContain('alpha')
+    expect(refusal).toContain('beta')
+    // Empty registries remain valid and do not acquire Change Lead fields.
+    expect(EMPTY_EXECUTION_REGISTRY.changeLeads).toBeUndefined()
+    expect(container).toContain('dsh-execution-manager-')
   })
 })

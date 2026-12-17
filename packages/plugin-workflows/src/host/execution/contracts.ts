@@ -261,6 +261,300 @@ export interface LeadContinuationDecision {
   readonly executionId: string
 }
 
+export type ChangeLeadPhase =
+  | 'planned'
+  | 'implementing'
+  | 'reviewing'
+  | 'integrating'
+  | 'archiving'
+  | 'delivered'
+  | 'blocked'
+
+export type ChangeLeadState =
+  | 'active'
+  | 'parked'
+  | 'suspended'
+  | 'replaced'
+  | 'stopped'
+  | 'delivered'
+
+export type DeliveryMilestone =
+  | 'implementing'
+  | 'prepared_for_verification'
+  | 'ready_for_merge'
+  | 'merged'
+
+export type ChangeDependencyKind = 'contract' | 'implementation' | 'completion'
+
+/** One explicit prerequisite between authorized changes. */
+export interface ChangeDependency {
+  readonly id: string
+  readonly change: string
+  readonly predecessor: string
+  readonly kind: ChangeDependencyKind
+  readonly prerequisite: string
+  readonly requiredRevision?: string
+}
+
+export interface ChangeDeliveryState {
+  readonly milestone: DeliveryMilestone
+  readonly implementationRevision?: string
+  readonly archivedRevision?: string
+  readonly archivedPath?: string
+  readonly verificationBatchId?: string
+  readonly verificationRevision?: string
+  readonly verificationInputDigest?: string
+  readonly outstanding: readonly string[]
+}
+
+/** Logical accountable ownership of one change across physical lead sessions. */
+export interface ChangeLeadAssignment {
+  readonly assignmentId: string
+  readonly change: string
+  readonly repositoryId: string
+  readonly rootExecutionId: string
+  readonly rootSessionId: string
+  readonly canonicalWorkspace: string
+  readonly branch: string
+  readonly generation: number
+  readonly leadSessionId?: string
+  readonly state: ChangeLeadState
+  readonly phase: ChangeLeadPhase
+  /** Whether the lead currently holds a repository writing reservation directly. */
+  readonly writing: boolean
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly sessionReleasedAt?: number
+  readonly stoppedByExecutionId?: string
+  readonly completedOperations: readonly string[]
+  readonly obligations: readonly string[]
+  readonly delivery: ChangeDeliveryState
+}
+
+export interface IntegrationBatchCandidate {
+  readonly change: string
+  readonly workspace: string
+  readonly branch: string
+  readonly head: string
+  readonly obligations?: readonly string[]
+  readonly verificationInputs?: Readonly<Record<string, string>>
+}
+
+export interface IntegrationBatchVerification {
+  readonly exitCode: number
+  readonly verifiedRevision: string
+  readonly verifiedBaseHead: string
+  readonly verifiedHeads: Readonly<Record<string, string>>
+  readonly coveredInputDigest: string
+  readonly checkedAt: number
+  readonly output?: string
+}
+
+export interface IntegrationBatchFailure {
+  readonly exitCode: number
+  readonly reason: string
+  readonly failedAt: number
+  readonly failedChanges?: readonly string[]
+}
+
+export interface IntegrationBatchRecord {
+  readonly batchId: string
+  readonly targetBaseRef: string
+  readonly targetBaseHead: string
+  readonly candidates: readonly IntegrationBatchCandidate[]
+  readonly frozenRevision: string
+  readonly status: 'frozen' | 'verifying' | 'passed' | 'failed'
+  readonly gateRequests: number
+  readonly verification?: IntegrationBatchVerification
+  readonly failure?: IntegrationBatchFailure
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export type ChangeLeadOperation =
+  | 'handoff'
+  | 'task_tick'
+  | 'review_request'
+  | 'findings_repair'
+  | 'integration_review'
+  | 'archive'
+  | 'report_merge_ready'
+  | 'integration_merge'
+  | 'merge_authorize'
+  | 'owner_approval'
+  | 'scope_expand'
+
+export type ChangeLeadAuthorityDecision =
+  | {
+      readonly allowed: true
+      readonly assignmentId: string
+      readonly change: string
+      readonly generation: number
+    }
+  | {
+      readonly allowed: false
+      readonly code:
+        | 'ROOT_ONLY'
+        | 'FOREIGN_CHANGE'
+        | 'FOREIGN_WORKSPACE'
+        | 'STALE_GENERATION'
+        | 'INACTIVE_ASSIGNMENT'
+        | 'SELF_GRANTED_AUTHORITY'
+      readonly reason: string
+    }
+
+function foldedWorkspace(value: string): string {
+  const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+const ROOT_ONLY_CHANGE_LEAD_OPERATIONS: ReadonlySet<ChangeLeadOperation> = new Set([
+  'integration_merge',
+  'merge_authorize',
+  'owner_approval',
+  'scope_expand',
+])
+
+/**
+ * Host-side authority check for delegated lead operations. Authority comes only
+ * from the persisted assignment record and its current generation; a claimed
+ * role name, prompt or self-report never grants it.
+ */
+export function authorizeChangeLeadOperation(
+  assignment: ChangeLeadAssignment | undefined,
+  request: {
+    readonly change: string
+    readonly workspace?: string
+    readonly generation: number
+    readonly operation: ChangeLeadOperation
+    readonly claimedRole?: 'root' | 'change_lead' | 'worker' | 'reviewer'
+  },
+): ChangeLeadAuthorityDecision {
+  if (ROOT_ONLY_CHANGE_LEAD_OPERATIONS.has(request.operation)) {
+    return {
+      allowed: false,
+      code: 'ROOT_ONLY',
+      reason: `operation "${request.operation}" remains root-only and cannot be delegated to a Change Lead`,
+    }
+  }
+  if (request.claimedRole === 'worker' || request.claimedRole === 'reviewer') {
+    return {
+      allowed: false,
+      code: 'SELF_GRANTED_AUTHORITY',
+      reason: `a ${request.claimedRole} cannot claim Change Lead authority`,
+    }
+  }
+  if (assignment === undefined) {
+    return {
+      allowed: false,
+      code: 'SELF_GRANTED_AUTHORITY',
+      reason: 'no authenticated Change Lead assignment exists for this operation',
+    }
+  }
+  if (assignment.change !== request.change) {
+    return {
+      allowed: false,
+      code: 'FOREIGN_CHANGE',
+      reason: `assignment "${assignment.assignmentId}" belongs to change "${assignment.change}", not "${request.change}"`,
+    }
+  }
+  if (request.generation !== assignment.generation) {
+    return {
+      allowed: false,
+      code: 'STALE_GENERATION',
+      reason: `Change Lead generation ${String(request.generation)} is stale; current generation is ${String(assignment.generation)}`,
+    }
+  }
+  if (
+    request.workspace !== undefined &&
+    foldedWorkspace(request.workspace) !== foldedWorkspace(assignment.canonicalWorkspace)
+  ) {
+    return {
+      allowed: false,
+      code: 'FOREIGN_WORKSPACE',
+      reason: `operation ran in a foreign workspace; change "${assignment.change}" is owned in its canonical workspace`,
+    }
+  }
+  if (assignment.state !== 'active') {
+    return {
+      allowed: false,
+      code: 'INACTIVE_ASSIGNMENT',
+      reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}, not active`,
+    }
+  }
+  return {
+    allowed: true,
+    assignmentId: assignment.assignmentId,
+    change: assignment.change,
+    generation: assignment.generation,
+  }
+}
+
+export interface ChangeLeadRuntimeCapabilityInput {
+  readonly runtimeAvailable: boolean
+  readonly maxDepth?: number | null
+  readonly maxActiveSubagents?: number | null
+  readonly supportsNestedDelegation?: boolean
+  readonly supportsCancellation?: boolean
+  readonly supportsSafeContinuation?: boolean
+}
+
+export interface ChangeLeadRuntimeCapability {
+  readonly hierarchical: boolean
+  readonly managed: boolean
+  readonly fallback: 'managed' | 'manual'
+  readonly maxDepth: number | null
+  readonly maxActiveSubagents: number | null
+  readonly missing: readonly string[]
+  readonly reason?: string
+}
+
+/** Fail closed on runtime evidence before advertising managed nested delegation. */
+export function evaluateChangeLeadCapability(
+  input: ChangeLeadRuntimeCapabilityInput,
+): ChangeLeadRuntimeCapability {
+  const maxDepth =
+    typeof input.maxDepth === 'number' && Number.isSafeInteger(input.maxDepth)
+      ? input.maxDepth
+      : null
+  const maxActiveSubagents =
+    typeof input.maxActiveSubagents === 'number' && Number.isSafeInteger(input.maxActiveSubagents)
+      ? input.maxActiveSubagents
+      : null
+  const missing: string[] = []
+  if (!input.runtimeAvailable) missing.push('runtime_unavailable')
+  if (input.supportsNestedDelegation === false || maxDepth === null || maxDepth < 2) {
+    missing.push('nested_delegation_unsupported')
+  }
+  if (maxActiveSubagents === null || maxActiveSubagents < 2) {
+    missing.push('shared_active_child_limit_insufficient')
+  }
+  if (input.supportsCancellation !== true) missing.push('cancellation_unverified')
+  const hierarchical =
+    input.runtimeAvailable &&
+    input.supportsNestedDelegation !== false &&
+    maxDepth !== null &&
+    maxDepth >= 2 &&
+    maxActiveSubagents !== null &&
+    maxActiveSubagents >= 2
+  const safeContinuation = input.supportsSafeContinuation === true
+  if (!safeContinuation) missing.push('safe_continuation_unsupported')
+  const managed = hierarchical && input.supportsCancellation === true && safeContinuation
+  return {
+    hierarchical,
+    managed,
+    fallback: managed ? 'managed' : 'manual',
+    maxDepth,
+    maxActiveSubagents,
+    missing,
+    ...(missing.length === 0
+      ? {}
+      : {
+          reason: `managed nested Change Lead execution is unavailable (${missing.join(', ')}); preserve obligations on the supported manual path`,
+        }),
+  }
+}
+
 export interface HandoffCheck {
   readonly command: string
   readonly passed: boolean
@@ -493,6 +787,9 @@ export interface ExecutionRegistryState {
   readonly bottlenecks: Readonly<Record<string, readonly BottleneckRecord[]>>
   readonly waits: Readonly<Record<string, CapacityWait>>
   readonly stopped: Readonly<Record<string, { readonly generation: number; readonly at: number }>>
+  readonly changeLeads?: Readonly<Record<string, ChangeLeadAssignment>>
+  readonly changeDependencies?: Readonly<Record<string, ChangeDependency>>
+  readonly integrationBatches?: Readonly<Record<string, IntegrationBatchRecord>>
 }
 
 export const EMPTY_EXECUTION_REGISTRY: ExecutionRegistryState = {

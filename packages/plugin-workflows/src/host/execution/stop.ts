@@ -1,4 +1,5 @@
-import type { ExecutionRegistryState, ExecutionSummary } from './contracts.js'
+import type { ChangeLeadAssignment, ExecutionRegistryState, ExecutionSummary } from './contracts.js'
+import { executionIdFor } from './contracts.js'
 
 /**
  * Durable cancellation boundaries. Persisting the stop record is the authority
@@ -18,6 +19,7 @@ export type AdmissionKind =
   | 'handoff'
   | 'review'
   | 'integration'
+  | 'subordinate'
 
 export interface AdmissionPermit {
   readonly executionId: string
@@ -76,6 +78,14 @@ export function preservedWorktreesFor(
 ): readonly string[] {
   const roots = new Set<string>()
   const execution = state.executions[executionId]
+  for (const assignment of Object.values(state.changeLeads ?? {})) {
+    if (
+      assignment.rootExecutionId === executionId ||
+      (execution !== undefined && assignment.rootSessionId === execution.rootSessionId)
+    ) {
+      roots.add(assignment.canonicalWorkspace)
+    }
+  }
   for (const lane of Object.values(state.lanes)) {
     if (lane.executionId !== executionId) continue
     if (lane.worktree !== undefined && lane.worktree !== '') roots.add(lane.worktree)
@@ -117,6 +127,15 @@ export function preservedEvidenceFor(
   }
   for (const wait of Object.values(state.waits)) {
     if (wait.executionId === executionId) references.add(`wait:${wait.laneId}:${wait.fingerprint}`)
+  }
+  const execution = state.executions[executionId]
+  for (const assignment of Object.values(state.changeLeads ?? {})) {
+    if (
+      assignment.rootExecutionId === executionId ||
+      (execution !== undefined && assignment.rootSessionId === execution.rootSessionId)
+    ) {
+      references.add(`change-lead:${assignment.assignmentId}:${assignment.state}`)
+    }
   }
   return [...references].sort(compareStrings)
 }
@@ -207,11 +226,33 @@ export function applyDurableStop(
     cancellationGeneration: generation,
     nextAssessmentAt: null,
   }
+  const suspendedLeads: Record<string, ChangeLeadAssignment> = {}
+  let suspendedAny = false
+  for (const [change, assignment] of Object.entries(state.changeLeads ?? {})) {
+    if (
+      assignment.rootExecutionId !== executionId &&
+      assignment.rootSessionId !== execution.rootSessionId
+    ) {
+      continue
+    }
+    if (assignment.state !== 'active' && assignment.state !== 'parked') continue
+    const copy: Record<string, unknown> = {
+      ...assignment,
+      state: 'suspended',
+      stoppedByExecutionId: executionId,
+      sessionReleasedAt: at,
+      updatedAt: at,
+    }
+    delete copy.leadSessionId
+    suspendedLeads[change] = copy as unknown as ChangeLeadAssignment
+    suspendedAny = true
+  }
   const nextState: ExecutionRegistryState = {
     ...state,
     generation: state.generation + 1,
     executions: { ...state.executions, [executionId]: nextSummary },
     stopped: { ...state.stopped, [executionId]: { generation, at } },
+    ...(suspendedAny ? { changeLeads: { ...state.changeLeads, ...suspendedLeads } } : {}),
   }
   return {
     ok: true,
@@ -289,6 +330,167 @@ export function recheckAdmission(
   permit: AdmissionPermit,
 ): AdmissionDecision {
   return admitOperation(state, permit.executionId, permit.kind, permit.cancellationGeneration)
+}
+
+export type ChangeLeadAdmissionDecision =
+  | {
+      readonly allowed: true
+      readonly assignment: ChangeLeadAssignment
+    }
+  | {
+      readonly allowed: false
+      readonly code:
+        | 'ASSIGNMENT_NOT_FOUND'
+        | 'ASSIGNMENT_INACTIVE'
+        | 'STALE_GENERATION'
+        | 'EXECUTION_STOPPED'
+        | 'EXECUTION_TERMINAL'
+      readonly reason: string
+      readonly assignment?: ChangeLeadAssignment
+    }
+
+/**
+ * Authorize a subordinate admission (worker start, handoff, review request or
+ * dispatch) under the current logical Change Lead assignment. It fails closed
+ * after an owner stop and on any stale generation.
+ */
+export function admitChangeLeadSubordinate(
+  state: ExecutionRegistryState,
+  input: { readonly change: string; readonly generation: number },
+): ChangeLeadAdmissionDecision {
+  const assignment = state.changeLeads?.[input.change]
+  if (assignment === undefined) {
+    return {
+      allowed: false,
+      code: 'ASSIGNMENT_NOT_FOUND',
+      reason: `change "${input.change}" has no authenticated Change Lead assignment`,
+    }
+  }
+  if (input.generation !== assignment.generation) {
+    return {
+      allowed: false,
+      code: 'STALE_GENERATION',
+      reason: `Change Lead generation ${String(input.generation)} is stale; current generation is ${String(assignment.generation)}`,
+      assignment,
+    }
+  }
+  if (assignment.state !== 'active') {
+    return {
+      allowed: false,
+      code: 'ASSIGNMENT_INACTIVE',
+      reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}; no subordinate admission is allowed`,
+      assignment,
+    }
+  }
+  const decision = admitOperation(state, assignment.rootExecutionId, 'subordinate')
+  if (!decision.allowed) {
+    return {
+      allowed: false,
+      code: decision.reason === 'execution_terminal' ? 'EXECUTION_TERMINAL' : 'EXECUTION_STOPPED',
+      reason: `subordinate admission refused: ${decision.reason}`,
+      assignment,
+    }
+  }
+  return { allowed: true, assignment }
+}
+
+export type ChangeLeadStopResumeResult =
+  | {
+      readonly ok: true
+      readonly state: ExecutionRegistryState
+      readonly assignment: ChangeLeadAssignment
+    }
+  | {
+      readonly ok: false
+      readonly code:
+        | 'ASSIGNMENT_NOT_FOUND'
+        | 'NOT_STOPPED'
+        | 'AUTHORIZATION_REQUIRED'
+        | 'AUTHORIZATION_STALE'
+      readonly reason: string
+    }
+
+/**
+ * Resume an owner-stopped Change Lead only under a valid renewed authorization
+ * covering its change. Completed operations, delivery progress and outstanding
+ * obligations are kept as they were; nothing is replayed by this transition.
+ */
+export function resumeStoppedChangeLead(
+  state: ExecutionRegistryState,
+  input: {
+    readonly change: string
+    readonly authorizationId: string
+    readonly now: number
+  },
+): ChangeLeadStopResumeResult {
+  const assignment = state.changeLeads?.[input.change]
+  if (assignment === undefined) {
+    return {
+      ok: false,
+      code: 'ASSIGNMENT_NOT_FOUND',
+      reason: `change "${input.change}" has no Change Lead assignment`,
+    }
+  }
+  if (assignment.state !== 'suspended' && assignment.state !== 'stopped') {
+    return {
+      ok: false,
+      code: 'NOT_STOPPED',
+      reason: `Change Lead assignment "${assignment.assignmentId}" is ${assignment.state}, not stopped`,
+    }
+  }
+  const authorization = state.authorizations[input.authorizationId]
+  if (
+    authorization === undefined ||
+    authorization.rootSessionId !== assignment.rootSessionId ||
+    !authorization.units.includes(assignment.change)
+  ) {
+    return {
+      ok: false,
+      code: 'AUTHORIZATION_REQUIRED',
+      reason:
+        'resuming a stopped Change Lead requires renewed authorization from its root covering the change',
+    }
+  }
+  const executionId = executionIdFor(authorization)
+  if (state.stopped[executionId] !== undefined) {
+    return {
+      ok: false,
+      code: 'AUTHORIZATION_STALE',
+      reason: 'the renewed authorization resolves to a stopped execution',
+    }
+  }
+  const execution = state.executions[executionId]
+  if (
+    execution !== undefined &&
+    (execution.state === 'stopped' ||
+      execution.state === 'stopping' ||
+      execution.state === 'completed' ||
+      execution.state === 'failed')
+  ) {
+    return {
+      ok: false,
+      code: 'AUTHORIZATION_STALE',
+      reason: `the renewed authorization execution is ${execution.state}`,
+    }
+  }
+  const copy: Record<string, unknown> = {
+    ...assignment,
+    state: 'active',
+    rootExecutionId: executionId,
+    updatedAt: input.now,
+  }
+  delete copy.stoppedByExecutionId
+  delete copy.sessionReleasedAt
+  const updated = copy as unknown as ChangeLeadAssignment
+  return {
+    ok: true,
+    state: {
+      ...state,
+      generation: state.generation + 1,
+      changeLeads: { ...(state.changeLeads ?? {}), [input.change]: updated },
+    },
+    assignment: updated,
+  }
 }
 
 export type QueuedMessageKind =

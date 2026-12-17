@@ -25,6 +25,9 @@ const HOST_ENTRY = [
   '  type ExecutionHandoffRecord,',
   '  type ExecutionHandoffReport,',
   '  type ExecutionReservation,',
+  '  type ChangeLeadAssignment,',
+  '  type ChangeDependency,',
+  '  type IntegrationBatchRecord,',
   '  type ContinuationDecision,',
   '  type ContinuationRequest,',
   '  type LeadContinuationDecision,',
@@ -39,6 +42,9 @@ const HOST_ENTRY = [
   '  leadContinuationDecision: LeadContinuationDecision',
   '  handoffReport: ExecutionHandoffReport',
   '  handoffRecord: ExecutionHandoffRecord',
+  '  changeLead: ChangeLeadAssignment',
+  '  changeDependency: ChangeDependency',
+  '  integrationBatch: IntegrationBatchRecord',
   '  action: ExecutionAction',
   '}',
   '',
@@ -115,6 +121,13 @@ export async function compileAndLoadContractsIsolated(): Promise<IsolatedContrac
       'utf8',
     )
       .then((text) => text.includes('ExecutionReservation'))
+      .then(async (includes) =>
+        includes
+          ? (
+              await readFile(join(fixturePackage, 'lib', 'execution', 'contracts.d.ts'), 'utf8')
+            ).includes('ChangeLeadAssignment')
+          : false,
+      )
       .catch(() => false)
     const module = (await import(
       `${pathToFileURL(join(fixturePackage, 'lib', 'index.js')).href}?probe=${String(Date.now())}`

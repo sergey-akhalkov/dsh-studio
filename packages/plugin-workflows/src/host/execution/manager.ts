@@ -33,6 +33,7 @@ import {
   type AssignmentAttempt,
   type AuthorizationRecord,
   type CapacityWait,
+  type ChangeLeadAssignment,
   type ContinuousExecutionConfig,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutableUnit,
@@ -89,7 +90,7 @@ import {
   type ScopeAuthorizationRecord,
   type ScopeResolver,
 } from './scope.js'
-import { prepareExecutionWorktree } from './worktrees.js'
+import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js'
 
 const STATE_VERSION = 1
 const STATE_DOMAIN = 'workflows/execution-state/v1'
@@ -497,6 +498,15 @@ function mergePreservingStops(
     ...(previousManager.remedyDeclarations ?? {}),
     ...(proposedManager.remedyDeclarations ?? {}),
   }
+  const changeLeads = { ...(previous.changeLeads ?? {}), ...(proposed.changeLeads ?? {}) }
+  const changeDependencies = {
+    ...(previous.changeDependencies ?? {}),
+    ...(proposed.changeDependencies ?? {}),
+  }
+  const integrationBatches = {
+    ...(previous.integrationBatches ?? {}),
+    ...(proposed.integrationBatches ?? {}),
+  }
   return {
     ...proposed,
     version: 1,
@@ -522,6 +532,9 @@ function mergePreservingStops(
     ...(Object.keys(queuedLeadMessages).length === 0 ? {} : { queuedLeadMessages }),
     ...(Object.keys(workerStartDeclarations).length === 0 ? {} : { workerStartDeclarations }),
     ...(Object.keys(remedyDeclarations).length === 0 ? {} : { remedyDeclarations }),
+    ...(Object.keys(changeLeads).length === 0 ? {} : { changeLeads }),
+    ...(Object.keys(changeDependencies).length === 0 ? {} : { changeDependencies }),
+    ...(Object.keys(integrationBatches).length === 0 ? {} : { integrationBatches }),
   }
 }
 
@@ -3424,6 +3437,28 @@ export class ContinuousExecutionManager implements ExecutionService {
       return `managed completion refused: ${loaded.reason}; the completion cannot be verified`
     }
     const state = loaded.state
+    const portfolioLeads = Object.values(state.changeLeads ?? {}).filter(
+      (assignment) => assignment.rootSessionId === request.sessionId,
+    )
+    if (portfolioLeads.length > 0) {
+      const unresolved = portfolioLeads.filter(
+        (assignment) =>
+          assignment.state !== 'delivered' ||
+          assignment.delivery.milestone !== 'merged' ||
+          assignment.obligations.length > 0 ||
+          assignment.delivery.outstanding.length > 0,
+      )
+      if (unresolved.length > 0) {
+        const names = unresolved
+          .slice(0, 5)
+          .map(
+            (assignment) =>
+              `${assignment.change} (${assignment.state}, ${assignment.delivery.milestone})`,
+          )
+          .join(', ')
+        return `managed completion refused: ${String(unresolved.length)} authorized change(s) remain undelivered: ${names}${unresolved.length > 5 ? ' …' : ''}`
+      }
+    }
     const workspaceKey = await this.repositoryKey(request.workspace)
     const summary = await this.summaryFor(
       state,
@@ -3687,7 +3722,539 @@ export class ContinuousExecutionManager implements ExecutionService {
         .map((lane) => lane.id),
     }
   }
+
+  /** Read one logical Change Lead assignment without mutating registry state. */
+  async getChangeLead(
+    workspace: string,
+    change: string,
+  ): Promise<ChangeLeadAssignment | undefined> {
+    const loaded = await this.readVerified(workspace)
+    return loaded.status === 'unavailable' ? undefined : loaded.state.changeLeads?.[change]
+  }
+
+  /** Bounded read of all logical Change Lead assignments in this registry. */
+  async listChangeLeads(workspace: string): Promise<readonly ChangeLeadAssignment[]> {
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') return []
+    return Object.values(loaded.state.changeLeads ?? {}).sort((left, right) =>
+      left.change.localeCompare(right.change),
+    )
+  }
+
+  /**
+   * Establish or reuse the single authenticated Change Lead assignment for a
+   * change, preparing its canonical branch/worktree before persisting it.
+   */
+  async assignChangeLead(
+    workspace: string,
+    input: AssignChangeLeadInput,
+  ): Promise<AssignChangeLeadResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    try {
+      return await this.mutateLocked<AssignChangeLeadResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const owner =
+          input.rootExecutionId === undefined
+            ? Object.values(state.executions).find(
+                (summary) =>
+                  summary.rootSessionId === input.rootSessionId &&
+                  summary.units.some((unit) => unit.change === input.change),
+              )
+            : state.executions[input.rootExecutionId]
+        if (owner === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ROOT_EXECUTION_REQUIRED',
+              reason: `no authorized root execution covers change "${input.change}"`,
+            },
+          }
+        }
+        const existing = state.changeLeads?.[input.change]
+        const branch = input.branch ?? `change/${input.change}`
+        if (existing !== undefined) {
+          if (
+            (existing.state === 'active' || existing.state === 'parked') &&
+            existing.rootSessionId === input.rootSessionId &&
+            existing.branch === branch &&
+            (input.leadSessionId === undefined || existing.leadSessionId === input.leadSessionId) &&
+            (input.worktree === undefined ||
+              foldPath(input.worktree) === foldPath(existing.canonicalWorkspace))
+          ) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                ok: true,
+                assignment: existing,
+                created: false,
+                reused: true,
+              },
+            }
+          }
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_CONFLICT',
+              reason: `change "${input.change}" already has Change Lead assignment "${existing.assignmentId}" (${existing.state}); conflicting ownership is refused`,
+              existingAssignment: existing,
+            },
+          }
+        }
+        const activeOthers = Object.values(state.changeLeads ?? {}).filter(
+          (entry) =>
+            entry.state === 'active' ||
+            entry.state === 'parked' ||
+            entry.state === 'suspended' ||
+            entry.state === 'delivered',
+        )
+        for (const other of activeOthers) {
+          if (other.branch === branch) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                ok: false,
+                code: 'ASSIGNMENT_CONFLICT',
+                reason: `branch "${branch}" is already owned by change "${other.change}"`,
+                existingAssignment: other,
+              },
+            }
+          }
+          if (input.leadSessionId !== undefined && other.leadSessionId === input.leadSessionId) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                ok: false,
+                code: 'ASSIGNMENT_CONFLICT',
+                reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
+                existingAssignment: other,
+              },
+            }
+          }
+          if (
+            input.worktree !== undefined &&
+            foldPath(other.canonicalWorkspace) === foldPath(input.worktree)
+          ) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                ok: false,
+                code: 'ASSIGNMENT_CONFLICT',
+                reason: `canonical workspace already belongs to change "${other.change}"`,
+                existingAssignment: other,
+              },
+            }
+          }
+        }
+        let prepared: Awaited<ReturnType<typeof prepareChangeLeadWorkspace>>
+        try {
+          prepared = await prepareChangeLeadWorkspace({
+            workspace,
+            change: input.change,
+            ...(input.baseRevision === undefined ? {} : { baseRevision: input.baseRevision }),
+            branch,
+            ...(input.worktree === undefined ? {} : { path: input.worktree }),
+          })
+        } catch (error) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'PREPARATION_FAILED',
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          }
+        }
+        if (!prepared.ok) {
+          const conflicting = activeOthers.find(
+            (other) => foldPath(other.canonicalWorkspace) === foldPath(prepared.root ?? ''),
+          )
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: conflicting === undefined ? prepared.code : 'ASSIGNMENT_CONFLICT',
+              reason:
+                conflicting === undefined
+                  ? prepared.reason
+                  : `canonical workspace already belongs to change "${conflicting.change}"`,
+              ...(conflicting === undefined ? {} : { existingAssignment: conflicting }),
+            },
+          }
+        }
+        const collision = activeOthers.find(
+          (other) =>
+            foldPath(other.canonicalWorkspace) === foldPath(prepared.path) ||
+            other.branch === prepared.branch,
+        )
+        if (collision !== undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_CONFLICT',
+              reason: `canonical workspace or branch already belongs to change "${collision.change}"`,
+              existingAssignment: collision,
+            },
+          }
+        }
+        const now = this.now()
+        const assignment: ChangeLeadAssignment = {
+          assignmentId: `change-lead:${input.change}`,
+          change: input.change,
+          repositoryId: input.repositoryId ?? owner.repositoryId,
+          rootExecutionId: owner.executionId,
+          rootSessionId: input.rootSessionId,
+          canonicalWorkspace: prepared.path,
+          branch: prepared.branch,
+          generation: 1,
+          ...(input.leadSessionId === undefined ? {} : { leadSessionId: input.leadSessionId }),
+          state: 'active',
+          phase: 'planned',
+          writing: input.writing ?? false,
+          createdAt: now,
+          updatedAt: now,
+          completedOperations: [],
+          obligations: [],
+          delivery: { milestone: 'implementing', outstanding: [] },
+        }
+        return {
+          state: {
+            ...base,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: assignment },
+          },
+          changed: true,
+          result: {
+            ok: true,
+            assignment,
+            created: prepared.created,
+            reused: false,
+          },
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Replace the physical lead session under a new generation after confirming
+   * the previous writing owner is inactive. The logical assignment survives.
+   */
+  async replaceChangeLead(
+    workspace: string,
+    input: ReplaceChangeLeadInput,
+  ): Promise<ReplaceChangeLeadResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    if (input.leadSessionId.trim() === '') {
+      return { ok: false, code: 'INVALID_INPUT', reason: 'a replacement needs a lead session' }
+    }
+    try {
+      return await this.mutateLocked<ReplaceChangeLeadResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const existing = state.changeLeads?.[input.change]
+        if (existing === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_NOT_FOUND',
+              reason: `change "${input.change}" has no Change Lead assignment`,
+            },
+          }
+        }
+        if (existing.generation !== input.expectedGeneration) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'STALE_GENERATION',
+              reason: `expected generation ${String(input.expectedGeneration)} is stale; current generation is ${String(existing.generation)}`,
+              existingAssignment: existing,
+            },
+          }
+        }
+        if (existing.state === 'suspended' || existing.state === 'stopped') {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'AUTHORIZATION_REQUIRED',
+              reason:
+                'an owner-stopped Change Lead requires renewed authorization, not replacement',
+              existingAssignment: existing,
+            },
+          }
+        }
+        if (existing.state === 'delivered' || existing.state === 'replaced') {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_TERMINAL',
+              reason: `Change Lead assignment is ${existing.state}`,
+              existingAssignment: existing,
+            },
+          }
+        }
+        if (
+          existing.leadSessionId !== undefined &&
+          !(input.confirmedInactiveSessions ?? []).includes(existing.leadSessionId)
+        ) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'SESSION_STILL_ACTIVE',
+              reason: `prior lead session "${existing.leadSessionId}" is not confirmed inactive`,
+              existingAssignment: existing,
+            },
+          }
+        }
+        if (existing.leadSessionId === input.leadSessionId) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'INVALID_INPUT',
+              reason: 'a replacement requires a new physical lead session',
+              existingAssignment: existing,
+            },
+          }
+        }
+        for (const other of Object.values(state.changeLeads ?? {})) {
+          if (other.change === input.change) continue
+          if (
+            other.leadSessionId === input.leadSessionId &&
+            (other.state === 'active' || other.state === 'parked')
+          ) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                ok: false,
+                code: 'ASSIGNMENT_CONFLICT',
+                reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
+                existingAssignment: other,
+              },
+            }
+          }
+        }
+        const now = input.now ?? this.now()
+        const updated: ChangeLeadAssignment = {
+          ...existing,
+          generation: existing.generation + 1,
+          leadSessionId: input.leadSessionId,
+          state: 'active',
+          writing: input.writing ?? existing.writing,
+          updatedAt: now,
+        }
+        const copy: Record<string, unknown> = { ...updated }
+        delete copy.sessionReleasedAt
+        const nextAssignment = copy as unknown as ChangeLeadAssignment
+        return {
+          state: {
+            ...base,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: nextAssignment },
+          },
+          changed: true,
+          result: {
+            ok: true,
+            assignment: nextAssignment,
+            previousGeneration: existing.generation,
+          },
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  /** Release a confirmed inactive physical lead session; obligations stay logical. */
+  async releaseChangeLead(
+    workspace: string,
+    input: ReleaseChangeLeadInput,
+  ): Promise<ReleaseChangeLeadResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNAVAILABLE',
+        reason: 'the execution service is disposed',
+      }
+    }
+    try {
+      return await this.mutateLocked<ReleaseChangeLeadResult>(workspace, async (base) => {
+        const state = base as ManagerRegistryState
+        const existing = state.changeLeads?.[input.change]
+        if (existing === undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_NOT_FOUND',
+              reason: `change "${input.change}" has no Change Lead assignment`,
+            },
+          }
+        }
+        if (existing.generation !== input.generation) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'STALE_GENERATION',
+              reason: `Change Lead generation ${String(input.generation)} is stale`,
+            },
+          }
+        }
+        if (existing.state !== 'active') {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_INACTIVE',
+              reason: `Change Lead assignment is ${existing.state}, not active`,
+            },
+          }
+        }
+        if (
+          existing.leadSessionId !== undefined &&
+          !input.confirmedInactiveSessions.includes(existing.leadSessionId)
+        ) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'SESSION_STILL_ACTIVE',
+              reason: `lead session "${existing.leadSessionId}" is not confirmed inactive`,
+            },
+          }
+        }
+        const now = input.now ?? this.now()
+        const updated: ChangeLeadAssignment = {
+          ...existing,
+          state: 'parked',
+          sessionReleasedAt: now,
+          updatedAt: now,
+          obligations: [...new Set([...existing.obligations, ...input.preservedObligations])],
+        }
+        const copy: Record<string, unknown> = { ...updated }
+        delete copy.leadSessionId
+        const nextAssignment = copy as unknown as ChangeLeadAssignment
+        return {
+          state: {
+            ...base,
+            changeLeads: { ...(state.changeLeads ?? {}), [input.change]: nextAssignment },
+          },
+          changed: true,
+          result: { ok: true, assignment: nextAssignment },
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManagerStateError) {
+        return { ok: false, code: error.code, reason: error.message }
+      }
+      throw error
+    }
+  }
 }
+
+export interface AssignChangeLeadInput {
+  readonly rootSessionId: string
+  readonly rootExecutionId?: string
+  readonly change: string
+  readonly baseRevision?: string
+  readonly branch?: string
+  readonly worktree?: string
+  readonly leadSessionId?: string
+  readonly writing?: boolean
+  readonly repositoryId?: string
+}
+
+export type AssignChangeLeadResult =
+  | {
+      readonly ok: true
+      readonly assignment: ChangeLeadAssignment
+      readonly created: boolean
+      readonly reused: boolean
+    }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly reason: string
+      readonly existingAssignment?: ChangeLeadAssignment
+    }
+
+export interface ReplaceChangeLeadInput {
+  readonly change: string
+  readonly expectedGeneration: number
+  readonly leadSessionId: string
+  readonly confirmedInactiveSessions?: readonly string[]
+  readonly writing?: boolean
+  readonly now?: number
+}
+
+export type ReplaceChangeLeadResult =
+  | {
+      readonly ok: true
+      readonly assignment: ChangeLeadAssignment
+      readonly previousGeneration: number
+    }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly reason: string
+      readonly existingAssignment?: ChangeLeadAssignment
+    }
+
+export interface ReleaseChangeLeadInput {
+  readonly change: string
+  readonly generation: number
+  readonly confirmedInactiveSessions: readonly string[]
+  readonly preservedObligations: readonly string[]
+  readonly now?: number
+}
+
+export type ReleaseChangeLeadResult =
+  | { readonly ok: true; readonly assignment: ChangeLeadAssignment }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
 
 function schedulerEventKind(
   kind: Parameters<NonNullable<ExecutionService['recordMilestone']>>[1],

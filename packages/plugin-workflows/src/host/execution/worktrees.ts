@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { lstat, realpath } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
+import { CHANGE_NAME } from '../command-parse.js'
 import { reserveLaneRoot } from '../lane-roots.js'
 import { LANE_ID } from '../lanes.js'
 import { resolveGitCommonDir } from './registry.js'
@@ -743,5 +744,329 @@ export async function prepareExecutionWorktree(
     laneKey: request.laneKey,
     session: request.session,
     laneRootStatus: 'pending',
+  }
+}
+
+export interface ChangeLeadWorktreeRequest {
+  /** Any worktree of the repository; used only to resolve its shared context. */
+  readonly workspace: string
+  readonly change: string
+  readonly baseRevision?: string
+  readonly branch?: string
+  /** Optional explicit canonical worktree destination. */
+  readonly path?: string
+}
+
+export interface ChangeLeadWorktreeVerified {
+  readonly ok: true
+  /** Native canonical filesystem path of the canonical change workspace. */
+  readonly path: string
+  /** Folded canonical root identity used for ownership equality. */
+  readonly root: string
+  readonly branch: string
+  readonly baseRevision: string
+  readonly head: string
+  readonly created: boolean
+  readonly reused: boolean
+  readonly dirty: boolean
+}
+
+export type ChangeLeadWorktreeResult = ChangeLeadWorktreeVerified | WorktreeFailure
+
+/**
+ * Resolve or create the one canonical workspace of a change. Existing progress
+ * on the canonical branch is preserved and reported; foreign paths, other
+ * branches and branch conflicts are refused without resetting anything.
+ */
+export async function prepareChangeLeadWorkspace(
+  request: ChangeLeadWorktreeRequest,
+): Promise<ChangeLeadWorktreeResult> {
+  if (!CHANGE_NAME.test(request.change)) {
+    return {
+      ok: false,
+      code: 'INVALID_IDENTIFIER',
+      reason: `"${request.change.slice(0, 60)}" is not a valid change name`,
+    }
+  }
+  const branch = request.branch ?? `change/${request.change}`
+  const branchCheck = await runGit(request.workspace, [
+    'check-ref-format',
+    '--branch',
+    branch,
+  ]).catch(() => ({ code: 1, stdout: '', stderr: 'the workspace is unavailable' }))
+  if (branchCheck.code !== 0) {
+    return {
+      ok: false,
+      code: 'INVALID_IDENTIFIER',
+      reason: `the canonical branch "${branch}" is not a valid Git branch`,
+      branch,
+    }
+  }
+  let context: RepositoryWorktreeContext
+  try {
+    context = await resolveContext(request.workspace)
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'PREPARATION_FAILED',
+      reason: error instanceof Error ? error.message : String(error),
+    }
+  }
+  const baseInput = request.baseRevision ?? 'HEAD'
+  const resolved = await runGit(context.callerRoot, [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    `${baseInput}^{commit}`,
+  ])
+  if (resolved.code !== 0 || !/^[0-9a-f]{40,64}$/iu.test(resolved.stdout)) {
+    return {
+      ok: false,
+      code: 'INVALID_BASE_REVISION',
+      reason: `the authorized base revision "${baseInput}" is not a commit in this repository`,
+      branch,
+    }
+  }
+  const baseRevision = resolved.stdout.toLowerCase()
+  const lexical = request.path ?? join(context.parent, `wt-${request.change}`)
+  let parentReal: string
+  try {
+    parentReal = await realpath(dirname(resolve(lexical)))
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'PREPARATION_FAILED',
+      reason: `the canonical workspace parent cannot be resolved: ${String(error)}`,
+      branch,
+      baseRevision,
+    }
+  }
+  const lexicalPath = join(parentReal, relative(dirname(resolve(lexical)), resolve(lexical)))
+  if (
+    sameOrNestedPath(lexicalPath, context.repositoryRoot) ||
+    sameOrNestedPath(lexicalPath, context.commonDir) ||
+    sameOrNestedPath(lexicalPath, context.callerRoot)
+  ) {
+    return {
+      ok: false,
+      code: 'PATH_CONFLICT',
+      reason: 'the canonical workspace collides with the repository or caller worktree',
+      branch,
+      baseRevision,
+    }
+  }
+  const root = foldPath(lexicalPath)
+  const existingPath = await targetExists(lexicalPath)
+  if (existingPath) {
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      info = await lstat(lexicalPath)
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'PREPARATION_FAILED',
+        reason: `the canonical workspace cannot be inspected: ${String(error)}`,
+        branch,
+        baseRevision,
+      }
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return {
+        ok: false,
+        code: 'PATH_CONFLICT',
+        reason:
+          'the canonical workspace destination exists but is not a real directory; it was preserved',
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    let real: string
+    try {
+      real = await realpath(lexicalPath)
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'PREPARATION_FAILED',
+        reason: `the canonical workspace cannot be resolved: ${String(error)}`,
+        branch,
+        baseRevision,
+      }
+    }
+    if (foldPath(real) !== root) {
+      return {
+        ok: false,
+        code: 'PATH_CONFLICT',
+        reason: 'the canonical workspace resolves through an alias; it was preserved',
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    const top = await runGit(real, ['rev-parse', '--show-toplevel'])
+    if (top.code !== 0 || top.stdout === '') {
+      return {
+        ok: false,
+        code: 'FOREIGN_WORKTREE',
+        reason: 'the canonical workspace exists but is not a Git worktree; it was preserved',
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    let common: string
+    try {
+      common = await resolveGitCommonDir(real)
+    } catch {
+      return {
+        ok: false,
+        code: 'FOREIGN_WORKTREE',
+        reason:
+          'the canonical workspace repository relationship cannot be verified; it was preserved',
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    if (foldPath(common) !== foldPath(context.commonDir)) {
+      return {
+        ok: false,
+        code: 'FOREIGN_WORKTREE',
+        reason: 'the canonical workspace belongs to a different repository; it was preserved',
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    const headBranch = await runGit(real, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+    if (headBranch.code !== 0 || headBranch.stdout !== branch) {
+      return {
+        ok: false,
+        code: 'BRANCH_CONFLICT',
+        reason: `the canonical workspace is on a different branch than "${branch}"; it was preserved`,
+        root,
+        branch,
+        baseRevision,
+        preserved: true,
+      }
+    }
+    const head = await runGit(real, ['rev-parse', '--verify', 'HEAD^{commit}'])
+    if (head.code !== 0 || !/^[0-9a-f]{40,64}$/iu.test(head.stdout)) {
+      return {
+        ok: false,
+        code: 'PREPARATION_FAILED',
+        reason: 'the canonical workspace revision cannot be resolved',
+        root,
+        branch,
+        baseRevision,
+      }
+    }
+    const status = await runGit(real, ['status', '--porcelain=v1', '--untracked-files=all'])
+    if (status.code !== 0) {
+      return {
+        ok: false,
+        code: 'PREPARATION_FAILED',
+        reason: `the canonical workspace status could not be verified: ${shortReason(status.stderr)}`,
+        root,
+        branch,
+        baseRevision,
+      }
+    }
+    return {
+      ok: true,
+      path: real,
+      root,
+      branch,
+      baseRevision,
+      head: head.stdout.toLowerCase(),
+      created: false,
+      reused: true,
+      dirty: status.stdout !== '',
+    }
+  }
+  const worktrees = await listWorktrees(context)
+  const branchRef = `refs/heads/${branch}`
+  if (worktrees.some((entry) => entry.branch === branchRef)) {
+    return {
+      ok: false,
+      code: 'BRANCH_CONFLICT',
+      reason: `branch "${branch}" is already checked out in another worktree`,
+      root,
+      branch,
+      baseRevision,
+    }
+  }
+  const branchExists = await runGit(context.repositoryRoot, [
+    'show-ref',
+    '--verify',
+    '--quiet',
+    branchRef,
+  ])
+  if (branchExists.code !== 0 && branchExists.code !== 1) {
+    return {
+      ok: false,
+      code: 'PREPARATION_FAILED',
+      reason: `branch existence could not be verified: ${shortReason(branchExists.stderr)}`,
+      root,
+      branch,
+      baseRevision,
+    }
+  }
+  let add: { readonly code: number; readonly stdout: string; readonly stderr: string }
+  if (branchExists.code === 0) {
+    const branchHead = await runGit(context.repositoryRoot, [
+      'rev-parse',
+      '--verify',
+      `${branchRef}^{commit}`,
+    ])
+    if (branchHead.code !== 0 || branchHead.stdout.toLowerCase() !== baseRevision) {
+      return {
+        ok: false,
+        code: 'BRANCH_CONFLICT',
+        reason: `branch "${branch}" already exists at a different revision`,
+        root,
+        branch,
+        baseRevision,
+      }
+    }
+    add = await runGit(context.repositoryRoot, ['worktree', 'add', lexicalPath, branch])
+  } else {
+    add = await runGit(context.repositoryRoot, [
+      'worktree',
+      'add',
+      '-b',
+      branch,
+      lexicalPath,
+      baseRevision,
+    ])
+  }
+  if (add.code !== 0) {
+    return {
+      ok: false,
+      code: 'PREPARATION_FAILED',
+      reason: `the canonical workspace could not be created: ${shortReason(add.stderr)}`,
+      root,
+      branch,
+      baseRevision,
+      preserved: await targetExists(lexicalPath),
+    }
+  }
+  const real = await realpath(lexicalPath)
+  const head = await runGit(real, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  return {
+    ok: true,
+    path: real,
+    root: foldPath(real),
+    branch,
+    baseRevision,
+    head: head.code === 0 ? head.stdout.toLowerCase() : baseRevision,
+    created: true,
+    reused: false,
+    dirty: false,
   }
 }
