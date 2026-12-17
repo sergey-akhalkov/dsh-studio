@@ -24,6 +24,13 @@ the design and can proceed independently.
 - [x] 3.2 Run `pnpm gen` and commit the generated setup copies. Verify each packaged guidance asset matches its source byte for byte, `pnpm gen:check` passes, and no unrelated generated differences are included.
 - [x] 3.3 Verify the packaged setup in an isolated session with a throwaway `DSH_HOME` and a project without local guidance. Confirm the working contract contains both tactics before any skill loads and the loaded apply skill agrees. Check one workspace with several due units and separate lane worktrees against the existing batch and worktree behavior. Verify a current portable approval travels with its branch while the originating run remains local.
 - [ ] 3.4 After live reviews settle, run `pnpm validate:repo` and use the integration batch's single `pnpm check` on the pinned combined revision. Verify the checks pass and generated output remains clean. Record the tested revision and results.
+  - Evidence recorded 2026-12-17 at `15e5cb007aa3ba75f8e111212efbbe231a3354d1` (`lead/dispatch`, non-full-gate checks only):
+    `pnpm validate:repo` passed (2566 files scanned, 29 plugin packages, AGENTS.md 15996 bytes, no problems);
+    `pnpm gen:check` passed (1068 generated files match, 29 plugins); `pnpm workflows:parity --check` passed
+    (the tracked parity report matches the recomputed table); targeted `vitest run` passed (7 files, 77 tests:
+    working-principles `prompt`/`budget`/`skill-provider`, openspec `skill-provider`/`budget`/`change-delegation`,
+    workflows `assets`); `git status --short` clean. The integration batch's single `pnpm check` on the pinned
+    combined revision remains pending; this task stays unticked.
 
 ### Workflow follow-up
 
