@@ -5,8 +5,7 @@ import { type Command, recoverRelease } from '../release-recover.ts'
 const SHA = 'a1'.repeat(20)
 const PARENT = 'b2'.repeat(20)
 const BASE = 'c3'.repeat(20)
-const NOTES =
-  '# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[x](https://example.test)\n'
+const NOTES = `# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
 
 interface FixtureInput {
   readonly message?: string
@@ -15,6 +14,8 @@ interface FixtureInput {
   readonly files?: Readonly<Record<string, string>>
   readonly tags?: Readonly<Record<string, string | undefined>>
   readonly release?: boolean
+  readonly draft?: boolean
+  readonly onMain?: boolean
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
 }
@@ -42,6 +43,11 @@ function fixture(input: FixtureInput = {}): Command {
       }
       if (args[0] === 'rev-list') {
         return { status: 0, stdout: `${SHA} ${PARENT}\n`, stderr: '' }
+      }
+      if (args[0] === 'merge-base') {
+        return input.onMain === false
+          ? { status: 1, stdout: '', stderr: '' }
+          : { status: 0, stdout: '', stderr: '' }
       }
       if (args[0] === 'describe') return { status: 0, stdout: 'v1.2.3\n', stderr: '' }
       if (args[0] === 'rev-parse' && args[1] === '--verify') {
@@ -82,6 +88,7 @@ function fixture(input: FixtureInput = {}): Command {
             status: 0,
             stdout: JSON.stringify({
               tagName: `v${version}`,
+              isDraft: input.draft === true,
               url: `https://github.com/o/r/releases/tag/v${version}`,
             }),
             stderr: '',
@@ -216,6 +223,27 @@ describe('verified release recovery', () => {
     })
     expect(publish.code).toBe(0)
     expect(publish.outputs).toMatchObject({ publish: 'true', resume_stage: 'publish' })
+    const notOnMain = recoverRelease({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({ tags: { 'v1.2.3': BASE }, onMain: false }),
+    })
+    expect(notOnMain.code).toBe(1)
+    expect(notOnMain.errors.join(' ')).toMatch(/main/u)
+    const draftPublish = recoverRelease({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({ tags: { 'v1.2.3': BASE }, release: true, draft: true }),
+    })
+    expect(draftPublish.code).toBe(0)
+    expect(draftPublish.outputs).toMatchObject({ publish: 'true' })
+    const draftCloseout = recoverRelease({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({ release: true, draft: true }),
+    })
+    expect(draftCloseout.code).toBe(1)
+    expect(draftCloseout.errors.join(' ')).toMatch(/draft|missing/u)
     const exists = recoverRelease({
       sha: SHA,
       stage: 'publish',
@@ -229,10 +257,10 @@ describe('verified release recovery', () => {
     const malformed = recoverRelease({
       sha: SHA,
       stage: 'release',
-      command: fixture({ message: 'release: 1.2.4\n' }),
+      command: fixture({ message: 'release: 1.2.4\n\nBacklog-Release: 1.2.4\n' }),
     })
     expect(malformed.code).toBe(1)
-    expect(malformed.errors.join(' ')).toMatch(/malformed|no release trailers/u)
+    expect(malformed.errors.join(' ')).toMatch(/malformed|missing Release-Base/u)
   })
 
   it('accepts a manual version-changing release commit for recovery', () => {
@@ -249,5 +277,18 @@ describe('verified release recovery', () => {
     })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
+    const historical = recoverRelease({
+      sha: SHA,
+      stage: 'release',
+      command: fixture({
+        message: 'release: 1.2.4\n',
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+        },
+      }),
+    })
+    expect(historical.code).toBe(0)
+    expect(historical.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
   })
 })

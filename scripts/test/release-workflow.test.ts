@@ -107,8 +107,22 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
     for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
-      expect(checkout?.with?.ref).toContain('inputs.resume_sha')
+      expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
+  })
+
+  it('checks out the same dispatch SHA for versions, validate, and gate and binds later jobs to the verified SHA', () => {
+    const resolved =
+      "${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}"
+    for (const job of ['versions', 'validate', 'gate']) {
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      expect(checkout?.with?.ref).toBe(resolved)
+    }
+    for (const job of ['publish', 'release', 'close-issues']) {
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
+    }
+    expect(runOf('gate', 'git fetch --tags')).toMatch(/origin\s+main/u)
   })
 
   it('publishes the market after the gate without repeating the full gate', () => {
@@ -167,9 +181,12 @@ describe('release workflow', () => {
   it('tags the validated commit and creates the Release only after publication', () => {
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
     const run = runOf('release', 'gh release create')
-    const guard = run.indexOf('if gh release view "$TAG" > /dev/null 2>&1; then')
+    const guard = run.indexOf(
+      'if [ "$(gh release view "$TAG" --json isDraft --jq \'.isDraft\' 2>/dev/null)" = "false" ]; then',
+    )
     expect(guard).toBeGreaterThanOrEqual(0)
     expect(run.indexOf('leaving it unchanged')).toBeGreaterThan(guard)
+    expect(run.indexOf('exists as an unpublished draft')).toBeGreaterThan(guard)
     expect(run.indexOf('elif [ "$TAG" = "v2.0.0" ]')).toBeGreaterThan(guard)
     expect(run).toContain(
       'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$GITHUB_SHA"',
