@@ -1664,7 +1664,7 @@ async function listOpenPullRequests(
       '--limit',
       '1000',
       '--json',
-      'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,headRepository,baseRepository,isCrossRepository,mergeable,body',
+      'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,headRepository,isCrossRepository,mergeable,body',
     ],
     { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
   )
@@ -2441,7 +2441,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 'view',
                 String(tracked.pullRequest),
                 '--json',
-                'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,baseRepository',
+                'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,headRepositoryOwner',
               ],
               { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
             )
@@ -2492,8 +2492,16 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   : typeof value === 'string'
                     ? value
                     : undefined
-              const headRepo = repoNameOf(live.headRepository)
-              const baseRepo = repoNameOf(live.baseRepository)
+              // gh pr view is scoped to the checkout repository: the CLI exposes
+              // headRepository but no baseRepository field, so the base is the
+              // configured repository itself; the head still has to match it.
+              const headRepo =
+                repoNameOf(live.headRepository) ??
+                (isRecord(live.headRepositoryOwner) &&
+                typeof live.headRepositoryOwner.login === 'string'
+                  ? `${live.headRepositoryOwner.login}/${repository.split('/')[1] ?? ''}`
+                  : undefined)
+              const baseRepo = repository
               const mergeCommit = isRecord(live.mergeCommit) ? live.mergeCommit : undefined
               const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : ''
               const issues = coveredIssuesOf(typeof live.body === 'string' ? live.body : undefined)
@@ -3504,7 +3512,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               'view',
               String(number),
               '--json',
-              'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,baseRepository',
+              'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,headRepositoryOwner',
             ],
             {
               cwd: root,
@@ -3547,11 +3555,13 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 ? value
                 : undefined
           const headRepoValue = isRecord(confirmedMerge)
-            ? repoNameOfConfirmed(confirmedMerge.headRepository)
+            ? (repoNameOfConfirmed(confirmedMerge.headRepository) ??
+              (isRecord(confirmedMerge.headRepositoryOwner) &&
+              typeof confirmedMerge.headRepositoryOwner.login === 'string'
+                ? `${confirmedMerge.headRepositoryOwner.login}/${repository.split('/')[1] ?? ''}`
+                : undefined))
             : undefined
-          const baseRepoValue = isRecord(confirmedMerge)
-            ? repoNameOfConfirmed(confirmedMerge.baseRepository)
-            : undefined
+          const baseRepoValue = repository
           const confirmedOk =
             isRecord(confirmedMerge) &&
             confirmedMerge.state === 'MERGED' &&

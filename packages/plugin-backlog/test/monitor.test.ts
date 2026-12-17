@@ -4227,6 +4227,59 @@ describe('monitor P0 regressions', () => {
     expect(listCall?.args).toContain('1000')
   })
 
+  it('never asks gh for the unsupported baseRepository field and still verifies the repository pair', async () => {
+    const current = await harness({ headRefName: 'automation/change/auth' })
+    const original = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        (args[1] === 'list' || args[1] === 'view') &&
+        args.includes('--json')
+      ) {
+        const fields = args[args.indexOf('--json') + 1] ?? ''
+        expect(fields.split(',')).not.toContain('baseRepository')
+      }
+      const result = await original(command, args)
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        (args[1] === 'list' || args[1] === 'view') &&
+        result.exitCode === 0
+      ) {
+        const data = JSON.parse(result.stdout) as unknown
+        const strip = (entry: unknown): void => {
+          if (typeof entry === 'object' && entry !== null) {
+            delete (entry as Record<string, unknown>).baseRepository
+          }
+        }
+        if (Array.isArray(data)) data.forEach(strip)
+        else strip(data)
+        return ok(JSON.stringify(data))
+      }
+      return result
+    }
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('approve')
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, { processedReviews: [5] })
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(merged.ok).toBe(true)
+  })
+
   it('converts an old H2 wait without a stored H2 approval from proven H1 evidence', async () => {
     const current = await harness({
       headRefOid: NEXT,
