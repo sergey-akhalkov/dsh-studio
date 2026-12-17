@@ -24,6 +24,7 @@ import {
   type ReviewStatusApi,
   resolveChangeWorkspace,
   unarchiveChange,
+  verifyArchiveCommit,
 } from './implementation.js'
 import {
   deliverIssueWork,
@@ -1240,89 +1241,15 @@ async function verifyArchiveSuccessor(input: {
     }
   }
   if (!input.verifyDiff) return { ok: true, planDigest: digest }
-  const options = { cwd: root, ...(signal === undefined ? {} : { signal }) }
-  const parents = await deps.git.run('git', ['rev-list', '--parents', '-n', '1', h2], options)
-  const ids = parents.stdout
-    .trim()
-    .split(/\s+/u)
-    .filter((value) => value !== '')
-  if (parents.exitCode !== 0 || ids.length !== 2 || ids[0] !== h2 || ids[1] !== h1) {
-    return {
-      ok: false,
-      reason: `archive head ${h2} is not the sole direct child of h1 ${h1}`,
-    }
-  }
-  const diff = await deps.git.run(
-    'git',
-    ['diff', '--name-status', '--find-renames=100%', h1, h2],
-    options,
-  )
-  if (diff.exitCode !== 0) {
-    return {
-      ok: false,
-      reason: `the H1-to-H2 archive difference could not be read: ${firstLine(diff.stderr)}`,
-    }
-  }
-  const activePrefix = `openspec/changes/${change}/`
-  let movedProposal = false
-  for (const line of diff.stdout.split(/\r?\n/u)) {
-    if (line.trim() === '') continue
-    const parts = line.split('\t')
-    const status = parts[0] ?? ''
-    if (status.startsWith('R100') && parts.length === 3) {
-      const oldPath = parts[1] ?? ''
-      const newPath = parts[2] ?? ''
-      if (!oldPath.startsWith(activePrefix)) {
-        return {
-          ok: false,
-          reason: `the archive commit renames an unrelated path ${oldPath}`,
-        }
-      }
-      const relative = oldPath.slice(activePrefix.length)
-      const archived = /^openspec\/changes\/archive\/([^/]+)\/(.+)$/u.exec(newPath)
-      if (
-        archived === null ||
-        archived[1] === undefined ||
-        archived[2] === undefined ||
-        !archived[1].endsWith(`-${change}`) ||
-        archived[2] !== relative
-      ) {
-        return {
-          ok: false,
-          reason: `the archive commit moves ${oldPath} outside the exact archive directory of "${change}"`,
-        }
-      }
-      if (relative === 'proposal.md') movedProposal = true
-      continue
-    }
-    const paths = parts.slice(1).filter((value) => value !== '')
-    if (parts.length < 2 || paths.length === 0) {
-      return { ok: false, reason: 'the H1-to-H2 difference returned an unreadable entry' }
-    }
-    if (!paths.every((path) => path.startsWith('openspec/specs/'))) {
-      return {
-        ok: false,
-        reason: `the archive commit changes a path outside the archive movement and main-spec synchronization (${paths.join(', ')})`,
-      }
-    }
-  }
-  if (!movedProposal) {
-    return {
-      ok: false,
-      reason: `the archive commit does not move the complete plan of "${change}" into its archive directory`,
-    }
-  }
-  const activePlan = await deps.git.run(
-    'git',
-    ['ls-tree', '-r', '--name-only', h2, '--', `openspec/changes/${change}`],
-    options,
-  )
-  if (activePlan.exitCode !== 0 || activePlan.stdout.trim() !== '') {
-    return {
-      ok: false,
-      reason: `the archive head ${h2} still carries the active change directory of "${change}"`,
-    }
-  }
+  const proof = await verifyArchiveCommit({
+    git: deps.git,
+    workspace: root,
+    h1,
+    h2,
+    change,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!proof.ok) return proof
   return { ok: true, planDigest: digest }
 }
 

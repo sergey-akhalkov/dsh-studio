@@ -2102,6 +2102,9 @@ describe('archive path', () => {
       readonly revokeOnCommit?: boolean
       readonly extraStatusLine?: string
       readonly remoteHeadAfterPush?: string
+      readonly changeFiles?: Readonly<Record<string, string>>
+      readonly mainSpecBefore?: string
+      readonly mainSpecAfter?: string
     } = {},
   ): Promise<{
     root: string
@@ -2118,6 +2121,8 @@ describe('archive path', () => {
     }
   }> {
     const root = await tempRoot()
+    const changeFiles = options.changeFiles ?? { 'proposal.md': 'Fixes #7\n' }
+    const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
     await acquireRunLock(root, 'run-1')
     await writeIdentity(root, {
       appLogin: 'dsh-agent[bot]',
@@ -2196,9 +2201,17 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'status') {
         if (state.phase === 'unarchive') return ok('')
         if (state.committed && options.cleanAfterCommit === true) return ok('')
-        return ok(
-          ` D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n${options.extraStatusLine ?? ''}`,
-        )
+        const entries = Object.keys(changeFiles).flatMap((relative) => [
+          ` D openspec/changes/auth/${relative}`,
+          `?? ${archiveBase}/${relative}`,
+        ])
+        if (
+          options.mainSpecBefore !== undefined &&
+          (options.mainSpecAfter ?? options.mainSpecBefore) !== options.mainSpecBefore
+        ) {
+          entries.push(' M openspec/specs/core/spec.md')
+        }
+        return ok(`${entries.join('\n')}\n${options.extraStatusLine ?? ''}`)
       }
       if (command === 'git' && args[0] === 'push') {
         pushAttempts += 1
@@ -2208,6 +2221,19 @@ describe('archive path', () => {
         return ok()
       }
       if (command === 'git' && args[0] === 'diff') {
+        if (args.includes('--name-status')) {
+          const entries = Object.keys(changeFiles).map(
+            (relative) =>
+              `R100\topenspec/changes/auth/${relative}\t${archiveBase}/${relative}`,
+          )
+          if (
+            options.mainSpecBefore !== undefined &&
+            (options.mainSpecAfter ?? options.mainSpecBefore) !== options.mainSpecBefore
+          ) {
+            entries.push('M\topenspec/specs/core/spec.md')
+          }
+          return ok(entries.length === 0 ? '' : `${entries.join('\n')}\n`)
+        }
         return ok(
           'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
         )
@@ -2218,14 +2244,20 @@ describe('archive path', () => {
         const revision = spec.slice(0, separator)
         const path = spec.slice(separator + 1)
         if (path.endsWith('tasks.md')) return ok(options.tasks ?? '')
-        if (
-          path === 'openspec/changes/auth/proposal.md' &&
-          (revision === H1 || revision === H3 || (revision === 'HEAD' && state.phase === 'prepare'))
-        ) {
-          return ok('Fixes #7\n')
+        if (path === 'openspec/specs/core/spec.md' && options.mainSpecBefore !== undefined) {
+          if (revision === H1 || revision === H3) return ok(options.mainSpecBefore)
+          if (revision === H2) return ok(options.mainSpecAfter ?? options.mainSpecBefore)
         }
-        if (path === 'openspec/changes/archive/2026-01-01-auth/proposal.md' && revision === H2) {
-          return ok('Fixes #7\n')
+        for (const [relative, content] of Object.entries(changeFiles)) {
+          if (
+            path === `openspec/changes/auth/${relative}` &&
+            (revision === H1 ||
+              revision === H3 ||
+              (revision === 'HEAD' && state.phase === 'prepare'))
+          ) {
+            return ok(content)
+          }
+          if (path === `${archiveBase}/${relative}` && revision === H2) return ok(content)
         }
         return failed('no such path')
       }
@@ -2233,14 +2265,23 @@ describe('archive path', () => {
         const revision = args[4]
         const prefix = args[6] ?? ''
         let paths: string[] = []
-        if (revision === H1 && prefix === 'openspec/changes/auth') {
-          paths = ['openspec/changes/auth/proposal.md']
-        } else if (revision === H2 && prefix === 'openspec/changes/auth/') {
+        const activePrefix = 'openspec/changes/auth'
+        if (
+          (revision === H1 || revision === H3) &&
+          (prefix === activePrefix || prefix.startsWith(`${activePrefix}/`))
+        ) {
+          const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+          paths = Object.keys(changeFiles)
+            .map((relative) => `${activePrefix}/${relative}`)
+            .filter((path) => path.startsWith(normalized))
+        } else if (
+          (revision === H2 || revision === H3) &&
+          (prefix === activePrefix || prefix === `${activePrefix}/`) &&
+          (revision === H2 || state.restored)
+        ) {
           paths = []
         } else if (revision === H2 && prefix === 'openspec/changes/archive') {
-          paths = ['openspec/changes/archive/2026-01-01-auth/proposal.md']
-        } else if (revision === H3 && prefix === 'openspec/changes/auth') {
-          paths = ['openspec/changes/auth/proposal.md']
+          paths = Object.keys(changeFiles).map((relative) => `${archiveBase}/${relative}`)
         }
         return ok(paths.length === 0 ? '' : `${paths.join('\0')}\0`)
       }
@@ -2659,7 +2700,9 @@ describe('archive path', () => {
     expect(git.calls.some((call) => call.args[0] === 'mv')).toBe(true)
     // The archive commit's synchronized main specs are reversed, not the whole
     // current spec tree, so an independent later change survives.
-    const diff = git.calls.find((call) => call.args[0] === 'diff')
+    const diff = git.calls.find(
+      (call) => call.args[0] === 'diff' && !call.args.includes('--name-status'),
+    )
     expect(diff?.args.join(' ')).toBe(`diff ${H1} ${H2} -- openspec/specs`)
     expect(
       git.calls.some(
@@ -3105,6 +3148,57 @@ describe('archive path', () => {
     expect(twoParents.calls.some((call) => call.args[0] === 'push')).toBe(false)
   })
 
+  it('rejects a main-spec Purpose edit outside the approved delta synchronization', async () => {
+    const before =
+      '# Core Specification\n\n## Purpose\nOriginal purpose.\n\n## Requirements\n\n### Requirement: Existing\n\nThe system SHALL stay stable.\n'
+    const delta =
+      '## ADDED Requirements\n\n### Requirement: New\n\nThe system SHALL add the new behaviour.\n'
+    const synced =
+      '# Core Specification\n\n## Purpose\nOriginal purpose.\n\n## Requirements\n\n### Requirement: Existing\n\nThe system SHALL stay stable.\n\n### Requirement: New\n\nThe system SHALL add the new behaviour.\n'
+    const tampered = synced.replace('Original purpose.', 'A different purpose.')
+    const changeFiles = { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta }
+    const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
+    const scenario = async (after: string) => {
+      const { root, git, gh, receipts, state } = await archivedWorkspace({
+        changeFiles,
+        mainSpecBefore: before,
+        mainSpecAfter: after,
+      })
+      const tool = implementationTool(
+        root,
+        { git, gh, openspec: git },
+        {
+          summaries: () => Promise.resolve({}),
+          integrationPass: () => Promise.resolve(true),
+        },
+        receipts,
+      )
+      const prepared = await tool.execute(
+        { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+        EXEC,
+      )
+      expect(prepared).toMatchObject({ ok: true })
+      await mkdir(join(root, archiveBase, 'specs', 'core'), { recursive: true })
+      await writeFile(join(root, archiveBase, 'proposal.md'), changeFiles['proposal.md'], 'utf8')
+      await writeFile(join(root, archiveBase, 'specs', 'core', 'spec.md'), delta, 'utf8')
+      await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
+      await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), after, 'utf8')
+      state.phase = 'commit'
+      const result = (await tool.execute(
+        { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
+        EXEC,
+      )) as { ok: boolean; reason?: string; h2?: string }
+      return { result, git }
+    }
+    const rejected = await scenario(tampered)
+    expect(rejected.result.ok).toBe(false)
+    expect(rejected.result.reason).toMatch(/does not match the synchronization/u)
+    expect(rejected.git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    expect(rejected.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    const accepted = await scenario(synced)
+    expect(accepted.result).toMatchObject({ ok: true, h2: H2 })
+  })
+
   it('refuses restoration with conflicting archive differences and resumes after restart', async () => {
     const { root, gh, receipts } = await archivedWorkspace()
     const { writeMonitorRecord } = await import('../src/host/state.ts')
@@ -3126,6 +3220,11 @@ describe('archive path', () => {
       }
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
       if (command === 'git' && args[0] === 'diff') {
+        if (args.includes('--name-status')) {
+          return ok(
+            'R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\n',
+          )
+        }
         return ok('diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n')
       }
       if (command === 'git' && args[0] === 'apply') return failed('patch does not apply')

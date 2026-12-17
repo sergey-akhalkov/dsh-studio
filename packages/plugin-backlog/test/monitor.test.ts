@@ -300,6 +300,66 @@ function ok(stdout = ''): CommandResult {
   return { exitCode: 0, stdout, stderr: '' }
 }
 
+const ARCHIVE_SUCCESSOR_FILES: Readonly<Record<string, string>> = {
+  'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+  'openspec/changes/auth/tasks.md': '- [x] 1.1 Done\n',
+  'openspec/changes/auth/specs/auth/spec.md':
+    '## ADDED Requirements\n\n### Requirement: New\n\nThe system SHALL archive.\n',
+}
+const ARCHIVE_SPEC_BEFORE =
+  '# Auth Specification\n\n## Purpose\nOriginal purpose.\n\n## Requirements\n'
+const ARCHIVE_SPEC_AFTER = `${ARCHIVE_SPEC_BEFORE}\n### Requirement: New\n\nThe system SHALL archive.\n`
+
+/** A valid H1 -> H2 archive-only git response for monitor successor proofs. */
+function archiveSuccessorGitResult(args: readonly string[]): CommandResult | undefined {
+  if (args[0] === 'rev-list' && args.includes('--parents')) return ok(`${NEXT} ${HEAD}\n`)
+  if (args[0] === 'diff' && args.includes('--name-status')) {
+    const entries = Object.keys(ARCHIVE_SUCCESSOR_FILES).map(
+      (path) =>
+        `R100\t${path}\topenspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
+    )
+    entries.push('M\topenspec/specs/auth/spec.md')
+    return ok(`${entries.join('\n')}\n`)
+  }
+  if (args[0] === 'ls-tree') {
+    const revision = args[4]
+    const prefix = args[6] ?? ''
+    let paths: string[] = []
+    if (revision === HEAD && (prefix === 'openspec/changes/auth' || prefix.startsWith('openspec/changes/auth/'))) {
+      const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES).filter((path) => path.startsWith(normalized))
+    } else if (revision === NEXT && prefix.startsWith('openspec/changes/archive')) {
+      const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES).map(
+        (path) =>
+          `openspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
+      ).filter((path) => path.startsWith(normalized))
+    }
+    return ok(paths.map((path) => `${path}\0`).join(''))
+  }
+  if (args[0] === 'show') {
+    const spec = args[1] ?? ''
+    const separator = spec.indexOf(':')
+    const revision = spec.slice(0, separator)
+    const path = spec.slice(separator + 1)
+    if (path === 'openspec/specs/auth/spec.md') {
+      if (revision === HEAD) return ok(ARCHIVE_SPEC_BEFORE)
+      if (revision === NEXT) return ok(ARCHIVE_SPEC_AFTER)
+    }
+    if (revision === HEAD && ARCHIVE_SUCCESSOR_FILES[path] !== undefined) {
+      return ok(ARCHIVE_SUCCESSOR_FILES[path] ?? '')
+    }
+    const archivePrefix = 'openspec/changes/archive/2026-01-01-auth/'
+    if (revision === NEXT && path.startsWith(archivePrefix)) {
+      const original = `openspec/changes/auth/${path.slice(archivePrefix.length)}`
+      if (ARCHIVE_SUCCESSOR_FILES[original] !== undefined) {
+        return ok(ARCHIVE_SUCCESSOR_FILES[original] ?? '')
+      }
+    }
+  }
+  return undefined
+}
+
 class Stub implements CommandRunner {
   readonly calls: Array<{ readonly args: readonly string[] }> = []
 
@@ -976,15 +1036,11 @@ describe('monitor context and successor rules', () => {
         resolveRoot: () => legacy.root,
         gh: legacy.gh,
         git: new Stub((command, args) =>
-          command === 'git' && args[0] === 'rev-list'
-            ? ok(`${parents}\n`)
-            : command === 'git' && args[0] === 'diff'
-              ? ok(
-                  `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nR100\topenspec/changes/auth/tasks.md\topenspec/changes/archive/2026-01-01-auth/tasks.md\nM\topenspec/specs/auth/spec.md\n`,
-                )
-              : command === 'git' && args[0] === 'ls-tree'
-                ? ok('')
-                : ok(),
+          command !== 'git'
+            ? ok()
+            : args[0] === 'rev-list'
+              ? ok(`${parents}\n`)
+              : (archiveSuccessorGitResult(args) ?? ok()),
         ),
         token: () => Promise.resolve('app-token'),
         api: legacy.api,
@@ -4169,13 +4225,8 @@ describe('monitor P0 regressions', () => {
         if (first !== undefined) first.state = 'DISMISSED'
         return ok()
       }
-      if (args[0] === 'rev-list') return ok(`${NEXT} ${HEAD}\n`)
-      if (args[0] === 'diff') {
-        return ok(
-          `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
-        )
-      }
-      if (args[0] === 'ls-tree') return ok('')
+      const archive = archiveSuccessorGitResult(args)
+      if (archive !== undefined) return archive
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -4319,13 +4370,7 @@ describe('monitor P0 regressions', () => {
       resolveRoot: () => current.root,
       gh: current.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'rev-list'
-          ? ok(`${NEXT} ${HEAD}\n`)
-          : command === 'git' && args[0] === 'diff'
-            ? ok(
-                `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
-              )
-            : ok(''),
+        command === 'git' ? (archiveSuccessorGitResult(args) ?? ok('')) : ok(''),
       ),
       token: () => Promise.resolve('app-token'),
       api: current.api,
