@@ -14,8 +14,8 @@ respecting the same concurrency limit at every instant. The named session histor
 
 - Size the active set of authorized changes to the capacity available to finish it.
 - Keep the membership of that set stable across checkpoints, handoffs, reviews and integration.
-- Direct all useful capacity toward delivering the selected set and release independent results
-  promptly when authorized.
+- Direct all useful capacity productively toward the selected set and release independent results
+  promptly when authorized; use spare capacity elsewhere until the set needs it again.
 - Preserve every existing review, verification, integration and publication obligation.
 
 **Non-Goals**
@@ -50,20 +50,43 @@ results as soon as their required gates pass and publication is authorized. Redi
 capacity toward the unfinished members of the selected set. Finish the set before taking on the
 next one.
 
-### 3. Preserve progress during exceptional diversions
+### 3. Separate stable priorities from resource assignments
 
-An explicit owner priority change can revise the selection. An external dependency blocking one
-member redirects effort toward the others. Only a verified external blocker affecting the entire
-set permits a temporary diversion, with preserved progress and obligations, a recorded condition
-for resuming, and a return as soon as the selected work can advance.
+The selected set defines which changes receive priority through delivery. Resource assignments can
+change as implementation, verification, reviews and dependencies progress.
 
-The skill and `docs/principles.md` explain this rationale: ten ready changes with capacity for four
-means choosing four and keeping those same four in focus across checkpoints, implementation,
-reviews and integration while the other six stay queued. `docs/workflows.md` defines lanes within
-the selected set, and `AGENTS.md` replaces overlapping independent changes with keeping the chosen
-set stable through delivery.
+A resource may become temporarily unusable within the selected set while other resources remain
+productive there. Waiting for the entire set to be blocked would leave useful execution capacity
+idle. A resource may therefore be assigned temporarily to the smallest useful piece of other
+ready, authorized work, even while the selected set is progressing.
 
-### 4. Preserve execution and review mechanics
+Give each available resource the highest-priority compatible work it can perform. Prefer the
+selected set, then existing temporary assignments, then the smallest additional authorized scope
+that can use the resource. Keep the selected set unchanged.
+
+### 4. Return capacity safely
+
+Reassess resource allocation before waits and at existing execution milestones: checkpoints,
+handoffs, long-running checks, completions and dependency changes. Return temporarily assigned
+capacity when the selected set can use it again, at the earliest safe handoff.
+
+Preserve completed work, active review lifecycles, resource reservations and verification evidence.
+Avoid starting additional temporary work that would delay a known upcoming obligation. Prefer
+continuing existing temporary work over opening another change.
+
+### 5. Define utilization through avoidable idle time
+
+A resource is productively available when compatible, authorized work is ready and the resource
+can advance it safely. Reserved capacity, genuine dependency waits, conflicting operations and
+resources without useful authorized work do not constitute avoidable idle time. Artificial work,
+duplicate checks and polling are never required.
+
+Use existing assessment milestones and capacity accounting. This guidance introduces no polling
+interval, scheduler limit, utilization quota or new execution mechanism. The existing
+`avoidableSlotSeconds` metric in the workflow execution code already expresses this idea for
+execution slots.
+
+### 6. Preserve execution and review mechanics
 
 Focus applies wherever the agent chooses what work to advance. Existing lane ownership, checkpoint
 coverage, review dispatch, review evidence, verification, integration and publication rules
@@ -75,6 +98,13 @@ This change introduces guidance only. It adds no scheduler limit, configuration 
 rule or review cancellation mechanism. The Host scheduler may still distribute an accepted
 multi-change scope automatically; constraining it is a separate design.
 
+The skill and `docs/principles.md` explain this rationale: ten ready changes with capacity for four
+means choosing four and keeping those same four in focus across checkpoints, implementation,
+reviews and integration while the other six stay outside the selected set and can receive
+temporary assignments when the selected four cannot use all available capacity. `docs/workflows.md`
+defines reassignment steps and compatible-check guidance; `AGENTS.md` keeps the set and reassigns
+spare capacity until needed.
+
 ## Risks / Trade-offs
 
 - **Scheduler autonomy.** `continuousExecution` can still advance accepted independent changes;
@@ -83,5 +113,7 @@ multi-change scope automatically; constraining it is a separate design.
   prose first and all three policy renderings stay measured by `budget.test.ts`.
 - **Over-correction to a single change.** The guidance deliberately caps work in progress by
   available capacity rather than at one change, and keeps the chosen membership stable.
+- **Artificial busywork.** Utilization is measured by zero avoidable idle time, not by keeping
+  every slot occupied; reserved capacity, dependency waits and incompatible operations stay idle.
 - **Review evidence.** Focus applies when selecting work, before review commitments. Once reviews
   are due, existing dispatch and coverage rules remain untouched.

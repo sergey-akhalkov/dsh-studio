@@ -14,7 +14,7 @@ obligations, gates, publication authorization, or the prompt budget.
 
 - **WHEN** ten authorized changes are ready and available capacity supports four
 - **THEN** the guidance favors selecting four changes and keeping those same four in focus through delivery
-- **AND** the remaining changes stay queued
+- **AND** the remaining changes stay outside the selected set and may receive temporary assignments when spare capacity cannot help the selected set
 
 #### Scenario: Checkpoint reassessment
 
@@ -51,3 +51,52 @@ obligations, gates, publication authorization, or the prompt budget.
 - **WHEN** a selected change passes its required delivery gates
 - **THEN** the guidance favors prompt release when authorized
 - **AND** grants no publication permission by itself
+
+### Requirement: Productive use of available capacity
+
+The always-on working contract SHALL direct productive use of all available compatible capacity,
+prioritizing the selected changes. If a resource cannot advance them, assign it temporarily to
+ready, authorized work and return it at the first safe handoff when they can use it again. Preserve
+owner authority, reservations, review obligations, verification boundaries, gates, publication
+authorization and the prompt budget; never require artificial work, duplicate checks or review
+cancellation.
+
+#### Scenario: Partial capacity is available
+
+- **WHEN** the selected changes can use five of eight available workers and three compatible authorized tasks are ready elsewhere
+- **THEN** the guidance directs all five workers toward the selected set
+- **AND** directs the remaining three toward useful temporary work
+- **AND** preserves the selected changes
+
+#### Scenario: A long check is running
+
+- **WHEN** a long verification job is running and independent compatible work remains ready
+- **THEN** the guidance directs that work to continue alongside the job
+- **AND** preserves the pinned revision and original job handle
+
+#### Scenario: Selected work becomes runnable again
+
+- **WHEN** temporary work occupies a resource that can now advance the selected set
+- **THEN** the guidance directs its return at the first safe handoff
+- **AND** preserves temporary progress and outstanding obligations
+
+#### Scenario: Additional capacity becomes available repeatedly
+
+- **WHEN** temporary work remains unfinished and spare capacity returns
+- **THEN** the guidance favors resuming compatible existing work before starting another unrelated change
+
+#### Scenario: No useful compatible work exists
+
+- **WHEN** a resource has no ready, authorized and compatible assignment
+- **THEN** the guidance permits the resource to remain idle
+- **AND** does not direct speculative work or repeated checks
+
+#### Scenario: A resource is reserved or incompatible
+
+- **WHEN** reassignment would consume required review headroom, invalidate verification evidence or conflict with a running operation
+- **THEN** the guidance preserves the reservation or exclusion
+
+#### Scenario: An active review holds capacity
+
+- **WHEN** the selected set could use capacity occupied by a valid review
+- **THEN** the guidance preserves the review and reconsiders capacity when it becomes safely available

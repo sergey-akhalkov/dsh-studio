@@ -274,6 +274,13 @@ describe('working-principles plugin', () => {
     expect(guidance).toContain(
       'Carry each change through every required review, verification and integration gate.',
     )
+    expect(guidance).toContain(
+      'If a resource cannot help the set now, use it for the smallest useful piece of other ready, authorized work, even while the set is progressing.',
+    )
+    expect(guidance).toContain(
+      'As soon as the set can use that resource again, return it at the first safe handoff.',
+    )
+    expect(guidance).toContain('Never invent work, repeat a check or poll just to appear busy.')
     expect(guidance).toContain('Never cancel a valid review merely to rearrange priorities.')
     expect(guidance).not.toContain('Default to one active change.')
   })

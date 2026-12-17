@@ -2,12 +2,12 @@
 
 ## 1. Contract and rationale
 
-- [ ] 1.1 Add the laser focus sentence to `packages/plugin-working-principles/assets/working-principles/contract.md` and the rationale plus review-capacity guidance to `packages/plugin-working-principles/assets/working-principles/SKILL.md`. Verify: the existing delegation, review, checkpoint and gate phrases remain, and the contract stays within the enforced section budget.
-- [ ] 1.2 Add assertions in `packages/plugin-working-principles/test/budget.test.ts`, `test/prompt.test.ts`, and `test/skill-provider.test.ts` for the contract clause, assembled prompt, rationale, and preserved review obligation. Verify: `pnpm exec vitest run packages/plugin-working-principles/test` passes.
+- [ ] 1.1 Add the laser focus and spare-capacity sentences to `packages/plugin-working-principles/assets/working-principles/contract.md`, and the rationale for both principles plus review-capacity guidance to `packages/plugin-working-principles/assets/working-principles/SKILL.md`. Verify: the existing delegation, review, checkpoint and gate phrases remain, and the contract stays within the enforced section budget.
+- [ ] 1.2 Add assertions in `packages/plugin-working-principles/test/budget.test.ts`, `test/prompt.test.ts`, and `test/skill-provider.test.ts` for both contract clauses, the assembled prompt, rationale, safe return, and preserved review obligation. Verify: `pnpm exec vitest run packages/plugin-working-principles/test` passes.
 
 ## 2. Repository guidance and specification
 
-- [ ] 2.1 Update `docs/principles.md` with the laser focus rationale, review-dispatch interpretation, and measured prompt cost; update `docs/workflows.md` to choose the smallest stable change set and split lanes within it, and `AGENTS.md` to keep the chosen set stable through delivery. Verify: `pnpm exec biome check --write` passes on the touched Markdown files and the guidance keeps existing gates and authorization intact.
+- [ ] 2.1 Update `docs/principles.md` with the laser focus and full-utilization rationale, review-dispatch interpretation, and measured prompt cost; update `docs/workflows.md` with capacity reassessment and compatible-check guidance, and `AGENTS.md` to reassign spare capacity while keeping the selected set. Verify: `pnpm exec biome check --write` passes on the touched Markdown files and the guidance keeps existing gates and authorization intact.
 - [ ] 2.2 Keep the `session-guidance` delta and design aligned with the wording. Verify: `pnpm exec openspec validate add-laser-focus-guidance --strict` passes.
 
 ## 3. Generated setup and verification

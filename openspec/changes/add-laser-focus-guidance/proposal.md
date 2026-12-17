@@ -14,9 +14,12 @@ keep the same selected set focused until delivery.
   preference that keeps the selected set of changes stable through delivery and concentrates
   useful resources on completing that set.
 - The working-principles skill SHALL explain the rationale, stable membership, prompt release of
-  independently ready results, and the exception for genuine external dependencies.
+  independently ready results, temporary assignments of spare capacity, and safe return when the
+  selected set can use that capacity again.
 - Repository guidance SHALL choose the smallest stable set and split independent lanes within it
   rather than rotating through unfinished changes merely for parallelism.
+- Require productive use of all compatible capacity, including temporary assignments outside the
+  selected set and prompt return when selected work becomes runnable again.
 - Existing review, verification, integration and publication obligations SHALL remain unchanged.
 
 ## Capabilities
@@ -27,7 +30,8 @@ None.
 
 ### Modified Capabilities
 
-- `session-guidance` adds the `Laser focus` requirement for the existing always-on working contract.
+- `session-guidance` adds the `Laser focus` and `Productive use of available capacity` requirements
+  for the existing always-on working contract.
 
 ## Impact
 

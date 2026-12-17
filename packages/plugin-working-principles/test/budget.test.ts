@@ -128,6 +128,9 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain(
       'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
     )
+    expect(delegation).toContain(
+      'Use all spare capacity on other ready, authorized work until the set needs it.',
+    )
     expect(delegation).toContain('One agent is the default.')
   })
 

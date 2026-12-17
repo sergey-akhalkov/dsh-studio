@@ -277,6 +277,22 @@ stable set of authorized changes that can use available execution, review and in
 capacity productively. Keep that set through delivery and parallelize independent work within
 it.
 
+Keep all compatible capacity productively engaged. Reassess assignments
+before a wait, when launching a long-running check, when a worker or
+reviewer finishes, when a dependency clears and at every checkpoint.
+
+1. Find independent runnable work within the selected set.
+2. Remove bottlenecks and advance eligible reviews within that set.
+3. Assign remaining compatible capacity to ready, authorized work
+   outside the set, preferring existing unfinished assignments.
+4. Return capacity to the selected set at the first safe handoff
+   whenever it can advance delivery there.
+
+Apply this decision independently to each resource. Temporary work
+does not require the entire selected set to be blocked. It must
+preserve existing ownership, reservations, review evidence and
+verification boundaries.
+
 At each checkpoint, reconsider lane boundaries, assignments and bottlenecks while preserving
 the selected changes. Redirect freed capacity toward completing the remaining work before
 opening another set. Separate packages alone do not justify expanding the active set.
@@ -290,6 +306,11 @@ opening another set. Separate packages alone do not justify expanding the active
   the merged tree.
 - **Start every runnable lane in one message.** Independent delegations go out together; waiting for
   one before starting the next is the default only when the parts share a file.
+- **Keep working during compatible checks.** Before launching a long check, identify independent
+  work that can proceed alongside it. Keep the checked revision pinned and use separate worktrees
+  for independent writes. Respect foreground requirements, shared-resource exclusions and the
+  prohibition on building during live reviews. Observe the original job handle without launching
+  duplicate checks.
 - **Reviews batch, lanes do not.** Start each due review wave with one selector-free
   `workflows(action: "start", all: true)` call per calling session and workspace. Reviewers and
   implementation lanes share the same child limit, so a fan-out that needs every slot holds reviews

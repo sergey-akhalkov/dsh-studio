@@ -162,6 +162,9 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain(
       'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
     )
+    expect(assembled).toContain(
+      'Use all spare capacity on other ready, authorized work until the set needs it.',
+    )
   })
 
   it('carries the no-heuristics and code-change worktree rules into the prompt', () => {

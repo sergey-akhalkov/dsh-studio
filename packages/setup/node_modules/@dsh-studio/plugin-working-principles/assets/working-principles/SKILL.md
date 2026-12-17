@@ -61,20 +61,30 @@ Choose the smallest set of authorized changes that can use available
 capacity productively. Respect owner priorities and verified dependencies.
 Keep the same set across checkpoints, handoffs and review rounds.
 
-Parallelize independent lanes within the set. Direct all useful capacity
-to the work that brings delivery closer. An idle worker alone is no reason
-to open another change.
-
 Carry each change through every required review, verification and
 integration gate. Release each independent result as soon as it is ready
 and publication is authorized. Direct freed capacity to the remaining
-changes. Finish the set before taking on the next one.
+changes.
 
-If an external dependency blocks one change, advance the others. Only
-when a verified external blocker prevents all progress on the set may
-you temporarily take the smallest useful piece of other authorized work.
-Preserve progress and obligations, record the condition for resuming and
-return as soon as it clears.
+### Use all available capacity
+
+Before waiting, at checkpoints and whenever work or capacity changes,
+check what each resource can safely do next. Give the selected set first
+use of every compatible resource. Split independent lanes, clear
+dependencies and advance eligible reviews.
+
+An idle worker alone is no reason to open another change. If a resource
+cannot help the set now, use it for the smallest useful piece of other
+ready, authorized work, even while the set is progressing. Prefer work
+already started. Keep the selected set unchanged.
+
+Choose work that can pause safely. As soon as the set can use that
+resource again, return it at the first safe handoff. Preserve progress,
+evidence and outstanding obligations on the temporary task.
+
+When no compatible work is ready, observe the existing job or wait for
+the dependency to clear. Never invent work, repeat a check or poll
+just to appear busy.
 
 ## Delegate only to parallelize
 
