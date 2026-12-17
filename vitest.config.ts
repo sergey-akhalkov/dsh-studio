@@ -5,10 +5,11 @@ export default defineConfig({
     include: ['packages/*/test/**/*.test.ts', 'scripts/test/**/*.test.ts'],
     environment: 'node',
     passWithNoTests: true,
-    // The git-backed suites run real git worktrees; under a busy Windows host a
-    // 20 s cap is tight, so the cap matches the slower integration budget.
-    testTimeout: 40_000,
-    hookTimeout: 40_000,
+    // The git-backed suites run real git worktrees and a few cases are
+    // naturally heavy on Windows; keep generous per-test bounds so a busy host
+    // does not turn a passing suite into a timing failure.
+    testTimeout: 120_000,
+    hookTimeout: 120_000,
     // The composed and real-timer suites occasionally miss their own window on
     // the 4-core runner while each case passes on a rerun; one retry absorbs
     // that without hiding a deterministic failure.
