@@ -568,6 +568,22 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
         });
     }
     let previous;
+    if (prior === undefined) {
+        // A full review has no authoritative prior inventory: a confirmation or
+        // linked prior id cannot establish another round's closure.
+        if (value.previous !== undefined) {
+            return {
+                ok: false,
+                error: 'the verdict carries "previous" confirmations without an authoritative focused inventory; a full review must return its own verdict',
+            };
+        }
+        if (rawFindings.some((raw) => isRecord(raw) && raw.previousId !== undefined)) {
+            return {
+                ok: false,
+                error: 'a finding carries previousId without an authoritative focused inventory; a full review reports its own findings',
+            };
+        }
+    }
     if (prior !== undefined) {
         const priorSeverities = new Map();
         for (const entry of prior) {
@@ -890,9 +906,9 @@ export function renderReviewPrompt(input) {
         // diff never carries the artifacts the digest also binds.
         lines.push('', 'The change artifacts (proposal, design, delta specs, and tasks) are outside this tree diff; read them in the current snapshot before confirming.');
     }
-    lines.push('', '- Severity rubric. P0 (blocks) only with a reproducible test or a probe on the shipped code showing: lost or corrupted persisted state (run, approval, record), a gate or security bypass, a reviewer activation that contradicts a stop recorded in this process, or a crash on the main path. Anything else is at most P1 (limited blast radius, no data loss, no gate bypass). A theoretical interleaving without a reproduction is hardening, not a finding: mention it in prose. The working budget is one initial review plus one repair and re-review; after that only a new reproduced in-envelope P0 blocks, and remaining P1 observations are deferred. If every finding is P1, return PASS and record those findings: FINDINGS is reserved for a P0. Prefer removing an unnecessary path, state, or ambiguous input over adding another guard; keep optional simplification advice outside the verdict.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
+    lines.push('', '- Severity rubric. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. P1 observations are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only). Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers, defer P1 observations in local review records, and if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation. If every finding is P1, return PASS and record those P1 observations; FINDINGS requires at least one reproduced P0. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; keep required validation, error handling, and safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
     if (input.focused !== undefined) {
-        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Open confirmations carry the recorded severity, and each `open` prior id is repeated by exactly one finding carrying `previousId` with that id. Preserve the recorded prior severity in both the confirmation and the linked finding on PASS and FINDINGS. On PASS, every open confirmation and linked finding must be P1; an open prior P0 blocks. A `closed` prior id must not be named by a finding.');
+        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0 or new P0 requires FINDINGS.');
     }
     return lines.join('\n');
 }
