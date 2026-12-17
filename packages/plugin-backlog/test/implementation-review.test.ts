@@ -840,6 +840,10 @@ describe('direct openspec-apply entry regressions', () => {
         return ok()
       }
       if (args[0] === 'merge-base') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        const worktreeBranch = state.branch.startsWith('automation/impl/') ? state.branch : 'main'
+        return ok(`worktree ${root}\nbranch refs/heads/${worktreeBranch}\n\n`)
+      }
       if (args[0] === 'worktree') return ok()
       if (args[0] === 'push') return ok()
       return ok()
@@ -996,6 +1000,7 @@ function pullRequestRecord(input: {
 interface WorkspaceEnv {
   readonly root: string
   readonly change: string
+  readonly implementationWorktree: string
   readonly state: {
     branch: string
     revision: string
@@ -1030,6 +1035,18 @@ async function makeWorkspace(
   const change = options.change ?? 'auth'
   const now = options.now ?? (() => NOW)
   const root = await tempRoot()
+  const implementationWorktree = join(
+    dirname(root),
+    `${root.split(/[\\/]/u).pop()}-change-${change}`,
+  )
+  cleanups.push(async () => {
+    await rm(implementationWorktree, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 20,
+    })
+  })
   await acquireRunLock(root, 'run-1', now)
   const files = completeFiles('Fixes #7\n', options.tasks ?? '## 1. One\n\n- [ ] 1.1 Task\n')
   await writePlanFiles(root, change, files)
@@ -1072,6 +1089,7 @@ async function makeWorkspace(
     files: { ...files, 'package.json': '{"version":"1.0.0"}\n' },
   }
   const branch = `automation/impl/${change}`
+  let implementationWorktreeAdded = false
   const git = new Stub((command, args) => {
     if (command === 'openspec' || /cmd(?:\.exe)?$/iu.test(command)) return ok()
     if (command !== 'git') return ok('[]')
@@ -1090,6 +1108,19 @@ async function makeWorkspace(
       return failed()
     }
     if (args[0] === 'rev-parse') return ok(`${state.revision}\n`)
+    if (args[0] === 'worktree' && args[1] === 'list') {
+      return ok(
+        `worktree ${root}\nbranch refs/heads/main\n\n${
+          implementationWorktreeAdded
+            ? `worktree ${implementationWorktree}\nbranch refs/heads/${branch}\n\n`
+            : ''
+        }`,
+      )
+    }
+    if (args[0] === 'worktree' && args[1] === 'add') {
+      if (!args.includes('-b')) implementationWorktreeAdded = true
+      return ok()
+    }
     if (args[0] === 'ls-tree') return ok('')
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
@@ -1145,6 +1176,21 @@ async function makeWorkspace(
     receiptApi(),
     now,
   )
+  const syncImplementationWorktree = async (): Promise<void> => {
+    const changeDirectory = join(implementationWorktree, 'openspec', 'changes', change)
+    await mkdir(join(changeDirectory, 'reviews'), { recursive: true })
+    for (const [name, text] of Object.entries(state.files)) {
+      if (name === 'package.json') continue
+      const file = join(changeDirectory, name)
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, text, 'utf8')
+    }
+    await writeFile(
+      join(implementationWorktree, 'package.json'),
+      state.files['package.json'] ?? '{"version":"1.0.0"}\n',
+      'utf8',
+    )
+  }
   const tool: ReturnType<typeof buildImplementationTool> = {
     ...baseTool,
     async execute(args, exec) {
@@ -1155,6 +1201,7 @@ async function makeWorkspace(
         (args as { action?: unknown }).action === 'dispatch'
       ) {
         await seedWorkspaceRuns(root, change)
+        await syncImplementationWorktree()
       }
       return result
     },
@@ -1162,6 +1209,7 @@ async function makeWorkspace(
   return {
     root,
     change,
+    implementationWorktree,
     state,
     git,
     gh,
@@ -1221,15 +1269,28 @@ async function settleForOpen(
   workspace: WorkspaceEnv,
   options: { readonly reviewFile?: boolean } = {},
 ): Promise<void> {
-  const { root, change, state } = workspace
+  const { root, change, state, implementationWorktree } = workspace
   const checked = '- [x] 1.1 Task\n'
   state.files['tasks.md'] = checked
   await writeFile(join(root, 'openspec', 'changes', change, 'tasks.md'), checked, 'utf8')
+  await mkdir(join(implementationWorktree, 'openspec', 'changes', change, 'reviews'), {
+    recursive: true,
+  })
+  await writeFile(
+    join(implementationWorktree, 'openspec', 'changes', change, 'tasks.md'),
+    checked,
+    'utf8',
+  )
   if (options.reviewFile !== false) {
     state.files['reviews/1.json'] = '{"verdict":"PASS"}\n'
     await mkdir(join(root, 'openspec', 'changes', change, 'reviews'), { recursive: true })
     await writeFile(
       join(root, 'openspec', 'changes', change, 'reviews', '1.json'),
+      '{"verdict":"PASS"}\n',
+      'utf8',
+    )
+    await writeFile(
+      join(implementationWorktree, 'openspec', 'changes', change, 'reviews', '1.json'),
       '{"verdict":"PASS"}\n',
       'utf8',
     )
@@ -1384,7 +1445,11 @@ describe('implementation dispatch and publication regressions', () => {
         clock: CLOCK,
       }),
     ).rejects.toThrow(/does not contain the prepared commit/u)
-    expect(git.calls.some((call) => call.args[0] === 'worktree')).toBe(false)
+    expect(
+      git.calls.some(
+        (call) => call.args[0] === 'worktree' && call.args[1] === 'add' && call.args.includes('-b'),
+      ),
+    ).toBe(false)
   }, 60_000)
 
   it('binds lane waits to the starting revision and rejects a previous PASS run', async () => {
@@ -1585,10 +1650,13 @@ describe('implementation dispatch and publication regressions', () => {
       EXEC,
     )
     await settleForOpen(workspace)
+    const statusChecks = new Map<string, number>()
     const checkedReview = passingReviews({
-      status: (workspacePath, request) =>
-        Promise.resolve(
-          workspacePath === root
+      status: (workspacePath, request) => {
+        const count = (statusChecks.get(workspacePath) ?? 0) + 1
+        statusChecks.set(workspacePath, count)
+        return Promise.resolve(
+          count > 1
             ? {
                 status: 'stale' as const,
                 current: false,
@@ -1606,7 +1674,8 @@ describe('implementation dispatch and publication regressions', () => {
                 checkedTaskIds: request.assignedTaskIds ?? [],
                 reason: 'lane worktree still matches the reviewed inputs',
               },
-        ),
+        )
+      },
     })
     const guarded = implementationTool(
       root,
