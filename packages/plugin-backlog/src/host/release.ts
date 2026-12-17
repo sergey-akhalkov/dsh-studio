@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { type CommandRunner, defaultCommandRunner } from './command.js'
-import { appTokenEnv } from './github.js'
+import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
 
 /**
@@ -86,6 +86,9 @@ export interface ReleasePlannerInput {
   /** The GitHub CLI seam for published releases, pull requests, and issue labels. */
   readonly gh?: CommandRunner
   readonly token?: string
+  /** The GitHub App identity whose authored merges are confirmed implementation merges. */
+  readonly appLogin?: string
+  readonly appAccountId?: number | string
   /** The repository script seam; the real command runner by default. */
   readonly runner?: CommandRunner
   /** Compatibility concerns the Host recorded for this window; each one blocks the release. */
@@ -127,19 +130,23 @@ export function nextVersion(current: string, bump: ReleaseBump): string {
     : `${String(major)}.${String(minor)}.${String(patch)}`
 }
 
-/** The body of one heading's section, up to the next heading of the same or a higher level. */
+/** Every section body of one heading, up to the next heading of the same or a higher level. */
 function headingSection(text: string, heading: string): string {
   const lines = text.split(/\r?\n/u)
-  const start = lines.findIndex((line) => line.trim() === heading)
-  if (start === -1) return ''
   const level = /^#+/u.exec(heading)?.[0].length ?? 3
-  const body: string[] = []
-  for (const line of lines.slice(start + 1)) {
-    const next = /^(#{1,6})\s+/u.exec(line)?.[1]?.length ?? 0
-    if (next !== 0 && next <= level) break
-    body.push(line)
+  const bodies: string[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    if (line.trim() !== heading) continue
+    const body: string[] = []
+    for (const next of lines.slice(index + 1)) {
+      const nextLevel = /^(#{1,6})\s+/u.exec(next)?.[1]?.length ?? 0
+      if (nextLevel !== 0 && nextLevel <= level) break
+      body.push(next)
+    }
+    bodies.push(body.join('\n'))
   }
-  return body.join('\n')
+  return bodies.join('\n')
 }
 
 function withoutComments(text: string): string {
@@ -182,6 +189,22 @@ export function classifyChangeText(text: string): ChangeClassification {
     addsCapability,
     ...(removal === undefined ? {} : { removal }),
   }
+}
+
+/** Capability names the proposal declares under its capability headings. */
+function declaredCapabilities(proposal: string): string[] {
+  const names = new Set<string>()
+  for (const heading of [
+    '### New Capabilities',
+    '### Modified Capabilities',
+    '### Removed Capabilities',
+  ]) {
+    for (const line of headingSection(proposal, heading).split(/\r?\n/u)) {
+      const match = /^\s*-\s+`([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`/u.exec(line)
+      if (match?.[1] !== undefined) names.add(match[1])
+    }
+  }
+  return [...names]
 }
 
 /**
@@ -272,9 +295,13 @@ function manifestVersion(text: string, what: string): string {
 interface PullRequestEntry {
   readonly number: number
   readonly headRefName: string
+  readonly baseRefName?: string
   readonly title: string
   readonly body: string
   readonly mergeCommit?: string
+  readonly authorLogin?: string
+  readonly authorId?: number | string
+  readonly headRepositoryOwner?: string
 }
 
 function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
@@ -290,12 +317,20 @@ function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
       fail(`${what} returned a malformed pull request entry`)
     }
     const mergeCommit = isRecord(entry.mergeCommit) ? entry.mergeCommit.oid : undefined
+    const author = isRecord(entry.author) ? entry.author : undefined
+    const owner = isRecord(entry.headRepositoryOwner) ? entry.headRepositoryOwner : undefined
     entries.push({
       number: entry.number,
       headRefName: entry.headRefName,
       title: entry.title,
       body: typeof entry.body === 'string' ? entry.body : '',
       ...(typeof mergeCommit === 'string' && SHA.test(mergeCommit) ? { mergeCommit } : {}),
+      ...(typeof entry.baseRefName === 'string' ? { baseRefName: entry.baseRefName } : {}),
+      ...(typeof author?.login === 'string' ? { authorLogin: author.login } : {}),
+      ...(typeof author?.id === 'number' || typeof author?.id === 'string'
+        ? { authorId: author.id }
+        : {}),
+      ...(typeof owner?.login === 'string' ? { headRepositoryOwner: owner.login } : {}),
     })
   }
   return entries
@@ -585,8 +620,25 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   state.issues = [...window.value.issues]
 
   const classifications = new Map<string, ChangeClassification>()
+  let archivedFeature = false
+  let archivedBreaking = false
+  const archivedBlockers: string[] = []
   for (const directory of [...archived].sort()) {
     const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options)
+    for (const artifact of ['design.md', 'tasks.md']) {
+      const shownArtifact = await input.git.run(
+        'git',
+        ['show', `${head}:${directory}/${artifact}`],
+        options,
+      )
+      if (shownArtifact.exitCode !== 0) {
+        return finishPlan(state, {
+          decision: 'blocked',
+          classification: 'maintenance',
+          reason: `the archived change ${directory} is incomplete: ${artifact} is missing from ${head}`,
+        })
+      }
+    }
     const listed = await input.git.run(
       'git',
       ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`],
@@ -595,9 +647,11 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     if (listed.exitCode !== 0) {
       fail(`the delta specs of ${directory} could not be listed: ${firstLine(listed.stderr)}`)
     }
-    const texts = [proposal]
+    const deltaTexts = new Map<string, string>()
     for (const path of listed.stdout.split(/\r?\n/u).map((line) => line.trim())) {
       if (!path.endsWith('/spec.md')) continue
+      const capability = /\/specs\/([^/]+)\/spec\.md$/u.exec(path)?.[1]
+      if (capability === undefined) continue
       const shown = await input.git.run('git', ['show', `${head}:${path}`], options)
       if (shown.exitCode !== 0) {
         // A listed delta that cannot be read must not classify as absent.
@@ -607,10 +661,36 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
           reason: `the delta spec ${path} of ${directory} could not be read from ${head}; the release class cannot be decided`,
         })
       }
-      texts.push(shown.stdout)
+      deltaTexts.set(capability, shown.stdout)
+    }
+    const declared = declaredCapabilities(proposal)
+    const missing = declared.filter((capability) => !deltaTexts.has(capability))
+    if (missing.length > 0) {
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason: `the archived change ${directory} declares capabilit${missing.length === 1 ? 'y' : 'ies'} ${missing.join(', ')} without a delta spec; the archived change is incomplete`,
+      })
     }
     const name = directory.slice(directory.lastIndexOf('/') + 1).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
-    classifications.set(name, classifyChangeText(texts.join('\n')))
+    // Each delta is classified on its own, and removal wins unconditionally
+    // over an addition in another delta: no joined text can hide a removal.
+    let addsCapability = false
+    let removal: string | undefined
+    for (const text of [proposal, ...deltaTexts.values()]) {
+      const classified = classifyChangeText(text)
+      if (classified.addsCapability) addsCapability = true
+      if (classified.removal !== undefined && removal === undefined) removal = classified.removal
+    }
+    classifications.set(name, {
+      addsCapability,
+      ...(removal === undefined ? {} : { removal }),
+    })
+    if (removal !== undefined) {
+      archivedBreaking = true
+      archivedBlockers.push(`the archived change ${name} removes ${removal}`)
+    }
+    if (addsCapability) archivedFeature = true
     state.changes.push({
       name,
       directory,
@@ -619,7 +699,23 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   }
 
   let mergedPullRequests: PullRequestEntry[] = []
+  let repositoryOwner = ''
   if (input.gh !== undefined) {
+    const repository = await input.gh.run(
+      'gh',
+      ['repo', 'view', '--json', 'nameWithOwner'],
+      tokenOptions,
+    )
+    const parsedRepository =
+      repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined
+    const repositoryName =
+      isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
+        ? parsedRepository.nameWithOwner
+        : ''
+    if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
+      fail('the repository identity could not be read; no implementation merge can be confirmed')
+    }
+    repositoryOwner = repositoryName.split('/')[0] as string
     // shortcut: 100 merged pull requests; a window with more merges classifies
     // its older commits as direct commits, so paginate before a window can exceed that.
     const merged = await input.gh.run(
@@ -632,7 +728,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
         '--limit',
         '100',
         '--json',
-        'number,headRefName,mergeCommit,title,body',
+        'number,headRefName,baseRefName,mergeCommit,title,body,author,headRepositoryOwner',
       ],
       tokenOptions,
     )
@@ -673,6 +769,30 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       state.competingReleasePullRequest = entry.number
       break
     }
+  }
+  const confirmedAutomation = (entry: PullRequestEntry): boolean => {
+    if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) return false
+    const changeName = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
+    if (!CHANGE_NAME.test(changeName)) return false
+    if (entry.baseRefName !== TARGET_BRANCH) return false
+    if (
+      entry.headRepositoryOwner === undefined ||
+      entry.headRepositoryOwner.toLowerCase() !== repositoryOwner.toLowerCase()
+    ) {
+      return false
+    }
+    const appLogin = input.appLogin?.trim() ?? ''
+    if (entry.authorLogin === undefined || appLogin === '') return false
+    return isAppAccount(
+      {
+        login: entry.authorLogin,
+        ...(entry.authorId === undefined ? {} : { id: entry.authorId }),
+      },
+      {
+        login: appLogin,
+        ...(input.appAccountId === undefined ? {} : { id: input.appAccountId }),
+      },
+    )
   }
 
   const rawLog = logRecords(log.stdout)
@@ -715,24 +835,20 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   }
   for (const record of commitLog) {
     const entry = mergedByCommit.get(record.sha)
+    const automation = entry !== undefined && confirmedAutomation(entry)
     const path: ContributionPath =
-      entry === undefined
-        ? 'direct'
-        : entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)
-          ? 'automation'
-          : 'pull-request'
+      entry === undefined ? 'direct' : automation ? 'automation' : 'pull-request'
     state.commits.push({ sha: record.sha, subject: record.text.trim(), path })
   }
   state.pullRequests = inWindow
     .filter((entry) => !entry.headRefName.startsWith('automation/dependencies/'))
     .map((entry) => {
-      const changeName = entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)
-        ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
-        : ''
+      const automation = confirmedAutomation(entry)
+      const changeName = automation ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length) : ''
       return {
         number: entry.number,
         title: entry.title,
-        automation: changeName !== '',
+        automation,
         ...(CHANGE_NAME.test(changeName) ? { change: changeName } : {}),
       }
     })
@@ -800,16 +916,9 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   }
 
   const canonicalIssues = new Set(window.value.issues)
-  const blockers: string[] = []
-  let feature = false
-  let breaking = false
-  for (const [name, classified] of classifications) {
-    if (classified.removal !== undefined) {
-      breaking = true
-      blockers.push(`the archived change ${name} removes ${classified.removal}`)
-    }
-    if (classified.addsCapability) feature = true
-  }
+  const blockers: string[] = [...archivedBlockers]
+  let feature = archivedFeature
+  let breaking = archivedBreaking
   for (const entry of inWindow) {
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
     const missing = attributedIssues(entry.body).filter((issue) => !canonicalIssues.has(issue))

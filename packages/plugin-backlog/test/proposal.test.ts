@@ -1830,6 +1830,8 @@ interface CapOptions {
   readonly createFails?: () => boolean
   /** Hide the created pull requests from `gh pr list` (the owner closed them). */
   readonly hideCreated?: () => boolean
+  /** Override the read-back facts to model a foreign or edited pull request. */
+  readonly viewOverride?: () => { readonly author?: string; readonly body?: string }
 }
 
 /** A checkout and tracker stub that remembers the branches and pull requests of one run. */
@@ -1874,15 +1876,16 @@ function capRunner(state: CapState, options: CapOptions = {}): Stub {
       if (options.viewFails?.() === true) return failed('view failed')
       const number = Number(args[2])
       const made = state.created.find((entry) => entry.number === number)
+      const override = options.viewOverride?.()
       return ok(
         JSON.stringify({
           number,
           url: `https://github.com/owner/repo/pull/${String(number)}\n`,
           headRefName: made?.head,
           baseRefName: 'main',
-          body: made?.body,
+          body: override?.body ?? made?.body,
           labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
-          author: { login: 'app/dsh-agent' },
+          author: { login: override?.author ?? 'app/dsh-agent' },
           state: 'OPEN',
         }),
       )
@@ -2360,6 +2363,43 @@ describe('proposal run authority', () => {
       used: [7],
       published: 1,
     })
+  })
+
+  it('refuses recovery of a foreign pull request before repairing its missing Refs body', async () => {
+    const directory = await tempRoot()
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const state: CapState = { branch: 'main', created: [] }
+    let viewFails = true
+    let foreign = false
+    const stub = capRunner(state, {
+      viewFails: () => viewFails,
+      viewOverride: () =>
+        foreign ? { author: 'owner', body: 'Plan summary without backlinks\n' } : {},
+    })
+    await holdLock(directory)
+    const tool = proposalTool(directory, stub, { reviews: passEveryReview() })
+    await tool.execute({ action: 'select', runId: 'run-1' }, exec)
+    await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-a', 'Fixes #7\n')
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+        exec,
+      ),
+    ).rejects.toThrow(/could not be read back/u)
+    viewFails = false
+    foreign = true
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+        exec,
+      ),
+    ).rejects.toThrow(/not authored by the app dsh-agent\[bot\]/u)
+    expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(false)
   })
 
   it('spends nothing when the create itself reports a failure', async () => {

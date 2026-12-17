@@ -165,6 +165,7 @@ export interface OwnerReview {
     readonly state: string;
     readonly commitId: string;
     readonly submittedAt: string;
+    readonly body?: string;
 }
 /**
  * The standing owner APPROVED review on the presented head: the owner (never
@@ -326,6 +327,9 @@ export interface LaneDispatch {
     /** The tagged worker name and its `lane-tag: <change>#<n>` description. */
     readonly worker: string;
     readonly tag: string;
+    /** A task outside every section is its own individual review unit. */
+    readonly kind?: 'section' | 'task';
+    readonly taskId?: string;
 }
 export interface DispatchInput {
     readonly root: string;
@@ -354,10 +358,13 @@ export declare function dispatchLanes(input: DispatchInput): Promise<LaneDispatc
 export interface LaneReviewStart {
     readonly change: string;
     readonly definition: 'task-review';
-    readonly section: string;
+    readonly section?: string;
+    readonly task?: string;
 }
 /** The explicit review starts for a dispatched set of lanes. */
 export declare function laneReviewStarts(change: string, lanes: readonly string[]): LaneReviewStart[];
+/** Explicit review starts matching what dispatch actually assigned. */
+export declare function laneReviewStartsFor(change: string, dispatches: readonly LaneDispatch[]): LaneReviewStart[];
 export type LaneVerdict = 'PASS' | 'FINDINGS' | 'ERROR' | 'PENDING';
 export interface LaneReview {
     readonly change: string;
@@ -522,6 +529,7 @@ export interface ReleasePlan {
     readonly action: 'none' | 'open' | 'update' | 'stop';
     readonly reason: string;
     readonly merged: readonly number[];
+    readonly head?: string;
     readonly bump?: ReleaseBump;
     readonly version?: string;
     readonly major?: string;
@@ -552,8 +560,10 @@ export interface ReleasePullRequestInput extends ReleaseInput {
     readonly runId: string;
     /** The live clock every pre-write lock check reads; never the pinned `now`. */
     readonly clock?: Clock;
+    /** Fresh token provider; every external write asks it again. */
+    readonly tokenProvider?: () => Promise<string>;
 }
-/** Open the one app-authored release pull request; the owner merges it. */
+/** Open or update the one app-authored release pull request; the owner merges it. */
 export declare function openReleasePullRequest(input: ReleasePullRequestInput): Promise<{
     readonly ok: boolean;
     readonly reason?: string;

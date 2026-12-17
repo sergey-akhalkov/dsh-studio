@@ -53,6 +53,9 @@ export interface ReleasePlannerInput {
     /** The GitHub CLI seam for published releases, pull requests, and issue labels. */
     readonly gh?: CommandRunner;
     readonly token?: string;
+    /** The GitHub App identity whose authored merges are confirmed implementation merges. */
+    readonly appLogin?: string;
+    readonly appAccountId?: number | string;
     /** The repository script seam; the real command runner by default. */
     readonly runner?: CommandRunner;
     /** Compatibility concerns the Host recorded for this window; each one blocks the release. */

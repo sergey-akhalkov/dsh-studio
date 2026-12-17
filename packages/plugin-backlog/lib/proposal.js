@@ -819,6 +819,12 @@ async function confirmProposalPullRequest(input) {
     }
     if (viewed.state !== 'OPEN')
         fail('the created pull request read back not open');
+    // Ownership is checked before any repair or edit: a foreign pull request on
+    // the same branch is never modified, even to add its missing backlink.
+    const author = isRecord(viewed.author) ? viewed.author.login : undefined;
+    if (typeof author !== 'string' || !isAppLogin(author, input.appLogin)) {
+        fail(`the created pull request was not authored by the app ${input.appLogin}; close it and check the app token`);
+    }
     const labels = labelsOf(viewed.labels);
     if (!labels.includes(input.label)) {
         fail(`the created pull request read back without the "${input.label}" label`);
@@ -851,10 +857,6 @@ async function confirmProposalPullRequest(input) {
         if (missing.length > 0) {
             fail(`the created pull request read back without "Refs #${String(missing[0])}"`);
         }
-    }
-    const author = isRecord(viewed.author) ? viewed.author.login : undefined;
-    if (typeof author !== 'string' || !isAppLogin(author, input.appLogin)) {
-        fail(`the created pull request was not authored by the app ${input.appLogin}; close it and check the app token`);
     }
     const url = typeof viewed.url === 'string' ? viewed.url.trim() : '';
     if (url === '')

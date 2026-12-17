@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -119,14 +120,35 @@ class Stub implements CommandRunner {
     args: readonly string[],
     options?: { readonly env?: NodeJS.ProcessEnv },
   ): Promise<CommandResult> {
+    let result = this.handle(command, args)
+    if (
+      command === 'git' &&
+      args[0] === 'show' &&
+      result.exitCode === 0 &&
+      result.stdout.trim() === ''
+    ) {
+      const match = /^[0-9a-f]{40}:openspec\/changes\/([^/]+)\/tasks\.md$/u.exec(args[1] ?? '')
+      const root = match?.[1] === undefined ? undefined : latestPlanRoots.get(match[1])
+      if (root !== undefined) {
+        try {
+          result = ok(
+            readFileSync(join(root, 'openspec', 'changes', match?.[1] ?? '', 'tasks.md'), 'utf8'),
+          )
+        } catch {
+          // Leave the handler's result unchanged when no plan file exists.
+        }
+      }
+    }
     this.calls.push({
       command,
       args: [...args],
       ...(options?.env === undefined ? {} : { env: options.env }),
     })
-    return Promise.resolve(this.handle(command, args))
+    return Promise.resolve(result)
   }
 }
+
+const latestPlanRoots = new Map<string, string>()
 
 function configAt(directory: string): ReturnType<typeof parseBacklogConfig> {
   return parseBacklogConfig(undefined, directory)
@@ -199,16 +221,28 @@ function laneStatusApi(
 ): ReviewStatusApi {
   return {
     summaries: () => Promise.resolve({}),
-    sectionVerdicts: (workspace, _change, sections) => {
+    assignmentStatus: (workspace, request) => {
       const lane = /-lane-[a-z0-9-]+-(\d+)$/u.exec(workspace)
       const verdicts = lane?.[1] === undefined ? undefined : lanes[Number(lane[1])]
-      if (verdicts === undefined) return Promise.resolve({})
-      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
-      for (const section of sections) {
-        const verdict = verdicts[section]
-        if (verdict !== undefined) found[section] = verdict
-      }
-      return Promise.resolve(found)
+      const unit = request.kind === 'task' ? 'the change' : (request.sectionKey ?? '')
+      const verdict = verdicts?.[unit]
+      const checkedTaskIds = request.assignedTaskIds ?? []
+      return Promise.resolve({
+        status:
+          verdict === 'PASS'
+            ? ('current-pass' as const)
+            : verdict === 'FINDINGS'
+              ? ('current-findings' as const)
+              : verdict === 'ERROR'
+                ? ('current-error' as const)
+                : ('pending' as const),
+        current: verdict === 'PASS',
+        kind: request.kind,
+        change: request.change,
+        worktree: workspace,
+        checkedTaskIds,
+        reason: 'test lane status',
+      })
     },
   }
 }
@@ -290,7 +324,8 @@ const WRITE_COMMANDS: ReadonlySet<string> = new Set([
 function writtenCalls(stub: Stub): RecordedCall[] {
   return stub.calls.filter(
     (call) =>
-      WRITE_COMMANDS.has(call.args[0] ?? '') ||
+      (WRITE_COMMANDS.has(call.args[0] ?? '') &&
+        (call.args[0] !== 'worktree' || call.args[1] !== 'list')) ||
       (call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create'),
   )
 }
@@ -307,6 +342,7 @@ async function writePlan(
     readonly files?: Readonly<Record<string, string>>
   } = {},
 ): Promise<void> {
+  latestPlanRoots.set(change, root)
   const files = options.files ?? {
     'proposal.md': `Fixes #${String(change.length)}\n`,
     'design.md': '# Design\n',
@@ -1612,13 +1648,25 @@ function taskReviewApi(
         }
   return {
     summaries: () => Promise.resolve(coverage),
-    sectionVerdicts: (_workspace, _change, sections) => {
-      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
-      for (const section of sections) {
-        const verdict = verdicts[section]
-        if (verdict !== undefined) found[section] = verdict
-      }
-      return Promise.resolve(found)
+    assignmentStatus: (workspace, request) => {
+      const unit = request.kind === 'task' ? 'the change' : (request.sectionKey ?? '')
+      const verdict = verdicts[unit]
+      return Promise.resolve({
+        status:
+          verdict === 'PASS'
+            ? ('current-pass' as const)
+            : verdict === 'FINDINGS'
+              ? ('current-findings' as const)
+              : verdict === 'ERROR'
+                ? ('current-error' as const)
+                : ('pending' as const),
+        current: verdict === 'PASS',
+        kind: request.kind,
+        change: request.change,
+        worktree: workspace,
+        checkedTaskIds: request.assignedTaskIds ?? [],
+        reason: 'test task status',
+      })
     },
   }
 }
@@ -1887,7 +1935,15 @@ describe('implementation pull request', () => {
         Promise.resolve({
           auth: { spec: null, tasks: { checked: 1, passed: 0, missing: ['1.1'] } },
         }),
-      sectionVerdicts: () => Promise.resolve({ 'the change': 'FINDINGS' }),
+      assignmentStatus: (workspace, request) =>
+        Promise.resolve({
+          status: 'current-findings' as const,
+          current: false,
+          kind: request.kind,
+          change: request.change,
+          worktree: workspace,
+          reason: 'test findings',
+        }),
     }
     const tool = implementationTool(root, { git: gh, gh, openspec: gh }, gate)
     const stopped = (await tool.execute(
@@ -1920,7 +1976,15 @@ describe('implementation pull request', () => {
             tasks: { checked: 1, passed: 1, missing: [], at: '2026-12-12T00:00:00.000Z' },
           },
         }),
-      sectionVerdicts: () => Promise.resolve({ 'the change': 'FINDINGS' }),
+      assignmentStatus: (workspace, request) =>
+        Promise.resolve({
+          status: 'current-findings' as const,
+          current: false,
+          kind: request.kind,
+          change: request.change,
+          worktree: workspace,
+          reason: 'test findings',
+        }),
     }
     const tool = implementationTool(root, { git: gh, gh, openspec: gh }, gate)
     await expect(
@@ -2037,6 +2101,8 @@ describe('archive path', () => {
       readonly pushFailures?: number
       readonly cleanAfterCommit?: boolean
       readonly revokeOnCommit?: boolean
+      readonly extraStatusLine?: string
+      readonly remoteHeadAfterPush?: string
     } = {},
   ): Promise<{
     root: string
@@ -2047,6 +2113,7 @@ describe('archive path', () => {
       phase: string
       /** Whether the archive commit already ran: it produces H2. */
       committed: boolean
+      restored: boolean
       remoteHead: string
       reviews: Array<Record<string, unknown>>
     }
@@ -2068,6 +2135,7 @@ describe('archive path', () => {
     const state = {
       phase: 'prepare',
       committed: false,
+      restored: false,
       remoteHead: H1,
       reviews: [
         {
@@ -2086,8 +2154,16 @@ describe('archive path', () => {
       }
       if (command === 'git' && args[0] === 'commit') {
         state.committed = true
+        if (state.phase === 'unarchive') state.restored = true
         if (options.revokeOnCommit === true) {
           state.reviews = [
+            {
+              id: 2,
+              author: { login: 'owner' },
+              state: 'APPROVED',
+              commit: { oid: H1 },
+              submittedAt: '2026-01-01T00:30:00.000Z',
+            },
             {
               id: 3,
               author: { login: 'owner' },
@@ -2100,33 +2176,84 @@ describe('archive path', () => {
         return ok()
       }
       if (command === 'git' && args[0] === 'rev-list') {
-        return ok(state.committed ? `${H2} ${H1}\n` : `${H1}\n`)
+        const target = args.at(-1)
+        if (target === H3) return ok(`${H3} ${H2}\n`)
+        if (
+          target === H2 ||
+          (target === 'HEAD' && (state.committed || state.phase !== 'prepare'))
+        ) {
+          return ok(`${H2} ${H1}\n`)
+        }
+        return ok(`${H1}\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse') {
         if (state.phase === 'prepare') return ok(`${H1}\n`)
         if (state.phase === 'commit') return ok(`${state.committed ? H2 : H1}\n`)
-        return ok(`${H3}\n`)
+        return ok(`${state.restored ? H3 : H2}\n`)
       }
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
       if (command === 'git' && args[0] === 'status') {
+        if (state.phase === 'unarchive') return ok('')
         if (state.committed && options.cleanAfterCommit === true) return ok('')
         return ok(
-          ' D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n',
+          ` D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n${options.extraStatusLine ?? ''}`,
         )
       }
       if (command === 'git' && args[0] === 'push') {
         pushAttempts += 1
-        return pushAttempts <= (options.pushFailures ?? 0) ? failed('network lost') : ok()
+        if (pushAttempts <= (options.pushFailures ?? 0)) return failed('network lost')
+        state.remoteHead =
+          options.remoteHeadAfterPush ?? (state.restored ? H3 : state.committed ? H2 : H1)
+        return ok()
       }
       if (command === 'git' && args[0] === 'diff') {
         return ok(
           'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
         )
       }
-      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('tasks.md') === true) {
-        return ok(options.tasks ?? '')
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        const separator = spec.indexOf(':')
+        const revision = spec.slice(0, separator)
+        const path = spec.slice(separator + 1)
+        if (path.endsWith('tasks.md')) return ok(options.tasks ?? '')
+        if (
+          path === 'openspec/changes/auth/proposal.md' &&
+          (revision === H1 || revision === H3 || (revision === 'HEAD' && state.phase === 'prepare'))
+        ) {
+          return ok('Fixes #7\n')
+        }
+        if (path === 'openspec/changes/archive/2026-01-01-auth/proposal.md' && revision === H2) {
+          return ok('Fixes #7\n')
+        }
+        return failed('no such path')
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        let paths: string[] = []
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          paths = ['openspec/changes/auth/proposal.md']
+        } else if (revision === H2 && prefix === 'openspec/changes/auth/') {
+          paths = []
+        } else if (revision === H2 && prefix === 'openspec/changes/archive') {
+          paths = ['openspec/changes/archive/2026-01-01-auth/proposal.md']
+        } else if (revision === H3 && prefix === 'openspec/changes/auth') {
+          paths = ['openspec/changes/auth/proposal.md']
+        }
+        return ok(paths.length === 0 ? '' : `${paths.join('\0')}\0`)
+      }
+      if (command === 'git' && args[0] === 'ls-remote') {
+        return ok(`${state.remoteHead}\trefs/heads/automation/impl/auth\n`)
+      }
+      if (command === 'git' && args[0] === 'mv') {
+        const from = join(root, args[1] ?? '')
+        const to = join(root, args[2] ?? '')
+        mkdirSync(dirname(to), { recursive: true })
+        renameSync(from, to)
+        return ok()
       }
       if (command === 'git' && args[0] === 'apply') return ok()
       return ok()
@@ -2945,6 +3072,20 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'remote') {
         return ok('https://github.com/owner/repo.git\n')
       }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          return ok('openspec/changes/auth/proposal.md\0')
+        }
+        return ok('')
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        if (spec.endsWith('tasks.md')) return ok('')
+        if (spec.endsWith(':openspec/changes/auth/proposal.md')) return ok('Fixes #7\n')
+        return failed('no such path')
+      }
       return ok()
     })
     const rejectedParents = await commitArchive({
@@ -2991,6 +3132,26 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'apply') return failed('patch does not apply')
       if (command === 'git' && args[0] === 'remote') {
         return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'rev-list') return ok(`${H2} ${H1}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const revision = args[4]
+        const prefix = args[6] ?? ''
+        if (revision === H1 && prefix === 'openspec/changes/auth') {
+          return ok('openspec/changes/auth/proposal.md\0')
+        }
+        if (revision === H2 && prefix === 'openspec/changes/archive') {
+          return ok('openspec/changes/archive/2026-01-01-auth/proposal.md\0')
+        }
+        return ok('')
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const spec = args[1] ?? ''
+        if (spec.endsWith(':openspec/changes/auth/proposal.md')) return ok('Fixes #7\n')
+        if (spec.endsWith(':openspec/changes/archive/2026-01-01-auth/proposal.md')) {
+          return ok('Fixes #7\n')
+        }
+        return failed('no such path')
       }
       return ok()
     })
@@ -3158,10 +3319,15 @@ describe('archive path', () => {
         archivedAt: new Date(NOW).toISOString(),
       },
     })
-    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
-    state.committed = true
-    state.phase = 'commit'
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'unarchive'
     const first = await unarchiveChange({
       root,
       change: 'auth',
@@ -3188,9 +3354,183 @@ describe('archive path', () => {
       now: NOW,
       clock: CLOCK,
     })
-    expect(resumed).toMatchObject({ ok: true, head: H2, resumed: true })
-    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(0)
+    expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(1)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('rejects an unrelated prepared main-spec change under the H1 approval', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      extraStatusLine: ' M openspec/specs/session-retro/spec.md\n',
+    })
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/unrelated edits/u)
+    expect(git.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('refuses to publish an arbitrary child archive commit without a recorded intent', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.committed = true
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/no recorded archive publication intent/u)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('does not confirm the archive publication when the remote branch is another commit', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      remoteHeadAfterPush: H3,
+    })
+    expect(
+      await prepareArchive({
+        root,
+        change: 'auth',
+        pullRequest: 5,
+        git,
+        gh,
+        receipts,
+        runId: 'run-1',
+        token: 'token',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).toMatchObject({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toMatch(/remote branch/u)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+    const phases = ((await readJournal(root))?.entries ?? [])
+      .filter((entry) => entry.kind === 'publication')
+      .map((entry) => entry.phase)
+    expect(phases).toEqual(['attempted'])
+  })
+
+  it('preserves the archive record when resuming a restoration without recorded intent', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({ cleanAfterCommit: true })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
+    state.committed = true
+    state.phase = 'commit'
+    const restored = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(restored.ok).toBe(false)
+    expect(restored.reason).toMatch(/no recorded publication intent/u)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(H2)
   })
 })
 
@@ -3403,8 +3743,40 @@ describe('lane status through the tool', () => {
     ]
     const reviewsWith = (entries: ReviewSettledEntry[]): ReviewStatusApi => ({
       summaries: () => Promise.resolve({}),
-      sectionVerdicts: (workspace, requestedChange, sections) =>
-        workflowsSectionVerdicts(workspace, requestedChange, sections, entries),
+      // Assignment-bound status: a PASS from an earlier checked set is stale
+      // once the section's checked task set differs from the reviewed one.
+      assignmentStatus: (workspace, request) => {
+        const markdown = readFileSync(
+          join(workspace, 'openspec', 'changes', change, 'tasks.md'),
+          'utf8',
+        )
+        let inSection = false
+        let unchecked = false
+        const checked: string[] = []
+        for (const line of markdown.split(/\r?\n/u)) {
+          if (/^##\s+/u.test(line)) {
+            inSection = line.trim() === '## 2. Second'
+            continue
+          }
+          if (!inSection) continue
+          const task = /^\s*[-*]\s*\[([ xX])\]\s+\d+(?:\.\d+)*\s+(\S.*?)\s*$/u.exec(line)
+          if (task?.[2] === undefined) continue
+          if (task[1]?.toLowerCase() === 'x') checked.push(taskIdOf(task[2]))
+          else unchecked = true
+        }
+        const covered = new Set(entries[0]?.covered ?? [])
+        const current =
+          !unchecked && checked.length === covered.size && checked.every((id) => covered.has(id))
+        return Promise.resolve({
+          status: current ? ('current-pass' as const) : ('stale' as const),
+          current,
+          kind: request.kind,
+          change,
+          worktree: workspace,
+          checkedTaskIds: checked,
+          reason: current ? 'current PASS' : 'the checked task set is stale',
+        })
+      },
     })
     const git = new Stub(() => ok())
     const earlier = implementationTool(
@@ -3444,6 +3816,21 @@ describe('lane status through the tool', () => {
     }
     expect(done.reviews).toEqual([{ change, unit: '2. Second', verdict: 'PASS' }])
     expect(done.advance.done).toBe(true)
+
+    // The old section-only verdict interface is never a fallback: without
+    // assignment-bound status the wait refuses instead of accepting an old PASS.
+    const fallback = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      {
+        summaries: () => Promise.resolve({}),
+        sectionVerdicts: () =>
+          Promise.resolve({ '2. Second': 'PASS' } as Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>),
+      },
+    )
+    await expect(fallback.execute({ action: 'status', change }, EXEC)).rejects.toThrow(
+      'assignment-bound verdicts',
+    )
   })
 
   it('binds the lane wait to the recorded dispatch tasks and assignment-aware review status', async () => {
@@ -3522,10 +3909,10 @@ describe('lane status through the tool', () => {
     expect(calls[0]).toMatchObject({
       change,
       worktree: laneWorkspace,
-      startingRevision: SHA,
       kind: 'section',
       sectionKey: '2. Second',
       headingOrdinal: 2,
+      assignedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma'), taskIdOf('Delta')],
     })
     // A current PASS that still omits the task assigned at dispatch cannot
     // complete the lane.
@@ -3715,14 +4102,24 @@ function releaseSharedStub(input: {
   readonly releases?: readonly unknown[]
   readonly labels?: readonly unknown[]
   readonly prepareResult?: CommandResult
+  readonly preparedStatus?: CommandResult
+  readonly preparedSetupVersion?: string
+  readonly validationResult?: CommandResult
 }): Stub {
   const base = 'b0'.repeat(20)
   const head = input.head ?? SHA
+  const committedHead = 'c3'.repeat(20)
   const baseVersion = input.baseVersion ?? '1.2.3'
   const headVersion = input.headVersion ?? '1.2.3'
   const archived = input.archived ?? []
   let prepared = false
   let dirty = false
+  let preparedVersion: string | undefined
+  let currentHead = head
+  let viewNumber = 45
+  let viewTitle = 'Release v1.2.4'
+  let viewBody = 'Release batch\n'
+  let viewBranch = 'automation/release/1.2.4'
   const changeName = (directory: string): string =>
     (directory.split('/').pop() ?? directory).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
   const fixesOf = (proposal: string): number[] => {
@@ -3765,25 +4162,49 @@ function releaseSharedStub(input: {
       if (args[0]?.replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) {
         prepared = true
         dirty = true
+        const versionIndex = args.indexOf('--version')
+        preparedVersion = versionIndex >= 0 ? args[versionIndex + 1] : undefined
         return input.prepareResult ?? ok()
       }
       return ok()
+    }
+    if (
+      command === 'pnpm' ||
+      command === 'pnpm.cmd' ||
+      (/cmd(?:\.exe)?$/iu.test(command) && args.join(' ').includes('validate'))
+    ) {
+      return input.validationResult ?? ok()
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       if (args.includes('merged')) return ok(JSON.stringify(input.merged ?? []))
       return ok(JSON.stringify(input.open ?? []))
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      viewNumber = 88
+      viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+      viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+      viewBranch = args[args.indexOf('--head') + 1] ?? viewBranch
       return ok('https://github.com/owner/repo/pull/88\n')
     }
-    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') return ok()
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') {
+      viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+      viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+      return ok()
+    }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      viewNumber = Number(args[2]) || viewNumber
       return ok(
         JSON.stringify({
-          number: 45,
-          title: 'Release v1.2.4',
-          body: 'Release batch\n',
+          number: viewNumber,
+          title: viewTitle,
+          body: viewBody,
           state: 'OPEN',
+          headRefName: viewBranch,
+          baseRefName: 'main',
+          author: { login: 'app/dsh-agent', id: 4242 },
+          headRepositoryOwner: { login: 'owner' },
+          headRefOid: currentHead,
+          url: `https://github.com/owner/repo/pull/${String(viewNumber)}`,
         }),
       )
     }
@@ -3820,9 +4241,9 @@ function releaseSharedStub(input: {
         return ok(`${input.headEqualsBase === true ? base : head}\n`)
       }
       if ((args[1] ?? '').startsWith('refs/tags/')) return ok(`${base}\n`)
-      if (args[1] === 'HEAD') return ok(`${head}\n`)
+      if (args[1] === 'HEAD') return ok(`${currentHead}\n`)
       if ((args[1] ?? '').endsWith('^{tree}')) return ok(`${'e7'.repeat(20)}\n`)
-      return ok(`${head}\n`)
+      return ok(`${currentHead}\n`)
     }
     if (command === 'git' && args[0] === 'merge-base') return ok()
     if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
@@ -3844,8 +4265,19 @@ function releaseSharedStub(input: {
       const revision = spec.slice(0, separator)
       const path = spec.slice(separator + 1)
       if (path === 'package.json' || path === 'packages/setup/package.json') {
-        return ok(JSON.stringify({ version: revision === base ? baseVersion : headVersion }))
+        const baselineRevision = revision === base || revision === 'v1.2.3'
+        const publishedHead = revision === head
+        const version = baselineRevision
+          ? baseVersion
+          : preparedVersion === undefined || publishedHead
+            ? headVersion
+            : path === 'packages/setup/package.json'
+              ? (input.preparedSetupVersion ?? preparedVersion)
+              : preparedVersion
+        return ok(JSON.stringify({ version }))
       }
+      if (path.endsWith('/design.md')) return ok('# Design\n')
+      if (path.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
       for (const entry of archived) {
         if (path === `${entry.directory}/proposal.md`) return ok(entry.proposal)
         for (const [name, body] of Object.entries(entry.specs ?? {})) {
@@ -3870,21 +4302,46 @@ function releaseSharedStub(input: {
     }
     if (command === 'git' && args[0] === 'diff') return ok('')
     if (command === 'git' && args[0] === 'status') {
+      if (prepared && input.preparedStatus !== undefined) return input.preparedStatus
       return ok(prepared && dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
     }
     if (command === 'git' && args[0] === 'add') return ok()
     if (command === 'git' && args[0] === 'commit') {
       dirty = false
       prepared = false
+      currentHead = committedHead
       return ok()
     }
     if (command === 'git' && args[0] === 'push') return ok()
+    if (command === 'git' && args[0] === 'ls-remote') {
+      return ok(`${currentHead}\trefs/heads/${viewBranch}\n`)
+    }
     if (command === 'git' && args[0] === 'grep') return failed()
     return ok()
   })
 }
 
 const RELEASE_DIRECT = { sha: 'd5'.repeat(20), subject: 'docs: describe the daily release' }
+
+const CONFIRMED_RELEASE_MERGE = {
+  number: 17,
+  headRefName: 'automation/impl/auth',
+  baseRefName: 'main',
+  mergeCommit: { oid: RELEASE_DIRECT.sha },
+  title: 'Implement auth',
+  body: '',
+  author: { login: 'app/dsh-agent', id: 4242 },
+  headRepositoryOwner: { login: 'owner' },
+}
+
+async function bindReleaseIdentity(root: string): Promise<void> {
+  await writeIdentity(root, {
+    appLogin: 'dsh-agent[bot]',
+    appAccountId: 4242,
+    ownerLogin: 'owner',
+    monitorLogin: 'dsh-agent[bot]',
+  })
+}
 
 describe('release planning', () => {
   it('uses the shared planner for planRelease and backlog_implementation release', async () => {
@@ -4064,8 +4521,12 @@ describe('release planning', () => {
 
   it('keeps the owner-controlled release pull request path while daily releases are disabled', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
-    const stub = releaseSharedStub({ commits: [RELEASE_DIRECT] })
+    const stub = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+    })
     const opened = await openReleasePullRequest({
       root,
       config: configAt(root),
@@ -4101,9 +4562,11 @@ describe('release planning', () => {
 
   it('refuses owner release preparation when scripts/release-prepare.ts fails', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
     const stub = releaseSharedStub({
       commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
       prepareResult: failed('release-prepare: invalid workspace state'),
     })
     const opened = await openReleasePullRequest({
@@ -4123,6 +4586,234 @@ describe('release planning', () => {
       /release preparation failed: release-prepare: invalid workspace state/u,
     )
     expect(stub.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('refuses the owner release path without a confirmed app-authored implementation merge', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const foreign = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [
+        {
+          ...CONFIRMED_RELEASE_MERGE,
+          author: { login: 'owner', id: 7 },
+        },
+      ],
+    })
+    const refused = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: foreign,
+      gh: foreign,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/no confirmed app-authored implementation merge/u)
+    expect(
+      foreign.calls.some(
+        (call) =>
+          (call.command === process.execPath &&
+            (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) ||
+          (call.command === 'git' && ['add', 'commit', 'push'].includes(call.args[0] ?? '')),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses to publish a prepared release whose setup version differs or validation fails', async () => {
+    const mismatchRoot = await tempRoot()
+    await bindReleaseIdentity(mismatchRoot)
+    await acquireRunLock(mismatchRoot, 'run-1')
+    const mismatch = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedSetupVersion: '1.2.3',
+    })
+    const wrongVersion = await openReleasePullRequest({
+      root: mismatchRoot,
+      config: configAt(mismatchRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: mismatch,
+      gh: mismatch,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(wrongVersion.ok).toBe(false)
+    expect(wrongVersion.reason).toMatch(/packages\/setup\/package\.json/u)
+    expect(
+      mismatch.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+
+    const invalidRoot = await tempRoot()
+    await bindReleaseIdentity(invalidRoot)
+    await acquireRunLock(invalidRoot, 'run-1')
+    const invalid = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      validationResult: failed('validation exploded'),
+    })
+    const refused = await openReleasePullRequest({
+      root: invalidRoot,
+      config: configAt(invalidRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: invalid,
+      gh: invalid,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/validation/u)
+    expect(invalid.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('stages only prepared release files and fails closed on an unreadable status', async () => {
+    const extraRoot = await tempRoot()
+    await bindReleaseIdentity(extraRoot)
+    await acquireRunLock(extraRoot, 'run-1')
+    const extra = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedStatus: ok(' M package.json\n M packages/setup/package.json\n?? unrelated.txt\n'),
+    })
+    const rejected = await openReleasePullRequest({
+      root: extraRoot,
+      config: configAt(extraRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: extra,
+      gh: extra,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(rejected.ok).toBe(false)
+    expect(rejected.reason).toMatch(/unrelated path unrelated\.txt/u)
+    expect(extra.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+
+    const brokenRoot = await tempRoot()
+    await bindReleaseIdentity(brokenRoot)
+    await acquireRunLock(brokenRoot, 'run-1')
+    const broken = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      preparedStatus: failed('status exploded'),
+    })
+    const failedStatus = await openReleasePullRequest({
+      root: brokenRoot,
+      config: configAt(brokenRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: broken,
+      gh: broken,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(failedStatus.ok).toBe(false)
+    expect(failedStatus.reason).toMatch(/status could not be read/u)
+    expect(broken.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('stops a removed requirement or missing declared delta before preparing any version', async () => {
+    const removalRoot = await tempRoot()
+    await bindReleaseIdentity(removalRoot)
+    await acquireRunLock(removalRoot, 'run-1')
+    const removal = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #9\n',
+          specs: {
+            'specs/core/spec.md':
+              '## ADDED Requirements\n\n### Requirement: New\n\nText.\n\n## REMOVED Requirements\n\n',
+            'specs/other/spec.md': '## REMOVED Requirements\n\n### Requirement: Old\n\nRemoved.\n',
+          },
+        },
+      ],
+    })
+    const stopped = await openReleasePullRequest({
+      root: removalRoot,
+      config: configAt(removalRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: removal,
+      gh: removal,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(stopped.ok).toBe(false)
+    expect(stopped.reason).toMatch(/stop/u)
+    expect(
+      removal.calls.some(
+        (call) =>
+          call.command === process.execPath &&
+          (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+      ),
+    ).toBe(false)
+    expect(removal.calls.some((call) => call.args[0] === 'add' || call.args[0] === 'commit')).toBe(
+      false,
+    )
+
+    const incompleteRoot = await tempRoot()
+    await bindReleaseIdentity(incompleteRoot)
+    await acquireRunLock(incompleteRoot, 'run-1')
+    const incomplete = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\n### New Capabilities\n\n- `core`: new capability\n',
+          specs: {},
+        },
+      ],
+    })
+    const missingDelta = await openReleasePullRequest({
+      root: incompleteRoot,
+      config: configAt(incompleteRoot),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: incomplete,
+      gh: incomplete,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(missingDelta.ok).toBe(false)
+    expect(missingDelta.reason).toMatch(/without a delta spec/u)
+    expect(
+      incomplete.calls.some(
+        (call) =>
+          call.command === process.execPath &&
+          (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+      ),
+    ).toBe(false)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {
@@ -4756,14 +5447,22 @@ describe('publication intent', () => {
 
   it('publishes the release branch and pull request once and journals both tuples', async () => {
     const root = await tempRoot()
+    await bindReleaseIdentity(root)
     await acquireRunLock(root, 'run-1')
     await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
     const base = 'b0'.repeat(20)
     const head = SHA
+    const committedHead = 'c3'.repeat(20)
+    let currentHead = head
     let pushes = 0
     let creates = 0
     let prepared = false
     let dirty = false
+    let preparedVersion: string | undefined
+    let viewTitle = 'Release v1.2.4'
+    let viewBody = 'The releases.\n'
+    let viewBranch = 'automation/release/1.2.4'
+    let viewNumber = 88
     const stub = new Stub((command, args) => {
       if (command === process.execPath) {
         if ((args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-window.ts')) {
@@ -4774,16 +5473,41 @@ describe('publication intent', () => {
             prepared = true
             dirty = true
           }
+          const versionIndex = args.indexOf('--version')
+          preparedVersion = versionIndex >= 0 ? args[versionIndex + 1] : preparedVersion
           return ok()
         }
         return ok()
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
         creates += 1
+        viewTitle = args[args.indexOf('--title') + 1] ?? viewTitle
+        viewBody = args[args.indexOf('--body') + 1] ?? viewBody
+        viewBranch = args[args.indexOf('--head') + 1] ?? viewBranch
+        viewNumber = 88
         return ok('https://github.com/owner/repo/pull/88\n')
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok('[]')
+        return ok(JSON.stringify(args.includes('merged') ? [CONFIRMED_RELEASE_MERGE] : []))
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            number: viewNumber,
+            title: viewTitle,
+            body: viewBody,
+            state: 'OPEN',
+            headRefName: viewBranch,
+            baseRefName: 'main',
+            author: { login: 'app/dsh-agent', id: 4242 },
+            headRepositoryOwner: { login: 'owner' },
+            headRefOid: currentHead,
+            url: `https://github.com/owner/repo/pull/${String(viewNumber)}`,
+          }),
+        )
+      }
+      if (command === 'gh' && args[0] === 'repo' && args[1] === 'view') {
+        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
       }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'list') {
         return ok(
@@ -4816,7 +5540,7 @@ describe('publication intent', () => {
       ) {
         return ok(`${base}\n`)
       }
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${head}\n`)
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${currentHead}\n`)
       if (command === 'git' && args[0] === 'merge-base') return ok()
       if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
       if (command === 'git' && args[0] === 'status') {
@@ -4825,22 +5549,36 @@ describe('publication intent', () => {
       if (command === 'git' && args[0] === 'add') return ok()
       if (command === 'git' && args[0] === 'commit') {
         dirty = false
+        currentHead = committedHead
         return ok()
       }
       if (command === 'git' && args[0] === 'push') {
         pushes += 1
         return ok()
       }
+      if (command === 'git' && args[0] === 'ls-remote') {
+        return ok(`${currentHead}\trefs/heads/${viewBranch}\n`)
+      }
       if (command === 'git' && args[0] === 'ls-tree') {
         return ok('')
       }
       if (command === 'git' && args[0] === 'show') {
         if (args[1]?.endsWith('package.json')) {
-          return ok(JSON.stringify({ version: '1.2.3' }))
+          return ok(
+            JSON.stringify({
+              version: args[1]?.startsWith(`${committedHead}:`)
+                ? (preparedVersion ?? '1.2.4')
+                : '1.2.3',
+            }),
+          )
         }
         return failed('missing')
       }
-      if (command === 'git' && args[0] === 'log') return ok('')
+      if (command === 'git' && args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok('')
+        const withBody = (args[1] ?? '').includes('%b')
+        return ok(`${RELEASE_DIRECT.sha}\u001f${withBody ? '' : 'chore: release batch'}\u001e\n`)
+      }
       if (command === 'git' && args[0] === 'diff') return ok('')
       if (command === 'git' && args[0] === 'grep') return failed()
       return ok()
@@ -4860,7 +5598,7 @@ describe('publication intent', () => {
       'branch/release/1.2.4',
       'pr/release/1.2.4',
     ])
-    expect(confirmed.every((entry) => entry.data?.['revision'] === SHA)).toBe(true)
+    expect(confirmed.every((entry) => entry.data?.['revision'] === committedHead)).toBe(true)
     // The confirmed release pull request is not created again.
     expect(await release()).toMatchObject({ ok: true, number: 88 })
     expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })
