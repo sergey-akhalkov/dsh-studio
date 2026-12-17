@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { derivePublicationWindow, isTerminalPublicationState, publicationRecurrenceOf, publicationWindowBounds, publicationWindowKey, } from './publication-window.js';
-import { fingerprintOf } from './publisher.js';
+import { fingerprintOf, publishableLabelConflict } from './publisher.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js';
 import { TOKENOMICS_JOB, TOKENOMICS_LABEL, TOKENOMICS_WINDOW_LABELS, } from './tokenomics-contract.js';
@@ -119,6 +119,11 @@ export function tokenomicsDraftLabelsConflict(config, rawLabels) {
         return conflict;
     if (rawLabels.some((label) => label.trim() === '' || label !== label.trim())) {
         return 'draft labels must be non-empty trimmed strings';
+    }
+    for (const label of rawLabels) {
+        const conflict = publishableLabelConflict(label, config.labels.approval);
+        if (conflict !== undefined)
+            return conflict;
     }
     if (!rawLabels.includes(TOKENOMICS_LABEL)) {
         const variant = rawLabels.some((label) => label.trim().toLowerCase() === TOKENOMICS_LABEL);
@@ -261,6 +266,10 @@ async function confirmedOf(context, intent) {
     return (context.confirmed ?? ((selection) => defaultConfirmed(context.checkoutPath, selection)))(intent);
 }
 async function claimWindow(request, context, recurrence, records) {
+    const sessionId = context.callerSessionId?.trim();
+    if (sessionId === undefined || sessionId === '') {
+        return failure('caller-session', 'Run this action from a Host session with a trusted caller session identity');
+    }
     const runId = request.runId.trim();
     if (runId === '')
         return failure('run-id', 'Pass the claiming run id as a non-empty string');
@@ -299,7 +308,7 @@ async function claimWindow(request, context, recurrence, records) {
         }
         const live = (existing.leaseExpiresAt ?? 0) > context.now;
         if (live) {
-            if (owner.runId !== runId) {
+            if (owner.runId !== runId || owner.sessionId !== sessionId) {
                 return failure('window-claimed', `The window ${publicationWindowKey(instant)} is claimed by another run; wait for its lease to expire`);
             }
             if (request.attempt !== undefined && request.attempt !== owner.attempt) {
@@ -341,9 +350,7 @@ async function claimWindow(request, context, recurrence, records) {
                 attempt: request.attempt !== undefined && request.attempt !== owner.attempt
                     ? request.attempt
                     : randomUUID(),
-                ...((context.callerSessionId ?? existing.owner?.sessionId) === undefined
-                    ? {}
-                    : { sessionId: context.callerSessionId ?? existing.owner?.sessionId }),
+                sessionId,
             },
             ...(researchSessions.length === 0 ? {} : { researchSessions }),
             schedule: existing.schedule ?? recurrence,
@@ -369,11 +376,9 @@ async function claimWindow(request, context, recurrence, records) {
         owner: {
             runId,
             attempt: request.attempt?.trim() || randomUUID(),
-            ...(context.callerSessionId === undefined ? {} : { sessionId: context.callerSessionId }),
+            sessionId,
         },
-        ...(context.callerSessionId === undefined
-            ? {}
-            : { researchSessions: [context.callerSessionId] }),
+        researchSessions: [sessionId],
         schedule: recurrence,
         leaseExpiresAt: context.now + ttl,
         updatedAt: nowIso,
@@ -389,6 +394,10 @@ async function claimWindow(request, context, recurrence, records) {
     };
 }
 async function freezeWindow(request, context, records) {
+    const sessionId = context.callerSessionId?.trim();
+    if (sessionId === undefined || sessionId === '') {
+        return failure('caller-session', 'Run this action from a Host session with a trusted caller session identity');
+    }
     const intent = request.intent;
     if (!isValidIntent(intent)) {
         return failure('intent', 'Pass the complete frozen publication intent: canonical title, fingerprint, occurrence, run id, window bounds and label, mode, type, publication intent, body, publishable labels, and matching body/metadata digests');
@@ -405,7 +414,9 @@ async function freezeWindow(request, context, records) {
     if (isTerminalPublicationState(record.state)) {
         return failure('terminal', `The window ${publicationWindowKey(instant)} is already ${record.state}; it cannot be frozen`);
     }
-    if (record.owner?.runId !== request.runId || record.owner?.attempt !== request.attempt) {
+    if (record.owner?.runId !== request.runId ||
+        record.owner?.attempt !== request.attempt ||
+        record.owner?.sessionId !== sessionId) {
         return failure('owner', 'Only the current claim holder attempt may freeze this window; reclaim it after the lease expires');
     }
     if ((record.leaseExpiresAt ?? 0) <= context.now) {
@@ -437,8 +448,15 @@ async function freezeWindow(request, context, records) {
     };
 }
 async function completeWindow(request, context, records) {
+    const sessionId = context.callerSessionId?.trim();
+    if (sessionId === undefined || sessionId === '') {
+        return failure('caller-session', 'Run this action from a Host session with a trusted caller session identity');
+    }
     if (!['published', 'quiet', 'withheld'].includes(request.outcome)) {
         return failure('outcome', 'Pass "published", "quiet", or "withheld" as the completion outcome');
+    }
+    if (request.outcome === 'withheld') {
+        return failure('transition', 'withheld is recorded only by the trusted pre-send refusal path; complete accepts "published" or "quiet"');
     }
     let record;
     if (request.instant !== undefined) {
@@ -453,7 +471,9 @@ async function completeWindow(request, context, records) {
     }
     if (record === undefined)
         return failure('no-window', 'There is no matching tokenomics window to complete; claim it first');
-    if (record.owner?.runId !== request.runId || record.owner?.attempt !== request.attempt) {
+    if (record.owner?.runId !== request.runId ||
+        record.owner?.attempt !== request.attempt ||
+        record.owner?.sessionId !== sessionId) {
         return failure('owner', 'Only the current claim holder attempt may complete this window');
     }
     if ((record.leaseExpiresAt ?? 0) <= context.now) {
@@ -496,12 +516,6 @@ async function completeWindow(request, context, records) {
         outcome: request.outcome,
         updatedAt: nowIso,
         ...(request.report === undefined ? {} : { report: request.report }),
-        ...(request.outcome === 'withheld'
-            ? {
-                rejection: (request.reason ?? 'definitive pre-send disclosure refusal').slice(0, 300),
-                rejectionDiagnostics: request.reason === undefined ? [] : [request.reason.slice(0, 300)],
-            }
-            : {}),
     };
     await writeJsonFile(tokenomicsWindowFile(context.checkoutPath, record.instant), terminal);
     return {

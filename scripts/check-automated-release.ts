@@ -1,6 +1,10 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { parseReleaseCommitMessage, validateAutomatedReleaseCommit } from './lib/release-commit.ts'
+import {
+  isAutomatedSender,
+  parseReleaseCommitMessage,
+  validateAutomatedReleaseCommit,
+} from './lib/release-commit.ts'
 
 /**
  * CI gate classification of the pushed commit.
@@ -26,6 +30,9 @@ export type Command = (command: string, args: readonly string[]) => CommandResul
 export interface CheckOptions {
   readonly root?: string
   readonly command?: Command
+  readonly repository?: string
+  /** Whether the workflow actor is an automation identity rather than the owner. */
+  readonly automatedSender?: boolean
 }
 
 export interface CheckOutput {
@@ -72,6 +79,8 @@ function parseVersion(text: string): string | undefined {
 /** Classify the checked-out commit and produce the workflow gate outputs. */
 export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
   const command = options.command ?? defaultCommand
+  const repository = options.repository ?? process.env['GITHUB_REPOSITORY']?.trim() ?? ''
+  const automatedSender = options.automatedSender ?? isAutomatedSender(process.env['GITHUB_ACTOR'])
   const fail = (message: string): CheckOutput => ({ code: 1, outputs: {}, errors: [message] })
   try {
     const head = command('git', ['rev-parse', 'HEAD'])
@@ -118,7 +127,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       const parsed = parseVersion(previousManifest.stdout)
       previousVersion = parsed ?? ''
     }
-    const classified = parseReleaseCommitMessage(message.stdout)
+    const classified = parseReleaseCommitMessage(message.stdout, { automatedSender })
     if (classified.kind === 'malformed') {
       return fail(`the pushed automated release commit is malformed: ${classified.reason}`)
     }
@@ -140,6 +149,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         soleParent,
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
+        ...(repository === '' ? {} : { repository }),
       })
       if (problems.length > 0) {
         return fail(`the automated release commit is invalid: ${problems.join('; ')}`)

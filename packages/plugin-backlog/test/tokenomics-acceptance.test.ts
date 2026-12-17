@@ -213,7 +213,10 @@ function acceptanceConfig() {
   return { ...parsed, checkoutPath: automation }
 }
 
+let latestContextNow = T + 17 * MINUTE
+
 function context(overrides: Partial<TokenomicsWindowContext> = {}): TokenomicsWindowContext {
+  latestContextNow = overrides.now ?? T + 17 * MINUTE
   return {
     checkoutPath: automation,
     config: { ...TOKENOMICS_CONFIG, checkoutPath: automation },
@@ -221,6 +224,7 @@ function context(overrides: Partial<TokenomicsWindowContext> = {}): TokenomicsWi
     boundRoot: project,
     now: T + 17 * MINUTE,
     runStart: T + 17 * MINUTE,
+    callerSessionId: 'acceptance-session',
     ...overrides,
   }
 }
@@ -811,6 +815,7 @@ function publishToolFor(root: string, rig: ReturnType<typeof acceptanceGithub>, 
       return 'ghs_app'
     },
     readConfig: () => ({ ...TOKENOMICS_CONFIG, checkoutPath: root }) as PublishInput['config'],
+    now: () => latestContextNow,
     guard: (input) => tokenomicsPublishGuard(input),
     authorizeOperation: (input) => tokenomicsOperationGuard(input),
     onRejected: async (rejected) => {
@@ -829,7 +834,10 @@ function publishToolFor(root: string, rig: ReturnType<typeof acceptanceGithub>, 
 }
 
 function execFor(runId: string): ToolRunContext {
-  return { signal: new AbortController().signal, agent: { id: runId } } as unknown as ToolRunContext
+  return {
+    signal: new AbortController().signal,
+    agent: { id: runId },
+  } as unknown as ToolRunContext
 }
 
 describe('tokenomics isolated acceptance: schedule, windows, publication, and follow-up', () => {
@@ -902,12 +910,12 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     // Concurrent delivery of the same occurrence: only one claim holder.
     const first = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-a', attempt: 'attempt-a', leaseTtlMs: 4 * HOUR },
-      context({ now: T + 5 * MINUTE }),
+      context({ now: T + 5 * MINUTE, callerSessionId: 'run-a' }),
     )
     expect(first.ok).toBe(true)
     const competitor = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-b', attempt: 'attempt-b' },
-      context({ now: T + 6 * MINUTE }),
+      context({ now: T + 6 * MINUTE, callerSessionId: 'run-b' }),
     )
     expect(competitor).toMatchObject({ ok: false, reason: 'window-claimed' })
     // Quiet window and replay.
@@ -919,12 +927,12 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
         outcome: 'quiet',
         report: 'quiet-private-report',
       },
-      context({ now: T + 7 * MINUTE }),
+      context({ now: T + 7 * MINUTE, callerSessionId: 'run-a' }),
     )
     expect(quiet.ok).toBe(true)
     const quietReplay = await executeTokenomicsWindow(
       { action: 'claim', runId: 'fresh' },
-      context({ now: T + 15 * MINUTE }),
+      context({ now: T + 15 * MINUTE, callerSessionId: 'fresh' }),
     )
     expect(quietReplay).toMatchObject({ ok: true, replayed: true, record: { state: 'quiet' } })
 
@@ -1061,7 +1069,11 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     const day2 = T + DAY
     const claim2 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-create', attempt: 'attempt-create', leaseTtlMs: 4 * HOUR },
-      context({ now: day2 + 17 * MINUTE, runStart: day2 + 17 * MINUTE }),
+      context({
+        now: day2 + 17 * MINUTE,
+        runStart: day2 + 17 * MINUTE,
+        callerSessionId: 'run-create',
+      }),
     )
     expect(claim2.ok).toBe(true)
     if (!claim2.ok) return
@@ -1078,7 +1090,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     const frozenCreate = await executeTokenomicsWindow(
       { action: 'freeze', runId: 'run-create', attempt: 'attempt-create', intent: intentCreate },
-      context({ now: day2 + 18 * MINUTE }),
+      context({ now: day2 + 18 * MINUTE, callerSessionId: 'run-create' }),
     )
     expect(frozenCreate.ok).toBe(true)
     expect(
@@ -1091,6 +1103,8 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
         labels: ['tokenomics'],
         occurrence: intentCreate.occurrence,
         runId: 'run-create',
+        callerSessionId: 'run-create',
+        now: day2 + 18 * MINUTE,
       }),
     ).toMatchObject({ ok: true })
     const created = await tool.execute(
@@ -1106,7 +1120,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     expect(created).toMatchObject({ action: 'created', issue: 100 })
     const published2 = await executeTokenomicsWindow(
       { action: 'complete', runId: 'run-create', attempt: 'attempt-create', outcome: 'published' },
-      context({ now: day2 + 20 * MINUTE }),
+      context({ now: day2 + 20 * MINUTE, callerSessionId: 'run-create' }),
     )
     expect(published2.ok).toBe(true)
     expect(tokens).toHaveLength(1)
@@ -1115,7 +1129,11 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     const day3 = T + 2 * DAY
     const claim3 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-comment', attempt: 'attempt-comment', leaseTtlMs: 4 * HOUR },
-      context({ now: day3 + 17 * MINUTE, runStart: day3 + 17 * MINUTE }),
+      context({
+        now: day3 + 17 * MINUTE,
+        runStart: day3 + 17 * MINUTE,
+        callerSessionId: 'run-comment',
+      }),
     )
     expect(claim3.ok).toBe(true)
     if (!claim3.ok) return
@@ -1155,7 +1173,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     await executeTokenomicsWindow(
       { action: 'freeze', runId: 'run-comment', attempt: 'attempt-comment', intent: intentComment },
-      context({ now: day3 + 18 * MINUTE }),
+      context({ now: day3 + 18 * MINUTE, callerSessionId: 'run-comment' }),
     )
     const commented = await tool.execute(
       {
@@ -1178,7 +1196,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
             attempt: 'attempt-comment',
             outcome: 'published',
           },
-          context({ now: day3 + 20 * MINUTE }),
+          context({ now: day3 + 20 * MINUTE, callerSessionId: 'run-comment' }),
         )
       ).ok,
     ).toBe(true)
@@ -1200,7 +1218,11 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     const day4 = T + 3 * DAY
     const claim4 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-lost', attempt: 'attempt-lost', leaseTtlMs: 4 * HOUR },
-      context({ now: day4 + 17 * MINUTE, runStart: day4 + 17 * MINUTE }),
+      context({
+        now: day4 + 17 * MINUTE,
+        runStart: day4 + 17 * MINUTE,
+        callerSessionId: 'run-lost',
+      }),
     )
     expect(claim4.ok).toBe(true)
     if (!claim4.ok) return
@@ -1209,7 +1231,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       component: 'Observability',
       mechanism: 'avoid repeated recomputation',
     })
-    const secondBody = '## 1. Expected daily impact\n\nSynthetic resource finding.'
+    const secondBody = optimizationDraft.body
     const intentLost = buildFrozenIntent({
       window: { instant: claim4.record!.instant, from: day4 - DAY, to: day4, label: 'current' },
       mode: 'resource',
@@ -1223,7 +1245,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     await executeTokenomicsWindow(
       { action: 'freeze', runId: 'run-lost', attempt: 'attempt-lost', intent: intentLost },
-      context({ now: day4 + 18 * MINUTE }),
+      context({ now: day4 + 18 * MINUTE, callerSessionId: 'run-lost' }),
     )
     rig.loseNextCreate()
     await expect(
@@ -1259,7 +1281,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       (
         await executeTokenomicsWindow(
           { action: 'complete', runId: 'run-lost', attempt: 'attempt-lost', outcome: 'published' },
-          context({ now: day4 + 20 * MINUTE }),
+          context({ now: day4 + 20 * MINUTE, callerSessionId: 'run-lost' }),
         )
       ).ok,
     ).toBe(true)
@@ -1268,7 +1290,11 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     const day5 = T + 4 * DAY
     const claim5 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-readback', attempt: 'attempt-readback', leaseTtlMs: 4 * HOUR },
-      context({ now: day5 + 17 * MINUTE, runStart: day5 + 17 * MINUTE }),
+      context({
+        now: day5 + 17 * MINUTE,
+        runStart: day5 + 17 * MINUTE,
+        callerSessionId: 'run-readback',
+      }),
     )
     expect(claim5.ok).toBe(true)
     if (!claim5.ok) return
@@ -1290,7 +1316,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
         attempt: 'attempt-readback',
         intent: intentReadback,
       },
-      context({ now: day5 + 18 * MINUTE }),
+      context({ now: day5 + 18 * MINUTE, callerSessionId: 'run-readback' }),
     )
     rig.failNextReadbackAfterComment()
     await expect(
@@ -1329,7 +1355,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
             attempt: 'attempt-readback',
             outcome: 'published',
           },
-          context({ now: day5 + 22 * MINUTE }),
+          context({ now: day5 + 22 * MINUTE, callerSessionId: 'run-readback' }),
         )
       ).ok,
     ).toBe(true)
@@ -1338,7 +1364,11 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     const day6 = T + 5 * DAY
     const claim6 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-reject', attempt: 'attempt-reject', leaseTtlMs: 4 * HOUR },
-      context({ now: day6 + 17 * MINUTE, runStart: day6 + 17 * MINUTE }),
+      context({
+        now: day6 + 17 * MINUTE,
+        runStart: day6 + 17 * MINUTE,
+        callerSessionId: 'run-reject',
+      }),
     )
     expect(claim6.ok).toBe(true)
     if (!claim6.ok) return
@@ -1360,7 +1390,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     await executeTokenomicsWindow(
       { action: 'freeze', runId: 'run-reject', attempt: 'attempt-reject', intent: intentReject },
-      context({ now: day6 + 18 * MINUTE }),
+      context({ now: day6 + 18 * MINUTE, callerSessionId: 'run-reject' }),
     )
     const callsBeforeReject = rig.calls.length
     const tokensBeforeReject = tokens.length
@@ -1388,13 +1418,21 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     const freshReplay = await executeTokenomicsWindow(
       { action: 'claim', runId: 'fresh-replay' },
-      context({ now: day6 + 30 * MINUTE, runStart: day6 + 30 * MINUTE }),
+      context({
+        now: day6 + 30 * MINUTE,
+        runStart: day6 + 30 * MINUTE,
+        callerSessionId: 'fresh-replay',
+      }),
     )
     expect(freshReplay).toMatchObject({ ok: true, replayed: true, record: { state: 'withheld' } })
     const day7 = T + 6 * DAY
     const claim7 = await executeTokenomicsWindow(
       { action: 'claim', runId: 'run-measure', attempt: 'attempt-measure', leaseTtlMs: 4 * HOUR },
-      context({ now: day7 + 17 * MINUTE, runStart: day7 + 17 * MINUTE }),
+      context({
+        now: day7 + 17 * MINUTE,
+        runStart: day7 + 17 * MINUTE,
+        callerSessionId: 'run-measure',
+      }),
     )
     expect(claim7.ok).toBe(true)
     if (!claim7.ok) return
@@ -1412,7 +1450,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     })
     await executeTokenomicsWindow(
       { action: 'freeze', runId: 'run-measure', attempt: 'attempt-measure', intent: intentMeasure },
-      context({ now: day7 + 18 * MINUTE }),
+      context({ now: day7 + 18 * MINUTE, callerSessionId: 'run-measure' }),
     )
     const measurePublished = await tool.execute(
       {
@@ -1439,7 +1477,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
             attempt: 'attempt-measure',
             outcome: 'published',
           },
-          context({ now: day7 + 20 * MINUTE }),
+          context({ now: day7 + 20 * MINUTE, callerSessionId: 'run-measure' }),
         )
       ).ok,
     ).toBe(true)
@@ -1451,6 +1489,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       targetCost: 80,
       unit: 'tokens',
       mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
     }
     const improved = verifyTokenomicsFollowUp(followTarget, {
       comparable: true,
@@ -1458,6 +1497,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
       samples: 3,
       unit: 'tokens',
       mode: 'resource',
+      guardrails: preservedGuardrails(),
     })
     expect(improved).toMatchObject({
       status: 'improved',
@@ -1472,6 +1512,7 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
         samples: 3,
         unit: 'tokens',
         mode: 'resource',
+        guardrails: preservedGuardrails(),
       }),
     ).toMatchObject({ status: 'missed-target', stopRecurrence: false })
     expect(

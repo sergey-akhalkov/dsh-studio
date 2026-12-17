@@ -42,6 +42,7 @@ async function tempRoot(): Promise<string> {
 interface FakeAuthor {
   login: string
   is_bot?: boolean
+  id?: number
 }
 
 interface FakeIssue {
@@ -97,6 +98,9 @@ class FakeGithub {
   hideCommentArray = false
   /** Delay every labelled list, widening the window a concurrent read could use. */
   listDelayMs = 0
+  /** Author reported for newly created comments (for spoofed read-back tests). */
+  spoofCommentAuthor?: FakeAuthor
+  spoofViewerDidAuthor?: boolean
   private next = 1
   readonly runner: CommandRunner = {
     run: (command, args, options) => {
@@ -201,7 +205,11 @@ class FakeGithub {
       const body = args[args.indexOf('--body') + 1] ?? ''
       const issue = this.issues.find((entry) => entry.number === number)
       if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
-      issue.comments.push({ author: APP_COMMENT_AUTHOR, body })
+      issue.comments.push({
+        author: this.spoofCommentAuthor ?? APP_COMMENT_AUTHOR,
+        body,
+        ...(this.spoofViewerDidAuthor === true ? { viewerDidAuthor: true } : {}),
+      })
       if (this.failAfterComment) {
         this.failAfterComment = false
         this.failViews += 1
@@ -1483,6 +1491,49 @@ describe('issue publisher', () => {
     second.viewerDidAuthor = false
     expect(await publishDraft(call('window-3'))).toMatchObject({ action: 'commented', issue: 1 })
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(before + 1)
+  })
+
+  it('never confirms a foreign or mismatched-id comment even when viewerDidAuthor is true', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const call = (occurrence: string) => input(root, github, config, { occurrence })
+    await publishDraft(call('window-1'))
+    // Read-back reports the freshly posted comment as another app with viewerDidAuthor=true.
+    github.spoofCommentAuthor = { login: 'app/another-app' }
+    github.spoofViewerDidAuthor = true
+    await expect(publishDraft(call('window-2'))).rejects.toThrow(/could not be read back/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      pendingEvents: [{ occurrence: 'window-2' }],
+    })
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('issue missing')
+    const spoofed = issue.comments.at(-1)
+    if (spoofed === undefined) throw new Error('spoofed comment missing')
+    expect(spoofed.author?.login).toBe('app/another-app')
+    // Reconcile must not accept that comment as the app's own publication: it sends a real one.
+    github.spoofCommentAuthor = undefined
+    github.spoofViewerDidAuthor = false
+    const reconciled = await publishDraft(call('window-2'))
+    expect(reconciled).toMatchObject({ action: 'commented', issue: 1 })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(2)
+    // An explicit app-id mismatch excludes confirmation even for the expected login spelling.
+    github.spoofCommentAuthor = { login: 'dsh-agent', id: 99 }
+    github.spoofViewerDidAuthor = true
+    await expect(
+      publishDraft(
+        input(root, github, config, {
+          occurrence: 'window-3',
+          identity: { ...IDENTITY, appAccountId: 42 },
+        }),
+      ),
+    ).rejects.toThrow(/could not be read back/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(3)
   })
 
   it('keeps a lost-reply comment pending when the author is incomplete and sends no duplicate', async () => {

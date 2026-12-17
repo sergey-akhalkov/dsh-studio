@@ -57,6 +57,8 @@ export interface AssessmentSplitOutcome {
 
 export interface AssessmentMetricInput {
   readonly assessmentId: string
+  readonly executionId?: string
+  readonly workspace?: string
   readonly triggers: readonly AssessmentTriggerSample[]
   readonly validatedAt: number
   readonly route: string
@@ -310,6 +312,13 @@ export function measureDrift(samples: readonly DriftSample[]): DriftMeasurement 
 
 /** Accumulates delivery measurements without double-charging repeated ids. */
 export class ExecutionMetrics {
+  private readonly usageByExecution = new Map<
+    string,
+    {
+      readonly timer: ReturnType<typeof emptyBucket>
+      readonly events: ReturnType<typeof emptyBucket>
+    }
+  >()
   private readonly durationSamples = new Map<MetricPhase, Map<string, number>>()
   private readonly seenAssessments = new Set<string>()
   private readonly seenTriggerIds = new Set<string>()
@@ -454,6 +463,14 @@ export class ExecutionMetrics {
     }
     addCost(bucket)
     addCost(causeBucket)
+    if (input.executionId !== undefined && input.executionId !== '') {
+      const perExecution = this.usageByExecution.get(input.executionId) ?? {
+        timer: emptyBucket(),
+        events: emptyBucket(),
+      }
+      addCost(perExecution[bucketName])
+      this.usageByExecution.set(input.executionId, perExecution)
+    }
     addRoute(this.routes, input.route)
     this.attempts += attempts
     this.retries += retryCount
@@ -492,6 +509,44 @@ export class ExecutionMetrics {
     const measured = { ...measureDrift(samples), runId }
     this.seenDriftRuns.set(runId, measured)
     return measured
+  }
+
+  usageFor(executionId: string):
+    | {
+        readonly timer: {
+          readonly runs: number
+          readonly inputTokens: number
+          readonly outputTokens: number
+          readonly unknown: boolean
+        }
+        readonly events: {
+          readonly runs: number
+          readonly inputTokens: number
+          readonly outputTokens: number
+          readonly unknown: boolean
+        }
+        readonly unknown: boolean
+      }
+    | undefined {
+    const perExecution = this.usageByExecution.get(executionId)
+    if (perExecution === undefined) return undefined
+    return {
+      timer: {
+        runs: perExecution.timer.assessments,
+        inputTokens: perExecution.timer.inputTokens,
+        outputTokens: perExecution.timer.outputTokens,
+        unknown: perExecution.timer.unknownUsageAssessments > 0,
+      },
+      events: {
+        runs: perExecution.events.assessments,
+        inputTokens: perExecution.events.inputTokens,
+        outputTokens: perExecution.events.outputTokens,
+        unknown: perExecution.events.unknownUsageAssessments > 0,
+      },
+      unknown:
+        perExecution.timer.unknownUsageAssessments > 0 ||
+        perExecution.events.unknownUsageAssessments > 0,
+    }
   }
 
   recordOverhead(kind: string, amount: number): void {

@@ -22,6 +22,8 @@ export type ScopeRegistryState = ExecutionRegistryState & {
 export type ChildDelegationPolicy = 'allowed' | 'forbidden';
 export type ScopeAuthorizationRecord = AuthorizationRecord & {
     readonly childDelegation?: ChildDelegationPolicy;
+    /** Standalone task unit ids mixed into an authorization that also has change units. */
+    readonly taskUnits?: readonly string[];
 };
 /**
  * Resolve continuousExecution settings. The base contract treats an explicit

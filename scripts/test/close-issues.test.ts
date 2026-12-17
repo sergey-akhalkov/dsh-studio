@@ -236,6 +236,15 @@ describe('close-issues apply', () => {
     const calls: string[][] = []
     const command: Command = (name, args) => {
       calls.push([name, ...args])
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
       const issue = args[1] === 'view' ? issues[Number(args[2])] : undefined
       if (issue !== undefined) return ok(JSON.stringify(issue))
       const target = issues[Number(args[2])]
@@ -301,6 +310,15 @@ describe('close-issues apply', () => {
       const calls: string[][] = []
       const command: Command = (name, args) => {
         calls.push([name, ...args])
+        if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+          return ok(
+            JSON.stringify({
+              tagName: args[2],
+              isDraft: false,
+              url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+            }),
+          )
+        }
         if (args[1] === 'view') return ok(JSON.stringify(issue))
         if (args[1] === 'comment') {
           issue.comments.push({ body: String(args[4]) })
@@ -357,10 +375,73 @@ describe('close-issues apply', () => {
     const calls: string[][] = []
     const command: Command = (name, args) => {
       calls.push([name, ...args])
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
       if (args[1] === 'view') return ok(snapshot)
       return ok('')
     }
     expect(() => applyPlan(plan, 'v1.0.0', command, () => undefined)).toThrow(/issue 7/u)
     expect(calls.filter((call) => call[2] === 'comment' || call[2] === 'close')).toEqual([])
   })
+
+  it.each([
+    ['missing', () => ({ status: 1, stdout: '', stderr: 'release not found' })],
+    [
+      'draft',
+      () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v2.0.0',
+            isDraft: true,
+            url: 'https://github.com/o/r/releases/tag/v2.0.0',
+          }),
+        ),
+    ],
+    ['unreadable', () => ok('not-json')],
+    ['another tag', () => ok(JSON.stringify({ tagName: 'v1.0.0', isDraft: false }))],
+    ['missing draft flag', () => ok(JSON.stringify({ tagName: 'v2.0.0' }))],
+  ])(
+    'refuses to apply closeout when the GitHub Release is %s, before any issue mutation',
+    async (_label, releaseView) => {
+      const root = await gitRepo()
+      await commitArchive(root, '2026-11-01-old', '# Proposal\n')
+      git(root, ['tag', 'v1.0.0'])
+      await commitArchive(root, '2026-11-20-mid', '# Proposal\n\nFixes #7\n')
+      git(root, ['tag', 'v2.0.0'])
+      const calls: string[][] = []
+      const command: Command = (name, args) => {
+        calls.push([name, ...args])
+        if (name === 'gh' && args[0] === '--version') return ok('gh version 2.0.0')
+        if (name === 'gh' && args[0] === 'release' && args[1] === 'view') return releaseView()
+        if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+          return ok(
+            JSON.stringify({
+              state: 'OPEN',
+              labels: [],
+              comments: [],
+              url: 'https://github.com/o/r/issues/7',
+            }),
+          )
+        }
+        return ok('')
+      }
+      const lines: string[] = []
+      const code = main(['--apply', '--version', 'v2.0.0', '--from', 'v1.0.0'], {
+        root,
+        command,
+        out: (line) => lines.push(line),
+      })
+      expect(code).toBe(1)
+      expect(calls.some((call) => call[1] === 'issue' && call[2] === 'comment')).toBe(false)
+      expect(calls.some((call) => call[1] === 'issue' && call[2] === 'close')).toBe(false)
+      expect(calls.some((call) => call[1] === 'release' && call[2] === 'view')).toBe(true)
+    },
+  )
 })

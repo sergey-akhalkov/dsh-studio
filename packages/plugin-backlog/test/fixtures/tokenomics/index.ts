@@ -217,6 +217,7 @@ export function tokenomicsGap(overrides: Partial<NonNullable<TokenomicsCandidate
     missingMeasurement: 'originating task ownership for unlinked child sessions',
     blockedDecision: 'decide whether unlinked child consumption is recoverable',
     observedExposure: 5000,
+    currentExposure: 5000,
     unit: 'tokens',
     coverage: 0.2,
     checkedSources: ['sessions', 'parent links', 'workflow evidence'],
@@ -239,7 +240,47 @@ export function frozenTokenomicsIntent(
       .replaceAll('-', '')
       .replaceAll(':', '')
       .replace(/\.\d{3}Z$/u, 'Z')
-  const body = overrides.body ?? '## 1. Expected daily impact\n\nSynthetic resource finding.'
+  const body =
+    overrides.body ??
+    [
+      '## 1. Expected daily impact',
+      '',
+      '| Impact | Value |',
+      '| --- | --- |',
+      '| Measurement mode | resource |',
+      '| Unit | tokens/day |',
+      '| Supported saving / observed exposure | 1200 tokens/day |',
+      '',
+      '## 2. Selection rationale and anonymized comparison',
+      '',
+      'Synthetic rationale.',
+      '',
+      '## 3. Measurement evidence',
+      '',
+      '- Window: current',
+      '- Calculation method: observed resource minus baseline',
+      '- Public-safe values: 1200 tokens/day',
+      '',
+      '## 4. Root cause and reproduction',
+      '',
+      'Synthetic cause.',
+      '',
+      '## 5. Proposed optimization direction',
+      '',
+      'Synthetic direction.',
+      '',
+      '## 6. Checkable acceptance criteria and independent verification',
+      '',
+      '- resource cost falls',
+      '',
+      '## 7. Quality, speed, verification, autonomy, and privacy guardrails',
+      '',
+      '- guardrails preserved',
+      '',
+      '## 8. Related issues, pull requests, and active OpenSpec changes',
+      '',
+      '- None recorded',
+    ].join('\n')
   const labels = overrides.labels ?? ['tokenomics']
   const bodyDigest = createHash('sha256').update(body).digest('hex')
   const metadataDigest = createHash('sha256')

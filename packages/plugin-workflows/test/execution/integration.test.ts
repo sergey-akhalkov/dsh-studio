@@ -228,7 +228,14 @@ function handoffReport(input: {
     implementationRevision: input.implHead,
     completedTaskIds: [...input.completedTaskIds],
     changedPaths: [...input.changedPaths],
-    checks: [{ command: 'node --check src/base.ts', passed: true, result: 'ok' }],
+    checks: [
+      {
+        command: 'node --check src/base.ts',
+        passed: true,
+        result: 'ok',
+        revision: input.implHead,
+      },
+    ],
     relinquished: true,
   }
 }

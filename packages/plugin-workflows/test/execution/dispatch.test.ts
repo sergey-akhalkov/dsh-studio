@@ -565,7 +565,11 @@ describe('repository and runtime capacity accounting', () => {
       expect(verifyCapacityWait(wait, state, env)).toEqual({ ok: true })
     }
     expect(state.waits[capacityWaitKey('ex-1', 'w7')]?.occupyingReservationIds).toEqual(
-      h.submitted.map((entry) => entry.attempt.assignmentId).sort(),
+      [
+        ...h.submitted.map((entry) => entry.attempt.assignmentId),
+        'reserve:assessment:root-1',
+        'reserve:review:root-1',
+      ].sort(),
     )
   })
 
@@ -1780,6 +1784,8 @@ describe('assignment bindings and runtime identity evidence', () => {
         cwd: entry.worktree,
         accepted: true,
         assignmentId: submission.attempt.assignmentId,
+        deliveryId: 'message-continued',
+        messageId: 'message-continued',
       },
     ])
     expect(claimed?.observations[0]?.action).toBe('confirmed')
@@ -2053,6 +2059,8 @@ describe('assignment bindings and runtime identity evidence', () => {
       tag: 'checkpoint-lane: checkpoint-1-aaaaaaaa/lane-p',
       generation: 1,
       startedAt: BASE,
+      messageId: 'msg-p',
+      deliveryId: 'msg-p',
     }
     const attempts = { [attempt.assignmentId]: attempt }
     const observation = {
@@ -2061,7 +2069,37 @@ describe('assignment bindings and runtime identity evidence', () => {
       parentSessionId: ROOT,
       cwd: '/work/wt-p',
       accepted: true,
+      assignmentId: 'assignment-pure',
+      deliveryId: 'msg-p',
+      messageId: 'msg-p',
     }
+    expect(
+      applyRuntimeObservation(
+        attempts,
+        {
+          childId: 'child-p',
+          runId: 'run-p',
+          parentSessionId: ROOT,
+          cwd: '/work/wt-p',
+          accepted: true,
+        },
+        { now: BASE },
+      ).outcome,
+    ).toMatchObject({ action: 'rejected', reason: 'missing_assignment_receipt' })
+    expect(
+      applyRuntimeObservation(
+        attempts,
+        {
+          childId: 'child-p',
+          runId: 'run-p',
+          parentSessionId: ROOT,
+          cwd: '/work/wt-p',
+          accepted: true,
+          assignmentId: 'assignment-pure',
+        },
+        { now: BASE },
+      ).outcome,
+    ).toMatchObject({ action: 'rejected', reason: 'missing_delivery_receipt' })
     expect(
       applyRuntimeObservation(attempts, { ...observation, runId: 'run-other' }, { now: BASE })
         .outcome,
@@ -2105,6 +2143,67 @@ describe('assignment bindings and runtime identity evidence', () => {
       endedAt: BASE + 50,
       failure: 'completed',
     })
+    expect(
+      applyRuntimeObservation(
+        { [attempt.assignmentId]: confirmedRecord },
+        { childId: 'child-p', runId: 'run-p', exited: true, stopReason: 'completed' },
+        { now: BASE + 55 },
+      ).outcome,
+    ).toMatchObject({ action: 'exited' })
+    const coldAttempt = {
+      ...attempt,
+      assignmentId: 'assignment-cold',
+      kind: 'cold_resume' as const,
+      runId: undefined,
+      attemptState: 'accepted' as const,
+      metadata: {
+        assignmentId: 'assignment-cold',
+        executionId: 'ex-1',
+        laneId: 'lane-p',
+        tag: attempt.tag,
+        fingerprint: 'fp-p',
+        parentSessionId: ROOT,
+        root: '/work/wt-p',
+        generation: 1,
+        owner: ROOT,
+        mode: 'write' as const,
+        scope: [],
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        originTurn: 1,
+        existingChildId: 'child-p',
+        existingRunId: 'run-old',
+      },
+    }
+    expect(
+      applyRuntimeObservation(
+        { [coldAttempt.assignmentId]: coldAttempt },
+        {
+          childId: 'child-p',
+          runId: 'run-old',
+          parentSessionId: ROOT,
+          cwd: '/work/wt-p',
+          accepted: true,
+          assignmentId: 'assignment-cold',
+          messageId: 'msg-cold',
+          deliveryId: 'msg-cold',
+        },
+        { now: BASE },
+      ).outcome,
+    ).toMatchObject({ action: 'rejected', reason: 'stale_run' })
+    expect(
+      applyRuntimeObservation(
+        { [coldAttempt.assignmentId]: coldAttempt },
+        {
+          childId: 'child-p',
+          runId: 'run-restored',
+          parentSessionId: ROOT,
+          cwd: '/work/wt-p',
+          accepted: true,
+          assignmentId: 'assignment-cold',
+        },
+        { now: BASE },
+      ).outcome,
+    ).toMatchObject({ action: 'confirmed' })
     const exitedRecord = exited.updated
     if (exitedRecord === undefined) throw new Error('expected an exited attempt')
     expect(
@@ -2124,7 +2223,14 @@ describe('assignment bindings and runtime identity evidence', () => {
     expect(
       applyRuntimeObservation(
         attempts,
-        { ...observation, childId: 'foreign-child', runId: 'foreign-run' },
+        {
+          ...observation,
+          assignmentId: undefined,
+          deliveryId: undefined,
+          messageId: undefined,
+          childId: 'foreign-child',
+          runId: 'foreign-run',
+        },
         { now: BASE },
       ).outcome,
     ).toMatchObject({ action: 'ignored', reason: 'unmatched_observation' })

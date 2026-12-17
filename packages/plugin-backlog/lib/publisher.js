@@ -648,20 +648,28 @@ function issueAuthorState(issue, identity) {
         return 'unknown';
     return isAppAuthor(issue, identity) ? 'app' : 'foreign';
 }
-/** Comment authorship: viewerDidAuthor confirms a bare app login from gh 2.97. */
+/** Comment authorship: viewerDidAuthor confirms only a bare login of the configured app. */
 function commentAuthorState(comment, identity) {
     const login = completeAuthorLogin(comment.author);
     if (login === undefined)
         return 'unknown';
-    if (comment.viewerDidAuthor === true)
-        return 'app';
+    const author = comment.author;
+    if (author?.id !== undefined &&
+        author.id !== null &&
+        identity.appAccountId !== undefined &&
+        String(author.id) !== String(identity.appAccountId)) {
+        return 'foreign';
+    }
     if (isAppAuthor(comment, identity))
         return 'app';
     const slug = identity.appLogin.endsWith('[bot]')
         ? identity.appLogin.slice(0, -5)
         : identity.appLogin;
-    if (login === slug)
+    if (login === slug || login === `app/${slug}`) {
+        if (comment.viewerDidAuthor === true)
+            return 'app';
         return 'unknown';
+    }
     return 'foreign';
 }
 function matchingIssues(issues, job, fingerprint, identity) {

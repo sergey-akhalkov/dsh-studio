@@ -81,6 +81,8 @@ export interface DailySavingResult {
 function dailySavingTotal(observations: readonly ExposureObservation[]): DailySavingResult {
   const byUnit: Record<string, number> = {}
   const entries: { id?: string; unit: string; saving: number }[] = []
+  const seenIds = new Set<string>()
+  const seenOverlaps = new Set<string>()
   for (const observation of observations) {
     if (
       !Number.isFinite(observation.observedCost) ||
@@ -88,6 +90,15 @@ function dailySavingTotal(observations: readonly ExposureObservation[]): DailySa
       observation.unit.trim() === ''
     ) {
       continue
+    }
+    if (observation.id !== undefined) {
+      if (seenIds.has(observation.id)) continue
+      seenIds.add(observation.id)
+    }
+    const overlap = observation.overlappingMechanism?.trim()
+    if (overlap !== undefined && overlap !== '') {
+      if (seenOverlaps.has(overlap)) continue
+      seenOverlaps.add(overlap)
     }
     const saving = observation.observedCost - observation.baselineCost
     byUnit[observation.unit] = (byUnit[observation.unit] ?? 0) + saving
@@ -260,24 +271,21 @@ export function evaluateGuardrails(input: GuardrailInput): GuardrailEvaluation {
         ),
       )
     }
-    if (
-      (completion.failedBefore !== undefined && completion.failedAfter !== undefined) ||
-      (completion.cutBefore !== undefined && completion.cutAfter !== undefined)
-    ) {
+    const failedPair = completion.failedBefore !== undefined && completion.failedAfter !== undefined
+    const cutPair = completion.cutBefore !== undefined && completion.cutAfter !== undefined
+    if (failedPair || cutPair) {
       const failedWorse =
-        completion.failedBefore !== undefined &&
-        completion.failedAfter !== undefined &&
-        completion.failedAfter > completion.failedBefore
-      const cutWorse =
-        completion.cutBefore !== undefined &&
-        completion.cutAfter !== undefined &&
-        completion.cutAfter > completion.cutBefore
+        failedPair && (completion.failedAfter ?? 0) > (completion.failedBefore ?? 0)
+      const cutWorse = cutPair && (completion.cutAfter ?? 0) > (completion.cutBefore ?? 0)
+      const status =
+        failedWorse || cutWorse ? 'regressed' : failedPair && cutPair ? 'preserved' : 'unknown'
       checks.push(
         check(
           'failures-and-cuts',
-          failedWorse || cutWorse ? 'regressed' : 'preserved',
+          status,
           completion.failedBefore ?? completion.cutBefore,
           completion.failedAfter ?? completion.cutAfter,
+          status === 'unknown' ? 'failure or cut frequency is unavailable' : undefined,
         ),
       )
     }
@@ -427,18 +435,57 @@ export function evaluateGuardrails(input: GuardrailInput): GuardrailEvaluation {
       )
     }
     if (!guardrailMetrics.has(hypothesis.metric)) continue
+    const name: GuardrailName =
+      hypothesis.metric === 'failure-rate'
+        ? 'failures-and-cuts'
+        : hypothesis.metric === 'active-minutes-per-episode'
+          ? 'active-time-p50'
+          : hypothesis.metric === 'steps-per-human-message' ||
+              hypothesis.metric === 'human-messages-per-completed-goal'
+            ? 'process-effort'
+            : hypothesis.metric === 'checkpoint-coverage'
+              ? 'verification'
+              : 'verified-completion'
+    const baseline = hypothesis.baseline
+    const current = hypothesis.current
+    if (
+      baseline !== undefined &&
+      current !== undefined &&
+      Number.isFinite(baseline) &&
+      Number.isFinite(current)
+    ) {
+      const higherIsBetter =
+        hypothesis.metric === 'verified-completion-rate' ||
+        hypothesis.metric === 'checkpoint-coverage'
+      const regressed = higherIsBetter ? current < baseline : current > baseline
+      if (regressed) {
+        checks.push(
+          check(
+            name,
+            'regressed',
+            hypothesis.baseline,
+            hypothesis.current,
+            `hypothesis ${hypothesis.metric} shows a measured guardrail regression`,
+          ),
+        )
+        continue
+      }
+      if (hypothesis.status === 'collecting' || hypothesis.status === 'inconclusive') {
+        checks.push(
+          check(
+            name,
+            'unknown',
+            hypothesis.baseline,
+            hypothesis.current,
+            `hypothesis ${hypothesis.metric} is ${hypothesis.status}`,
+          ),
+        )
+      } else {
+        checks.push(check(name, 'preserved', hypothesis.baseline, hypothesis.current))
+      }
+      continue
+    }
     if (hypothesis.status === 'collecting' || hypothesis.status === 'inconclusive') {
-      const name: GuardrailName =
-        hypothesis.metric === 'failure-rate'
-          ? 'failures-and-cuts'
-          : hypothesis.metric === 'active-minutes-per-episode'
-            ? 'active-time-p50'
-            : hypothesis.metric === 'steps-per-human-message' ||
-                hypothesis.metric === 'human-messages-per-completed-goal'
-              ? 'process-effort'
-              : hypothesis.metric === 'checkpoint-coverage'
-                ? 'verification'
-                : 'verified-completion'
       checks.push(
         check(
           name,
@@ -446,6 +493,16 @@ export function evaluateGuardrails(input: GuardrailInput): GuardrailEvaluation {
           hypothesis.baseline,
           hypothesis.current,
           `hypothesis ${hypothesis.metric} is ${hypothesis.status}`,
+        ),
+      )
+    } else {
+      checks.push(
+        check(
+          name,
+          'unknown',
+          hypothesis.baseline,
+          hypothesis.current,
+          `hypothesis ${hypothesis.metric} has no measured before/after guardrail values`,
         ),
       )
     }
@@ -527,6 +584,24 @@ export function qualifyCandidate(candidate: TokenomicsCandidate): QualifiedCandi
     estimate = savingEstimate(candidate.supportedRange)
     if (estimate === undefined) gates.push('missing-bounds')
     else if (estimate.uncertainty > TOKENOMICS_POLICY.uncertainty) gates.push('uncertainty')
+  }
+  const validBaseline = evaluatedBaseline?.baseline
+  const observedSaving =
+    validBaseline !== undefined &&
+    validBaseline.unit === candidate.unit &&
+    Number.isFinite(candidate.observedCost)
+      ? candidate.observedCost - validBaseline.cost
+      : undefined
+  if (observedSaving !== undefined && observedSaving <= 0) {
+    gates.push('nonpositive-observed-saving')
+  }
+  if (
+    observedSaving !== undefined &&
+    observedSaving > 0 &&
+    candidate.supportedRange !== undefined &&
+    candidate.supportedRange.lower > observedSaving
+  ) {
+    gates.push('saving-exceeds-observations')
   }
   if (candidate.guardrails.length === 0) {
     gates.push('material-guardrails-unavailable')
@@ -615,11 +690,7 @@ export function rankCandidates(
   options: { readonly eligible?: readonly string[] } = {},
 ): RankingResult {
   void options
-  const qualified = candidates.map((candidate) =>
-    'level' in candidate && 'gates' in candidate
-      ? (candidate as QualifiedCandidate)
-      : qualifyCandidate(candidate),
-  )
+  const qualified = candidates.map((candidate) => qualifyCandidate(candidate))
   const grouped = new Map<string, QualifiedCandidate[]>()
   for (const candidate of qualified) {
     if (candidate.type === 'measurement-gap') continue
@@ -761,6 +832,9 @@ export function measurementGapQualifies(gap: MeasurementGap): boolean {
   return (
     gap.observedExposure > 0 &&
     Number.isFinite(gap.observedExposure) &&
+    gap.currentExposure !== undefined &&
+    Number.isFinite(gap.currentExposure) &&
+    gap.currentExposure > 0 &&
     gap.unit.trim() !== '' &&
     gap.blockedDecision.trim() !== '' &&
     gap.missingMeasurement.trim() !== '' &&
@@ -812,7 +886,19 @@ export function selectFinding(input: {
   readonly eligibleIds?: readonly string[]
 }): FindingSelection {
   const eligible = input.eligibleIds === undefined ? undefined : new Set(input.eligibleIds)
-  for (const candidate of input.ranking.order) {
+  const winnerGroup =
+    input.ranking.withheldGlobalWinner === true || input.ranking.globalWinner === undefined
+      ? undefined
+      : input.ranking.groups.find((group) =>
+          group.order.some((entry) => entry.id === input.ranking.globalWinner?.id),
+        )
+  const optimizationOrder =
+    winnerGroup !== undefined
+      ? winnerGroup.order
+      : input.ranking.withheldGlobalWinner === true || input.ranking.globalWinner === undefined
+        ? []
+        : input.ranking.order
+  for (const candidate of optimizationOrder) {
     if (candidate.type !== 'optimization') continue
     if (candidate.level !== 'verified' || candidate.gates.length > 0) continue
     if (candidate.covered === true) continue
@@ -901,6 +987,26 @@ export function followUp(
       status: 'regressed',
       stopRecurrence: false,
       reason: `material guardrail regressed: ${guardrail.name}`,
+    }
+  }
+  const requiredGuardrails =
+    target.guardrails !== undefined && target.guardrails.length > 0
+      ? target.guardrails.map((entry) => entry.name)
+      : MATERIAL_GUARDRAILS
+  const observedGuardrails = observation.guardrails ?? []
+  const unconfirmed = requiredGuardrails.filter(
+    (name) =>
+      !observedGuardrails.some((entry) => entry.name === name && entry.status === 'preserved'),
+  )
+  if (unconfirmed.length > 0 || observation.samples < TOKENOMICS_POLICY.directSamples) {
+    return {
+      ...base,
+      status: 'pending',
+      stopRecurrence: false,
+      reason:
+        unconfirmed.length > 0
+          ? `required guardrails are not confirmed preserved: ${unconfirmed.join(', ')}`
+          : 'insufficient independent follow-up observations; keep verification pending',
     }
   }
   if (observation.observedCost > target.baselineCost) {

@@ -441,8 +441,12 @@ export function computeSchedulingCapacity(
     )
     let limit = environment.repositoryWritingLimit ?? Number.POSITIVE_INFINITY
     for (const execution of executionsInRepository) {
-      if (Number.isFinite(execution.maxWriteLanes) && execution.maxWriteLanes > 0) {
-        limit = Math.min(limit, execution.maxWriteLanes)
+      const effective = Math.min(
+        execution.maxWriteLanes > 0 ? execution.maxWriteLanes : Number.POSITIVE_INFINITY,
+        execution.writingLimit > 0 ? execution.writingLimit : Number.POSITIVE_INFINITY,
+      )
+      if (Number.isFinite(effective) && effective > 0) {
+        limit = Math.min(limit, effective)
       }
     }
     if (!Number.isFinite(limit)) limit = 8
@@ -546,7 +550,11 @@ export function computeSchedulingCapacity(
       assessmentReserved,
       reviewReserved,
       newSlots: Math.max(0, limit - occupied - assessmentReserved - reviewReserved),
-      occupyingIds: list.map((occupant) => occupant.occupantId).sort(),
+      occupyingIds: [
+        ...list.map((occupant) => occupant.occupantId),
+        ...(assessmentReserved > 0 ? [`reserve:assessment:${treeId}`] : []),
+        ...(reviewReserved > 0 ? [`reserve:review:${treeId}`] : []),
+      ].sort(),
       occupants: list,
     }
   }

@@ -5587,11 +5587,16 @@ export function apply(ctx, config = {}, observers) {
                         const endWorkspace = workspaceFor(services, agent.session);
                         const endParent = String(info.parentSessionId ?? endSession);
                         if (endWorkspace !== undefined) {
+                            const endedChild = services.agents.get(String(info.id));
+                            const endedCwd = endedChild === undefined
+                                ? undefined
+                                : (endedChild.session.header.cwd ?? sessionCwd(services, endedChild.session));
                             void executionService
                                 .observeRuntime(endWorkspace, {
                                 childId: String(info.id),
                                 runId: String(info.runId),
                                 parentSessionId: endParent,
+                                ...(endedCwd === undefined ? {} : { cwd: endedCwd }),
                                 exited: true,
                                 stopReason: describe(info.stopReason),
                             })
