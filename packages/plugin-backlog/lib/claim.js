@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { clearClaimRecord, listClaimRecords, readClaimRecord, writeClaimRecord, } from './state.js';
+import { clearClaimRecord, listClaimRecords, readClaimRecord, readJournal, writeClaimRecord, } from './state.js';
 /**
  * The cross-run implementation claim. The full ref
  * `refs/heads/automation/claim/<change>` is created through the GitHub Create
@@ -9,6 +9,8 @@ import { clearClaimRecord, listClaimRecords, readClaimRecord, writeClaimRecord, 
  */
 /** The full ref prefix one change claim uses. */
 export const CLAIM_REF_PREFIX = 'refs/heads/automation/claim/';
+/** The default claim lease when a record did not carry its own duration. */
+export const DEFAULT_CLAIM_TTL_MS = 60 * 60_000;
 const CHANGE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const REPOSITORY = /^[^/\s]+\/[^/\s]+$/u;
 const COMMIT = /^[0-9a-f]{40}$/u;
@@ -59,6 +61,22 @@ export async function readClaimRef(input) {
         ...(typeof response.data.object?.sha === 'string' ? { sha: response.data.object.sha } : {}),
     };
 }
+/** Whether the journal still has an unsettled publication for this change. */
+async function hasUnsettledPublication(root, change) {
+    const journal = await readJournal(root);
+    const entries = journal?.entries ?? [];
+    const settled = (entry) => entries.some((other) => other !== entry &&
+        other.kind === 'publication' &&
+        other.key === entry.key &&
+        (other.owner?.job ?? '') === (entry.owner?.job ?? '') &&
+        (other.owner?.runId ?? other.runId ?? '') === (entry.owner?.runId ?? entry.runId ?? '') &&
+        (other.attempt ?? '') === (entry.attempt ?? '') &&
+        (other.phase === 'confirmed' || other.phase === 'published' || other.phase === 'refused'));
+    return entries.some((entry) => entry.kind === 'publication' &&
+        entry.phase === 'attempted' &&
+        (entry.change === change || entry.key.endsWith(`/${change}`)) &&
+        !settled(entry));
+}
 /**
  * Create or take over a change claim. A live claim is refused untouched; a
  * same-run claim whose Create Reference response was lost is compared with the
@@ -74,7 +92,17 @@ export async function createClaim(input) {
         existing.runId === input.runId &&
         existing.refSha !== undefined &&
         existing.expiresAt > now) {
-        return { created: true, claim: existing };
+        if (existing.sha !== input.sha) {
+            throw new Error(`backlog: the live claim of "${input.change}" records commit ${existing.sha}, not ${input.sha}`);
+        }
+        // A repeated create by the owner run renews its live lease.
+        const renewed = {
+            ...existing,
+            expiresAt: Math.max(existing.expiresAt, now + input.ttlMs),
+            ttlMs: input.ttlMs,
+        };
+        await writeClaimRecord(input.root, renewed);
+        return { created: true, claim: renewed };
     }
     // A live claim of another run is never overwritten, not even while its own
     // Create Reference outcome is still unknown: the ref must be resolved by its
@@ -109,9 +137,25 @@ export async function createClaim(input) {
         pendingRetry = existing;
     }
     if (existing !== undefined && existing.expiresAt <= now) {
-        const status = await deleteRef(input, input.change);
-        if (status !== 204 && status !== 404) {
-            throw new Error(`backlog: the expired claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`);
+        if (await hasUnsettledPublication(input.root, input.change)) {
+            throw new Error(`backlog: the expired claim of "${input.change}" still has an unfinished publication; reconcile it before taking the claim`);
+        }
+        // Recovery checks the remote ref against the expired local attempt before
+        // deleting anything: a ref that moved is another owner's and stays intact.
+        const remote = await readClaimRef(input);
+        if (remote.status === 200) {
+            if (remote.ref !== existing.ref ||
+                remote.sha !== existing.sha ||
+                (existing.refSha !== undefined && existing.refSha !== remote.sha)) {
+                throw new Error(`backlog: the expired claim ref "${claimRef(input.change)}" points to ${remote.sha ?? 'an unknown commit'}, not the recorded commit ${existing.sha}; the record and the ref are kept`);
+            }
+            const status = await deleteRef(input, input.change);
+            if (status !== 204 && status !== 404) {
+                throw new Error(`backlog: the expired claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`);
+            }
+        }
+        else if (remote.status !== 404) {
+            throw new Error(`backlog: the expired claim ref "${claimRef(input.change)}" could not be read (HTTP ${String(remote.status)}); the record and the ref are kept`);
         }
     }
     const pending = {
@@ -122,6 +166,7 @@ export async function createClaim(input) {
         attempt: randomUUID(),
         acquiredAt: now,
         expiresAt: now + input.ttlMs,
+        ttlMs: input.ttlMs,
     };
     // The lease is the local authority: it exists before the remote create.
     await writeClaimRecord(input.root, pending);
@@ -194,12 +239,27 @@ export async function releaseClaim(input) {
     if (record.expiresAt > now && record.runId !== input.runId) {
         return { released: false, reason: 'not-owner' };
     }
+    const live = record.expiresAt > now;
+    if (live && input.confirmHandoff === undefined) {
+        return { released: false, reason: 'unconfirmed' };
+    }
     if (input.confirmHandoff !== undefined && !(await input.confirmHandoff())) {
         return { released: false, reason: 'unconfirmed' };
     }
-    const status = await deleteRef(input, input.change);
-    if (status !== 204 && status !== 404) {
-        throw new Error(`backlog: the claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`);
+    const remote = await readClaimRef(input);
+    if (remote.status === 200) {
+        if (remote.ref !== record.ref ||
+            remote.sha !== record.sha ||
+            (record.refSha !== undefined && record.refSha !== remote.sha)) {
+            return { released: false, reason: 'mismatch' };
+        }
+        const status = await deleteRef(input, input.change);
+        if (status !== 204 && status !== 404) {
+            throw new Error(`backlog: the claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`);
+        }
+    }
+    else if (remote.status !== 404) {
+        throw new Error(`backlog: the claim ref "${claimRef(input.change)}" could not be read (HTTP ${String(remote.status)}); the claim is kept`);
     }
     await clearClaimRecord(input.root, input.change, record.runId, record.attempt);
     return { released: true };
@@ -225,6 +285,7 @@ export async function renewClaim(input) {
         ...record,
         acquiredAt: record.acquiredAt,
         expiresAt: Math.max(record.expiresAt, now + input.ttlMs),
+        ttlMs: input.ttlMs,
     };
     await writeClaimRecord(input.root, claim);
     return { renewed: true, claim };

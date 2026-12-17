@@ -30,7 +30,7 @@ import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, wo
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
-import { evaluateIntegrationReadiness } from './integration-readiness.js';
+import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTaskUnitKey, } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
@@ -1524,7 +1524,7 @@ export function apply(ctx, config = {}, observers) {
                 const { live, settled } = await reviewFeedFacts(input.workspace);
                 const newest = new Map();
                 for (const entry of settled) {
-                    const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`;
+                    const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`;
                     const prior = newest.get(key);
                     if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
                         newest.set(key, entry);
@@ -2942,7 +2942,7 @@ export function apply(ctx, config = {}, observers) {
         if (pending.mode === 'write') {
             void markLaneRootLive(workspace, pending.callId, handle, session, pending.store).catch(() => undefined);
             if (pending.change !== '') {
-                void recordLaneDispatch(workspace, pending.change, pending.planTag ?? pending.laneKey).catch(() => undefined);
+                void recordLaneDispatch(workspace, pending.change, pending.planTag ?? pending.laneKey, handle).catch(() => undefined);
             }
         }
     };
@@ -5642,7 +5642,7 @@ export function apply(ctx, config = {}, observers) {
                                             .toString('utf8')
                                             .trim();
                                         if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                                            await recordLaneDelivery(workspace, change, lane, head);
+                                            await recordLaneDelivery(workspace, change, lane, head, assignment.handle);
                                         }
                                     }
                                     catch {
@@ -6074,8 +6074,17 @@ export function apply(ctx, config = {}, observers) {
         }
         const changes = await managedChangeNames(workspace);
         if (baseline.kind === 'managed-merge') {
-            if (baseline.merge === 'lane-assembly')
-                return { kind: 'lane-assembly' };
+            if (baseline.merge === 'lane-assembly') {
+                // A lane merge is an assembly only inside the change branch itself.
+                // Merging lane/<change> into the target checkout is the final change
+                // merge and must pass authorization like any other change-merge.
+                if (current !== undefined &&
+                    current !== 'main' &&
+                    current !== 'master' &&
+                    changeFromBranch(current, changes) !== undefined) {
+                    return { kind: 'lane-assembly' };
+                }
+            }
             if (baseline.merge === 'base-update') {
                 if (current === undefined || current === 'main' || current === 'master') {
                     return { kind: 'deny', reason: 'the managed base update runs on the change branch' };
@@ -7345,7 +7354,7 @@ export function apply(ctx, config = {}, observers) {
         // earlier FINDINGS is history once a later PASS covers the same unit.
         const newest = new Map();
         for (const entry of settled) {
-            const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`;
+            const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`;
             const prior = newest.get(key);
             if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
                 newest.set(key, entry);
@@ -7561,42 +7570,74 @@ export function apply(ctx, config = {}, observers) {
                     TASK_ID_PATTERN.test(taskId)
                     ? taskOf(workspace, change, taskId)
                     : undefined;
+                const recordId = section?.recordId ?? task?.id;
+                const storedStep = reviewRun.steps.find((entry) => entry.id === step.id);
+                const recordedRoundDigest = storedStep?.evidence?.kind === 'record' ? storedStep.evidence.digest : undefined;
+                const unitKeyOf = (resolved) => reviewUnitKey({
+                    change,
+                    scope: spec.scope,
+                    ...(spec.phase === undefined ? {} : { phase: spec.phase }),
+                    ...(task === undefined ? {} : { task: { id: task.id } }),
+                    ...(resolved === undefined && section === undefined
+                        ? {}
+                        : { section: resolved ?? section }),
+                });
                 // A section run cannot write an ERROR record without its resolved
                 // coverage, so resolve it before any failure can publish one.
                 let sectionValue;
+                // The resume hint is only the admission window's liveness. Any settling
+                // exit before the scheduler handoff must forget it, or the next start
+                // treats the blocked run as a live review and activates no reviewer.
+                const forgetResumedUnit = () => {
+                    const marker = `${workspace}\u0000${reviewRun.definition.id}\u0000${unitKeyOf(sectionValue)}`;
+                    if (resumedReviewUnits.get(marker) === reviewRun.id)
+                        resumedReviewUnits.delete(marker);
+                };
                 if (section !== undefined) {
+                    let livePlan;
                     try {
-                        sectionValue = resolveSectionReview(await readTasksPlan(workspace, change), section, change, false);
+                        livePlan = await readTasksPlan(workspace, change);
+                        sectionValue = resolveSectionReview(livePlan, section, change, false);
                     }
                     catch (error) {
                         if (aborted())
                             return undefined;
+                        // An older section run whose submitted checked set is a strict subset
+                        // of the live plan retires once a newer round covers the expanded set.
+                        // Check that before strict coverage resolution rejects the old set.
+                        if (livePlan !== undefined) {
+                            const planSection = taskSections(livePlan).find((entry) => entry.key === section.key);
+                            const planCovered = (planSection?.covered ?? []).map((entry) => entry.id);
+                            const submitted = section.taskIds;
+                            if (planCovered.length > submitted.length &&
+                                submitted.every((id) => planCovered.includes(id))) {
+                                const widened = await readSettledReviewRound({
+                                    workspace,
+                                    definition: reviewDefinition,
+                                    step,
+                                    change,
+                                    ...(recordId === undefined ? {} : { recordId }),
+                                    settlingRunId: reviewRun.id,
+                                    ...(recordedRoundDigest === undefined
+                                        ? {}
+                                        : { roundDigest: recordedRoundDigest }),
+                                });
+                                if (widened !== undefined &&
+                                    widened.covered.length > submitted.length &&
+                                    submitted.every((id) => widened.covered.includes(id))) {
+                                    const reason = 'the section coverage expanded; the newer round covers this run’s checked tasks and carries the verdict';
+                                    forgetResumedUnit();
+                                    return setRunStatus(settleStep(reviewRun, step.id, 'cancelled', { at: journal.time(), reason }), 'cancelled', journal.time(), reason);
+                                }
+                            }
+                        }
                         return settleStep(reviewRun, step.id, 'failed', {
                             at: journal.time(),
                             reason: error instanceof Error ? error.message : String(error),
                         });
                     }
                 }
-                const unitKey = reviewUnitKey({
-                    change,
-                    scope: spec.scope,
-                    ...(spec.phase === undefined ? {} : { phase: spec.phase }),
-                    ...(task === undefined ? {} : { task: { id: task.id } }),
-                    ...(sectionValue === undefined && section === undefined
-                        ? {}
-                        : { section: sectionValue ?? section }),
-                });
-                const recordId = section?.recordId ?? task?.id;
-                // The resume hint is only the admission window's liveness. Any settling
-                // exit before the scheduler handoff must forget it, or the next start
-                // treats the blocked run as a live review and activates no reviewer.
-                const forgetResumedUnit = () => {
-                    const marker = `${workspace}\u0000${reviewRun.definition.id}\u0000${unitKey}`;
-                    if (resumedReviewUnits.get(marker) === reviewRun.id)
-                        resumedReviewUnits.delete(marker);
-                };
-                const storedStep = reviewRun.steps.find((entry) => entry.id === step.id);
-                const recordedRoundDigest = storedStep?.evidence?.kind === 'record' ? storedStep.evidence.digest : undefined;
+                const unitKey = unitKeyOf(sectionValue);
                 // A stored verdict settles this unit before any reviewer starts. A
                 // whole-scope round is due only at its live prepared digest; a task or
                 // section round is historical and is matched by the record at the unit's
@@ -7713,6 +7754,28 @@ export function apply(ctx, config = {}, observers) {
                     reviewRun.context.explicitReviewConsumed !== true;
                 if (!reviewAutostartAllows(explicitReview, config.reviewAutostart))
                     return undefined;
+                if (spec.scope !== 'task' && spec.phase === 'integration') {
+                    // A previously opened or resumed integration run must still be ready
+                    // for the current conflict identity before any reviewer is admitted.
+                    const readiness = await integrationReadinessOf(workspace, change);
+                    if (!readiness.ready) {
+                        forgetResumedUnit();
+                        return settleStep(reviewRun, step.id, 'failed', {
+                            at: journal.time(),
+                            reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+                        });
+                    }
+                    const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined);
+                    const recordedConflict = reviewConflictOfRun(reviewRun);
+                    if (recordedConflict?.baseHead !== currentConflict?.baseHead ||
+                        recordedConflict?.branchHead !== currentConflict?.branchHead) {
+                        forgetResumedUnit();
+                        return settleStep(reviewRun, step.id, 'failed', {
+                            at: journal.time(),
+                            reason: `integration review run ${reviewRun.id} covers another conflict resolution; start a fresh integration review`,
+                        });
+                    }
+                }
                 if (!resolved.ok) {
                     // A missing reviewer target is a review failure too: it writes an
                     // ERROR record with the target diagnostic instead of failing silently.
@@ -8053,6 +8116,18 @@ export function apply(ctx, config = {}, observers) {
                                     }),
                                     liveDigest,
                                 };
+                            }
+                            if (bindsWorktree && spec.phase === 'integration') {
+                                // The index may have become conflicted while the snapshot was
+                                // prepared: recheck before admitting a live integration round.
+                                const refusal = await integrationLiveFallbackRefusal({
+                                    workspace,
+                                    ...(fallbackCategory === undefined ? {} : { fallbackCategory }),
+                                    runGit: defaultGit,
+                                    signal: AbortSignal.timeout(reviewTimeoutMs()),
+                                });
+                                if (refusal !== undefined)
+                                    throw new InputMutationError(refusal);
                             }
                             // A snapshot that cannot be built falls back to the live inputs.
                             // A spec review only guards the plan artifacts; the worktree is not
@@ -9451,6 +9526,33 @@ export function apply(ctx, config = {}, observers) {
             };
         }
         return createFresh(refreshed.context);
+    };
+    /** The shared readiness and conflict coverage a direct resume of an integration review must pass. */
+    const integrationResumeRefusal = async (workspace, prior) => {
+        await loadDefinitions(workspace);
+        const definitions = definitionsByWorkspace.get(workspace) ?? [];
+        const definition = definitions.find((entry) => entry.id === prior.definition.id);
+        const stepId = pendingStep(prior);
+        if (definition === undefined || stepId === undefined)
+            return undefined;
+        const step = definition.steps.find((entry) => entry.id === stepId);
+        if (step?.executor !== 'review' || step.review?.phase !== 'integration')
+            return undefined;
+        const change = prior.context.name;
+        if (typeof change !== 'string' || !CHANGE_NAME.test(change)) {
+            return 'the integration review run names no valid change';
+        }
+        const readiness = await integrationReadinessOf(workspace, change);
+        if (!readiness.ready) {
+            return `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`;
+        }
+        const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined);
+        const recordedConflict = reviewConflictOfRun(prior);
+        if (recordedConflict?.baseHead !== currentConflict?.baseHead ||
+            recordedConflict?.branchHead !== currentConflict?.branchHead) {
+            return `integration review for "${change}" covers another conflict resolution; start a fresh integration review`;
+        }
+        return undefined;
     };
     const seeding = new Map();
     /** Restore persisted trigger identities after a reload; one shared read per session. */
@@ -13102,11 +13204,19 @@ export function apply(ctx, config = {}, observers) {
                 await recoverIfNeeded(workspace);
                 const sessionId = String(agent.session.id);
                 const entryGeneration = sessionGenerationAtEntry;
+                let refusal;
                 // The transition is read, validated and committed inside the lock; a
                 // disposal that lands while it waits makes the commit fail.
                 const committed = await withRunLock(workspace, runId, async () => {
                     try {
                         const prior = await readAuthenticatedRun(workspace, runId, auth);
+                        if (prior !== undefined) {
+                            const denied = await integrationResumeRefusal(workspace, prior);
+                            if (denied !== undefined) {
+                                refusal = denied;
+                                return undefined;
+                            }
+                        }
                         const resumed = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
                         return await commitResume(workspace, resumed, prior, sessionId, auth, entryGeneration);
                     }
@@ -13114,8 +13224,9 @@ export function apply(ctx, config = {}, observers) {
                         return undefined;
                     }
                 });
-                if (committed === undefined)
-                    throw new Error('the run could not be resumed; retry');
+                if (committed === undefined) {
+                    throw new Error(refusal ?? 'the run could not be resumed; retry');
+                }
                 void refreshPromptRuns(workspace);
                 return { run: committed.run, stepId: committed.stepId };
             },
@@ -13402,9 +13513,17 @@ export function apply(ctx, config = {}, observers) {
                         resume: async (runId) => {
                             await recoverIfNeeded(workspace);
                             const entryGeneration = sessionGeneration(sessionId);
+                            let refusal;
                             const committed = await withRunLock(workspace, runId, async () => {
                                 try {
                                     const prior = await readAuthenticatedRun(workspace, runId, auth);
+                                    if (prior !== undefined) {
+                                        const denied = await integrationResumeRefusal(workspace, prior);
+                                        if (denied !== undefined) {
+                                            refusal = denied;
+                                            return undefined;
+                                        }
+                                    }
                                     const result = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
                                     return await commitResume(workspace, result, prior, sessionId, auth, entryGeneration);
                                 }
@@ -13413,7 +13532,7 @@ export function apply(ctx, config = {}, observers) {
                                 }
                             });
                             if (committed === undefined)
-                                throw new Error('the run could not be resumed; retry');
+                                throw new Error(refusal ?? 'the run could not be resumed; retry');
                             void refreshPromptRuns(workspace);
                             await steerPending(invocation.agent, runId);
                             return { stepId: committed.stepId };

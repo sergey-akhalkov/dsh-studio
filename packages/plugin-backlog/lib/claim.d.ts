@@ -9,6 +9,8 @@ import { type ClaimRecord } from './state.js';
  */
 /** The full ref prefix one change claim uses. */
 export declare const CLAIM_REF_PREFIX = "refs/heads/automation/claim/";
+/** The default claim lease when a record did not carry its own duration. */
+export declare const DEFAULT_CLAIM_TTL_MS: number;
 /** The full claim ref of one change. */
 export declare function claimRef(change: string): string;
 export interface RemoteRef {
@@ -77,7 +79,7 @@ export interface ClaimReleaseInput {
  */
 export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
     readonly released: boolean;
-    readonly reason?: 'absent' | 'not-owner' | 'unconfirmed';
+    readonly reason?: 'absent' | 'not-owner' | 'unconfirmed' | 'mismatch';
 }>;
 /**
  * Renew one live, confirmed claim owned by the run. An expired or unresolved

@@ -3,6 +3,7 @@ import { resolveOwnership } from './definitions.js';
 import { collectEvidencePaths, describeEvidence, verifyEvidence, } from './evidence.js';
 import { runHumanStep, runSubagentStep, runToolStep, } from './executors.js';
 import { runDeferredStep } from './gates.js';
+import { conflictObligationStatus } from './merge-authorization.js';
 import { issueCompletionReceipt } from './receipts.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, errorContractOf, isTerminalReviewError, passContractOf, reviewFreshRoundCommand, } from './review.js';
 import { readUnitReviewRecord } from './review-restart.js';
@@ -435,8 +436,22 @@ export async function advanceIntake(input) {
             // The live round replaces the stored ERROR instead.
             const existing = await verifyEvidence(passContractOf(declared) ?? declared, stepContext);
             if (existing.ok) {
-                run = settleStep(run, step.id, 'done', { at, evidence: existing.evidence });
-                continue;
+                let conflictCovered = true;
+                if (step.review?.phase === 'integration') {
+                    const change = typeof stepContext.values.name === 'string' ? stepContext.values.name : undefined;
+                    conflictCovered =
+                        change !== undefined &&
+                            CHANGE_NAME.test(change) &&
+                            (await conflictObligationStatus({
+                                workspace: stepContext.workspace,
+                                change,
+                                ...(stepContext.runGit === undefined ? {} : { runGit: stepContext.runGit }),
+                            })).covered;
+                }
+                if (conflictCovered) {
+                    run = settleStep(run, step.id, 'done', { at, evidence: existing.evidence });
+                    continue;
+                }
             }
             // A task-scope step that already settled on this ERROR keeps the
             // retry/settle path: the failure stays visible, the close is allowed, and

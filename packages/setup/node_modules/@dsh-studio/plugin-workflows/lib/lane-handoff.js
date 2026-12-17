@@ -25,6 +25,12 @@ function validEntry(value) {
     if (value.head !== undefined && (typeof value.head !== 'string' || !COMMIT_ID.test(value.head))) {
         return false;
     }
+    if (value.assignment !== undefined &&
+        (typeof value.assignment !== 'string' ||
+            value.assignment.length > 200 ||
+            !LANE_NAME.test(value.assignment))) {
+        return false;
+    }
     return true;
 }
 /** Read one change's persisted lane handoff; a missing file is an empty handoff. */
@@ -61,6 +67,7 @@ export async function readLaneHandoff(workspace, change) {
         deliveries: raw.lanes.map((entry) => ({
             lane: entry.lane,
             ...(entry.head === undefined ? {} : { head: entry.head }),
+            ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
         })),
     };
 }
@@ -81,6 +88,7 @@ async function writeHandoff(workspace, change, update) {
             ? read.deliveries.map((entry) => ({
                 lane: entry.lane,
                 ...(entry.head === undefined ? {} : { head: entry.head }),
+                ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
             }))
             : [];
         // An unreadable handoff is never silently replaced by a clean dispatch.
@@ -103,19 +111,36 @@ async function writeHandoff(workspace, change, update) {
     });
 }
 /** Record one dispatched worker lane; it has no delivered head yet. */
-export async function recordLaneDispatch(workspace, change, lane) {
+export async function recordLaneDispatch(workspace, change, lane, assignment) {
     if (!LANE_NAME.test(lane))
         return;
-    await writeHandoff(workspace, change, (lanes) => lanes.some((entry) => entry.lane === lane) ? lanes : [...lanes, { lane }]);
+    const owner = assignment !== undefined && assignment.length <= 200 && LANE_NAME.test(assignment)
+        ? assignment
+        : undefined;
+    const fresh = { lane, ...(owner === undefined ? {} : { assignment: owner }) };
+    await writeHandoff(workspace, change, (lanes) => lanes.some((entry) => entry.lane === lane)
+        ? lanes.map((entry) => (entry.lane === lane ? fresh : entry))
+        : [...lanes, fresh]);
 }
 /** Record the delivered head of one dispatched lane. */
-export async function recordLaneDelivery(workspace, change, lane, head) {
+export async function recordLaneDelivery(workspace, change, lane, head, assignment) {
     if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head))
         return;
     await writeHandoff(workspace, change, (lanes) => {
         const found = lanes.some((entry) => entry.lane === lane);
-        return found
-            ? lanes.map((entry) => (entry.lane === lane ? { lane: entry.lane, head } : entry))
-            : [...lanes, { lane, head }];
+        if (!found) {
+            return [...lanes, { lane, head, ...(assignment === undefined ? {} : { assignment }) }];
+        }
+        return lanes.map((entry) => {
+            if (entry.lane !== lane)
+                return entry;
+            if (entry.assignment !== undefined && entry.assignment !== assignment)
+                return entry;
+            return {
+                lane: entry.lane,
+                head,
+                ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
+            };
+        });
     });
 }

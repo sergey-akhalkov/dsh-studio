@@ -41,6 +41,7 @@ export interface AssignmentReviewStatus {
     readonly status: 'current-pass' | 'current-findings' | 'current-error' | 'pending' | 'missing' | 'stale';
     readonly current: boolean;
     readonly checkedTaskIds?: readonly string[];
+    readonly runId?: string;
     readonly reason: string;
 }
 /** The review-status service the workflows engine provides. */
@@ -211,7 +212,7 @@ export interface ImplementationCandidate {
     readonly packages: readonly string[];
     readonly lanes: readonly string[];
 }
-export type ImplementationSkipReason = 'incomplete plan' | 'no unchecked tasks' | 'strict validation' | 'receipt' | 'open implementation pull request' | 'live claim' | 'label-driven wait';
+export type ImplementationSkipReason = 'incomplete plan' | 'no unchecked tasks' | 'strict validation' | 'receipt' | 'open implementation pull request' | 'pending publication' | 'live claim' | 'label-driven wait';
 export interface ImplementationSkipped {
     readonly change: string;
     readonly reason: ImplementationSkipReason;
@@ -343,6 +344,10 @@ export interface DispatchInput {
     readonly runId: string;
     /** The workflows receipt check: dispatch re-verifies the selected revision. */
     readonly receipts: AutomationReceiptApi;
+    /** The workflows review status: direct plans need a current whole-spec PASS. */
+    readonly reviews?: ReviewStatusApi;
+    /** The OpenSpec validator for a direct plan's committed strict validation. */
+    readonly openspec?: CommandRunner;
     readonly signal?: AbortSignal;
     readonly now?: number;
     /** The live clock every pre-write lock check reads; never the pinned `now`. */
@@ -437,12 +442,6 @@ export interface OpenedPullRequest {
     readonly head: string;
     readonly issues: readonly number[];
 }
-/**
- * Open the one app-authored implementation pull request for a change after the
- * lane integration. The plan stays under `openspec/changes/<name>/` (never
- * archived), the shared version is unchanged, every task is checked with its
- * committed review record, and the body uses `Refs #<n>` only.
- */
 export declare function openImplementationPullRequest(input: ImplementationPullRequestInput): Promise<OpenedPullRequest>;
 export interface ArchiveIo {
     readonly root: string;
@@ -479,6 +478,20 @@ export interface ArchiveIo {
     }[];
     readonly signal?: AbortSignal;
 }
+/** Verify one committed archive H2 relative to H1 using its Git tree. */
+export declare function verifyArchiveCommit(input: {
+    readonly git: CommandRunner;
+    readonly workspace: string;
+    readonly h1: string;
+    readonly h2: string;
+    readonly change: string;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
 /**
  * Verify the H1 approval, the live GitHub head, the local head, and the
  * archive-time receipt digest, then leave the standard archive command to the

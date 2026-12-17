@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { readBacklogConfig, trackerBoundaryError } from './config.js';
-import { appTokenEnv, isAppLogin } from './github.js';
+import { appTokenEnv, isAppAccount } from './github.js';
 import { listClaimRecords, listIssueBindings, readApproval, readIdentity, readMonitorRecord, } from './state.js';
 const PROPOSAL_PREFIX = 'automation/change/';
 const IMPLEMENTATION_PREFIX = 'automation/impl/';
@@ -514,14 +514,17 @@ export function buildBoardTool(deps) {
                         (state !== 'OPEN' && state !== 'CLOSED' && state !== 'MERGED')) {
                         continue;
                     }
-                    const author = typeof record.author === 'object' &&
-                        record.author !== null &&
-                        typeof record.author.login === 'string'
-                        ? record.author.login
+                    const authorAccount = typeof record.author === 'object' && record.author !== null
+                        ? record.author
                         : undefined;
-                    if (author !== undefined &&
+                    const author = typeof authorAccount?.login === 'string' ? authorAccount.login : undefined;
+                    if (authorAccount !== undefined &&
+                        author !== undefined &&
                         identity !== undefined &&
-                        !isAppLogin(author, identity.appLogin)) {
+                        !isAppAccount(authorAccount, {
+                            login: identity.appLogin,
+                            ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+                        }, { isBot: authorAccount.is_bot === true || authorAccount.type === 'Bot' })) {
                         continue;
                     }
                     pullRequests.push({

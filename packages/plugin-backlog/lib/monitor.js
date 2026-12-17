@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { readBacklogConfig } from './config.js';
 import { dependencyMergeGate } from './dependency.js';
 import { appTokenEnv, isAppAccount, isAppLogin, } from './github.js';
-import { appPushUrl, commitArchive, implementationBranch, prepareArchive, pushEnvironment, resolveChangeWorkspace, unarchiveChange, } from './implementation.js';
+import { appPushUrl, commitArchive, implementationBranch, prepareArchive, pushEnvironment, resolveChangeWorkspace, unarchiveChange, verifyArchiveCommit, } from './implementation.js';
 import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
 import { attributedIssues } from './release.js';
@@ -513,6 +513,18 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
+    // An interrupted archive cycle stays cancelled until restoration removes the
+    // archive record; confirming the reply closes only the remark, never the merge ban.
+    if (archive !== undefined && archive.interruptedAt !== undefined) {
+        return {
+            ...base,
+            action: 'unarchive',
+            reasons: [
+                'the archive transition was interrupted; restore the change, repeat reviews, and obtain fresh approval before another archive cycle',
+            ],
+            ignored,
+        };
+    }
     // Any unconfirmed owner remark blocks the approval-dependent path; neither an
     // approval nor an archive commit is evidence that the app replied to it.
     if (archive !== undefined && remarks.length > 0) {
@@ -855,81 +867,16 @@ async function verifyArchiveSuccessor(input) {
     }
     if (!input.verifyDiff)
         return { ok: true, planDigest: digest };
-    const options = { cwd: root, ...(signal === undefined ? {} : { signal }) };
-    const parents = await deps.git.run('git', ['rev-list', '--parents', '-n', '1', h2], options);
-    const ids = parents.stdout
-        .trim()
-        .split(/\s+/u)
-        .filter((value) => value !== '');
-    if (parents.exitCode !== 0 || ids.length !== 2 || ids[0] !== h2 || ids[1] !== h1) {
-        return {
-            ok: false,
-            reason: `archive head ${h2} is not the sole direct child of h1 ${h1}`,
-        };
-    }
-    const diff = await deps.git.run('git', ['diff', '--name-status', '--find-renames=100%', h1, h2], options);
-    if (diff.exitCode !== 0) {
-        return {
-            ok: false,
-            reason: `the H1-to-H2 archive difference could not be read: ${firstLine(diff.stderr)}`,
-        };
-    }
-    const activePrefix = `openspec/changes/${change}/`;
-    let movedProposal = false;
-    for (const line of diff.stdout.split(/\r?\n/u)) {
-        if (line.trim() === '')
-            continue;
-        const parts = line.split('\t');
-        const status = parts[0] ?? '';
-        if (status.startsWith('R100') && parts.length === 3) {
-            const oldPath = parts[1] ?? '';
-            const newPath = parts[2] ?? '';
-            if (!oldPath.startsWith(activePrefix)) {
-                return {
-                    ok: false,
-                    reason: `the archive commit renames an unrelated path ${oldPath}`,
-                };
-            }
-            const relative = oldPath.slice(activePrefix.length);
-            const archived = /^openspec\/changes\/archive\/([^/]+)\/(.+)$/u.exec(newPath);
-            if (archived === null ||
-                archived[1] === undefined ||
-                archived[2] === undefined ||
-                !archived[1].endsWith(`-${change}`) ||
-                archived[2] !== relative) {
-                return {
-                    ok: false,
-                    reason: `the archive commit moves ${oldPath} outside the exact archive directory of "${change}"`,
-                };
-            }
-            if (relative === 'proposal.md')
-                movedProposal = true;
-            continue;
-        }
-        const paths = parts.slice(1).filter((value) => value !== '');
-        if (parts.length < 2 || paths.length === 0) {
-            return { ok: false, reason: 'the H1-to-H2 difference returned an unreadable entry' };
-        }
-        if (!paths.every((path) => path.startsWith('openspec/specs/'))) {
-            return {
-                ok: false,
-                reason: `the archive commit changes a path outside the archive movement and main-spec synchronization (${paths.join(', ')})`,
-            };
-        }
-    }
-    if (!movedProposal) {
-        return {
-            ok: false,
-            reason: `the archive commit does not move the complete plan of "${change}" into its archive directory`,
-        };
-    }
-    const activePlan = await deps.git.run('git', ['ls-tree', '-r', '--name-only', h2, '--', `openspec/changes/${change}`], options);
-    if (activePlan.exitCode !== 0 || activePlan.stdout.trim() !== '') {
-        return {
-            ok: false,
-            reason: `the archive head ${h2} still carries the active change directory of "${change}"`,
-        };
-    }
+    const proof = await verifyArchiveCommit({
+        git: deps.git,
+        workspace: root,
+        h1,
+        h2,
+        change,
+        ...(signal === undefined ? {} : { signal }),
+    });
+    if (!proof.ok)
+        return proof;
     return { ok: true, planDigest: digest };
 }
 /** Verify the adopted plan and its signed receipt on the fetched target main. */
@@ -1194,7 +1141,7 @@ async function listOpenPullRequests(deps, root, repository, token, signal) {
         '--limit',
         '1000',
         '--json',
-        'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,headRepository,baseRepository,isCrossRepository,mergeable,body',
+        'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,headRepository,isCrossRepository,mergeable,body',
     ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
     if (listed.exitCode !== 0) {
         fail(`the open pull-request list could not be read: ${firstLine(listed.stderr)}`);
@@ -1868,7 +1815,7 @@ export function buildMonitorTool(deps) {
                             'view',
                             String(tracked.pullRequest),
                             '--json',
-                            'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,baseRepository',
+                            'state,mergedAt,headRefName,headRefOid,baseRefName,mergeCommit,body,author,headRepository,headRepositoryOwner',
                         ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
                         if (viewed.exitCode !== 0) {
                             await appendJournalEntry(root, {
@@ -1912,8 +1859,15 @@ export function buildMonitorTool(deps) {
                                 : typeof value === 'string'
                                     ? value
                                     : undefined;
-                            const headRepo = repoNameOf(live.headRepository);
-                            const baseRepo = repoNameOf(live.baseRepository);
+                            // gh pr view is scoped to the checkout repository: the CLI exposes
+                            // headRepository but no baseRepository field, so the base is the
+                            // configured repository itself; the head still has to match it.
+                            const headRepo = repoNameOf(live.headRepository) ??
+                                (isRecord(live.headRepositoryOwner) &&
+                                    typeof live.headRepositoryOwner.login === 'string'
+                                    ? `${live.headRepositoryOwner.login}/${repository.split('/')[1] ?? ''}`
+                                    : undefined);
+                            const baseRepo = repository;
                             const mergeCommit = isRecord(live.mergeCommit) ? live.mergeCommit : undefined;
                             const mergeSha = typeof mergeCommit?.oid === 'string' ? mergeCommit.oid : '';
                             const issues = coveredIssuesOf(typeof live.body === 'string' ? live.body : undefined);
@@ -2032,6 +1986,24 @@ export function buildMonitorTool(deps) {
                     }
                     // Deliver every outstanding owner remark to the original issue session(s)
                     // whose exact backlinks the pull-request body names.
+                    // Record the archive interruption before any remark is delivered, so a
+                    // later confirm-reply can close only the remark and never restore merge authority.
+                    for (const entry of refreshed.entries) {
+                        const archive = entry.monitor?.archive;
+                        if (archive === undefined || archive.interruptedAt !== undefined)
+                            continue;
+                        const decision = decisions.find((candidate) => candidate.number === entry.pullRequest.number);
+                        if (decision?.action !== 'unarchive' || (decision.remarks ?? []).length === 0)
+                            continue;
+                        await writeMonitorRecord(root, entry.pullRequest.number, {
+                            ...entry.monitor,
+                            archive: {
+                                ...archive,
+                                interruptedAt: new Date(now()).toISOString(),
+                                interruption: (decision.remarks ?? []).map((remark) => remark.reason).join('; '),
+                            },
+                        });
+                    }
                     const remarkDeliveries = [];
                     const session = deps.sessions?.();
                     if (session !== undefined &&
@@ -2782,7 +2754,7 @@ export function buildMonitorTool(deps) {
                         'view',
                         String(number),
                         '--json',
-                        'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,baseRepository',
+                        'state,mergedAt,headRefName,headRefOid,baseRefName,baseRefOid,mergeCommit,body,author,headRepository,headRepositoryOwner',
                     ], {
                         cwd: root,
                         env: appTokenEnv(token),
@@ -2814,11 +2786,13 @@ export function buildMonitorTool(deps) {
                             ? value
                             : undefined;
                     const headRepoValue = isRecord(confirmedMerge)
-                        ? repoNameOfConfirmed(confirmedMerge.headRepository)
+                        ? (repoNameOfConfirmed(confirmedMerge.headRepository) ??
+                            (isRecord(confirmedMerge.headRepositoryOwner) &&
+                                typeof confirmedMerge.headRepositoryOwner.login === 'string'
+                                ? `${confirmedMerge.headRepositoryOwner.login}/${repository.split('/')[1] ?? ''}`
+                                : undefined))
                         : undefined;
-                    const baseRepoValue = isRecord(confirmedMerge)
-                        ? repoNameOfConfirmed(confirmedMerge.baseRepository)
-                        : undefined;
+                    const baseRepoValue = repository;
                     const confirmedOk = isRecord(confirmedMerge) &&
                         confirmedMerge.state === 'MERGED' &&
                         parseTime(confirmedAt) > 0 &&
@@ -3246,8 +3220,19 @@ export function buildMonitorTool(deps) {
                     const lostBeforeArchive = await lostLease();
                     if (lostBeforeArchive !== undefined)
                         return lostBeforeArchive;
-                    if (action === 'unarchive')
+                    if (action === 'unarchive') {
+                        if (records?.archive !== undefined && records.archive.interruptedAt === undefined) {
+                            await writeMonitorRecord(root, number, {
+                                ...records,
+                                archive: {
+                                    ...records.archive,
+                                    interruptedAt: new Date(now()).toISOString(),
+                                    interruption: 'archive interrupted by owner feedback',
+                                },
+                            });
+                        }
                         return unarchiveChange(io);
+                    }
                     const h1 = typeof args.h1 === 'string' ? args.h1 : '';
                     if (action === 'commit-archive')
                         return commitArchive({ ...io, h1 });

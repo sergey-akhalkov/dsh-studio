@@ -37,6 +37,15 @@ export interface IntegrationReadinessInput {
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }
+/** The settled result identity shared by readiness and the host feed. */
+export declare function settledTaskUnitKey(entry: Pick<ReviewSettledEntry, 'unitKey' | 'covered'>): string;
+/** Refuse an integration review's live fallback while the index is conflicted or unreadable. */
+export declare function integrationLiveFallbackRefusal(input: {
+    readonly workspace: string;
+    readonly fallbackCategory?: string;
+    readonly runGit: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<string | undefined>;
 /**
  * Whether a recorded conflict has a completed resolution on the branch: the
  * branch contains both the attempted head and the attempted base, the index has

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
-import { appTokenEnv, isAppLogin } from './github.js';
+import { appTokenEnv, isAppAccount } from './github.js';
 import { transitionIssueLabels } from './publisher.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
@@ -127,16 +127,24 @@ async function readLiveProposals(input) {
     }
     const live = new Map();
     const identity = await readIdentity(input.root);
+    const expectedApp = identity === undefined
+        ? undefined
+        : {
+            login: identity.appLogin,
+            ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+        };
     for (const entry of parsed) {
         if (!isRecord(entry))
             continue;
         const head = typeof entry.headRefName === 'string' ? entry.headRefName : '';
         if (!head.startsWith('automation/change/'))
             continue;
-        const author = isRecord(entry.author) && typeof entry.author.login === 'string'
-            ? entry.author.login
-            : undefined;
-        if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+        const authorAccount = isRecord(entry.author) ? entry.author : undefined;
+        if (authorAccount !== undefined &&
+            expectedApp !== undefined &&
+            !isAppAccount(authorAccount, expectedApp, {
+                isBot: authorAccount.is_bot === true || authorAccount.type === 'Bot',
+            })) {
             continue;
         }
         const number = numberField(entry.number, 'an open pull request');
@@ -666,6 +674,18 @@ export function githubHttpsUrl(remote) {
     }
     return undefined;
 }
+/** The configured repository, or the owner/name of the GitHub origin remote. */
+async function repositoryFromOrigin(root, git, signal) {
+    const remote = await git.run('git', ['remote', 'get-url', 'origin'], {
+        cwd: root,
+        ...(signal === undefined ? {} : { signal }),
+    });
+    if (remote.exitCode !== 0)
+        return undefined;
+    const url = githubHttpsUrl(remote.stdout);
+    const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\.git$/u.exec(url ?? '');
+    return match?.[1] !== undefined && match[2] !== undefined ? `${match[1]}/${match[2]}` : undefined;
+}
 /** Stop unless the working root is the automation checkout bootstrap recorded. */
 async function requireAutomationCheckout(root) {
     const binding = await readTaskBinding(root);
@@ -785,13 +805,16 @@ function prNumber(url) {
         fail('the created pull-request number could not be read back');
     return Number(match[1]);
 }
-/** The app login every automation pull request of this run must be authored by. */
-async function appLoginOf(input) {
+/** The app identity every automation pull request of this run must be authored by. */
+async function appAccountOf(input) {
     const identity = input.identity ?? (await readIdentity(input.root));
     if (identity === undefined) {
         fail('the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout');
     }
-    return identity.appLogin;
+    return {
+        login: identity.appLogin,
+        ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+    };
 }
 /**
  * Read one created pull request back and verify every public fact the create
@@ -804,7 +827,7 @@ async function confirmProposalPullRequest(input) {
         'view',
         String(input.number),
         '--json',
-        'number,url,headRefName,baseRefName,body,labels,author,state',
+        'number,url,headRefName,baseRefName,body,labels,author,state,headRepository,headRepositoryOwner',
     ]);
     if (readBack.exitCode !== 0) {
         fail(`the created pull request could not be read back: ${firstLine(readBack.stderr)}`);
@@ -821,9 +844,31 @@ async function confirmProposalPullRequest(input) {
         fail('the created pull request read back not open');
     // Ownership is checked before any repair or edit: a foreign pull request on
     // the same branch is never modified, even to add its missing backlink.
-    const author = isRecord(viewed.author) ? viewed.author.login : undefined;
-    if (typeof author !== 'string' || !isAppLogin(author, input.appLogin)) {
-        fail(`the created pull request was not authored by the app ${input.appLogin}; close it and check the app token`);
+    const authorAccount = isRecord(viewed.author) ? viewed.author : undefined;
+    if (authorAccount === undefined ||
+        typeof authorAccount.login !== 'string' ||
+        !isAppAccount(authorAccount, input.app, {
+            isBot: authorAccount.is_bot === true || authorAccount.type === 'Bot',
+        })) {
+        fail(`the created pull request was not authored by the app ${input.app.login}; close it and check the app token`);
+    }
+    const [expectedOwner = '', expectedName = ''] = input.repository.toLowerCase().split('/');
+    const repoNameOf = (value) => isRecord(value) && typeof value.nameWithOwner === 'string'
+        ? value.nameWithOwner.toLowerCase()
+        : typeof value === 'string'
+            ? value.toLowerCase()
+            : undefined;
+    const headRepo = repoNameOf(viewed.headRepository);
+    const headOwner = isRecord(viewed.headRepositoryOwner) && typeof viewed.headRepositoryOwner.login === 'string'
+        ? viewed.headRepositoryOwner.login.toLowerCase()
+        : undefined;
+    if (expectedOwner === '' ||
+        expectedName === '' ||
+        headOwner !== expectedOwner ||
+        headRepo !== `${expectedOwner}/${expectedName}` ||
+        (viewed.baseRepository !== undefined &&
+            repoNameOf(viewed.baseRepository) !== `${expectedOwner}/${expectedName}`)) {
+        fail(`the created pull request does not belong to the repository pair of ${input.repository}; it is left untouched`);
     }
     const labels = labelsOf(viewed.labels);
     if (!labels.includes(input.label)) {
@@ -869,7 +914,7 @@ async function confirmProposalPullRequest(input) {
  * retry that finds none proves the create never landed and clears the intent so
  * the ordinary path can create it.
  */
-async function resolvePendingPublication(input, run, pending) {
+async function resolvePendingPublication(input, run, pending, repository) {
     const listed = await gh(input, [
         'pr',
         'list',
@@ -910,7 +955,8 @@ async function resolvePendingPublication(input, run, pending) {
         issues: pending.issues,
         label: input.config.labels.automation,
         stageLabel: input.config.labels.changeProposal,
-        appLogin: await appLoginOf(input),
+        app: await appAccountOf(input),
+        repository,
     });
     await finalizeProposalIssues(input, confirmed, pending.issues);
     await writeProposalRun(input.root, {
@@ -1034,7 +1080,11 @@ export async function openProposal(input) {
             pending.issues.some((issue) => !wanted.has(issue))) {
             fail(`run "${runId}" has an unfinished proposal publication on ${pending.branch} for issue(s) ${pending.issues.join(', ')}; resolve it with the same open call before opening ${branch}`);
         }
-        const resolved = await resolvePendingPublication(input, run, pending);
+        const expectedRepository = input.config.repository ?? (await repositoryFromOrigin(input.root, input.git, input.signal));
+        if (expectedRepository === undefined) {
+            fail('the repository identity of this checkout could not be verified; no unfinished proposal publication was confirmed');
+        }
+        const resolved = await resolvePendingPublication(input, run, pending, expectedRepository);
         if (resolved !== undefined)
             return resolved;
         usage = await readProposalRun(input.root, runId);
@@ -1131,7 +1181,7 @@ export async function openProposal(input) {
     const gate = wholeSpecGate(summaries[name], name);
     if (!gate.ok)
         fail(`${gate.reason}; no pull request was opened`);
-    const appLogin = await appLoginOf(input);
+    const app = await appAccountOf(input);
     const existing = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--head', branch, '--json', 'number'], {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -1217,6 +1267,14 @@ export async function openProposal(input) {
         pending: intent,
     };
     await writeProposalRun(input.root, counted);
+    const pushedRepository = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\.git$/u.exec(pushUrl);
+    const repository = input.config.repository ??
+        (pushedRepository?.[1] === undefined || pushedRepository[2] === undefined
+            ? undefined
+            : `${pushedRepository[1]}/${pushedRepository[2]}`);
+    if (repository === undefined) {
+        fail('the repository identity of the pushed origin could not be verified');
+    }
     const confirmed = await confirmProposalPullRequest({
         root: input.root,
         gh: input.gh,
@@ -1227,7 +1285,8 @@ export async function openProposal(input) {
         issues,
         label: input.config.labels.automation,
         stageLabel: input.config.labels.changeProposal,
-        appLogin,
+        app,
+        repository,
     });
     // The confirmed pull request is the only one this run will ever open for these
     // issues; the intent may go now that the read-back agrees with it.

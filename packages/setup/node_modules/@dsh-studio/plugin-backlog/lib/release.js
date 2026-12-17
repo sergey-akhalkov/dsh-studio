@@ -443,81 +443,6 @@ export async function planReleaseWindow(input) {
         });
     }
     state.issues = [...window.value.issues];
-    const classifications = new Map();
-    let archivedFeature = false;
-    let archivedBreaking = false;
-    const archivedBlockers = [];
-    for (const directory of [...archived].sort()) {
-        const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options);
-        for (const artifact of ['design.md', 'tasks.md']) {
-            const shownArtifact = await input.git.run('git', ['show', `${head}:${directory}/${artifact}`], options);
-            if (shownArtifact.exitCode !== 0) {
-                return finishPlan(state, {
-                    decision: 'blocked',
-                    classification: 'maintenance',
-                    reason: `the archived change ${directory} is incomplete: ${artifact} is missing from ${head}`,
-                });
-            }
-        }
-        const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`], options);
-        if (listed.exitCode !== 0) {
-            fail(`the delta specs of ${directory} could not be listed: ${firstLine(listed.stderr)}`);
-        }
-        const deltaTexts = new Map();
-        for (const path of listed.stdout.split(/\r?\n/u).map((line) => line.trim())) {
-            if (!path.endsWith('/spec.md'))
-                continue;
-            const capability = /\/specs\/([^/]+)\/spec\.md$/u.exec(path)?.[1];
-            if (capability === undefined)
-                continue;
-            const shown = await input.git.run('git', ['show', `${head}:${path}`], options);
-            if (shown.exitCode !== 0) {
-                // A listed delta that cannot be read must not classify as absent.
-                return finishPlan(state, {
-                    decision: 'blocked',
-                    classification: 'maintenance',
-                    reason: `the delta spec ${path} of ${directory} could not be read from ${head}; the release class cannot be decided`,
-                });
-            }
-            deltaTexts.set(capability, shown.stdout);
-        }
-        const declared = declaredCapabilities(proposal);
-        const missing = declared.filter((capability) => !deltaTexts.has(capability));
-        if (missing.length > 0) {
-            return finishPlan(state, {
-                decision: 'blocked',
-                classification: 'maintenance',
-                reason: `the archived change ${directory} declares capabilit${missing.length === 1 ? 'y' : 'ies'} ${missing.join(', ')} without a delta spec; the archived change is incomplete`,
-            });
-        }
-        const name = directory.slice(directory.lastIndexOf('/') + 1).replace(/^\d{4}-\d{2}-\d{2}-/u, '');
-        // Each delta is classified on its own, and removal wins unconditionally
-        // over an addition in another delta: no joined text can hide a removal.
-        let addsCapability = false;
-        let removal;
-        for (const text of [proposal, ...deltaTexts.values()]) {
-            const classified = classifyChangeText(text);
-            if (classified.addsCapability)
-                addsCapability = true;
-            if (classified.removal !== undefined && removal === undefined)
-                removal = classified.removal;
-        }
-        classifications.set(name, {
-            addsCapability,
-            ...(removal === undefined ? {} : { removal }),
-        });
-        if (removal !== undefined) {
-            archivedBreaking = true;
-            archivedBlockers.push(`the archived change ${name} removes ${removal}`);
-        }
-        if (addsCapability)
-            archivedFeature = true;
-        state.changes.push({
-            name,
-            directory,
-            issues: window.value.changes.get(name) ?? [],
-        });
-    }
     let mergedPullRequests = [];
     let repositoryOwner = '';
     if (input.gh !== undefined) {
@@ -598,6 +523,137 @@ export async function planReleaseWindow(input) {
     const rawLog = logRecords(log.stdout);
     const windowShas = new Set(rawLog.map((record) => record.sha));
     const inWindow = mergedPullRequests.filter((entry) => entry.mergeCommit !== undefined && windowShas.has(entry.mergeCommit));
+    // Every confirmed automation implementation merge must map to exactly one
+    // archived change in the target tree with complete readable artifacts,
+    // independent of any Refs line in its description.
+    const confirmedChanges = new Map();
+    for (const entry of inWindow) {
+        if (!confirmedAutomation(entry))
+            continue;
+        confirmedChanges.set(entry.number, entry.headRefName.slice(IMPLEMENTATION_PREFIX.length));
+    }
+    if (confirmedChanges.size > 0) {
+        const tree = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', 'openspec/changes/archive'], options);
+        if (tree.exitCode !== 0) {
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason: `the archived changes of ${head.slice(0, 12)} could not be listed: ${firstLine(tree.stderr)}; the release class requires complete artifacts`,
+            });
+        }
+        const dirsByChange = new Map();
+        for (const line of tree.stdout.split(/\r?\n/u)) {
+            const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim());
+            if (match?.[1] === undefined)
+                continue;
+            const directory = `openspec/changes/archive/${match[1]}`;
+            const name = match[1].replace(/^\d{4}-\d{2}-\d{2}-/u, '');
+            const list = dirsByChange.get(name) ?? [];
+            list.push(directory);
+            dirsByChange.set(name, list);
+        }
+        for (const [number, changeName] of confirmedChanges) {
+            const dirs = dirsByChange.get(changeName) ?? [];
+            if (dirs.length !== 1 || dirs[0] === undefined) {
+                return finishPlan(state, {
+                    decision: 'blocked',
+                    classification: 'maintenance',
+                    reason: `the implementation pull request #${String(number)} (${changeName}) has ${dirs.length === 0 ? 'no' : String(dirs.length)} archived ${dirs.length === 0 ? 'change' : 'changes'} with a proposal.md in ${head.slice(0, 12)}; the release class requires complete artifacts`,
+                });
+            }
+            const directory = dirs[0];
+            const listedSpecs = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`], options);
+            const deltaPaths = listedSpecs.exitCode === 0
+                ? listedSpecs.stdout
+                    .split(/\r?\n/u)
+                    .map((line) => line.trim())
+                    .filter((line) => line.endsWith('/spec.md'))
+                : [];
+            if (deltaPaths.length === 0) {
+                return finishPlan(state, {
+                    decision: 'blocked',
+                    classification: 'maintenance',
+                    reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec in ${head.slice(0, 12)}; the release class cannot be decided`,
+                });
+            }
+            archived.add(directory);
+        }
+    }
+    const classifications = new Map();
+    let archivedFeature = false;
+    let archivedBreaking = false;
+    const archivedBlockers = [];
+    for (const directory of [...archived].sort()) {
+        const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options);
+        for (const artifact of ['design.md', 'tasks.md']) {
+            const shownArtifact = await input.git.run('git', ['show', `${head}:${directory}/${artifact}`], options);
+            if (shownArtifact.exitCode !== 0) {
+                return finishPlan(state, {
+                    decision: 'blocked',
+                    classification: 'maintenance',
+                    reason: `the archived change ${directory} is incomplete: ${artifact} is missing from ${head}`,
+                });
+            }
+        }
+        const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`], options);
+        if (listed.exitCode !== 0) {
+            fail(`the delta specs of ${directory} could not be listed: ${firstLine(listed.stderr)}`);
+        }
+        const deltaTexts = new Map();
+        for (const path of listed.stdout.split(/\r?\n/u).map((line) => line.trim())) {
+            if (!path.endsWith('/spec.md'))
+                continue;
+            const capability = /\/specs\/([^/]+)\/spec\.md$/u.exec(path)?.[1];
+            if (capability === undefined)
+                continue;
+            const shown = await input.git.run('git', ['show', `${head}:${path}`], options);
+            if (shown.exitCode !== 0) {
+                // A listed delta that cannot be read must not classify as absent.
+                return finishPlan(state, {
+                    decision: 'blocked',
+                    classification: 'maintenance',
+                    reason: `the delta spec ${path} of ${directory} could not be read from ${head}; the release class cannot be decided`,
+                });
+            }
+            deltaTexts.set(capability, shown.stdout);
+        }
+        const declared = declaredCapabilities(proposal);
+        const missing = declared.filter((capability) => !deltaTexts.has(capability));
+        if (missing.length > 0) {
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason: `the archived change ${directory} declares capabilit${missing.length === 1 ? 'y' : 'ies'} ${missing.join(', ')} without a delta spec; the archived change is incomplete`,
+            });
+        }
+        const name = directory.slice(directory.lastIndexOf('/') + 1).replace(/^\d{4}-\d{2}-\d{2}-/u, '');
+        // Each delta is classified on its own, and removal wins unconditionally
+        // over an addition in another delta: no joined text can hide a removal.
+        let addsCapability = false;
+        let removal;
+        for (const text of [proposal, ...deltaTexts.values()]) {
+            const classified = classifyChangeText(text);
+            if (classified.addsCapability)
+                addsCapability = true;
+            if (classified.removal !== undefined && removal === undefined)
+                removal = classified.removal;
+        }
+        classifications.set(name, {
+            addsCapability,
+            ...(removal === undefined ? {} : { removal }),
+        });
+        if (removal !== undefined) {
+            archivedBreaking = true;
+            archivedBlockers.push(`the archived change ${name} removes ${removal}`);
+        }
+        if (addsCapability)
+            archivedFeature = true;
+        state.changes.push({
+            name,
+            directory,
+            issues: window.value.changes.get(name) ?? [],
+        });
+    }
     const dependencyMerges = inWindow.filter((entry) => entry.headRefName.startsWith('automation/dependencies/'));
     const dependencyShas = new Set();
     for (const entry of dependencyMerges) {

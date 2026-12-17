@@ -10,6 +10,29 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { numberedTasks } from './tasks.js';
 const SPEC_RECORD = 'spec-review';
 const TASK_RULE = 'task-review';
+/** The settled result identity shared by readiness and the host feed. */
+export function settledTaskUnitKey(entry) {
+    if (entry.unitKey !== undefined)
+        return entry.unitKey;
+    if (entry.covered !== undefined && entry.covered.length > 0) {
+        return `covered:${[...entry.covered].sort().join(',')}`;
+    }
+    return 'tasks';
+}
+/** Refuse an integration review's live fallback while the index is conflicted or unreadable. */
+export async function integrationLiveFallbackRefusal(input) {
+    if (input.fallbackCategory === 'unmerged-index') {
+        return 'the Git index has unresolved entries; complete or abort the merge before the integration review';
+    }
+    const unmerged = await unmergedPaths(input.workspace, input.runGit, input.signal);
+    if (unmerged === undefined) {
+        return 'the Git index state of the change worktree cannot be read; repair the repository and retry';
+    }
+    if (unmerged.length > 0) {
+        return `the Git index has unresolved entries (${unmerged.slice(0, 5).join(', ')}); complete or abort the merge before the integration review`;
+    }
+    return undefined;
+}
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -220,7 +243,7 @@ export async function evaluateIntegrationReadiness(input) {
     });
     const latestByUnit = new Map();
     for (const entry of relevantSettled) {
-        const key = entry.unitKey ?? 'tasks';
+        const key = settledTaskUnitKey(entry);
         const previous = latestByUnit.get(key);
         if (previous === undefined || Date.parse(entry.settledAt) >= Date.parse(previous.settledAt)) {
             latestByUnit.set(key, entry);

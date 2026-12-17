@@ -357,6 +357,8 @@ export interface ManagedCheckpointSnapshot {
     readonly inventory: readonly ManagedCheckpointObligation[];
     readonly checkpointReferencedLaneIds?: readonly string[];
     readonly occupiedReservationIds?: readonly string[];
+    /** Occupancy verified against the same resource class the wait requires. */
+    readonly occupiedByResource?: Readonly<Record<string, readonly string[]>>;
     readonly confirmedStarts?: readonly ManagedConfirmedStart[];
     readonly assessmentCurrent?: boolean;
     readonly assessmentDeadline?: number;
