@@ -14,6 +14,14 @@ import {
   verifyEvidence,
 } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
+import { taskReviewCoverage } from '../src/host/parity.ts'
+import {
+  localReviewRecordPath,
+  type ReviewRecord,
+  writeLocalReviewRecord,
+  writePortableApproval,
+} from '../src/host/review.ts'
+import { taskIdOf } from '../src/host/tasks.ts'
 
 const TEMP_DIRECTORIES: string[] = []
 
@@ -1319,7 +1327,15 @@ describe('reviewed revision evidence', () => {
         scopeDigest: digest,
         reviewedHead: reviewed,
         verdict: 'PASS',
-        findings: [],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Deferred integration observation',
+            evidence: 'the observation stays in the local record',
+            fix: 'schedule it',
+          },
+        ],
         target: { provider: 'spawn' },
         time: '2026-01-01T00:00:00.000Z',
       })}\n`,
@@ -1420,35 +1436,102 @@ describe('reviewed revision evidence', () => {
     const worktree = await scopedCurrentWorktreeDigest(root, 'auth', spec, defaultGit)
     expect(worktree).toBe(digest)
     const wholeSpecDigest = reviewDigest({ scope: 'whole', specDigest: spec })
-    const localRecord = `${JSON.stringify({
-      rule: 'integration-review',
+    const taskId = taskIdOf('Add the engine')
+    const taskRecord: ReviewRecord = {
+      definition: 'task-review',
+      rule: 'task-review',
       change: 'auth',
-      phase: 'integration',
-      scope: 'whole',
-      digest,
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      digest: reviewDigest({ scope: 'task', specDigest: spec, tree: digest }),
       verdict: 'PASS',
       findings: [
         {
           severity: 'P1',
-          class: 'missing-test',
-          title: 'deferred observation',
-          evidence: 'local review record',
+          class: 'docs-drift',
+          title: 'Deferred task observation',
+          evidence: 'the observation stays in the local task record',
           fix: 'schedule it',
         },
       ],
       target: { provider: 'spawn' },
+      reviewer: 'codex',
       time: '2026-01-01T00:00:00.000Z',
-    })}\n`
-    await writeArtifact(
-      root,
-      '.dsh/workflows/records/task-review/auth/tasks/0123456789abcdef.json',
-      localRecord,
-    )
-    await writeArtifact(
-      root,
-      'openspec/changes/auth/reviews/0123456789abcdef.json',
-      `${JSON.stringify({ verdict: 'PASS', findings: [] })}\n`,
-    )
+    }
+    expect((await writeLocalReviewRecord(root, taskRecord)).ok).toBe(true)
+    expect((await writePortableApproval(root, taskRecord)).ok).toBe(true)
+    const specRecord: ReviewRecord = {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest: wholeSpecDigest,
+      verdict: 'PASS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'docs-drift',
+          title: 'Deferred whole-spec observation',
+          evidence: 'the observation stays in the local spec record',
+          fix: 'schedule it',
+        },
+      ],
+      target: { provider: 'spawn' },
+      reviewer: 'codex',
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    expect((await writeLocalReviewRecord(root, specRecord)).ok).toBe(true)
+    const taskRecordPath = localReviewRecordPath({
+      definition: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+    })
+    const specRecordPath = localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'spec',
+    })
+    const taskEvidence = {
+      kind: 'record',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      task: taskId,
+      verdict: 'PASS',
+      path: taskRecordPath,
+    } as unknown as Evidence
+    const specEvidence = {
+      kind: 'record',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      verdict: 'PASS',
+      digest: 'current',
+      path: specRecordPath,
+    } as unknown as Evidence
+    expect(taskReviewCoverage(root, 'auth')).toMatchObject({ ok: true })
+    expect(
+      (
+        await verifyEvidence(taskEvidence, {
+          workspace: root,
+          values: { name: 'auth', taskId },
+        })
+      ).ok,
+    ).toBe(true)
+    expect(
+      (
+        await verifyEvidence(specEvidence, {
+          workspace: root,
+          values,
+        })
+      ).ok,
+    ).toBe(true)
     expect(await currentSpecDigest(root, 'auth')).toBe(spec)
     expect(reviewDigest({ scope: 'whole', specDigest: spec })).toBe(wholeSpecDigest)
     expect(await scopedCurrentWorktreeDigest(root, 'auth', spec, defaultGit)).toBe(digest)
@@ -1461,6 +1544,35 @@ describe('reviewed revision evidence', () => {
         })
       ).ok,
     ).toBe(true)
+    const portable = JSON.parse(
+      await readFile(
+        join(root, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(portable).toMatchObject({ verdict: 'PASS', findings: [] })
+    expect(Object.keys(portable)).not.toContain('previous')
+    // The local records really retain the P1 observations that were deferred.
+    for (const recordPath of [taskRecordPath, specRecordPath]) {
+      const record = JSON.parse(await readFile(join(root, recordPath), 'utf8')) as ReviewRecord
+      expect(record.verdict).toBe('PASS')
+      expect(record.findings).toMatchObject([{ severity: 'P1' }])
+    }
+    const integration = JSON.parse(
+      await readFile(
+        join(
+          root,
+          '.dsh',
+          'workflows',
+          'records',
+          'integration-review',
+          'auth',
+          'integration.json',
+        ),
+        'utf8',
+      ),
+    ) as ReviewRecord
+    expect(integration.findings).toMatchObject([{ severity: 'P1' }])
 
     await writeArtifact(root, 'openspec/changes/auth/issues.md', 'Deferred P1 observations\n')
     const changedSpec = await currentSpecDigest(root, 'auth')
@@ -1468,6 +1580,14 @@ describe('reviewed revision evidence', () => {
     expect(reviewDigest({ scope: 'whole', specDigest: changedSpec ?? '' })).not.toBe(
       wholeSpecDigest,
     )
+    expect(
+      (
+        await verifyEvidence(specEvidence, {
+          workspace: root,
+          values,
+        })
+      ).ok,
+    ).toBe(false)
     expect(
       (
         await verifyEvidence(integrationEvidence, {

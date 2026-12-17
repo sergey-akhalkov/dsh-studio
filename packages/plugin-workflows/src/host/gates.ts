@@ -7,6 +7,7 @@ import { requestMainStep } from './executors.js'
 import { PLAN_LANE_ID } from './lanes.js'
 import { type ManagedCheckpointGateContext, verifyCapacityWait } from './parity.js'
 import type { WorkflowReceipt } from './receipts.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
   addViolation,
   incrementTurnBlocks,
@@ -443,7 +444,7 @@ export function evaluateTurnClose(input: TurnCloseInput): TurnCloseOutcome {
           `step "${step.id}" has a failed dispatch${cause}; retry it with workflows resume before the close`,
         )
       }
-      const text = `the review step "${step.id}" is ${failed?.state ?? 'open'}${failed?.state === 'failed' ? cause : ''}; the review gate has no refusal budget, so fix reproduced P0 blockers and defer P1 observations in local review records, then retry`
+      const text = `the review step "${step.id}" is ${failed?.state ?? 'open'}${failed?.state === 'failed' ? cause : ''}; the review gate has no refusal budget, so ${FINDINGS_REPAIR_GUIDANCE}, then retry`
       return reviewRefusal(input, step.id, text)
     }
     const blocks = blocksForTurn(input.run)

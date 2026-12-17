@@ -8,6 +8,7 @@ import { currentSpecDigest } from '../src/host/evidence.ts'
 import type { SubagentRunner } from '../src/host/executors.ts'
 import { defaultGit } from '../src/host/git.ts'
 import {
+  localReviewRecordPath,
   portableApprovalPath,
   type ReviewRecord,
   type ReviewRunInput,
@@ -1932,8 +1933,15 @@ describe('review scheduler retries and publication', () => {
       verdict: 'FINDINGS',
       findings: [
         {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+        {
           severity: 'P1',
-          class: 'missing-test',
+          class: 'state-persistence',
           title: 'No test',
           evidence: 'the change has no test',
           fix: 'add the test',
@@ -1952,11 +1960,26 @@ describe('review scheduler retries and publication', () => {
     const step = run.steps.find((entry) => entry.id === 'review')
     expect(step?.state).toBe('blocked')
     expect(step?.reason).toContain(`task: "${TASK_ID}"`)
+    expect(step?.reason).toContain('FINDINGS (2 P0/P1)')
+    expect(step?.reason).toContain(taskDigest)
+    expect(step?.reason).toContain(
+      `record ${localReviewRecordPath({
+        definition: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: TASK_ID,
+      })}`,
+    )
+    expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
       'fix reproduced P0 blockers and defer P1 observations in local review records',
     )
+    expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')
-    expect(step?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 1 })
+    expect(step?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 2 })
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', TASK_ID)), 'utf8'),
+    ).rejects.toThrow()
     // Re-advancing the identical record keeps the reason and timestamp.
     const settled = await readSettledReviewRound({
       workspace: root,

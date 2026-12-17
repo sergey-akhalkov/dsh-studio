@@ -1749,7 +1749,7 @@ describe('the review unit steer', () => {
     expect(reviewUnitText('change-a', unit)).not.toContain('concentrated classes')
   })
 
-  it('keeps the compact status text byte-identical to the pre-class-line form', () => {
+  it('keeps the compact status form with the shared FINDINGS guidance', () => {
     const task = { id: '0123456789abcdef', number: '1.1', text: 'Task', checked: true }
     const recordPath = '.dsh/workflows/records/task-review/change-a/tasks/0123456789abcdef.json'
     const unit: ReviewUnit = {
@@ -1763,7 +1763,7 @@ describe('the review unit steer', () => {
       },
     }
     expect(reviewUnitSummary('change-a', unit)).toBe(
-      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); start a fresh round explicitly only after fixing it`,
+      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and defer P1 observations in local review records, then start a fresh round explicitly`,
     )
   })
 
