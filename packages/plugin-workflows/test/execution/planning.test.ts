@@ -4,6 +4,7 @@ import type {
   AssessmentTrigger,
   AssignmentAttempt,
   AuthorizationRecord,
+  ChangeDependency,
   ExecutableUnit,
   ExecutionChild,
   ExecutionLane,
@@ -13,11 +14,13 @@ import {
   type DependencyFact,
   type DependencyWorld,
   dependencyClosure,
+  evaluateChangeDependencies,
   evaluateReadiness,
   findDependencyCycles,
   findWriteConflicts,
   type LaneDependencyInput,
   pathsOverlap,
+  reconcileDependentInputs,
   revisionContains,
 } from '../../src/host/execution/dependencies.ts'
 import {
@@ -1774,6 +1777,226 @@ describe('dependency release and conflict analysis', () => {
     expect(dependencyClosure({ a: ['b'], b: ['a'], c: ['a'] }).get('c')).toEqual(
       new Set(['a', 'b']),
     )
+  })
+})
+
+describe('change-level dependency scheduling', () => {
+  const dependency = (
+    change: string,
+    predecessor: string,
+    kind: ChangeDependency['kind'],
+    requiredRevision?: string,
+  ): ChangeDependency => ({
+    id: `${change}:${predecessor}:${kind}`,
+    change,
+    predecessor,
+    kind,
+    prerequisite: kind === 'completion' ? 'archive and accepted main spec' : `${kind} input`,
+    ...(requiredRevision === undefined ? {} : { requiredRevision }),
+  })
+  const parentRevision = (childCheckoutParents: Record<string, readonly string[]>) => ({
+    facts: [
+      {
+        kind: 'contract_committed' as const,
+        targetId: 'backlog',
+        revision: 'contract-v1',
+        verifiedAt: 1,
+      },
+      {
+        kind: 'implementation_ready' as const,
+        targetId: 'backlog',
+        revision: 'impl-v1',
+        verifiedAt: 2,
+      },
+    ],
+    commitParents: {
+      'child-base': ['impl-v1'],
+      'impl-v1': ['contract-v1'],
+      ...childCheckoutParents,
+    },
+    checkouts: { daily: 'child-base' },
+  })
+
+  it('releases contract and implementation work against a pinned parent revision while completion waits for archive and main spec', () => {
+    const changes = [
+      { change: 'backlog' },
+      {
+        change: 'daily',
+        dependencies: [
+          dependency('daily', 'backlog', 'contract', 'contract-v1'),
+          dependency('daily', 'backlog', 'implementation', 'impl-v1'),
+          dependency('daily', 'backlog', 'completion', 'archive-v1'),
+        ],
+      },
+      { change: 'unrelated', dependencies: [] },
+    ]
+    const waiting = evaluateChangeDependencies({ changes, world: parentRevision({}) })
+    const daily = waiting.changes.find((entry) => entry.change === 'daily')
+    expect(daily).toMatchObject({
+      implementationReady: true,
+      completionReady: false,
+      deferredOperations: ['completion'],
+    })
+    expect(waiting.readyChangeIds).toEqual(['backlog', 'daily', 'unrelated'])
+    expect(waiting.completionReadyChangeIds).toEqual(['backlog', 'unrelated'])
+
+    const completeWorld = {
+      ...parentRevision({}),
+      facts: [
+        ...parentRevision({}).facts,
+        {
+          kind: 'change_archived' as const,
+          targetId: 'backlog',
+          revision: 'archive-v1',
+          verifiedAt: 3,
+        },
+        {
+          kind: 'main_spec_accepted' as const,
+          targetId: 'backlog',
+          revision: 'archive-v1',
+          verifiedAt: 4,
+        },
+      ],
+    }
+    const complete = evaluateChangeDependencies({ changes, world: completeWorld })
+    expect(complete.changes.find((entry) => entry.change === 'daily')).toMatchObject({
+      implementationReady: true,
+      completionReady: true,
+      deferredOperations: [],
+    })
+    expect(complete.completionReadyChangeIds).toContain('daily')
+
+    const archiveOnly = evaluateChangeDependencies({
+      changes,
+      world: {
+        ...completeWorld,
+        facts: completeWorld.facts.filter((fact) => fact.kind !== 'main_spec_accepted'),
+      },
+    })
+    expect(archiveOnly.changes.find((entry) => entry.change === 'daily')).toMatchObject({
+      implementationReady: true,
+      completionReady: false,
+      deferredOperations: ['completion'],
+    })
+    const stalePinned = evaluateChangeDependencies({
+      changes,
+      world: {
+        ...parentRevision({}),
+        facts: parentRevision({}).facts.map((fact) =>
+          fact.kind === 'implementation_ready' ? { ...fact, revision: 'impl-v2' } : fact,
+        ),
+      },
+    })
+    expect(stalePinned.changes.find((entry) => entry.change === 'daily')?.implementationReady).toBe(
+      false,
+    )
+  })
+
+  it('reports missing predecessors and cycles without blocking unrelated changes', () => {
+    const missing = evaluateChangeDependencies({
+      changes: [
+        {
+          change: 'dependent',
+          dependencies: [dependency('dependent', 'absent-parent', 'contract')],
+        },
+        { change: 'other', dependencies: [] },
+      ],
+      world: { facts: [] },
+    })
+    expect(missing.missingPredecessors).toEqual([
+      { change: 'dependent', predecessor: 'absent-parent', kind: 'contract' },
+    ])
+    expect(missing.readyChangeIds).toEqual(['other'])
+    expect(missing.changes.find((entry) => entry.change === 'dependent')).toMatchObject({
+      ready: false,
+      deferredOperations: ['implementation', 'completion'],
+    })
+
+    const cyclic = evaluateChangeDependencies({
+      changes: [
+        { change: 'a', dependencies: [dependency('a', 'b', 'implementation')] },
+        { change: 'b', dependencies: [dependency('b', 'a', 'implementation')] },
+        { change: 'other', dependencies: [] },
+      ],
+      world: { facts: [] },
+    })
+    expect(cyclic.cycles.length).toBeGreaterThan(0)
+    expect(cyclic.readyChangeIds).toEqual(['other'])
+    expect(cyclic.changes.find((entry) => entry.change === 'a')?.ready).toBe(false)
+    expect(cyclic.changes.find((entry) => entry.change === 'b')?.ready).toBe(false)
+  })
+
+  it('reconsiders only affected consumers when a parent revision changes', () => {
+    const result = reconcileDependentInputs({
+      tracked: [
+        {
+          consumer: 'daily',
+          predecessor: 'backlog',
+          kind: 'implementation',
+          pinnedRevision: 'impl-v1',
+          inputPaths: ['packages/backlog/src'],
+        },
+        {
+          consumer: 'docs-consumer',
+          predecessor: 'backlog',
+          kind: 'contract',
+          pinnedRevision: 'impl-v1',
+          inputPaths: ['docs'],
+        },
+        {
+          consumer: 'other-consumer',
+          predecessor: 'other-parent',
+          kind: 'implementation',
+          pinnedRevision: 'other-v1',
+        },
+        {
+          consumer: 'already-refreshed',
+          predecessor: 'backlog',
+          kind: 'implementation',
+          pinnedRevision: 'impl-v2',
+          inputPaths: ['packages/backlog/src'],
+        },
+      ],
+      updates: [
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v1',
+          newRevision: 'impl-v2',
+          changedPaths: ['packages/backlog/src/index.ts'],
+        },
+      ],
+    })
+    expect(result.affected).toEqual([
+      {
+        consumer: 'daily',
+        predecessor: 'backlog',
+        kind: 'implementation',
+        previousRevision: 'impl-v1',
+        newRevision: 'impl-v2',
+        affectedPaths: ['packages/backlog/src/index.ts'],
+        requiresReconciliation: true,
+        requiresFreshVerification: true,
+      },
+    ])
+    expect(result.unaffected).toEqual(['docs-consumer', 'other-consumer'])
+    expect(result.alreadyReconciled).toEqual(['already-refreshed'])
+
+    const unpinned = reconcileDependentInputs({
+      tracked: [
+        {
+          consumer: 'daily',
+          predecessor: 'backlog',
+          kind: 'contract',
+          pinnedRevision: 'impl-v1',
+        },
+      ],
+      updates: [{ change: 'backlog', previousRevision: 'impl-v1', newRevision: 'impl-v2' }],
+    })
+    expect(unpinned.affected[0]).toMatchObject({
+      consumer: 'daily',
+      requiresReconciliation: true,
+      requiresFreshVerification: true,
+    })
   })
 })
 

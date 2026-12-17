@@ -4,11 +4,15 @@
  * contract can release interface consumers before producer behavior is done.
  */
 
+import type { ChangeDependency, ChangeDependencyKind } from './contracts.js'
+
 export type PrerequisiteKind =
   | 'contract_committed'
   | 'implementation_ready'
   | 'review_passed'
   | 'integrated'
+  | 'change_archived'
+  | 'main_spec_accepted'
   | 'resource_released'
   | 'owner_decision_received'
 
@@ -159,6 +163,20 @@ export function evaluatePrerequisite(
     return null
   }
   if (prerequisite.kind === 'resource_released') return null
+  if (prerequisite.kind === 'change_archived' || prerequisite.kind === 'main_spec_accepted') {
+    if (
+      prerequisite.requiredRevision !== undefined &&
+      fact.revision !== prerequisite.requiredRevision
+    ) {
+      return {
+        code: 'PREREQUISITE_REVISION_MISMATCH',
+        prerequisite,
+        message: `${prerequisite.kind}:${prerequisite.targetId} is at ${fact.revision ?? 'no revision'}, required ${prerequisite.requiredRevision}`,
+        releaseCondition: releaseConditionFor(prerequisite),
+      }
+    }
+    return null
+  }
   if (prerequisite.kind === 'integrated') {
     if (
       prerequisite.requiredRevision !== undefined &&
@@ -434,3 +452,299 @@ export function findWriteConflicts(claims: readonly PathClaim[]): readonly Write
 export type SharedOutputPolicy =
   | { readonly ownerChildId: string }
   | { readonly serializedIntegration: string }
+
+export type ChangeOperation = 'implementation' | 'completion'
+
+export interface ChangeDependencyInput {
+  readonly change: string
+  readonly dependencies?: readonly ChangeDependency[]
+}
+
+export interface ChangeReadiness {
+  readonly change: string
+  readonly ready: boolean
+  readonly implementationReady: boolean
+  readonly completionReady: boolean
+  readonly satisfied: readonly LanePrerequisite[]
+  readonly blockers: readonly PrerequisiteBlocker[]
+  readonly deferredOperations: readonly ChangeOperation[]
+}
+
+export interface ChangeReadinessReport {
+  readonly changes: readonly ChangeReadiness[]
+  readonly cycles: readonly (readonly string[])[]
+  readonly readyChangeIds: readonly string[]
+  readonly completionReadyChangeIds: readonly string[]
+  readonly missingPredecessors: readonly {
+    readonly change: string
+    readonly predecessor: string
+    readonly kind: ChangeDependencyKind
+  }[]
+}
+
+/** Translate an explicit change dependency into lane prerequisite facts. */
+export function changePrerequisitesFor(dependency: ChangeDependency): readonly LanePrerequisite[] {
+  switch (dependency.kind) {
+    case 'contract':
+      return [
+        {
+          kind: 'contract_committed',
+          targetId: dependency.predecessor,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: dependency.requiredRevision }),
+        },
+      ]
+    case 'implementation':
+      return [
+        {
+          kind: 'implementation_ready',
+          targetId: dependency.predecessor,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: dependency.requiredRevision }),
+        },
+      ]
+    case 'completion':
+      return [
+        {
+          kind: 'change_archived',
+          targetId: dependency.predecessor,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: dependency.requiredRevision }),
+        },
+        {
+          kind: 'main_spec_accepted',
+          targetId: dependency.predecessor,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: dependency.requiredRevision }),
+        },
+      ]
+  }
+}
+
+interface ChangeSubsetEvaluation {
+  readonly blockers: ReadonlyMap<string, PrerequisiteBlocker[]>
+  readonly satisfied: ReadonlyMap<string, LanePrerequisite[]>
+  readonly cycles: readonly (readonly string[])[]
+  readonly cycleMembers: ReadonlySet<string>
+}
+
+function evaluateChangeSubset(
+  changes: readonly ChangeDependencyInput[],
+  world: DependencyWorld,
+  include: (kind: ChangeDependencyKind) => boolean,
+): ChangeSubsetEvaluation {
+  const known = new Set(changes.map((entry) => entry.change))
+  const edges: Record<string, string[]> = {}
+  const blockers = new Map<string, PrerequisiteBlocker[]>()
+  const satisfied = new Map<string, LanePrerequisite[]>()
+  for (const change of changes) {
+    edges[change.change] = []
+    const changeBlockers: PrerequisiteBlocker[] = []
+    const changeSatisfied: LanePrerequisite[] = []
+    for (const dependency of change.dependencies ?? []) {
+      if (!include(dependency.kind)) continue
+      for (const prerequisite of changePrerequisitesFor(dependency)) {
+        const blocker = evaluatePrerequisite(prerequisite, world, change.change)
+        if (blocker === null) {
+          changeSatisfied.push(prerequisite)
+        } else {
+          changeBlockers.push(blocker)
+          if (known.has(dependency.predecessor)) {
+            edges[change.change]?.push(dependency.predecessor)
+          }
+        }
+      }
+    }
+    blockers.set(change.change, changeBlockers)
+    satisfied.set(change.change, changeSatisfied)
+  }
+  const cycles = findDependencyCycles(edges)
+  const cycleMembers = new Set<string>()
+  for (const cycle of cycles) for (const member of cycle) cycleMembers.add(member)
+  return { blockers, satisfied, cycles, cycleMembers }
+}
+
+/**
+ * Evaluate change-level contract, implementation and completion prerequisites.
+ * Implementation waits only for contract/implementation inputs; completion
+ * additionally waits for the predecessor's verified archive and accepted main
+ * specification. Missing predecessors and cycles affect only their consumers.
+ */
+export function evaluateChangeDependencies(input: {
+  readonly changes: readonly ChangeDependencyInput[]
+  readonly world: DependencyWorld
+}): ChangeReadinessReport {
+  const implementation = evaluateChangeSubset(
+    input.changes,
+    input.world,
+    (kind) => kind === 'contract' || kind === 'implementation',
+  )
+  const completion = evaluateChangeSubset(input.changes, input.world, () => true)
+  const known = new Set(input.changes.map((entry) => entry.change))
+  const missing: Array<{
+    readonly change: string
+    readonly predecessor: string
+    readonly kind: ChangeDependencyKind
+  }> = []
+  const seenMissing = new Set<string>()
+  for (const change of input.changes) {
+    for (const dependency of change.dependencies ?? []) {
+      if (known.has(dependency.predecessor)) continue
+      const key = `${change.change}\u0000${dependency.predecessor}\u0000${dependency.kind}`
+      if (seenMissing.has(key)) continue
+      seenMissing.add(key)
+      missing.push({
+        change: change.change,
+        predecessor: dependency.predecessor,
+        kind: dependency.kind,
+      })
+    }
+  }
+  const changes = input.changes
+    .map((entry): ChangeReadiness => {
+      const implementationBlockers = implementation.blockers.get(entry.change) ?? []
+      const completionBlockers = completion.blockers.get(entry.change) ?? []
+      const implementationCycle = implementation.cycleMembers.has(entry.change)
+      const completionCycle = completion.cycleMembers.has(entry.change)
+      const implementationReady = !implementationCycle && implementationBlockers.length === 0
+      const completionReady = !completionCycle && completionBlockers.length === 0
+      const deferredOperations: ChangeOperation[] = []
+      if (!implementationReady) deferredOperations.push('implementation')
+      if (!completionReady) deferredOperations.push('completion')
+      return {
+        change: entry.change,
+        ready: implementationReady,
+        implementationReady,
+        completionReady,
+        satisfied: [...new Set(completion.satisfied.get(entry.change) ?? [])],
+        blockers: [...implementationBlockers, ...completionBlockers],
+        deferredOperations,
+      }
+    })
+    .sort((left, right) => left.change.localeCompare(right.change))
+  const cycleKeys = new Set<string>()
+  const cycles: Array<readonly string[]> = []
+  for (const cycle of [...implementation.cycles, ...completion.cycles]) {
+    const key = cycle.join('\u0000')
+    if (cycleKeys.has(key)) continue
+    cycleKeys.add(key)
+    cycles.push(cycle)
+  }
+  return {
+    changes,
+    cycles,
+    readyChangeIds: changes
+      .filter((entry) => entry.implementationReady)
+      .map((entry) => entry.change),
+    completionReadyChangeIds: changes
+      .filter((entry) => entry.completionReady)
+      .map((entry) => entry.change),
+    missingPredecessors: missing,
+  }
+}
+
+export interface TrackedChangeInput {
+  readonly consumer: string
+  readonly predecessor: string
+  readonly kind: ChangeDependencyKind
+  readonly pinnedRevision?: string
+  readonly inputPaths?: readonly string[]
+}
+
+export interface ParentRevisionObservation {
+  readonly change: string
+  readonly previousRevision: string
+  readonly newRevision: string
+  readonly changedPaths?: readonly string[]
+}
+
+export interface AffectedConsumer {
+  readonly consumer: string
+  readonly predecessor: string
+  readonly kind: ChangeDependencyKind
+  readonly previousRevision: string
+  readonly newRevision: string
+  readonly affectedPaths: readonly string[]
+  readonly requiresReconciliation: true
+  readonly requiresFreshVerification: true
+}
+
+export interface ReconcileConsumersResult {
+  readonly affected: readonly AffectedConsumer[]
+  readonly unaffected: readonly string[]
+  readonly alreadyReconciled: readonly string[]
+}
+
+/**
+ * Reconsider tracked consumers when a parent revision moves. A changed parent
+ * input affects only consumers pinned to the prior revision; independent work
+ * and consumers already pinned to the new revision retain their evidence.
+ */
+export function reconcileDependentInputs(input: {
+  readonly tracked: readonly TrackedChangeInput[]
+  readonly updates: readonly ParentRevisionObservation[]
+}): ReconcileConsumersResult {
+  const busy = new Map<string, ParentRevisionObservation>()
+  for (const update of input.updates) {
+    if (update.previousRevision === update.newRevision) continue
+    busy.set(update.change, update)
+  }
+  const affected: AffectedConsumer[] = []
+  const unaffected: string[] = []
+  const alreadyReconciled: string[] = []
+  for (const tracked of input.tracked) {
+    const update = busy.get(tracked.predecessor)
+    if (update === undefined) {
+      unaffected.push(tracked.consumer)
+      continue
+    }
+    if (tracked.pinnedRevision === update.newRevision) {
+      alreadyReconciled.push(tracked.consumer)
+      continue
+    }
+    if (
+      tracked.pinnedRevision !== undefined &&
+      tracked.pinnedRevision !== update.previousRevision
+    ) {
+      unaffected.push(tracked.consumer)
+      continue
+    }
+    const affectedPaths =
+      tracked.inputPaths === undefined || update.changedPaths === undefined
+        ? [...(update.changedPaths ?? [])]
+        : update.changedPaths.filter((path) =>
+            tracked.inputPaths?.some((inputPath) => pathsOverlap(path, inputPath)),
+          )
+    if (
+      tracked.inputPaths !== undefined &&
+      update.changedPaths !== undefined &&
+      affectedPaths.length === 0
+    ) {
+      unaffected.push(tracked.consumer)
+      continue
+    }
+    affected.push({
+      consumer: tracked.consumer,
+      predecessor: tracked.predecessor,
+      kind: tracked.kind,
+      previousRevision: update.previousRevision,
+      newRevision: update.newRevision,
+      affectedPaths: [...affectedPaths].sort(),
+      requiresReconciliation: true,
+      requiresFreshVerification: true,
+    })
+  }
+  return {
+    affected: affected.sort(
+      (left, right) =>
+        left.consumer.localeCompare(right.consumer) ||
+        left.predecessor.localeCompare(right.predecessor),
+    ),
+    unaffected: [...new Set(unaffected)].sort(),
+    alreadyReconciled: [...new Set(alreadyReconciled)].sort(),
+  }
+}
