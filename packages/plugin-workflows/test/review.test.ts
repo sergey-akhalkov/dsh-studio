@@ -1441,6 +1441,29 @@ describe('parseReviewVerdict', () => {
     expect(parseReviewVerdict(bad, DIGEST).ok).toBe(false)
   })
 
+  it('rejects missing or null findings on full and focused verdicts', () => {
+    for (const fields of [{}, { findings: null }]) {
+      const full = parseReviewVerdict(
+        fenced({ digest: DIGEST, verdict: 'PASS', ...fields }),
+        DIGEST,
+      )
+      expect(full.ok).toBe(false)
+      if (!full.ok) expect(full.error).toContain('findings must be a list')
+      const focused = parseReviewVerdict(
+        fenced({
+          digest: DIGEST,
+          verdict: 'PASS',
+          previous: [{ id: 'f1', status: 'closed' }],
+          ...fields,
+        }),
+        DIGEST,
+        [{ id: 'f1', severity: 'P0' }],
+      )
+      expect(focused.ok).toBe(false)
+      if (!focused.ok) expect(focused.error).toContain('findings must be a list')
+    }
+  })
+
   it('accepts one bare JSON verdict without a fence', () => {
     const bare = JSON.stringify({ digest: DIGEST, verdict: 'PASS', findings: [] })
     expect(parseReviewVerdict(bare, DIGEST)).toMatchObject({ ok: true, verdict: 'PASS' })
@@ -5281,6 +5304,100 @@ describe('focused finding severity sequence', () => {
     ) as Record<string, unknown>
     expect(approval).toMatchObject({ verdict: 'PASS', findings: [] })
     expect(await reviewUnits(root, 'auth')).toEqual([])
+  })
+
+  it('rejects missing or null findings as invalid output on full and focused verdicts without approval', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string
+      readonly fields: Record<string, unknown>
+    }> = [
+      { label: 'missing findings', fields: {} },
+      { label: 'null findings', fields: { findings: null } },
+    ]
+    for (const testCase of cases) {
+      // Full review: a missing or null findings field is invalid output, never PASS.
+      const full = await checkedTask()
+      const fullResult = await runRound(
+        full.root,
+        full.taskText,
+        full.taskId,
+        TREE_BEFORE,
+        fenced({
+          digest: focusedDigest(TREE_BEFORE),
+          verdict: 'PASS',
+          ...testCase.fields,
+        }),
+      )
+      expect(fullResult.record?.verdict, testCase.label).toBe('ERROR')
+      expect(fullResult.record?.failureClass, testCase.label).toBe('invalid-output')
+      expect(fullResult.error, testCase.label).toContain('findings must be a list')
+      await expect(
+        readFile(join(full.root, portableApprovalPath('auth', full.taskId)), 'utf8'),
+      ).rejects.toThrow()
+      expect(
+        (await reviewUnits(full.root, 'auth'))?.some((unit) =>
+          unit.missing.some((task) => task.id === full.taskId),
+        ),
+      ).toBe(true)
+
+      // Focused re-review after a recorded P0 FINDINGS: the same invalid shape
+      // cannot close f1 or publish a portable approval.
+      const focused = await checkedTask()
+      const first = await runRound(
+        focused.root,
+        focused.taskText,
+        focused.taskId,
+        TREE_BEFORE,
+        fenced({
+          digest: focusedDigest(TREE_BEFORE),
+          verdict: 'FINDINGS',
+          findings: [testFinding({ severity: 'P0', title: 'Original blocker' })],
+        }),
+      )
+      expect(first.record?.verdict).toBe('FINDINGS')
+      let prompt = ''
+      const second = await runRound(
+        focused.root,
+        focused.taskText,
+        focused.taskId,
+        TREE_AFTER,
+        fenced({
+          digest: focusedDigest(TREE_AFTER),
+          verdict: 'PASS',
+          previous: [{ id: 'f1', status: 'closed' }],
+          ...testCase.fields,
+        }),
+        { capturePrompt: (value) => (prompt = value) },
+      )
+      expect(prompt).toMatch(/^## Previous findings$/mu)
+      expect(second.record?.verdict, testCase.label).toBe('ERROR')
+      expect(second.record?.failureClass, testCase.label).toBe('invalid-output')
+      expect(second.error, testCase.label).toContain('findings must be a list')
+      await expect(
+        readFile(join(focused.root, portableApprovalPath('auth', focused.taskId)), 'utf8'),
+      ).rejects.toThrow()
+      const local = JSON.parse(
+        await readFile(
+          join(
+            focused.root,
+            localReviewRecordPath({
+              definition: 'task-review',
+              change: 'auth',
+              scope: 'task',
+              taskId: focused.taskId,
+            }),
+          ),
+          'utf8',
+        ),
+      ) as ReviewRecord
+      expect(local.verdict).toBe('ERROR')
+      expect(local.failureClass).toBe('invalid-output')
+      expect(
+        (await reviewUnits(focused.root, 'auth'))?.some((unit) =>
+          unit.missing.some((task) => task.id === focused.taskId),
+        ),
+      ).toBe(true)
+    }
   })
 })
 
