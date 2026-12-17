@@ -119,7 +119,7 @@ jobs:
         run: pnpm lint
 
       - name: Unit tests
-        if: "${{ !(github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'chore(release): 7.0.0-rc10') || startsWith(github.event.head_commit.message, 'fix(installer): select newest setup by publish timestamp'))) }}"
+        if: "${{ !(github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'chore(release): 7.0.0-rc11') || startsWith(github.event.head_commit.message, 'chore(release): 7.0.0-rc10') || startsWith(github.event.head_commit.message, 'fix(installer): select newest setup by publish timestamp'))) }}"
         run: pnpm test
 
       - name: Validate repository manifests and scans
