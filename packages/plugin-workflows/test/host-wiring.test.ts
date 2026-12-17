@@ -12474,6 +12474,10 @@ describe('workflows tool live wiring', () => {
       'execution_begin',
       'execution_status',
       'execution_stop',
+      'integration_enqueue',
+      'integration_status',
+      'integration_verify',
+      'integration_integrate',
     ])
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')

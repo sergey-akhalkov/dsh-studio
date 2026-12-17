@@ -30,6 +30,10 @@ export const WORKFLOWS_TOOL_ACTIONS = [
   'execution_begin',
   'execution_status',
   'execution_stop',
+  'integration_enqueue',
+  'integration_status',
+  'integration_verify',
+  'integration_integrate',
 ] as const
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number]
 
@@ -58,6 +62,26 @@ export interface WorkflowsToolRequest {
   readonly parallel?: boolean
   /** execution_status and execution_stop only: the execution to inspect or stop. */
   readonly executionId?: string
+  /** integration_enqueue only: the prepared changes to freeze; omitted selects every prepared change. */
+  readonly changes?: readonly string[]
+  /** integration_enqueue and integration_integrate: the target base reference. */
+  readonly base?: string
+  /** integration_status, integration_verify and integration_integrate: one recorded batch. */
+  readonly batchId?: string
+}
+
+export interface WorkflowsOrchestrationHost {
+  enqueueIntegrationBatches(input: {
+    readonly base: string
+    readonly changes?: readonly string[]
+  }): Promise<unknown>
+  integrationQueueStatus(input: { readonly batchId?: string }): Promise<unknown>
+  verifyIntegrationBatch(input: { readonly batchId: string }): Promise<unknown>
+  integrateChange(input: {
+    readonly change: string
+    readonly base: string
+    readonly batchId?: string
+  }): Promise<unknown>
 }
 
 /** The read-time liveness of one review step: the executor, its unit, or nothing. */
@@ -139,6 +163,8 @@ export interface WorkflowsToolHost {
   note?(input: NoteInput): Promise<string>
   /** The continuous execution facade; absent means the capability is unavailable. */
   readonly execution?: ExecutionService
+  /** Host-bound Change Lead orchestration and root integration queue facade. */
+  readonly orchestration?: WorkflowsOrchestrationHost
   /** Host-verified caller identity for execution actions. */
   readonly executionCaller?: ExecutionCaller
 }
@@ -173,6 +199,9 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     'completion',
     'parallel',
     'executionId',
+    'changes',
+    'base',
+    'batchId',
   ])
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) {
@@ -227,6 +256,28 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const section = text('section')
   const reason = text('reason')
   const executionId = text('executionId')
+  const base = text('base')
+  const batchId = text('batchId')
+  if (base !== undefined && (/\s/u.test(base) || base.length > 200)) {
+    fail('base must be a single Git ref or commit id')
+  }
+  if (batchId !== undefined && (/\s/u.test(batchId) || batchId.length > 200)) {
+    fail('batchId must be a single recorded batch identity')
+  }
+  let changes: string[] | undefined
+  if (args.changes !== undefined) {
+    if (!Array.isArray(args.changes) || args.changes.length === 0) {
+      fail('changes must be a non-empty array of change names')
+    }
+    const unique: string[] = []
+    for (const entry of args.changes) {
+      if (typeof entry !== 'string' || !CHANGE_NAME.test(entry)) {
+        fail('changes entries must be plain kebab-case change names')
+      }
+      if (!unique.includes(entry)) unique.push(entry)
+    }
+    changes = unique
+  }
   const all = args.all
   if (all !== undefined && typeof all !== 'boolean') fail('all must be a boolean')
   let scope: ScopeInput | undefined
@@ -331,6 +382,32 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   if (action !== 'execution_status' && action !== 'execution_stop' && executionId !== undefined) {
     fail('executionId is available only to execution_status and execution_stop')
   }
+  if (changes !== undefined && action !== 'integration_enqueue') {
+    fail('changes is available only to integration_enqueue')
+  }
+  if (
+    base !== undefined &&
+    action !== 'integration_enqueue' &&
+    action !== 'integration_integrate'
+  ) {
+    fail('base is available only to integration_enqueue and integration_integrate')
+  }
+  if (
+    batchId !== undefined &&
+    action !== 'integration_verify' &&
+    action !== 'integration_integrate'
+  ) {
+    fail('batchId is available only to integration_verify and integration_integrate')
+  }
+  if (action === 'integration_enqueue' && base === undefined) {
+    fail('integration_enqueue needs a target base')
+  }
+  if (action === 'integration_verify' && batchId === undefined) {
+    fail('integration_verify needs a batchId')
+  }
+  if (action === 'integration_integrate' && (change === undefined || base === undefined)) {
+    fail('integration_integrate needs a change and a target base')
+  }
   return {
     action: action as WorkflowsToolAction,
     ...(all === undefined ? {} : { all }),
@@ -347,6 +424,9 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     ...(completion === undefined ? {} : { completion }),
     ...(parallel === undefined ? {} : { parallel }),
     ...(executionId === undefined ? {} : { executionId }),
+    ...(changes === undefined ? {} : { changes }),
+    ...(base === undefined ? {} : { base }),
+    ...(batchId === undefined ? {} : { batchId }),
   }
 }
 
@@ -857,6 +937,50 @@ export async function executeWorkflowsTool(
         await execution.stop(caller, { executionId: request.executionId }),
       )
     }
+    case 'integration_enqueue':
+    case 'integration_status':
+    case 'integration_verify':
+    case 'integration_integrate': {
+      if (host.orchestration === undefined) {
+        return serializeOrchestrationResponse({
+          ok: false,
+          code: 'CAPABILITY_UNAVAILABLE',
+          reason: 'Change Lead orchestration is not available on this Host',
+        })
+      }
+      if (request.action === 'integration_enqueue') {
+        if (request.base === undefined) fail('integration_enqueue needs a target base')
+        return serializeOrchestrationResponse(
+          await host.orchestration.enqueueIntegrationBatches({
+            base: request.base,
+            ...(request.changes === undefined ? {} : { changes: request.changes }),
+          }),
+        )
+      }
+      if (request.action === 'integration_status') {
+        return serializeOrchestrationResponse(
+          await host.orchestration.integrationQueueStatus(
+            request.batchId === undefined ? {} : { batchId: request.batchId },
+          ),
+        )
+      }
+      if (request.action === 'integration_verify') {
+        if (request.batchId === undefined) fail('integration_verify needs a batchId')
+        return serializeOrchestrationResponse(
+          await host.orchestration.verifyIntegrationBatch({ batchId: request.batchId }),
+        )
+      }
+      if (request.change === undefined || request.base === undefined) {
+        fail('integration_integrate needs a change and a target base')
+      }
+      return serializeOrchestrationResponse(
+        await host.orchestration.integrateChange({
+          change: request.change,
+          base: request.base,
+          ...(request.batchId === undefined ? {} : { batchId: request.batchId }),
+        }),
+      )
+    }
   }
 }
 
@@ -873,4 +997,25 @@ function serializeExecutionResponse(response: ExecutionResponse<unknown>): strin
       { retryable: true },
     ),
   )
+}
+
+/** Serialize one bounded orchestration/queue response for the existing text tool transport. */
+function serializeOrchestrationResponse(response: unknown): string {
+  let text: string
+  try {
+    text = JSON.stringify(response)
+  } catch {
+    text = JSON.stringify({
+      ok: false,
+      code: 'INTERNAL_ERROR',
+      reason: 'the orchestration response is not serializable',
+    })
+  }
+  if (typeof text !== 'string') text = 'null'
+  if (text.length <= MAX_EXECUTION_RESPONSE_CHARS) return text
+  return JSON.stringify({
+    ok: false,
+    code: 'INTERNAL_ERROR',
+    reason: 'the orchestration response exceeded the bounded tool transport limit',
+  })
 }

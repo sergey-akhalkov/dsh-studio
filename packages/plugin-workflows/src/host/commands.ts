@@ -28,6 +28,8 @@ export interface WorkflowCommandHost {
   install(path: string): Promise<{ readonly id: string }>
   adopt(name: string): Promise<{ readonly ok: boolean; readonly reason?: string }>
   status(): Promise<string>
+  /** Bounded Change Lead integration queue status; absent means unsupported. */
+  integrationQueueStatus?(): Promise<string>
 }
 
 export type WorkflowCommandResult =
@@ -74,6 +76,22 @@ export async function runWorkflowCommand(
     // The review status names every due lane and its live run; a delivery bound
     // here would silently drop the last lanes, so the status is delivered whole.
     return { kind: 'result', text: await host.status() }
+  }
+  if (action === 'integration') {
+    if (host.integrationQueueStatus === undefined) {
+      return { kind: 'error', text: 'the integration queue is unavailable on this Host' }
+    }
+    if (rest.length > 0 && !(rest.length === 1 && rest[0]?.toLowerCase() === 'status')) {
+      return { kind: 'error', text: 'usage: /workflows integration [status]' }
+    }
+    try {
+      return { kind: 'result', text: await host.integrationQueueStatus() }
+    } catch (error) {
+      return {
+        kind: 'error',
+        text: bounded(String(error instanceof Error ? error.message : error)),
+      }
+    }
   }
   if (action === 'run') {
     const id = rest[0]
@@ -142,7 +160,7 @@ export async function runWorkflowCommand(
   }
   return {
     kind: 'error',
-    text: 'usage: /workflows [run <id> | resume <runId> | install <path> | adopt <name> | status]',
+    text: 'usage: /workflows [run <id> | resume <runId> | install <path> | adopt <name> | integration [status] | status]',
   }
 }
 
