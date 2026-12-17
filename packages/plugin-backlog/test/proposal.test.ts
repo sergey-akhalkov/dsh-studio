@@ -1320,6 +1320,8 @@ function openRunner(overrides: {
           body: currentBody,
           labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
           author: { login: overrides.author ?? 'app/dsh-agent' },
+          headRepository: { nameWithOwner: 'owner/name' },
+          headRepositoryOwner: { login: 'owner' },
           state: 'OPEN',
         }),
       )
@@ -1831,7 +1833,12 @@ interface CapOptions {
   /** Hide the created pull requests from `gh pr list` (the owner closed them). */
   readonly hideCreated?: () => boolean
   /** Override the read-back facts to model a foreign or edited pull request. */
-  readonly viewOverride?: () => { readonly author?: string; readonly body?: string }
+  readonly viewOverride?: () => {
+    readonly author?: string
+    readonly authorId?: number
+    readonly body?: string
+    readonly headRepository?: string
+  }
 }
 
 /** A checkout and tracker stub that remembers the branches and pull requests of one run. */
@@ -1885,7 +1892,12 @@ function capRunner(state: CapState, options: CapOptions = {}): Stub {
           baseRefName: 'main',
           body: override?.body ?? made?.body,
           labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
-          author: { login: override?.author ?? 'app/dsh-agent' },
+          author: {
+            login: override?.author ?? 'app/dsh-agent',
+            ...(override?.authorId === undefined ? {} : { id: override.authorId }),
+          },
+          headRepository: { nameWithOwner: override?.headRepository ?? 'owner/name' },
+          headRepositoryOwner: { login: 'owner' },
           state: 'OPEN',
         }),
       )
@@ -2400,6 +2412,59 @@ describe('proposal run authority', () => {
       ),
     ).rejects.toThrow(/not authored by the app dsh-agent\[bot\]/u)
     expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(false)
+  })
+
+  it('refuses pending recovery when the app login matches but the account id or repository differs', async () => {
+    const scenario = async (override: {
+      readonly authorId?: number
+      readonly headRepository?: string
+    }) => {
+      const directory = await tempRoot()
+      await writeIdentity(directory, {
+        appLogin: 'dsh-agent[bot]',
+        appAccountId: 17,
+        ownerLogin: 'owner',
+        monitorLogin: 'dsh-agent[bot]',
+      })
+      const state: CapState = { branch: 'main', created: [] }
+      let viewFails = true
+      const stub = capRunner(state, {
+        viewFails: () => viewFails,
+        viewOverride: () => ({
+          author: 'app/dsh-agent',
+          body: 'Plan summary without backlinks\n',
+          ...(override.authorId === undefined ? {} : { authorId: override.authorId }),
+          ...(override.headRepository === undefined
+            ? {}
+            : { headRepository: override.headRepository }),
+        }),
+      })
+      await holdLock(directory)
+      const tool = proposalTool(directory, stub, { reviews: passEveryReview() })
+      await tool.execute({ action: 'select', runId: 'run-1' }, exec)
+      await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+      await writePlan(directory, 'add-a', 'Fixes #7\n')
+      await expect(
+        tool.execute(
+          { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+          exec,
+        ),
+      ).rejects.toThrow(/could not be read back/u)
+      viewFails = false
+      await expect(
+        tool.execute(
+          { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+          exec,
+        ),
+      ).rejects.toThrow(/not authored by the app|repository pair/u)
+      expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(
+        false,
+      )
+      expect((await readProposalRun(directory, 'run-1'))?.pending).toBeDefined()
+      expect((await readProposalRun(directory, 'run-1'))?.published).toBe(1)
+    }
+    await scenario({ authorId: 19 })
+    await scenario({ authorId: 17, headRepository: 'someone-else/name' })
   })
 
   it('spends nothing when the create itself reports a failure', async () => {

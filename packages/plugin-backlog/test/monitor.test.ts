@@ -300,6 +300,71 @@ function ok(stdout = ''): CommandResult {
   return { exitCode: 0, stdout, stderr: '' }
 }
 
+const ARCHIVE_SUCCESSOR_FILES: Readonly<Record<string, string>> = {
+  'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+  'openspec/changes/auth/tasks.md': '- [x] 1.1 Done\n',
+  'openspec/changes/auth/specs/auth/spec.md':
+    '## ADDED Requirements\n\n### Requirement: New\n\nThe system SHALL archive.\n',
+}
+const ARCHIVE_SPEC_BEFORE =
+  '# Auth Specification\n\n## Purpose\nOriginal purpose.\n\n## Requirements\n'
+const ARCHIVE_SPEC_AFTER = `${ARCHIVE_SPEC_BEFORE}\n### Requirement: New\n\nThe system SHALL archive.\n`
+
+/** A valid H1 -> H2 archive-only git response for monitor successor proofs. */
+function archiveSuccessorGitResult(args: readonly string[]): CommandResult | undefined {
+  if (args[0] === 'rev-list' && args.includes('--parents')) return ok(`${NEXT} ${HEAD}\n`)
+  if (args[0] === 'diff' && args.includes('--name-status')) {
+    const entries = Object.keys(ARCHIVE_SUCCESSOR_FILES).map(
+      (path) =>
+        `R100\t${path}\topenspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
+    )
+    entries.push('M\topenspec/specs/auth/spec.md')
+    return ok(`${entries.join('\n')}\n`)
+  }
+  if (args[0] === 'ls-tree') {
+    const revision = args[4]
+    const prefix = args[6] ?? ''
+    let paths: string[] = []
+    if (
+      revision === HEAD &&
+      (prefix === 'openspec/changes/auth' || prefix.startsWith('openspec/changes/auth/'))
+    ) {
+      const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES).filter((path) => path.startsWith(normalized))
+    } else if (revision === NEXT && prefix.startsWith('openspec/changes/archive')) {
+      const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
+      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES)
+        .map(
+          (path) =>
+            `openspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
+        )
+        .filter((path) => path.startsWith(normalized))
+    }
+    return ok(paths.map((path) => `${path}\0`).join(''))
+  }
+  if (args[0] === 'show') {
+    const spec = args[1] ?? ''
+    const separator = spec.indexOf(':')
+    const revision = spec.slice(0, separator)
+    const path = spec.slice(separator + 1)
+    if (path === 'openspec/specs/auth/spec.md') {
+      if (revision === HEAD) return ok(ARCHIVE_SPEC_BEFORE)
+      if (revision === NEXT) return ok(ARCHIVE_SPEC_AFTER)
+    }
+    if (revision === HEAD && ARCHIVE_SUCCESSOR_FILES[path] !== undefined) {
+      return ok(ARCHIVE_SUCCESSOR_FILES[path] ?? '')
+    }
+    const archivePrefix = 'openspec/changes/archive/2026-01-01-auth/'
+    if (revision === NEXT && path.startsWith(archivePrefix)) {
+      const original = `openspec/changes/auth/${path.slice(archivePrefix.length)}`
+      if (ARCHIVE_SUCCESSOR_FILES[original] !== undefined) {
+        return ok(ARCHIVE_SUCCESSOR_FILES[original] ?? '')
+      }
+    }
+  }
+  return undefined
+}
+
 class Stub implements CommandRunner {
   readonly calls: Array<{ readonly args: readonly string[] }> = []
 
@@ -976,15 +1041,11 @@ describe('monitor context and successor rules', () => {
         resolveRoot: () => legacy.root,
         gh: legacy.gh,
         git: new Stub((command, args) =>
-          command === 'git' && args[0] === 'rev-list'
-            ? ok(`${parents}\n`)
-            : command === 'git' && args[0] === 'diff'
-              ? ok(
-                  `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nR100\topenspec/changes/auth/tasks.md\topenspec/changes/archive/2026-01-01-auth/tasks.md\nM\topenspec/specs/auth/spec.md\n`,
-                )
-              : command === 'git' && args[0] === 'ls-tree'
-                ? ok('')
-                : ok(),
+          command !== 'git'
+            ? ok()
+            : args[0] === 'rev-list'
+              ? ok(`${parents}\n`)
+              : (archiveSuccessorGitResult(args) ?? ok()),
         ),
         token: () => Promise.resolve('app-token'),
         api: legacy.api,
@@ -3497,6 +3558,125 @@ describe('monitor P0 regressions', () => {
     expect(['approve', 'merge']).not.toContain(reviewBody?.action)
   })
 
+  it('keeps the archive merge cancelled after confirm-reply until restoration and fresh approval', async () => {
+    const ownerBody = 'Please revise the implementation before merging.'
+    const ownerRemark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 901,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: ownerBody,
+          },
+        ],
+      }),
+      IDENTITY,
+    ).find((remark) => remark.id === 'comment:901')
+    if (ownerRemark === undefined) throw new Error('missing owner remark')
+    const current = await harness({
+      headRefOid: NEXT,
+      headRefName: 'automation/impl/auth',
+      comments: [
+        {
+          id: 901,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: ownerBody,
+        },
+        {
+          id: 902,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Revised in the next revision.\n\n${replyMarker(ownerRemark)}`,
+        },
+      ],
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T01:30:00.000Z',
+      },
+    })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    let archiveAtDelivery: Record<string, unknown> | undefined
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: async () => {
+          archiveAtDelivery = (await readMonitorRecord(current.root, 5))?.archive as
+            | Record<string, unknown>
+            | undefined
+          return { accepted: true }
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    expect(archiveAtDelivery?.interruptedAt).toBeTypeOf('string')
+    expect((await readMonitorRecord(current.root, 5))?.archive?.interruptedAt).toBeTypeOf('string')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    const confirmed = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:901'] })
+    const afterReply = await readMonitorRecord(current.root, 5)
+    expect(afterReply?.processedRemarks?.['comment:901']).toBe(ownerRemark.revision)
+    expect(afterReply?.archive?.interruptedAt).toBeTypeOf('string')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+  })
+
   it('identifies every inline review comment by its own id and confirms only its own thread', () => {
     const remarks = outstandingRemarks(
       entry({
@@ -4169,13 +4349,8 @@ describe('monitor P0 regressions', () => {
         if (first !== undefined) first.state = 'DISMISSED'
         return ok()
       }
-      if (args[0] === 'rev-list') return ok(`${NEXT} ${HEAD}\n`)
-      if (args[0] === 'diff') {
-        return ok(
-          `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
-        )
-      }
-      if (args[0] === 'ls-tree') return ok('')
+      const archive = archiveSuccessorGitResult(args)
+      if (archive !== undefined) return archive
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
@@ -4227,6 +4402,59 @@ describe('monitor P0 regressions', () => {
     expect(listCall?.args).toContain('1000')
   })
 
+  it('never asks gh for the unsupported baseRepository field and still verifies the repository pair', async () => {
+    const current = await harness({ headRefName: 'automation/change/auth' })
+    const original = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        (args[1] === 'list' || args[1] === 'view') &&
+        args.includes('--json')
+      ) {
+        const fields = args[args.indexOf('--json') + 1] ?? ''
+        expect(fields.split(',')).not.toContain('baseRepository')
+      }
+      const result = await original(command, args)
+      if (
+        command === 'gh' &&
+        args[0] === 'pr' &&
+        (args[1] === 'list' || args[1] === 'view') &&
+        result.exitCode === 0
+      ) {
+        const data = JSON.parse(result.stdout) as unknown
+        const strip = (entry: unknown): void => {
+          if (typeof entry === 'object' && entry !== null) {
+            delete (entry as Record<string, unknown>).baseRepository
+          }
+        }
+        if (Array.isArray(data)) data.forEach(strip)
+        else strip(data)
+        return ok(JSON.stringify(data))
+      }
+      return result
+    }
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('approve')
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, { processedReviews: [5] })
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(merged.ok).toBe(true)
+  })
+
   it('converts an old H2 wait without a stored H2 approval from proven H1 evidence', async () => {
     const current = await harness({
       headRefOid: NEXT,
@@ -4266,13 +4494,7 @@ describe('monitor P0 regressions', () => {
       resolveRoot: () => current.root,
       gh: current.gh,
       git: new Stub((command, args) =>
-        command === 'git' && args[0] === 'rev-list'
-          ? ok(`${NEXT} ${HEAD}\n`)
-          : command === 'git' && args[0] === 'diff'
-            ? ok(
-                `R100\topenspec/changes/auth/proposal.md\topenspec/changes/archive/2026-01-01-auth/proposal.md\nM\topenspec/specs/auth/spec.md\n`,
-              )
-            : ok(''),
+        command === 'git' ? (archiveSuccessorGitResult(args) ?? ok('')) : ok(''),
       ),
       token: () => Promise.resolve('app-token'),
       api: current.api,

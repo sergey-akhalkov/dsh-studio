@@ -99,9 +99,10 @@ function scenarioFixture(input: Scenario): {
   const head = input.headEqualsTag === true ? TAG_COMMIT : HEAD
   const commits = input.commits ?? []
   const archived = input.archived ?? []
-  const specPaths = archived.flatMap((entry) =>
-    Object.keys(entry.specs ?? {}).map((path) => `${entry.directory}/${path}`),
-  )
+  const specPaths = archived.flatMap((entry) => [
+    `${entry.directory}/proposal.md`,
+    ...Object.keys(entry.specs ?? {}).map((path) => `${entry.directory}/${path}`),
+  ])
   const git = new Stub((command, args) => {
     if (command !== 'git') return failed(`unexpected command ${command}`)
     const sub = args[0]
