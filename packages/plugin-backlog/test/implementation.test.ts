@@ -224,7 +224,11 @@ function laneStatusApi(
       const lane = /-lane-[a-z0-9-]+-(\d+)$/u.exec(workspace)
       const verdicts = lane?.[1] === undefined ? undefined : lanes[Number(lane[1])]
       const unit = request.kind === 'task' ? 'the change' : (request.sectionKey ?? '')
-      const verdict = verdicts?.[unit]
+      const keyOf = (title: string): string =>
+        /^(\d+(?:\.\d+)*)\.?(?:\s|$)/u.exec(title)?.[1] ?? title.replace(/\s+/gu, ' ').trim()
+      const verdict =
+        verdicts?.[unit] ??
+        Object.entries(verdicts ?? {}).find(([title]) => keyOf(title) === unit)?.[1]
       const checkedTaskIds = request.assignedTaskIds ?? []
       return Promise.resolve({
         status:
@@ -689,6 +693,9 @@ describe('eligible-change selection', () => {
     })
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/direct-one\n')
+      }
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
       if (command === 'git' && args[0] === 'ls-tree') return ok('')
       return ok()
@@ -791,6 +798,9 @@ describe('eligible-change selection', () => {
       gitCalls.push([...args])
       if (args[0] === 'fetch') return ok()
       if (args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/direct-plan\n')
+      }
       if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
       if (args[0] === 'ls-tree') return ok('')
       if (args[0] === 'switch') return ok()
@@ -884,6 +894,9 @@ describe('eligible-change selection', () => {
       gitCalls.push([...args])
       if (args[0] === 'fetch') return ok()
       if (args[0] === 'rev-parse' && args[1] === '--verify') return ok(`${SHA}\n`)
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/existing-direct\n')
+      }
       if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
       if (args[0] === 'ls-tree') return ok('')
       if (args[0] === 'switch') return ok()
@@ -1105,7 +1118,10 @@ describe('lane dispatch and review waits', () => {
     const worktreeAdds: string[] = []
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
-      if (args[0] === '-C') return ok(`${SHA}\n`)
+      if (args[0] === '-C') {
+        if (args.includes('--abbrev-ref')) return ok('automation/impl/auth-lane-1\n')
+        return ok(`${SHA}\n`)
+      }
       if (args[0] === 'fetch') return ok()
       if (args[0] === 'worktree' && args[1] === 'add') {
         const laneBranchName = args[3] ?? ''
@@ -1580,6 +1596,11 @@ async function dispatchedWorkspace(tasks: string): Promise<string> {
     now: NOW,
     clock: CLOCK,
   })
+  await writeIdentity(root, {
+    appLogin: 'dsh-agent[bot]',
+    ownerLogin: 'owner',
+    monitorLogin: 'dsh-agent[bot]',
+  })
   return root
 }
 
@@ -1613,10 +1634,15 @@ function pullRequestStub(
           number: 77,
           headRefName: 'automation/impl/auth',
           baseRefName: 'main',
+          headRefOid: H2,
           body: overrides.body ?? 'Refs #7',
           state: 'OPEN',
+          url: 'https://github.com/owner/repo/pull/77',
           labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
-          ...(overrides.author === undefined ? {} : { author: { login: overrides.author } }),
+          author: { login: overrides.author ?? 'dsh-agent[bot]' },
+          headRepositoryOwner: { login: 'owner' },
+          headRepository: { name: 'repo', owner: { login: 'owner' } },
+          baseRepository: { name: 'repo', owner: { login: 'owner' } },
         }),
       )
     }
@@ -3909,7 +3935,7 @@ describe('lane status through the tool', () => {
       change,
       worktree: laneWorkspace,
       kind: 'section',
-      sectionKey: '2. Second',
+      sectionKey: '2',
       headingOrdinal: 2,
       assignedTaskIds: [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma'), taskIdOf('Delta')],
     })
@@ -4970,6 +4996,9 @@ describe('checkout binding and safe points', () => {
     await holdRunLock(root, 'run-2', manualClock())
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
         return ok(`${SHA}\n`)
       }
@@ -5176,10 +5205,15 @@ function publishableStub(
             number: 77,
             headRefName: 'automation/impl/auth',
             baseRefName: 'main',
+            headRefOid: head(),
             body: 'Refs #7',
             state: 'OPEN',
             url: 'https://github.com/owner/repo/pull/77',
             labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
+            author: { login: 'dsh-agent[bot]' },
+            headRepositoryOwner: { login: 'owner' },
+            headRepository: { name: 'repo', owner: { login: 'owner' } },
+            baseRepository: { name: 'repo', owner: { login: 'owner' } },
           }),
         )
       )
@@ -5246,7 +5280,10 @@ describe('publication intent', () => {
     let lost = true
     const gh = publishableStub({
       counter,
-      list: () => (lost ? '[]' : JSON.stringify([{ number: 77 }])),
+      list: () =>
+        lost
+          ? '[]'
+          : JSON.stringify([{ number: 77, headRefName: 'automation/impl/auth', body: 'Refs #7' }]),
       view: () =>
         lost
           ? failed('the read-back timed out')
@@ -5255,10 +5292,15 @@ describe('publication intent', () => {
                 number: 77,
                 headRefName: 'automation/impl/auth',
                 baseRefName: 'main',
+                headRefOid: H2,
                 body: 'Refs #7',
                 state: 'OPEN',
                 url: 'https://github.com/owner/repo/pull/77',
                 labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
+                author: { login: 'dsh-agent[bot]' },
+                headRepositoryOwner: { login: 'owner' },
+                headRepository: { name: 'repo', owner: { login: 'owner' } },
+                baseRepository: { name: 'repo', owner: { login: 'owner' } },
               }),
             ),
     })
@@ -5313,16 +5355,47 @@ describe('publication intent', () => {
       owner: { job: 'implementation', runId: 'run-1' },
       attempt,
       change: 'auth',
-      data: { destination: 'pr/implementation/auth', revision: H2, branch: 'automation/impl/auth' },
+      data: {
+        destination: 'pr/implementation/auth',
+        revision: H2,
+        branch: 'automation/impl/auth',
+        issues: [7],
+      },
     })
     clock.advance(60_000)
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
     await holdRunLock(root, 'run-2', clock)
     // The next implementation action observes the interrupted run's pull request.
     const observed = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            number: 77,
+            headRefName: 'automation/impl/auth',
+            baseRefName: 'main',
+            headRefOid: H2,
+            body: 'Refs #7',
+            state: 'OPEN',
+            url: 'https://github.com/owner/repo/pull/77',
+            labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
+            author: { login: 'dsh-agent[bot]' },
+            headRepositoryOwner: { login: 'owner' },
+            headRepository: { name: 'repo', owner: { login: 'owner' } },
+            baseRepository: { name: 'repo', owner: { login: 'owner' } },
+          }),
+        )
+      }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-        return ok(JSON.stringify([{ number: 77, url: 'https://github.com/owner/repo/pull/77' }]))
+        return ok(JSON.stringify([{ number: 77, state: 'OPEN' }]))
       }
       if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
         return ok(`${SHA}\n`)
       }

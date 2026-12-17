@@ -4,8 +4,8 @@ import {
   type ClaimRecord,
   clearClaimRecord,
   listClaimRecords,
-  readJournal,
   readClaimRecord,
+  readJournal,
   writeClaimRecord,
 } from './state.js'
 
@@ -130,8 +130,7 @@ async function hasUnsettledPublication(root: string, change: string): Promise<bo
         other.kind === 'publication' &&
         other.key === entry.key &&
         (other.owner?.job ?? '') === (entry.owner?.job ?? '') &&
-        (other.owner?.runId ?? other.runId ?? '') ===
-          (entry.owner?.runId ?? entry.runId ?? '') &&
+        (other.owner?.runId ?? other.runId ?? '') === (entry.owner?.runId ?? entry.runId ?? '') &&
         (other.attempt ?? '') === (entry.attempt ?? '') &&
         (other.phase === 'confirmed' || other.phase === 'published' || other.phase === 'refused'),
     )

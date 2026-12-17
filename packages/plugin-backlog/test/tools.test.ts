@@ -1766,9 +1766,7 @@ describe('backlog claim tool', () => {
     )) as Record<string, unknown>
     expect(renewed).toMatchObject({ action: 'renew', renewed: true })
     harness.clock.now += 40_000
-    expect((await readClaimRecord(root, 'one'))?.expiresAt ?? 0).toBeGreaterThan(
-      harness.clock.now,
-    )
+    expect((await readClaimRecord(root, 'one'))?.expiresAt ?? 0).toBeGreaterThan(harness.clock.now)
   })
 
   it('blocks an expired claim takeover when the remote ref moved to another commit', async () => {
@@ -1802,9 +1800,7 @@ describe('backlog claim tool', () => {
         exec,
       ),
     ).rejects.toThrow(/not the recorded commit/u)
-    expect(
-      harness.calls.slice(before).filter((call) => call.method === 'DELETE'),
-    ).toHaveLength(0)
+    expect(harness.calls.slice(before).filter((call) => call.method === 'DELETE')).toHaveLength(0)
     expect(harness.refs.get('refs/heads/automation/claim/one')).toBe('b'.repeat(40))
     expect(await readClaimRecord(root, 'one')).toMatchObject({
       runId: 'run-a',

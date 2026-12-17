@@ -3,9 +3,10 @@ import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promise
 import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
+import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { appTokenEnv, isAppLogin } from './github.js'
+import { appTokenEnv, isAppAccount, isAppLogin } from './github.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -64,9 +65,7 @@ export const LANE_CAP = 4
 
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
 const COMMIT = /^[0-9a-f]{40}$/u
-const MAX_TREE_FILES = 600
-const MAX_TREE_CHANGES = 100
-const MAX_PR = 100
+const PR_LIST_LIMIT = 1000
 
 /** The assignment-aware status request the workflows engine accepts. */
 export interface AssignmentReviewRequest {
@@ -93,6 +92,7 @@ export interface AssignmentReviewStatus {
     | 'stale'
   readonly current: boolean
   readonly checkedTaskIds?: readonly string[]
+  readonly runId?: string
   readonly reason: string
 }
 
@@ -348,11 +348,6 @@ export async function readTargetTree(input: {
     .split('\0')
     // The archive is every retired change; the bound counts the active tree only.
     .filter((path) => path !== '' && !path.startsWith('openspec/changes/archive/'))
-  if (paths.length > MAX_TREE_FILES) {
-    fail(
-      `the target branch names more than ${String(MAX_TREE_FILES)} active change files; nothing was selected`,
-    )
-  }
   const byChange = new Map<string, Map<string, string>>()
   for (const path of paths) {
     const match = /^openspec\/changes\/([^/]+)\/(.+)$/u.exec(path)
@@ -368,11 +363,6 @@ export async function readTargetTree(input: {
       fail(`a target-branch change file could not be read: ${firstLine(shown.stderr)}`)
     }
     files.set(relativePath, shown.stdout)
-  }
-  if (byChange.size > MAX_TREE_CHANGES) {
-    fail(
-      `the target branch names more than ${String(MAX_TREE_CHANGES)} changes; nothing was selected`,
-    )
   }
   const changes = new Map<string, TreeChange>()
   for (const [change, files] of byChange) {
@@ -475,6 +465,7 @@ export type ImplementationSkipReason =
   | 'strict validation'
   | 'receipt'
   | 'open implementation pull request'
+  | 'pending publication'
   | 'live claim'
   | 'label-driven wait'
 
@@ -512,8 +503,29 @@ function selectionKey(runId: string, change: string, sha: string): string {
   return `${runId}/${change}/${sha}`
 }
 
-/** The open implementation pull request of each change. */
-async function openImplementationPullRequests(input: SelectionInput): Promise<Map<string, number>> {
+/** One open pull-request inventory entry the selection and direct entry reconcile. */
+interface OpenPullRequestEntry {
+  readonly number: number
+  readonly headRefName: string
+  readonly body: string
+  readonly author?: {
+    readonly login?: unknown
+    readonly id?: unknown
+    readonly type?: unknown
+    readonly is_bot?: unknown
+  }
+}
+
+/**
+ * Read every open pull request in complete pages. A list that cannot be read
+ * completely or reaches the page bound is never treated as an empty inventory.
+ */
+async function listOpenPullRequests(input: {
+  readonly root: string
+  readonly gh: CommandRunner
+  readonly token: string
+  readonly signal?: AbortSignal
+}): Promise<OpenPullRequestEntry[]> {
   const listed = await input.gh.run(
     'gh',
     [
@@ -522,9 +534,9 @@ async function openImplementationPullRequests(input: SelectionInput): Promise<Ma
       '--state',
       'open',
       '--limit',
-      String(MAX_PR),
+      String(PR_LIST_LIMIT),
       '--json',
-      'number,headRefName,author',
+      'number,headRefName,body,author',
     ],
     {
       cwd: input.root,
@@ -536,20 +548,89 @@ async function openImplementationPullRequests(input: SelectionInput): Promise<Ma
     fail(`the open pull-request list could not be read: ${firstLine(listed.stderr)}`)
   }
   const parsed = parseJson(listed.stdout, 'gh pr list')
-  const open = new Map<string, number>()
-  if (!Array.isArray(parsed)) return open
-  const identity = await readIdentity(input.root)
+  if (!Array.isArray(parsed)) {
+    fail('the open pull-request list is incomplete: gh pr list returned no array')
+  }
+  if (parsed.length >= PR_LIST_LIMIT) {
+    fail(
+      `the open pull-request inventory reached ${String(PR_LIST_LIMIT)} entries and may be truncated; nothing was selected`,
+    )
+  }
+  const entries: OpenPullRequestEntry[] = []
   for (const entry of parsed) {
     if (!isRecord(entry) || typeof entry.headRefName !== 'string') continue
+    if (typeof entry.number !== 'number' || !Number.isSafeInteger(entry.number)) continue
+    const author = isRecord(entry.author) ? entry.author : undefined
+    entries.push({
+      number: entry.number,
+      headRefName: entry.headRefName,
+      body: typeof entry.body === 'string' ? entry.body : '',
+      ...(author === undefined
+        ? {}
+        : {
+            author: {
+              ...(typeof author.login === 'string' ? { login: author.login } : {}),
+              ...(author.id === undefined ? {} : { id: author.id }),
+              ...(author.type === undefined ? {} : { type: author.type }),
+              ...(author.is_bot === undefined ? {} : { is_bot: author.is_bot }),
+            },
+          }),
+    })
+  }
+  return entries
+}
+
+/** The issue numbers named by exact `Refs #<n>` lines of a pull-request body. */
+function referencedIssues(body: string): number[] {
+  const issues: number[] = []
+  for (const line of body.split(/\r?\n/u)) {
+    const match = /^Refs #(\d+)$/u.exec(line.trim())
+    if (match?.[1] !== undefined) issues.push(Number(match[1]))
+  }
+  return [...new Set(issues)]
+}
+
+/** Whether a publication intent for this change still has no settled outcome. */
+function unsettledPublication(
+  entries: readonly JournalEntry[],
+  change: string,
+): JournalEntry | undefined {
+  const settled = (entry: JournalEntry): boolean =>
+    entries.some(
+      (other) =>
+        other !== entry &&
+        other.kind === 'publication' &&
+        other.key === entry.key &&
+        (other.owner?.job ?? '') === (entry.owner?.job ?? '') &&
+        (other.owner?.runId ?? other.runId ?? '') === (entry.owner?.runId ?? entry.runId ?? '') &&
+        (other.attempt ?? '') === (entry.attempt ?? '') &&
+        (other.phase === 'confirmed' || other.phase === 'published' || other.phase === 'refused'),
+    )
+  return entries.find(
+    (entry) =>
+      entry.kind === 'publication' &&
+      entry.phase === 'attempted' &&
+      (entry.change === change ||
+        entry.key === `implementation-pr/${change}` ||
+        entry.key === `implementation-branch/${change}`) &&
+      !settled(entry),
+  )
+}
+
+/** The open implementation pull request of each change. */
+async function openImplementationPullRequests(input: SelectionInput): Promise<Map<string, number>> {
+  const parsed = await listOpenPullRequests(input)
+  const open = new Map<string, number>()
+  const identity = await readIdentity(input.root)
+  for (const entry of parsed) {
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
-    const author =
-      isRecord(entry.author) && typeof entry.author.login === 'string'
-        ? entry.author.login
-        : undefined
-    if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
-      continue
+    if (identity !== undefined && entry.author !== undefined) {
+      const app =
+        identity.appAccountId === undefined
+          ? identity.appLogin
+          : { login: identity.appLogin, id: identity.appAccountId }
+      if (!isAppAccount(entry.author, app)) continue
     }
-    if (typeof entry.number !== 'number') continue
     const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
     if (change !== '') open.set(change, entry.number)
   }
@@ -620,6 +701,7 @@ export async function selectEligibleChanges(
     listClaimRecords(input.root),
   ])
   const issueBindings = await listIssueBindings(input.root)
+  const journalEntries = (await readJournal(input.root))?.entries ?? []
   const claims = liveClaim(claimRecords, now)
   const candidates: ImplementationCandidate[] = []
   const skipped: ImplementationSkipped[] = []
@@ -641,6 +723,15 @@ export async function selectEligibleChanges(
       })
       continue
     }
+    const pendingPublication = unsettledPublication(journalEntries, change)
+    if (pendingPublication !== undefined) {
+      skipped.push({
+        change,
+        reason: 'pending publication',
+        detail: `${pendingPublication.key} (${pendingPublication.phase})`,
+      })
+      continue
+    }
     const claim = claims.get(change)
     if (claim !== undefined) {
       skipped.push({
@@ -651,22 +742,31 @@ export async function selectEligibleChanges(
       continue
     }
     const coveredIssues = issuesOf(tree.files.get('proposal.md') ?? '')
-    const deferred = coveredIssues
-      .map((issue) => issueBindings.find((binding) => binding.issue === issue))
-      .find(
-        (binding) =>
-          binding !== undefined &&
-          binding.participation === 'label-driven' &&
-          binding.stageHistory.every(
-            (entry) =>
-              entry.stage !== 'apply' || entry.status === 'failed' || entry.status === 'waiting',
-          ),
+    const directAuthorized = (issue: number): boolean =>
+      journalEntries.some(
+        (entry) =>
+          entry.kind === 'reservation' &&
+          entry.phase === 'confirmed' &&
+          entry.change === change &&
+          entry.data?.['kind'] === 'direct-entry' &&
+          Array.isArray(entry.data?.['issues']) &&
+          entry.data['issues'].some((value) => value === issue),
       )
+    const deferred = coveredIssues.find((issue) => {
+      const binding = issueBindings.find((entry) => entry.issue === issue)
+      if (binding === undefined || binding.participation !== 'label-driven') return false
+      if (directAuthorized(issue)) return false
+      const applies = binding.stageHistory.filter(
+        (entry) => entry.stage === 'apply' && entry.change === change,
+      )
+      const latest = applies[applies.length - 1]
+      return latest === undefined || latest.status === 'failed' || latest.status === 'waiting'
+    })
     if (deferred !== undefined) {
       skipped.push({
         change,
         reason: 'label-driven wait',
-        detail: `issue #${String(deferred.issue)} awaits the owner's explicit openspec-apply request`,
+        detail: `issue #${String(deferred)} awaits the owner's explicit openspec-apply request`,
       })
       continue
     }
@@ -708,12 +808,17 @@ export async function selectEligibleChanges(
   // The journal holds this run's confirmed selection: dispatch refuses a change
   // this run never selected, or one it selected at another commit.
   const prior = await readJournal(input.root)
+  const keep = new Set(
+    candidates.map((candidate) => selectionKey(input.runId, candidate.change, sha)),
+  )
   for (const entry of prior?.entries ?? []) {
     if (
       entry.kind === 'reservation' &&
       entry.phase === 'confirmed' &&
       entry.runId === input.runId &&
-      entry.change !== undefined
+      entry.change !== undefined &&
+      entry.key.startsWith(`${input.runId}/${entry.change}/`) &&
+      !keep.has(entry.key)
     ) {
       await appendJournalEntry(input.root, {
         kind: 'reservation',
@@ -721,6 +826,7 @@ export async function selectEligibleChanges(
         phase: 'released',
         runId: input.runId,
         change: entry.change,
+        attempt: randomUUID(),
         data: { sha },
       })
     }
@@ -732,6 +838,7 @@ export async function selectEligibleChanges(
       phase: 'confirmed',
       runId: input.runId,
       change: candidate.change,
+      attempt: randomUUID(),
       data: { sha },
     })
   }
@@ -810,6 +917,47 @@ export interface DirectImplementationInput {
   readonly signal?: AbortSignal
 }
 
+interface LabelChange {
+  readonly active: boolean
+  readonly actor: string
+  readonly eventId: string
+}
+
+/**
+ * The last actual labeled/unlabeled transition of one label across every
+ * actor. A later foreign re-label or any removal cancels the owner's request.
+ */
+function latestLabelChange(events: readonly unknown[], labelName: string): LabelChange | undefined {
+  const relevant: Array<{
+    readonly event: Record<string, unknown>
+    readonly at: number
+    readonly order: number
+  }> = []
+  events.forEach((event, order) => {
+    if (!isRecord(event) || (event.event !== 'labeled' && event.event !== 'unlabeled')) return
+    const label =
+      isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
+    if (label !== labelName) return
+    const at =
+      typeof event.created_at === 'string' && !Number.isNaN(Date.parse(event.created_at))
+        ? Date.parse(event.created_at)
+        : 0
+    relevant.push({ event, at, order })
+  })
+  relevant.sort((left, right) => left.at - right.at || left.order - right.order)
+  const last = relevant[relevant.length - 1]
+  if (last === undefined) return undefined
+  const actor =
+    isRecord(last.event.actor) && typeof last.event.actor.login === 'string'
+      ? last.event.actor.login
+      : ''
+  const eventId =
+    typeof last.event.id === 'number' || typeof last.event.id === 'string'
+      ? String(last.event.id)
+      : `apply:${typeof last.event.created_at === 'string' ? last.event.created_at : ''}`
+  return { active: last.event.event === 'labeled', actor, eventId }
+}
+
 /**
  * Record an authenticated owner `openspec-apply` request for an issue without
  * an adopted proposal. The authorization is bound to the event, issues, change,
@@ -869,9 +1017,20 @@ export async function startDirectImplementation(input: DirectImplementationInput
       reason: `the change "${input.change}" already exists on ${TARGET_BRANCH}; a merged plan uses the receipt path, not direct entry`,
     }
   }
+  const requestedIssues = [...new Set(input.issues)].sort((left, right) => left - right)
+  for (const [existingChange, tree] of changes) {
+    const covered = issuesOf(tree.files.get('proposal.md') ?? '')
+    const overlap = requestedIssues.filter((issue) => covered.includes(issue))
+    if (overlap.length > 0) {
+      return {
+        ok: false,
+        reason: `the change "${existingChange}" already on ${TARGET_BRANCH} covers issue #${String(overlap[0])}; a merged plan uses the receipt path, not direct entry`,
+      }
+    }
+  }
   const events: Record<string, string> = {}
   const discussions: Record<string, readonly IssueDiscussionComment[]> = {}
-  for (const issue of [...new Set(input.issues)]) {
+  for (const issue of requestedIssues) {
     const listed = await input.gh.run(
       'gh',
       ['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${String(issue)}/timeline`],
@@ -887,31 +1046,20 @@ export async function startDirectImplementation(input: DirectImplementationInput
     const timeline = Array.isArray(parsed)
       ? parsed.flatMap((page) => (Array.isArray(page) ? page : [page]))
       : []
-    let activeEvent: string | undefined
-    for (const event of timeline) {
-      if (!isRecord(event) || (event.event !== 'labeled' && event.event !== 'unlabeled')) continue
-      const label =
-        isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : ''
-      if (label !== input.config.labels.apply) continue
-      const actor =
-        isRecord(event.actor) && typeof event.actor.login === 'string' ? event.actor.login : ''
-      if (actor !== owner) continue
-      if (event.event === 'labeled') {
-        activeEvent =
-          typeof event.id === 'number' || typeof event.id === 'string'
-            ? String(event.id)
-            : `apply:${typeof event.created_at === 'string' ? event.created_at : ''}`
-      } else {
-        activeEvent = undefined
-      }
-    }
-    if (activeEvent === undefined) {
+    const change = latestLabelChange(timeline, input.config.labels.apply)
+    const appLogin = identity?.appLogin.trim() ?? ''
+    if (
+      change === undefined ||
+      !change.active ||
+      change.actor !== owner ||
+      (appLogin !== '' && change.actor === appLogin)
+    ) {
       return {
         ok: false,
         reason: `issue #${String(issue)} has no authenticated owner ${input.config.labels.apply} label event; no direct implementation started`,
       }
     }
-    events[String(issue)] = activeEvent
+    events[String(issue)] = change.eventId
     try {
       discussions[String(issue)] = await readIssueDiscussion({
         root: input.root,
@@ -928,11 +1076,85 @@ export async function startDirectImplementation(input: DirectImplementationInput
     }
   }
   const branch = implementationBranch(input.change)
+  const liveNow = (input.clock ?? input.now ?? Date.now)()
+  const openPullRequests = await listOpenPullRequests({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  for (const entry of openPullRequests) {
+    const overlap = referencedIssues(entry.body).filter((issue) => requestedIssues.includes(issue))
+    if (entry.headRefName === branch || overlap.length > 0) {
+      return {
+        ok: false,
+        reason:
+          entry.headRefName === branch
+            ? `an implementation pull request already exists for ${branch}; one pull request per change`
+            : `open pull request #${String(entry.number)} already references issue #${String(overlap[0])}; reconcile it before direct entry`,
+      }
+    }
+  }
+  const journalEntries = (await readJournal(input.root))?.entries ?? []
+  const overlappingDirect = journalEntries.filter(
+    (entry) =>
+      entry.kind === 'reservation' &&
+      entry.phase === 'confirmed' &&
+      entry.data?.['kind'] === 'direct-entry' &&
+      entry.change !== undefined &&
+      entry.change !== input.change &&
+      Array.isArray(entry.data?.['issues']) &&
+      entry.data['issues'].some(
+        (value) => typeof value === 'number' && requestedIssues.includes(value),
+      ),
+  )
+  const existingDirect = overlappingDirect[0]
+  if (existingDirect?.change !== undefined) {
+    return {
+      ok: false,
+      reason: `an existing direct implementation authorization for "${existingDirect.change}" already covers a requested issue; reconcile it first`,
+    }
+  }
+  const pending =
+    unsettledPublication(journalEntries, input.change) ??
+    overlappingDirect
+      .map((entry) =>
+        entry.change === undefined ? undefined : unsettledPublication(journalEntries, entry.change),
+      )
+      .find((entry) => entry !== undefined)
+  if (pending !== undefined) {
+    return {
+      ok: false,
+      reason: `an implementation publication ${pending.key} is still unsettled; reconcile it before direct entry`,
+    }
+  }
+  const claimRecords = await listClaimRecords(input.root)
+  const liveClaimFor = claimRecords.find(
+    (claim) => claim.expiresAt > liveNow && claim.change === input.change && claim.runId !== runId,
+  )
+  if (liveClaimFor !== undefined) {
+    return {
+      ok: false,
+      reason: `the change "${input.change}" is claimed by run "${liveClaimFor.runId}"; direct entry uses its own live claim`,
+    }
+  }
+  const beforeSwitch = await checkoutRefusal({
+    root: input.root,
+    runId,
+    git: input.git,
+    job: PUBLICATION_JOB,
+    action: 'direct implementation branch switch',
+    ...(input.clock === undefined ? {} : { clock: input.clock }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (beforeSwitch !== undefined) return { ok: false, reason: beforeSwitch }
   const existingBranch = await input.git.run(
     'git',
     ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`],
     options,
   )
+  const branchTip = existingBranch.stdout.trim()
+  const expectedRevision = existingBranch.exitCode === 0 && COMMIT.test(branchTip) ? branchTip : sha
   const switched =
     existingBranch.exitCode === 0
       ? await input.git.run('git', ['switch', branch], options)
@@ -943,6 +1165,18 @@ export async function startDirectImplementation(input: DirectImplementationInput
       reason: `the direct implementation branch ${branch} could not be prepared: ${firstLine(switched.stderr)}`,
     }
   }
+  const afterSwitch = await checkoutRefusal({
+    root: input.root,
+    runId,
+    git: input.git,
+    job: PUBLICATION_JOB,
+    action: 'direct implementation plan write',
+    expectedBranch: branch,
+    expectedRevision,
+    ...(input.clock === undefined ? {} : { clock: input.clock }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (afterSwitch !== undefined) return { ok: false, reason: afterSwitch }
   const changeDirectory = join(input.root, 'openspec', 'changes', input.change)
   await mkdir(changeDirectory, { recursive: true })
   const metadataFile = join(changeDirectory, '.openspec.yaml')
@@ -1134,6 +1368,10 @@ export interface DispatchInput {
   readonly runId: string
   /** The workflows receipt check: dispatch re-verifies the selected revision. */
   readonly receipts: AutomationReceiptApi
+  /** The workflows review status: direct plans need a current whole-spec PASS. */
+  readonly reviews?: ReviewStatusApi
+  /** The OpenSpec validator for a direct plan's committed strict validation. */
+  readonly openspec?: CommandRunner
   readonly signal?: AbortSignal
   readonly now?: number
   /** The live clock every pre-write lock check reads; never the pinned `now`. */
@@ -1149,9 +1387,30 @@ interface LaneAssignment {
   readonly change: string
   readonly sha: string
   readonly runId: string
+  /** The exact claim attempt that dispatched this assignment. */
+  readonly claimAttempt?: string
   /** The confirmed journal assignment of each lane this dispatch started. */
   readonly assignments: readonly { readonly lane: number; readonly key: string }[]
   readonly lanes: readonly LaneDispatch[]
+  /** Units of a wide change waiting for the next bounded group. */
+  readonly queued?: readonly QueuedLane[]
+}
+
+/** One planned work unit waiting for the lane capacity. */
+interface QueuedLane {
+  readonly lane: number
+  readonly title: string
+  readonly kind: 'section' | 'task'
+  readonly taskId?: string
+}
+
+/** The stable section key the workflows task-review resolver uses. */
+function sectionKeyOfTitle(title: string): string {
+  const trimmed = title.trim()
+  const numbered = /^(\d+(?:\.\d+)*)\.?(?:\s|$)/u.exec(trimmed)
+  if (numbered?.[1] !== undefined) return numbered[1]
+  const normalized = trimmed.replace(/\s+/gu, ' ')
+  return normalized === '' ? 'untitled' : normalized
 }
 
 /** The journal identity of one lane assignment; a changed task set is a new one. */
@@ -1273,28 +1532,52 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     )
     .sort((left, right) => left.seq - right.seq)
   const reservation = reservations[reservations.length - 1]
-  if (
-    reservation === undefined ||
-    reservation.phase !== 'confirmed' ||
-    reservation.key !== selectionKey(input.runId, input.change, input.sha)
-  ) {
+  const selectedReservation =
+    reservation !== undefined &&
+    reservation.phase === 'confirmed' &&
+    reservation.key === selectionKey(input.runId, input.change, input.sha)
+  const directReservation =
+    reservation !== undefined &&
+    reservation.phase === 'confirmed' &&
+    reservation.key.startsWith(`direct/${input.change}/${input.sha}/`) &&
+    reservation.data?.['kind'] === 'direct-entry' &&
+    reservation.data?.['change'] === input.change &&
+    reservation.data?.['sha'] === input.sha
+  const directData = directReservation ? reservation?.data : undefined
+  if (!selectedReservation && !directReservation) {
     fail(
       `the change "${input.change}" at ${input.sha} is not this run's confirmed selection; select the change for this run before dispatch`,
     )
   }
-  // The receipt can expire or be revoked between selection and dispatch: the
-  // branch and worktrees are created only while it still signs this commit.
-  const receipt = await input.receipts.verify({
-    workspace: input.root,
+  const isDirect = !selectedReservation && directReservation
+  // A direct plan has no adoption receipt yet; dispatch verifies its committed
+  // plan, strict validation, and whole-spec PASS below instead.
+  if (!isDirect) {
+    const receipt = await input.receipts.verify({
+      workspace: input.root,
+      change: input.change,
+      commit: input.sha,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!receipt.ok) {
+      fail(
+        `the receipt of "${input.change}" at ${input.sha} no longer passes: ${receipt.reason}; re-select the change before dispatch`,
+      )
+    }
+  }
+  const renewed = await renewClaim({
+    root: input.root,
     change: input.change,
-    commit: input.sha,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    runId: input.runId,
+    ttlMs: claim.ttlMs ?? DEFAULT_CLAIM_TTL_MS,
+    now,
   })
-  if (!receipt.ok) {
+  if (!renewed.renewed) {
     fail(
-      `the receipt of "${input.change}" at ${input.sha} no longer passes: ${receipt.reason}; re-select the change before dispatch`,
+      `the claim of "${input.change}" could not be renewed (${renewed.reason}); claim the change again with backlog_claim before dispatch`,
     )
   }
+  let preparedRevision = input.sha
   // The lock is this run's authority over the checkout's refs: verify it again
   // immediately before each ref write, at the exact revision the selection
   // verified, never at a freshly read HEAD.
@@ -1305,13 +1588,14 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       git: input.git,
       job: PUBLICATION_JOB,
       action,
-      expectedRevision: input.sha,
+      expectedRevision: preparedRevision,
       clock: input.clock,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (refused !== undefined) fail(refused)
   }
   const existing = await input.git.run('git', ['rev-parse', '--verify', '--quiet', branch], options)
+  let baseRevision = input.sha
   if (existing.exitCode !== 0) {
     await guardRefs('dispatch branch creation')
     const created = await input.git.run('git', ['branch', branch, input.sha], options)
@@ -1335,17 +1619,109 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         `the existing implementation branch ${branch} at ${tip} does not contain the selected commit ${input.sha}; re-select the change or remove the branch before dispatch`,
       )
     }
+    baseRevision = tip
+  }
+  if (isDirect) preparedRevision = baseRevision
+  if (isDirect) {
+    const authorizedIssues = Array.isArray(directData?.['issues'])
+      ? directData['issues'].filter(
+          (value): value is number => typeof value === 'number' && Number.isSafeInteger(value),
+        )
+      : []
+    const head = await input.git.run('git', ['rev-parse', 'HEAD'], options)
+    if (head.exitCode !== 0 || head.stdout.trim() !== baseRevision) {
+      fail(
+        `the direct implementation checkout is not at the prepared branch commit ${baseRevision}; commit the plan on ${branch} before dispatch`,
+      )
+    }
+    const dirty = await input.git.run(
+      'git',
+      ['status', '--porcelain', '--', `openspec/changes/${input.change}`],
+      options,
+    )
+    if (dirty.exitCode !== 0 || dirty.stdout.trim() !== '') {
+      fail(
+        `the direct plan of "${input.change}" has uncommitted files; commit the complete plan on ${branch} before dispatch`,
+      )
+    }
+    const listed = await input.git.run(
+      'git',
+      [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--name-only',
+        baseRevision,
+        '--',
+        `openspec/changes/${input.change}`,
+      ],
+      options,
+    )
+    if (listed.exitCode !== 0) {
+      fail(`the direct plan of "${input.change}" could not be listed at ${baseRevision}`)
+    }
+    const prefix = `openspec/changes/${input.change}/`
+    const files = new Map<string, string>()
+    for (const path of listed.stdout.split('\0').filter((entry) => entry !== '')) {
+      if (!path.startsWith(prefix)) continue
+      const shown = await input.git.run('git', ['show', `${baseRevision}:${path}`], options)
+      if (shown.exitCode !== 0) {
+        fail(`the direct plan file ${path} could not be read at ${baseRevision}`)
+      }
+      files.set(path.slice(prefix.length), shown.stdout)
+    }
+    const described = describeChange(input.change, files)
+    if (!described.complete) {
+      fail(
+        `the direct plan of "${input.change}" at ${baseRevision} is incomplete; commit proposal.md, design.md, tasks.md, .openspec.yaml, and its specs before dispatch`,
+      )
+    }
+    const planIssues = issuesOf(files.get('proposal.md') ?? '')
+    const wantedIssues = [...new Set(authorizedIssues)].sort((left, right) => left - right)
+    if (
+      planIssues.length !== wantedIssues.length ||
+      wantedIssues.some((issue) => !planIssues.includes(issue))
+    ) {
+      fail(
+        `the direct plan of "${input.change}" must carry one standalone Fixes #<n> line for every authorized issue (${wantedIssues.join(', ')})`,
+      )
+    }
+    if (input.reviews === undefined) {
+      fail(
+        'the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+      )
+    }
+    const summaries = await input.reviews.summaries(input.root, [input.change])
+    const summary = summaries[input.change]
+    const spec = isRecord(summary) ? summary.spec : undefined
+    if (!isRecord(spec) || spec.current !== true || spec.verdict !== 'PASS') {
+      fail(
+        `the direct plan of "${input.change}" has no current whole-spec PASS at ${baseRevision}; run the whole-spec review before dispatch`,
+      )
+    }
+    if (input.openspec === undefined) {
+      fail(
+        'the OpenSpec validation runner is unavailable; direct entry needs strict plan validation',
+      )
+    }
+    const validation = commandInvocation('openspec', ['validate', input.change, '--strict'])
+    const validated = await input.openspec.run(validation.command, validation.args, options)
+    if (validated.exitCode !== 0) {
+      fail(
+        `openspec validate ${input.change} --strict failed on the direct plan: ${firstLine(validated.stdout || validated.stderr)}`,
+      )
+    }
   }
   // The plan is read from the fixed starting revision: a working tasks.md edit
   // at the same HEAD is never the plan this dispatch assigns.
   const shownPlan = await input.git.run(
     'git',
-    ['show', `${input.sha}:openspec/changes/${input.change}/tasks.md`],
+    ['show', `${baseRevision}:openspec/changes/${input.change}/tasks.md`],
     options,
   )
   if (shownPlan.exitCode !== 0 || shownPlan.stdout.trim() === '') {
     fail(
-      `the selected plan of "${input.change}" at ${input.sha} could not be read: ${firstLine(shownPlan.stderr) || 'empty tasks.md'}`,
+      `the selected plan of "${input.change}" at ${baseRevision} could not be read: ${firstLine(shownPlan.stderr) || 'empty tasks.md'}`,
     )
   }
   const plan = shownPlan.stdout
@@ -1365,9 +1741,18 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     readonly taskId?: string
     readonly tasks: readonly PlanTask[]
   }
-  let units: WorkUnit[]
+  const looseUnits: WorkUnit[] = parsedTasks
+    .filter((task) => !task.checked && task.heading === undefined)
+    .map((task, index) => ({
+      lane: ordinals.size + index + 1,
+      title: `${task.number} ${task.text}`,
+      kind: 'task' as const,
+      taskId: task.id,
+      tasks: [task],
+    }))
+  let sectionUnits: WorkUnit[]
   if (input.lanes.length > 0) {
-    units = input.lanes.map((title) => {
+    sectionUnits = input.lanes.map((title) => {
       const lane = ordinals.get(title)
       if (lane === undefined) {
         fail(
@@ -1382,35 +1767,47 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       }
     })
   } else {
-    const loose = parsedTasks.filter((task) => !task.checked && task.heading === undefined)
-    if (loose.length > 0) {
-      units = loose.map((task, index) => ({
-        lane: index + 1,
-        title: `${task.number} ${task.text}`,
-        kind: 'task' as const,
-        taskId: task.id,
-        tasks: [task],
-      }))
-    } else {
-      const headings = [...ordinals.keys()].filter((title) =>
-        parsedTasks.some((task) => !task.checked && task.heading === title),
-      )
-      if (headings.length === 0) {
-        fail(
-          `no unchecked task or level-2 heading is recorded in ${input.change}/tasks.md at ${input.sha}; dispatch the titles the plan names`,
-        )
-      }
-      units = headings.map((title) => ({
-        lane: ordinals.get(title) ?? 0,
-        title,
-        kind: 'section' as const,
-        tasks: parsedTasks.filter((task) => !task.checked && task.heading === title),
-      }))
-    }
+    const headings = [...ordinals.keys()].filter((title) =>
+      parsedTasks.some((task) => !task.checked && task.heading === title),
+    )
+    sectionUnits = headings.map((title) => ({
+      lane: ordinals.get(title) ?? 0,
+      title,
+      kind: 'section' as const,
+      tasks: parsedTasks.filter((task) => !task.checked && task.heading === title),
+    }))
   }
+  const units: WorkUnit[] = [...sectionUnits, ...looseUnits]
+  if (units.length === 0) {
+    fail(
+      `no unchecked task or level-2 heading is recorded in ${input.change}/tasks.md at ${baseRevision}; dispatch the titles the plan names`,
+    )
+  }
+  const assignmentPath = laneAssignmentFile(input.root, input.change)
+  const priorAssignment = await readStateJson<LaneAssignment>(assignmentPath)
+  const sameAssignment =
+    priorAssignment !== undefined &&
+    priorAssignment.change === input.change &&
+    priorAssignment.sha === baseRevision
+  const priorLanes: LaneDispatch[] =
+    sameAssignment && Array.isArray(priorAssignment?.lanes) ? [...priorAssignment.lanes] : []
+  const priorAssignments: Array<{ lane: number; key: string }> =
+    sameAssignment && Array.isArray(priorAssignment?.assignments)
+      ? [...priorAssignment.assignments]
+      : []
+  const unitKeyOf = (unit: {
+    readonly kind?: string
+    readonly title: string
+    readonly taskId?: string
+  }): string =>
+    unit.kind === 'task' && unit.taskId !== undefined
+      ? `task:${unit.taskId}`
+      : `section:${unit.title}`
+  const priorKeys = new Set(priorLanes.map(unitKeyOf))
+  const newUnits = units.filter((unit) => !priorKeys.has(unitKeyOf(unit))).slice(0, LANE_CAP)
   const dispatches: LaneDispatch[] = []
   const assignments: Array<{ lane: number; key: string }> = []
-  for (const unit of units) {
+  for (const unit of newUnits) {
     const { lane, title, kind } = unit
     const worktree = worktreePath(input.root, input.change, lane)
     const laneBranchName = laneBranch(input.change, lane)
@@ -1426,11 +1823,38 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     )
     if (existingBranch.exitCode === 0) {
       const tip = existingBranch.stdout.trim()
+      if (!COMMIT.test(tip)) {
+        fail(
+          `the existing lane branch ${laneBranchName} has no readable head; local work is preserved and the dispatch stops`,
+        )
+      }
+      // The lane branch must descend from the prepared implementation commit:
+      // a worktree from unrelated history is never accepted for this assignment.
+      const based = await input.git.run(
+        'git',
+        ['merge-base', '--is-ancestor', baseRevision, tip],
+        options,
+      )
+      if (based.exitCode !== 0) {
+        fail(
+          `the existing lane branch ${laneBranchName} at ${tip} does not contain the prepared commit ${baseRevision}; local work is preserved and the dispatch stops`,
+        )
+      }
       if (worktreeExists) {
         const head = await input.git.run('git', ['-C', worktree, 'rev-parse', 'HEAD'], options)
         if (head.exitCode !== 0 || head.stdout.trim() !== tip) {
           fail(
             `the existing worktree of lane ${String(lane)} does not belong to branch ${laneBranchName} at ${tip}; local work is preserved and the dispatch stops`,
+          )
+        }
+        const checkedOut = await input.git.run(
+          'git',
+          ['-C', worktree, 'rev-parse', '--abbrev-ref', 'HEAD'],
+          options,
+        )
+        if (checkedOut.exitCode !== 0 || checkedOut.stdout.trim() !== laneBranchName) {
+          fail(
+            `the existing worktree of lane ${String(lane)} is checked out on ${checkedOut.stdout.trim() || 'an unknown branch'}, not ${laneBranchName}; local work is preserved and the dispatch stops`,
           )
         }
       } else {
@@ -1466,7 +1890,8 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       kind === 'task'
         ? taskIds
         : parsedTasks.filter((task) => task.heading === title).map((task) => task.id)
-    const key = assignmentKey(input.change, input.sha, lane, tasks)
+    const sectionKey = kind === 'section' ? sectionKeyOfTitle(title) : undefined
+    const key = assignmentKey(input.change, baseRevision, lane, tasks)
     await guardRefs('assignment recording')
     await appendJournalEntry(input.root, {
       kind: 'assignment',
@@ -1477,13 +1902,15 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       data: {
         section: lane,
         heading: title,
+        ...(sectionKey === undefined ? {} : { sectionKey }),
         worktree,
         tasks,
         taskIds,
         expectedTaskIds,
         kind,
         ...(unit.taskId === undefined ? {} : { taskId: unit.taskId }),
-        revision: input.sha,
+        revision: baseRevision,
+        startingRevision: baseRevision,
         branch: laneBranchName,
         worker: `lane-${input.change}-${String(lane)}`,
         tag: `${input.change}#${String(lane)}`,
@@ -1504,12 +1931,50 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
   }
   // The review wait reads this assignment: the list index is not the heading
   // position, so a skipped earlier section would read another lane's verdict.
-  await writeJsonFile(laneAssignmentFile(input.root, input.change), {
+  const allLanes: LaneDispatch[] = [...priorLanes]
+  for (const dispatch of dispatches) {
+    const key = unitKeyOf(dispatch)
+    const existingIndex = allLanes.findIndex((entry) => unitKeyOf(entry) === key)
+    if (existingIndex >= 0) allLanes[existingIndex] = dispatch
+    else allLanes.push(dispatch)
+  }
+  const allAssignments = [...priorAssignments]
+  for (const record of assignments) {
+    if (!allAssignments.some((entry) => entry.key === record.key)) allAssignments.push(record)
+  }
+  const dispatchedKeys = new Set(allLanes.map(unitKeyOf))
+  const queuedMap = new Map<string, QueuedLane>()
+  for (const queuedUnit of Array.isArray(priorAssignment?.queued) ? priorAssignment.queued : []) {
+    if (typeof queuedUnit?.title !== 'string' || typeof queuedUnit.lane !== 'number') continue
+    const key = unitKeyOf(queuedUnit)
+    if (!dispatchedKeys.has(key)) {
+      queuedMap.set(key, {
+        lane: queuedUnit.lane,
+        title: queuedUnit.title,
+        kind: queuedUnit.kind === 'task' ? 'task' : 'section',
+        ...(typeof queuedUnit.taskId === 'string' ? { taskId: queuedUnit.taskId } : {}),
+      })
+    }
+  }
+  for (const unit of units) {
+    const key = unitKeyOf(unit)
+    if (dispatchedKeys.has(key) || queuedMap.has(key)) continue
+    queuedMap.set(key, {
+      lane: unit.lane,
+      title: unit.title,
+      kind: unit.kind,
+      ...(unit.taskId === undefined ? {} : { taskId: unit.taskId }),
+    })
+  }
+  const queued = [...queuedMap.values()]
+  await writeJsonFile(assignmentPath, {
     change: input.change,
-    sha: input.sha,
+    sha: baseRevision,
     runId: input.runId,
-    assignments,
-    lanes: dispatches,
+    claimAttempt: renewed.claim.attempt,
+    assignments: allAssignments,
+    lanes: allLanes,
+    ...(queued.length === 0 ? {} : { queued }),
   } satisfies LaneAssignment)
   await writeLaneHandoff({
     workspace: await resolveChangeWorkspace({
@@ -1520,7 +1985,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     }),
     change: input.change,
     git: input.git,
-    lanes: dispatches.map((dispatch) => ({ tag: dispatch.tag })),
+    lanes: allLanes.map((dispatch) => ({ tag: dispatch.tag })),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   return dispatches
@@ -1577,6 +2042,77 @@ export function advanceLanes(reviews: readonly LaneReview[]): LaneAdvance {
   if (stop !== undefined) return { done: false, stop, pending: [] }
   const pending = reviews.filter((review) => review.verdict === 'PENDING')
   return { done: pending.length === 0 && reviews.length > 0, pending }
+}
+
+/** The start time of one recorded workflows run in a lane worktree, when readable. */
+async function reviewRunCreatedAt(worktree: string, runId: string): Promise<number | undefined> {
+  if (!/^[A-Za-z0-9._:-]+$/u.test(runId)) return undefined
+  const raw = await readFile(
+    join(worktree, '.dsh', 'workflows', 'runs', `${runId}.json`),
+    'utf8',
+  ).catch(() => undefined)
+  if (raw === undefined) return undefined
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!isRecord(parsed)) return undefined
+    const createdAt = parsed.createdAt
+    if (typeof createdAt === 'number' && Number.isFinite(createdAt)) return createdAt
+    if (typeof createdAt === 'string') {
+      const at = Date.parse(createdAt)
+      return Number.isNaN(at) ? undefined : at
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+/** The newest task-review run started for this assigned unit after dispatch. */
+async function startedReviewRun(input: {
+  readonly worktree: string
+  readonly change: string
+  readonly title: string
+  readonly sectionKey?: string
+  readonly taskId?: string
+  readonly assignedAt: number
+}): Promise<string | undefined> {
+  if (input.assignedAt <= 0) return undefined
+  const names = await readdir(join(input.worktree, '.dsh', 'workflows', 'runs')).catch(() => [])
+  let best: { readonly id: string; readonly at: number } | undefined
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const id = name.slice(0, -'.json'.length)
+    const raw = await readFile(
+      join(input.worktree, '.dsh', 'workflows', 'runs', name),
+      'utf8',
+    ).catch(() => undefined)
+    if (raw === undefined) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const definition = isRecord(parsed.definition) ? parsed.definition.id : parsed.definition
+    if (definition !== 'task-review' && parsed.reviewRule !== 'task-review') continue
+    const context = isRecord(parsed.context) ? parsed.context : undefined
+    if (context === undefined || context.name !== input.change) continue
+    if (input.taskId !== undefined) {
+      if (context.taskId !== input.taskId) continue
+    } else if (context.section !== input.sectionKey && context.section !== input.title) {
+      continue
+    }
+    const createdAt =
+      typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt)
+        ? parsed.createdAt
+        : typeof parsed.createdAt === 'string'
+          ? Date.parse(parsed.createdAt)
+          : Number.NaN
+    if (Number.isNaN(createdAt) || createdAt < input.assignedAt) continue
+    if (best === undefined || createdAt > best.at) best = { id, at: createdAt }
+  }
+  return best?.id
 }
 
 /**
@@ -1674,33 +2210,78 @@ export async function laneReviews(input: {
         `the lane assignment of "${input.change}" (${assigned.title}) is not bound to its confirmed dispatch; dispatch the change again`,
       )
     }
+    const startingRevision =
+      typeof data?.['startingRevision'] === 'string' ? data['startingRevision'] : assignment.sha
+    if (startingRevision !== assignment.sha) {
+      fail(
+        `the lane assignment of "${input.change}" (${assigned.title}) names another starting revision; dispatch the change again`,
+      )
+    }
+    const sectionKey =
+      kind === 'section'
+        ? typeof data?.['sectionKey'] === 'string'
+          ? data['sectionKey']
+          : sectionKeyOfTitle(assigned.title)
+        : undefined
+    const assignedAt = fact === undefined ? 0 : Date.parse(fact.at)
+    const recordedRunId =
+      typeof data?.['reviewRunId'] === 'string'
+        ? data['reviewRunId']
+        : await startedReviewRun({
+            worktree: assigned.worktree,
+            change: input.change,
+            title: assigned.title,
+            ...(sectionKey === undefined ? {} : { sectionKey }),
+            ...(taskId === undefined ? {} : { taskId }),
+            assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
+          })
     const status = await assignmentStatus(
       assigned.worktree,
       kind === 'task' && taskId !== undefined
         ? {
             change: input.change,
             worktree: assigned.worktree,
+            startingRevision,
             kind: 'task',
             taskId,
             assignedTaskIds: [taskId],
+            ...(recordedRunId === undefined ? {} : { runId: recordedRunId }),
           }
         : {
             change: input.change,
             worktree: assigned.worktree,
+            startingRevision,
             kind: 'section',
-            sectionKey: assigned.title,
+            sectionKey,
             headingOrdinal,
             assignedTaskIds: expectedTaskIds,
+            ...(recordedRunId === undefined ? {} : { runId: recordedRunId }),
           },
     )
+    const statusRunAt =
+      status.runId === undefined || status.status !== 'current-pass'
+        ? undefined
+        : await reviewRunCreatedAt(assigned.worktree, status.runId)
+    const oldRun =
+      statusRunAt !== undefined &&
+      !Number.isNaN(assignedAt) &&
+      assignedAt > 0 &&
+      statusRunAt < assignedAt
     const checked = status.checkedTaskIds ?? []
     const verdict =
-      status.status === 'current-pass'
+      status.status === 'current-pass' && !oldRun
         ? status.current && taskIds.every((task) => checked.includes(task))
           ? 'PASS'
           : 'PENDING'
-        : verdictOf(status.status)
+        : oldRun
+          ? 'PENDING'
+          : verdictOf(status.status)
     reviews.push({ change: input.change, unit: assigned.title, verdict })
+  }
+  for (const queuedUnit of Array.isArray(assignment.queued) ? assignment.queued : []) {
+    if (isRecord(queuedUnit) && typeof queuedUnit.title === 'string') {
+      reviews.push({ change: input.change, unit: queuedUnit.title, verdict: 'PENDING' })
+    }
   }
   return reviews
 }
@@ -1813,6 +2394,7 @@ interface Publication {
   readonly revision: string
   readonly branch?: string
   readonly change?: string
+  readonly issues?: readonly number[]
 }
 
 type PublicationClaim =
@@ -1881,6 +2463,7 @@ async function beginPublication(
       destination: input.destination,
       revision: input.revision,
       ...(input.branch === undefined ? {} : { branch: input.branch }),
+      ...(input.issues === undefined ? {} : { issues: [...input.issues] }),
     },
   })
   return { state: 'attempted', attempt }
@@ -2005,12 +2588,178 @@ type PublicationObservation =
     }
   | { readonly outcome: 'unresolved'; readonly detail: string }
 
+/** Parse the owner/name of a normalized GitHub HTTPS remote URL. */
+function repositoryOfRemoteUrl(url: string): string | undefined {
+  const match =
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/iu.exec(url.trim())
+  return match?.[1] !== undefined && match[2] !== undefined ? `${match[1]}/${match[2]}` : undefined
+}
+
+/** The repository GitHub must report for this automation checkout. */
+async function expectedRepository(input: {
+  readonly config: BacklogConfig
+  readonly root: string
+  readonly git: CommandRunner
+  readonly signal?: AbortSignal
+}): Promise<string> {
+  const configured = input.config.repository?.trim() ?? ''
+  if (/^[^/\s]+\/[^/\s]+$/u.test(configured)) return configured
+  const remote = await input.git.run('git', ['remote', 'get-url', 'origin'], {
+    cwd: input.root,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (remote.exitCode !== 0) {
+    fail(`the origin remote could not be read: ${firstLine(remote.stderr)}`)
+  }
+  const url = githubHttpsUrl(remote.stdout)
+  const repository = url === undefined ? undefined : repositoryOfRemoteUrl(url)
+  if (repository === undefined) {
+    fail(
+      `the origin remote "${remote.stdout.trim()}" is not a GitHub HTTPS or SSH URL; set an origin the app token can push, for example https://github.com/owner/repo.git`,
+    )
+  }
+  return repository
+}
+
+/**
+ * One mandatory identity check for a newly created or recovered implementation
+ * pull request: app author, exact repository and branch pair, exact commit,
+ * stage label, closing-keyword-free body, and every covered issue link.
+ */
+async function verifyImplementationPullRequest(input: {
+  readonly root: string
+  readonly gh: CommandRunner
+  readonly token: string
+  readonly config: BacklogConfig
+  readonly number: number
+  readonly branch: string
+  readonly head: string
+  readonly issues: readonly number[]
+  readonly repository: string
+  readonly signal?: AbortSignal
+}): Promise<{ readonly number: number; readonly url: string }> {
+  const viewed = await input.gh.run(
+    'gh',
+    [
+      'pr',
+      'view',
+      String(input.number),
+      '--json',
+      'number,headRefName,baseRefName,headRefOid,body,state,url,labels,author,headRepository,headRepositoryOwner,baseRepository',
+    ],
+    {
+      cwd: input.root,
+      env: appTokenEnv(input.token),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+  )
+  if (viewed.exitCode !== 0) {
+    fail(`the implementation pull request could not be read back: ${firstLine(viewed.stderr)}`)
+  }
+  const read = parseJson(viewed.stdout, 'gh pr view')
+  if (!isRecord(read) || read.number !== input.number) {
+    fail('the implementation pull request read back another number')
+  }
+  if (
+    read.headRefName !== input.branch ||
+    read.baseRefName !== TARGET_BRANCH ||
+    read.state !== 'OPEN'
+  ) {
+    fail('the implementation pull request read back the wrong branch pair or state')
+  }
+  if (typeof read.headRefOid !== 'string' || read.headRefOid !== input.head) {
+    fail(
+      `the implementation pull request read back head ${typeof read.headRefOid === 'string' ? read.headRefOid : 'missing'}, not the published commit ${input.head}`,
+    )
+  }
+  const [owner, name] = input.repository.split('/')
+  const accountLogin = (value: unknown): string | undefined =>
+    isRecord(value) && typeof value.login === 'string' ? value.login : undefined
+  const repositoryName = (value: unknown): string | undefined => {
+    if (!isRecord(value)) return undefined
+    if (typeof value.nameWithOwner === 'string') return value.nameWithOwner
+    const repositoryOwner = accountLogin(value.owner)
+    if (typeof value.name === 'string' && repositoryOwner !== undefined) {
+      return `${repositoryOwner}/${value.name}`
+    }
+    return undefined
+  }
+  if (
+    read.isCrossRepository === true ||
+    accountLogin(read.headRepositoryOwner)?.toLowerCase() !== owner?.toLowerCase() ||
+    repositoryName(read.headRepository)?.toLowerCase() !== input.repository.toLowerCase() ||
+    repositoryName(read.baseRepository)?.toLowerCase() !== input.repository.toLowerCase()
+  ) {
+    fail(
+      `the implementation pull request is not in the expected repository ${input.repository}; refusing the foreign resource`,
+    )
+  }
+  const labels = Array.isArray(read.labels)
+    ? read.labels.flatMap((label) =>
+        typeof label === 'string'
+          ? [label]
+          : isRecord(label) && typeof label.name === 'string'
+            ? [label.name]
+            : [],
+      )
+    : undefined
+  if (labels === undefined || !labels.includes(input.config.labels.changeApplying)) {
+    fail(
+      `the implementation pull request is missing the "${input.config.labels.changeApplying}" label`,
+    )
+  }
+  const identity = await readIdentity(input.root)
+  if (identity === undefined) {
+    fail(
+      'the app identity is not recorded in this checkout; refusing the implementation pull request',
+    )
+  }
+  const author = isRecord(read.author) ? read.author : undefined
+  const app =
+    identity.appAccountId === undefined
+      ? identity.appLogin
+      : { login: identity.appLogin, id: identity.appAccountId }
+  if (!isAppAccount(author, app)) {
+    fail(
+      `the implementation pull request was not authored by the app ${identity.appLogin}; refusing the foreign resource`,
+    )
+  }
+  const readBody = typeof read.body === 'string' ? read.body : ''
+  if (CLOSING_KEYWORD.test(readBody)) {
+    fail('the created implementation pull request read back with a GitHub issue-closing keyword')
+  }
+  const refs = referencedIssues(readBody)
+  for (const issue of input.issues) {
+    if (!refs.includes(issue)) {
+      fail(`the created pull request read back without "Refs #${String(issue)}"`)
+    }
+  }
+  const extra = refs.filter((issue) => !input.issues.includes(issue))
+  if (extra.length > 0) {
+    fail(
+      `the created pull request read back with unexpected issue references (${extra.map((issue) => `#${String(issue)}`).join(', ')})`,
+    )
+  }
+  const url = typeof read.url === 'string' ? read.url.trim() : ''
+  const expectedUrl = new RegExp(
+    `^https://github\\.com/${(owner ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/${(name ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/pull/${String(input.number)}/?$`,
+    'iu',
+  )
+  if (!expectedUrl.test(url)) {
+    fail(
+      `the implementation pull request read back without its exact repository URL for ${input.repository}#${String(input.number)}`,
+    )
+  }
+  return { number: input.number, url }
+}
+
 /** The command seams the publication confirmer reads the tracker and remote through. */
 interface PublicationConfirmer {
   readonly root: string
   readonly git: CommandRunner
   readonly gh: CommandRunner
   readonly token: () => Promise<string>
+  readonly config: BacklogConfig
   readonly signal?: AbortSignal
 }
 
@@ -2032,19 +2781,81 @@ async function observePublication(
     const token = await input.token()
     const listed = await input.gh.run(
       'gh',
-      ['pr', 'list', '--state', 'all', '--head', branch, '--limit', '1', '--json', 'number,url'],
+      [
+        'pr',
+        'list',
+        '--state',
+        'all',
+        '--head',
+        branch,
+        '--limit',
+        String(PR_LIST_LIMIT),
+        '--json',
+        'number,state',
+      ],
       { cwd: input.root, env: appTokenEnv(token), ...signal },
     )
     if (listed.exitCode !== 0) {
       return { outcome: 'unresolved', detail: firstLine(listed.stderr) }
     }
-    const parsed = parseJson(listed.stdout, 'gh pr list')
-    const found = Array.isArray(parsed) ? parsed.find(isRecord) : undefined
-    if (found === undefined) return { outcome: 'refused' }
-    return {
-      outcome: 'confirmed',
-      ...(typeof found.number === 'number' ? { number: found.number } : {}),
-      ...(typeof found.url === 'string' ? { url: found.url } : {}),
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(listed.stdout)
+    } catch {
+      return { outcome: 'unresolved', detail: 'the pull-request list is unreadable' }
+    }
+    if (!Array.isArray(parsed) || parsed.length >= PR_LIST_LIMIT) {
+      return { outcome: 'unresolved', detail: 'the pull-request inventory is incomplete' }
+    }
+    if (parsed.length === 0) return { outcome: 'refused' }
+    if (parsed.length > 1) {
+      return {
+        outcome: 'unresolved',
+        detail: `branch ${branch} has ${String(parsed.length)} pull requests; the publication is ambiguous`,
+      }
+    }
+    const found = parsed[0]
+    if (!isRecord(found) || typeof found.number !== 'number') {
+      return { outcome: 'unresolved', detail: 'the pull request carries no readable number' }
+    }
+    const rawIssues = fact.data?.['issues']
+    const issues = Array.isArray(rawIssues)
+      ? rawIssues.filter(
+          (issue): issue is number =>
+            typeof issue === 'number' && Number.isSafeInteger(issue) && issue > 0,
+        )
+      : []
+    if (issues.length === 0) {
+      return {
+        outcome: 'unresolved',
+        detail: 'the attempt records no issue references to verify the pull request',
+      }
+    }
+    try {
+      const repository = await expectedRepository({
+        config: input.config,
+        root: input.root,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const verified = await verifyImplementationPullRequest({
+        root: input.root,
+        gh: input.gh,
+        token,
+        config: input.config,
+        number: found.number,
+        branch,
+        head: tuple.revision,
+        issues,
+        repository,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return { outcome: 'confirmed', number: verified.number, url: verified.url }
+    } catch (error) {
+      return {
+        outcome: 'unresolved',
+        detail: error instanceof Error ? error.message : String(error),
+      }
     }
   }
   if (tuple.destination.startsWith('branch/')) {
@@ -2186,6 +2997,131 @@ export interface OpenedPullRequest {
  * archived), the shared version is unchanged, every task is checked with its
  * committed review record, and the body uses `Refs #<n>` only.
  */
+async function verifyIntegratedReviews(input: {
+  readonly root: string
+  readonly change: string
+  readonly assignment: LaneAssignment
+  readonly reviews: ReviewStatusApi
+}): Promise<void> {
+  const assignmentStatus = input.reviews.assignmentStatus
+  if (assignmentStatus === undefined) {
+    fail(
+      'the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session',
+    )
+  }
+  const journal = await readJournal(input.root)
+  for (const assigned of input.assignment.lanes) {
+    if (
+      !isRecord(assigned) ||
+      typeof assigned.title !== 'string' ||
+      typeof assigned.worktree !== 'string'
+    ) {
+      fail(`the lane assignment of "${input.change}" is unreadable; dispatch the change again`)
+    }
+    const bound = Array.isArray(input.assignment.assignments)
+      ? input.assignment.assignments.find(
+          (record) => isRecord(record) && record.lane === assigned.lane,
+        )
+      : undefined
+    const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
+    const fact =
+      key === undefined
+        ? undefined
+        : journal?.entries.find(
+            (entry) =>
+              entry.kind === 'assignment' &&
+              entry.phase === 'confirmed' &&
+              entry.key === key &&
+              entry.change === input.change,
+          )
+    const data = fact?.data
+    const taskIds =
+      data !== undefined &&
+      Array.isArray(data['taskIds']) &&
+      data['taskIds'].length > 0 &&
+      data['taskIds'].every((task) => typeof task === 'string')
+        ? (data['taskIds'] as string[])
+        : undefined
+    const expectedTaskIds =
+      data !== undefined &&
+      Array.isArray(data['expectedTaskIds']) &&
+      data['expectedTaskIds'].length > 0 &&
+      data['expectedTaskIds'].every((task) => typeof task === 'string')
+        ? (data['expectedTaskIds'] as string[])
+        : undefined
+    const kind = assigned.kind === 'task' ? 'task' : 'section'
+    const taskId = typeof assigned.taskId === 'string' ? assigned.taskId : undefined
+    if (
+      taskIds === undefined ||
+      expectedTaskIds === undefined ||
+      data?.['worktree'] !== assigned.worktree ||
+      data?.['revision'] !== input.assignment.sha ||
+      data?.['section'] !== assigned.lane ||
+      data?.['heading'] !== assigned.title ||
+      (kind === 'task' && (taskId === undefined || !taskIds.includes(taskId)))
+    ) {
+      fail(
+        `the lane assignment of "${input.change}" (${assigned.title}) is not bound to its confirmed dispatch; dispatch the change again`,
+      )
+    }
+    const startingRevision =
+      typeof data?.['startingRevision'] === 'string'
+        ? data['startingRevision']
+        : input.assignment.sha
+    const sectionKey =
+      kind === 'section'
+        ? typeof data?.['sectionKey'] === 'string'
+          ? data['sectionKey']
+          : sectionKeyOfTitle(assigned.title)
+        : undefined
+    const assignedAt = fact === undefined ? 0 : Date.parse(fact.at)
+    const recordedRunId =
+      typeof data?.['reviewRunId'] === 'string'
+        ? data['reviewRunId']
+        : await startedReviewRun({
+            worktree: assigned.worktree,
+            change: input.change,
+            title: assigned.title,
+            ...(sectionKey === undefined ? {} : { sectionKey }),
+            ...(taskId === undefined ? {} : { taskId }),
+            assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
+          })
+    const status = await assignmentStatus(
+      input.root,
+      kind === 'task' && taskId !== undefined
+        ? {
+            change: input.change,
+            worktree: input.root,
+            startingRevision,
+            kind: 'task',
+            taskId,
+            assignedTaskIds: [taskId],
+            ...(recordedRunId === undefined ? {} : { runId: recordedRunId }),
+          }
+        : {
+            change: input.change,
+            worktree: input.root,
+            startingRevision,
+            kind: 'section',
+            sectionKey,
+            headingOrdinal: assigned.lane,
+            assignedTaskIds: expectedTaskIds,
+            ...(recordedRunId === undefined ? {} : { runId: recordedRunId }),
+          },
+    )
+    const checked = status.checkedTaskIds ?? []
+    if (
+      status.status !== 'current-pass' ||
+      !status.current ||
+      !taskIds.every((task) => checked.includes(task))
+    ) {
+      fail(
+        `the integrated inputs of "${input.change}" (${assigned.title}) do not match a current task-review PASS (${status.reason}); run the affected task review again before publication`,
+      )
+    }
+  }
+}
+
 export async function openImplementationPullRequest(
   input: ImplementationPullRequestInput,
 ): Promise<OpenedPullRequest> {
@@ -2221,6 +3157,52 @@ export async function openImplementationPullRequest(
   }
   const baseHead = headRead.stdout.trim()
   if (!COMMIT.test(baseHead)) fail('the implementation branch carries no commit to publish')
+  const clock = input.clock ?? (() => input.now ?? Date.now())
+  const assignmentPath = laneAssignmentFile(input.root, change)
+  const assignmentBeforeClaim = await readStateJson<LaneAssignment>(assignmentPath)
+  const requireClaim = async (action: string): Promise<void> => {
+    const claim = await readClaimRecord(input.root, change)
+    if (claim === undefined) {
+      fail(
+        `the change "${change}" has no claim; claim the change with backlog_claim before ${action}`,
+      )
+    }
+    if (claim.runId !== runId) {
+      fail(
+        `the claim of "${change}" is held by run "${claim.runId}", not this run; only its owner may ${action}`,
+      )
+    }
+    if (claim.refSha === undefined || claim.refSha !== claim.sha) {
+      fail(
+        `the claim of "${change}" has no confirmed ref at ${claim.sha}; claim the change again with backlog_claim before ${action}`,
+      )
+    }
+    if (claim.expiresAt <= clock()) {
+      fail(
+        `the claim of "${change}" expired at ${new Date(claim.expiresAt).toISOString()}; renew it with backlog_claim before ${action}`,
+      )
+    }
+    const dispatchedAttempt = assignmentBeforeClaim?.claimAttempt
+    if (dispatchedAttempt !== undefined && claim.attempt !== dispatchedAttempt) {
+      fail(
+        `the claim of "${change}" is attempt "${claim.attempt}", not the attempt that dispatched the change; only its owner may ${action}`,
+      )
+    }
+    const renewed = await renewClaim({
+      root: input.root,
+      change,
+      runId,
+      attempt: claim.attempt,
+      ttlMs: claim.ttlMs ?? DEFAULT_CLAIM_TTL_MS,
+      now: clock(),
+    })
+    if (!renewed.renewed) {
+      fail(
+        `the claim of "${change}" could not be renewed (${renewed.reason}); only its live owner may ${action}`,
+      )
+    }
+  }
+  await requireClaim('open the implementation pull request')
   const slot = `implementation-pr/${change}`
   const destination = `pr/implementation/${change}`
   const confirmed = await recordedPublication(input.root, {
@@ -2324,94 +3306,40 @@ export async function openImplementationPullRequest(
       'the pull-request body must not contain a GitHub issue-closing keyword (Fixes, Closes, Resolves); it uses "Refs #<n>"',
     )
   }
-  /** Read one pull request back and verify the tuple this publication promises. */
-  const readBack = async (
-    number: number,
-    url: string,
-  ): Promise<{ number: number; url: string }> => {
-    const viewed = await input.gh.run(
-      'gh',
-      [
-        'pr',
-        'view',
-        String(number),
-        '--json',
-        'number,headRefName,baseRefName,body,state,url,labels,author',
-      ],
-      {
-        cwd: input.root,
-        env: appTokenEnv(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      },
-    )
-    if (viewed.exitCode !== 0) {
-      fail(
-        `the created implementation pull request could not be read back: ${firstLine(viewed.stderr)}`,
-      )
-    }
-    const read = parseJson(viewed.stdout, 'gh pr view')
-    if (!isRecord(read) || read.number !== number) {
-      fail('the created implementation pull request read back another number')
-    }
-    if (
-      read.headRefName !== branch ||
-      read.baseRefName !== TARGET_BRANCH ||
-      read.state !== 'OPEN'
-    ) {
-      fail('the created implementation pull request read back the wrong branch pair or state')
-    }
-    const readBody = typeof read.body === 'string' ? read.body : ''
-    if (CLOSING_KEYWORD.test(readBody)) {
-      fail('the created implementation pull request read back with a GitHub issue-closing keyword')
-    }
-    if (
-      Array.isArray(read.labels) &&
-      !read.labels.some(
-        (label) =>
-          typeof label === 'object' &&
-          label !== null &&
-          (label as { name?: unknown }).name === input.config.labels.changeApplying,
-      )
-    ) {
-      fail(
-        `the implementation pull request is missing the "${input.config.labels.changeApplying}" label`,
-      )
-    }
-    if (isRecord(read.author) && typeof read.author.login === 'string') {
-      const identity = await readIdentity(input.root)
-      if (identity !== undefined && !isAppLogin(read.author.login, identity.appLogin)) {
-        fail(
-          `the implementation pull request was not authored by the app ${identity.appLogin}; refusing the foreign resource`,
-        )
-      }
-    }
-    for (const issue of issues) {
-      const exactRef = readBody
-        .split(/\r?\n/u)
-        .some((line) => line.trim() === `Refs #${String(issue)}`)
-      if (!exactRef) {
-        fail(`the created pull request read back without "Refs #${String(issue)}"`)
-      }
-    }
-    const readUrl = typeof read.url === 'string' && read.url !== '' ? read.url : url
-    return { number, url: readUrl }
-  }
-  const existing = await input.gh.run(
-    'gh',
-    ['pr', 'list', '--state', 'open', '--head', branch, '--json', 'number'],
-    {
-      cwd: input.root,
-      env: appTokenEnv(input.token),
+  const repository = await expectedRepository({
+    config: input.config,
+    root: input.root,
+    git: input.git,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const verifyPullRequest = (number: number): Promise<{ number: number; url: string }> =>
+    verifyImplementationPullRequest({
+      root: input.root,
+      gh: input.gh,
+      token: input.token,
+      config: input.config,
+      number,
+      branch,
+      head: baseHead,
+      issues,
+      repository,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
-    },
-  )
-  if (existing.exitCode !== 0) {
-    fail(`the open pull requests for ${branch} could not be read: ${firstLine(existing.stderr)}`)
+    })
+  const openInventory = await listOpenPullRequests({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const existingList = openInventory.filter((entry) => entry.headRefName === branch)
+  if (existingList.length > 1) {
+    fail(
+      `${branch} has ${String(existingList.length)} open implementation pull requests; one pull request per change`,
+    )
   }
-  const existingList = parseJson(existing.stdout, 'gh pr list')
-  if (Array.isArray(existingList) && existingList.length > 0) {
-    const listed = existingList.find((entry) => isRecord(entry) && typeof entry.number === 'number')
-    const number = isRecord(listed) && typeof listed.number === 'number' ? listed.number : undefined
+  if (existingList.length === 1) {
+    const listed = existingList[0]
+    const number = listed?.number
     // A create whose read-back was lost is not a second pull request: this
     // run's journaled intent for the same tuple is confirmed by reading the one
     // that exists, so an interrupted publication is reconciled, not blocked.
@@ -2427,7 +3355,7 @@ export async function openImplementationPullRequest(
           })
         : undefined
     if (typeof number === 'number' && attempt !== undefined) {
-      const recovered = await readBack(number, '')
+      const recovered = await verifyPullRequest(number)
       await confirmPublication(input.root, {
         runId,
         attempt,
@@ -2470,6 +3398,11 @@ export async function openImplementationPullRequest(
       `the lane assignment of "${change}" carries no journal record; dispatch the change again before opening its pull request`,
     )
   }
+  if (Array.isArray(assignment.queued) && assignment.queued.length > 0) {
+    fail(
+      `the change "${change}" still has queued lanes (${assignment.queued.map((lane) => lane.title).join(', ')}); dispatch the whole set before opening its pull request`,
+    )
+  }
   const advance = advanceLanes(
     await laneReviews({ root: input.root, change, reviews: input.reviews }),
   )
@@ -2483,6 +3416,15 @@ export async function openImplementationPullRequest(
       `the task reviews of "${change}" are still pending (${advance.pending.map((review) => review.unit).join(', ')}); the implementation pull request opens only after every dispatched lane passes`,
     )
   }
+  // The integrated branch is what the owner reviews: every assigned unit must
+  // still match its review evidence on these inputs, not only in the lane
+  // worktree it was dispatched to originally.
+  await verifyIntegratedReviews({
+    root: input.root,
+    change,
+    assignment,
+    reviews: input.reviews,
+  })
   await writeLaneHandoff({
     workspace: await resolveChangeWorkspace({
       root: input.root,
@@ -2561,6 +3503,7 @@ export async function openImplementationPullRequest(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (beforePush !== undefined) fail(beforePush)
+  await requireClaim('push the implementation branch')
   const branchClaim = await beginPublication(input.root, { runId, ...branchPublication })
   if (branchClaim.state === 'attempted') {
     const pushed = await input.git.run(
@@ -2594,6 +3537,7 @@ export async function openImplementationPullRequest(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (beforeCreate !== undefined) fail(beforeCreate)
+  await requireClaim('open the implementation pull request')
   const prClaim = await beginPublication(input.root, {
     runId,
     slot,
@@ -2601,6 +3545,7 @@ export async function openImplementationPullRequest(
     revision: baseHead,
     branch,
     change,
+    issues,
   })
   if (prClaim.state === 'confirmed') {
     return openedFromPublication(prClaim.entry, branch, baseHead)
@@ -2633,7 +3578,7 @@ export async function openImplementationPullRequest(
     fail(`the implementation pull request could not be created: ${firstLine(created.stderr)}`)
   }
   const number = pullRequestNumber(created.stdout)
-  const recovered = await readBack(number, created.stdout.trim())
+  const recovered = await verifyPullRequest(number)
   // The read-back confirmed the tuple: the publication is recorded as
   // confirmed under the attempt its intent opened.
   await confirmPublication(input.root, {
@@ -5428,6 +6373,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           git: deps.git,
           gh: deps.gh,
           token,
+          config,
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })
@@ -5493,6 +6439,8 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           lanes,
           runId,
           receipts: requireReceipts(deps),
+          reviews: requireReviews(deps),
+          openspec: deps.openspec,
           ...(deps.now === undefined ? {} : { now: deps.now() }),
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
@@ -5525,6 +6473,7 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           git: deps.git,
           gh: deps.gh,
           token,
+          config,
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })

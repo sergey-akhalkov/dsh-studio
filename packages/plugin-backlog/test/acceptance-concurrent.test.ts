@@ -228,10 +228,15 @@ describe('isolated combined monitor and nightly acceptance fixture', () => {
         body: 'Refs #12\nRefs #13\n',
       },
     ]
+    let checkoutBranch = 'automation/impl/alpha'
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'switch') {
+        if (args[1] === '-c') checkoutBranch = args[2] ?? checkoutBranch
+        return ok()
+      }
       if (command === 'git' && args[0] === 'rev-parse') {
-        if (args[1] === '--abbrev-ref') return ok('automation/impl/alpha\n')
+        if (args[1] === '--abbrev-ref') return ok(`${checkoutBranch}\n`)
         if (args[1] === '--verify') return failed()
         return ok(`${SHA}\n`)
       }

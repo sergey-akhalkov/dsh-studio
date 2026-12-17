@@ -875,9 +875,9 @@ describe('implementation claim', () => {
         now: 61_000,
       }),
     ).rejects.toThrow(/points to .*not the recorded commit/u)
-    expect(
-      requests.slice(before).map((request) => `${request.method} ${request.path}`),
-    ).toEqual(['GET /repos/owner/name/git/ref/heads/automation/claim/one'])
+    expect(requests.slice(before).map((request) => `${request.method} ${request.path}`)).toEqual([
+      'GET /repos/owner/name/git/ref/heads/automation/claim/one',
+    ])
     expect(remote.sha).toBe(other)
     expect(await readClaimRecord(root, 'one')).toMatchObject({
       runId: 'run-1',
