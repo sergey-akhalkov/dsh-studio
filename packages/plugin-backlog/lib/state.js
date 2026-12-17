@@ -94,8 +94,7 @@ export async function writeJsonFile(file, value) {
         }
         catch (error) {
             const code = error.code;
-            if (attempt >= 9 ||
-                (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+            if (attempt >= 9 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
                 await unlink(temporary).catch(() => undefined);
                 throw error;
             }
