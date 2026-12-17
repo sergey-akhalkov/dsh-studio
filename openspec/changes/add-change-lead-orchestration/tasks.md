@@ -34,7 +34,13 @@
 - [x] 5.1 Wire the shared orchestration paths into the existing Workflows Host, status, checkpoint and completion surfaces. Verify bounded output for fifteen changes, actionable blockers, retained outstanding obligations and refusal of premature root completion. Confirm unsupported runtime capabilities preserve the supported manual path.
 - [x] 5.2 Exercise the generated setup in an isolated `DSH_HOME` with disposable Git worktrees. Verify nested lead delivery, concurrent reviews, shared capacity, parent-dependent completion, restart recovery, conflict return and exact-head integration. Record observed peak occupancy, verification counts, duplicate writes, unresolved obligations and final target contents.
 - [x] 5.3 Document Change Lead responsibilities, dependency handling, shared verification, recovery and root-only authorization in the existing operating documentation. Run Biome on touched Markdown, regenerate published output through the repository generators and verify no machine-local configuration or hand-edited generated output enters the change.
-- [ ] 5.4 After live reviews settle, run one full `pnpm check` on the pinned integration revision with `VITEST_MAX_WORKERS` unset. Run `pnpm workflows:parity --check`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, `openspec validate add-change-lead-orchestration --strict` and `git diff --exit-code`. Record the tested revision and confirm all checks pass without generated drift.
+- [x] 5.4 After live reviews settle, run one full `pnpm check` on the pinned integration revision with `VITEST_MAX_WORKERS` unset. Run `pnpm workflows:parity --check`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, `openspec validate add-change-lead-orchestration --strict` and `git diff --exit-code`. Record the tested revision and confirm all checks pass without generated drift.
+  - Gate recorded 2026-12-18 at `572aa1eae`: `pnpm check` exit 0 (typecheck, lint, build; 395 test
+    files, 8570 passed, 17 skipped); `pnpm workflows:parity --check` passed; `pnpm gen:check` passed
+    (1068 generated files match, 29 plugins); `pnpm validate:repo` passed (2569 files scanned, 29
+    plugin packages, no problems); `pnpm validate:composition` passed; `pnpm validate:installer`
+    passed; `openspec validate add-change-lead-orchestration --strict` valid; `git diff --exit-code`
+    clean with no generated drift.
 
 ## Workflow follow-up
 

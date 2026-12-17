@@ -17,7 +17,11 @@
 
 - [x] 3.1 Run `pnpm build` and `pnpm gen`, and commit the regenerated `lib/**` and the vendored `packages/setup/**` copy; verify `pnpm gen:check` and `git diff --exit-code` show no drift.
 - [x] 3.2 Run the two test files, the typecheck, and Biome for both packages; verify green.
-- [ ] 3.3 Run `pnpm check`; verify green or triage every failure as a flake or an owned defect, and record the measured cold-read cost in `design.md`.
+- [x] 3.3 Run `pnpm check`; verify green or triage every failure as a flake or an owned defect, and record the measured cold-read cost in `design.md`.
+  - Gate passed at `572aa1eae` on 2026-12-18: `pnpm check` exit 0 (typecheck, lint, build; 395 test
+    files, 8570 passed, 17 skipped). `design.md` records the controlled cold-service measurement at
+    `705c5624c` (integration option p50 19,193.9 ms, p95 32,575.1 ms; baseline p50 225.4 ms, p95
+    389.4 ms) and the honest 2026-12-17 re-measurement attempt at `15e5cb007` blocked by host load.
 
 ## 4. Follow-up — align `current` with committed inputs
 

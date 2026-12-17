@@ -34,7 +34,11 @@
 
 ## 5. Run integration checks (owns `openspec/changes/remove-nuphus-mcp-plugin/**`, `openspec/specs/**`, `.tmp/**`)
 
-- [ ] 5.1 On the pinned integration revision with no live review running and `VITEST_MAX_WORKERS` unset, run `pnpm check` once. Verify typecheck, lint, build, and the full test suite pass at the configured worker count.
+- [x] 5.1 On the pinned integration revision with no live review running and `VITEST_MAX_WORKERS` unset, run `pnpm check` once. Verify typecheck, lint, build, and the full test suite pass at the configured worker count.
+  - Gate passed at `572aa1eae` on 2026-12-18 with `VITEST_MAX_WORKERS` unset: `pnpm check` exit 0
+    (typecheck, lint, build; 395 test files, 8570 passed, 17 skipped). The earlier run at `15e5cb007`
+    hit load timeouts and a transient ENOENT; all three failed suites passed isolated at the same
+    configured pool with `--retry=0` before the fixed revision was gated.
 - [x] 5.2 Verify `pnpm gen:check`, `pnpm validate:repo`, and `openspec validate remove-nuphus-mcp-plugin --strict` all exit successfully on the same revision and the rebuilt distribution has no unexpected generated drift.
 - [x] 5.3 Run `pnpm validate:composition` and `pnpm validate:installer` on Windows with the supported DSH release-gate runtime. Verify fresh installation, profile override precedence, retired-row behavior, Serena-only composition, and unchanged installer selections using throwaway profiles.
 - [x] 5.4 Run `pnpm dogfood` only against an isolated synthetic copy of the owner profile in `.tmp`, never a live profile. Include active owner settings, a pre-selected `@deepseek-ai/dsh-cua-bundle` with its `ui-cua` row, retired overrides of both guidance ids and the adapter/delegation ids, owner-only `disabled` on lazy/observability, and an independently selected `@dsh-studio/plugin-nuphus-mcp` package with its dependency and owner config for its row. Verify the intended retirement is accepted, active settings survive, the single effective `ui-cua` config and bundle order are unchanged, the input patch is byte-identical, the standalone Nuphus dependency, bundle selection, active row and user config survive installation, and live Desktop files are untouched.

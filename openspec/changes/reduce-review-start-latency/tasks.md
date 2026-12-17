@@ -65,7 +65,10 @@ Each phase adds regression cases that demonstrate the missing behavior on the cu
 - [x] 1.42 Collect at least 20 eligible completion samples without intervening model turns. Record the count, median, nearest-rank P95, maximum, and missing settlements. Verify every eligible coverage step settles and P95 from the last required approval publication to durable settlement is at most 5,000 ms.
 - [x] 1.43 Verify the integrated Workflows read surface and `workflows status` against the same authenticated starting, live, completed, and legacy runs. Confirm identical available measurements, one fallback category where applicable, unknown missing events, no diagnostic values from modified run files, no recovery initiated by status, and unchanged waiting-close, Stop, authentication, and archive behavior.
 - [x] 1.44 After live reviews settle, produce affected generated output with `pnpm build` and `pnpm gen` as required, commit the generated result, and pin the integrated revision. Verify `pnpm gen:check` and `pnpm validate:repo` pass with no handwritten generated-file edits or profile-default changes.
-- [ ] 1.45 Run one full `pnpm check` on the pinned integration revision after live reviews settle, with `VITEST_MAX_WORKERS` unset. Verify typecheck, lint, build, and tests pass at the configured pool, `git diff --exit-code` reports no build drift, and `pnpm gen:check` remains green.
+- [x] 1.45 Run one full `pnpm check` on the pinned integration revision after live reviews settle, with `VITEST_MAX_WORKERS` unset. Verify typecheck, lint, build, and tests pass at the configured pool, `git diff --exit-code` reports no build drift, and `pnpm gen:check` remains green.
+  - Gate passed at `572aa1eae` on 2026-12-18 with `VITEST_MAX_WORKERS` unset: `pnpm check` exit 0
+    (395 test files, 8570 passed, 17 skipped); `git diff --exit-code` clean; `pnpm gen:check` passed
+    (1068 generated files match, 29 plugins).
 
 ## Workflow follow-up
 
