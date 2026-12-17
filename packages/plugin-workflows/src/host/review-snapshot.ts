@@ -940,9 +940,9 @@ export async function scopedCommitTree(
 ): Promise<string | undefined> {
   try {
     const root = await repositoryRoot(cwd, runGit, signal)
-    const relChange = relative(await realpath(root), await realpath(changeDir))
-      .split(sep)
-      .join('/')
+    const realRoot = await realpath(root)
+    const realChange = await realpath(changeDir).catch(() => resolve(changeDir))
+    const relChange = relative(realRoot, realChange).split(sep).join('/')
     const listed = await runGit(['ls-tree', '-r', '-z', commit], root, signal)
     const entries: string[] = []
     for (const record of listed.toString('utf8').split('\0')) {

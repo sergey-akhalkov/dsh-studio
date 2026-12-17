@@ -282,9 +282,12 @@ Use the ordinary full prompt when a baseline is unavailable, the plan changed, t
 is unsafe or out of bounds, or a live-worktree fallback cannot prove the comparison. Preserve
 the hard inventory limit and its existing `ERROR` behavior.
 
-A focused PASS must close every prior finding and contain zero findings, including P1
-observations. Both full and focused rounds use the same integration unit and reviewer thread.
-Only the new current verdict can cover the resolution.
+A focused PASS must confirm every prior finding ID, close every prior P0, and contain no new P0.
+Open and new P1 observations are permitted and recorded without requiring another integration
+round. The same authoritative severity validation applies across intermediate findings, so an
+attempted downgrade cannot supply a baseline for a later PASS. Both full and focused rounds use
+the same integration unit and reviewer thread. Only the new current verdict can cover the
+resolution.
 
 ### D8. Authorize the exact merge immediately before execution
 
@@ -432,8 +435,10 @@ implementation edit or a moved head cannot pass under an earlier authorization.
 **Severity and defect budget.** Apply the existing review severity rubric. A reproducible
 in-envelope data-loss failure, gate or security bypass, activation contradicting a recorded
 stop, or main-path crash is P0. At most two open P1 observations per round may be deferred to
-the change's `issues.md` with evidence and follow-up. The budget does not relax the focused
-integration requirement for zero findings or the existing review threshold.
+the change's `issues.md` with evidence and follow-up. The focused integration contract keeps the
+existing review threshold: every prior finding ID must be confirmed, every prior P0 must be
+closed, no new P0 may appear, and recorded severities must be preserved. Open and new P1
+observations are permitted and recorded without forcing another round.
 
 ## Risks / Trade-offs
 

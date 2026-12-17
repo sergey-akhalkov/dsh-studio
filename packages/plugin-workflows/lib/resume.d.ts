@@ -32,6 +32,8 @@ export interface ResumeResult {
     readonly run: WorkflowRun;
     readonly stepId: string;
 }
+/** The step resume would retry, including a failed step reopened for the retry. */
+export declare function resumableStep(run: WorkflowRun): string | undefined;
 /**
  * Resume one interrupted, blocked, or failed run at its pending step. A
  * completed, cancelled, or running run is refused.

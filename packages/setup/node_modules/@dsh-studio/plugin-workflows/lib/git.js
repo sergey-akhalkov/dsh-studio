@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 export class GitError extends Error {
-    constructor(message) {
+    exitCode;
+    constructor(message, exitCode) {
         super(message);
+        this.exitCode = exitCode;
         this.name = 'GitError';
     }
 }
@@ -47,7 +49,7 @@ export function defaultGit(args, cwd, signal, env, stdin) {
                 return;
             }
             const detail = stderr.trim().replace(/\s+/g, ' ').slice(0, 300);
-            failed(new GitError(`git ${args[0] ?? 'command'} failed (exit ${code ?? 'unknown'})${detail ? `: ${detail}` : ''}`));
+            failed(new GitError(`git ${args[0] ?? 'command'} failed (exit ${code ?? 'unknown'})${detail ? `: ${detail}` : ''}`, code));
         });
         child.stdin.on('error', (error) => {
             stdinFailure = error;
@@ -304,18 +306,26 @@ export async function unmergedPaths(cwd, runGit, signal) {
  * rather than reading a partial result.
  */
 export async function automaticMergeTree(cwd, left, right, runGit, signal) {
+    const outcome = await automaticMergeOutcome(cwd, left, right, runGit, signal);
+    return outcome.kind === 'tree' ? outcome.tree : undefined;
+}
+export async function automaticMergeOutcome(cwd, left, right, runGit, signal) {
     if (!COMMIT_ID.test(left) || !COMMIT_ID.test(right))
-        return undefined;
+        return { kind: 'unavailable' };
     try {
         const raw = (await runGit(['merge-tree', '--write-tree', left, right], cwd, signal))
             .toString('utf8')
             .trim();
         const tree = raw.split(/\s+/u)[0] ?? '';
-        return COMMIT_ID.test(tree) ? tree : undefined;
+        return COMMIT_ID.test(tree) ? { kind: 'tree', tree } : { kind: 'unavailable' };
     }
-    catch {
-        // A conflict exits non-zero; so does a pair Git cannot merge at all.
-        return undefined;
+    catch (error) {
+        rethrowIfAborted(error, signal);
+        // `merge-tree --write-tree` exits 1 only for a conflict; any other exit
+        // means the comparison itself could not be computed.
+        return error instanceof GitError && error.exitCode === 1
+            ? { kind: 'conflict' }
+            : { kind: 'unavailable' };
     }
 }
 /** The committed changes between two commits, without rename detection. */

@@ -735,9 +735,9 @@ export async function scopedReviewTree(cwd, changeDir, ownedPaths, runGit, signa
 export async function scopedCommitTree(cwd, changeDir, ownedPaths, commit, runGit, signal) {
     try {
         const root = await repositoryRoot(cwd, runGit, signal);
-        const relChange = relative(await realpath(root), await realpath(changeDir))
-            .split(sep)
-            .join('/');
+        const realRoot = await realpath(root);
+        const realChange = await realpath(changeDir).catch(() => resolve(changeDir));
+        const relChange = relative(realRoot, realChange).split(sep).join('/');
         const listed = await runGit(['ls-tree', '-r', '-z', commit], root, signal);
         const entries = [];
         for (const record of listed.toString('utf8').split('\0')) {

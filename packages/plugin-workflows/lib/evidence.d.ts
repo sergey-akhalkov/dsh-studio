@@ -173,6 +173,21 @@ export declare function reviewedRevisionError(input: {
     readonly record: Readonly<Record<string, unknown>>;
     readonly runGit?: GitRunner;
 }): Promise<string | undefined>;
+/** The change-artifact digest at one committed revision. */
+export declare function committedChangeSpecDigest(workspace: string, change: string, commit: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/**
+ * Whether the record's reviewed digest matches the exact input tree at its
+ * reviewed commit. A worktree-only match cannot authorize committed content the
+ * reviewer never read.
+ */
+export declare function reviewedDigestError(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly reviewedHead: string;
+    readonly record: Readonly<Record<string, unknown>>;
+    readonly runGit: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<string | undefined>;
 /** The logical `shell` tool maps to the host's registered foreground shell. */
 export declare function hostToolName(name: string): string;
 /** Whether an observed tool is the declared tool; `shell` matches the host shell. */

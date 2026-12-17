@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
+import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, } from './evidence.js';
 import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { readMergeState } from './merge-authorization.js';
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js';
@@ -141,6 +141,98 @@ async function specPassDigest(workspace, change) {
         return { invalid: `the whole-spec verdict is ${String(parsed.verdict)}` };
     return typeof parsed.digest === 'string' ? { digest: parsed.digest } : {};
 }
+/** Whether the active plan is a complete, readable numbered checked plan. */
+function checkedPlanReadiness(markdown) {
+    const tasks = numberedTasks(markdown);
+    if (tasks.length === 0) {
+        return incomplete('the change has no numbered tasks in its plan', 'add numbered tasks to tasks.md and complete them before integration review');
+    }
+    // A checked line the plan parser cannot read is an unapproved checked task,
+    // not an absent one.
+    for (const line of markdown.split('\n')) {
+        if (/^\s*[-*+]\s*\[[xX]\]/u.test(line) &&
+            !/^\s*-\s*\[[xX]\]\s+\d+(?:\.\d+)*\s+\S/u.test(line)) {
+            return incomplete(`checked task line "${bounded(line)}" is not a numbered task`, 'fix tasks.md so its checked tasks can be matched to their approvals');
+        }
+    }
+    const unchecked = tasks.filter((task) => !task.checked);
+    if (unchecked.length > 0) {
+        return incomplete(`${String(unchecked.length)} numbered task(s) remain unchecked: ${unchecked
+            .slice(0, 5)
+            .map((task) => task.number)
+            .join(', ')}`, 'complete and tick every task before integration review');
+    }
+    return undefined;
+}
+/** Whether every checked task has a matching committed portable approval. */
+async function committedApprovalsReadiness(workspace, change, branch, markdown, runGit, signal) {
+    const tasks = numberedTasks(markdown);
+    const reviewer = reviewerBinding(workspace);
+    if (reviewer?.invalid !== undefined) {
+        return incomplete(bounded(reviewer.invalid), 'fix openspec/review-approval.json before integration review');
+    }
+    const rule = reviewer?.taskRule ?? TASK_RULE;
+    const committed = await committedApprovalsAt(workspace, change, branch, runGit, signal);
+    if (committed.error !== undefined) {
+        return unverifiable(committed.error, 'commit the task approvals on the change branch and retry');
+    }
+    for (const task of tasks) {
+        const record = committed.approvals.get(task.id);
+        if (record === undefined) {
+            return incomplete(`checked task ${taskLabel(task)} has no committed portable ${rule} PASS`, reviewStart(rule, change, `task: "${task.id}"`));
+        }
+        const mismatch = committedApprovalMismatch(record, change, task.id, rule, reviewer);
+        if (mismatch !== undefined) {
+            return incomplete(`the committed approval for task ${taskLabel(task)} is not a matching ${rule} PASS (${bounded(mismatch)})`, reviewStart(rule, change, `task: "${task.id}"`));
+        }
+    }
+    return undefined;
+}
+/**
+ * The readiness prerequisites an archived candidate still owes at its reviewed
+ * active commit: the committed checked plan, its portable task approvals, and a
+ * whole-spec PASS for the same committed change artifacts.
+ */
+export async function archivedChangeReadiness(input) {
+    const { workspace, change } = input;
+    if (!CHANGE_NAME.test(change)) {
+        return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change');
+    }
+    const planPath = `openspec/changes/${change}/tasks.md`;
+    const blobs = await treeBlobs(workspace, input.reviewedHead, [planPath], input.runGit, input.signal);
+    if (blobs === undefined) {
+        return unverifiable(`the reviewed plan of "${change}" cannot be read at the reviewed revision`, 'repair the Git repository and retry');
+    }
+    const plan = blobs.find((entry) => entry.path === planPath);
+    if (plan === undefined) {
+        return incomplete(`change "${change}" has no committed plan at the reviewed revision`, 'restore the active change plan before another integration review');
+    }
+    const raw = await readBlob(workspace, plan.blob, input.runGit, input.signal);
+    if (raw === undefined) {
+        return unverifiable(`the reviewed plan of "${change}" cannot be read at the reviewed revision`, 'repair the Git repository and retry');
+    }
+    const markdown = raw.toString('utf8');
+    const planError = checkedPlanReadiness(markdown);
+    if (planError !== undefined)
+        return planError;
+    const approvals = await committedApprovalsReadiness(workspace, change, input.reviewedHead, markdown, input.runGit, input.signal);
+    if (approvals !== undefined)
+        return approvals;
+    const spec = await specPassDigest(workspace, change);
+    if (spec.digest === undefined) {
+        return incomplete(spec.invalid === undefined
+            ? `change "${change}" has no whole-spec PASS`
+            : bounded(spec.invalid), reviewStart(SPEC_RECORD, change));
+    }
+    const committedSpec = await committedChangeSpecDigest(workspace, change, input.reviewedHead, input.runGit, input.signal);
+    if (committedSpec === undefined) {
+        return unverifiable(`the change artifacts of "${change}" cannot be read at the reviewed revision`, 'repair the Git repository and retry');
+    }
+    if (spec.digest !== committedSpec) {
+        return incomplete(`the whole-spec PASS for "${change}" is stale for the reviewed plan`, reviewStart(SPEC_RECORD, change));
+    }
+    return ready();
+}
 /**
  * Whether a recorded conflict has a completed resolution on the branch: the
  * branch contains both the attempted head and the attempted base, the index has
@@ -185,44 +277,19 @@ export async function evaluateIntegrationReadiness(input) {
     catch {
         return incomplete(`change "${change}" is not active in this worktree`, 'run the integration review in the change worktree, or restore the active change');
     }
+    const planError = checkedPlanReadiness(markdown);
+    if (planError !== undefined) {
+        return {
+            ...planError,
+            detail: planError.detail.startsWith('the change has no')
+                ? `change "${change}" has no numbered tasks in its plan`
+                : planError.detail,
+        };
+    }
     const tasks = numberedTasks(markdown);
-    if (tasks.length === 0) {
-        return incomplete(`change "${change}" has no numbered tasks in its plan`, 'add numbered tasks to tasks.md and complete them before integration review');
-    }
-    // A checked line the plan parser cannot read is an unapproved checked task,
-    // not an absent one.
-    for (const line of markdown.split('\n')) {
-        if (/^\s*[-*+]\s*\[[xX]\]/u.test(line) &&
-            !/^\s*-\s*\[[xX]\]\s+\d+(?:\.\d+)*\s+\S/u.test(line)) {
-            return incomplete(`checked task line "${bounded(line)}" is not a numbered task`, 'fix tasks.md so its checked tasks can be matched to their approvals');
-        }
-    }
-    const unchecked = tasks.filter((task) => !task.checked);
-    if (unchecked.length > 0) {
-        return incomplete(`${String(unchecked.length)} numbered task(s) remain unchecked: ${unchecked
-            .slice(0, 5)
-            .map((task) => task.number)
-            .join(', ')}`, 'complete and tick every task before integration review');
-    }
-    const reviewer = reviewerBinding(workspace);
-    if (reviewer?.invalid !== undefined) {
-        return incomplete(bounded(reviewer.invalid), 'fix openspec/review-approval.json before integration review');
-    }
-    const rule = reviewer?.taskRule ?? TASK_RULE;
-    const committed = await committedApprovalsAt(workspace, change, branch, runGit, input.signal);
-    if (committed.error !== undefined) {
-        return unverifiable(committed.error, 'commit the task approvals on the change branch and retry');
-    }
-    for (const task of tasks) {
-        const record = committed.approvals.get(task.id);
-        if (record === undefined) {
-            return incomplete(`checked task ${taskLabel(task)} has no committed portable ${rule} PASS`, reviewStart(rule, change, `task: "${task.id}"`));
-        }
-        const mismatch = committedApprovalMismatch(record, change, task.id, rule, reviewer);
-        if (mismatch !== undefined) {
-            return incomplete(`the committed approval for task ${taskLabel(task)} is not a matching ${rule} PASS (${bounded(mismatch)})`, reviewStart(rule, change, `task: "${task.id}"`));
-        }
-    }
+    const approvals = await committedApprovalsReadiness(workspace, change, branch, markdown, runGit, input.signal);
+    if (approvals !== undefined)
+        return approvals;
     // A live or waiting task review keeps integration ineligible even when every
     // portable approval already exists.
     const live = (input.live ?? []).filter((entry) => entry.change === change && entry.unit === 'tasks');

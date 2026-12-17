@@ -22,7 +22,9 @@ import {
   type GitRunner,
   ignoredForDigest,
   isAncestor,
+  readBlob,
   resolveCommit,
+  treeBlobs,
 } from './git.js'
 import {
   bindingAcceptsProvider,
@@ -31,7 +33,12 @@ import {
   taskReviewCoverage,
 } from './parity.js'
 import { checkpointRecordError, localRecordError, portableRecordError } from './projection.js'
-import { containsHarnessState, reviewInputTree, scopedReviewTree } from './review-snapshot.js'
+import {
+  containsHarnessState,
+  reviewInputTree,
+  scopedCommitTree,
+  scopedReviewTree,
+} from './review-snapshot.js'
 import type { RunEvidence } from './runs.js'
 import { reviewOwnedPaths } from './tasks.js'
 
@@ -780,9 +787,107 @@ export async function reviewedRevisionError(input: {
       if (path === changeDirectory || path.startsWith(`${changeDirectory}/`)) return false
       return owned === undefined ? true : ownedPathMatches(path, owned)
     })
-  return changed.length === 0
+  if (changed.length > 0) {
+    return `the reviewed implementation changed after the PASS: ${changed.slice(0, 3).join(', ')}`
+  }
+  return await reviewedDigestError({
+    workspace: input.workspace,
+    change: input.change,
+    reviewedHead: input.reviewedHead,
+    record: input.record,
+    runGit: input.runGit,
+  })
+}
+
+/** The change-artifact digest at one committed revision. */
+export async function committedChangeSpecDigest(
+  workspace: string,
+  change: string,
+  commit: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!CHANGE_NAME.test(change) || !COMMIT_ID.test(commit)) return undefined
+  const prefix = `openspec/changes/${change}`
+  const blobs = await treeBlobs(workspace, commit, [prefix], runGit, signal)
+  if (blobs === undefined) return undefined
+  const files = new Map<string, string>()
+  let skipSpecs = false
+  for (const entry of blobs) {
+    if (!entry.path.startsWith(`${prefix}/`)) continue
+    const name = entry.path.slice(prefix.length + 1)
+    if (name === '' || name === 'reviews' || name.startsWith('reviews/')) continue
+    if (containsHarnessState(name)) continue
+    const raw = await readBlob(workspace, entry.blob, runGit, signal)
+    if (raw === undefined) return undefined
+    const content = raw.toString('utf8')
+    if (name === '.openspec.yaml') skipSpecs = declaresSkipSpecsText(content)
+    else files.set(name, content)
+  }
+  return hashSpecArtifactFiles(files, skipSpecs)
+}
+
+/**
+ * Whether the record's reviewed digest matches the exact input tree at its
+ * reviewed commit. A worktree-only match cannot authorize committed content the
+ * reviewer never read.
+ */
+export async function reviewedDigestError(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly record: Readonly<Record<string, unknown>>
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  if (!COMMIT_ID.test(input.reviewedHead)) return 'the reviewed revision is not a commit id'
+  const scoped = typeof input.record.scopeDigest === 'string'
+  const planPath = `openspec/changes/${input.change}/tasks.md`
+  let planText: string | undefined
+  if (scoped) {
+    const planBlobs = await treeBlobs(
+      input.workspace,
+      input.reviewedHead,
+      [planPath],
+      input.runGit,
+      input.signal,
+    )
+    const entry = planBlobs?.find((candidate) => candidate.path === planPath)
+    const raw =
+      entry === undefined
+        ? undefined
+        : await readBlob(input.workspace, entry.blob, input.runGit, input.signal)
+    if (raw === undefined) return 'the reviewed plan cannot be read at the reviewed revision'
+    planText = raw.toString('utf8')
+  }
+  const owned = scoped ? reviewOwnedPaths(planText ?? '', {}) : undefined
+  if (scoped && (owned === undefined || owned.length === 0)) {
+    return 'the reviewed plan declares no owned paths for the recorded scope'
+  }
+  const specDigest = await committedChangeSpecDigest(
+    input.workspace,
+    input.change,
+    input.reviewedHead,
+    input.runGit,
+    input.signal,
+  )
+  if (specDigest === undefined) {
+    return 'the reviewed change artifacts cannot be read at the reviewed revision'
+  }
+  const tree = await scopedCommitTree(
+    input.workspace,
+    join(input.workspace, 'openspec', 'changes', input.change),
+    owned,
+    input.reviewedHead,
+    input.runGit,
+    input.signal ?? AbortSignal.timeout(60_000),
+  )
+  if (tree === undefined) return 'the reviewed input tree cannot be read at the reviewed revision'
+  const expected = reviewDigest({ scope: 'whole', specDigest, tree })
+  const recorded = scoped ? input.record.scopeDigest : input.record.digest
+  return recorded === expected
     ? undefined
-    : `the reviewed implementation changed after the PASS: ${changed.slice(0, 3).join(', ')}`
+    : 'the record digest does not match the reviewed commit tree at the reviewed revision'
 }
 
 function mismatch(detail: string, path?: string, item?: string): EvidenceCheck {

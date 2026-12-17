@@ -21,6 +21,7 @@ import {
   writeLocalReviewRecord,
   writePortableApproval,
 } from '../src/host/review.ts'
+import { reviewInputTree } from '../src/host/review-snapshot.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
 const TEMP_DIRECTORIES: string[] = []
@@ -1396,6 +1397,69 @@ describe('reviewed revision evidence', () => {
     expect(result).toMatchObject({ ok: false, failure: { reason: 'record-mismatch' } })
     if (!result.ok) expect(result.failure.detail).toContain('reviewed implementation changed')
     void reviewed
+  })
+
+  it('rejects an uncommitted reviewed tree that differs from the reviewed head', async () => {
+    const { root, reviewed } = await fixture()
+    await writeArtifact(root, 'src/app.ts', 'uncommitted review content\n')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const digest = await scopedCurrentWorktreeDigest(root, 'auth', specDigest, defaultGit)
+    if (digest === undefined) throw new Error('the scoped digest is unavailable')
+    const path = join(
+      root,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+      'integration.json',
+    )
+    const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
+    record.digest = digest
+    record.scopeDigest = digest
+    record.reviewedHead = reviewed
+    await writeFile(path, `${JSON.stringify(record)}\n`, 'utf8')
+    const result = await verifyEvidence(integrationEvidence, {
+      workspace: root,
+      values,
+      runGit: defaultGit,
+    })
+    expect(result).toMatchObject({ ok: false, failure: { reason: 'record-mismatch' } })
+  })
+
+  it('rejects an uncommitted full-mode tree that differs from the reviewed head', async () => {
+    const { root, reviewed } = await fixture()
+    await writeArtifact(root, 'src/app.ts', 'uncommitted full content\n')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const tree = await reviewInputTree(
+      root,
+      { dir: join(root, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(60_000),
+    )
+    const digest = reviewDigest({ scope: 'whole', specDigest, tree })
+    const path = join(
+      root,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+      'integration.json',
+    )
+    const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
+    delete record.scopeDigest
+    record.digest = digest
+    record.reviewedHead = reviewed
+    await writeFile(path, `${JSON.stringify(record)}\n`, 'utf8')
+    const result = await verifyEvidence(integrationEvidence, {
+      workspace: root,
+      values,
+      runGit: defaultGit,
+    })
+    expect(result).toMatchObject({ ok: false, failure: { reason: 'record-mismatch' } })
   })
 
   it('keeps the original worktree comparison for an older record', async () => {
