@@ -4439,7 +4439,10 @@ function releaseSharedStub(input: {
     if (command === 'git' && args[0] === 'ls-tree') {
       const path = args.at(-1) ?? ''
       const listed = archived.flatMap((entry) =>
-        Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
+        [
+          `${entry.directory}/proposal.md`,
+          ...Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
+        ],
       )
       return ok(
         listed
@@ -4521,6 +4524,14 @@ const CONFIRMED_RELEASE_MERGE = {
   body: '',
   author: { login: 'app/dsh-agent', id: 4242 },
   headRepositoryOwner: { login: 'owner' },
+}
+
+const AUTH_RELEASE_ARCHIVE = {
+  directory: 'openspec/changes/archive/2026-12-01-auth',
+  proposal: '# Proposal\n\nFixes #7\n',
+  specs: {
+    'specs/auth/spec.md': '## ADDED Requirements\n\n',
+  },
 }
 
 async function bindReleaseIdentity(root: string): Promise<void> {
@@ -4715,6 +4726,7 @@ describe('release planning', () => {
     const stub = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
     })
     const opened = await openReleasePullRequest({
       root,
@@ -4756,6 +4768,7 @@ describe('release planning', () => {
     const stub = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
       prepareResult: failed('release-prepare: invalid workspace state'),
     })
     const opened = await openReleasePullRequest({
@@ -4821,6 +4834,7 @@ describe('release planning', () => {
     const mismatch = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
       preparedSetupVersion: '1.2.3',
     })
     const wrongVersion = await openReleasePullRequest({
@@ -4849,6 +4863,7 @@ describe('release planning', () => {
     const invalid = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
       validationResult: failed('validation exploded'),
     })
     const refused = await openReleasePullRequest({
@@ -4877,6 +4892,7 @@ describe('release planning', () => {
     const extra = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
       preparedStatus: ok(' M package.json\n M packages/setup/package.json\n?? unrelated.txt\n'),
     })
     const rejected = await openReleasePullRequest({
@@ -4903,6 +4919,7 @@ describe('release planning', () => {
     const broken = releaseSharedStub({
       commits: [RELEASE_DIRECT],
       merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
       preparedStatus: failed('status exploded'),
     })
     const failedStatus = await openReleasePullRequest({
@@ -4941,6 +4958,7 @@ describe('release planning', () => {
             'specs/other/spec.md': '## REMOVED Requirements\n\n### Requirement: Old\n\nRemoved.\n',
           },
         },
+        AUTH_RELEASE_ARCHIVE,
       ],
     })
     const stopped = await openReleasePullRequest({
@@ -4980,6 +4998,7 @@ describe('release planning', () => {
           proposal: '# Proposal\n\n### New Capabilities\n\n- `core`: new capability\n',
           specs: {},
         },
+        AUTH_RELEASE_ARCHIVE,
       ],
     })
     const missingDelta = await openReleasePullRequest({
@@ -5003,6 +5022,60 @@ describe('release planning', () => {
           (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
       ),
     ).toBe(false)
+  })
+
+  it('stops the release when a merged implementation pull request has no archived artifacts', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const missing = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [],
+    })
+    const plan = await planRelease({ root, git: missing, gh: missing, token: 'token', now: NOW })
+    expect(plan.action).toBe('stop')
+    expect(plan.reason).toMatch(/no archived change/u)
+    const refused = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: missing,
+      gh: missing,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.reason).toMatch(/stop/u)
+    expect(
+      missing.calls.some(
+        (call) =>
+          (call.command === process.execPath &&
+            (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts')) ||
+          (call.command === 'git' && (call.args[0] === 'push' || call.args[0] === 'commit')),
+      ),
+    ).toBe(false)
+
+    const noDeltaRoot = await tempRoot()
+    await bindReleaseIdentity(noDeltaRoot)
+    await acquireRunLock(noDeltaRoot, 'run-1')
+    const noDelta = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [{ ...AUTH_RELEASE_ARCHIVE, specs: {} }],
+    })
+    const blocked = await planRelease({
+      root: noDeltaRoot,
+      git: noDelta,
+      gh: noDelta,
+      token: 'token',
+      now: NOW,
+    })
+    expect(blocked.action).toBe('stop')
+    expect(blocked.reason).toMatch(/no readable delta spec/u)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {
@@ -5749,6 +5822,13 @@ describe('publication intent', () => {
         return ok(`${currentHead}\trefs/heads/${viewBranch}\n`)
       }
       if (command === 'git' && args[0] === 'ls-tree') {
+        const path = args.at(-1) ?? ''
+        if (path.endsWith('/specs')) {
+          return ok('openspec/changes/archive/2026-12-01-auth/specs/auth/spec.md\n')
+        }
+        if (path === 'openspec/changes/archive') {
+          return ok('openspec/changes/archive/2026-12-01-auth/proposal.md\n')
+        }
         return ok('')
       }
       if (command === 'git' && args[0] === 'show') {
@@ -5761,10 +5841,18 @@ describe('publication intent', () => {
             }),
           )
         }
+        if (args[1]?.endsWith('/proposal.md')) return ok('# Proposal\n\nFixes #7\n')
+        if (args[1]?.endsWith('/design.md')) return ok('# Design\n')
+        if (args[1]?.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
+        if (args[1]?.endsWith('/specs/auth/spec.md')) {
+          return ok('## ADDED Requirements\n\n')
+        }
         return failed('missing')
       }
       if (command === 'git' && args[0] === 'log') {
-        if (args.includes('--diff-filter=A')) return ok('')
+        if (args.includes('--diff-filter=A')) {
+          return ok('\nopenspec/changes/archive/2026-12-01-auth/proposal.md\n')
+        }
         const withBody = (args[1] ?? '').includes('%b')
         return ok(`${RELEASE_DIRECT.sha}\u001f${withBody ? '' : 'chore: release batch'}\u001e\n`)
       }
