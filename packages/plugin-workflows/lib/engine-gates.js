@@ -452,7 +452,9 @@ export function reviewUnitSummary(change, unit, options = {}) {
     const settled = unit.settled;
     const settledNote = settled === undefined
         ? undefined
-        : `settled on ${settled.verdict} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); start a fresh round explicitly only after fixing it`;
+        : `settled on ${settled.verdict} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${settled.verdict === 'FINDINGS'
+            ? `${FINDINGS_REPAIR_GUIDANCE}, then start a fresh round explicitly`
+            : 'start a fresh round explicitly only after fixing it'}`;
     if (section === undefined) {
         const task = unit.missing[0];
         if (task === undefined)

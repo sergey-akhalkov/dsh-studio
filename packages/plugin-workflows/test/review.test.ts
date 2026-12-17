@@ -1736,7 +1736,7 @@ describe('parseReviewVerdict focused confirmations', () => {
     if (!repeated.ok) expect(repeated.error).toContain('is named by 2 findings')
   })
 
-  it('ignores previous and previousId without prior ids', () => {
+  it('rejects prior references without an authoritative focused inventory', () => {
     const parsed = parseReviewVerdict(
       fenced({
         digest: DIGEST,
@@ -1746,8 +1746,8 @@ describe('parseReviewVerdict focused confirmations', () => {
       }),
       DIGEST,
     )
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok) expect(parsed.previous).toBeUndefined()
+    expect(parsed.ok).toBe(false)
+    if (!parsed.ok) expect(parsed.error).toContain('authoritative focused inventory')
     const finding = parseReviewVerdict(
       fenced({
         digest: DIGEST,
@@ -1756,7 +1756,19 @@ describe('parseReviewVerdict focused confirmations', () => {
       }),
       DIGEST,
     )
-    expect(finding.ok).toBe(true)
+    expect(finding.ok).toBe(false)
+    if (!finding.ok) expect(finding.error).toContain('authoritative focused inventory')
+    // A full review with no prior references still establishes its own verdict.
+    expect(
+      parseReviewVerdict(
+        fenced({
+          digest: DIGEST,
+          verdict: 'PASS',
+          findings: [],
+        }),
+        DIGEST,
+      ).ok,
+    ).toBe(true)
   })
 })
 
@@ -3096,6 +3108,66 @@ describe('integration review worktree binding', () => {
       runGit: fakeGit().runGit,
     })
     expect(fresh.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+
+    // Combined open prior P1 and new P1 observations are both retained on PASS.
+    const combinedText = fenced({
+      digest,
+      verdict: 'PASS',
+      previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+      findings: [
+        {
+          severity: 'P1',
+          class: 'missing-test',
+          title: 'Still open observation',
+          evidence: 'the prior observation still holds',
+          fix: 'defer it in the local review record',
+          previousId: 'f1',
+        },
+        {
+          severity: 'P1',
+          class: 'docs-drift',
+          title: 'New observation',
+          evidence: 'the new observation is demonstrated',
+          fix: 'defer it in the local review record',
+        },
+      ],
+    })
+    const combined = await integrationAttempt(root, focusedPrepared(), {
+      text: combinedText,
+      runGit: fakeGit().runGit,
+    })
+    expect(combined.outcome.result).toMatchObject({
+      kind: 'verdict',
+      verdict: 'PASS',
+      findings: [
+        { severity: 'P1', previousId: 'f1' },
+        { severity: 'P1', title: 'New observation' },
+      ],
+    })
+
+    // An open confirmation without a classifiable severity cannot pass.
+    const unclassified = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'PASS',
+        previous: [{ id: 'f1', status: 'open' }],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Unclassified open confirmation',
+            evidence: 'the observation still holds',
+            fix: 'carry the recorded severity',
+            previousId: 'f1',
+          },
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(unclassified.outcome.result).toMatchObject({
+      kind: 'failure',
+      failureClass: 'invalid-output',
+    })
   })
 
   it('rejects a focused PASS with a new P0 or an attempted P0 severity downgrade', async () => {
@@ -3145,6 +3217,36 @@ describe('integration review worktree binding', () => {
       runGit: fakeGit().runGit,
     })
     expect(downgrade.outcome.result).toMatchObject({
+      kind: 'failure',
+      failureClass: 'invalid-output',
+    })
+
+    // An open prior P0 cannot be carried as open into PASS, even as P0.
+    const openRoot = await workspace()
+    roots.push(openRoot)
+    await writeIntegrationPrior(openRoot, {
+      verdict: 'FINDINGS',
+      findings: [testFinding({ severity: 'P0', title: 'Open blocker' })],
+    })
+    const openP0 = await integrationAttempt(openRoot, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'PASS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P0' }],
+        findings: [
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Open blocker',
+            evidence: 'the blocker is still open',
+            fix: 'repair it',
+            previousId: 'f1',
+          },
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(openP0.outcome.result).toMatchObject({
       kind: 'failure',
       failureClass: 'invalid-output',
     })
@@ -4791,7 +4893,11 @@ describe('focused re-review threshold', () => {
 })
 
 describe('focused finding severity sequence', () => {
-  it('rejects an intermediate downgrade and keeps the checked task due', async () => {
+  async function checkedTask(): Promise<{
+    root: string
+    taskText: string
+    taskId: string
+  }> {
     const root = await workspace()
     roots.push(root)
     const taskText = 'Do the thing'
@@ -4801,36 +4907,58 @@ describe('focused finding severity sequence', () => {
       `# Tasks\n\n- [x] 1.1 ${taskText}\n`,
       'utf8',
     )
+    return { root, taskText, taskId }
+  }
+
+  async function runRound(
+    root: string,
+    taskText: string,
+    taskId: string,
+    tree: string,
+    text: string,
+    options: { capturePrompt?: (prompt: string) => void } = {},
+  ) {
     const definition = taskDefinition()
     const step = definition.steps[0]
     if (step === undefined) throw new Error('test step missing')
-    const runRound = (tree: string, text: string) =>
-      runReviewStep({
-        run: createRun({
-          definition: definition.id,
-          trigger: 'turn.stopping',
-          session: 'session-1',
-          workspace: root,
-          context: { name: 'auth', taskId },
-          steps: ['review'],
-          now: 1_000,
-        }),
-        definition,
-        step,
-        reviewer: reviewer(),
-        runner: runnerFor(text),
-        context: { workspace: root, values: { name: 'auth', taskId } },
-        change: 'auth',
-        task: { id: taskId, number: '1.1', text: taskText },
-        prepared: { specDigest: DIGEST, tree },
-        timeoutMs: 5_000,
+    return runReviewStep({
+      run: createRun({
+        definition: definition.id,
+        trigger: 'turn.stopping',
         session: 'session-1',
-        now: 2_000,
-        runGit: fakeGit().runGit,
-        renderPrompt: renderReviewPrompt,
-      })
-    const firstdigest = reviewDigest({ scope: 'task', specDigest: DIGEST, tree: TREE_BEFORE })
+        workspace: root,
+        context: { name: 'auth', taskId },
+        steps: ['review'],
+        now: 1_000,
+      }),
+      definition,
+      step,
+      reviewer: reviewer(),
+      runner: {
+        run: async (request) => {
+          options.capturePrompt?.(request.prompt)
+          return { childId: 'child-1', completed: true, text }
+        },
+      },
+      context: { workspace: root, values: { name: 'auth', taskId } },
+      change: 'auth',
+      task: { id: taskId, number: '1.1', text: taskText },
+      prepared: { specDigest: DIGEST, tree },
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 2_000,
+      runGit: fakeGit().runGit,
+      renderPrompt: renderReviewPrompt,
+    })
+  }
+
+  it('rejects an intermediate downgrade and a replayed full PASS until a fresh full review passes', async () => {
+    const { root, taskText, taskId } = await checkedTask()
+    const firstdigest = focusedDigest(TREE_BEFORE)
     const first = await runRound(
+      root,
+      taskText,
+      taskId,
       TREE_BEFORE,
       fenced({
         digest: firstdigest,
@@ -4845,8 +4973,11 @@ describe('focused finding severity sequence', () => {
       ),
     ).toBe(true)
 
-    const secondDigest = reviewDigest({ scope: 'task', specDigest: DIGEST, tree: TREE_AFTER })
+    const secondDigest = focusedDigest(TREE_AFTER)
     const second = await runRound(
+      root,
+      taskText,
+      taskId,
       TREE_AFTER,
       fenced({
         digest: secondDigest,
@@ -4867,6 +4998,526 @@ describe('focused finding severity sequence', () => {
     )
     expect(second.record?.verdict).toBe('ERROR')
     expect(second.record?.failureClass).toBe('invalid-output')
+    const localAfterDowngrade = JSON.parse(
+      await readFile(
+        join(
+          root,
+          localReviewRecordPath({
+            definition: 'task-review',
+            change: 'auth',
+            scope: 'task',
+            taskId,
+          }),
+        ),
+        'utf8',
+      ),
+    ) as ReviewRecord
+    expect(localAfterDowngrade.verdict).toBe('ERROR')
+    expect(localAfterDowngrade.failureClass).toBe('invalid-output')
+    expect(
+      localAfterDowngrade.findings.some(
+        (finding) => finding.title === 'Downgraded blocker' && finding.severity === 'P1',
+      ),
+    ).toBe(false)
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
+
+    // Replaying the rejected inventory's ids on the next round cannot claim a
+    // PASS: the ERROR supplies no focused inventory, so the prompt is full and
+    // prior references are invalid output.
+    const thirdDigest = focusedDigest('c'.repeat(40))
+    let replayPrompt = ''
+    const third = await runRound(
+      root,
+      taskText,
+      taskId,
+      'c'.repeat(40),
+      fenced({
+        digest: thirdDigest,
+        verdict: 'PASS',
+        previous: [
+          { id: 'f1', status: 'closed' },
+          { id: 'f2', status: 'closed' },
+        ],
+        findings: [],
+      }),
+      { capturePrompt: (prompt) => (replayPrompt = prompt) },
+    )
+    expect(replayPrompt).not.toMatch(/^## Previous findings$/mu)
+    expect(replayPrompt).not.toContain('also return `previous`')
+    expect(third.record?.verdict).toBe('ERROR')
+    expect(third.record?.failureClass).toBe('invalid-output')
+    expect(third.error).toContain('authoritative focused inventory')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
+
+    // A fresh full review preserves its independent verdict and approval.
+    const fourthDigest = focusedDigest('d'.repeat(40))
+    let freshPrompt = ''
+    const fourth = await runRound(
+      root,
+      taskText,
+      taskId,
+      'd'.repeat(40),
+      fenced({ digest: fourthDigest, verdict: 'PASS', findings: [] }),
+      { capturePrompt: (prompt) => (freshPrompt = prompt) },
+    )
+    expect(freshPrompt).not.toMatch(/^## Previous findings$/mu)
+    expect(fourth.record?.verdict).toBe('PASS')
+    expect(fourth.run.steps[0]?.state).toBe('done')
+    const approval = JSON.parse(
+      await readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ) as Record<string, unknown>
+    expect(approval.findings).toEqual([])
+    expect(await reviewUnits(root, 'auth')).toEqual([])
+  })
+
+  it('preserves recorded P0 severity across reordered rounds and passes only after every prior P0 closes', async () => {
+    const { root, taskText, taskId } = await checkedTask()
+    const first = await runRound(
+      root,
+      taskText,
+      taskId,
+      TREE_BEFORE,
+      fenced({
+        digest: focusedDigest(TREE_BEFORE),
+        verdict: 'FINDINGS',
+        findings: [
+          testFinding({
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker reproduces',
+            fix: 'repair the cause',
+          }),
+        ],
+      }),
+    )
+    expect(first.record?.verdict).toBe('FINDINGS')
+
+    // Valid control: A stays P0 while a new P0 B is introduced; findings are
+    // reordered so the next record gives them changed per-record ids.
+    const second = await runRound(
+      root,
+      taskText,
+      taskId,
+      TREE_AFTER,
+      fenced({
+        digest: focusedDigest(TREE_AFTER),
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P0' }],
+        findings: [
+          testFinding({
+            severity: 'P0',
+            class: 'missing-test',
+            title: 'Second blocker',
+            evidence: 'a second P0 reproduces',
+            fix: 'repair the second cause',
+          }),
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker still reproduces',
+            fix: 'repair the cause',
+            previousId: 'f1',
+          },
+        ],
+      }),
+    )
+    expect(second.record?.verdict).toBe('FINDINGS')
+    expect(second.record?.findings.map((finding) => finding.title)).toEqual([
+      'Second blocker',
+      'Original blocker',
+    ])
+    expect(second.record?.findings.map((finding) => finding.severity)).toEqual(['P0', 'P0'])
+
+    // Now f1 is B and f2 is A. Closing B while retaining A as an open P0 is a
+    // valid FINDINGS transition, but a PASS claiming that state is invalid.
+    const invalidPass = await runRound(
+      root,
+      taskText,
+      taskId,
+      'c'.repeat(40),
+      fenced({
+        digest: focusedDigest('c'.repeat(40)),
+        verdict: 'PASS',
+        previous: [
+          { id: 'f1', status: 'closed' },
+          { id: 'f2', status: 'open', severity: 'P0' },
+        ],
+        findings: [
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker still reproduces',
+            fix: 'repair the cause',
+            previousId: 'f2',
+          },
+        ],
+      }),
+    )
+    expect(invalidPass.record?.verdict).toBe('ERROR')
+    expect(invalidPass.record?.failureClass).toBe('invalid-output')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+  })
+
+  it('accepts a focused PASS that closes every prior P0 after a reordered valid inventory', async () => {
+    const { root, taskText, taskId } = await checkedTask()
+    await runRound(
+      root,
+      taskText,
+      taskId,
+      TREE_BEFORE,
+      fenced({
+        digest: focusedDigest(TREE_BEFORE),
+        verdict: 'FINDINGS',
+        findings: [
+          testFinding({
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker reproduces',
+            fix: 'repair the cause',
+          }),
+        ],
+      }),
+    )
+    const second = await runRound(
+      root,
+      taskText,
+      taskId,
+      TREE_AFTER,
+      fenced({
+        digest: focusedDigest(TREE_AFTER),
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P0' }],
+        findings: [
+          testFinding({
+            severity: 'P0',
+            class: 'missing-test',
+            title: 'Second blocker',
+            evidence: 'a second P0 reproduces',
+            fix: 'repair the second cause',
+          }),
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker still reproduces',
+            fix: 'repair the cause',
+            previousId: 'f1',
+          },
+        ],
+      }),
+    )
+    expect(second.record?.findings.map((finding) => finding.title)).toEqual([
+      'Second blocker',
+      'Original blocker',
+    ])
+    const thirdTree = 'c'.repeat(40)
+    const third = await runRound(
+      root,
+      taskText,
+      taskId,
+      thirdTree,
+      fenced({
+        digest: focusedDigest(thirdTree),
+        verdict: 'FINDINGS',
+        previous: [
+          { id: 'f1', status: 'closed' },
+          { id: 'f2', status: 'open', severity: 'P0' },
+        ],
+        findings: [
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Original blocker',
+            evidence: 'the original blocker still reproduces',
+            fix: 'repair the cause',
+            previousId: 'f2',
+          },
+        ],
+      }),
+    )
+    expect(third.record?.verdict).toBe('FINDINGS')
+    expect(third.record?.findings).toHaveLength(1)
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+
+    const fourthTree = 'd'.repeat(40)
+    const fourth = await runRound(
+      root,
+      taskText,
+      taskId,
+      fourthTree,
+      fenced({
+        digest: focusedDigest(fourthTree),
+        verdict: 'PASS',
+        previous: [{ id: 'f1', status: 'closed' }],
+        findings: [],
+      }),
+    )
+    expect(fourth.record?.verdict).toBe('PASS')
+    expect(fourth.run.steps[0]?.state).toBe('done')
+    const approval = JSON.parse(
+      await readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ) as Record<string, unknown>
+    expect(approval).toMatchObject({ verdict: 'PASS', findings: [] })
+    expect(await reviewUnits(root, 'auth')).toEqual([])
+  })
+})
+
+describe('review prompt guidance', () => {
+  it('uses the shared two-round P0/P1 guidance and focused confirmation contract', () => {
+    const common = {
+      instruction: 'review-task',
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task' as const,
+      digest: TASK_DIGEST,
+      snapshot: false,
+      task: { id: TASK_ID, number: '1.1', text: 'Do the thing' },
+    }
+    const full = renderReviewPrompt(common)
+    for (const phrase of [
+      'Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1.',
+      'Budget one initial review plus at most one repair and re-review per unit',
+      'repair only reproduced P0 blockers, defer P1 observations in local review records',
+      'if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change',
+      'The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation.',
+      'Optional simplification advice belongs in prose outside the verdict and is non-blocking.',
+      'remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract',
+    ]) {
+      expect(full, phrase).toContain(phrase)
+    }
+    expect(full).not.toContain('after that only a new reproduced')
+    expect(full).not.toContain('third round')
+
+    const focused = renderReviewPrompt({
+      ...common,
+      focused: { previous: [{ id: 'f1', finding: testFinding({ severity: 'P1' }) }] },
+    })
+    for (const phrase of [
+      'Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS.',
+      'On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded.',
+      'Any open prior P0 or new P0 requires FINDINGS.',
+    ]) {
+      expect(focused, phrase).toContain(phrase)
+    }
+    expect(focused).not.toContain('zero-finding')
+    expect(focused).not.toContain('This focused integration round is stricter')
+  })
+})
+
+describe('mixed findings guidance', () => {
+  const guidance = 'fix reproduced P0 blockers and defer P1 observations in local review records'
+
+  async function checkedTask(): Promise<{
+    root: string
+    taskText: string
+    taskId: string
+  }> {
+    const root = await workspace()
+    roots.push(root)
+    const taskText = 'Do the thing'
+    const taskId = taskIdOf(taskText)
+    await writeFile(
+      join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n- [x] 1.1 ${taskText}\n`,
+      'utf8',
+    )
+    return { root, taskText, taskId }
+  }
+
+  function taskRun(definition: Definition, taskId: string) {
+    return createRun({
+      definition: definition.id,
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace: '/workspace',
+      context: { name: 'auth', taskId },
+      steps: ['review'],
+      now: 1_000,
+    })
+  }
+
+  function definitionAndStep(): { definition: Definition; step: Definition['steps'][number] } {
+    const definition = taskDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('test step missing')
+    return { definition, step }
+  }
+
+  it('guides P0 repair and P1 deferral at initial and repeated settlement without approving', async () => {
+    const { root, taskId } = await checkedTask()
+    const findings = [
+      testFinding({
+        severity: 'P0',
+        class: 'state-persistence',
+        title: 'Lost persisted state',
+        evidence: 'a probe loses one write',
+        fix: 'repair the state that permits the loss',
+      }),
+      testFinding({
+        severity: 'P1',
+        class: 'state-persistence',
+        title: 'Missing regression',
+        evidence: 'no boundary test covers the repair',
+        fix: 'add the boundary regression',
+      }),
+    ]
+    let starts = 0
+    const runner: SubagentRunner = {
+      run: async () => {
+        starts += 1
+        return {
+          childId: 'child-1',
+          completed: true,
+          text: fenced({
+            digest: TASK_DIGEST,
+            verdict: 'FINDINGS',
+            findings,
+          }),
+        }
+      },
+    }
+    const initial = await invoke(root, runner, {
+      run: taskRun(taskDefinition(), taskId),
+      context: { workspace: root, values: { name: 'auth', taskId } },
+      task: { id: taskId, number: '1.1', text: 'Do the thing' },
+    })
+    expect(starts).toBe(1)
+    expect(initial.record?.verdict).toBe('FINDINGS')
+    expect(initial.record?.findings).toHaveLength(2)
+    const initialStep = initial.run.steps.find((entry) => entry.id === 'review')
+    expect(initialStep?.state).toBe('blocked')
+    expect(initialStep?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 2 })
+    expect(initialStep?.reason).toContain('FINDINGS (2 P0/P1)')
+    expect(initialStep?.reason).toContain(guidance)
+    expect(initialStep?.reason).toContain('state-persistence (2)')
+    expect(initialStep?.reason).toContain('design change')
+    expect(initialStep?.reason).not.toContain('fix the findings')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
+
+    const { definition, step } = definitionAndStep()
+    const settled = await readSettledReviewRound({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+    })
+    if (settled === undefined) throw new Error('the published FINDINGS record was not reused')
+    expect(settled.verdict).toBe('FINDINGS')
+    const context = { workspace: root, values: { name: 'auth', taskId } }
+    const stored = await settleStoredReviewRound({
+      run: taskRun(definition, taskId),
+      definition,
+      step,
+      context,
+      settled,
+      now: 3_000,
+    })
+    const storedStep = stored.steps.find((entry) => entry.id === 'review')
+    expect(storedStep?.state).toBe('blocked')
+    expect(storedStep?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 2 })
+    expect(storedStep?.reason).toContain('the review settled on FINDINGS (2 P0/P1)')
+    expect(storedStep?.reason).toContain(settled.digest)
+    expect(storedStep?.reason).toContain(settled.recordPath)
+    expect(storedStep?.reason).toContain('state-persistence (2)')
+    expect(storedStep?.reason).toContain(guidance)
+    expect(storedStep?.reason).toContain('then re-review the repaired unit')
+    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('fix the findings')
+    const repeated = await settleStoredReviewRound({
+      run: stored,
+      definition,
+      step,
+      context,
+      settled,
+      now: 4_000,
+    })
+    expect(repeated).toBe(stored)
+    expect(starts).toBe(1)
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+    expect(
+      (await reviewUnits(root, 'auth'))?.some((unit) =>
+        unit.missing.some((task) => task.id === taskId),
+      ),
+    ).toBe(true)
+  })
+
+  it('keeps a historical P1-only FINDINGS record blocked without automatic approval', async () => {
+    const { root, taskId } = await checkedTask()
+    const written = await writeLocalReviewRecord(
+      root,
+      settledTaskRecord({
+        taskId,
+        verdict: 'FINDINGS',
+        findings: [
+          testFinding({
+            severity: 'P1',
+            class: 'docs-drift',
+            title: 'Scheduled documentation drift',
+            evidence: 'the doc line disagrees with the contract',
+            fix: 'update the documentation',
+          }),
+        ],
+      }),
+    )
+    expect(written.ok).toBe(true)
+    const { definition, step } = definitionAndStep()
+    const settled = await readSettledReviewRound({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+    })
+    if (settled === undefined) throw new Error('the historical FINDINGS record was not read')
+    expect(settled.verdict).toBe('FINDINGS')
+    const context = { workspace: root, values: { name: 'auth', taskId } }
+    const stored = await settleStoredReviewRound({
+      run: taskRun(definition, taskId),
+      definition,
+      step,
+      context,
+      settled,
+      now: 3_000,
+    })
+    const storedStep = stored.steps.find((entry) => entry.id === 'review')
+    expect(storedStep?.state).toBe('blocked')
+    expect(storedStep?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 1 })
+    expect(storedStep?.reason).toContain(guidance)
+    expect(storedStep?.reason).toContain('start a fresh round')
+    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('fix the findings')
     await expect(
       readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
     ).rejects.toThrow()
