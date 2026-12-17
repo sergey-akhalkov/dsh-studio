@@ -1,0 +1,58 @@
+# Tasks
+
+## 1. Feasibility gate
+
+- [ ] 1.1 Prove in an isolated DSH profile that the stock goal-round driver and old supervisor can be excluded while Goal Service, `/goal`, goal tools, and Agent Loop remain functional. Record effective composition.
+- [ ] 1.2 Prove controller-initiated goal rounds retain native attribution, session journaling, revision checks, and owner authority. Demonstrate that model proposals cannot bypass completion or blocker validation.
+- [ ] 1.3 Restart Host with an unloaded unfinished session. Prove discovery and automatic continuation without opening the session or sending an owner message.
+- [ ] 1.4 Inject crashes before and after admission, including before admission acknowledgement. Prove one live claim per revision, no duplicate admission per attempt, and durable Stop precedence.
+- [ ] 1.5 Prove a safe path past the technical DSH round ceiling within owner constraints. Record DSH version, commands, observations, and pass/fail for every probe.
+- [ ] 1.6 Gate production implementation on these results. For unsupported capabilities, document the minimum DSH extension and compatibility impact or return to design.
+
+## 2. Minimal controller core
+
+- [ ] 2.1 Create the Goal Controller Host package with six states and one ordered decision function. Test state transitions and the unfinished-goal invariant.
+- [ ] 2.2 Persist revision-bound execution state, attempt identity, admission, lease, next due time, blocker, and last decision on the owning session.
+- [ ] 2.3 Claim and persist intent before dispatch, record admission, and reconcile attempts against session history. Allow successive rounds without overlapping live claims.
+- [ ] 2.4 Route startup, events, and periodic reconciliation through the same decision function. Recover missing auxiliary state and lost notifications from authoritative data.
+- [ ] 2.5 Project execution state onto Goal Service phases and existing `/goal` status, including next attempt or required owner action. Keep status reads side-effect free.
+
+## 3. Continuation policy
+
+- [ ] 3.1 Cover round endings, max-tokens, internal cancellation, queue/prompt rejection, persistence failures, worker errors, and unknown causes with table-driven decision tests.
+- [ ] 3.2 Implement bounded backoff with periodic retry at the cap, known quota resets, context recovery, and external waits without unnecessary model calls.
+- [ ] 3.3 Inspect actual progress after repeated failures. Supply objective, criteria, revision, attempt, evidence, failed approach, and concrete next action in each wake.
+- [ ] 3.4 Remove terminal resume, recovery, extension, review, and no-effect budgets. Apply the proven round-ceiling strategy while enforcing owner spending and permission limits.
+
+## 4. Blockers, verification, and owner control
+
+- [ ] 4.1 Validate structured owner-only proposals against allowed categories, concrete action, evidence, alternatives checked, and all remaining work. Reject unsupported claims and continue diagnosis.
+- [ ] 4.2 Continue independent work and use reversible in-scope defaults for technical questions. Enter WAITING_USER only when all remaining work requires the proven owner action.
+- [ ] 4.3 Suppress model rounds while waiting. Re-evaluate on owner input or observed resolution and resume automatically when cleared. Test insufficient replies and unresolved dependencies.
+- [ ] 4.4 Preserve the objective and acceptance criteria per revision. Verify completion proposals using current mechanical or Workflows evidence and bounded independent semantic checks where needed.
+- [ ] 4.5 Turn unmet criteria into corrective work and unavailable or malformed verification into retry. Test false completion, stale evidence, scope expansion, and verified completion.
+- [ ] 4.6 Persist owner pause and UI Stop, honor clear and explicit resume, and invalidate stale attempts and verification on edit. Test races during dispatch, recovery, and verification.
+
+## 5. Single wake ownership
+
+- [ ] 5.1 Make controller dispatch the sole automatic goal-round start path. Route Workflows, workers, Loop Guard, and checkpoints through evaluation notifications while preserving running-turn interruption and non-goal behavior.
+- [ ] 5.2 Treat checkpoint done and model completion or blocker updates as proposals. Preserve Workflows checks and prevent model mutations from bypassing owner controls.
+- [ ] 5.3 Retire supervisor holds, question assumptions, and mandatory blocker reviews from goal execution. Preserve checkpoint progress evidence and align session guidance.
+- [ ] 5.4 Race worker completion, guard reset, timer, and round-end notifications. Assert one automatic starter and rejection of stale notifications.
+
+## 6. Composition, migration, and rollback
+
+- [ ] 6.1 Update package metadata, setup composition, defaults, and documentation using the proven rows. Regenerate shipped artifacts and verify exclusive activation on a fresh isolated profile.
+- [ ] 6.2 Upgrade existing active, technically blocked, paused, edited, and completed goals. Preserve history, owner decisions, and constraints without trusting legacy local holds or grants.
+- [ ] 6.3 Rehearse version downgrade and verify restoration of the previous driver and supervisor with session history and owner data intact.
+- [ ] 6.4 Align affected goal-continuity, work-checkpoints, and session-guidance deltas with the controller contract and recorded feasibility findings.
+
+## 7. Fault-injection acceptance
+
+- [ ] 7.1 Exercise a real isolated DSH loop through 100 intermediate answers, 50 transient provider failures, and every former internal limit. Verify automatic progress after recovery.
+- [ ] 7.2 Inject queue rejection, context exhaustion, lost round-end events, worker failures, repeated guard resets, false done, and verifier outages. Assert retry or corrective work and eventual verified completion.
+- [ ] 7.3 Restart before dispatch, after admission, and after an external side effect. Verify no lost obligation, duplicate admitted attempt, or blind repetition of an uncertain irreversible action.
+- [ ] 7.4 Race owner Stop and objective edits against recovery and verification. Restart Host and verify no unauthorized wake or stale completion.
+- [ ] 7.5 Run a reachable goal end to end with zero manual continue, resume, or extension messages. Verify all criteria pass and no further rounds start.
+- [ ] 7.6 Exercise a real owner-only login/MFA dependency as the final remaining step. Verify the exact request, no model rounds while unresolved, automatic continuation after owner action, and verified completion.
+- [ ] 7.7 Record reproducible commands, DSH version, sanitized session evidence, and outcomes. Run scoped checks, pnpm check, pnpm gen:check, pnpm validate:repo, and pnpm validate:composition.
