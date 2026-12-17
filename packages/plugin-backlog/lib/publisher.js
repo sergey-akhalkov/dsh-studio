@@ -1474,7 +1474,8 @@ export function buildPublishTool(deps) {
             const logicalRunId = typeof record.runId === 'string' && record.runId.trim() !== ''
                 ? record.runId.trim()
                 : undefined;
-            const runId = sessionRunId(exec) ?? logicalRunId;
+            const sessionId = sessionRunId(exec);
+            const runId = sessionId ?? logicalRunId;
             const jobId = typeof record.job === 'string' ? record.job : '';
             const title = typeof record.title === 'string' ? record.title : '';
             const body = typeof record.body === 'string' ? record.body : '';
@@ -1490,7 +1491,7 @@ export function buildPublishTool(deps) {
                 ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
                 ...(logicalRunId === undefined ? {} : { logicalRunId }),
-                ...(runId === undefined ? {} : { callerSessionId: runId }),
+                ...(sessionId === undefined ? {} : { callerSessionId: sessionId }),
                 now: (deps.now ?? Date.now)(),
             };
             if (deps.guard !== undefined) {
@@ -1508,7 +1509,7 @@ export function buildPublishTool(deps) {
                 title,
                 body,
                 ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
-                ...(runId === undefined ? {} : { callerSessionId: runId }),
+                ...(sessionId === undefined ? {} : { callerSessionId: sessionId }),
                 guardNow: deps.now ?? (() => Date.now()),
                 ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
