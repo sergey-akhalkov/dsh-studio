@@ -417,6 +417,61 @@ describe('integration readiness', () => {
     ).toMatchObject({ ready: true })
   })
 
+  it('keeps FINDINGS for one covered set visible when another task set passes without unitKey', async () => {
+    const root = await repository()
+    const first = taskIdOf('First lane task')
+    const second = taskIdOf('Second lane task')
+    await plan(
+      root,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 First lane task\n- [x] 1.2 Second lane task\n',
+    )
+    await commit(root, 'plan')
+    await approval(root, 'First lane task')
+    await approval(root, 'Second lane task')
+    await commit(root, 'approvals')
+    await specPass(root)
+    const findings = settledEntry({
+      runId: 'record:first',
+      verdict: 'FINDINGS',
+      findings: 1,
+      covered: [first],
+      settledAt: '2026-01-01T00:00:00.000Z',
+    })
+    const foreignPass = settledEntry({
+      runId: 'record:second',
+      verdict: 'PASS',
+      findings: 0,
+      covered: [second],
+      settledAt: '2026-01-02T00:00:00.000Z',
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [findings, foreignPass],
+      }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('FINDINGS'),
+    })
+    const unidentifiedPass = settledEntry({
+      runId: 'record:legacy-pass',
+      verdict: 'PASS',
+      findings: 0,
+      settledAt: '2026-01-03T00:00:00.000Z',
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [findings, unidentifiedPass],
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('FINDINGS') })
+  })
+
   it('refuses a live or settled unsuccessful task review', async () => {
     const { root } = await approvedChange()
     const live = await evaluateIntegrationReadiness({

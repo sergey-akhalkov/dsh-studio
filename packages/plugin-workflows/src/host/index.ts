@@ -132,7 +132,7 @@ import {
 import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
-import { evaluateIntegrationReadiness } from './integration-readiness.js'
+import { evaluateIntegrationReadiness, settledTaskUnitKey } from './integration-readiness.js'
 import {
   type InvolvementSnapshot,
   involvementSnapshot,
@@ -2209,7 +2209,7 @@ export function apply(
         const { live, settled } = await reviewFeedFacts(input.workspace)
         const newest = new Map<string, ReviewSettledEntry>()
         for (const entry of settled) {
-          const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`
+          const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`
           const prior = newest.get(key)
           if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
             newest.set(key, entry)
@@ -8936,7 +8936,7 @@ export function apply(
     // earlier FINDINGS is history once a later PASS covers the same unit.
     const newest = new Map<string, ReviewSettledEntry>()
     for (const entry of settled) {
-      const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`
+      const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`
       const prior = newest.get(key)
       if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
         newest.set(key, entry)

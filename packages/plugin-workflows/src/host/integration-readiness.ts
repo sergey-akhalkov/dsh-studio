@@ -64,6 +64,15 @@ export interface IntegrationReadinessInput {
 const SPEC_RECORD = 'spec-review'
 const TASK_RULE = 'task-review'
 
+/** The settled result identity shared by readiness and the host feed. */
+export function settledTaskUnitKey(entry: Pick<ReviewSettledEntry, 'unitKey' | 'covered'>): string {
+  if (entry.unitKey !== undefined) return entry.unitKey
+  if (entry.covered !== undefined && entry.covered.length > 0) {
+    return `covered:${[...entry.covered].sort().join(',')}`
+  }
+  return 'tasks'
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
