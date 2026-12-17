@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "review-changes-before-merge",
+  "scope": "task",
+  "taskId": "5c1c3f9b964f66f4",
+  "digest": "f0e9b80a37c984f3c58c421d0d84355238d97cf910df963b83e72c67046de568",
+  "worktreeDigest": "d15827efc82d5572e2a78a98abd3782aca00dac9df95889dddb171d9193864ea",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-17T12:33:01.117Z"
+}
