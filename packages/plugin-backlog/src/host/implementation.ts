@@ -5,7 +5,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { type GithubAccount, appTokenEnv, isAppAccount, isAppLogin } from './github.js'
+import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -3062,10 +3062,7 @@ async function verifyArchiveTransform(input: {
     const actualText = await readFile(join(input.workspace, specPath), 'utf8').catch(
       () => undefined,
     )
-    if (
-      actualText === undefined ||
-      !specSynchronizationMatches(base, entry.delta, actualText)
-    ) {
+    if (actualText === undefined || !specSynchronizationMatches(base, entry.delta, actualText)) {
       return {
         ok: false,
         reason: `the main spec ${specPath} does not match the synchronization of the approved deltas; nothing was committed`,
@@ -3210,11 +3207,10 @@ export async function verifyArchiveCommit(input: {
     if (status.startsWith('R100') && parts.length === 3) {
       const oldPath = parts[1] ?? ''
       const newPath = parts[2] ?? ''
-      const relative = oldPath.startsWith(`${prefix}/`) ? oldPath.slice(prefix.length + 1) : undefined
-      if (
-        relative === undefined ||
-        newPath !== `${archivePrefix}${relative}`
-      ) {
+      const relative = oldPath.startsWith(`${prefix}/`)
+        ? oldPath.slice(prefix.length + 1)
+        : undefined
+      if (relative === undefined || newPath !== `${archivePrefix}${relative}`) {
         return {
           ok: false,
           reason: `the archive commit ${input.h2} moves an unexpected path (${oldPath} -> ${newPath}); nothing was published`,
@@ -3280,10 +3276,7 @@ export async function verifyArchiveCommit(input: {
       path: specPath,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    if (
-      actual === undefined ||
-      !specSynchronizationMatches(base, entry.delta, actual)
-    ) {
+    if (actual === undefined || !specSynchronizationMatches(base, entry.delta, actual)) {
       return {
         ok: false,
         reason: `the archive commit ${input.h2} main spec ${specPath} does not match the approved delta synchronization; nothing was published`,
@@ -3622,7 +3615,10 @@ function archiveChecksGreen(value: unknown): boolean {
   if (!Array.isArray(value) || value.length === 0) return false
   return value.every((entry) => {
     if (!isRecord(entry)) return false
-    if (entry.__typename === 'StatusContext' || (entry.state !== undefined && entry.status === undefined)) {
+    if (
+      entry.__typename === 'StatusContext' ||
+      (entry.state !== undefined && entry.status === undefined)
+    ) {
       return String(entry.state).toUpperCase() === 'SUCCESS'
     }
     return (
@@ -3722,7 +3718,9 @@ async function confirmArchiveHead(
     }
   }
   const expectedRepository = await originRepository(input)
-  const [expectedOwner = '', expectedName = ''] = (expectedRepository ?? '').toLowerCase().split('/')
+  const [expectedOwner = '', expectedName = ''] = (expectedRepository ?? '')
+    .toLowerCase()
+    .split('/')
   const authorAccount = isRecord(live.author) ? (live.author as GithubAccount) : undefined
   if (
     expectedOwner === '' ||
@@ -4844,7 +4842,9 @@ export async function openReleasePullRequest(
   const describedBody = (merged: readonly number[]): string => {
     const summary = input.body.trim()
     const lines = merged.map((number) => `- #${String(number)}`).join('\n')
-    return lines === '' ? `${summary}\n` : `${summary}\n\nConfirmed merged implementations:\n${lines}\n`
+    return lines === ''
+      ? `${summary}\n`
+      : `${summary}\n\nConfirmed merged implementations:\n${lines}\n`
   }
   const releaseRefusal = (expected?: {
     readonly branch: string

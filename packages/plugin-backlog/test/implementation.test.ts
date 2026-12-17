@@ -2226,8 +2226,7 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'diff') {
         if (args.includes('--name-status')) {
           const entries = Object.keys(changeFiles).map(
-            (relative) =>
-              `R100\topenspec/changes/auth/${relative}\t${archiveBase}/${relative}`,
+            (relative) => `R100\topenspec/changes/auth/${relative}\t${archiveBase}/${relative}`,
           )
           if (
             options.mainSpecBefore !== undefined &&
@@ -4448,11 +4447,7 @@ function releaseSharedStub(input: {
       return ok()
     }
     if (command === 'git' && args[0] === 'merge-base') {
-      if (
-        input.staleReleaseBranch === true &&
-        args[1] === '--is-ancestor' &&
-        args[2] === head
-      ) {
+      if (input.staleReleaseBranch === true && args[1] === '--is-ancestor' && args[2] === head) {
         const revision = args[3]
         if (revision === 'HEAD') return mergedTarget ? ok() : { ...failed('not an ancestor') }
         if (revision === mergeHead || revision === currentHead) {
@@ -4464,12 +4459,10 @@ function releaseSharedStub(input: {
     if (command === 'git' && args[0] === 'tag') return ok('v1.2.3\n')
     if (command === 'git' && args[0] === 'ls-tree') {
       const path = args.at(-1) ?? ''
-      const listed = archived.flatMap((entry) =>
-        [
-          `${entry.directory}/proposal.md`,
-          ...Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
-        ],
-      )
+      const listed = archived.flatMap((entry) => [
+        `${entry.directory}/proposal.md`,
+        ...Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
+      ])
       return ok(
         listed
           .filter((entry) => entry.startsWith(path))
@@ -5141,7 +5134,8 @@ describe('release planning', () => {
     })
     expect(opened).toMatchObject({ ok: true, number: 52 })
     const merge = stub.calls.find(
-      (call) => call.command === 'git' && call.args[0] === 'merge' && call.args.includes('--no-edit'),
+      (call) =>
+        call.command === 'git' && call.args[0] === 'merge' && call.args.includes('--no-edit'),
     )
     expect(merge?.args).toContain(SHA)
     expect(stub.calls.some((call) => call.command === 'git' && call.args[0] === 'push')).toBe(true)

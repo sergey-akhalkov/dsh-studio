@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig, trackerBoundaryError } from './config.js'
-import { type GithubAccount, appTokenEnv, isAppAccount } from './github.js'
+import { appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
 import {
   type ApprovalRecord,
   type ArchiveRecord,
@@ -673,8 +673,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
             typeof record.author === 'object' && record.author !== null
               ? (record.author as GithubAccount)
               : undefined
-          const author =
-            typeof authorAccount?.login === 'string' ? authorAccount.login : undefined
+          const author = typeof authorAccount?.login === 'string' ? authorAccount.login : undefined
           if (
             authorAccount !== undefined &&
             author !== undefined &&

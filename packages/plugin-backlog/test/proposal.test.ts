@@ -2415,7 +2415,10 @@ describe('proposal run authority', () => {
   })
 
   it('refuses pending recovery when the app login matches but the account id or repository differs', async () => {
-    const scenario = async (override: { readonly authorId?: number; readonly headRepository?: string }) => {
+    const scenario = async (override: {
+      readonly authorId?: number
+      readonly headRepository?: string
+    }) => {
       const directory = await tempRoot()
       await writeIdentity(directory, {
         appLogin: 'dsh-agent[bot]',
@@ -2454,7 +2457,9 @@ describe('proposal run authority', () => {
           exec,
         ),
       ).rejects.toThrow(/not authored by the app|repository pair/u)
-      expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(false)
+      expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(
+        false,
+      )
       expect((await readProposalRun(directory, 'run-1'))?.pending).toBeDefined()
       expect((await readProposalRun(directory, 'run-1'))?.published).toBe(1)
     }

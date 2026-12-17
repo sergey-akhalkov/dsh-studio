@@ -325,15 +325,20 @@ function archiveSuccessorGitResult(args: readonly string[]): CommandResult | und
     const revision = args[4]
     const prefix = args[6] ?? ''
     let paths: string[] = []
-    if (revision === HEAD && (prefix === 'openspec/changes/auth' || prefix.startsWith('openspec/changes/auth/'))) {
+    if (
+      revision === HEAD &&
+      (prefix === 'openspec/changes/auth' || prefix.startsWith('openspec/changes/auth/'))
+    ) {
       const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
       paths = Object.keys(ARCHIVE_SUCCESSOR_FILES).filter((path) => path.startsWith(normalized))
     } else if (revision === NEXT && prefix.startsWith('openspec/changes/archive')) {
       const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`
-      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES).map(
-        (path) =>
-          `openspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
-      ).filter((path) => path.startsWith(normalized))
+      paths = Object.keys(ARCHIVE_SUCCESSOR_FILES)
+        .map(
+          (path) =>
+            `openspec/changes/archive/2026-01-01-auth/${path.slice('openspec/changes/auth/'.length)}`,
+        )
+        .filter((path) => path.startsWith(normalized))
     }
     return ok(paths.map((path) => `${path}\0`).join(''))
   }
@@ -3667,9 +3672,9 @@ describe('monitor P0 regressions', () => {
     expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
       ok: false,
     })
-    expect(
-      current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge'),
-    ).toBe(false)
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
   })
 
   it('identifies every inline review comment by its own id and confirms only its own thread', () => {
