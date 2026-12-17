@@ -87,7 +87,22 @@ export async function writeJsonFile(file, value) {
     await mkdir(dirname(file), { recursive: true });
     const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await rename(temporary, file);
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            await rename(temporary, file);
+            return;
+        }
+        catch (error) {
+            const code = error.code;
+            if (attempt >= 9 ||
+                (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+                await unlink(temporary).catch(() => undefined);
+                throw error;
+            }
+            // Windows can briefly refuse rename over a file another handle is reading.
+            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+        }
+    }
 }
 /** Create one JSON file only when it does not exist; false when it already exists. */
 async function createJsonFile(file, value) {
