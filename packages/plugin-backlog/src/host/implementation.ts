@@ -1380,7 +1380,12 @@ interface LaneAssignment {
   /** The exact claim attempt that dispatched this assignment. */
   readonly claimAttempt?: string
   /** The confirmed journal assignment of each lane this dispatch started. */
-  readonly assignments: readonly { readonly lane: number; readonly key: string }[]
+  readonly assignments: readonly {
+    readonly lane: number
+    readonly key: string
+    /** The workflows run that was started for this assignment. */
+    readonly reviewRunId?: string
+  }[]
   readonly lanes: readonly LaneDispatch[]
   /** Units of a wide change waiting for the next bounded group. */
   readonly queued?: readonly QueuedLane[]
@@ -1451,6 +1456,61 @@ function planTasks(markdown: string): PlanTask[] {
 
 function laneAssignmentFile(root: string, change: string): string {
   return join(stateDirectory(root), 'implementation', `${change}.json`)
+}
+
+/** The latest confirmed journal fact of one lane assignment. */
+function latestAssignmentFact(
+  entries: readonly JournalEntry[] | undefined,
+  key: string,
+  change: string,
+): JournalEntry | undefined {
+  let latest: JournalEntry | undefined
+  for (const entry of entries ?? []) {
+    if (
+      entry.kind === 'assignment' &&
+      entry.phase === 'confirmed' &&
+      entry.key === key &&
+      entry.change === change &&
+      (latest === undefined || entry.seq > latest.seq)
+    ) {
+      latest = entry
+    }
+  }
+  return latest
+}
+
+/**
+ * Record the workflows run that belongs to one lane assignment in both the
+ * durable assignment file and the journal. Workflow run metadata is pruned
+ * after 30 days, so the assignment itself must keep this binding.
+ */
+async function persistAssignmentReviewRunId(input: {
+  readonly root: string
+  readonly change: string
+  readonly assignment: LaneAssignment
+  readonly lane: number
+  readonly key: string
+  readonly reviewRunId: string
+  readonly fact?: JournalEntry
+}): Promise<LaneAssignment> {
+  const assignments = input.assignment.assignments.map((record) =>
+    isRecord(record) && record.lane === input.lane && record.key === input.key
+      ? { ...record, reviewRunId: input.reviewRunId }
+      : record,
+  )
+  const updated: LaneAssignment = { ...input.assignment, assignments }
+  await writeJsonFile(laneAssignmentFile(input.root, input.change), updated)
+  await appendJournalEntry(input.root, {
+    kind: 'assignment',
+    key: input.key,
+    phase: 'confirmed',
+    runId: input.assignment.runId,
+    change: input.change,
+    attempt: `review:${input.reviewRunId}`,
+    ...(input.fact?.at === undefined ? {} : { at: input.fact.at }),
+    data: { ...(input.fact?.data ?? {}), reviewRunId: input.reviewRunId },
+  })
+  return updated
 }
 
 /**
@@ -1781,7 +1841,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     priorAssignment.sha === baseRevision
   const priorLanes: LaneDispatch[] =
     sameAssignment && Array.isArray(priorAssignment?.lanes) ? [...priorAssignment.lanes] : []
-  const priorAssignments: Array<{ lane: number; key: string }> =
+  const priorAssignments: Array<{ lane: number; key: string; reviewRunId?: string }> =
     sameAssignment && Array.isArray(priorAssignment?.assignments)
       ? [...priorAssignment.assignments]
       : []
@@ -1796,7 +1856,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
   const priorKeys = new Set(priorLanes.map(unitKeyOf))
   const newUnits = units.filter((unit) => !priorKeys.has(unitKeyOf(unit))).slice(0, LANE_CAP)
   const dispatches: LaneDispatch[] = []
-  const assignments: Array<{ lane: number; key: string }> = []
+  const assignments: Array<{ lane: number; key: string; reviewRunId?: string }> = []
   for (const unit of newUnits) {
     const { lane, title, kind } = unit
     const worktree = worktreePath(input.root, input.change, lane)
@@ -2122,18 +2182,19 @@ export async function laneReviews(input: {
       'the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session',
     )
   }
-  const assignment = await readStateJson<LaneAssignment>(
+  const initialAssignment = await readStateJson<LaneAssignment>(
     laneAssignmentFile(input.root, input.change),
   )
   if (
-    assignment === undefined ||
-    !Array.isArray(assignment.lanes) ||
-    assignment.lanes.length === 0
+    initialAssignment === undefined ||
+    !Array.isArray(initialAssignment.lanes) ||
+    initialAssignment.lanes.length === 0
   ) {
     fail(
       `no lane assignment is recorded for "${input.change}"; dispatch the change before reading its status`,
     )
   }
+  let assignment: LaneAssignment = initialAssignment
   const journal = await readJournal(input.root)
   const verdictOf = (status: AssignmentReviewStatus['status']): LaneVerdict =>
     status === 'current-pass'
@@ -2161,15 +2222,7 @@ export async function laneReviews(input: {
       : undefined
     const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
     const fact =
-      key === undefined
-        ? undefined
-        : journal?.entries.find(
-            (entry) =>
-              entry.kind === 'assignment' &&
-              entry.phase === 'confirmed' &&
-              entry.key === key &&
-              entry.change === input.change,
-          )
+      key === undefined ? undefined : latestAssignmentFact(journal?.entries, key, input.change)
     const data = fact?.data
     const taskIds =
       data !== undefined &&
@@ -2214,17 +2267,29 @@ export async function laneReviews(input: {
           : sectionKeyOfTitle(assigned.title)
         : undefined
     const assignedAt = fact === undefined ? 0 : Date.parse(fact.at)
-    const recordedRunId =
-      typeof data?.['reviewRunId'] === 'string'
-        ? data['reviewRunId']
-        : await startedReviewRun({
-            worktree: assigned.worktree,
-            change: input.change,
-            title: assigned.title,
-            ...(sectionKey === undefined ? {} : { sectionKey }),
-            ...(taskId === undefined ? {} : { taskId }),
-            assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
-          })
+    const persistedRunId =
+      isRecord(bound) && typeof bound.reviewRunId === 'string' ? bound.reviewRunId : undefined
+    const legacyRunId = typeof data?.['reviewRunId'] === 'string' ? data['reviewRunId'] : undefined
+    const discoveredRunId = await startedReviewRun({
+      worktree: assigned.worktree,
+      change: input.change,
+      title: assigned.title,
+      ...(sectionKey === undefined ? {} : { sectionKey }),
+      ...(taskId === undefined ? {} : { taskId }),
+      assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
+    })
+    const recordedRunId = discoveredRunId ?? persistedRunId ?? legacyRunId
+    if (recordedRunId !== undefined && key !== undefined && recordedRunId !== persistedRunId) {
+      assignment = await persistAssignmentReviewRunId({
+        root: input.root,
+        change: input.change,
+        assignment,
+        lane: assigned.lane,
+        key,
+        reviewRunId: recordedRunId,
+        ...(fact === undefined ? {} : { fact }),
+      })
+    }
     const status = await assignmentStatus(
       assigned.worktree,
       kind === 'task' && taskId !== undefined
@@ -2258,9 +2323,14 @@ export async function laneReviews(input: {
       assignedAt > 0 &&
       statusRunAt < assignedAt
     const checked = status.checkedTaskIds ?? []
+    const confirmedByHost =
+      recordedRunId !== undefined &&
+      status.runId === recordedRunId &&
+      status.current &&
+      taskIds.every((task) => checked.includes(task))
     const verdict =
       status.status === 'current-pass' && !oldRun
-        ? status.current && taskIds.every((task) => checked.includes(task))
+        ? confirmedByHost
           ? 'PASS'
           : 'PENDING'
         : oldRun
@@ -3000,7 +3070,8 @@ async function verifyIntegratedReviews(input: {
     )
   }
   const journal = await readJournal(input.root)
-  for (const assigned of input.assignment.lanes) {
+  let assignment = input.assignment
+  for (const assigned of assignment.lanes) {
     if (
       !isRecord(assigned) ||
       typeof assigned.title !== 'string' ||
@@ -3008,22 +3079,12 @@ async function verifyIntegratedReviews(input: {
     ) {
       fail(`the lane assignment of "${input.change}" is unreadable; dispatch the change again`)
     }
-    const bound = Array.isArray(input.assignment.assignments)
-      ? input.assignment.assignments.find(
-          (record) => isRecord(record) && record.lane === assigned.lane,
-        )
+    const bound = Array.isArray(assignment.assignments)
+      ? assignment.assignments.find((record) => isRecord(record) && record.lane === assigned.lane)
       : undefined
     const key = isRecord(bound) && typeof bound.key === 'string' ? bound.key : undefined
     const fact =
-      key === undefined
-        ? undefined
-        : journal?.entries.find(
-            (entry) =>
-              entry.kind === 'assignment' &&
-              entry.phase === 'confirmed' &&
-              entry.key === key &&
-              entry.change === input.change,
-          )
+      key === undefined ? undefined : latestAssignmentFact(journal?.entries, key, input.change)
     const data = fact?.data
     const taskIds =
       data !== undefined &&
@@ -3065,17 +3126,29 @@ async function verifyIntegratedReviews(input: {
           : sectionKeyOfTitle(assigned.title)
         : undefined
     const assignedAt = fact === undefined ? 0 : Date.parse(fact.at)
-    const recordedRunId =
-      typeof data?.['reviewRunId'] === 'string'
-        ? data['reviewRunId']
-        : await startedReviewRun({
-            worktree: assigned.worktree,
-            change: input.change,
-            title: assigned.title,
-            ...(sectionKey === undefined ? {} : { sectionKey }),
-            ...(taskId === undefined ? {} : { taskId }),
-            assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
-          })
+    const persistedRunId =
+      isRecord(bound) && typeof bound.reviewRunId === 'string' ? bound.reviewRunId : undefined
+    const legacyRunId = typeof data?.['reviewRunId'] === 'string' ? data['reviewRunId'] : undefined
+    const discoveredRunId = await startedReviewRun({
+      worktree: assigned.worktree,
+      change: input.change,
+      title: assigned.title,
+      ...(sectionKey === undefined ? {} : { sectionKey }),
+      ...(taskId === undefined ? {} : { taskId }),
+      assignedAt: Number.isNaN(assignedAt) ? 0 : assignedAt,
+    })
+    const recordedRunId = discoveredRunId ?? persistedRunId ?? legacyRunId
+    if (recordedRunId !== undefined && key !== undefined && recordedRunId !== persistedRunId) {
+      assignment = await persistAssignmentReviewRunId({
+        root: input.root,
+        change: input.change,
+        assignment,
+        lane: assigned.lane,
+        key,
+        reviewRunId: recordedRunId,
+        ...(fact === undefined ? {} : { fact }),
+      })
+    }
     const status = await assignmentStatus(
       input.root,
       kind === 'task' && taskId !== undefined
@@ -3103,6 +3176,8 @@ async function verifyIntegratedReviews(input: {
     if (
       status.status !== 'current-pass' ||
       !status.current ||
+      recordedRunId === undefined ||
+      status.runId !== recordedRunId ||
       !taskIds.every((task) => checked.includes(task))
     ) {
       fail(
@@ -3409,10 +3484,12 @@ export async function openImplementationPullRequest(
   // The integrated branch is what the owner reviews: every assigned unit must
   // still match its review evidence on these inputs, not only in the lane
   // worktree it was dispatched to originally.
+  const currentAssignment =
+    (await readStateJson<LaneAssignment>(laneAssignmentFile(input.root, change))) ?? assignment
   await verifyIntegratedReviews({
     root: input.root,
     change,
-    assignment,
+    assignment: currentAssignment,
     reviews: input.reviews,
   })
   await writeLaneHandoff({

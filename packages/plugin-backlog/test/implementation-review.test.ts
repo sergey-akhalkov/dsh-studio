@@ -1,9 +1,28 @@
+import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
+import { loadShippedDefinitions } from '../../plugin-workflows/src/host/definitions.ts'
+import { currentSpecDigest } from '../../plugin-workflows/src/host/evidence.ts'
+import { defaultGit } from '../../plugin-workflows/src/host/git.ts'
+import { HostAuth } from '../../plugin-workflows/src/host/host-auth.ts'
+import { sectionReviewDigest } from '../../plugin-workflows/src/host/review.ts'
+import { reviewInputTree } from '../../plugin-workflows/src/host/review-snapshot.ts'
+import { assignmentReviewStatus } from '../../plugin-workflows/src/host/review-status.ts'
+import {
+  createRun,
+  pruneRuns,
+  readAuthenticatedRun,
+  writeRun,
+} from '../../plugin-workflows/src/host/runs.ts'
+import {
+  resolveTaskSection,
+  sectionRecordId,
+  taskIdOf,
+} from '../../plugin-workflows/src/host/tasks.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { readBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
@@ -11,6 +30,7 @@ import {
   type AssignmentReviewRequest,
   type AssignmentReviewStatus,
   type AutomationReceiptApi,
+  advanceLanes,
   buildImplementationTool,
   dispatchLanes,
   laneReviews,
@@ -145,19 +165,33 @@ function passingReviews(
             ]),
           ),
       ),
-    assignmentStatus:
-      options.status ??
-      ((workspace, request) =>
-        Promise.resolve({
-          status: 'current-pass' as const,
-          current: true,
-          kind: request.kind,
-          change: request.change,
-          worktree: workspace,
-          checkedTaskIds: request.assignedTaskIds ?? [],
-          reason: 'test PASS',
-        })),
+    assignmentStatus: async (workspace, request) => {
+      const status = await (options.status ?? defaultAssignmentStatus)(workspace, request)
+      if (
+        status.status === 'current-pass' &&
+        request.runId !== undefined &&
+        status.runId === undefined
+      ) {
+        return { ...status, runId: request.runId }
+      }
+      return status
+    },
   }
+}
+
+function defaultAssignmentStatus(
+  workspace: string,
+  request: AssignmentReviewRequest,
+): Promise<AssignmentReviewStatus> {
+  return Promise.resolve({
+    status: 'current-pass',
+    current: true,
+    kind: request.kind,
+    change: request.change,
+    worktree: workspace,
+    checkedTaskIds: request.assignedTaskIds ?? [],
+    reason: 'test PASS',
+  })
 }
 
 function implementationTool(
@@ -871,6 +905,7 @@ describe('direct openspec-apply entry regressions', () => {
       EXEC,
     )) as { lanes: Array<{ tag: string; worktree: string }> }
     expect(dispatched.lanes.map((lane) => lane.tag)).toEqual([`${change}#1`])
+    await seedWorkspaceRuns(root, change)
     const assignment = JSON.parse(
       await readFile(join(root, '.dsh', 'backlog', 'implementation', `${change}.json`), 'utf8'),
     ) as { sha: string; claimAttempt?: string }
@@ -1103,6 +1138,27 @@ async function makeWorkspace(
     }
     return ok('[]')
   })
+  const baseTool = implementationTool(
+    root,
+    { git, gh, openspec: git },
+    options.reviews?.(root) ?? passingReviews(),
+    receiptApi(),
+    now,
+  )
+  const tool: ReturnType<typeof buildImplementationTool> = {
+    ...baseTool,
+    async execute(args, exec) {
+      const result = await baseTool.execute(args, exec)
+      if (
+        typeof args === 'object' &&
+        args !== null &&
+        (args as { action?: unknown }).action === 'dispatch'
+      ) {
+        await seedWorkspaceRuns(root, change)
+      }
+      return result
+    },
+  }
   return {
     root,
     change,
@@ -1110,13 +1166,54 @@ async function makeWorkspace(
     git,
     gh,
     now,
-    tool: implementationTool(
-      root,
-      { git, gh, openspec: git },
-      options.reviews?.(root) ?? passingReviews(),
-      receiptApi(),
-      now,
-    ),
+    tool,
+  }
+}
+
+async function seedWorkspaceRuns(
+  root: string,
+  change: string,
+  runIds?: Readonly<Record<number, string>>,
+): Promise<void> {
+  const file = join(root, '.dsh', 'backlog', 'implementation', `${change}.json`)
+  const assignment = JSON.parse(await readFile(file, 'utf8')) as {
+    assignments: Array<{ lane: number; key: string }>
+    lanes: Array<{
+      lane: number
+      title: string
+      kind?: string
+      taskId?: string
+      worktree: string
+    }>
+  }
+  const journal = await readJournal(root)
+  for (const lane of assignment.lanes) {
+    const bound = assignment.assignments.find((entry) => entry.lane === lane.lane)
+    const fact = (journal?.entries ?? [])
+      .filter((entry) => entry.kind === 'assignment' && entry.key === bound?.key)
+      .sort((left, right) => right.seq - left.seq)[0]
+    const data = fact?.data ?? {}
+    const id = runIds?.[lane.lane] ?? `run-seed-${String(lane.lane).padStart(8, '0')}`
+    const context =
+      lane.kind === 'task' && typeof lane.taskId === 'string'
+        ? { name: change, taskId: lane.taskId }
+        : {
+            name: change,
+            section: typeof data['sectionKey'] === 'string' ? data['sectionKey'] : lane.title,
+          }
+    const createdAt = Date.parse(fact?.at ?? new Date().toISOString()) + 1
+    const runs = join(lane.worktree, '.dsh', 'workflows', 'runs')
+    await mkdir(runs, { recursive: true })
+    await writeFile(
+      join(runs, `${id}.json`),
+      JSON.stringify({
+        id,
+        createdAt,
+        definition: { id: 'task-review' },
+        context,
+      }),
+      'utf8',
+    )
   }
 }
 
@@ -1778,4 +1875,255 @@ describe('implementation dispatch and publication regressions', () => {
       false,
     )
   })
+})
+
+describe('assignment review run binding regressions', () => {
+  it('keeps a new assignment PENDING for an old PASS before and after pruneRuns', async () => {
+    const root = await tempRoot()
+    const change = 'show-review-status'
+    const laneDir = await mkdtemp(join(tmpdir(), 'backlog-lane-run-binding-'))
+    cleanups.push(async () => {
+      await rm(laneDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    const markdown = '## Runtime\n\n- [x] 1.1 One\n'
+    const taskFile = join(laneDir, 'openspec', 'changes', change, 'tasks.md')
+    await mkdir(dirname(taskFile), { recursive: true })
+    await writeFile(taskFile, markdown, 'utf8')
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: laneDir, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'lane-test')
+    git('config', 'user.email', 'lane-test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const laneHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: laneDir,
+      encoding: 'utf8',
+    }).trim()
+    const specDigest = (await currentSpecDigest(laneDir, change)) as string
+    const tree = await reviewInputTree(
+      laneDir,
+      { dir: join(laneDir, 'openspec', 'changes', change) },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const parsed = resolveTaskSection(markdown, 'Runtime', change)
+    const section = {
+      key: parsed.key,
+      title: parsed.title,
+      headingOrdinal: parsed.headingOrdinal,
+      recordId: sectionRecordId(parsed.key),
+      covered: parsed.covered.map((task) => ({
+        id: task.id,
+        number: task.number,
+        text: task.text,
+      })),
+      unchecked: parsed.unchecked.map((task) => ({
+        id: task.id,
+        number: task.number,
+        text: task.text,
+      })),
+    }
+    const digest = sectionReviewDigest(section, specDigest, tree)
+    const oldRunId = 'run-old-00000001'
+    const newRunId = 'run-new-00000002'
+    const recordPath = join(
+      laneDir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      change,
+      'tasks',
+      `${section.recordId}.json`,
+    )
+    const writeSectionRecord = async (runId: string, time: string): Promise<void> => {
+      await mkdir(dirname(recordPath), { recursive: true })
+      await writeFile(
+        recordPath,
+        `${JSON.stringify(
+          {
+            definition: 'task-review',
+            rule: 'task-review',
+            change,
+            phase: 'task',
+            scope: 'task',
+            taskId: section.recordId,
+            section: parsed.key,
+            sectionTitle: parsed.title,
+            headingOrdinal: 1,
+            taskIds: [taskIdOf('One')],
+            reviewedTasks: section.covered,
+            workspace: laneDir,
+            reviewedWorktree: laneDir,
+            reviewedRevision: digest,
+            digest,
+            verdict: 'PASS',
+            findings: [],
+            target: { provider: 'codex-subagent' },
+            reviewer: 'reviewer',
+            session: 'session-1',
+            runId,
+            time,
+            settledAt: time,
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      )
+    }
+    const auth = HostAuth.fromKey('test-backlog-section14-prune-key')
+    const writeReviewRun = async (runId: string, now: number): Promise<void> => {
+      const run = createRun({
+        definition: { id: 'task-review', name: 'Task review', version: 1 },
+        trigger: 'fs.change',
+        session: 'session-1',
+        workspace: laneDir,
+        context: {
+          name: change,
+          taskId: section.recordId,
+          section: parsed.key,
+          sectionTitle: parsed.title,
+          taskIds: [taskIdOf('One')],
+        },
+        steps: ['review', 'complete-review'],
+        now,
+        id: runId,
+      })
+      await writeRun(
+        laneDir,
+        {
+          ...run,
+          status: 'completed',
+          steps: run.steps.map((step) => ({ ...step, state: 'done' })),
+        },
+        auth,
+      )
+    }
+    const definitions = loadShippedDefinitions()
+    const options = {
+      runGit: defaultGit,
+      definitions,
+      authenticatedRun: async (target: string, runId: string) =>
+        readAuthenticatedRun(target, runId, auth),
+    }
+    const reviews: ReviewStatusApi = {
+      summaries: () => Promise.resolve({}),
+      assignmentStatus: (workspace, request) => assignmentReviewStatus(workspace, request, options),
+    }
+    const assignmentKey = `${change}/${laneHead}/1/1.1`
+    const fact = await appendJournalEntry(root, {
+      kind: 'assignment',
+      key: assignmentKey,
+      phase: 'confirmed',
+      runId: 'run-1',
+      change,
+      at: '2026-11-01T12:00:00.000Z',
+      data: {
+        section: 1,
+        heading: parsed.title,
+        sectionKey: parsed.key,
+        worktree: laneDir,
+        tasks: ['1.1'],
+        taskIds: [taskIdOf('One')],
+        expectedTaskIds: [taskIdOf('One')],
+        kind: 'section',
+        revision: laneHead,
+        startingRevision: laneHead,
+        branch: `automation/impl/${change}-lane-1`,
+        worker: `lane-${change}-1`,
+        tag: `${change}#1`,
+      },
+    })
+    const assignmentFile = join(root, '.dsh', 'backlog', 'implementation', `${change}.json`)
+    await mkdir(dirname(assignmentFile), { recursive: true })
+    await writeFile(
+      assignmentFile,
+      `${JSON.stringify(
+        {
+          change,
+          sha: laneHead,
+          runId: 'run-1',
+          assignments: [{ lane: 1, key: assignmentKey }],
+          lanes: [
+            {
+              change,
+              lane: 1,
+              title: parsed.title,
+              branch: `automation/impl/${change}-lane-1`,
+              worktree: laneDir,
+              worker: `lane-${change}-1`,
+              tag: `${change}#1`,
+              kind: 'section',
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    expect(fact.entry.at).toBe('2026-11-01T12:00:00.000Z')
+
+    // An old signed PASS from October never completes a November assignment.
+    await writeSectionRecord(oldRunId, '2026-10-01T12:00:00.000Z')
+    await writeReviewRun(oldRunId, Date.parse('2026-10-01T12:00:00.000Z'))
+    expect((await laneReviews({ root, change, reviews }))[0]?.verdict).toBe('PENDING')
+    const beforePrune = JSON.parse(await readFile(assignmentFile, 'utf8')) as {
+      assignments: Array<{ reviewRunId?: string }>
+    }
+    expect(beforePrune.assignments[0]?.reviewRunId).toBeUndefined()
+
+    // The standard retention cleanup removes the old run metadata; the old
+    // PASS record survives, but it still must not complete the assignment.
+    const pruned = await pruneRuns(laneDir, {
+      auth,
+      retentionMs: 30 * 24 * 60 * 60 * 1000,
+      now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+    })
+    expect(pruned.removed).toContain(oldRunId)
+    const hostWithoutRun = await assignmentReviewStatus(
+      laneDir,
+      {
+        change,
+        worktree: laneDir,
+        startingRevision: laneHead,
+        kind: 'section',
+        sectionKey: parsed.key,
+        headingOrdinal: 1,
+        assignedTaskIds: [taskIdOf('One')],
+      },
+      options,
+    )
+    expect(hostWithoutRun).toMatchObject({ status: 'pending', current: false })
+    const afterPrune = await laneReviews({ root, change, reviews })
+    expect(afterPrune[0]?.verdict).toBe('PENDING')
+    expect(advanceLanes(afterPrune).done).toBe(false)
+
+    // A review run actually started for the assignment is persisted on the
+    // assignment and survives the pruning of its own run metadata.
+    await writeSectionRecord(newRunId, '2026-11-02T12:00:00.000Z')
+    await writeReviewRun(newRunId, Date.parse('2026-11-02T12:00:00.000Z'))
+    const bound = await laneReviews({ root, change, reviews })
+    expect(bound[0]?.verdict).toBe('PASS')
+    const stored = JSON.parse(await readFile(assignmentFile, 'utf8')) as {
+      assignments: Array<{ reviewRunId?: string }>
+    }
+    expect(stored.assignments[0]?.reviewRunId).toBe(newRunId)
+    expect(
+      ((await readJournal(root))?.entries ?? [])
+        .filter((entry) => entry.kind === 'assignment' && entry.change === change)
+        .sort((left, right) => right.seq - left.seq)[0]?.data?.['reviewRunId'],
+    ).toBe(newRunId)
+
+    const prunedNew = await pruneRuns(laneDir, {
+      auth,
+      retentionMs: 30 * 24 * 60 * 60 * 1000,
+      now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+    })
+    expect(prunedNew.removed).toContain(newRunId)
+    expect((await laneReviews({ root, change, reviews }))[0]?.verdict).toBe('PASS')
+  }, 120_000)
 })
