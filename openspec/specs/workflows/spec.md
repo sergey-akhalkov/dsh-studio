@@ -1690,7 +1690,11 @@ A focused re-review prompt SHALL name every prior finding by its stable per-reco
 
 ### Requirement: Previous-finding confirmation
 
-On a focused re-review, the verdict SHALL confirm every prior finding by its stable per-record id as `closed` or `open`. `PASS` SHALL require every prior id `closed` with zero new findings. An `open` prior id SHALL be repeated by exactly one finding that names that id; a `closed` id MUST NOT be named by a finding. A missing, duplicate, or unknown confirmation SHALL fail the review as invalid output and MUST write no `PASS`.
+For both `PASS` and `FINDINGS`, focused review SHALL check one `closed` or `open` confirmation
+per ID against the frozen prior inventory. Each open ID MUST have one linked finding. Its severity
+and any explicit confirmation severity MUST match the recorded severity through every round.
+A closed or unknown ID MUST NOT be referenced. `PASS` MUST close all prior P0s and report only
+P1s, explicitly confirmed when open. Violations SHALL yield invalid output and no approval.
 
 #### Scenario: PASS closes every prior finding
 
@@ -1700,7 +1704,8 @@ On a focused re-review, the verdict SHALL confirm every prior finding by its sta
 #### Scenario: Open prior finding stays actionable
 
 - **WHEN** one prior id is `open`
-- **THEN** the verdict is `FINDINGS` and exactly one finding names that id with its severity, evidence, and fix
+- **THEN** exactly one finding names that id through `previousId` with its recorded severity, evidence, and fix
+- **AND** an unresolved prior P0 requires `FINDINGS`, while an open P1 alone permits `PASS`
 
 #### Scenario: Missing confirmation is invalid
 
@@ -1711,6 +1716,54 @@ On a focused re-review, the verdict SHALL confirm every prior finding by its sta
 
 - **WHEN** the verdict marks a prior id `closed` and a finding still names that id
 - **THEN** the verdict is invalid output
+
+#### Scenario: An open prior P1 stays actionable
+
+- **WHEN** every prior P0 is closed, one prior P1 is confirmed `open` with severity `P1`, and no new P0 exists
+- **THEN** the reviewer returns `PASS` and exactly one P1 finding names that ID with its evidence and fix
+- **AND** the local record retains the observation
+
+#### Scenario: A severity downgrade cannot close a prior P0
+
+- **WHEN** a verdict claims `PASS` while confirming a recorded prior P0 as `open` with severity `P1`
+- **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
+
+#### Scenario: An intermediate FINDINGS cannot downgrade an open P0
+
+- **WHEN** a prior record contains P0 finding A and the next `FINDINGS` confirms A as open with severity P1 while introducing P0 finding B
+- **THEN** the engine rejects the intermediate verdict as invalid output before publishing its findings
+- **AND** the downgraded A cannot become an authoritative P1 in a successor inventory
+- **AND** the unit remains unapproved
+
+#### Scenario: Confirmation and linked finding severities are checked independently
+
+- **WHEN** a recorded P0 remains open and either its explicit confirmation or its linked finding declares severity P1
+- **THEN** the engine rejects the verdict on both `PASS` and `FINDINGS`
+- **AND** omitting the optional confirmation severity on `FINDINGS` does not permit a downgrade through the linked finding
+
+#### Scenario: An unresolved P0 survives successive valid verdicts
+
+- **WHEN** the first `FINDINGS` records A as P0 and the second `FINDINGS` correctly carries A as P0 and introduces B as P0
+- **AND** a subsequent verdict closes B but claims `PASS` with A still open as P1
+- **THEN** the engine rejects the claimed `PASS` against A's preserved original severity
+- **AND** changing the order of findings or their per-record IDs does not permit the downgrade
+- **AND** the task remains due and no portable approval is issued
+
+#### Scenario: A rejected intermediate inventory cannot establish closure
+
+- **WHEN** an intermediate downgrade produces `ERROR` and a later verdict replays the rejected inventory's prior IDs to claim `PASS`
+- **THEN** those IDs provide no authoritative confirmation of closure and the claimed `PASS` is rejected
+- **AND** a fresh full review without an eligible focused inventory must independently establish its verdict
+
+#### Scenario: An unclassified open confirmation cannot pass
+
+- **WHEN** a verdict claims `PASS` with an open confirmation that omits its severity
+- **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
+
+#### Scenario: An open finding requires exactly one reference
+
+- **WHEN** an open prior ID has no linked finding or more than one linked finding
+- **THEN** the verdict is invalid output and the engine writes no `PASS`
 
 ### Requirement: Owned task-review gate
 
@@ -2469,14 +2522,11 @@ steer payload, and MUST NOT render as an editable definition node or in the defi
 
 ### Requirement: Review verdict contract
 
-A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction and the
-change, task, and digest context, accept one fenced JSON verdict echoing the digest, and write an atomic
-record with the definition, scope, task id when task-scoped, digest, verdict, findings, reviewer
-identity, time, and reviewing session. `PASS` MUST require zero P0/P1 findings; a matching
-`PASS`/`FINDINGS`/`ERROR` record at the round's recorded digest MUST be reused instead of starting a
-reviewer, and a stale whole-scope record MUST be ignored. Only an `ERROR` whose attempt produced
-unusable output is terminal; a start, transport, or discarded-input failure carries no verdict and is
-retried.
+A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction
+and change, task, and digest context, and accept one fenced JSON verdict echoing that digest.
+The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 and `PASS` otherwise,
+listing remaining P1 observations in either case. The engine SHALL validate focused confirmations,
+reject a `PASS` containing a P0, and never convert `FINDINGS` or `ERROR` into approval.
 
 #### Scenario: Passing review
 
@@ -2485,8 +2535,9 @@ retried.
 
 #### Scenario: Findings
 
-- **WHEN** the reviewer returns at least one P0 or P1 finding
+- **WHEN** the reviewer reproduces at least one in-envelope P0
 - **THEN** the engine writes a `FINDINGS` record and reports every blocking finding with evidence and fix
+- **AND** the record retains any additional P1 observations and the unit remains unapproved
 
 #### Scenario: Malformed verdict
 
@@ -2497,6 +2548,34 @@ retried.
 
 - **WHEN** the unit's record already holds a `PASS`, `FINDINGS`, or terminal `ERROR` at the current digest
 - **THEN** that verdict is reused and no second reviewer starts for the same snapshot
+
+#### Scenario: Scheduled observations remain visible
+
+- **WHEN** a full spec, task, section, or integration review identifies only P1 observations
+- **THEN** the reviewer returns `PASS` and lists those observations with their evidence and fixes
+- **AND** the engine retains them in the local record and settles the review step without another round
+- **AND** any committed portable task approval retains its existing empty findings array
+
+#### Scenario: A claimed PASS contains a P0
+
+- **WHEN** a reviewer returns `PASS` with a P0 finding
+- **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
+
+#### Scenario: The verdict record preserves its review context
+
+- **WHEN** the engine publishes a valid review verdict
+- **THEN** it atomically writes the definition, scope, task ID when task-scoped, digest, verdict, findings, reviewer identity, time, and reviewing session
+
+#### Scenario: A stale whole-scope record cannot approve current inputs
+
+- **WHEN** a whole-scope record binds a digest different from the current reviewed inputs
+- **THEN** the engine ignores that record for current approval and applies the existing review restart rules
+
+#### Scenario: A failure without a verdict remains retryable
+
+- **WHEN** a start, transport, or discarded-input failure produces no verdict
+- **THEN** the engine retains the existing retry behavior
+- **AND** only an `ERROR` whose attempt produced unusable output is terminal
 
 ### Requirement: Task-scoped review
 
@@ -4325,16 +4404,17 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 ### Requirement: Settled verdict surfacing
 
-A `FINDINGS` or terminal `ERROR` settled at the unit's current digest SHALL keep the unit due and the
-close unapproved. The refusal MUST name the verdict, the reviewed digest, the record, and the
-explicit fresh-round action, and the close MUST NOT start a reviewer for it. Its delivery SHALL obey
-the per-turn review delivery bound: after the bound the turn MAY end while the unit stays due. A run
-that only has a pending review step with no executor MUST NOT make the waiting close.
+A current `FINDINGS` or terminal `ERROR` SHALL keep the unit due and the close unapproved without
+starting another reviewer. Refusals MUST name the verdict, digest, record, and explicit fresh-round
+action. Initial and repeated `FINDINGS` messages SHALL direct the lead to fix reproduced P0s and
+defer P1s. The per-turn delivery bound MAY end the turn with the unit still due. A pending review
+step without a live executor MUST NOT justify a waiting close.
 
 #### Scenario: FINDINGS surfaces with the next action
 
 - **WHEN** the close evaluates a unit settled on `FINDINGS` at its current digest
-- **THEN** the close stays unapproved, the text names the verdict, digest, and record, and it offers fixing the findings or starting a fresh round explicitly
+- **THEN** the close stays unapproved, the text names the verdict, digest, and record, and it offers repairing reproduced P0s or starting a fresh round explicitly
+- **AND** the guidance directs the lead to retain and defer P1 observations
 
 #### Scenario: ERROR surfaces with its failure class
 
@@ -4355,6 +4435,31 @@ that only has a pending review step with no executor MUST NOT make the waiting c
 
 - **WHEN** the close evaluated a unit settled at its current digest
 - **THEN** no reviewer child starts for that unit until the digest or coverage changes or a fresh round is explicitly requested
+
+#### Scenario: Initial mixed findings distinguish repair from deferral
+
+- **WHEN** an initial review settles on `FINDINGS` containing a reproduced P0 and a scheduled P1
+- **THEN** the settlement message directs the lead to repair the P0 and retain the P1 for deferral in the local review record
+- **AND** the message does not require the P1 to be fixed before re-review
+- **AND** the run remains blocked and no approval is published
+
+#### Scenario: Repeated mixed findings preserve the same guidance
+
+- **WHEN** the same mixed verdict is presented through stored settlement, scheduler reconciliation, recovery, a turn-close refusal, or an integration-readiness refusal
+- **THEN** each applicable repair instruction distinguishes P0 repair from P1 deferral
+- **AND** existing verdict details, finding counts, class summaries, evidence references, and explicit retry selectors are preserved where applicable
+- **AND** presenting the verdict changes neither its structured settlement nor its blocking effect
+
+#### Scenario: A historical P1-only FINDINGS remains unapproved
+
+- **WHEN** a previously recorded `FINDINGS` contains only P1 observations
+- **THEN** the engine retains the recorded verdict and existing explicit fresh-round remedy
+- **AND** the guidance does not demand P1 repairs or silently convert the record into a `PASS`
+
+#### Scenario: The delivery bound grants no approval
+
+- **WHEN** the per-turn refusal delivery bound is exhausted with a settled non-passing verdict
+- **THEN** the turn may end while the unit remains due and completion remains unapproved
 
 ### Requirement: Early lane-assignment steer
 
@@ -4417,30 +4522,48 @@ The engine SHALL evaluate the owned lane-assignment gate at the first task tick 
 
 ### Requirement: Review risk posture
 
-A change MAY declare a `## Risk posture` section in `design.md` naming its deployment and threat
-model, the failures that count as data loss or security exposure, and its P1 defect budget. Every
-review instruction SHALL read it. A real failure inside the declared posture SHALL be P0. A real
-failure outside it SHALL be P1 with the same evidence and fix. The posture MUST NOT omit a finding,
-and an absent section SHALL keep the current conservative rubric.
+A change MAY declare `## Risk posture` in `design.md` with its deployment and threat model,
+data loss and security criteria, and P1 defect budget. Every review instruction SHALL apply it
+within the approved envelope or use the conservative rubric if absent. Only a reproduced blocking
+failure SHALL be P0. Other demonstrated in-envelope defects SHALL be P1. The posture MUST NOT
+hide findings or downgrade safety violations. Unsupported or speculative concerns MUST NOT be
+findings.
 
 #### Scenario: A real in-posture failure stays P0
 
-- **WHEN** a change declares a risk posture that includes concurrent local modification of the
-  managed files and the task's behavior loses one such modification
+- **WHEN** a change declares a risk posture that includes concurrent local modification of the managed files and a reproducible probe shows the task's behavior loses one such modification
 - **THEN** the review reports the failure as P0 with its evidence and fix
 
 #### Scenario: A real out-of-posture failure is reported as P1
 
-- **WHEN** a change declares a posture that excludes a hostile local process and the task's behavior
-  fails only under that scenario
-- **THEN** the review reports the failure as P1 with its same evidence and fix, and the finding is
-  not dropped
+- **WHEN** a supported operation produces a reproducible defect outside the declared blocking risk posture without data loss, a safety violation, or another applicable blocking failure
+- **THEN** the review reports the failure as P1 with its same evidence and fix, and the finding is not dropped
+- **AND** that observation alone does not block the unit
 
 #### Scenario: No posture keeps today's behavior
 
 - **WHEN** the reviewed change has no `## Risk posture` section
-- **THEN** the review applies the current conservative rubric and its verdict is unchanged by this
-  requirement
+- **THEN** the review applies the current conservative rubric and its verdict is unchanged by the absence of that section
+
+#### Scenario: An implementation blocker requires a reproduction
+
+- **WHEN** a task or integration reviewer proposes a P0
+- **THEN** the reviewer supplies a reproducible test or probe within the supported envelope showing lost or corrupted persisted state, a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, or a main-path crash
+
+#### Scenario: An unsupported scenario does not expand the review
+
+- **WHEN** a concern depends exclusively on behavior outside the approved envelope and no supported path reproduces the failure
+- **THEN** the reviewer reports no P0 or P1 finding for that concern and requests no additional round
+
+#### Scenario: A theoretical interleaving is hardening
+
+- **WHEN** a reviewer identifies a hypothetical ordering without a concrete reproduction
+- **THEN** the concern is P2 hardening and does not enter the verdict's findings or require another review round
+
+#### Scenario: A plan contradiction has concrete evidence
+
+- **WHEN** two approved requirements impose mutually exclusive behavior for the same supported input
+- **THEN** the spec reviewer identifies both requirements and demonstrates how the contradiction prevents the approved outcome before assigning P0
 
 ### Requirement: Risk posture on a destructive change
 
@@ -5114,7 +5237,11 @@ one `rtk` wrapper, and one `pnpm exec` wrapper as the same match.
 
 ### Requirement: Focused integration re-review
 
-A due `integration-review` SHALL use a focused prompt when its latest authoritative `PASS` or `FINDINGS` is at a different digest, covers the same frozen plan, and yields a complete diff from its reviewed tree to the current frozen tree within all existing bounds. Otherwise the round SHALL be full. The prior verdict supplies context only. A focused `PASS` MUST bind the new digest, close every prior finding, and contain zero findings.
+A due `integration-review` SHALL use the latest authoritative `PASS` or `FINDINGS` for context
+only. A focused review requires a changed digest or an uncovered conflict resolution, the same
+frozen plan, and a complete bounded tree diff. Otherwise review SHALL be full. A focused `PASS`
+MUST bind the current digest and any reviewed resolution, confirm all prior IDs, close every prior
+P0, and contain no new P0. Open and new P1 observations SHALL be permitted and recorded.
 
 #### Scenario: Small edit after a clean PASS
 
@@ -5130,7 +5257,7 @@ A due `integration-review` SHALL use a focused prompt when its latest authoritat
 
 #### Scenario: An open or new finding prevents focused PASS
 
-- **WHEN** a focused integration verdict claims `PASS` with an open prior ID or any finding, including a P1
+- **WHEN** a focused integration verdict claims `PASS` with an unresolved prior P0 or any new P0
 - **THEN** the executor rejects the verdict as invalid output and writes no `PASS`
 
 #### Scenario: First round or unusable baseline receives a full review
@@ -5151,7 +5278,40 @@ A due `integration-review` SHALL use a focused prompt when its latest authoritat
 #### Scenario: A later edit makes the focused verdict stale
 
 - **WHEN** another reviewed input changes after the focused integration snapshot was captured
-- **THEN** the verdict binds only the captured digest, and a stale `PASS` cannot satisfy the agent archive gate for a complete, non-empty plan
+- **THEN** the verdict binds only the captured digest, and a stale `PASS` cannot satisfy the agent archive gate for a complete, non-empty plan or authorize a managed merge
+
+#### Scenario: Open and new P1 observations permit focused PASS
+
+- **WHEN** every prior P0 is closed, a prior P1 is correctly confirmed and repeated, and the reviewer identifies a new P1 without a new P0
+- **THEN** the executor accepts `PASS` for the current digest and retains both P1 observations in the local record
+- **AND** neither observation requires another integration round
+
+#### Scenario: A clean baseline permits a new P1
+
+- **WHEN** a focused integration review has an empty prior inventory and identifies only a new P1
+- **THEN** the executor accepts a matching `PASS` with `previous: []` and the new P1 finding
+
+#### Scenario: Focused integration preserves severity across intermediate findings
+
+- **WHEN** a focused integration `FINDINGS` carries an unresolved prior P0 alongside another defect
+- **THEN** the same authoritative severity validation applies as for focused task and section reviews
+- **AND** an attempted downgrade cannot supply a valid baseline for a later integration `PASS`
+
+#### Scenario: Small conflict resolution receives focused review
+
+- **WHEN** the resolved change has an eligible prior integration verdict, the same frozen plan, and a complete non-binary comparison within 200 paths, 400 lines, and 32 KiB
+- **THEN** the reviewer receives the complete comparison, prior inventory, and identification of the conflict resolution requiring a new verdict
+
+#### Scenario: Conflict resolution reproduces the previous tree
+
+- **WHEN** a conflict was resolved, both frozen trees are available, the plan is unchanged, and their complete comparison is empty
+- **THEN** the reviewer receives the verified empty comparison and the outstanding conflict obligation
+- **AND** the previous `PASS` cannot satisfy that obligation without a fresh verdict
+
+#### Scenario: Unusable conflict comparison receives full review
+
+- **WHEN** the resolution comparison is binary, truncated, unavailable, outside any bound, or based on a live-worktree fallback
+- **THEN** the reviewer receives a full integration review and the conflict obligation stays open until a current `PASS`
 
 ### Requirement: Goal completion is gated only on the session's involved changes
 
@@ -5271,3 +5431,139 @@ MUST be that unit's refusal line and MUST NOT fail the call; only a schema misus
 
 - **WHEN** the request mixes the batch marker with a named definition or a selector
 - **THEN** the tool returns its refusal and no unit starts
+
+### Requirement: Simplicity-first review
+
+The bundled spec, task, and integration instructions SHALL direct independent reviewers to seek
+the simplest sufficient solution that meets approved requirements, preserves strict contracts,
+and handles supported failures reliably. Findings MUST identify concrete defects and recommend
+repairs that address their causes. Optional simplification advice MUST remain outside the verdict
+and MUST NOT block approval, expand scope, or trigger another round.
+
+#### Scenario: An unnecessary mechanism has no demonstrated defect
+
+- **WHEN** a reviewer identifies a simpler implementation that preserves all approved behavior but cannot demonstrate a defect
+- **THEN** the reviewer may offer advisory simplification advice outside the verdict block
+- **AND** the observation creates no finding and has no effect on approval
+
+#### Scenario: A plan introduces unnecessary complexity
+
+- **WHEN** a spec reviewer identifies unnecessary states, ambiguous inputs, duplicate mechanisms, or special cases in the proposed design
+- **THEN** the reviewer considers whether an existing mechanism or a narrower contract satisfies the approved requirements
+- **AND** the reviewer reports a finding only when the complexity causes a concrete defect under the severity rubric
+
+#### Scenario: An avoidable state causes a failure
+
+- **WHEN** a supported input reaches an unnecessary state that reproducibly causes a blocking failure
+- **THEN** the reviewer reports the failure with evidence and considers eliminating the state before recommending another guard
+
+#### Scenario: Simplification would weaken a required guarantee
+
+- **WHEN** removing a branch would also remove required boundary validation or protection against data loss
+- **THEN** the reviewer preserves the guarantee and does not recommend that removal as a sufficient repair
+
+#### Scenario: Advisory feedback preserves the verdict contract
+
+- **WHEN** the reviewer offers optional simplification advice alongside a valid review
+- **THEN** the reviewer independently delivers the existing single fenced JSON verdict without additional fields, finding classes, or approval conditions
+
+### Requirement: Bounded review and repair guidance
+
+Shipped guidance SHALL budget one initial review and at most one repair and re-review per unit.
+The lead SHALL use the first sufficient in-scope repair, preserve safety checks, and defer P1s
+in existing local records without editing reviewed inputs. A P0 after re-review MUST send the
+work back to design or park the change. The budget MUST NOT grant approval or cap engine review
+eligibility. Only a current `PASS` ends the obligation.
+
+#### Scenario: The initial review has only scheduled observations
+
+- **WHEN** the initial review identifies P1 observations and no qualifying P0
+- **THEN** the reviewer returns `PASS`, the local record retains the observations, and no repair round is required
+
+#### Scenario: The lead selects the first sufficient repair
+
+- **WHEN** a reproduced defect requires a repair
+- **THEN** the guidance directs the lead to consider removing the unnecessary path, eliminating the state that permits the failure, simplifying or tightening the contract, reusing or consolidating existing mechanisms, and repairing the shared root cause, in that order
+- **AND** the lead adds a local guard only when the preceding options cannot satisfy the approved contract
+
+#### Scenario: One repair removes the cause
+
+- **WHEN** the initial review reproduces a P0 and removing an unnecessary path resolves it without changing approved behavior
+- **THEN** the lead removes the path, verifies the regression at the affected boundary, and obtains a re-review of the affected unit
+
+#### Scenario: A blocker survives the repair round
+
+- **WHEN** the re-review reproduces an unresolved or new in-envelope P0
+- **THEN** the unit stays unapproved and the lead revisits the design or parks the change instead of continuing local patch rounds
+
+#### Scenario: A repeated failure class prompts design reassessment
+
+- **WHEN** successive findings expose the same structural cause
+- **THEN** the lead reassesses the design before proposing another repair
+- **AND** the concentrated finding class summary remains advisory and changes no review obligation
+
+#### Scenario: A deferred observation returns without new evidence
+
+- **WHEN** a later review encounters an accepted or deferred observation without new evidence of a P0
+- **THEN** the reviewer does not reopen it as blocking work or require another repair round
+- **AND** focused review still confirms and reports the observation when the prior inventory requires it
+
+#### Scenario: A proposed repair expands scope
+
+- **WHEN** a suggested fix requires a new supported scenario, public behavior, or mechanism beyond the approved plan
+- **THEN** the lead records the proposed scope change separately and keeps the repair within the approved contract
+
+#### Scenario: The working budget cannot approve a unit
+
+- **WHEN** the working budget is exhausted and the unit lacks a current `PASS`
+- **THEN** the review obligation remains due and the existing review, completion, merge, and archive rules continue to apply
+- **AND** engine review eligibility remains uncapped, digest and coverage requirements remain enforced, and `maxBlocks` continues to bound steering
+
+### Requirement: Deferral preserves review evidence
+
+Before archive, the lead SHALL use existing local review records and lane handoffs for deferred
+P1 observations without changing reviewed inputs or portable approvals. The standard archive MUST
+preserve the reviewed contents. The lead SHALL consolidate unresolved observations into the archived
+change's `issues.md` in a separate documentation follow-up after archive and any managed merge
+that depends on the current integration evidence.
+
+#### Scenario: Deferring P1 preserves task and whole-spec approval
+
+- **WHEN** a change has current task approvals and a whole-spec `PASS`, and the lead defers P1 observations by retaining them in the existing local review records
+- **THEN** the reviewed change files, normalized artifact digest, and portable task approvals remain unchanged
+- **AND** task approval coverage and the whole-spec `PASS` remain current without another review
+
+#### Scenario: Deferring P1 preserves integration approval
+
+- **WHEN** a current integration `PASS` carries P1 observations and the lead uses the prescribed local deferral procedure
+- **THEN** the current change digest and integration worktree digest remain unchanged
+- **AND** the existing integration `PASS` continues to satisfy its review obligation without another round
+
+#### Scenario: Editing active issues still invalidates reviewed inputs
+
+- **WHEN** someone creates or edits the active change's `issues.md` after whole-scope review
+- **THEN** the artifact digest changes and the existing whole-spec and integration freshness rules apply
+- **AND** the deferral guidance creates no exception to digest validation
+
+#### Scenario: A lane hands off unresolved observations
+
+- **WHEN** a local review record containing deferred P1 observations is about to be superseded or its lane worktree retired
+- **THEN** the lead collects the unresolved observations through the existing handoff before the local evidence becomes unavailable
+- **AND** no review record or additional finding field is copied into a portable approval
+
+#### Scenario: Closeout preserves the standard archive transition
+
+- **WHEN** a reviewed change with deferred P1 observations enters the standard archive and managed merge process
+- **THEN** the archive moves the reviewed change unchanged and synchronizes its reviewed delta specifications without adding a deferral edit
+- **AND** the existing archive continuity and managed merge checks remain in force
+
+#### Scenario: Deferred observations are consolidated after closeout
+
+- **WHEN** the standard archive and any managed merge relying on its integration evidence have completed
+- **THEN** the lead consolidates outstanding P1 observations into the archived change's `issues.md` through a separate documentation follow-up
+- **AND** the follow-up preserves existing entries, avoids duplicates, and follows the normal archive audit rules
+
+#### Scenario: A parked change retains local deferrals
+
+- **WHEN** the change is parked or an archive or dependent managed merge remains incomplete
+- **THEN** the lead retains the outstanding observations in local records and handoffs and postpones the archived documentation update
