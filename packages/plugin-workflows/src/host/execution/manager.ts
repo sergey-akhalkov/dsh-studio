@@ -6132,10 +6132,13 @@ export class ContinuousExecutionManager implements ExecutionService {
           updatedAt: now,
           obligations: current.obligations.filter(
             (id) =>
-              !id.startsWith('resolve-conflict:') &&
-              !id.startsWith('integration-blocked:') &&
-              !id.startsWith('integration-failed:') &&
-              !id.startsWith('verify-failed:'),
+              !(
+                (id.startsWith('resolve-conflict:') ||
+                  id.startsWith('integration-blocked:') ||
+                  id.startsWith('integration-failed:') ||
+                  id.startsWith('verify-failed:')) &&
+                id.includes(`:${batch.batchId}:`)
+              ),
           ),
           delivery: {
             ...current.delivery,
@@ -6143,10 +6146,13 @@ export class ContinuousExecutionManager implements ExecutionService {
             mergedRevision: result.mergedHead,
             outstanding: current.delivery.outstanding.filter(
               (id) =>
-                !id.startsWith('resolve-conflict:') &&
-                !id.startsWith('integration-blocked:') &&
-                !id.startsWith('integration-failed:') &&
-                !id.startsWith('verify-failed:'),
+                !(
+                  (id.startsWith('resolve-conflict:') ||
+                    id.startsWith('integration-blocked:') ||
+                    id.startsWith('integration-failed:') ||
+                    id.startsWith('verify-failed:')) &&
+                  id.includes(`:${batch.batchId}:`)
+                ),
             ),
           },
         }
@@ -6154,7 +6160,8 @@ export class ContinuousExecutionManager implements ExecutionService {
         for (const [key, obligation] of Object.entries(leadObligations)) {
           if (
             obligation.assignmentId === current.assignmentId &&
-            isIntegrationReturnKind(obligation)
+            isIntegrationReturnKind(obligation) &&
+            obligation.obligationId.includes(`:${batch.batchId}:`)
           ) {
             delete leadObligations[key]
           }

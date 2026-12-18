@@ -5138,24 +5138,27 @@ export class ContinuousExecutionManager {
                     phase: 'delivered',
                     writing: false,
                     updatedAt: now,
-                    obligations: current.obligations.filter((id) => !id.startsWith('resolve-conflict:') &&
-                        !id.startsWith('integration-blocked:') &&
-                        !id.startsWith('integration-failed:') &&
-                        !id.startsWith('verify-failed:')),
+                    obligations: current.obligations.filter((id) => !((id.startsWith('resolve-conflict:') ||
+                        id.startsWith('integration-blocked:') ||
+                        id.startsWith('integration-failed:') ||
+                        id.startsWith('verify-failed:')) &&
+                        id.includes(`:${batch.batchId}:`))),
                     delivery: {
                         ...current.delivery,
                         milestone: 'merged',
                         mergedRevision: result.mergedHead,
-                        outstanding: current.delivery.outstanding.filter((id) => !id.startsWith('resolve-conflict:') &&
-                            !id.startsWith('integration-blocked:') &&
-                            !id.startsWith('integration-failed:') &&
-                            !id.startsWith('verify-failed:')),
+                        outstanding: current.delivery.outstanding.filter((id) => !((id.startsWith('resolve-conflict:') ||
+                            id.startsWith('integration-blocked:') ||
+                            id.startsWith('integration-failed:') ||
+                            id.startsWith('verify-failed:')) &&
+                            id.includes(`:${batch.batchId}:`))),
                     },
                 };
                 const leadObligations = { ...(baseState.leadObligations ?? {}) };
                 for (const [key, obligation] of Object.entries(leadObligations)) {
                     if (obligation.assignmentId === current.assignmentId &&
-                        isIntegrationReturnKind(obligation)) {
+                        isIntegrationReturnKind(obligation) &&
+                        obligation.obligationId.includes(`:${batch.batchId}:`)) {
                         delete leadObligations[key];
                     }
                 }
