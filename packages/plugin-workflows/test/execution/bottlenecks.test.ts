@@ -6,13 +6,19 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { evaluateOwnedLaneGate, goalCompletionRefusal } from '../../src/host/engine-gates.ts'
 import {
   assessBottlenecks,
+  assessSessionReviewBottlenecks,
   type BottleneckFinding,
   bottleneckIdFor,
+  planSessionReviewActions,
+  sessionReviewBottleneckSignature,
+  sessionReviewCoverageFact,
 } from '../../src/host/execution/bottlenecks.ts'
 import type {
+  AuthorizationRecord,
   CapacityWait,
   ExecutionChild,
   ExecutionLane,
+  SessionReviewFinding,
 } from '../../src/host/execution/contracts.ts'
 import {
   avoidableSlotSeconds,
@@ -575,6 +581,590 @@ describe('bottleneck assessment', () => {
     })
     expect(second.investigations.map((entry) => entry.key)).toEqual(['plan:lane-1', 'plan:lane-2'])
     expect(second.suppressedInvestigations).toBe(2)
+  })
+})
+
+const reviewAuthorization: AuthorizationRecord = {
+  authorizationId: 'auth-1',
+  sourceKind: 'direct_owner_event',
+  sourceEventId: 'evt-1',
+  rootSessionId: SESSION_ID,
+  originTurn: 1,
+  repositoryId: 'repo-1',
+  workspaceId: 'ws-1',
+  scopeRevision: 1,
+  scopeKind: 'task',
+  outcomeDigest: 'digest-1',
+  outcomes: [{ id: 'out-1', description: 'ship feature' }],
+  units: ['lane-2', 'lane-3'],
+  allowedPaths: { 'lane-2': ['src/a.ts'], 'lane-3': ['src/b.ts'] },
+  completion: 'implement',
+  parallel: true,
+  generation: 1,
+}
+
+function reviewFinding(
+  id: string,
+  overrides: Partial<SessionReviewFinding> = {},
+): SessionReviewFinding {
+  return {
+    id,
+    severity: 'medium',
+    title: `finding ${id}`,
+    description: `description ${id}`,
+    evidence: ['evidence'],
+    owner: 'lead',
+    ...overrides,
+  }
+}
+
+describe('session review corrective actions', () => {
+  it('executes authorized independent-lane dispatch directly and refuses out-of-authority actions', () => {
+    const ready = planSessionReviewActions({
+      reviewId: 'review-1',
+      createdAt: 1000,
+      findings: [
+        reviewFinding('dispatch', { obligationId: 'ob-1', bottleneckId: 'bn-ready' }),
+        reviewFinding('queue', { obligationId: 'ob-2' }),
+      ],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch ready lane 2',
+          owner: 'lead',
+          laneId: 'lane-2',
+          obligationId: 'ob-1',
+          bottleneckId: 'bn-ready',
+          expectedEffect: 'lane 2 completes the independent subset',
+          verificationCriterion: 'lane 2 commits its path',
+        },
+        {
+          kind: 'queue_worker',
+          description: 'Queue ready lane 3',
+          laneId: 'lane-3',
+          obligationId: 'ob-2',
+        },
+      ],
+      authority: {
+        authorization: reviewAuthorization,
+        readyLaneIds: ['lane-2', 'lane-3'],
+        availableCapacity: 2,
+      },
+    })
+    expect(ready.executable).toHaveLength(2)
+    expect(ready.steers).toHaveLength(0)
+    expect(ready.ownerClarifications).toHaveLength(0)
+    expect(ready.refused).toHaveLength(0)
+    const dispatched = ready.executable[0]
+    expect(dispatched).toMatchObject({
+      kind: 'dispatch_lane',
+      delivery: 'direct_mechanical',
+      status: 'pending',
+      laneId: 'lane-2',
+      obligationId: 'ob-1',
+      bottleneckId: 'bn-ready',
+      owner: 'lead',
+      expectedEffect: 'lane 2 completes the independent subset',
+      verificationCriterion: 'lane 2 commits its path',
+      createdAt: 1000,
+    })
+    expect(ready.executable[1]).toMatchObject({
+      kind: 'queue_worker',
+      delivery: 'direct_mechanical',
+      status: 'pending',
+      laneId: 'lane-3',
+      expectedEffect: 'Queue ready lane 3',
+    })
+    expect(ready.executable[1]?.verificationCriterion).toBeTruthy()
+    expect(ready.findings[0]).toMatchObject({
+      findingId: 'dispatch',
+      owner: 'lead',
+      delivery: 'direct_mechanical',
+      status: 'pending',
+      actionIds: [dispatched?.id],
+    })
+    expect(ready.findings[0]?.blockedReason).toBeUndefined()
+
+    // Observation-only sessions have no managed write authority.
+    const unauthorized = planSessionReviewActions({
+      reviewId: 'review-2',
+      createdAt: 2000,
+      findings: [reviewFinding('unauthorized', { obligationId: 'ob-unauthorized' })],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch lane without authorization',
+          laneId: 'lane-2',
+          obligationId: 'ob-unauthorized',
+        },
+      ],
+      authority: { readyLaneIds: ['lane-2'], availableCapacity: 1 },
+    })
+    expect(unauthorized.executable).toHaveLength(0)
+    expect(unauthorized.refused).toHaveLength(1)
+    expect(unauthorized.refused[0]).toMatchObject({
+      delivery: 'direct_mechanical',
+      status: 'refused',
+    })
+    expect(unauthorized.refused[0]?.blockedReason).toContain(
+      'no authenticated execution authorization',
+    )
+    expect(unauthorized.findings[0]).toMatchObject({
+      status: 'refused',
+      owner: 'lead',
+    })
+    expect(unauthorized.findings[0]?.blockedReason).toContain('authorization')
+
+    // An authorized lane outside the ready independent set is refused, not guessed.
+    const foreignLane = planSessionReviewActions({
+      reviewId: 'review-3',
+      createdAt: 3000,
+      findings: [reviewFinding('foreign')],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch lane 9',
+          laneId: 'lane-9',
+        },
+      ],
+      authority: {
+        authorization: reviewAuthorization,
+        readyLaneIds: ['lane-2'],
+        availableCapacity: 2,
+      },
+    })
+    expect(foreignLane.executable).toHaveLength(0)
+    expect(foreignLane.refused[0]?.status).toBe('refused')
+    expect(foreignLane.refused[0]?.blockedReason).toContain(
+      'not an authorized ready independent lane',
+    )
+
+    // Compatible capacity exhaustion blocks the mechanical action explicitly.
+    const full = planSessionReviewActions({
+      reviewId: 'review-4',
+      createdAt: 4000,
+      findings: [reviewFinding('full', { obligationId: 'ob-full' })],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch lane 2 without a slot',
+          laneId: 'lane-2',
+          obligationId: 'ob-full',
+        },
+      ],
+      authority: {
+        authorization: reviewAuthorization,
+        readyLaneIds: ['lane-2'],
+        availableCapacity: 0,
+      },
+    })
+    expect(full.executable).toHaveLength(0)
+    expect(full.refused[0]).toMatchObject({ status: 'blocked' })
+    expect(full.refused[0]?.blockedReason).toContain('no compatible capacity')
+    expect(full.findings[0]?.blockedReason).toContain('capacity')
+  })
+
+  it('routes owner decisions to clarification, keeps no-action actions inert, and rolls subagent requests to the lead', () => {
+    const plan = planSessionReviewActions({
+      reviewId: 'review-5',
+      createdAt: 5000,
+      findings: [
+        reviewFinding('owner', { obligationId: 'ob-owner' }),
+        reviewFinding('forced-owner', { obligationId: 'ob-forced' }),
+        reviewFinding('steer', {
+          suggestedAction: 'Split the serial plan into independent sections',
+        }),
+        reviewFinding('process', { obligationId: 'ob-process' }),
+        reviewFinding('nothing'),
+      ],
+      proposals: [
+        {
+          kind: 'owner_clarification',
+          description: 'Which billing boundary is authoritative?',
+          owner: 'lead',
+          obligationId: 'ob-owner',
+        },
+        {
+          kind: 'agent_steer',
+          description: 'Confirm scope expansion with owner',
+          requiresOwnerDecision: true,
+          obligationId: 'ob-forced',
+        },
+        {
+          kind: 'flag_process_failure',
+          description: 'Repeated failed command needs repair',
+          obligationId: 'ob-process',
+        },
+      ],
+    })
+    expect(plan.ownerClarifications).toHaveLength(2)
+    expect(plan.ownerClarifications[0]).toMatchObject({
+      kind: 'owner_clarification',
+      delivery: 'owner_clarification',
+      status: 'pending',
+      owner: 'lead',
+    })
+    expect(plan.ownerClarifications[1]?.kind).toBe('agent_steer')
+    expect(plan.steers).toHaveLength(2)
+    expect(plan.steers.map((action) => action.description).sort()).toEqual([
+      'Repeated failed command needs repair',
+      'Split the serial plan into independent sections',
+    ])
+    const steer = plan.steers.find((action) => action.description.startsWith('Split the serial'))
+    expect(steer).toMatchObject({
+      kind: 'agent_steer',
+      delivery: 'agent_steer',
+      status: 'pending',
+      owner: 'lead',
+    })
+    expect(steer?.verificationCriterion).toBeTruthy()
+    expect(plan.executable).toHaveLength(0)
+
+    // No-action findings are recorded for projection but never delivered or executed.
+    const noAction = plan.actions.filter((action) => action.delivery === 'no_action')
+    expect(noAction).toHaveLength(1)
+    expect(noAction[0]).toMatchObject({
+      kind: 'no_action',
+      delivery: 'no_action',
+      status: 'no_action',
+      owner: 'lead',
+    })
+    expect(plan.executable).not.toContain(noAction[0])
+    expect(plan.steers).not.toContain(noAction[0])
+    expect(plan.ownerClarifications).not.toContain(noAction[0])
+    expect(plan.refused).not.toContain(noAction[0])
+    expect(plan.findings[4]).toMatchObject({
+      findingId: 'nothing',
+      owner: 'lead',
+      delivery: 'no_action',
+      status: 'no_action',
+    })
+    expect(plan.findings[4]?.actionIds).toEqual([noAction[0]?.id])
+
+    // Every finding ends with an owner, an action, or an explicit blocked reason.
+    for (const disposition of plan.findings) {
+      expect(disposition.owner.trim()).not.toBe('')
+      expect(
+        disposition.actionIds.length > 0 || (disposition.blockedReason ?? '').trim() !== '',
+      ).toBe(true)
+    }
+
+    // A subagent cannot dispatch workers itself; the request rolls up to the lead.
+    const rolled = planSessionReviewActions({
+      reviewId: 'review-6',
+      createdAt: 6000,
+      findings: [reviewFinding('subagent-dispatch')],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Add another worker for independent lane 2',
+          laneId: 'lane-2',
+        },
+      ],
+      authority: {
+        authorization: reviewAuthorization,
+        readyLaneIds: ['lane-2'],
+        availableCapacity: 2,
+        subagent: true,
+        leadOwner: 'lead',
+      },
+    })
+    expect(rolled.executable).toHaveLength(0)
+    expect(rolled.steers).toHaveLength(1)
+    expect(rolled.steers[0]).toMatchObject({
+      kind: 'dispatch_lane',
+      delivery: 'agent_steer',
+      status: 'pending',
+      owner: 'lead',
+    })
+    expect(rolled.steers[0]?.reason).toContain('rolled up to lead')
+  })
+})
+
+describe('session review bottlenecks', () => {
+  it('retains stable identity and first-seen age and verifies released, persisted, and changed outcomes', () => {
+    expect(sessionReviewBottleneckSignature(' blocked_gate ', ' lane-1 ')).toBe(
+      'blocked_gate::lane-1',
+    )
+    expect(sessionReviewBottleneckSignature(' blocked_gate ', '   ')).toBe('blocked_gate')
+
+    const first = assessSessionReviewBottlenecks({
+      now: 1000,
+      observations: [
+        {
+          cause: 'blocked_gate',
+          subject: 'lane-1',
+          owner: 'lead',
+          description: 'lane 1 waits on gate',
+          remedyActionId: 'act-release',
+          expectedEffect: 'gate releases',
+          verificationCriterion: 'commit observed',
+        },
+        {
+          cause: 'idle_capacity',
+          subject: 'lane-3',
+          owner: 'lead',
+          remedyActionId: 'act-persist',
+        },
+        {
+          cause: 'repeated_failure',
+          subject: 'build',
+          owner: 'lead',
+          remedyActionId: 'act-change',
+        },
+      ],
+    })
+    expect(first.bottlenecks).toHaveLength(3)
+    expect(first.outcomes).toHaveLength(0)
+    const releasedPrior = first.bottlenecks[0]
+    const persistedPrior = first.bottlenecks[1]
+    const changedPrior = first.bottlenecks[2]
+    expect(releasedPrior).toMatchObject({
+      signature: 'blocked_gate::lane-1',
+      status: 'open',
+      firstSeenAt: 1000,
+      lastSeenAt: 1000,
+      remedyActionId: 'act-release',
+      expectedEffect: 'gate releases',
+      verificationCriterion: 'commit observed',
+      owner: 'lead',
+    })
+    expect(new Set(first.bottlenecks.map((bottleneck) => bottleneck.id)).size).toBe(3)
+
+    const second = assessSessionReviewBottlenecks({
+      now: 5000,
+      previous: first.bottlenecks,
+      observations: [
+        {
+          cause: 'blocked_gate',
+          subject: 'lane-1',
+          releaseObserved: true,
+          evidence: 'gate unblocked by commit abc123',
+        },
+        {
+          cause: 'idle_capacity',
+          subject: 'lane-3',
+          evidence: 'lane 3 still idle after dispatch',
+        },
+        {
+          id: changedPrior?.id,
+          cause: 'flaky_gate',
+          subject: 'build',
+          changedObserved: true,
+          evidence: 'failure moved to a different gate',
+        },
+      ],
+    })
+    const released = second.bottlenecks.find((bottleneck) => bottleneck.id === releasedPrior?.id)
+    expect(released).toMatchObject({
+      status: 'released',
+      firstSeenAt: 1000,
+      lastSeenAt: 5000,
+      remedyActionId: 'act-release',
+    })
+    expect(released?.lastOutcome).toMatchObject({
+      bottleneckId: releasedPrior?.id,
+      actionId: 'act-release',
+      outcome: 'released',
+      observedAt: 5000,
+      evidence: 'gate unblocked by commit abc123',
+    })
+    const persisted = second.bottlenecks.find((bottleneck) => bottleneck.id === persistedPrior?.id)
+    expect(persisted).toMatchObject({
+      signature: 'idle_capacity::lane-3',
+      status: 'open',
+      firstSeenAt: 1000,
+      lastSeenAt: 5000,
+      remedyActionId: 'act-persist',
+    })
+    expect(persisted?.lastOutcome).toMatchObject({
+      actionId: 'act-persist',
+      outcome: 'persisted',
+      observedAt: 5000,
+    })
+    const changed = second.bottlenecks.find((bottleneck) => bottleneck.id === changedPrior?.id)
+    expect(changed).toMatchObject({
+      id: changedPrior?.id,
+      signature: 'flaky_gate::build',
+      status: 'changed',
+      firstSeenAt: 1000,
+      lastSeenAt: 5000,
+    })
+    expect(changed?.lastOutcome).toMatchObject({
+      actionId: 'act-change',
+      outcome: 'changed',
+      observedAt: 5000,
+      evidence: 'failure moved to a different gate',
+    })
+    expect(second.outcomes).toHaveLength(3)
+    expect(second.active.map((bottleneck) => bottleneck.id)).not.toContain(releasedPrior?.id)
+    expect(second.active.map((bottleneck) => bottleneck.id)).toContain(persistedPrior?.id)
+
+    // Unrelated events and newly observed bottlenecks do not reset identity or age.
+    const third = assessSessionReviewBottlenecks({
+      now: 9000,
+      previous: second.bottlenecks,
+      observations: [
+        {
+          cause: 'idle_capacity',
+          subject: 'lane-3',
+          evidence: 'still idle',
+        },
+        { cause: 'new_issue', subject: 'lane-4', owner: 'lead' },
+      ],
+    })
+    const retained = third.bottlenecks.find((bottleneck) => bottleneck.id === persistedPrior?.id)
+    expect(retained).toMatchObject({
+      id: persistedPrior?.id,
+      firstSeenAt: 1000,
+      lastSeenAt: 9000,
+      status: 'open',
+    })
+    const untouched = third.bottlenecks.find((bottleneck) => bottleneck.id === changedPrior?.id)
+    expect(untouched).toMatchObject({
+      id: changedPrior?.id,
+      firstSeenAt: 1000,
+      lastSeenAt: 5000,
+      status: 'changed',
+    })
+    const fresh = third.bottlenecks.find((bottleneck) => bottleneck.cause === 'new_issue')
+    expect(fresh).toMatchObject({ status: 'open', firstSeenAt: 9000, lastSeenAt: 9000 })
+    expect(untouched?.lastOutcome?.outcome).toBe('changed')
+  })
+
+  it('links a new pending review action as the next remedy without losing prior age', () => {
+    const initial = assessSessionReviewBottlenecks({
+      now: 1000,
+      observations: [
+        {
+          cause: 'idle_capacity',
+          subject: 'lane-3',
+          owner: 'lead',
+          remedyActionId: 'act-old',
+        },
+      ],
+    })
+    const prior = initial.bottlenecks[0]
+    if (prior === undefined) throw new Error('expected bottleneck')
+    const action = planSessionReviewActions({
+      reviewId: 'review-7',
+      createdAt: 4000,
+      findings: [reviewFinding('idle', { bottleneckId: prior.id })],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch idle lane 3',
+          laneId: 'lane-3',
+          bottleneckId: prior.id,
+        },
+      ],
+      authority: {
+        authorization: {
+          ...reviewAuthorization,
+          units: ['lane-3'],
+          allowedPaths: { 'lane-3': ['src/b.ts'] },
+        },
+        readyLaneIds: ['lane-3'],
+        availableCapacity: 1,
+      },
+    })
+    const nextAction = action.executable[0]
+    if (nextAction === undefined) throw new Error('expected executable action')
+    const next = assessSessionReviewBottlenecks({
+      now: 5000,
+      previous: [prior],
+      observations: [{ cause: 'idle_capacity', subject: 'lane-3', evidence: 'still idle' }],
+      actions: [nextAction],
+    })
+    const updated = next.bottlenecks[0]
+    expect(updated?.id).toBe(prior.id)
+    expect(updated?.firstSeenAt).toBe(1000)
+    expect(updated?.remedyActionId).toBe(nextAction.id)
+    expect(updated?.expectedEffect).toBe('Dispatch idle lane 3')
+    expect(updated?.lastOutcome).toMatchObject({
+      actionId: 'act-old',
+      outcome: 'persisted',
+      observedAt: 5000,
+    })
+  })
+})
+
+describe('session review coverage fact', () => {
+  it('records a concise coverage fact when a review has no findings', () => {
+    const fact = sessionReviewCoverageFact({
+      reviewId: 'review-empty',
+      coveredSessionIds: ['s-1', 's-2', 's-1'],
+      coveredObligations: ['ob-1', 'ob-2', 'ob-1'],
+      uncoveredObligations: [],
+      findingIds: [],
+      actionIds: [],
+    })
+    expect(fact).toBe(
+      'review-empty covered 2 sessions and 2 obligations; 0 findings; 0 uncovered; no corrective action required',
+    )
+    expect(fact.length).toBeLessThan(240)
+
+    const uncovered = sessionReviewCoverageFact({
+      reviewId: 'review-partial',
+      coveredSessionIds: ['s-1'],
+      coveredObligations: ['ob-1'],
+      uncoveredObligations: ['ob-2', 'ob-3', 'ob-4', 'ob-5'],
+      findingIds: [],
+    })
+    expect(uncovered).toContain('1 session and 1 obligation')
+    expect(uncovered).toContain('0 findings')
+    expect(uncovered).toContain('4 uncovered (ob-2, ob-3, ob-4, ...)')
+    expect(uncovered).toContain('no corrective action required')
+
+    const withFinding = sessionReviewCoverageFact({
+      reviewId: 'review-action',
+      coveredSessionIds: ['s-1'],
+      coveredObligations: ['ob-1'],
+      findingIds: ['finding-1'],
+      actionIds: ['action-1'],
+    })
+    expect(withFinding).toContain('1 finding')
+    expect(withFinding).toContain('1 action planned')
+    expect(withFinding).not.toContain('no corrective action required')
+  })
+
+  it('defaults an unowned finding to the lead and keeps an explicit blocked reason', () => {
+    const plan = planSessionReviewActions({
+      reviewId: 'review-8',
+      createdAt: 8000,
+      findings: [
+        reviewFinding('unowned', { owner: undefined, suggestedAction: 'Review the serial plan' }),
+        reviewFinding('blocked', { owner: 'lead', obligationId: 'ob-blocked' }),
+      ],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch lane outside scope',
+          laneId: 'lane-9',
+          obligationId: 'ob-blocked',
+        },
+      ],
+      authority: {
+        authorization: reviewAuthorization,
+        readyLaneIds: ['lane-2'],
+        availableCapacity: 1,
+      },
+    })
+    const unowned = plan.findings.find((disposition) => disposition.findingId === 'unowned')
+    expect(unowned).toMatchObject({ owner: 'lead', delivery: 'agent_steer', status: 'pending' })
+    expect(unowned?.actionIds).toHaveLength(1)
+    const outside = plan.refused.find((action) =>
+      action.blockedReason?.includes('not an authorized ready independent lane'),
+    )
+    expect(outside).toMatchObject({
+      status: 'refused',
+      delivery: 'direct_mechanical',
+      laneId: 'lane-9',
+    })
+    const blockedFinding = plan.findings.find((disposition) => disposition.findingId === 'blocked')
+    expect(blockedFinding).toMatchObject({ status: 'refused', owner: 'lead' })
+    expect(blockedFinding?.blockedReason).toContain('not an authorized ready independent lane')
+    expect(plan.executable).toHaveLength(0)
   })
 })
 
