@@ -44,7 +44,7 @@ const STATE_DOMAIN = 'workflows/execution-state/v1'
 
 async function workspace(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-execution-manager-'))
-  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   return dir
 }
 
