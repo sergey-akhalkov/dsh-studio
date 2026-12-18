@@ -225,6 +225,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       startError = undefined
       startedAt = undefined
       const controller = signal ?? new AbortController().signal
+      const stopped = (): boolean => controller.aborted || request.cancelled?.() === true
       // A missing provider is a run-time review failure with the target id and
       // the recovery action, not the provider's bare "no provider" message. A
       // runtime that cannot list providers skips the pre-check and lets the
@@ -254,7 +255,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
         role === undefined
           ? undefined
           : await readReviewRole(role.workspace, role.key).catch(() => undefined)
-      if (role !== undefined && controller.aborted) {
+      if (role !== undefined && stopped()) {
         const error = stoppedBeforeDispatch(request.reviewer, request.provider)
         settleStart(error)
         throw error
@@ -294,9 +295,10 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
             request.prompt,
             request.provider,
             controller,
+            stopped,
           )
         } catch (error) {
-          if (controller.aborted) throw error
+          if (stopped()) throw error
           // Only a proven-missing or unusable stored child starts fresh: the
           // spec's recovery case. A capacity or live protocol failure fails the
           // round and keeps the stored child, so a retry can continue it.
@@ -325,7 +327,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       // later rounds continue that same row. Parent delivery supplies exactly
       // one native notice, so the engine never forwards a second one.
       const delivery = role === undefined ? (request.delivery ?? 'caller') : 'parent'
-      if (role !== undefined && controller.aborted) {
+      if (role !== undefined && stopped()) {
         const error = stoppedBeforeDispatch(request.reviewer, request.provider)
         settleStart(error)
         throw error
@@ -482,6 +484,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     prompt: string,
     provider: string,
     controller: AbortSignal,
+    stopped: () => boolean,
   ): Promise<{
     childId: string
     completed: boolean
@@ -495,7 +498,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     // The disposable checkout is rebuilt at the unit's stable path: put the
     // stored thread into it before the child resumes.
     if (before !== undefined) await restoreReviewRoleThread(role.cwd, before).catch(() => undefined)
-    if (controller.aborted) {
+    if (stopped()) {
       const error = stoppedBeforeDispatch(role.key.reviewer, provider)
       settleStart(error)
       throw error

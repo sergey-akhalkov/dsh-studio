@@ -1141,6 +1141,26 @@ describe('focused re-review', () => {
     expect(result.discarded).toBe(true)
   })
 
+  it('gives the runner the originating cancellation predicate', async () => {
+    const root = await workspace()
+    roots.push(root)
+    let seen: (() => boolean) | undefined
+    let cancelled = false
+    await invoke(
+      root,
+      {
+        run: async (request) => {
+          seen = request.cancelled
+          return { childId: 'child-1', completed: true, text: PASS_TEXT }
+        },
+      },
+      { cancelled: () => cancelled },
+    )
+    expect(seen).toBeTypeOf('function')
+    cancelled = true
+    expect(seen?.()).toBe(true)
+  })
+
   it('keeps a full review when the prior section covered a narrower set', async () => {
     const root = await workspace()
     roots.push(root)

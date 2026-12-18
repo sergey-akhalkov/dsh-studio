@@ -18216,6 +18216,115 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     }
   }, 120_000)
 
+  it('records the originating event time when automatic adoption waits behind a journal read', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const seeded = await seedStrandedReview(dir)
+    // The previous load journaled turn 1; the reload cleared the in-memory turn
+    // map, so this tool result resolves its turn from the durable journal.
+    const events = join(dir, '.dsh', 'workflows', 'events')
+    await mkdir(events, { recursive: true })
+    await writeFile(
+      join(events, 'session-1.jsonl'),
+      `${JSON.stringify({
+        v: 1,
+        at: 1_000,
+        session: 'session-1',
+        turn: 1,
+        kind: 'agent/pre-step',
+        subject: 'root',
+        summary: 'step 1',
+        bytes: 6,
+        truncated: false,
+      })}\n`,
+      'utf8',
+    )
+    let releaseRead: (() => void) | undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let readPaused: (() => void) | undefined
+    const paused = new Promise<void>((resolve) => {
+      readPaused = resolve
+    })
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.pauseReadFor = (path) => path.includes('/workflows/events/')
+    runStoreFaults.onReadPaused = () => readPaused?.()
+    try {
+      const enteredAt = Date.now()
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'call-1',
+          name: 'read',
+          arguments: {},
+          signal: new AbortController().signal,
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      await paused
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      const releasedAt = Date.now()
+      releaseRead?.()
+      await waitFor(async () =>
+        stub.prompts.some((prompt) => prompt.includes('review:auth:section:1')),
+      )
+      const stored = await seeded.runs.readAuthenticatedRun(dir, seeded.id, seeded.auth as never)
+      const phases = stored?.steps.find((step) => step.id === 'review')?.phases
+      expect(phases?.requestedAt).toBeTypeOf('number')
+      expect(phases?.requestedAt ?? 0).toBeGreaterThanOrEqual(enteredAt)
+      expect(phases?.requestedAt ?? Number.POSITIVE_INFINITY).toBeLessThan(releasedAt - 50)
+      expect(phases?.admittedAt ?? 0).toBeGreaterThanOrEqual(phases?.requestedAt ?? 0)
+      expect(
+        stub.prompts.filter((prompt) => prompt.includes('review:auth:section:1')),
+      ).toHaveLength(1)
+      for (const release of stub.releases.splice(0)) release()
+    } finally {
+      releaseRead?.()
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('automatic adoption preserves review phases already recorded on the run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const seeded = await seedStrandedReview(dir)
+    const run = await seeded.runs.readAuthenticatedRun(dir, seeded.id, seeded.auth as never)
+    if (run === undefined) throw new Error('the seeded run is missing')
+    await seeded.runs.writeRun(
+      dir,
+      seeded.runs.stampReviewPhase(run, 'review', { requestedAt: 111, admittedAt: 222 }),
+      seeded.auth as never,
+    )
+    try {
+      await ownerPreStep(host)
+      await waitFor(async () =>
+        stub.prompts.some((prompt) => prompt.includes('review:auth:section:1')),
+      )
+      const stored = await seeded.runs.readAuthenticatedRun(dir, seeded.id, seeded.auth as never)
+      const phases = stored?.steps.find((step) => step.id === 'review')?.phases
+      expect(phases?.requestedAt).toBe(111)
+      expect(phases?.admittedAt).toBe(222)
+      for (const release of stub.releases.splice(0)) release()
+    } finally {
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
   it('keeps a watcher-cached recovered turn from adopting on a signal-less tool result', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const dir = await sectionWorkspace('- [x] 1.1 Task\n')

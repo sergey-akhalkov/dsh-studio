@@ -6430,6 +6430,7 @@ export function apply(
             sessionId,
             payload.agent,
             payload.turn,
+            eventRequestedAt,
             payload.signal,
           )
         }
@@ -6537,6 +6538,7 @@ export function apply(
 
   listen(() =>
     ctx.on('tools/result', (exec: Readonly<ToolExecution>, result) => {
+      const eventRequestedAt = journal.time()
       let workspace: string | undefined
       try {
         const agent = exec.agent
@@ -6944,7 +6946,14 @@ export function apply(
             ownerTurn = await journalTurnOf(workspace, sessionKey)
           }
           if (ownerTurn === undefined || turnCancelled(sessionKey, ownerTurn)) return
-          await adoptInterruptedReviews(workspace, sessionKey, agent, ownerTurn, exec.signal)
+          await adoptInterruptedReviews(
+            workspace,
+            sessionKey,
+            agent,
+            ownerTurn,
+            eventRequestedAt,
+            exec.signal,
+          )
         })().catch((error: unknown) => publishListenerError(workspace, error))
       } catch (error) {
         // Observability never breaks tool dispatch; the failure is published.
@@ -8353,6 +8362,7 @@ export function apply(
     phases: ReviewPhases,
     replaceAttempt = false,
     replaceActivation = false,
+    confirm?: (stored: WorkflowRun) => boolean,
   ): Promise<void> => {
     const auth = storedAuth
     if (auth === undefined) return
@@ -8360,6 +8370,7 @@ export function apply(
       await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
+        if (confirm !== undefined && !confirm(stored)) return
         const base = replaceAttempt
           ? resetReviewAttemptPhases(stored, stepId)
           : replaceActivation
@@ -8710,6 +8721,7 @@ export function apply(
       phases,
       replaceAttempt,
       replaceActivation,
+      confirm,
     ) =>
       persistReviewPhases(
         targetWorkspace,
@@ -8718,6 +8730,7 @@ export function apply(
         phases,
         replaceAttempt,
         replaceActivation,
+        confirm,
       ),
     resetReviewActivation: (targetWorkspace, runId, stepId) =>
       forgetReviewActivation(targetWorkspace, runId, stepId),
@@ -8801,11 +8814,11 @@ export function apply(
     sessionId: string,
     agent: Agent,
     turn: number,
+    requestedAt: number,
     signal: AbortSignal | undefined,
   ): Promise<void> => {
     const aborted = (): boolean => signal?.aborted === true
     if (aborted()) return
-    const requestedAt = journal.time()
     const scanKey = `${workspace}\u0000${sessionId}`
     if (adoptionScannedSessions.has(scanKey)) return
     // A reload can deliver the first owner event before the startup recovery
@@ -11266,8 +11279,8 @@ export function apply(
           ...(phases?.requestedAt === undefined ? { requestedAt } : {}),
           ...(phases?.admittedAt === undefined ? { admittedAt } : {}),
         })
-        const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
-        return published ? stamped : current
+        await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
+        return stamped
       }
       return alreadyLocked ? stamp() : withRunLock(input.workspace, run.id, stamp)
     }
@@ -15052,7 +15065,14 @@ export function apply(
         // The owner's first live event after a reload may be this close: adopt a
         // stranded host-ended review here, after ordinary same-unit starts had
         // their precedence in the dispatch above.
-        await adoptInterruptedReviews(workspace, sessionId, payload.agent, payload.turn, stopSignal)
+        await adoptInterruptedReviews(
+          workspace,
+          sessionId,
+          payload.agent,
+          payload.turn,
+          turnRequestedAt,
+          stopSignal,
+        )
         // Advance every run first: an owned tool step (the review start) must
         // dispatch for every newly checked task before one close is refused.
         const advanced = new Map<string, WorkflowRun>()

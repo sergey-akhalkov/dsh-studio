@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import {
   cp,
   mkdir,
@@ -14,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { specDigest } from '../src/host/evidence.ts'
-import { defaultGit, type GitRunner, ignoredForDigest } from '../src/host/git.ts'
+import { defaultGit, GitError, type GitRunner, ignoredForDigest } from '../src/host/git.ts'
 import {
   changedInputPaths,
   createReviewSnapshot,
@@ -34,6 +35,8 @@ import {
 
 const snapshotFsFault = vi.hoisted(() => ({
   lstatEioFor: undefined as ((path: string) => boolean) | undefined,
+  readFileDelay: undefined as ((path: string) => Promise<void> | void) | undefined,
+  cpDelay: undefined as (() => Promise<void> | void) | undefined,
 }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -47,6 +50,18 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return actual.lstat(...args)
     },
+    readFile: async (
+      ...args: Parameters<typeof actual.readFile>
+    ): ReturnType<typeof actual.readFile> => {
+      if (snapshotFsFault.readFileDelay !== undefined) {
+        await snapshotFsFault.readFileDelay(String(args[0]).replaceAll('\\', '/'))
+      }
+      return actual.readFile(...args)
+    },
+    cp: async (...args: Parameters<typeof actual.cp>): ReturnType<typeof actual.cp> => {
+      if (snapshotFsFault.cpDelay !== undefined) await snapshotFsFault.cpDelay()
+      return actual.cp(...args)
+    },
   }
 })
 
@@ -55,6 +70,9 @@ const SNAPSHOTS = join('.dsh', 'workflows', 'snapshots')
 const SCRATCH = join('.dsh', 'workflows', 'scratch')
 
 afterEach(async () => {
+  snapshotFsFault.lstatEioFor = undefined
+  snapshotFsFault.readFileDelay = undefined
+  snapshotFsFault.cpDelay = undefined
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
@@ -741,6 +759,89 @@ describe('snapshot fallback classification', () => {
           : defaultGit(args, cwd, signal, env, stdin),
     }))
     expect(categories).toEqual(['commit'])
+  })
+
+  it('classifies an existing HEAD as commit when rev-parse fails with exit 128', async () => {
+    const categories = await failedPreparation(async (dir) => {
+      await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+      await writeFile(join(dir, 'a.txt'), 'a\n')
+      git(dir, ['add', '.gitignore', 'a.txt'])
+      git(dir, ['commit', '-qm', 'base'])
+      return {
+        runGit: (args, cwd, signal, env, stdin) =>
+          args[0] === 'rev-parse' && args[1] === '--verify' && args[2] === 'HEAD'
+            ? Promise.reject(
+                new GitError(
+                  "git rev-parse failed (exit 128): fatal: Needed a single revision or ambiguous argument 'HEAD'",
+                  128,
+                ),
+              )
+            : defaultGit(args, cwd, signal, env, stdin),
+      }
+    })
+    expect(categories).toEqual(['commit'])
+  })
+
+  it('rejects cancellation during the mandatory thread-context read instead of falling back', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const signal = AbortSignal.timeout(40)
+    const categories: SnapshotFallbackCategory[] = []
+    snapshotFsFault.readFileDelay = async (path) => {
+      if (!path.endsWith('/.dsh/workflows/review-threads.json')) return
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      throw Object.assign(new Error('simulated EIO reading review threads'), { code: 'EIO' })
+    }
+    await expect(
+      createReviewSnapshot(
+        dir,
+        change('change-a', changeDir),
+        'run-cancel-thread-context',
+        defaultGit,
+        signal,
+        undefined,
+        (category) => {
+          categories.push(category)
+        },
+      ),
+    ).rejects.toThrow(/timeout|aborted/iu)
+    expect(signal.aborted).toBe(true)
+    expect(categories).toEqual([])
+    expect(existsSync(join(dir, SNAPSHOTS, reviewSnapshotName('run-cancel-thread-context')))).toBe(
+      false,
+    )
+  })
+
+  it('rejects cancellation during the artifact copy and still cleans up the checkout', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const signal = AbortSignal.timeout(40)
+    const categories: SnapshotFallbackCategory[] = []
+    snapshotFsFault.cpDelay = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    await expect(
+      createReviewSnapshot(
+        dir,
+        change('change-a', changeDir),
+        'run-cancel-copy',
+        defaultGit,
+        signal,
+        undefined,
+        (category) => {
+          categories.push(category)
+        },
+      ),
+    ).rejects.toThrow(/timeout|aborted/iu)
+    expect(signal.aborted).toBe(true)
+    expect(categories).toEqual([])
+    expect(existsSync(join(dir, SNAPSHOTS, reviewSnapshotName('run-cancel-copy')))).toBe(false)
   })
 })
 

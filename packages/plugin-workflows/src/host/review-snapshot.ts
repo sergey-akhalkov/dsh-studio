@@ -37,6 +37,30 @@ function throwIfAborted(signal: AbortSignal, error?: unknown): void {
   if (error !== undefined) throw error
   throw new Error('the review snapshot preparation was aborted')
 }
+
+/** Prove HEAD is a symbolic ref to a branch that does not yet exist. */
+async function headIsProvenUnborn(
+  root: string,
+  runGit: GitRunner,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let symbolic: string
+  try {
+    symbolic = (await runGit(['symbolic-ref', '-q', 'HEAD'], root, signal)).toString('utf8').trim()
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return false
+  }
+  if (!symbolic.startsWith('refs/heads/')) return false
+  try {
+    await runGit(['rev-parse', '--verify', '--quiet', `${symbolic}^{commit}`], root, signal)
+    return false
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return error instanceof GitError && error.exitCode === 1
+  }
+}
+
 const SNAPSHOT_LEASE_MS = 5 * 60_000
 const SNAPSHOT_REFRESH_MS = 30_000
 const SNAPSHOT_SWEEP_MS = 10 * 60_000
@@ -1087,6 +1111,7 @@ export async function createReviewSnapshot(
   // cleanup cannot replace the original category.
   let stage: SnapshotFallbackCategory = 'repo-root'
   const unavailable = (category: SnapshotFallbackCategory): undefined => {
+    throwIfAborted(signal)
     onUnavailable?.(category)
     return undefined
   }
@@ -1167,7 +1192,8 @@ export async function createReviewSnapshot(
           error.exitCode === 128 &&
           /Needed a single revision|unknown revision|bad revision|ambiguous argument 'HEAD'/u.test(
             error.message,
-          )
+          ) &&
+          (await headIsProvenUnborn(root, runGit, signal))
         ) {
           parent = undefined
         } else {
@@ -1216,6 +1242,7 @@ export async function createReviewSnapshot(
       if (afterCopy !== undefined) await afterCopy()
       stage = 'digest'
       const frozenSpec = await specDigest(frozenChange)
+      throwIfAborted(signal)
       return {
         tree,
         commit,

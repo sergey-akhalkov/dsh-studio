@@ -1157,6 +1157,8 @@ export interface SubagentRunner {
         readonly workspace: string
         readonly unit: string
       }
+      /** The originating stop condition, checked before any asynchronous dispatch. */
+      readonly cancelled?: () => boolean
     },
     signal?: AbortSignal,
   ): Promise<SubagentRunResult>

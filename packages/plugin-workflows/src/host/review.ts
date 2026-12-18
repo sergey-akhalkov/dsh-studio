@@ -3117,6 +3117,7 @@ async function executeAttempt(
             ? {}
             : { agentOptions: input.reviewer.agentOptions }),
           ...(role === undefined ? {} : { role }),
+          ...(input.cancelled === undefined ? {} : { cancelled: input.cancelled }),
         },
         controller.signal,
       ),
