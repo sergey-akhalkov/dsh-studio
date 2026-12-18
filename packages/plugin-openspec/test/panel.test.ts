@@ -10400,6 +10400,16 @@ describe('OpenSpec review state', () => {
     const malformed = decodeReview({ spec: null, tasks: null, integration: { verdict: 'BROKEN' } })
     expect(malformed).toEqual({ spec: null, tasks: null })
     expect(malformed).not.toHaveProperty('integration')
+    for (const invalid of [
+      { ...integration, current: undefined },
+      { ...integration, current: 'yes' },
+      { ...integration, at: undefined },
+      { ...integration, at: '' },
+    ]) {
+      const decoded = decodeReview({ spec: null, tasks: null, integration: invalid })
+      expect(decoded).toEqual({ spec: null, tasks: null })
+      expect(decoded).not.toHaveProperty('integration')
+    }
     // An older host without the field still decodes.
     expect(decodeReview({ spec: null, tasks: null })).toEqual({ spec: null, tasks: null })
   })

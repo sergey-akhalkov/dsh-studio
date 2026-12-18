@@ -1301,7 +1301,12 @@ export function decodeReview(value: unknown): ChangeReviewSummary | undefined {
   const rawIntegration = value.integration
   if (rawIntegration === null) integration = null
   else if (rawIntegration !== undefined) {
-    integration = decodeReviewSpec(rawIntegration) ?? undefined
+    const required =
+      isRecord(rawIntegration) &&
+      typeof rawIntegration.current === 'boolean' &&
+      typeof rawIntegration.at === 'string' &&
+      rawIntegration.at !== ''
+    if (required) integration = decodeReviewSpec(rawIntegration) ?? undefined
   }
   return { spec, tasks, ...(integration === undefined ? {} : { integration }) }
 }

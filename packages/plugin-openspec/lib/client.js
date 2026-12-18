@@ -646,7 +646,8 @@ window.__ModuleLoader__.load({
       const rawIntegration = value.integration;
       if (rawIntegration === null) integration = null;
       else if (rawIntegration !== void 0) {
-        integration = decodeReviewSpec(rawIntegration) ?? void 0;
+        const required = isRecord(rawIntegration) && typeof rawIntegration.current === "boolean" && typeof rawIntegration.at === "string" && rawIntegration.at !== "";
+        if (required) integration = decodeReviewSpec(rawIntegration) ?? void 0;
       }
       return { spec, tasks, ...integration === void 0 ? {} : { integration } };
     }
