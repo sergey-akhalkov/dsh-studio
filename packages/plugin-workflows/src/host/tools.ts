@@ -628,6 +628,7 @@ async function sessionRun(
 export async function executeWorkflowsTool(
   value: unknown,
   host: WorkflowsToolHost,
+  requestedAt?: number,
 ): Promise<string> {
   let request: WorkflowsToolRequest
   try {
@@ -653,7 +654,7 @@ export async function executeWorkflowsTool(
     }
     throw error
   }
-  const at = host.now?.() ?? Date.now()
+  const at = requestedAt ?? host.now?.() ?? Date.now()
   switch (request.action) {
     case 'list': {
       const lines = host.definitions.map(

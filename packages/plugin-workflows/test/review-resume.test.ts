@@ -22,6 +22,7 @@ import {
   MAX_CONTEXT_BYTES,
   readAuthenticatedRun,
   setRunStatus,
+  stampReviewPhase,
   type WorkflowRun,
   writeRun,
 } from '../src/host/runs.ts'
@@ -568,6 +569,15 @@ async function startWorkflows(host: ResumeHost, args: Record<string, unknown>): 
   await tool.execute(args, { agent: host.agent, signal: new AbortController().signal })
 }
 
+async function waitBounded(check: () => boolean | Promise<boolean>, ms = 5_000): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return await check()
+}
+
 function interruptedReview(workspace: string, now = 1_000): WorkflowRun {
   return setRunStatus(
     createRun({
@@ -613,7 +623,10 @@ describe('resume start paths', () => {
     try {
       apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-      const run = interruptedReview(workspace)
+      const run = stampReviewPhase(interruptedReview(workspace), 'review', {
+        requestedAt: 1_010,
+        admittedAt: 1_050,
+      })
       await writeRun(workspace, run, auth)
       await startWorkflows(host, {
         action: 'start',
@@ -621,18 +634,24 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
+      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      expect(host.activations).toHaveLength(1)
       const recordPath = await recordPathOf(workspace)
-      await waitFor(async () => {
-        const text = await readFile(recordPath, 'utf8').catch(() => undefined)
-        return text !== undefined
-      })
+      expect(
+        await waitBounded(async () => {
+          const text = await readFile(recordPath, 'utf8').catch(() => undefined)
+          return text !== undefined
+        }),
+      ).toBe(true)
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as { runId?: string }
       expect(record.runId).toBe(run.id)
-      expect(host.activations).toHaveLength(1)
       const runs = await listAuthenticatedRuns(workspace, auth)
       expect(runs).toHaveLength(1)
       expect(runs[0]?.id).toBe(run.id)
       expect(runs[0]?.status).not.toBe('cancelled')
+      const phases = runs[0]?.steps.find((step) => step.id === 'review')?.phases
+      expect(phases?.requestedAt).toBe(1_010)
+      expect(phases?.admittedAt).toBe(1_050)
     } finally {
       delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
@@ -653,7 +672,7 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      await waitFor(() => host.activations.length === 1)
+      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
       const recordPath = await recordPathOf(workspace)
       expect(await readFile(recordPath, 'utf8').catch(() => undefined)).toBeUndefined()
       const current = await readAuthenticatedRun(workspace, run.id, auth)
@@ -665,6 +684,40 @@ describe('resume start paths', () => {
       })
       expect(host.activations).toHaveLength(1)
     } finally {
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('starts a resumed attempt with its own preparation and activation facts', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const host = resumeHost(workspace, { delayed: true })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const run = stampReviewPhase(interruptedReview(workspace), 'review', {
+        requestedAt: 10,
+        admittedAt: 15,
+        snapshotPreparedAt: 20,
+        activationAt: 30,
+      })
+      await writeRun(workspace, run, auth)
+      await startWorkflows(host, {
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        section: '1',
+      })
+      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      const phases = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
+        (step) => step.id === 'review',
+      )?.phases
+      expect(phases?.requestedAt).toBe(10)
+      expect(phases?.admittedAt).toBe(15)
+      expect(phases?.snapshotPreparedAt).toBeGreaterThan(30)
+      expect(phases?.activationAt).toBeGreaterThanOrEqual(phases?.snapshotPreparedAt ?? 0)
+    } finally {
+      for (const release of host.releases) release()
       delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
   }, 120_000)

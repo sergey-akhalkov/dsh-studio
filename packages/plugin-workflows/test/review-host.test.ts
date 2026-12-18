@@ -36,7 +36,40 @@ import {
   waitForSignal,
 } from './settlement-signal.ts'
 
+const latencyTestHooks = vi.hoisted(() => ({
+  definitionsGate: undefined as Promise<void> | undefined,
+  onDefinitionsLoad: undefined as (() => void) | undefined,
+}))
+
+vi.mock('../src/host/approval-store.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/approval-store.ts')>()
+  return {
+    ...actual,
+    loadApprovedDefinitions: async (
+      ...args: Parameters<typeof actual.loadApprovedDefinitions>
+    ): ReturnType<typeof actual.loadApprovedDefinitions> => {
+      latencyTestHooks.onDefinitionsLoad?.()
+      if (latencyTestHooks.definitionsGate !== undefined) {
+        await latencyTestHooks.definitionsGate
+      }
+      return actual.loadApprovedDefinitions(...args)
+    },
+  }
+})
+
 const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
+
+async function waitUntilBounded(
+  check: () => boolean | Promise<boolean>,
+  ms = 8_000,
+): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return await check()
+}
 
 function apply(
   ctx: never,
@@ -3584,6 +3617,164 @@ describe('due review feed', { timeout: 300_000 }, () => {
 })
 
 describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
+  it('records the tool request arrival before a delayed definitions load', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = reviewDefinition()
+    const host = delayedReviewHost(workspace, 'PASS')
+    let unregister: (() => void) | undefined
+    let releaseDefinitions: (() => void) | undefined
+    const definitionsGate = new Promise<void>((resolve) => {
+      releaseDefinitions = resolve
+    })
+    let definitionsEntered: (() => void) | undefined
+    const definitionsLoadStarted = new Promise<void>((resolve) => {
+      definitionsEntered = resolve
+    })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      // Finish the boot definitions load before arming the controlled delay.
+      await tool?.execute(
+        { action: 'list' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      unregister = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [definition],
+      })
+      latencyTestHooks.definitionsGate = definitionsGate
+      latencyTestHooks.onDefinitionsLoad = () => definitionsEntered?.()
+      const enteredAt = Date.now()
+      const pending = tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      await definitionsLoadStarted
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      releaseDefinitions?.()
+      const started = await pending
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the delayed-definition start created no run')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const phases = (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'review',
+      )?.phases
+      expect(phases?.requestedAt).toBeGreaterThanOrEqual(enteredAt)
+      expect((phases?.requestedAt ?? 0) - enteredAt).toBeLessThan(40)
+      expect((phases?.admittedAt ?? 0) - (phases?.requestedAt ?? 0)).toBeGreaterThanOrEqual(50)
+      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+    } finally {
+      latencyTestHooks.definitionsGate = undefined
+      latencyTestHooks.onDefinitionsLoad = undefined
+      for (const release of host.releases) release()
+      unregister?.()
+    }
+  }, 300_000)
+
+  it('records an automatic event request before waiting behind a queued event', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const host = delayedReviewHost(workspace, 'PASS')
+    let unregister: (() => void) | undefined
+    let releaseDefinitions: (() => void) | undefined
+    const definitionsGate = new Promise<void>((resolve) => {
+      releaseDefinitions = resolve
+    })
+    let definitionsEntered: (() => void) | undefined
+    const definitionsLoadStarted = new Promise<void>((resolve) => {
+      definitionsEntered = resolve
+    })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      await tool?.execute(
+        { action: 'list' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const firstRegistration = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [reviewDefinition()],
+      })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      firstRegistration()
+      unregister = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [reviewDefinition()],
+      })
+      const isAuthWatch = (target: string): boolean =>
+        target.replaceAll('\\', '/').endsWith('openspec/changes/auth')
+      await host.watches.wait((event) => isAuthWatch(event.target))
+      latencyTestHooks.definitionsGate = definitionsGate
+      latencyTestHooks.onDefinitionsLoad = () => definitionsEntered?.()
+      const firstEvent = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await definitionsLoadStarted
+      await writeFile(join(workspace, 'openspec/changes/auth/tasks.md'), '- [x] 1.1 Task\n', 'utf8')
+      for (const trigger of host.watchTriggers.filter((entry) => isAuthWatch(entry.target))) {
+        trigger.changed()
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      const releasedAt = Date.now()
+      releaseDefinitions?.()
+      await firstEvent
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      expect(
+        await waitUntilBounded(async () =>
+          (await listAuthenticatedRuns(workspace, auth)).some(
+            (entry) => entry.definition.id === 'task-review',
+          ),
+        ),
+      ).toBe(true)
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      const run = runs.find((entry) => entry.definition.id === 'task-review')
+      const phases = run?.steps.find((step) => step.id === 'review')?.phases
+      expect(phases?.requestedAt).toBeTypeOf('number')
+      expect(phases?.requestedAt ?? Number.POSITIVE_INFINITY).toBeLessThan(releasedAt - 100)
+      expect(phases?.admittedAt).toBeTypeOf('number')
+    } finally {
+      latencyTestHooks.definitionsGate = undefined
+      latencyTestHooks.onDefinitionsLoad = undefined
+      for (const release of host.releases) release()
+      unregister?.()
+    }
+  }, 300_000)
+
   it('records the request before admission and keeps the winner on a duplicate', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()

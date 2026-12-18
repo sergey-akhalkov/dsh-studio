@@ -4411,11 +4411,12 @@ export function apply(
     cancelled?: () => boolean,
     deferReviewDispatch = false,
     skipRecovery = false,
+    requestedAt?: number,
   ): Promise<void> => {
     // A stopped turn starts no review: every asynchronous step below re-checks
     // the caller's signal before a trigger may create or persist a run.
     const stopped = (): boolean => cancelled?.() === true
-    const eventRequestedAt = journal.time()
+    const eventRequestedAt = requestedAt ?? journal.time()
     const explicitTargets = new Map<string, string>()
     const health = healthFor(workspace)
     activeSession.set(workspace, input.session)
@@ -5523,7 +5524,10 @@ export function apply(
     cancelled?: () => boolean,
     deferReviewDispatch = false,
     skipRecovery = false,
+    requestedAt?: number,
   ): Promise<void> => {
+    // The originating event's arrival precedes any wait behind an earlier event.
+    const arrivalAt = requestedAt ?? journal.time()
     batchClaims.begin(workspace, event.batch)
     // Observed to queued: the wait behind earlier events of the same session.
     const trace = phaseTrace(input.session)
@@ -5545,7 +5549,15 @@ export function apply(
         if (queueWait !== undefined) trace?.end(queueWait)
         try {
           if (cancelled?.() === true) return
-          await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery)
+          await recordNow(
+            workspace,
+            input,
+            event,
+            cancelled,
+            deferReviewDispatch,
+            skipRecovery,
+            arrivalAt,
+          )
         } catch (error) {
           publishListenerError(workspace, error)
         } finally {
@@ -5583,6 +5595,7 @@ export function apply(
       fs: services.fs,
       onChange: async (event) => {
         if (pluginDisposed) return
+        const eventRequestedAt = journal.time()
         // A live review must see any file mutation, including one restored
         // before settle; the per-workspace epoch is its cheap proof.
         // An approval is a review output, not a reviewed input; it must not
@@ -5640,6 +5653,8 @@ export function apply(
           // until an owner event supplies one. An idle session has no stop to
           // miss, so an external edit keeps its ordinary auto-start.
           liveTurn === undefined && turn === undefined && ownerWasRunning,
+          false,
+          eventRequestedAt,
         )
       },
       onError: (error) => {
@@ -5679,6 +5694,7 @@ export function apply(
 
   listen(() =>
     ctx.on('agent/pre-step', async (payload, next) => {
+      const eventRequestedAt = journal.time()
       let workspace: string | undefined
       let trace: PhaseTrace | undefined
       let beforeOperation: number | undefined
@@ -5864,6 +5880,9 @@ export function apply(
               },
               { kind: 'agent.turn-start', subject: origin },
               () => payload.signal?.aborted === true,
+              false,
+              false,
+              eventRequestedAt,
             ),
           )
           if (payload.signal?.aborted === true) {
@@ -6223,6 +6242,7 @@ export function apply(
 
   listen(() =>
     ctx.on('agent/turn-stopping', async (payload) => {
+      const eventRequestedAt = journal.time()
       let workspace: string | undefined
       try {
         const session = payload.agent.session
@@ -6273,6 +6293,9 @@ export function apply(
           },
           { kind: 'agent.turn-stop', subject: 'stop-attempt' },
           () => payload.signal?.aborted === true,
+          false,
+          false,
+          eventRequestedAt,
         )
       } catch (error) {
         // An observer never fails a turn, but its failure stays visible.
@@ -8532,6 +8555,7 @@ export function apply(
   }
   /** A persisted reservation owned by another process must not be dispatched twice. */
   const reviewStepReserved = (run: WorkflowRun, definition: Definition | undefined): boolean => {
+    if (run.status !== 'running' && run.status !== 'blocked') return false
     const step = definition?.steps.find((entry) => entry.executor === 'review')
     const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id)
     return (
@@ -10182,7 +10206,7 @@ export function apply(
           // input set is ready before the reviewer is admitted.
           await persistReviewPhases(workspace, reviewRun.id, step.id, {
             snapshotPreparedAt: journal.time(),
-          })
+          }, true)
           // A queued entry re-checks the live source set when a slot frees; one
           // re-preparation replaces the identity atomically before the start.
           const reprepare = async (alreadyReprepared: boolean): Promise<ReviewReprepareOutcome> => {
@@ -16333,6 +16357,7 @@ export function apply(
             ],
           },
           execute: async (args: unknown, exec: { agent?: Agent; signal?: AbortSignal }) => {
+            const requestedAt = journal.time()
             const agent = exec.agent
             if (agent === undefined) throw new Error('workflows: the tool needs a live session')
             // Capture the session lifecycle and turn before any await: a
@@ -16367,6 +16392,7 @@ export function apply(
                   entryTurn,
                   exec.signal,
                 ),
+                requestedAt,
               ),
             }
           },
