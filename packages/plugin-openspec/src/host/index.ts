@@ -687,29 +687,14 @@ async function previewRead<T>(
   workspace: string,
   request: Request,
   keep: readonly string[],
+  name: string,
   run: () => Promise<T>,
 ): Promise<VersionedRead<T>> {
   const observe = new URL(request.url).searchParams.get('observe')
-  const attempt = async (): Promise<VersionedRead<T>> => {
-    if (observe !== null && reads.applyObservation(workspace, observe)) {
-      reads.invalidate(workspace, keep)
-    }
-    const state = reads.stateToken(workspace)
-    const version = reads.versionOf(workspace)
-    try {
-      const value = await run()
-      if (reads.stateToken(workspace) !== state || reads.versionOf(workspace) !== version) {
-        return attempt()
-      }
-      return { version, value }
-    } catch (error) {
-      if (reads.stateToken(workspace) !== state || reads.versionOf(workspace) !== version) {
-        return attempt()
-      }
-      throw error
-    }
+  if (observe !== null && reads.applyObservation(workspace, observe)) {
+    reads.invalidate(workspace, keep)
   }
-  return attempt()
+  return reads.preview(workspace, name, run)
 }
 
 /** The additive response fields every read route carries. */
@@ -1057,7 +1042,14 @@ function registerRoutes(ctx: Context): void {
               await requireCurrentMembership()
             }
             const result = saveUpdate
-              ? await previewRead(reads, workspace, request, [], () => runFast(false))
+              ? await previewRead(
+                  reads,
+                  workspace,
+                  request,
+                  [],
+                  `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
+                  () => runFast(false),
+                )
               : await routeRead(
                   reads,
                   workspace,
@@ -1146,7 +1138,14 @@ function registerRoutes(ctx: Context): void {
               await requireCurrentMembership()
             }
             const result = saveUpdate
-              ? await previewRead(reads, workspace, request, [], () => runPart(false))
+              ? await previewRead(
+                  reads,
+                  workspace,
+                  request,
+                  [],
+                  `change-${part}:${family}:${name}`,
+                  () => runPart(false),
+                )
               : await routeRead(
                   reads,
                   workspace,

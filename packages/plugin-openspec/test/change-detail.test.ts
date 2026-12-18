@@ -4775,14 +4775,67 @@ describe('section1 fresh findings', () => {
       ]),
     )
     for (let tick = 0; tick < 10; tick += 1) await Promise.resolve()
-    expect(children).toHaveLength(36)
-    complete(children[35] as FakeChild, 0, listOutput(cwd, []))
+    expect(children).toHaveLength(35)
     const refused = await preview
     expect(refused.status).toBe(400)
     await expect(refused.json()).resolves.toEqual({
       error: unreportedChangeMessage('add-auth'),
       code: 'absent',
     })
+  })
+
+  it('advances for a new file version in a batch token and ignores a later duplicate of it', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\nSaved known text.\n',
+      tasks: '- [x] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const warm = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    await (await warm).json()
+    expect(
+      (
+        await harness.request(
+          CHANGE_DETAIL_ROUTE,
+          '?session=s1&name=add-auth&fast=1&artifact=proposal',
+        )
+      ).status,
+    ).toBe(200)
+    expect(
+      (await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=bodies')).status,
+    ).toBe(200)
+
+    // A fresh all-changes read confirms the active change is gone.
+    const totals = harness.request(CHANGES_ROUTE, '?session=s1&totals=1&segment=archive')
+    expect(children).toHaveLength(2)
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    expect(
+      ((await (await totals).json()) as { counts: { archived: number } }).counts.archived,
+    ).toBe(0)
+
+    // Neither the earlier retained active list nor the cached header/bodies may
+    // answer ordinary reads after that newer negative confirmation.
+    for (const query of [
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+      '?session=s1&name=add-auth&part=bodies',
+    ]) {
+      const refused = await harness.request(CHANGE_DETAIL_ROUTE, query)
+      expect(refused.status).toBe(400)
+      await expect(refused.json()).resolves.toEqual({
+        error: unreportedChangeMessage('add-auth'),
+        code: 'absent',
+      })
+    }
+    expect(children).toHaveLength(2)
   })
 
   it('advances for a new file version in a batch token and ignores a later duplicate of it', async () => {

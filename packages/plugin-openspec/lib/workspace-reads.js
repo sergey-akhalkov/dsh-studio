@@ -19,10 +19,6 @@ export class WorkspaceReads {
     retainedVersion(workspace, name) {
         return this.state(workspace).retained.get(name)?.version;
     }
-    /** The identity of the current workspace state; replaced when the state is evicted. */
-    stateToken(workspace) {
-        return this.state(workspace);
-    }
     /** One retained current value, for a route that only needs a known total. */
     retained(workspace, name) {
         const state = this.state(workspace);
@@ -75,8 +71,13 @@ export class WorkspaceReads {
                         // One confirmed all-changes list is also the newest confirmed active
                         // selection; an older active-only confirmation must not outrank it.
                         const active = value?.changes;
-                        if (Array.isArray(active))
+                        if (Array.isArray(active)) {
                             state.lastSuccess.set('activeRows', [...active]);
+                            const retained = state.retained.get('activeRows');
+                            if (retained !== undefined && retained.version === version) {
+                                state.retained.set('activeRows', { version, value: [...active] });
+                            }
+                        }
                     }
                 }
                 trimRetained(state);
@@ -108,6 +109,38 @@ export class WorkspaceReads {
             throw error;
         });
         state.running.set(name, { version, token, promise });
+        return promise;
+    }
+    /**
+     * Join or start a provisional read without retaining its value. Two sessions
+     * reporting the same save share the running read by name and version; its
+     * result is never published into the confirmed cache, and a state or version
+     * change re-runs it against the current state.
+     */
+    preview(workspace, name, run, retry = run) {
+        const state = this.state(workspace);
+        const version = state.version;
+        const running = state.previewRunning.get(name) ?? state.running.get(name);
+        if (running !== undefined && running.version === version) {
+            return running.promise;
+        }
+        const token = {};
+        const promise = run().then((value) => {
+            if (state.previewRunning.get(name)?.token === token)
+                state.previewRunning.delete(name);
+            if (this.states.get(workspace) !== state || state.version !== version) {
+                return this.preview(workspace, name, retry, retry);
+            }
+            return { version, value };
+        }, (error) => {
+            if (state.previewRunning.get(name)?.token === token)
+                state.previewRunning.delete(name);
+            if (this.states.get(workspace) !== state || state.version !== version) {
+                return this.preview(workspace, name, retry, retry);
+            }
+            throw error;
+        });
+        state.previewRunning.set(name, { version, token, promise });
         return promise;
     }
     /**
@@ -157,6 +190,7 @@ export class WorkspaceReads {
             version: 0,
             retained: new Map(),
             running: new Map(),
+            previewRunning: new Map(),
             lastSuccess: new Map(),
             recentTokens: [],
             appliedParts: new Map(),

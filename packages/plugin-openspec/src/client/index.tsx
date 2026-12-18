@@ -1200,6 +1200,7 @@ const LIVE_REVIEW_POLL_MS = 4000
 interface LiveReviewSubscriber {
   readonly role: 'list' | 'detail'
   active(): boolean
+  workspace?(): string | undefined
   publish(live: Readonly<Record<string, readonly ReviewLiveEntry[]>>): void
   settled(entries: readonly ReviewLiveEntry[]): void
 }
@@ -1234,11 +1235,17 @@ function hubIsActive(hub: LiveReviewHub): boolean {
   return false
 }
 
-/** Whether any mounted list in this page owns a settled-review row refresh. */
-function hasMountedListSubscriber(): boolean {
+/** Whether a visible list of this workspace already owns a settled-review row refresh. */
+function hasActiveListSubscriber(workspace: string | undefined): boolean {
   for (const hub of liveReviewHubs.values()) {
     for (const subscriber of hub.subscribers) {
-      if (subscriber.role === 'list') return true
+      if (
+        subscriber.role === 'list' &&
+        subscriber.active() &&
+        subscriber.workspace?.() === workspace
+      ) {
+        return true
+      }
     }
   }
   return false
@@ -1290,17 +1297,7 @@ async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<v
       const lists = active.filter((subscriber) => subscriber.role === 'list')
       // A visible list owns the one debounced row refresh; an open detail only
       // takes over when no visible list is polling.
-      if (lists.length > 0) {
-        for (const subscriber of lists) subscriber.settled(done)
-      } else {
-        // A hidden mounted list still learns about a review that settled while
-        // another change's visible detail kept the poll alive; only when no
-        // list is mounted does the visible detail take over the row refresh.
-        const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === 'list')
-        for (const subscriber of mountedLists.length > 0 ? mountedLists : active) {
-          subscriber.settled(done)
-        }
-      }
+      for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done)
     }
   } catch {
     // A failed read keeps the last state; the next tick retries.
@@ -1326,17 +1323,21 @@ function useLiveReviews(
   active: boolean,
   onSettled: (entries: readonly ReviewLiveEntry[]) => void,
   role: 'list' | 'detail' = 'list',
+  workspace?: string,
 ): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
   const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
   const settled = useRef(onSettled)
   settled.current = onSettled
   const activeRef = useRef(active)
   activeRef.current = active
+  const workspaceRef = useRef(workspace)
+  workspaceRef.current = workspace
   useEffect(() => {
     const hub = liveReviewHub(sessionId)
     const subscriber: LiveReviewSubscriber = {
       role,
       active: () => activeRef.current,
+      workspace: () => workspaceRef.current,
       publish: setLive,
       settled: (entries) => settled.current(entries),
     }
@@ -2339,6 +2340,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
     sessionId,
     segment === 'changes' && tab.visible && enginePresent,
     onSettled,
+    'list',
+    changes.state.phase === 'ready' ? changes.state.value.workspace : undefined,
   )
   // A fresh list without the engine flag means the live route is gone too: a
   // retained entry must not render a spinner on the stale card.
@@ -2670,7 +2673,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     const names = [...settledNames.current]
     settledNames.current.clear()
     for (const settledName of names) {
-      if (hasMountedListSubscriber()) {
+      if (hasActiveListSubscriber(workspaceOf(sessionId))) {
         // The visible list owns the one forced row read for this session.
         notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true)
         continue

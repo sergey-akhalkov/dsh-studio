@@ -2392,10 +2392,12 @@ window.__ModuleLoader__.load({
       for (const subscriber of hub.subscribers) if (subscriber.active()) return true;
       return false;
     }
-    function hasMountedListSubscriber() {
+    function hasActiveListSubscriber(workspace) {
       for (const hub of liveReviewHubs.values()) {
         for (const subscriber of hub.subscribers) {
-          if (subscriber.role === "list") return true;
+          if (subscriber.role === "list" && subscriber.active() && subscriber.workspace?.() === workspace) {
+            return true;
+          }
         }
       }
       return false;
@@ -2439,14 +2441,7 @@ window.__ModuleLoader__.load({
         if (done.length > 0) {
           const active = [...hub.subscribers].filter((subscriber) => subscriber.active());
           const lists = active.filter((subscriber) => subscriber.role === "list");
-          if (lists.length > 0) {
-            for (const subscriber of lists) subscriber.settled(done);
-          } else {
-            const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === "list");
-            for (const subscriber of mountedLists.length > 0 ? mountedLists : active) {
-              subscriber.settled(done);
-            }
-          }
+          for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done);
         }
       } catch {
       } finally {
@@ -2459,17 +2454,20 @@ window.__ModuleLoader__.load({
         }
       }
     }
-    function useLiveReviews(sessionId, active, onSettled, role = "list") {
+    function useLiveReviews(sessionId, active, onSettled, role = "list", workspace) {
       const [live, setLive] = (0, import_react.useState)({});
       const settled = (0, import_react.useRef)(onSettled);
       settled.current = onSettled;
       const activeRef = (0, import_react.useRef)(active);
       activeRef.current = active;
+      const workspaceRef = (0, import_react.useRef)(workspace);
+      workspaceRef.current = workspace;
       (0, import_react.useEffect)(() => {
         const hub = liveReviewHub(sessionId);
         const subscriber = {
           role,
           active: () => activeRef.current,
+          workspace: () => workspaceRef.current,
           publish: setLive,
           settled: (entries) => settled.current(entries)
         };
@@ -3217,7 +3215,9 @@ window.__ModuleLoader__.load({
       const live = useLiveReviews(
         sessionId,
         segment === "changes" && tab.visible && enginePresent,
-        onSettled
+        onSettled,
+        "list",
+        changes.state.phase === "ready" ? changes.state.value.workspace : void 0
       );
       const liveReviews = enginePresent ? live : {};
       const knownRows = (0, import_react.useRef)([]);
@@ -3479,7 +3479,7 @@ window.__ModuleLoader__.load({
         const names = [...settledNames.current];
         settledNames.current.clear();
         for (const settledName of names) {
-          if (hasMountedListSubscriber()) {
+          if (hasActiveListSubscriber(workspaceOf(sessionId))) {
             notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true);
             continue;
           }

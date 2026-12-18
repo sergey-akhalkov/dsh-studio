@@ -11534,6 +11534,126 @@ describe('spec-review regression fixes', () => {
     }
   })
 
+  it('refreshes a settled review from the detail when another workspace’s list is visible', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveEntry = {
+        session: 's2',
+        runId: 'run-review-other-list',
+        change: 'add-auth',
+        definition: 'spec-review',
+        unit: 'spec',
+        state: 'live',
+        attempt: 1,
+        since: '2026-11-19T10:00:00.000Z',
+      }
+      const passReview = {
+        spec: {
+          verdict: 'PASS' as const,
+          current: true,
+          at: '2026-11-19T10:05:00.000Z',
+          findings: 0,
+          reviewer: 'codex',
+        },
+        tasks: { checked: 0, passed: 0, missing: [] },
+      }
+      const findingsReview = {
+        spec: {
+          verdict: 'FINDINGS' as const,
+          current: true,
+          at: '2026-11-19T10:00:00.000Z',
+          findings: 1,
+          reviewer: 'codex',
+        },
+        tasks: { checked: 0, passed: 0, missing: [] },
+      }
+      let live: unknown[] = [liveEntry]
+      let settled = false
+      const rowUrls: string[] = []
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          rowUrls.push(target)
+          if (target.includes('session=s2')) settled = true
+          return response({
+            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+              review: passReview,
+            }),
+            workspace: target.includes('session=s2') ? 'w' : 'other',
+            version: 1,
+          })
+        }
+        if (target.includes('name=add-auth')) {
+          return response({
+            change: COMPLETE,
+            workspace: 'w',
+            version: 0,
+            reviewAvailable: true,
+          })
+        }
+        if (target.includes('session=s1')) {
+          return response({
+            changes: [row('other-change', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            pending: [],
+            reviewAvailable: true,
+            workspace: 'other',
+            version: 0,
+          })
+        }
+        return response({
+          changes: [
+            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+              review: settled ? passReview : findingsReview,
+            }),
+          ],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          reviewAvailable: true,
+          workspace: 'w',
+          version: settled ? 1 : 0,
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const list = mount(RootBody as never, rootBodyProps({ sessionId: 's1' }) as never)
+      list.render()
+      await settle()
+      list.render()
+      await settle()
+      const detail = mount(ChangeBody as never, changeProps({ sessionId: 's2' }) as never)
+      detail.render()
+      await settle()
+      detail.render()
+      await settle()
+      live = []
+      vi.advanceTimersByTime(4000)
+      await settle()
+      vi.advanceTimersByTime(300)
+      await settle()
+      detail.render()
+      expect(rowUrls.some((url) => url.includes('session=s2') && url.includes('fresh=1'))).toBe(
+        true,
+      )
+      detail.destroy()
+      list.destroy()
+
+      const reopened = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
+      reopened.render()
+      await settle()
+      reopened.render()
+      const view = viewProps(reopened.tree, RootView) as {
+        changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
+      }
+      expect(view.changes.value.changes[0]?.review?.spec?.verdict).toBe('PASS')
+      reopened.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps confirmed totals through a row save and refreshes Archive after a removed row', async () => {
     let rowResponse: unknown = null
     let archiveCalls = 0

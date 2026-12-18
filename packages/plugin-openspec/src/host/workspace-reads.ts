@@ -41,6 +41,7 @@ interface WorkspaceState {
   version: number
   readonly retained: Map<string, RetainedValue>
   readonly running: Map<string, RunningRead>
+  readonly previewRunning: Map<string, RunningRead>
   readonly lastSuccess: Map<string, unknown>
   readonly recentTokens: string[]
   readonly appliedParts: Map<string, true>
@@ -74,11 +75,6 @@ export class WorkspaceReads {
   /** The retained version of one named read; absent when nothing is retained. */
   retainedVersion(workspace: string, name: string): number | undefined {
     return this.state(workspace).retained.get(name)?.version
-  }
-
-  /** The identity of the current workspace state; replaced when the state is evicted. */
-  stateToken(workspace: string): object {
-    return this.state(workspace)
   }
 
   /** One retained current value, for a route that only needs a known total. */
@@ -143,7 +139,13 @@ export class WorkspaceReads {
               // One confirmed all-changes list is also the newest confirmed active
               // selection; an older active-only confirmation must not outrank it.
               const active = (value as { readonly changes?: unknown } | null)?.changes
-              if (Array.isArray(active)) state.lastSuccess.set('activeRows', [...active])
+              if (Array.isArray(active)) {
+                state.lastSuccess.set('activeRows', [...active])
+                const retained = state.retained.get('activeRows')
+                if (retained !== undefined && retained.version === version) {
+                  state.retained.set('activeRows', { version, value: [...active] })
+                }
+              }
             }
           }
           trimRetained(state)
@@ -176,6 +178,45 @@ export class WorkspaceReads {
       },
     )
     state.running.set(name, { version, token, promise })
+    return promise
+  }
+
+  /**
+   * Join or start a provisional read without retaining its value. Two sessions
+   * reporting the same save share the running read by name and version; its
+   * result is never published into the confirmed cache, and a state or version
+   * change re-runs it against the current state.
+   */
+  preview<T>(
+    workspace: string,
+    name: string,
+    run: () => Promise<T>,
+    retry: () => Promise<T> = run,
+  ): Promise<VersionedRead<T>> {
+    const state = this.state(workspace)
+    const version = state.version
+    const running = state.previewRunning.get(name) ?? state.running.get(name)
+    if (running !== undefined && running.version === version) {
+      return running.promise as Promise<VersionedRead<T>>
+    }
+    const token = {}
+    const promise: Promise<VersionedRead<T>> = run().then(
+      (value) => {
+        if (state.previewRunning.get(name)?.token === token) state.previewRunning.delete(name)
+        if (this.states.get(workspace) !== state || state.version !== version) {
+          return this.preview(workspace, name, retry, retry)
+        }
+        return { version, value }
+      },
+      (error: unknown) => {
+        if (state.previewRunning.get(name)?.token === token) state.previewRunning.delete(name)
+        if (this.states.get(workspace) !== state || state.version !== version) {
+          return this.preview(workspace, name, retry, retry)
+        }
+        throw error
+      },
+    )
+    state.previewRunning.set(name, { version, token, promise })
     return promise
   }
 
@@ -227,6 +268,7 @@ export class WorkspaceReads {
       version: 0,
       retained: new Map(),
       running: new Map(),
+      previewRunning: new Map(),
       lastSuccess: new Map(),
       recentTokens: [],
       appliedParts: new Map(),

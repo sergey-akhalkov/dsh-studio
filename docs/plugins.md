@@ -1562,10 +1562,11 @@ Refresh, Retry, hidden-to-visible return and part reads without that save contex
 current family membership, and a negative check never serves cached parts. A new name always waits
 for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
 A Host-confirmed absent item is its own 400 cause (`code: absent`): the client clears the open card,
-its parts and its actions instead of keeping stale content beside an error. When any observed file
-disappears, the view forces a current family membership check rather than sending a save token, and
-closing a view before its pending debounce forgets unconfirmed versions so reopening proves
-continuity with one source check.
+its parts and its actions instead of keeping stale content beside an error. When an observed file
+disappears, the batch token carries an absence marker: the Host refuses last-confirmed membership
+for that batch and checks current family membership, while the list and detail still join one
+post-write read. Closing a view before its pending debounce forgets unconfirmed versions so
+reopening proves continuity with one source check.
 Save-triggered previews produced from last-confirmed membership are not retained in the shared route
 cache. A forced fresh request invalidates first and checks the name against its single new CLI
 membership result; non-forced ordinary fast and named-part requests validate current family

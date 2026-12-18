@@ -30,8 +30,6 @@ export declare class WorkspaceReads {
     versionOf(workspace: string): number;
     /** The retained version of one named read; absent when nothing is retained. */
     retainedVersion(workspace: string, name: string): number | undefined;
-    /** The identity of the current workspace state; replaced when the state is evicted. */
-    stateToken(workspace: string): object;
     /** One retained current value, for a route that only needs a known total. */
     retained<T>(workspace: string, name: string): VersionedRead<T> | undefined;
     /**
@@ -54,6 +52,13 @@ export declare class WorkspaceReads {
         readonly fresh?: boolean;
         readonly retry?: () => Promise<T>;
     }): Promise<VersionedRead<T>>;
+    /**
+     * Join or start a provisional read without retaining its value. Two sessions
+     * reporting the same save share the running read by name and version; its
+     * result is never published into the confirmed cache, and a state or version
+     * change re-runs it against the current state.
+     */
+    preview<T>(workspace: string, name: string, run: () => Promise<T>, retry?: () => Promise<T>): Promise<VersionedRead<T>>;
     /**
      * A write: advance the workspace version so retained and in-flight values
      * stop being current. A named value the write cannot have changed is carried
