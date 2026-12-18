@@ -53,7 +53,9 @@ retired `reviews:export` command is not part of the audit surface. The archive w
 contributor documentation MUST point at the audit before an archive. The active-change audit
 (`--change <name>`) MUST consult durable pending exceptional-publication rollback data and exclude any
 portable approval created or replaced by that unfinished attempt until the new local verdict is
-committed or rollback completes; archived-change audits and portable record formats stay unchanged.
+committed or rollback completes; a missing rollback journal means no pending publication, while an
+unreadable or malformed journal fails closed and withholds affected approvals. Archived-change audits
+and portable record formats stay unchanged.
 
 #### Scenario: Audit an active change
 
@@ -84,3 +86,37 @@ committed or rollback completes; archived-change audits and portable record form
 
 - **WHEN** a contributor looks for a way to copy a local `.dsh` record into an approval after Release B
 - **THEN** the audit and the documentation name the native task review instead, and no export command exists
+
+### Requirement: Staged archive audit
+
+The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githooks/pre-commit` hook selected by `pnpm hooks:install` once per clone. The command SHALL audit every staged change under `openspec/changes/archive/` and fail closed when a checked task lacks a matching PASS, and SHALL also inspect staged portable approvals under an active change: a staged approval covered by a pending exceptional-publication rollback MUST be refused before it can be committed and carried to another worktree. A missing rollback journal means no pending rollback; an unreadable or malformed journal fails closed. A commit with no staged archive or approval path passes; an unknown range or unreadable evidence fails closed and names `pnpm reviews:check --all`. The pre-push and CI audits remain authoritative.
+
+#### Scenario: Staged unapproved archive
+
+- **WHEN** a commit stages a change under `openspec/changes/archive/` and a checked task has no matching PASS
+- **THEN** `reviews:check --staged` exits non-zero, names the task and record path, and the commit is refused
+
+#### Scenario: Staged unfinished exceptional approval is refused
+
+- **WHEN** a commit stages an active change's portable approval file while its exceptional publication is pending rollback and the local verdict is still the prior blocking record
+- **THEN** `reviews:check --staged` exits non-zero, names the affected approval and pending rollback, and the commit is refused before another worktree can accept it
+
+#### Scenario: Staged approved archive
+
+- **WHEN** a commit stages an archived change whose checked tasks all have matching PASS records
+- **THEN** the staged audit exits zero
+
+#### Scenario: Non-archive commit
+
+- **WHEN** a commit stages no path under `openspec/changes/archive/` and no portable approval path of an active change
+- **THEN** the staged audit exits zero without a full archive audit
+
+#### Scenario: Unknown staged range
+
+- **WHEN** the staged range cannot be determined or the evidence cannot be read
+- **THEN** the audit fails closed and prints the full audit command
+
+#### Scenario: Fresh clone hook
+
+- **WHEN** a fresh clone on Windows runs `pnpm hooks:install` and then `git commit`
+- **THEN** the pre-commit hook runs the staged audit from the tracked hooks

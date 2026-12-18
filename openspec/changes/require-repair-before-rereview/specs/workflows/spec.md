@@ -1399,7 +1399,10 @@ commit is the commit point; a restart before that commit SHALL restore prior byt
 destinations still owned by that attempt's rollback record, preserve a newer successor approval
 instead of overwriting it, defer restoration of an unreadable destination, remove only files created
 by the attempt that still belong to it, keep the prior blocking record, and block completion,
-readiness, and merge until rollback finishes.
+readiness, and merge until rollback finishes. A missing rollback journal means no pending rollback;
+an unreadable or malformed journal means the pending state is unknown and MUST fail closed:
+withhold affected approvals and block completion, integration readiness, managed merge, and archive
+until the journal can be read and recovery finishes.
 
 #### Scenario: Local and committed records are written
 
@@ -1430,6 +1433,16 @@ readiness, and merge until rollback finishes.
 
 - **WHEN** a portable approval from an unfinished exceptional publication exists while its rollback is pending
 - **THEN** completion coverage, integration readiness, and managed merge treat that approval as unavailable until recovery finishes the rollback
+
+#### Scenario: Unreadable rollback journal fails closed
+
+- **WHEN** a restart cannot read or parse the durable rollback journal after an exceptional publication may have written portable approvals
+- **THEN** the engine does not treat the journal as empty: affected approvals are withheld and completion coverage, integration readiness, managed merge, and archive stay blocked until the journal is readable and recovery completes
+
+#### Scenario: Rollback journal read recovers
+
+- **WHEN** a transient read failure of the rollback journal clears and the journal is read successfully
+- **THEN** recovery proceeds from the durable rollback data, restores owned destinations, and releases the gates only after rollback finishes
 
 #### Scenario: Committed approval is portable
 
