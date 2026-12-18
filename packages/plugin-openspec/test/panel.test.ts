@@ -11320,7 +11320,7 @@ describe('spec-review regression fixes', () => {
     }
   })
 
-  it('refreshes a settled review row once when a visible list and another session’s detail see it', async () => {
+  it('refreshes another session’s detail row when a visible list also sees the settlement', async () => {
     vi.useFakeTimers()
     try {
       const liveEntry = {
@@ -11407,9 +11407,12 @@ describe('spec-review regression fixes', () => {
       vi.advanceTimersByTime(300)
       await settle()
       renderBoth()
-      expect(rowUrls).toHaveLength(1)
-      expect(rowUrls[0]).toContain('fresh=1')
-      expect(rowUrls[0]).not.toContain('version=')
+      expect(rowUrls).toHaveLength(2)
+      expect(rowUrls.some((url) => url.includes('session=s2'))).toBe(true)
+      for (const url of rowUrls) {
+        expect(url).toContain('fresh=1')
+        expect(url).not.toContain('version=')
+      }
       const view = viewProps(list.tree, RootView) as {
         changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
       }

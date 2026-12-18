@@ -71,6 +71,7 @@ import {
   forgetObservedVersion,
   type HistoryEntry,
   hasArtifact,
+  hasObservedVersion,
   holdSessionBinding,
   initialArtifact,
   initialRootSegment,
@@ -1002,6 +1003,17 @@ interface WatchState {
   baseline?: string
 }
 
+/** A watch on a directory (not a known file) whose failure reports no provider. */
+function isDirectoryWatch(address: string): boolean {
+  const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
+  const path = match?.[1] ?? address
+  return (
+    path === 'openspec/changes' ||
+    path.endsWith('/specs') ||
+    /^openspec\/changes\/[^/]+$/u.test(path)
+  )
+}
+
 /**
  * One hidden, no-output observation of a workspace file or directory entry.
  *
@@ -1035,10 +1047,14 @@ export function FileWatch(props: {
       current.baseline = version
       current.live = status === 'live'
       if (status !== 'live' || version === undefined) {
+        const previouslyObserved = hasObservedVersion(props.address)
         forgetObservedVersion(props.address)
         settled.current(
           props.address,
-          status === 'live' || (status === 'failed' && current.sawLoading),
+          status === 'live' ||
+            (status === 'failed' &&
+              !isDirectoryWatch(props.address) &&
+              (current.sawLoading || previouslyObserved)),
           false,
         )
         return
@@ -1251,18 +1267,12 @@ function hubIsActive(hub: LiveReviewHub): boolean {
   return false
 }
 
-/** Whether a visible list of this workspace already owns a settled-review row refresh. */
-function hasActiveListSubscriber(workspace: string | undefined): boolean {
-  for (const hub of liveReviewHubs.values()) {
-    for (const subscriber of hub.subscribers) {
-      if (
-        subscriber.role === 'list' &&
-        subscriber.active() &&
-        subscriber.workspace?.() === workspace
-      ) {
-        return true
-      }
-    }
+/** Whether this session already has a mounted list owning settled-review row refreshes. */
+function hasActiveListSubscriber(sessionId: string): boolean {
+  const hub = liveReviewHubs.get(sessionId)
+  if (hub === undefined) return false
+  for (const subscriber of hub.subscribers) {
+    if (subscriber.role === 'list') return true
   }
   return false
 }
@@ -1313,7 +1323,9 @@ async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<v
       const lists = active.filter((subscriber) => subscriber.role === 'list')
       // A visible list owns the one debounced row refresh; an open detail only
       // takes over when no visible list is polling.
-      for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done)
+      const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === 'list')
+      const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active
+      for (const subscriber of recipients) subscriber.settled(done)
     }
   } catch {
     // A failed read keeps the last state; the next tick retries.
@@ -2703,7 +2715,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     const names = [...settledNames.current]
     settledNames.current.clear()
     for (const settledName of names) {
-      if (hasActiveListSubscriber(workspaceOf(sessionId))) {
+      if (hasActiveListSubscriber(sessionId)) {
         // The visible list owns the one forced row read for this session.
         notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true)
         continue

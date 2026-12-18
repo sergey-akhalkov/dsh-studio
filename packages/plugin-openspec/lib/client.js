@@ -1102,6 +1102,9 @@ window.__ModuleLoader__.load({
     function forgetObservedVersion(address) {
       observedVersions.delete(address);
     }
+    function hasObservedVersion(address) {
+      return observedVersions.has(address);
+    }
     function observationContinuous(addresses) {
       return addresses.length > 0 && addresses.every((address) => observedVersions.has(address));
     }
@@ -2228,6 +2231,11 @@ window.__ModuleLoader__.load({
       }, [tab.visible]);
     }
     var LIVE_DEBOUNCE_MS = 300;
+    function isDirectoryWatch(address) {
+      const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
+      const path = match?.[1] ?? address;
+      return path === "openspec/changes" || path.endsWith("/specs") || /^openspec\/changes\/[^/]+$/u.test(path);
+    }
     function FileWatch(props) {
       const file = props.useResource(props.address);
       const state = (0, import_react.useRef)({ settled: false, live: false, sawLoading: false });
@@ -2248,10 +2256,11 @@ window.__ModuleLoader__.load({
           current.baseline = version;
           current.live = status === "live";
           if (status !== "live" || version === void 0) {
+            const previouslyObserved = hasObservedVersion(props.address);
             forgetObservedVersion(props.address);
             settled.current(
               props.address,
-              status === "live" || status === "failed" && current.sawLoading,
+              status === "live" || status === "failed" && !isDirectoryWatch(props.address) && (current.sawLoading || previouslyObserved),
               false
             );
             return;
@@ -2411,13 +2420,11 @@ window.__ModuleLoader__.load({
       for (const subscriber of hub.subscribers) if (subscriber.active()) return true;
       return false;
     }
-    function hasActiveListSubscriber(workspace) {
-      for (const hub of liveReviewHubs.values()) {
-        for (const subscriber of hub.subscribers) {
-          if (subscriber.role === "list" && subscriber.active() && subscriber.workspace?.() === workspace) {
-            return true;
-          }
-        }
+    function hasActiveListSubscriber(sessionId) {
+      const hub = liveReviewHubs.get(sessionId);
+      if (hub === void 0) return false;
+      for (const subscriber of hub.subscribers) {
+        if (subscriber.role === "list") return true;
       }
       return false;
     }
@@ -2460,7 +2467,9 @@ window.__ModuleLoader__.load({
         if (done.length > 0) {
           const active = [...hub.subscribers].filter((subscriber) => subscriber.active());
           const lists = active.filter((subscriber) => subscriber.role === "list");
-          for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done);
+          const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === "list");
+          const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active;
+          for (const subscriber of recipients) subscriber.settled(done);
         }
       } catch {
       } finally {
@@ -3511,7 +3520,7 @@ window.__ModuleLoader__.load({
         const names = [...settledNames.current];
         settledNames.current.clear();
         for (const settledName of names) {
-          if (hasActiveListSubscriber(workspaceOf(sessionId))) {
+          if (hasActiveListSubscriber(sessionId)) {
             notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true);
             continue;
           }

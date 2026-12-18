@@ -1969,6 +1969,11 @@ export function forgetObservedVersion(address: string): void {
   observedVersions.delete(address)
 }
 
+/** Whether this address had a confirmed live version on this page. */
+export function hasObservedVersion(address: string): boolean {
+  return observedVersions.has(address)
+}
+
 /**
  * Whether every watched address currently has a live remembered version, so
  * a visible return needs no source recheck.

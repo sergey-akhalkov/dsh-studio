@@ -135,6 +135,9 @@ export class WorkspaceReads {
           state.retained.set(name, { version, value })
           if (LAST_CONFIRMED_READS.has(name)) {
             state.lastSuccess.set(name, value)
+            // A newer confirmed membership invalidates provisional previews
+            // that could contradict it, including ones another session queued.
+            state.previewRunning.clear()
             if (name === 'rows') {
               // One confirmed all-changes list is also the newest confirmed active
               // selection; an older active-only confirmation must not outrank it.
