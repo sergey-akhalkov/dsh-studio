@@ -5847,6 +5847,16 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
       const secondTask = taskIdOf(secondText)
       await host.watches.wait(() => true)
       const waiting = await seedWaitingCompletion(workspace, definition, 'session-1')
+      const observers = host.signals.observers as {
+        runPersisted?: (target: string, run: WorkflowRun) => void
+      }
+      const observer = observers.runPersisted
+      observers.runPersisted = (target: string, run: WorkflowRun) => {
+        if (run.id === waiting.id && run.status === 'completed') {
+          console.error('DEBUG-COMPLETED-STACK', new Error().stack)
+        }
+        observer?.(target, run)
+      }
       const readGate = new Promise<void>((resolve) => {
         releaseRead = resolve
       })
@@ -5878,6 +5888,27 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
       const completedAfter = host.signals.runs
         .values()
         .filter((event) => event.run.id === waiting.id && event.run.status === 'completed').length
+      if (completedAfter !== completedBefore) {
+        const completedEvents = host.signals.runs
+          .values()
+          .filter((event) => event.run.id === waiting.id && event.run.status === 'completed')
+        console.error(
+          'DEBUG-COMPLETED',
+          JSON.stringify(
+            completedEvents.map((event) => ({
+              updatedAt: event.run.updatedAt,
+              winnerAt,
+              reason: event.run.reason,
+              steps: event.run.steps.map((step) => ({
+                id: step.id,
+                state: step.state,
+                attempts: step.attempts,
+                phases: step.phases,
+              })),
+            })),
+          ),
+        )
+      }
       expect(completedAfter).toBe(completedBefore)
       const stored = await readAuthenticatedRun(workspace, waiting.id, auth)
       expect(stored?.status).toBe('completed')
