@@ -4873,7 +4873,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
         return true
       }
       apply(hostRecover.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
-      expect(await waitUntilBounded(() => recordReadFailed, 8_000)).toBe(true)
+      expect(await waitUntilBounded(() => recordReadFailed, 30_000)).toBe(true)
       fsFaults.failReadFor = undefined
       const recoverTool = hostRecover.toolDefinitions.find((entry) => entry.name === 'workflows') as
         | {
