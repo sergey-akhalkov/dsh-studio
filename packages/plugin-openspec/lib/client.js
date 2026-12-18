@@ -1668,6 +1668,10 @@ window.__ModuleLoader__.load({
           rebindSession(sessionId);
           throw new StaleBindingError(message);
         }
+        if (response.status === 409 && record?.code === "absent") {
+          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
+          throw new AbsentItemError(message);
+        }
         throw new Error(message);
       }
       if (!isRecord(body) || body.ok !== true) {
@@ -2226,7 +2230,7 @@ window.__ModuleLoader__.load({
     var LIVE_DEBOUNCE_MS = 300;
     function FileWatch(props) {
       const file = props.useResource(props.address);
-      const state = (0, import_react.useRef)({ settled: false, live: false });
+      const state = (0, import_react.useRef)({ settled: false, live: false, sawLoading: false });
       const settled = (0, import_react.useRef)(props.settle);
       settled.current = props.settle;
       const changed = (0, import_react.useRef)(props.change);
@@ -2235,14 +2239,21 @@ window.__ModuleLoader__.load({
       const version = file.value?.version;
       (0, import_react.useEffect)(() => {
         const current = state.current;
-        if (status === "loading") return;
+        if (status === "loading") {
+          current.sawLoading = true;
+          return;
+        }
         if (!current.settled) {
           current.settled = true;
           current.baseline = version;
           current.live = status === "live";
           if (status !== "live" || version === void 0) {
             forgetObservedVersion(props.address);
-            settled.current(props.address, status === "live" || status === "failed", false);
+            settled.current(
+              props.address,
+              status === "live" || status === "failed" && current.sawLoading,
+              false
+            );
             return;
           }
           const continuity = rememberObservedVersion(props.address, version);
@@ -2281,6 +2292,14 @@ window.__ModuleLoader__.load({
       const unconfirmed = /* @__PURE__ */ new Set();
       return {
         add(addresses) {
+          const present = new Set(addresses);
+          for (const address of [...known]) {
+            if (present.has(address)) continue;
+            known.delete(address);
+            pending.delete(address);
+            unconfirmed.delete(address);
+            forgetObservedVersion(address);
+          }
           let added = false;
           for (const address of addresses) {
             if (known.has(address)) continue;
@@ -2833,6 +2852,9 @@ window.__ModuleLoader__.load({
         failure,
         reload,
         reset,
+        absent(message) {
+          lose(message);
+        },
         apply(update) {
           if (shown.current === void 0) return;
           const next = update(shown.current);
@@ -3327,6 +3349,11 @@ window.__ModuleLoader__.load({
               setArchiveState({ busy: false });
               return;
             }
+            if (error instanceof AbsentItemError) {
+              setArchiveState({ busy: false });
+              changes.reload("verify");
+              return;
+            }
             setArchiveState({
               name,
               busy: false,
@@ -3436,6 +3463,11 @@ window.__ModuleLoader__.load({
           (error) => {
             if (error instanceof SessionLostError || error instanceof StaleBindingError) {
               setArchiveState({ busy: false });
+              return;
+            }
+            if (error instanceof AbsentItemError) {
+              setArchiveState({ busy: false });
+              read.absent(error.message);
               return;
             }
             setArchiveState({

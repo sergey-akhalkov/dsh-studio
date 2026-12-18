@@ -1348,6 +1348,7 @@ function registerRoutes(ctx: Context): void {
         if (change === undefined) {
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
+            code: 'absent',
           })
         }
         if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {

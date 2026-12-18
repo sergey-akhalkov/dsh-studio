@@ -8414,7 +8414,7 @@ describe('OpenSpec live observation', () => {
     watch.destroy()
   })
 
-  it('settles a failed file as observable and reports its appearance', () => {
+  it('settles a missing file as not observable and reports its appearance', () => {
     const address = 'dsh-resource://file/session/s1/openspec/changes/add-auth/design.md'
     let file: ResourceFacts = { status: 'failed' }
     const settled = vi.fn()
@@ -8424,7 +8424,7 @@ describe('OpenSpec live observation', () => {
       { address, useResource: () => file, settle: settled, change: changed } as never,
     )
     watch.render()
-    expect(settled).toHaveBeenCalledWith(address, true, false)
+    expect(settled).toHaveBeenCalledWith(address, false, false)
     expect(changed).not.toHaveBeenCalled()
     file = { status: 'live', value: { version: 'v1' } }
     watch.render()

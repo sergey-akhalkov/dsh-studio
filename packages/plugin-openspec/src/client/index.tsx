@@ -998,6 +998,7 @@ const LIVE_DEBOUNCE_MS = 300
 interface WatchState {
   settled: boolean
   live: boolean
+  sawLoading: boolean
   baseline?: string
 }
 
@@ -1016,7 +1017,7 @@ export function FileWatch(props: {
   change(version?: string, previousVersion?: string): void
 }): null {
   const file = props.useResource(props.address)
-  const state = useRef<WatchState>({ settled: false, live: false })
+  const state = useRef<WatchState>({ settled: false, live: false, sawLoading: false })
   const settled = useRef(props.settle)
   settled.current = props.settle
   const changed = useRef(props.change)
@@ -1025,14 +1026,21 @@ export function FileWatch(props: {
   const version = file.value?.version
   useEffect(() => {
     const current = state.current
-    if (status === 'loading') return
+    if (status === 'loading') {
+      current.sawLoading = true
+      return
+    }
     if (!current.settled) {
       current.settled = true
       current.baseline = version
       current.live = status === 'live'
       if (status !== 'live' || version === undefined) {
         forgetObservedVersion(props.address)
-        settled.current(props.address, status === 'live' || status === 'failed', false)
+        settled.current(
+          props.address,
+          status === 'live' || (status === 'failed' && current.sawLoading),
+          false,
+        )
         return
       }
       const continuity = rememberObservedVersion(props.address, version)
@@ -1090,6 +1098,14 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
   const unconfirmed = new Set<string>()
   return {
     add(addresses) {
+      const present = new Set(addresses)
+      for (const address of [...known]) {
+        if (present.has(address)) continue
+        known.delete(address)
+        pending.delete(address)
+        unconfirmed.delete(address)
+        forgetObservedVersion(address)
+      }
       let added = false
       for (const address of addresses) {
         if (known.has(address)) continue
@@ -1404,6 +1420,7 @@ function changePartsFor(
  */
 function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   ensure(artifact?: ArtifactKind): void
+  absent(message: string): void
 } {
   const [state, setState] = useState<ReadState<ChangeDetail>>(LOADING)
   const [refreshing, setRefreshing] = useState(false)
@@ -1803,6 +1820,9 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     failure,
     reload,
     reset,
+    absent(message: string) {
+      lose(message)
+    },
     apply(update) {
       if (shown.current === undefined) return
       const next = update(shown.current)
@@ -2485,6 +2505,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
           setArchiveState({ busy: false })
           return
         }
+        if (error instanceof AbsentItemError) {
+          setArchiveState({ busy: false })
+          changes.reload('verify')
+          return
+        }
         setArchiveState({
           name,
           busy: false,
@@ -2621,6 +2646,11 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
         if (error instanceof SessionLostError || error instanceof StaleBindingError) {
           // The shared binding reset already cleared this view.
           setArchiveState({ busy: false })
+          return
+        }
+        if (error instanceof AbsentItemError) {
+          setArchiveState({ busy: false })
+          read.absent(error.message)
           return
         }
         setArchiveState({

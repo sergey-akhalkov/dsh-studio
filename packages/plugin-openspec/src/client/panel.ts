@@ -2873,6 +2873,10 @@ export async function requestArchive(
       rebindSession(sessionId)
       throw new StaleBindingError(message)
     }
+    if (response.status === 409 && record?.code === 'absent') {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      throw new AbsentItemError(message)
+    }
     throw new Error(message)
   }
   if (!isRecord(body) || body.ok !== true) {
