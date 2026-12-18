@@ -1394,7 +1394,7 @@ describe('review scheduler cancellation and phase boundaries', () => {
       ...host,
       onSettled: (status) => statuses.push(status),
     })
-      const errorRunner: ReviewSubagentRunner = {
+    const errorRunner: ReviewSubagentRunner = {
       run: async () => ({
         childId: 'child-1',
         completed: false,
