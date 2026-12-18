@@ -761,6 +761,38 @@ function serializeExecutionResponse(response) {
     const text = JSON.stringify(response);
     if (text.length <= MAX_EXECUTION_RESPONSE_CHARS)
         return text;
+    if (typeof response === 'object' &&
+        response !== null &&
+        !Array.isArray(response) &&
+        response.ok === true) {
+        const record = response;
+        const boundedFields = [
+            'outcomes',
+            'units',
+            'lanes',
+            'assignments',
+            'assessmentsDue',
+            'blockers',
+        ];
+        for (const cap of [8, 6, 4, 3, 2, 1, 0]) {
+            const compact = { ...record };
+            const omitted = {};
+            for (const field of boundedFields) {
+                const value = record[field];
+                if (Array.isArray(value) && value.length > cap) {
+                    compact[field] = value.slice(0, cap);
+                    omitted[field] = value.length - cap;
+                }
+            }
+            if (Object.keys(omitted).length === 0)
+                continue;
+            compact.bounded = true;
+            compact.omitted = omitted;
+            const candidate = JSON.stringify(compact);
+            if (candidate.length <= MAX_EXECUTION_RESPONSE_CHARS)
+                return candidate;
+        }
+    }
     return JSON.stringify(executionFailure('INTERNAL_ERROR', 'the execution response exceeded the bounded tool transport limit', { retryable: true }));
 }
 /** Serialize one bounded orchestration/queue response for the existing text tool transport. */

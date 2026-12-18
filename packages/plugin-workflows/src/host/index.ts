@@ -159,6 +159,7 @@ import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-
 import {
   LaneRootStoreError,
   laneRootOfChild,
+  laneRootReservationOfChild,
   laneRootStoreRoot,
   linkedWorktreeRoot,
   markLaneRootLive,
@@ -174,8 +175,12 @@ import {
   type MergeAuthorizationInput,
   type MergeConflictIdentity,
   type MergeStateStatus,
+  mergeStateStatusOf,
   readMergeState,
+  reconcileConflictObligation,
   runManagedBaseUpdate,
+  verifyCleanIntegrationCoverage,
+  verifyIntegrationCoverage,
   type WorkflowsMergeGateService,
 } from './merge-authorization.js'
 import { type NoteInput, type WrittenNote, writeProgressNote } from './notes.js'
@@ -341,6 +346,7 @@ import {
   runFailure,
   runStoreRevision,
   runsDirectoryProbe,
+  sameWorkspace,
   setRunStatus,
   settleStep,
   stampReviewPhase,
@@ -1274,7 +1280,11 @@ export function startingReviewUnitIdOf(
   const rule = reviewIdentityOf(definition, step)
   const phase = reviewPhase(step.review?.scope ?? 'whole', step.review?.phase)
   for (const entry of entries) {
-    if (entry.id === exclude || entry.workspaceKey !== workspace || entry.context.name !== change) {
+    if (
+      entry.id === exclude ||
+      !sameWorkspace(entry.workspaceKey, workspace) ||
+      entry.context.name !== change
+    ) {
       continue
     }
     const entryDefinition = definitions.find((candidate) => candidate.id === entry.definition.id)
@@ -1396,6 +1406,20 @@ function reviewConflictOfRun(run: WorkflowRun): MergeConflictIdentity | undefine
   return typeof record.baseHead === 'string' && typeof record.branchHead === 'string'
     ? { baseHead: record.baseHead, branchHead: record.branchHead }
     : undefined
+}
+
+/** Bind the current resolution identity into every new integration start. */
+async function withResolutionConflict(
+  workspace: string,
+  definition: Definition,
+  context: Readonly<Record<string, unknown>>,
+): Promise<Readonly<Record<string, unknown>>> {
+  const reviewStep = definition.steps.find((step) => step.executor === 'review')
+  if (reviewStep?.review?.phase !== 'integration') return context
+  const name = context.name
+  if (typeof name !== 'string' || !CHANGE_NAME.test(name)) return context
+  const conflictAt = await currentConflictAt(workspace, name).catch(() => undefined)
+  return conflictAt === undefined ? context : { ...context, resolutionConflict: { ...conflictAt } }
 }
 
 /**
@@ -1868,6 +1892,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** A workspace-keyed in-memory map that folds drive case and slash spelling. */
+class WorkspaceKeyedMap<T> {
+  private readonly entries = new Map<string, T>()
+  get(workspace: string): T | undefined {
+    return this.entries.get(workspaceStoreKey(workspace))
+  }
+  set(workspace: string, value: T): this {
+    this.entries.set(workspaceStoreKey(workspace), value)
+    return this
+  }
+  delete(workspace: string): boolean {
+    return this.entries.delete(workspaceStoreKey(workspace))
+  }
+  [Symbol.iterator](): IterableIterator<[string, T]> {
+    return this.entries.entries()
+  }
+  values(): IterableIterator<T> {
+    return this.entries.values()
+  }
+}
+
 /**
  * Reject a raw value the resolved schema would silently normalize or accept
  * while `apply` rejects it: an explicit null defaulted away, a non-finite
@@ -2177,16 +2222,26 @@ export function apply(
       integrationStatus: async (workspace, change) => {
         const readiness = await integrationReadinessOf(workspace, change)
         const merge = await readMergeState(workspace, change).catch(() => undefined)
-        const state: MergeStateStatus =
-          merge?.ok === true && merge.state?.state !== 'review-required'
-            ? 'ready'
-            : 'review-required'
-        const conflictAt =
-          merge?.ok === true && merge.state?.state === 'review-required'
-            ? merge.state.conflictAt
-            : undefined
+        const conversion = mergeStateStatusOf(merge)
+        const state: MergeStateStatus = conversion.state
+        const conflictAt = conversion.conflictAt
+        const mergeDetail = conversion.detail
+        const mergeRemedy = conversion.remedy
+        const effectiveReadiness =
+          mergeDetail === undefined
+            ? readiness
+            : {
+                ...readiness,
+                ready: false,
+                detail:
+                  readiness.detail === '' ? mergeDetail : `${readiness.detail}; ${mergeDetail}`,
+                remedy:
+                  readiness.remedy === ''
+                    ? (mergeRemedy ?? 'repair the workspace merge state and retry')
+                    : readiness.remedy,
+              }
         return {
-          readiness,
+          readiness: effectiveReadiness,
           state,
           ...(conflictAt === undefined ? {} : { conflictAt }),
         }
@@ -2310,14 +2365,14 @@ export function apply(
   const healths = new Map<string, WorkflowHealth>()
   let pluginDisposed = false
   /** The session most recently observed in each workspace. */
-  const activeSession = new Map<string, string>()
+  const activeSession = new WorkspaceKeyedMap<string>()
   /**
    * The due review units each workspace's last close/event evaluation reported:
    * a unit with no live or waiting run. The feed serves them only until a
    * settlement or a run covers the unit, and a close replaces its task lanes
    * before re-evaluating them.
    */
-  const dueReviewsByWorkspace = new Map<string, readonly ReviewDueEntry[]>()
+  const dueReviewsByWorkspace = new WorkspaceKeyedMap<readonly ReviewDueEntry[]>()
   /**
    * One automatic review start per unit per watcher batch: two distinct paths of
    * one debounced scan select the unit once, while a later batch may start it
@@ -2563,7 +2618,7 @@ export function apply(
     }
   }
   /** Approved definitions per workspace, loaded once on first observation. */
-  const definitionsByWorkspace = new Map<string, readonly Definition[]>()
+  const definitionsByWorkspace = new WorkspaceKeyedMap<readonly Definition[]>()
   let storedAuth: HostAuth | undefined
   let authPromise: Promise<HostAuth | undefined> | undefined
   /** Load the host key once; a failure is reported and leaves runs unsigned. */
@@ -2614,11 +2669,11 @@ export function apply(
     return { installed, enabled }
   }
   /** Load the installed registry set plus the approved local overrides. */
-  const definitionLoads = new Map<string, { revision: number; promise: Promise<void> }>()
+  const definitionLoads = new WorkspaceKeyedMap<{ revision: number; promise: Promise<void> }>()
   /** The registry revision each cached workspace load was built from. */
-  const definitionLoadRevisions = new Map<string, number>()
+  const definitionLoadRevisions = new WorkspaceKeyedMap<number>()
   /** The load sequence per workspace; a superseded load may not publish. */
-  const definitionLoadIds = new Map<string, number>()
+  const definitionLoadIds = new WorkspaceKeyedMap<number>()
   const loadDefinitions = (workspace: string): Promise<void> => {
     const revision = definitionsRegistry.revision
     const existing = definitionLoads.get(workspace)
@@ -2716,14 +2771,14 @@ export function apply(
     return [...(definitionsByWorkspace.get(workspace) ?? [])]
   }
   /** Start one run for an active trigger; persistence happens before success. */
-  const startDefinitionRun = (
+  const startDefinitionRun = async (
     workspace: string,
     definition: Definition,
     event: DefinitionEvent,
     blocked = false,
     extraContext: Readonly<Record<string, unknown>> = {},
     cancelled?: () => boolean,
-  ): StartRunOutcome => {
+  ): Promise<StartRunOutcome> => {
     const auth = storedAuth
     if (auth === undefined) {
       void ensureAuth()
@@ -2759,10 +2814,10 @@ export function apply(
       const session = event.session ?? ''
       const entryGeneration = sessionGeneration(session)
       const reviewStep = definition.steps.find((step) => step.executor === 'review')
-      const runContext = {
+      const runContext = await withResolutionConflict(workspace, definition, {
         ...(event.name === undefined ? {} : { name: event.name }),
         ...extraContext,
-      }
+      })
       const capturedReviewKey =
         reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, runContext)
       const run = createRun({
@@ -2811,7 +2866,7 @@ export function apply(
     }
   }
   /** The prompt's active runs per workspace, refreshed after every transition. */
-  const promptRunsByWorkspace = new Map<string, WorkflowRun[]>()
+  const promptRunsByWorkspace = new WorkspaceKeyedMap<WorkflowRun[]>()
   const sessionWorkspaces = new Map<string, string>()
   let promptWorkspace: string | undefined
   const refreshPromptRuns = async (workspace: string): Promise<void> => {
@@ -3095,6 +3150,17 @@ export function apply(
         const stored = run.steps.find((entry) => entry.id === reviewStep.id)
         const verdict = record.verdict
         const digest = typeof record.digest === 'string' ? record.digest : undefined
+        if (
+          verdict === 'PASS' &&
+          reviewStep.review?.phase === 'integration' &&
+          reviewStep.review?.scope !== 'task'
+        ) {
+          await reconcileConflictObligation({
+            workspace,
+            change,
+            runGit: defaultGit,
+          }).catch(() => undefined)
+        }
         // A record published by an older build omits `runId`; it proves the
         // unit's round only through the step contract (an accepted PASS). A
         // record naming a different run never settles this one. A gated flow's
@@ -3205,11 +3271,32 @@ export function apply(
             runGit: defaultGit,
             records: new Map([[recordPath, record]]),
           })
-          if (check.ok && check.evidence.path === recordPath && check.evidence.digest === digest) {
+          let accepted =
+            check.ok && check.evidence.path === recordPath && check.evidence.digest === digest
+          const acceptedEvidence =
+            check.ok && check.evidence.path === recordPath && check.evidence.digest === digest
+              ? check.evidence
+              : evidence
+          let cleanDetail: string | undefined
+          if (
+            !accepted &&
+            reviewStep.review?.phase === 'integration' &&
+            reviewStep.review?.scope !== 'task'
+          ) {
+            const clean = await verifyCleanIntegrationCoverage({
+              workspace,
+              change,
+              record,
+              runGit: defaultGit,
+            })
+            accepted = clean.ok
+            cleanDetail = clean.detail
+          }
+          if (accepted) {
             const reviewedRun = setRunStatus(
               settleStep(run, reviewStep.id, 'done', {
                 at: journal.time(),
-                evidence: check.evidence,
+                evidence: acceptedEvidence,
               }),
               'running',
               journal.time(),
@@ -3251,7 +3338,9 @@ export function apply(
                 )
           }
           const reason = `the stored PASS at ${recordPath} does not satisfy the step: ${
-            check.ok ? 'the verified evidence is not this record' : check.failure.detail
+            check.ok
+              ? 'the verified evidence is not this record'
+              : (cleanDetail ?? check.failure.detail)
           }`
           if (!namesRun) return undefined
           return setRunStatus(
@@ -3975,6 +4064,9 @@ export function apply(
       readonly store?: string
       /** The verified linked-worktree root a write lane held. */
       readonly root?: string
+      /** The change and lane this writer delivers when it exits. */
+      readonly change?: string
+      readonly lane?: string
     }
   >()
   const laneAssignmentsFor = (session: string, change: string): Map<string, LaneAssignment> => {
@@ -4049,6 +4141,8 @@ export function apply(
       readonly requestedBy: string
       readonly store?: string
       readonly root: string
+      readonly change?: string
+      readonly lane?: string
     }
   >()
 
@@ -4071,6 +4165,8 @@ export function apply(
       session,
       ...(pending.store === undefined ? {} : { store: pending.store }),
       ...(pending.root === undefined ? {} : { root: pending.root }),
+      ...(pending.change === '' ? {} : { change: pending.change }),
+      lane: pending.planTag ?? pending.laneKey,
     })
     laneAssignmentsFor(session, pending.change).set(pending.planTag ?? pending.laneKey, {
       laneKey: pending.laneKey,
@@ -5024,7 +5120,7 @@ export function apply(
                   context: Readonly<Record<string, unknown>>,
                   cancelled?: () => boolean,
                 ): Promise<WorkflowRun> => {
-                  const outcome = startDefinitionRun(
+                  const outcome = await startDefinitionRun(
                     workspace,
                     definition,
                     matched,
@@ -7092,9 +7188,19 @@ export function apply(
                 session: resumed.session,
                 ...(resumed.store === undefined ? {} : { store: resumed.store }),
                 root: resumed.root,
+                ...(resumed.change === undefined ? {} : { change: resumed.change }),
+                ...(resumed.lane === undefined ? {} : { lane: resumed.lane }),
               })
               const resumedWorkspace = workspaceFor(services, agent.session)
               if (resumedWorkspace !== undefined) {
+                if (resumed.change !== undefined && resumed.lane !== undefined) {
+                  void recordLaneDispatch(
+                    resumedWorkspace,
+                    resumed.change,
+                    resumed.lane,
+                    handle,
+                  ).catch(() => undefined)
+                }
                 void (async () => {
                   await forgetRetiredRoot(
                     await laneRootStoreRoot(resumedWorkspace),
@@ -7201,42 +7307,91 @@ export function apply(
             // root another live writer now holds.
             const reserved = laneRootChildren.get(laneChildKey(session, handle))
             if (reserved !== undefined) laneRootChildren.delete(laneChildKey(session, handle))
-            if (workspace !== undefined) {
-              for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
-                for (const assignment of lanes.values()) {
-                  if (assignment.handle !== handle || assignment.mode !== 'write') continue
-                  const root = assignment.root ?? reserved?.root
-                  if (root === undefined) continue
-                  const lane = assignment.planTag ?? assignment.laneKey
-                  void (async () => {
-                    try {
-                      const head = (await defaultGit(['rev-parse', 'HEAD'], root))
-                        .toString('utf8')
-                        .trim()
-                      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                        await recordLaneDelivery(workspace, change, lane, head, assignment.handle)
-                      }
-                    } catch {
-                      // A lane whose head cannot be read stays unresolved in the handoff.
-                    }
-                  })()
-                }
+            const exitingLanes: Array<{
+              readonly change: string
+              readonly lane: string
+              readonly root?: string
+              readonly assignment: string
+            }> = []
+            for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
+              for (const assignment of lanes.values()) {
+                if (assignment.handle !== handle || assignment.mode !== 'write') continue
+                exitingLanes.push({
+                  change,
+                  lane: assignment.planTag ?? assignment.laneKey,
+                  ...(assignment.root === undefined ? {} : { root: assignment.root }),
+                  assignment: assignment.handle,
+                })
               }
             }
             if (workspace !== undefined) {
               // A host reload empties the in-memory map: recover the root and the
-              // reservation from the durable store so exit still releases it.
+              // reservation from the durable store so exit still delivers and releases it.
               void (async () => {
+                const ownerSession = String(agent.session.id)
+                const durable = await laneRootReservationOfChild(
+                  workspace,
+                  handle,
+                  ownerSession,
+                ).catch(() => undefined)
+                const deliver = async (
+                  change: string,
+                  lane: string,
+                  root: string | undefined,
+                  assignment: string,
+                ): Promise<void> => {
+                  if (root === undefined) return
+                  try {
+                    const head = (await defaultGit(['rev-parse', 'HEAD'], root))
+                      .toString('utf8')
+                      .trim()
+                    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                      await recordLaneDelivery(workspace, change, lane, head, assignment)
+                    }
+                  } catch {
+                    // A lane whose head cannot be read stays unresolved in the handoff.
+                  }
+                }
+                if (exitingLanes.length > 0) {
+                  await Promise.all(
+                    exitingLanes.map((entry) =>
+                      deliver(
+                        entry.change,
+                        entry.lane,
+                        entry.root ?? reserved?.root ?? durable?.root,
+                        entry.assignment,
+                      ),
+                    ),
+                  )
+                } else {
+                  const fallbackChange = reserved?.change ?? durable?.change
+                  const fallbackLane = reserved?.lane ?? durable?.lane
+                  if (fallbackChange !== undefined && fallbackLane !== undefined) {
+                    await deliver(
+                      fallbackChange,
+                      fallbackLane,
+                      reserved?.root ?? durable?.root,
+                      handle,
+                    )
+                  }
+                }
                 const durableRoot =
                   reserved?.root ??
-                  (await laneRootOfChild(workspace, handle, String(agent.session.id)))
+                  durable?.root ??
+                  (await laneRootOfChild(workspace, handle, ownerSession))
                 let saved = durableRoot === undefined
                 if (durableRoot !== undefined) {
+                  const linkChange = exitingLanes[0]?.change ?? reserved?.change ?? durable?.change
+                  const linkLane = exitingLanes[0]?.lane ?? reserved?.lane ?? durable?.lane
                   saved = await rememberRetiredRoot(
                     await laneRootStoreRoot(workspace),
                     handle,
                     durableRoot,
-                    String(agent.session.id),
+                    ownerSession,
+                    {
+                      ...(linkChange === undefined ? {} : { change: linkChange }),
+                      ...(linkLane === undefined ? {} : { lane: linkLane }),
+                    },
                   )
                 }
                 // Release once, by the exiting run's call id. A child-scoped
@@ -7677,7 +7832,7 @@ export function apply(
         const ref = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length)
         if (path !== undefined && ref !== undefined) {
           entries.push({
-            path: path.trim(),
+            path: resolve(path.trim()),
             branch: ref.replace(/^refs\/heads\//u, '').trim(),
           })
         }
@@ -7749,7 +7904,7 @@ export function apply(
     }
     const candidateChanges = new Set<string>(changes)
     for (const entry of await worktreeEntries(workspace)) {
-      if (entry.path === workspace) continue
+      if (sameWorkspace(entry.path, workspace)) continue
       const named = branchChangeName(entry.branch)
       if (named === undefined || named === 'main' || named === 'master') continue
       if ((await managedChangeNames(entry.path)).includes(named)) candidateChanges.add(named)
@@ -8455,7 +8610,7 @@ export function apply(
     bumpRunGeneration(runId)
     return resumed
   }
-  const settledReviewsByWorkspace = new Map<string, readonly ReviewSettledEntry[]>()
+  const settledReviewsByWorkspace = new WorkspaceKeyedMap<readonly ReviewSettledEntry[]>()
   /**
    * The durable record scan is cached briefly; a 4s poll must not re-read the
    * tail each time, and a discarded run is hidden from the cache and from a scan
@@ -9211,7 +9366,7 @@ export function apply(
     const runs = new Map<string, WorkflowRun>()
     for (const run of promptRunsByWorkspace.get(workspace) ?? []) runs.set(run.id, run)
     for (const [id, run] of reviewStarting) {
-      if (run.workspaceKey === workspace) runs.set(id, run)
+      if (sameWorkspace(run.workspaceKey, workspace)) runs.set(id, run)
     }
     const definitions = definitionsByWorkspace.get(workspace) ?? []
     const candidates: ReviewLiveCandidate[] = []
@@ -10449,6 +10604,31 @@ export function apply(
           // A queued entry re-checks the live source set when a slot frees; one
           // re-preparation replaces the identity atomically before the start.
           const reprepare = async (alreadyReprepared: boolean): Promise<ReviewReprepareOutcome> => {
+            const assertIntegrationCurrent = async (
+              prepared: ReviewRunInput['prepared'],
+            ): Promise<void> => {
+              if (spec.phase !== 'integration') return
+              const readiness = await integrationReadinessOf(workspace, change)
+              if (!readiness.ready) {
+                throw new InputMutationError(
+                  `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+                )
+              }
+              const currentConflict = await currentConflictAt(workspace, change).catch(
+                () => undefined,
+              )
+              const expectedConflict =
+                prepared.resolutionRevision?.conflictAt ?? reviewConflictOfRun(reviewRun)
+              if (
+                expectedConflict?.baseHead !== currentConflict?.baseHead ||
+                expectedConflict?.branchHead !== currentConflict?.branchHead
+              ) {
+                throw new InputMutationError(
+                  `integration review for "${change}" covers another conflict resolution; start a fresh integration review`,
+                )
+              }
+            }
+            await assertIntegrationCurrent(current.prepared)
             const next = await reviewedInputs(workspace, changeDir, defaultGit)
             const nextHash = signatureHash(next)
             if (nextHash === capturedHash) return { kind: 'unchanged' }
@@ -10484,6 +10664,7 @@ export function apply(
             captured = next
             capturedHash = nextHash
             current = await prepareInputs(next)
+            await assertIntegrationCurrent(current.prepared)
             // A replacement attempt publishes its own mode and cause; a safe
             // snapshot clears the replaced attempt's live-fallback diagnostic.
             const replacedMode = selectedModeOf(current.prepared)
@@ -10780,17 +10961,7 @@ export function apply(
     reserveStart(workspace)
     try {
       const reviewStep = definition.steps.find((step) => step.executor === 'review')
-      let startContext = context
-      if (
-        reviewStep?.review?.phase === 'integration' &&
-        typeof context.name === 'string' &&
-        CHANGE_NAME.test(context.name)
-      ) {
-        const conflictAt = await currentConflictAt(workspace, context.name).catch(() => undefined)
-        if (conflictAt !== undefined) {
-          startContext = { ...context, resolutionConflict: { ...conflictAt } }
-        }
-      }
+      const startContext = await withResolutionConflict(workspace, definition, context)
       const capturedReviewKey =
         reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, startContext)
       const run = createRun({
@@ -11336,6 +11507,46 @@ export function apply(
         verdict === 'FINDINGS' ||
         (verdict === 'ERROR' && record.failureClass === 'invalid-output')
       if (!settled) return false
+      if (reviewStep.review.phase === 'integration') {
+        const merge = await readMergeState(input.workspace, name).catch(() => undefined)
+        if (merge === undefined || !merge.ok) return false
+        if (merge.state?.state === 'review-required') {
+          const conflict = merge.state.conflictAt
+          const resolution = isRecord(record.resolutionRevision)
+            ? record.resolutionRevision
+            : undefined
+          const identity =
+            resolution !== undefined && isRecord(resolution.conflictAt)
+              ? resolution.conflictAt
+              : undefined
+          if (
+            conflict === undefined ||
+            identity === undefined ||
+            identity.baseHead !== conflict.baseHead ||
+            identity.branchHead !== conflict.branchHead ||
+            typeof resolution?.head !== 'string' ||
+            record.reviewedHead !== resolution.head
+          ) {
+            return false
+          }
+        }
+        if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
+          const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(
+            () => undefined,
+          )
+          if (head !== undefined && head !== record.reviewedHead) {
+            const clean = await verifyCleanIntegrationCoverage({
+              workspace: input.workspace,
+              change: name,
+              record,
+              branchHead: head,
+              runGit: defaultGit,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            }).catch(() => ({ ok: false as const }))
+            return clean.ok
+          }
+        }
+      }
       // The record must cover exactly this unit: stale section coverage is a
       // different unit and stays due.
       if (reviewStep.review.scope === 'task') {
@@ -12103,13 +12314,30 @@ export function apply(
     const tasks = numberedTasks(markdown)
     if (tasks.length === 0 || tasks.some((task) => !task.checked)) return undefined
     const { verdict: _verdict, verdicts: _verdicts, ...rest } = step.evidence
-    const check = await verifyEvidence(
-      { ...rest, verdict: 'PASS' },
-      { workspace, values: { name: change }, runGit: defaultGit },
-    )
-    if (!check.ok) {
-      const state = check.failure.reason === 'missing-file' ? 'missing' : 'stale or invalid'
-      return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${check.failure.detail.slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`
+    let coverageOk = false
+    let coverageDetail: string | undefined
+    let coverageFailureReason: string | undefined
+    if (rest.rule === 'integration-review') {
+      const coverage = await verifyIntegrationCoverage({
+        workspace,
+        change,
+        runGit: defaultGit,
+      })
+      coverageOk = coverage.ok
+      coverageDetail = coverage.detail
+      coverageFailureReason = coverage.detail?.includes('is missing') ? 'missing-file' : undefined
+    } else {
+      const check = await verifyEvidence(
+        { ...rest, verdict: 'PASS' },
+        { workspace, values: { name: change }, runGit: defaultGit },
+      )
+      coverageOk = check.ok
+      coverageDetail = check.ok ? undefined : check.failure.detail
+      coverageFailureReason = check.ok ? undefined : check.failure.reason
+    }
+    if (!coverageOk) {
+      const state = coverageFailureReason === 'missing-file' ? 'missing' : 'stale or invalid'
+      return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${(coverageDetail ?? 'the evidence is not current').slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`
     }
     const merge = await readMergeState(workspace, change)
     if (!merge.ok) {
@@ -13168,6 +13396,8 @@ export function apply(
           }
           let root: string | undefined
           let unreadable = false
+          let resumedChange: string | undefined
+          let resumedLane: string | undefined
           // The durable record is the authority: this session's own record first, then
           // the sender's active reservation, and only then another session's record
           // for the same handle (ambiguous or unreadable records refuse the resume).
@@ -13177,6 +13407,8 @@ export function apply(
             const own = await retiredRootOf(storeRoot, target, guardSession)
             if (own.status === 'root') {
               root = own.root
+              resumedChange = own.change
+              resumedLane = own.lane
             } else if (own.status === 'unreadable') {
               unreadable = true
             } else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
@@ -13186,6 +13418,8 @@ export function apply(
               if (lookup.status === 'record') {
                 root = lookup.root
                 guardSession = lookup.session
+                resumedChange = lookup.change
+                resumedLane = lookup.lane
               } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
                 unreadable = true
               }
@@ -13229,7 +13463,14 @@ export function apply(
               try {
                 const reserved = await reserveLaneRootWhenFree(
                   resumeWorkspace,
-                  { root, callId, laneKey: name as string, session: sessionId },
+                  {
+                    root,
+                    callId,
+                    laneKey: resumedLane ?? (name as string),
+                    session: sessionId,
+                    ...(resumedChange === undefined ? {} : { change: resumedChange }),
+                    ...(resumedLane === undefined ? {} : { lane: resumedLane }),
+                  },
                   { store: root },
                 )
                 if (!reserved.ok) {
@@ -13244,7 +13485,17 @@ export function apply(
                   requestedBy: senderSession,
                   root,
                   ...(reserved.store === undefined ? {} : { store: reserved.store }),
+                  ...(resumedChange === undefined ? {} : { change: resumedChange }),
+                  ...(resumedLane === undefined ? {} : { lane: resumedLane }),
                 })
+                if (resumedChange !== undefined && resumedLane !== undefined) {
+                  await recordLaneDispatch(
+                    resumeWorkspace,
+                    resumedChange,
+                    resumedLane,
+                    callId,
+                  ).catch(() => undefined)
+                }
               } catch {
                 return {
                   kind: 'deny' as const,
@@ -13326,6 +13577,8 @@ export function apply(
               callId,
               laneKey: target.laneKey,
               session,
+              ...(target.change === '' ? {} : { change: target.change }),
+              lane: target.planTag ?? target.laneKey,
             },
             { store: checked.root },
           )
@@ -14694,7 +14947,7 @@ export function apply(
                   context: Readonly<Record<string, unknown>>,
                   cancelled?: () => boolean,
                 ): Promise<WorkflowRun> => {
-                  const outcome = startDefinitionRun(
+                  const outcome = await startDefinitionRun(
                     workspace,
                     definition,
                     event,
@@ -16090,10 +16343,10 @@ export function apply(
         const change = typeof run.context.name === 'string' ? run.context.name : undefined
         if (change === undefined || !CHANGE_NAME.test(change)) return undefined
         const merge = await readMergeState(workspace, change).catch(() => undefined)
-        if (merge?.ok === true && merge.state?.state === 'review-required') {
-          return 'review-required'
-        }
-        return 'ready'
+        const conversion = mergeStateStatusOf(merge)
+        return conversion.detail === undefined
+          ? conversion.state
+          : `${conversion.state} (${conversion.detail}; ${conversion.remedy ?? 'repair the workspace merge state and retry'})`
       },
       dueReviewStarts: async () => {
         const sessionId = String(agent.session.id)
@@ -16979,7 +17232,7 @@ export function apply(
                       if (statusService === undefined) break
                       const status = await statusService.integrationStatus(workspace, name)
                       integrationLines.push(
-                        `- ${name}: ${status.state}${status.readiness.ready ? '' : ` (${status.readiness.state}: ${status.readiness.detail})`}`,
+                        `- ${name}: ${status.state}${status.readiness.ready ? '' : ` (${status.readiness.state}: ${status.readiness.detail}; ${status.readiness.remedy})`}`,
                       )
                     }
                   }

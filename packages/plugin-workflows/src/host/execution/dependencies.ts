@@ -4,7 +4,7 @@
  * contract can release interface consumers before producer behavior is done.
  */
 
-import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import type {
   ChangeDependency,
   ChangeDependencyKind,
@@ -839,72 +839,100 @@ export function reconcileDependentInputs(input: {
   }
 }
 
-function coveredBatchDigest(
-  baseHead: string,
-  candidates: readonly {
-    readonly change: string
-    readonly head: string
-    readonly verificationInputs?: Readonly<Record<string, string>>
-  }[],
-): string {
-  const hash = createHash('sha256')
-  hash.update(baseHead)
-  for (const candidate of [...candidates].sort((left, right) =>
-    left.change.localeCompare(right.change),
-  )) {
-    hash.update('\0change\0')
-    hash.update(candidate.change)
-    hash.update('\0head\0')
-    hash.update(candidate.head)
-    const inputs = candidate.verificationInputs ?? {}
-    for (const key of Object.keys(inputs).sort()) {
-      hash.update('\0input\0')
-      hash.update(key)
-      hash.update('\0')
-      hash.update(inputs[key] ?? '')
-    }
+function gitText(cwd: string, args: readonly string[]): string | undefined {
+  try {
+    return execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5_000,
+    }).trim()
+  } catch {
+    return undefined
   }
-  return hash.digest('hex')
-}
-
-function normalizedPath(value: string): string {
-  const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '')
-  return process.platform === 'win32' ? unified.toLowerCase() : unified
 }
 
 /**
- * The accepted main-spec revision of one parent change, derived only from
- * verified evidence: either it has been merged into the target or its archived
- * revision is bound to a valid passed integration batch.
+ * The accepted main-spec revision of one parent change, derived from the
+ * actual Git archive transition and synchronized main specs, never from a
+ * declared delivery milestone or prepared batch result.
  */
 export function acceptedMainSpecRevision(
   state: ExecutionRegistryState,
   lead: ChangeLeadAssignment,
 ): string | undefined {
+  void state
   const archivedRevision = lead.delivery.archivedRevision
   if (archivedRevision === undefined) return undefined
-  if (lead.delivery.mergedRevision !== undefined) return archivedRevision
-  for (const batch of Object.values(state.integrationBatches ?? {})) {
-    if (batch.status !== 'passed' || batch.verification === undefined) continue
-    const verification = batch.verification
-    if (
-      verification.exitCode !== 0 ||
-      verification.verifiedRevision !== batch.frozenRevision ||
-      verification.verifiedBaseHead !== batch.targetBaseHead ||
-      verification.coveredInputDigest !== coveredBatchDigest(batch.targetBaseHead, batch.candidates)
-    ) {
+  const workspace = lead.canonicalWorkspace
+  if (workspace === '') return undefined
+  const revision = gitText(workspace, [
+    'rev-parse',
+    '--verify',
+    '--quiet',
+    `${archivedRevision}^{commit}`,
+  ])
+  if (revision === undefined || revision === '') return undefined
+  const lineage = gitText(workspace, ['rev-list', '--parents', '-n', '1', revision])
+  if (lineage === undefined) return undefined
+  const parts = lineage.split(/\s+/u)
+  if (parts.length !== 2) return undefined
+  const reviewed = parts[1]
+  if (reviewed === undefined || reviewed === '') return undefined
+  const diff = gitText(workspace, ['diff', '--name-only', reviewed, revision])
+  if (diff === undefined) return undefined
+  const active = `openspec/changes/${lead.change}/`
+  const archivedPattern = new RegExp(
+    `^(openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${lead.change})/`,
+    'u',
+  )
+  let archiveRoot: string | undefined
+  let hasSpec = false
+  for (const path of diff.split(/\r?\n/u).filter((line) => line !== '')) {
+    if (path.startsWith(active)) continue
+    const archived = path.match(archivedPattern)
+    if (archived !== null) {
+      archiveRoot = archived[1]
       continue
     }
-    const candidate = batch.candidates.find(
-      (entry) =>
-        entry.change === lead.change &&
-        entry.head === archivedRevision &&
-        entry.branch === lead.branch &&
-        normalizedPath(entry.workspace) === normalizedPath(lead.canonicalWorkspace),
-    )
-    if (candidate !== undefined) return archivedRevision
+    if (path.startsWith('openspec/specs/')) {
+      hasSpec = true
+      continue
+    }
+    return undefined
   }
-  return undefined
+  if (archiveRoot === undefined) return undefined
+  const remainingActive = gitText(workspace, [
+    'ls-tree',
+    '-r',
+    '--name-only',
+    revision,
+    '--',
+    active,
+  ])
+  if (remainingActive === undefined || remainingActive !== '') return undefined
+  const archivedDir = gitText(workspace, [
+    'ls-tree',
+    '-r',
+    '--name-only',
+    revision,
+    '--',
+    archiveRoot,
+  ])
+  if (archivedDir === undefined || archivedDir === '') return undefined
+  if (!hasSpec) {
+    const deltaSpecs = gitText(workspace, [
+      'ls-tree',
+      '-r',
+      '--name-only',
+      revision,
+      '--',
+      `${archiveRoot}/specs`,
+    ])
+    if (deltaSpecs === undefined || deltaSpecs !== '') return undefined
+  }
+  return revision
 }
 
 /**

@@ -1369,6 +1369,28 @@ describe('reviewed revision evidence', () => {
     ).toBe(true)
   })
 
+  it('refuses explicit recovery of an unbound PASS but reuses a confirmed PASS', async () => {
+    const { root, reviewed } = await fixture()
+    const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const record = JSON.parse(await readFile(join(root, ...path.split('/')), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    delete record.reviewedHead
+    await writeArtifact(root, path, `${JSON.stringify(record)}\n`)
+    const explicit = {
+      workspace: root,
+      values: { ...values, explicitReview: true },
+      runGit: defaultGit,
+    }
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: false })
+    expect(
+      await verifyEvidence(integrationEvidence, { workspace: root, values, runGit: defaultGit }),
+    ).toMatchObject({ ok: true })
+    await writeArtifact(root, path, `${JSON.stringify({ ...record, reviewedHead: reviewed })}\n`)
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: true })
+  })
+
   it('rejects a post-PASS implementation edit committed on the branch', async () => {
     const { root } = await fixture()
     await writeArtifact(root, 'src/app.ts', 'two\n')

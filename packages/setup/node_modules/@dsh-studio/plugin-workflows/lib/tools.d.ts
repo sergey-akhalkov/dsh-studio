@@ -115,7 +115,7 @@ export interface WorkflowsToolHost {
     dueReviewStarts?(): Promise<readonly DueReviewStart[]>;
     /** The host-owned starter; it persists the run before returning. */
     /** The durable integration merge state for an integration-review run. */
-    integrationState?(run: WorkflowRun): Promise<'ready' | 'review-required' | undefined>;
+    integrationState?(run: WorkflowRun): Promise<string | undefined>;
     /** The host-owned starter; it persists the run before returning. */
     startRun(definition: Definition, at: number, selection?: {
         readonly change?: string;

@@ -14,6 +14,7 @@ import {
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
+import { runManagedBaseUpdate } from '../src/host/merge-authorization.ts'
 import { sectionReviewDigest } from '../src/host/review.ts'
 import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
@@ -1345,6 +1346,48 @@ describe('integration review summary', () => {
       integration: shippedIntegrationEvidence(),
     })
     expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+
+  it('keeps a PASS current across a clean base update and drops it after a self edit', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    const reviewed = git('rev-parse', 'HEAD')
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('f'.repeat(64), { scopeDigest, reviewedHead: reviewed }),
+    )
+    git('checkout', '-b', 'work')
+    git('branch', 'base')
+    git('checkout', 'base')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 2\n')
+    git('add', '-A')
+    git('commit', '-m', 'base advances an owned path')
+    git('checkout', 'work')
+    expect(
+      await runManagedBaseUpdate({
+        workspace,
+        change: CHANGE,
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, transition: 'updated' })
+    const clean = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(clean?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 3\n')
+    git('add', '-A')
+    git('commit', '-m', 'self implementation edit')
+    const edited = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(edited?.integration).toMatchObject({ verdict: 'PASS', current: false })
   })
 
   it('reports current findings and a current engine error', async () => {

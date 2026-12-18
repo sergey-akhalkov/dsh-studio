@@ -32,6 +32,8 @@ export async function retiredRootOfChild(workspace, child) {
     }
     let owner;
     let root;
+    let change;
+    let lane;
     for (const name of names) {
         if (!name.endsWith('.json'))
             continue;
@@ -56,12 +58,26 @@ export async function retiredRootOfChild(workspace, child) {
         if (owner !== undefined && (owner !== record.session || root !== record.root)) {
             return { status: 'ambiguous' };
         }
+        const recordedChange = typeof record.change === 'string' ? record.change : undefined;
+        const recordedLane = typeof record.lane === 'string' ? record.lane : undefined;
+        if ((change !== undefined && change !== recordedChange) ||
+            (lane !== undefined && lane !== recordedLane)) {
+            return { status: 'ambiguous' };
+        }
         owner = record.session;
         root = record.root;
+        change = recordedChange;
+        lane = recordedLane;
     }
     return owner === undefined || root === undefined
         ? { status: 'missing' }
-        : { status: 'record', session: owner, root };
+        : {
+            status: 'record',
+            session: owner,
+            root,
+            ...(change === undefined ? {} : { change }),
+            ...(lane === undefined ? {} : { lane }),
+        };
 }
 /** The root a settled child held, from the durable store. */
 export async function retiredRootOf(workspace, child, session) {
@@ -88,23 +104,34 @@ export async function retiredRootOf(workspace, child, session) {
         const parsed = JSON.parse(text);
         if (typeof parsed !== 'object' || parsed === null)
             return { status: 'unreadable' };
-        const { root, child: stored, session: owner, } = parsed;
+        const { root, child: stored, session: owner, change, lane, } = parsed;
         if (stored !== child || owner !== session || typeof root !== 'string' || root === '') {
             return { status: 'unreadable' };
         }
-        return { status: 'root', root };
+        return {
+            status: 'root',
+            root,
+            ...(typeof change === 'string' ? { change } : {}),
+            ...(typeof lane === 'string' ? { lane } : {}),
+        };
     }
     catch {
         return { status: 'unreadable' };
     }
 }
 /** Record that a child settled in a checkout; false means the record is missing. */
-export async function rememberRetiredRoot(workspace, child, root, session) {
+export async function rememberRetiredRoot(workspace, child, root, session, link = {}) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
             const path = entryPath(workspace, child, session);
             await mkdir(join(workspace, DIR), { recursive: true });
-            await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8');
+            await writeFile(path, `${JSON.stringify({
+                child,
+                root,
+                session,
+                ...(link.change === undefined ? {} : { change: link.change }),
+                ...(link.lane === undefined ? {} : { lane: link.lane }),
+            })}\n`, 'utf8');
             return true;
         }
         catch {

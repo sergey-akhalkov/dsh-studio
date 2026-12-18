@@ -20,11 +20,11 @@ import {
   scopedCurrentWorktreeDigest,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
-import { defaultGit, type GitRunner } from './git.js'
+import { defaultGit, type GitRunner, resolveCommit } from './git.js'
 import type { IntegrationReadiness } from './integration-readiness.js'
 import { SESSION_ID } from './involvement.js'
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
-import { readMergeState } from './merge-authorization.js'
+import { readMergeState, verifyCleanIntegrationCoverage } from './merge-authorization.js'
 import {
   checkedTaskLines,
   portableTaskReview,
@@ -728,9 +728,29 @@ async function readIntegrationState(
       raw.verdict === 'PASS'
     if (!matches) current = false
   }
+  let cleanTransition = false
+  if (raw.verdict === 'PASS' && typeof raw.reviewedHead === 'string') {
+    const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
+    if (head !== undefined && head !== raw.reviewedHead) {
+      const clean = await verifyCleanIntegrationCoverage({
+        workspace,
+        change,
+        record: raw,
+        branchHead: head,
+        runGit,
+      }).catch(() => ({ ok: false as const }))
+      current = clean.ok
+      cleanTransition = clean.ok
+    }
+  }
   // A record that names its reviewed revision must be backed by the branch's
   // committed inputs, as the archive gate verifies, not only by a matching worktree.
-  if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+  if (
+    current &&
+    !cleanTransition &&
+    evidence.digest === 'current-worktree' &&
+    raw.reviewedHead !== undefined
+  ) {
     const reviewed = await reviewedRevisionError({
       workspace,
       change,

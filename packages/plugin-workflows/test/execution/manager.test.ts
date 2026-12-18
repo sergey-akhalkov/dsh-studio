@@ -2266,6 +2266,15 @@ describe('Change Lead ownership lifecycle', () => {
         now: 22_100,
       }),
     ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'ready_for_merge',
+        now: 70_250,
+      }),
+    ).toMatchObject({ ok: false, code: 'READY_FOR_MERGE_UNVERIFIED' })
 
     const file = join((await executionCoordinationPaths(repo)).directory, 'workflows-state.json')
     const envelope = JSON.parse(await readFile(file, 'utf8')) as {
@@ -2290,6 +2299,7 @@ describe('Change Lead ownership lifecycle', () => {
       change: string,
       lead: NonNullable<typeof betaLead>,
       obligations: readonly string[],
+      verificationInputs: Readonly<Record<string, string>>,
     ) => {
       const candidate = {
         change,
@@ -2297,8 +2307,9 @@ describe('Change Lead ownership lifecycle', () => {
         branch: lead.branch,
         head: lead.delivery.implementationRevision ?? 'impl-gamma',
         obligations,
+        verificationInputs,
       }
-      const targetBaseHead = 'base-rev'
+      const targetBaseHead = base
       const frozenRevision = `frozen-${batchId}`
       return {
         batchId,
@@ -2323,14 +2334,20 @@ describe('Change Lead ownership lifecycle', () => {
         },
       }
     }
-    const batch3 = passedBatch('batch-3', 'beta', betaLead, [
-      'reconcile:alpha@impl-v2',
-      'reverify:alpha@impl-v2',
-    ])
-    const batch4 = passedBatch('batch-4', 'beta', betaLead, [
-      'reconcile:alpha@impl-v3',
-      'reverify:alpha@impl-v3',
-    ])
+    const batch3 = passedBatch(
+      'batch-3',
+      'beta',
+      betaLead,
+      ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
+      { alpha: 'impl-v2' },
+    )
+    const batch4 = passedBatch(
+      'batch-4',
+      'beta',
+      betaLead,
+      ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
+      { alpha: 'impl-v3' },
+    )
     const withDependency: ExecutionRegistryState = {
       ...envelope.state,
       integrationBatches: { 'batch-3': batch3, 'batch-4': batch4 },
@@ -2420,8 +2437,8 @@ describe('Change Lead ownership lifecycle', () => {
       delivery: {
         milestone: 'prepared_for_verification',
         verificationBatchId: 'batch-3',
-        verificationRevision: 'impl-v2',
-        verificationInputDigest: 'digest-3',
+        verificationRevision: batch3.verification.verifiedRevision,
+        verificationInputDigest: batch3.verification.coveredInputDigest,
         outstanding: [],
       },
     })
@@ -2526,12 +2543,18 @@ describe('Change Lead ownership lifecycle', () => {
         'reverify:beta@impl-beta-v2',
       ]),
     )
-    const multiBatch = passedBatch('batch-multi', 'gamma', gammaLead, [
-      'reconcile:alpha@impl-v4',
-      'reverify:alpha@impl-v4',
-      'reconcile:beta@impl-beta-v2',
-      'reverify:beta@impl-beta-v2',
-    ])
+    const multiBatch = passedBatch(
+      'batch-multi',
+      'gamma',
+      gammaLead,
+      [
+        'reconcile:alpha@impl-v4',
+        'reverify:alpha@impl-v4',
+        'reconcile:beta@impl-beta-v2',
+        'reverify:beta@impl-beta-v2',
+      ],
+      { alpha: 'impl-v4', beta: 'impl-beta-v2' },
+    )
     const withMulti: ExecutionRegistryState = {
       ...(await manager.snapshotState(repo)),
       integrationBatches: {
@@ -2598,10 +2621,13 @@ describe('Change Lead ownership lifecycle', () => {
         now: 28_700,
       }),
     ).toMatchObject({ ok: true })
-    const oldCompletionBatch = passedBatch('batch-old-archive', 'gamma', gammaLead, [
-      'reconcile:alpha@archive-v1',
-      'reverify:alpha@archive-v1',
-    ])
+    const oldCompletionBatch = passedBatch(
+      'batch-old-archive',
+      'gamma',
+      gammaLead,
+      ['reconcile:alpha@archive-v1', 'reverify:alpha@archive-v1'],
+      { alpha: 'archive-v1' },
+    )
     await persist({
       ...(await manager.snapshotState(repo)),
       integrationBatches: {
@@ -2796,5 +2822,157 @@ describe('Change Lead ownership lifecycle', () => {
         (obligation) => obligation.state === 'delivered',
       ),
     ).toBe(true)
+  })
+
+  it('re-verifies a reconciled consumer through the normal queue and records the verified result', async () => {
+    const { repo, base } = await leadRepository()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 70_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'reverify-cycle',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-reverify',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'gamma'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    for (const change of ['alpha', 'gamma']) {
+      expect(
+        await manager.assignChangeLead(repo, {
+          rootSessionId: 'session-reverify',
+          rootExecutionId: intake.executionId,
+          change,
+          baseRevision: base,
+          leadSessionId: `lead-${change}`,
+        }),
+      ).toMatchObject({ ok: true })
+    }
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v1',
+        now: 70_100,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        baseRevision: base,
+        implementationRevision: base,
+        now: 70_200,
+      }),
+    ).toMatchObject({ ok: true })
+    const file = join((await executionCoordinationPaths(repo)).directory, 'workflows-state.json')
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      readonly state: ExecutionRegistryState
+    }
+    const withDependency: ExecutionRegistryState = {
+      ...envelope.state,
+      changeDependencies: {
+        'gamma->alpha': {
+          id: 'gamma->alpha',
+          change: 'gamma',
+          predecessor: 'alpha',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-v1',
+        },
+      },
+    }
+    await writeFile(
+      file,
+      `${JSON.stringify({
+        version: 1,
+        state: withDependency,
+        signature: AUTH.sign(STATE_DOMAIN, withDependency),
+      })}\n`,
+      'utf8',
+    )
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v2',
+        now: 70_300,
+      }),
+    ).toMatchObject({ ok: true })
+    const afterMove = await manager.getChangeLead(repo, 'gamma')
+    expect(afterMove?.obligations).toEqual(
+      expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    )
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'prepared_for_verification',
+        now: 70_400,
+      }),
+    ).toMatchObject({ ok: true })
+    const preparing = await manager.getChangeLead(repo, 'gamma')
+    expect(preparing).toMatchObject({
+      delivery: { milestone: 'prepared_for_verification' },
+      obligations: expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    })
+    expect(preparing?.delivery.verificationBatchId).toBeUndefined()
+    const queued = await manager.enqueueIntegrationBatches(repo, {
+      targetBaseRef: 'main',
+      changes: ['gamma'],
+    })
+    expect(queued.ok, JSON.stringify(queued)).toBe(true)
+    if (!queued.ok) return
+    const batch = queued.batches[0]
+    expect(batch).toBeDefined()
+    if (batch === undefined) return
+    expect(batch.candidates[0]).toMatchObject({
+      verificationInputs: { alpha: 'impl-v2' },
+      obligations: expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    })
+    const verified = await manager.verifyQueuedIntegrationBatch(repo, {
+      batchId: batch.batchId,
+      runGate: async () => ({ exitCode: 0, output: 'verified' }),
+    })
+    expect(verified.ok).toBe(true)
+    if (!verified.ok || verified.batch.verification === undefined) return
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: batch.batchId,
+        obligations: [],
+        outstanding: [],
+        completedOperations: ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
+        now: 70_500,
+      }),
+    ).toMatchObject({ ok: true })
+    const confirmed = await manager.getChangeLead(repo, 'gamma')
+    expect(confirmed).toMatchObject({
+      obligations: [],
+      delivery: {
+        milestone: 'prepared_for_verification',
+        verificationBatchId: batch.batchId,
+        verificationRevision: verified.batch.verification.verifiedRevision,
+        verificationInputDigest: verified.batch.verification.coveredInputDigest,
+        outstanding: [],
+      },
+    })
+    expect(
+      (await manager.snapshotState(repo)).changeDependencies?.['gamma->alpha']?.requiredRevision,
+    ).toBe('impl-v2')
   })
 })
