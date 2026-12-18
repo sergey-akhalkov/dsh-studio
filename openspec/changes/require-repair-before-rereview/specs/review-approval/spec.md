@@ -10,8 +10,10 @@ SHALL publish no `PASS`. Outside an owner-authorized exceptional unchanged round
 settlement, a failed write SHALL replace the local record with `ERROR`; during such an exceptional
 round, every partial approval SHALL be rolled back, the prior local blocking record SHALL stay
 byte-identical and authoritative while its binding matches, the diagnostic SHALL stay on the run, and
-no new `PASS` SHALL exist. The approval SHALL keep the existing field set, so the audit commands, the
-archive marker, and an archived change are unchanged. The retired `reviews:export` command SHALL NOT
+no new `PASS` SHALL exist. Before the first portable approval write of such an exceptional round, the
+durable rollback record SHALL be persisted; failure to persist it SHALL prevent every approval write
+and preserve the prior verdict. The approval SHALL keep the existing field set, so the audit commands,
+the archive marker, and an archived change format are unchanged. The retired `reviews:export` command SHALL NOT
 produce an approval: a record that exists only in the local `.dsh/delegation/**` scratch SHALL NOT be
 copied, counted, or audited as an approval.
 
@@ -39,3 +41,46 @@ copied, counted, or audited as an approval.
 
 - **WHEN** a checked task has a local `.dsh/delegation/task-review/<change>/tasks/<taskId>.json` PASS and no committed approval
 - **THEN** no approval is written, the audit reports the task as missing, and the remedy is the native task review, not the retired export command
+
+### Requirement: The approval audit is one command
+
+The repository SHALL provide `pnpm reviews:check --change <name>`, `pnpm reviews:check --all`, and
+`pnpm reviews:check --push`, plus `pnpm hooks:install` for the pre-push hook. The missing-approval output
+MUST name the change, the task number and text, the expected record path, and the exact supported
+`workflows` review call with the explicit task selector:
+`workflows(action: "start", definitionId: "<the definition for the selected approval taskRule, default task-review>", change: "<change>", task: "<taskId>")`. The
+retired `reviews:export` command is not part of the audit surface. The archive workflow guidance and the
+contributor documentation MUST point at the audit before an archive. The active-change audit
+(`--change <name>`) MUST consult durable pending exceptional-publication rollback data and exclude any
+portable approval created or replaced by that unfinished attempt until the new local verdict is
+committed or rollback completes; archived-change audits and portable record formats stay unchanged.
+
+#### Scenario: Audit an active change
+
+- **WHEN** a contributor runs the audit for an active change with an unreviewed checked task
+- **THEN** the output lists the task and the exact `workflows` review call, and exits non-zero
+
+#### Scenario: Non-default task rule
+
+- **WHEN** `openspec/review-approval.json` selects a supported non-default `taskRule`
+- **THEN** the printed recovery call names that rule's workflow definition and the resulting approval satisfies the audit
+
+#### Scenario: Audit all archived changes
+
+- **WHEN** a contributor runs the full audit
+- **THEN** it reports every archived change's coverage, including the pre-cutoff historical baseline and the documented exception, and fails only for a post-cutoff violation
+
+#### Scenario: Active audit excludes unfinished exceptional approvals
+
+- **WHEN** `pnpm reviews:check --change <name>` runs while an exceptional publication has written portable approvals but has not committed the new local verdict or completed rollback
+- **THEN** those approvals are reported as unavailable/missing, the audit is not archive-ready, and it becomes ready only after the new verdict commit or completed rollback
+
+#### Scenario: Install the hook
+
+- **WHEN** a contributor runs `pnpm hooks:install`
+- **THEN** the repository's pre-push hook is selected and a subsequent push runs the audit
+
+#### Scenario: No export fallback
+
+- **WHEN** a contributor looks for a way to copy a local `.dsh` record into an approval after Release B
+- **THEN** the audit and the documentation name the native task review instead, and no export command exists
