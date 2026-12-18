@@ -5,6 +5,7 @@ import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { type AppAccount, appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
+import { assignSharedChange } from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
 import {
   type IdentityRecord,
@@ -1303,6 +1304,7 @@ async function finalizeProposalIssues(
     issues,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
+  const change = opened.branch.replace(/^automation\/change\//u, '')
   for (const issue of issues) {
     const viewed = await input.gh.run(
       'gh',
@@ -1350,6 +1352,7 @@ async function finalizeProposalIssues(
       const at = new Date().toISOString()
       await updateIssueBinding(input.root, issue, (current) => ({
         ...current,
+        change,
         stage: 'propose',
         stageHistory: [
           ...current.stageHistory,
@@ -1358,11 +1361,25 @@ async function finalizeProposalIssues(
             event: `pull-request:${String(opened.number)}`,
             status: 'completed',
             at,
-            change: opened.branch.replace(/^automation\/change\//u, ''),
+            change,
           },
         ],
         updatedAt: at,
       }))
+    }
+  }
+  if (issues.length > 1) {
+    const bindings = await Promise.all(issues.map((issue) => readIssueBinding(input.root, issue)))
+    if (bindings.every((binding) => binding?.sessionId !== undefined)) {
+      const coordinatorIssue = [...issues].sort((left, right) => left - right)[0]
+      if (coordinatorIssue !== undefined) {
+        await assignSharedChange({
+          root: input.root,
+          change,
+          issues,
+          coordinatorIssue,
+        })
+      }
     }
   }
 }

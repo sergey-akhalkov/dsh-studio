@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
-import type { BacklogConfig } from './config.js'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { samePath } from './checkout.js'
+import type { CommandRunner } from './command.js'
+import { type BacklogConfig, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { publishStageReport, readIssueSessionMarker, transitionIssueLabels } from './publisher.js'
 import type { ScheduleApi, ScheduleTask } from './schedule.js'
 import { listAllTasks, registryIdOf } from './schedule.js'
@@ -11,6 +14,7 @@ import {
   type IssueDeliveryRecord,
   issueBindingFile,
   listIssueBindings,
+  readIdentity,
   readIssueBinding,
   reconcileExpiration,
   recordIssueSession,
@@ -809,4 +813,123 @@ export async function deliverSharedDecision(input: SharedDecisionInput): Promise
     results.push({ issue: binding.issue, coordinator: binding.coordinator, result })
   }
   return results
+}
+
+export interface IssueToolDeps {
+  readonly resolveRoot: (exec: ToolRunContext) => string
+  readonly gh: CommandRunner
+  readonly token: (root: string, signal?: AbortSignal) => Promise<string>
+  readonly readConfig?: (root: string) => BacklogConfig
+  readonly now?: () => number
+  /** The calling Host session, checked against the issue's authoritative binding. */
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
+}
+
+const ISSUE_OUTPUT = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args: unknown, value: unknown) => [
+    { type: 'text' as const, text: JSON.stringify(value, null, 2) },
+  ],
+} satisfies ToolDefinition['output']
+
+/**
+ * The persistent issue session's Host action. Only the session recorded on the
+ * issue binding may publish that issue's exploration report and complete the
+ * verified `openspec-explore` label transition.
+ */
+export function buildIssueTool(deps: IssueToolDeps): ToolDefinition {
+  const readConfig = deps.readConfig ?? readBacklogConfig
+  return {
+    name: 'backlog_issue',
+    description:
+      'Complete the owner-requested exploration of the bound issue session. "complete-explore" sanitizes and publishes the findings, evidence, approaches, and questions as an app-authored comment mentioning the owner, verifies the report marker, records the completed stage, and only then adds openspec-explore-done and removes openspec-explore. A retry returns the existing report without posting a duplicate; a wrong issue or session writes nothing.',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['complete-explore'],
+        description: 'Which issue-session step to run.',
+      },
+      issue: {
+        type: 'integer',
+        required: true,
+        description: 'The bound issue number.',
+      },
+      event: {
+        type: 'string',
+        required: true,
+        description: 'The owner label event identity the monitor delivered.',
+      },
+      body: {
+        type: 'string',
+        required: true,
+        description:
+          'Public exploration report: findings, relevant evidence, possible approaches, and unresolved questions.',
+      },
+    },
+    output: ISSUE_OUTPUT,
+    async execute(args, exec) {
+      if (typeof args !== 'object' || args === null) {
+        throw new Error('backlog issue: arguments must be an object')
+      }
+      const record = args as Record<string, unknown>
+      const action = typeof record.action === 'string' ? record.action : ''
+      if (action !== 'complete-explore') {
+        throw new Error('backlog issue: action must be complete-explore')
+      }
+      const issue = record.issue
+      if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0) {
+        throw new Error('backlog issue: complete-explore needs a positive issue number')
+      }
+      const event = typeof record.event === 'string' ? record.event.trim() : ''
+      if (event === '') {
+        throw new Error('backlog issue: complete-explore needs the owner event identity')
+      }
+      const body = typeof record.body === 'string' ? record.body.trim() : ''
+      if (body === '') {
+        throw new Error('backlog issue: complete-explore needs a non-empty report body')
+      }
+      const root = deps.resolveRoot(exec)
+      const config = readConfig(root)
+      const trackerError = trackerBoundaryError(config)
+      if (trackerError !== undefined) throw new Error(trackerError)
+      const binding = await readIssueBinding(root, issue)
+      if (binding === undefined || !samePath(binding.checkout, root)) {
+        throw new Error(
+          `backlog issue: issue #${String(issue)} has no binding for this automation checkout; nothing was sent`,
+        )
+      }
+      const callerSessionId = deps.callerSessionId?.(exec)
+      if (
+        binding.sessionId === undefined ||
+        callerSessionId === undefined ||
+        callerSessionId !== binding.sessionId
+      ) {
+        throw new Error(
+          `backlog issue: only the issue's bound session may complete its exploration; nothing was sent`,
+        )
+      }
+      const identity = await readIdentity(root)
+      const ownerLogin = identity?.ownerLogin.trim() ?? ''
+      if (identity === undefined || ownerLogin === '') {
+        throw new Error(
+          'backlog issue: the repository owner identity is not recorded in this checkout; nothing was sent',
+        )
+      }
+      const token = await deps.token(root, exec.signal)
+      return completeExploreRequest({
+        root,
+        config,
+        issue,
+        event,
+        ownerLogin,
+        body,
+        token,
+        gh: deps.gh,
+        identity,
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        ...(deps.now === undefined ? {} : { now: deps.now }),
+      })
+    },
+  }
 }

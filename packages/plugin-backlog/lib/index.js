@@ -9,6 +9,7 @@ import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
 import { buildImplementationTool, } from './implementation.js';
+import { buildIssueTool } from './issue-delivery.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
 import { buildPerformanceEvidenceTool } from './performance-evidence.js';
@@ -80,12 +81,12 @@ const SKILLS = [
     {
         name: 'backlog-implementation',
         directory: 'backlog-implementation',
-        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive, obtain the separate archive-head approval on H2 or its verified clean successor, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive, merge the verified archive-only H2 under that standing approval without a second owner approval, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
     },
     {
         name: 'backlog-monitor',
         directory: 'backlog-monitor',
-        description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the H1 archive approval and separate archive-head approval flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+        description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single H1 archive approval flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
     },
     {
         name: 'backlog-dependency-update',
@@ -493,6 +494,14 @@ export function apply(ctx) {
                     throw new Error(`backlog publish: the sanitizer rejected the draft (${rejected.rule}) and the performance window rejection could not be recorded (${recorded.remedy}); nothing was sent`);
                 }
             },
+        }),
+        buildIssueTool({
+            resolveRoot: workspaceOf,
+            gh: defaultCommandRunner,
+            token,
+            readConfig,
+            now: () => Date.now(),
+            callerSessionId: callerSessionIdOf,
         }),
         buildPerformanceEvidenceTool({
             resolveRoot: workspaceOf,

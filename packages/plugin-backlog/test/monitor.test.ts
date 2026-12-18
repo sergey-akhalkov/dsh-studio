@@ -545,7 +545,9 @@ describe('integration readiness, base updates, and final merge authorization', (
         integrationStatus: ready,
         ...overrides,
       })
-    expect(archived()?.action).toBe('merge')
+    // A base-merge successor is not the verified archive-only H2, so the old
+    // H1 approval never authorizes it: the monitor restores and re-reviews it.
+    expect(archived()?.action).toBe('unarchive')
     expect(archived({ receipt: 'mismatch' })?.action).toBe('wait')
     expect(
       archived({
@@ -1031,7 +1033,7 @@ describe('monitor review filter', () => {
 })
 
 describe('monitor context and successor rules', () => {
-  it('requires a separate owner approval on the presented archive head', () => {
+  it('merges the verified archive head from the standing H1 approval without requesting H2 approval', () => {
     const archive = {
       change: 'auth',
       pullRequest: 5,
@@ -1065,56 +1067,26 @@ describe('monitor context and successor rules', () => {
         integration: true,
         ...overrides,
       })
-    const awaitingPresentation = planMonitor({
+    const mergedFromH1 = planMonitor({
       entries: [entryWith()],
       identity: IDENTITY,
       repository: REPOSITORY,
       now: NOW,
     })[0]
-    expect(awaitingPresentation?.action).toBe('present')
-    const awaitingApproval = planMonitor({
+    expect(mergedFromH1?.action).toBe('merge')
+    expect(mergedFromH1?.reasons.join(' ')).toMatch(/standing H1 approval/u)
+    const revoked = planMonitor({
       entries: [
         entryWith({
-          presentation: {
-            headSha: NEXT,
-            presentedAt: '2026-01-01T00:30:00.000Z',
-            commentId: 2,
-          },
+          reviews: [],
         }),
       ],
       identity: IDENTITY,
       repository: REPOSITORY,
       now: NOW,
     })[0]
-    expect(awaitingApproval?.action).toBe('wait')
-    expect(awaitingApproval?.reasons.join(' ')).toMatch(/owner APPROVED review/u)
-    const merged = planMonitor({
-      entries: [
-        entryWith({
-          presentation: {
-            headSha: NEXT,
-            presentedAt: '2026-01-01T00:30:00.000Z',
-            commentId: 2,
-          },
-          reviews: [
-            ...entry().reviews,
-            {
-              id: 6,
-              login: 'owner',
-              state: 'APPROVED',
-              commitId: NEXT,
-              submittedAt: '2026-01-01T01:00:00.000Z',
-            },
-          ],
-          approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
-        }),
-      ],
-      identity: IDENTITY,
-      repository: REPOSITORY,
-      now: NOW,
-    })[0]
-    expect(merged?.action).toBe('merge')
-    expect(merged?.reasons.join(' ')).toMatch(/separately approved/u)
+    expect(revoked?.action).toBe('unarchive')
+    expect(revoked?.reasons.join(' ')).toMatch(/standing H1 approval is no longer valid/u)
   })
 
   it('routes two owner comments with equal timestamps by event identity', () => {
@@ -1584,7 +1556,18 @@ describe('monitor context and successor rules', () => {
     expect(await readPresentation(legacy.root, 5)).toMatchObject({ headSha: NEXT, commentId: 1 })
     expect(await readApproval(legacy.root, 5)).toMatchObject({ reviewId: 6, commitSha: NEXT })
 
-    const invalid = await harness({ headRefOid: NEXT, reviews })
+    const invalid = await harness({
+      headRefOid: NEXT,
+      reviews,
+      comments: [
+        {
+          id: 123,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T00:45:00.000Z',
+          body: `The automation presented head ${HEAD} for the owner's review. Approve this commit with the standard GitHub review.`,
+        },
+      ],
+    })
     await writePresentation(invalid.root, 5, {
       headSha: NEXT,
       presentedAt: '2026-01-01T01:30:00.000Z',
@@ -1935,27 +1918,20 @@ describe('monitor reconciliation and protection', () => {
           commit_id: HEAD,
           submitted_at: APPROVED_AT,
         },
-        {
-          id: 6,
-          user: { login: 'owner' },
-          state: 'APPROVED',
-          commit_id: NEXT,
-          submitted_at: '2026-01-01T00:45:00.000Z',
-        },
       ],
     })
     await writePresentation(current.root, 5, {
-      headSha: NEXT,
-      presentedAt: '2026-01-01T00:15:00.000Z',
-      commentId: 2,
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
     })
     await writeApproval(current.root, 5, {
-      reviewId: 6,
-      commitSha: NEXT,
-      approvedAt: '2026-01-01T00:45:00.000Z',
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
     })
     await writeMonitorRecord(current.root, 5, {
-      processedReviews: [6],
+      processedReviews: [5],
       archive: { change: 'auth', pullRequest: 5, h1: HEAD, h2: NEXT, archivedAt: APPROVED_AT },
     })
     const tool = buildMonitorTool({
@@ -2199,7 +2175,7 @@ describe('monitor decisions', () => {
     expect(decision?.action).toBe('ignore')
   })
 
-  it('waits for the archive commit approval and the receipt before archiving', () => {
+  it('waits for the archive receipt before archiving and blocks an unapproved archive head', () => {
     const readyStatus = {
       readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
       state: 'ready' as const,
@@ -2249,7 +2225,7 @@ describe('monitor decisions', () => {
         },
       },
     })
-    expect(unapprovedH2?.action).toBe('wait')
+    expect(unapprovedH2?.action).toBe('unarchive')
   })
 
   it('starts the integration review for a recorded H1 and never waits for a start nobody does', () => {
@@ -2312,8 +2288,8 @@ describe('monitor decisions', () => {
       })?.action,
     ).toBe('wait')
     // The reviewer's archive sequence: a 09:15 remark, H1 approved, the archive
-    // at 09:50, H2 presented at 10:00. The archived head waits for its own
-    // approval instead of updating for the old remark.
+    // at 09:50. The archived H2 keeps the H1 approval and does not update for
+    // the already handled pre-archive remark.
     expect(
       plan({
         pullRequest: {
@@ -2321,11 +2297,25 @@ describe('monitor decisions', () => {
           headRefName: 'automation/impl/auth',
           headRefOid: NEXT,
         },
-        reviews: [{ ...oldRemark, commitId: NEXT, submittedAt: '2026-01-01T09:15:00.000Z' }],
+        reviews: [
+          {
+            id: 5,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: HEAD,
+            submittedAt: '2026-01-01T09:30:00.000Z',
+          },
+          { ...oldRemark, commitId: NEXT, submittedAt: '2026-01-01T09:15:00.000Z' },
+        ],
         presentation: {
-          headSha: NEXT,
-          presentedAt: '2026-01-01T10:00:00.000Z',
-          commentId: 2,
+          headSha: HEAD,
+          presentedAt: '2026-01-01T09:00:00.000Z',
+          commentId: 1,
+        },
+        approval: {
+          reviewId: 5,
+          commitSha: HEAD,
+          approvedAt: '2026-01-01T09:30:00.000Z',
         },
         monitor: {
           processedReviews: [5],
@@ -2350,7 +2340,7 @@ describe('monitor decisions', () => {
           remarksProcessedAt: '2026-01-01T09:50:00.000Z',
         },
       })?.action,
-    ).toBe('wait')
+    ).toBe('merge')
   })
 
   it('unarchives a late remark and updates a conflicting branch', () => {
@@ -2767,19 +2757,31 @@ describe('monitor write actions', () => {
       headRefOid: NEXT,
       reviews: [
         {
+          id: 5,
+          user: { login: 'owner' },
+          state: 'APPROVED',
+          commit_id: HEAD,
+          submitted_at: APPROVED_AT,
+        },
+        {
           id: 9,
           user: { login: 'owner' },
           state: 'CHANGES_REQUESTED',
           commit_id: NEXT,
-          submitted_at: '2026-01-01T02:00:00.000Z',
+          submitted_at: '2026-01-01T00:30:00.000Z',
           body: 'an old remark',
         },
       ],
     })
     await writePresentation(current.root, 5, {
-      headSha: NEXT,
-      presentedAt: '2026-01-01T10:00:00.000Z',
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
       commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
     })
     await writeMonitorRecord(current.root, 5, {
       processedReviews: [5],
@@ -2793,7 +2795,7 @@ describe('monitor write actions', () => {
                   login: 'owner',
                   state: 'CHANGES_REQUESTED',
                   commitId: NEXT,
-                  submittedAt: '2026-01-01T02:00:00.000Z',
+                  submittedAt: '2026-01-01T00:30:00.000Z',
                   body: 'an old remark',
                 },
               ],
@@ -2813,9 +2815,9 @@ describe('monitor write actions', () => {
     const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
-    // The pre-archive remark never re-triggers an update; the head waits for the
-    // owner's H2 approval.
-    expect(scanned.decisions[0]?.action).toBe('wait')
+    // The pre-archive remark never re-triggers an update; the verified archive
+    // head merges under the standing H1 approval.
+    expect(scanned.decisions[0]?.action).toBe('merge')
   })
 
   it('returns the explicit integration-review start for a recorded H1', async () => {
@@ -2936,7 +2938,7 @@ describe('monitor write actions', () => {
     expect(red.gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
   })
 
-  it('merges the implementation archive commit only once H2 is approved', async () => {
+  it('merges the implementation archive commit from the standing H1 approval', async () => {
     const { root, gh, tool } = await harness()
     await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
     await writeApproval(root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
@@ -2960,25 +2962,46 @@ describe('monitor write actions', () => {
     expect(call?.args).toContain('--merge')
   })
 
-  it('records the separate approval on the presented archive head without re-signing the plan', async () => {
-    const { root, receipts, tool } = await harness()
-    await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
-    await writeMonitorRecord(root, 5, {
+  it('never presents or separately approves the archive-only head', async () => {
+    const current = await harness({ headRefOid: NEXT, body: 'Refs #7\n' })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
       archive: {
         change: 'auth',
         pullRequest: 5,
         h1: HEAD,
-        h2: HEAD,
+        h2: NEXT,
         archivedAt: new Date(NOW).toISOString(),
+        reviewId: 5,
       },
     })
-    const approved = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
-      ok: boolean
-      reviewId: number
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; reasons: string[] }>
     }
-    expect(approved).toMatchObject({ ok: true, reviewId: 5 })
-    expect(receipts.issued).toHaveLength(0)
-    expect(await readApproval(root, 5)).toMatchObject({ reviewId: 5, commitSha: HEAD })
+    expect(scanned.decisions[0]?.action).toBe('merge')
+    expect(scanned.decisions[0]?.reasons.join(' ')).toMatch(/standing H1 approval/u)
+    expect(await current.tool.execute({ action: 'present', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(await current.tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(await readApproval(current.root, 5)).toMatchObject({
+      reviewId: 5,
+      commitSha: HEAD,
+    })
+    expect(current.receipts.issued).toHaveLength(0)
+    expect(current.api.calls.some((call) => call.method === 'POST')).toBe(false)
   })
 
   it('updates a conflicting branch with a base merge and never a force-push', async () => {
@@ -3100,12 +3123,11 @@ describe('monitor write actions', () => {
         (call) => call.args[0] === 'fetch' && call.args.some((arg) => arg.startsWith('main:')),
       ),
     ).toBe(true)
-    // The archive commit stays the recorded H2; the new head awaiting the
-    // owner's approval is recorded beside it, so a later unarchive still
-    // reverses only the archive commit's own spec sync.
+    // A base merge invalidates the archive authorization: H2 stays the
+    // recorded archive commit and the new head is restored before re-review.
     const record = (await readMonitorRecord(conflictHarness.root, 5))?.archive
     expect(record?.h2).toBe(HEAD)
-    expect(record?.branchHead).toBe(NEXT)
+    expect(record?.branchHead).toBeUndefined()
     const push = updatedGit.calls.find((call) => call.args[0] === 'push')
     expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')
@@ -3195,7 +3217,7 @@ describe('monitor write actions', () => {
     const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
-    // The first page holds the H2 approval; the 101st review is the owner's
+    // The first page holds the H1 approval; the 101st review is the owner's
     // changes-requested remark on page two, so the pending merge is cancelled.
     expect(scanned.decisions[0]?.action).toBe('unarchive')
     expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
@@ -3466,30 +3488,18 @@ describe('monitor write actions', () => {
     expect(updated).toMatchObject({ ok: true, head: H3 })
     const archived = (await readMonitorRecord(current.root, 5))?.archive
     expect(archived?.h2).toBe(H2)
-    expect(archived?.branchHead).toBe(H3)
+    expect(archived?.branchHead).toBeUndefined()
 
-    // A clean base merge after the archive commit records the verified
-    // successor beside the immutable H2; its new head still needs its own
-    // presentation and approval.
+    // A base merge invalidates the H1 archive authorization; the monitor
+    // restores the change instead of presenting or approving the new head.
     headHolder.value = H3
     mergeableHolder.value = 'MERGEABLE'
     nowHolder.value = Date.parse('2026-01-01T13:00:00.000Z')
-    reviews.push({
-      id: 6,
-      user: { login: 'owner' },
-      state: 'APPROVED',
-      commit_id: H3,
-      submitted_at: '2026-01-01T12:20:00.000Z',
-    })
-    const approvedH3 = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
-      ok: boolean
-    }
-    expect(approvedH3).toMatchObject({ ok: false })
     expect(current.receipts.issued).toHaveLength(0)
     const afterBaseMerge = (await tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
-    expect(afterBaseMerge.decisions[0]?.action).toBe('present')
+    expect(afterBaseMerge.decisions[0]?.action).toBe('unarchive')
 
     // A later remark cancels the merge and restores the change; the reverse
     // patch names only the archive commit's own `auth` spec change.
@@ -4608,27 +4618,20 @@ describe('monitor P0 regressions', () => {
           commit_id: HEAD,
           submitted_at: '2026-01-01T00:30:00.000Z',
         },
-        {
-          id: 6,
-          user: { login: 'owner' },
-          state: 'APPROVED',
-          commit_id: NEXT,
-          submitted_at: '2026-01-01T02:00:00.000Z',
-        },
       ],
     })
     await writePresentation(current.root, 5, {
-      headSha: NEXT,
-      presentedAt: '2026-01-01T01:30:00.000Z',
-      commentId: 123,
+      headSha: HEAD,
+      presentedAt: '2026-01-01T00:00:00.000Z',
+      commentId: 1,
     })
     await writeApproval(current.root, 5, {
-      reviewId: 6,
-      commitSha: NEXT,
-      approvedAt: '2026-01-01T02:00:00.000Z',
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: '2026-01-01T00:30:00.000Z',
     })
     await writeMonitorRecord(current.root, 5, {
-      processedReviews: [6],
+      processedReviews: [5],
       archive: {
         change: 'auth',
         pullRequest: 5,
@@ -4663,8 +4666,8 @@ describe('monitor P0 regressions', () => {
     }
     expect(scanned.legacyConversions).toEqual([])
     expect(scanned.decisions[0]?.action).toBe('merge')
-    expect(await readApproval(current.root, 5)).toMatchObject({ commitSha: NEXT, reviewId: 6 })
-    expect(await readPresentation(current.root, 5)).toMatchObject({ headSha: NEXT })
+    expect(await readApproval(current.root, 5)).toMatchObject({ commitSha: HEAD, reviewId: 5 })
+    expect(await readPresentation(current.root, 5)).toMatchObject({ headSha: HEAD })
     const refused = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
       ok: boolean
       reason?: string
@@ -4752,6 +4755,92 @@ describe('monitor P0 regressions', () => {
       { issue: 7, stage: 'apply', eventId: '5', label: 'openspec-apply', actor: 'owner' },
     ])
     expect(advanced.deliveries).toHaveLength(1)
+  })
+
+  it('records an owner apply request with the bound change so implementation selection can release the wait', async () => {
+    const events = [
+      {
+        id: 21,
+        event: 'labeled',
+        label: { name: 'openspec-apply' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:05:00.000Z',
+      },
+    ]
+    const current = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return { status: 200, data: events }
+        }
+        if (method === 'GET' && /\/issues\/7$/u.test(path)) {
+          return {
+            status: 200,
+            data: { number: 7, state: 'OPEN', labels: [{ name: 'openspec-apply' }] },
+          }
+        }
+        return undefined
+      },
+    })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stage: 'propose',
+      stageHistory: [
+        {
+          stage: 'propose',
+          event: 'event-propose',
+          status: 'completed',
+          at: '2026-01-01T00:00:00.000Z',
+          change: 'auth',
+        },
+      ],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const prompts: string[] = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push(request.content[0]?.text ?? '')
+          return Promise.resolve({ accepted: true as const })
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      deliveries: Array<Record<string, unknown>>
+    }
+    expect(scanned.deliveries).toMatchObject([{ issue: 7, stage: 'apply', status: 'confirmed' }])
+    expect(prompts[0]).toContain('openspec-apply')
+    const binding = await readIssueBinding(current.root, 7)
+    expect(binding?.stageHistory.at(-1)).toMatchObject({
+      stage: 'apply',
+      event: '21',
+      status: 'requested',
+      change: 'auth',
+    })
   })
 
   it('keeps proposal readiness pending until the plan and receipt verify on fetched main, then resumes', async () => {
@@ -4980,7 +5069,7 @@ describe('monitor P0 regressions', () => {
     await scenario(NEXT, 'Refs #99\n')
   })
 
-  it('refuses a merge when the archive-head approval is dismissed while the base is fetched', async () => {
+  it('refuses a merge when the standing H1 approval is dismissed while the base is fetched', async () => {
     const reviews: Array<Record<string, unknown>> = [
       {
         id: 5,
@@ -4989,13 +5078,6 @@ describe('monitor P0 regressions', () => {
         commit_id: HEAD,
         submitted_at: APPROVED_AT,
       },
-      {
-        id: 6,
-        user: { login: 'owner' },
-        state: 'APPROVED',
-        commit_id: NEXT,
-        submitted_at: '2026-01-01T00:45:00.000Z',
-      },
     ]
     const current = await harness({
       headRefOid: NEXT,
@@ -5003,30 +5085,31 @@ describe('monitor P0 regressions', () => {
       body: 'Refs #7\n',
     })
     await writePresentation(current.root, 5, {
-      headSha: NEXT,
-      presentedAt: '2026-01-01T00:15:00.000Z',
-      commentId: 2,
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
     })
     await writeApproval(current.root, 5, {
-      reviewId: 6,
-      commitSha: NEXT,
-      approvedAt: '2026-01-01T00:45:00.000Z',
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
     })
     await writeMonitorRecord(current.root, 5, {
-      processedReviews: [6],
+      processedReviews: [5],
       archive: {
         change: 'auth',
         pullRequest: 5,
         h1: HEAD,
         h2: NEXT,
         archivedAt: APPROVED_AT,
+        reviewId: 5,
       },
     })
     const git = new Stub((command, args) => {
       if (command !== 'git') return ok()
       if (args[0] === 'worktree' && args[1] === 'list') return worktreeListing(current.root)
       if (args[0] === 'fetch') {
-        const archiveHead = reviews.find((review) => review['commit_id'] === NEXT)
+        const archiveHead = reviews.find((review) => review['commit_id'] === HEAD)
         if (archiveHead !== undefined) archiveHead.state = 'DISMISSED'
         return ok()
       }
@@ -5136,7 +5219,7 @@ describe('monitor P0 regressions', () => {
     expect(merged.ok).toBe(true)
   })
 
-  it('does not merge an old H2 wait without the archive-head approval from proven H1 evidence', async () => {
+  it('resumes an old H2 approval wait from proven H1 evidence without a second approval', async () => {
     const current = await harness({
       headRefOid: NEXT,
       reviews: [
@@ -5195,13 +5278,15 @@ describe('monitor P0 regressions', () => {
       legacyConversions: Array<Record<string, unknown>>
       decisions: Array<{ action: string }>
     }
-    expect(scanned.legacyConversions).toEqual([])
+    expect(scanned.legacyConversions).toMatchObject([
+      { pullRequest: 5, verified: true, h1: HEAD, h2: NEXT, h1ReviewId: 5 },
+    ])
     expect(await readPresentation(current.root, 5)).toMatchObject({
       headSha: NEXT,
       commentId: 999,
     })
     expect(await readApproval(current.root, 5)).toBeUndefined()
-    expect(scanned.decisions[0]?.action).toBe('wait')
+    expect(scanned.decisions[0]?.action).toBe('merge')
   })
 
   it('resumes only the failed label transition on the next scan after a confirmed proposal merge', async () => {

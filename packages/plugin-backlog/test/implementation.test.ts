@@ -719,6 +719,83 @@ describe('eligible-change selection', () => {
     })
   })
 
+  it('selects a label-driven issue once its bound owner apply request names the change', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await bindCheckout(root)
+    const files = {
+      deferred: {
+        'proposal.md': 'Fixes #7\n',
+        'design.md': '# Design\n',
+        'tasks.md': '- [ ] 1.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2025-12-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    }
+    const paths = Object.keys(files.deferred).map((name) => `openspec/changes/deferred/${name}`)
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') return ok(paths.join('\0'))
+      if (command === 'git' && args[0] === 'show') {
+        const match = /^openspec\/changes\/([^/]+)\/(.+)$/u.exec(args[1]?.split(':')[1] ?? '')
+        return ok(
+          match?.[1] === undefined
+            ? ''
+            : ((files as Record<string, Record<string, string>>)[match[1]]?.[match[2] ?? ''] ?? ''),
+        )
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      return ok()
+    })
+    await writeIssueBinding(root, {
+      version: 1,
+      repository: 'owner/name',
+      issue: 7,
+      checkout: root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'deferred',
+      participation: 'label-driven',
+      stage: 'propose',
+      stageHistory: [
+        {
+          stage: 'propose',
+          event: 'event-propose',
+          status: 'completed',
+          at: '2026-01-01T00:00:00.000Z',
+          change: 'deferred',
+        },
+        {
+          stage: 'apply',
+          event: '21',
+          status: 'requested',
+          at: '2026-01-02T00:00:00.000Z',
+          change: 'deferred',
+        },
+      ],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    })
+    const selection = await selectEligibleChanges({
+      root,
+      config: configAt(root),
+      git,
+      gh: git,
+      openspec: git,
+      token: 'token',
+      receipts: receiptApi(),
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(selection.candidates.map((candidate) => candidate.change)).toEqual(['deferred'])
+  })
+
   it('starts direct openspec-apply without a merged proposal or prior receipt', async () => {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
@@ -2482,7 +2559,7 @@ describe('archive path', () => {
     return { root, git, gh, receipts: receiptApi(), state }
   }
 
-  it('waits for its own H2 approval and keeps the archive commit as one push', async () => {
+  it('keeps the archive commit as one push under the standing H1 approval', async () => {
     const { root, git, gh, receipts, state } = await archivedWorkspace()
     const prepared = await prepareArchive({
       root,

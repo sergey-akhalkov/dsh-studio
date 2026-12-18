@@ -510,7 +510,7 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (presentation === undefined || presentation.headSha !== head) {
+    if (archive === undefined && (presentation === undefined || presentation.headSha !== head)) {
         if (presentation !== undefined &&
             kind.kind !== 'dependency' &&
             (!green || entry.receipt !== 'match')) {
@@ -632,8 +632,56 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
+    if (archive !== undefined) {
+        if (entry.integrationStatus?.state === 'review-required') {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                ],
+                ignored,
+            };
+        }
+        if (entry.receipt !== 'match') {
+            return {
+                ...base,
+                action: 'wait',
+                reasons: ['H1 adoption evidence no longer verifies; the archive merge is blocked'],
+                ignored,
+            };
+        }
+        // A verified archive-only successor keeps the H1 approval: it never asks
+        // the owner for a second approval of H2.
+        const direct = presentation?.headSha === archive.h1 &&
+            entry.approval?.commitSha === archive.h1 &&
+            approval !== undefined &&
+            approval.commitId === archive.h1 &&
+            (archive.reviewId === undefined || String(approval.id) === String(archive.reviewId))
+            ? approval
+            : undefined;
+        const h1Approval = direct ?? legacyH1Evidence(entry, input.identity)?.review;
+        if (h1Approval === undefined) {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'the standing H1 approval is no longer valid; restore the active change and obtain fresh approval before another archive cycle',
+                ],
+                ignored,
+            };
+        }
+        return {
+            ...base,
+            action: 'merge',
+            reasons: [
+                'the standing H1 approval authorizes merging the verified archive-only successor; its checks are green',
+            ],
+            ignored,
+        };
+    }
     if (approval === undefined) {
-        const presentedAt = parseTime(presentation.presentedAt);
+        const presentedAt = parseTime(presentation?.presentedAt ?? '');
         const stale = input.staleMs ?? STALE_MS;
         const idle = input.now - presentedAt;
         if (idle >= stale && entry.monitor?.escalatedAt === undefined) {
@@ -714,48 +762,6 @@ function decideEntry(entry, input) {
             ...base,
             action: 'merge',
             reasons: ['the owner approved the presented dependency head and its checks are green'],
-            ignored,
-        };
-    }
-    if (archive !== undefined) {
-        if (entry.integrationStatus?.state === 'review-required') {
-            return {
-                ...base,
-                action: 'unarchive',
-                reasons: [
-                    'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
-                ],
-                ignored,
-            };
-        }
-        if (entry.receipt !== 'match') {
-            return {
-                ...base,
-                action: 'wait',
-                reasons: ['H1 adoption evidence no longer verifies; the archive merge is blocked'],
-                ignored,
-            };
-        }
-        const recorded = entry.approval;
-        if (recorded === undefined ||
-            recorded.commitSha !== head ||
-            approval === undefined ||
-            String(approval.id) !== String(recorded.reviewId)) {
-            return {
-                ...base,
-                action: 'approve',
-                reasons: [
-                    'the owner approved the presented archive head; record its own approval for the merge candidate',
-                ],
-                ignored,
-            };
-        }
-        return {
-            ...base,
-            action: 'merge',
-            reasons: [
-                'the owner separately approved the presented archive head, the H1 adoption evidence verifies, and its checks are green',
-            ],
             ignored,
         };
     }
@@ -1444,6 +1450,38 @@ function requireReceipts(deps) {
 function extendedMonitorRecord(base, extra) {
     return { ...(base ?? {}), ...extra };
 }
+async function recordApplyCompleted(input) {
+    const binding = await readIssueBinding(input.root, input.issue);
+    if (binding === undefined)
+        return;
+    const at = new Date(input.now()).toISOString();
+    const event = `pull-request:${String(input.pullRequest)}`;
+    await updateIssueBinding(input.root, input.issue, (current) => {
+        if (current.stageHistory.some((entry) => entry.stage === 'apply' &&
+            entry.change === input.change &&
+            entry.pullRequest === input.pullRequest &&
+            entry.status === 'completed')) {
+            return current;
+        }
+        return {
+            ...current,
+            ...(input.change === undefined ? {} : { change: input.change }),
+            stage: 'apply',
+            stageHistory: [
+                ...current.stageHistory,
+                {
+                    stage: 'apply',
+                    event,
+                    status: 'completed',
+                    at,
+                    ...(input.change === undefined ? {} : { change: input.change }),
+                    pullRequest: input.pullRequest,
+                },
+            ],
+            updatedAt: at,
+        };
+    });
+}
 function approvalRecordOf(review, identity) {
     return {
         reviewId: review.id,
@@ -1575,13 +1613,6 @@ export function buildMonitorTool(deps) {
                         const legacy = legacyH1Evidence(entry, snapshotIdentity);
                         if (legacy === undefined)
                             continue;
-                        // A legacy H2 approval wait resumes only when the current archive
-                        // head has its own presentation and recorded approval; the H1
-                        // evidence proves the archive transition, not the merge permission.
-                        if (entry.presentation?.headSha !== archive.h2 ||
-                            entry.approval?.commitSha !== archive.h2) {
-                            continue;
-                        }
                         if (foreignPullRequest(entry, {
                             entries,
                             identity: snapshotIdentity,
@@ -1614,7 +1645,7 @@ export function buildMonitorTool(deps) {
                             h1: archive.h1,
                             h2: archive.h2,
                             h1ReviewId: legacy.review.id,
-                            h2ReviewId: entry.approval.reviewId,
+                            h2ReviewId: entry.approval?.reviewId,
                         });
                     }
                     // Count one distinct completed failed check-attempt per head; repeated
@@ -1723,7 +1754,7 @@ export function buildMonitorTool(deps) {
                             .sort((left, right) => left - right)
                             .map((pullRequest) => ({ pullRequest, record: {} })),
                     ];
-                    const applyIssueTransitions = async (pullRequest, kind, issues, completedBefore, recordBase) => {
+                    const applyIssueTransitions = async (pullRequest, kind, change, issues, completedBefore, recordBase) => {
                         const completed = [...completedBefore];
                         const transitions = [];
                         for (const issue of issues) {
@@ -1761,6 +1792,9 @@ export function buildMonitorTool(deps) {
                                     });
                                 transitions.push({ issue, action: transition.action });
                                 completed.push(issue);
+                                if (kind === 'implementation') {
+                                    await recordApplyCompleted({ root, issue, change, pullRequest, now });
+                                }
                                 await writeMonitorRecord(root, pullRequest, extendedMonitorRecord(recordBase, {
                                     completedIssueTransitions: [...completed],
                                 }));
@@ -1847,7 +1881,7 @@ export function buildMonitorTool(deps) {
                                     continue;
                                 }
                             }
-                            const applied = await applyIssueTransitions(tracked.pullRequest, kind, covered, already, record);
+                            const applied = await applyIssueTransitions(tracked.pullRequest, kind, change, covered, already, record);
                             trackedReconciled.push({
                                 pullRequest: tracked.pullRequest,
                                 state: 'MERGED',
@@ -2008,7 +2042,7 @@ export function buildMonitorTool(deps) {
                                 completedIssueTransitions: [...existingCompleted],
                             });
                             await writeMonitorRecord(root, tracked.pullRequest, mergedRecord);
-                            const applied = await applyIssueTransitions(tracked.pullRequest, kind, savedCovered, existingCompleted, mergedRecord);
+                            const applied = await applyIssueTransitions(tracked.pullRequest, kind, change, savedCovered, existingCompleted, mergedRecord);
                             trackedReconciled.push({
                                 pullRequest: tracked.pullRequest,
                                 state: 'MERGED',
@@ -2249,13 +2283,16 @@ export function buildMonitorTool(deps) {
                             }
                             {
                                 const url = `https://github.com/${repository}/issues/${String(issue)}`;
+                                const prompt = chosen.stage === 'explore'
+                                    ? `The owner requested openspec-explore for issue ${url}. Request event: ${chosen.eventId}. Read the issue and its full discussion, follow the explore protocol, then publish the findings with backlog_issue(action: "complete-explore", issue: ${String(issue)}, event: "${chosen.eventId}", body: ...).`
+                                    : `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Request event: ${chosen.eventId}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`;
                                 const delivery = await deliverIssueWork({
                                     root,
                                     repository,
                                     issue,
                                     stage: chosen.stage,
                                     event: chosen.eventId,
-                                    prompt: `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`,
+                                    prompt,
                                     session,
                                     ...(signal === undefined ? {} : { signal }),
                                     now,
@@ -2276,6 +2313,7 @@ export function buildMonitorTool(deps) {
                                     stage: chosen.stage,
                                     event: chosen.eventId,
                                     status: 'requested',
+                                    ...(binding.change === undefined ? {} : { change: binding.change }),
                                     now,
                                 });
                             }
@@ -2995,6 +3033,15 @@ export function buildMonitorTool(deps) {
                                 });
                             transitions.push({ issue, action: transition.action });
                             completed.push(issue);
+                            if (mergeKind === 'implementation') {
+                                await recordApplyCompleted({
+                                    root,
+                                    issue,
+                                    change: mergeChange,
+                                    pullRequest: number,
+                                    now,
+                                });
+                            }
                             await writeMonitorRecord(root, number, extendedMonitorRecord(records, {
                                 mergedAt: confirmedAt,
                                 mergeConfirmedAt: confirmedAt,
@@ -3126,7 +3173,6 @@ export function buildMonitorTool(deps) {
                     }
                     let head;
                     let noOp;
-                    let transitionKind = 'no-op';
                     if (dependency) {
                         const merged = await deps.git.run('git', ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`], { cwd: workspace, ...(signal === undefined ? {} : { signal }) });
                         if (merged.exitCode !== 0) {
@@ -3207,7 +3253,6 @@ export function buildMonitorTool(deps) {
                                 };
                             }
                             head = candidateHead;
-                            transitionKind = transition;
                             noOp = transition === 'no-op';
                         }
                         else if (updated['ok'] === false) {
@@ -3347,20 +3392,6 @@ export function buildMonitorTool(deps) {
                             reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
                         };
                     }
-                    // Only a verified clean base update of an archive commit is recorded
-                    // as its successor. A resolution or implementation edit stays a new
-                    // head that needs restoration first.
-                    const cleanArchiveSuccessor = records?.archive !== undefined &&
-                        transitionKind === 'updated' &&
-                        remark === undefined &&
-                        !hadConflictObligation &&
-                        !localAhead;
-                    await writeMonitorRecord(root, number, {
-                        ...records,
-                        ...(cleanArchiveSuccessor && records?.archive !== undefined
-                            ? { archive: { ...records.archive, branchHead: head } }
-                            : {}),
-                    });
                     const revalidate = dependency
                         ? {
                             checks: [

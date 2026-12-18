@@ -119,7 +119,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the fifteen Host tools without spawning or using the network', async () => {
+  it('registers the sixteen Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -130,6 +130,7 @@ describe('backlog plugin', () => {
       'backlog_config',
       'backlog_dependency',
       'backlog_implementation',
+      'backlog_issue',
       'backlog_lock',
       'backlog_monitor',
       'backlog_proposal',

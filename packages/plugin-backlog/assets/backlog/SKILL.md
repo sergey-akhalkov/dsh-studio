@@ -28,6 +28,7 @@ started with.
 | `backlog_board`     | Read-only owner board: both pull requests, state, and the next owner action per change.        |
 | `backlog_proposal`  | `select`, `prepare`, or `open` the proposal job's change and pull request.                     |
 | `backlog_publish`   | Sanitize and publish one finding as an app-authored issue, or comment on the canonical one.   |
+| `backlog_issue`     | `complete-explore` from the bound issue session: publish the sanitized report, verify it, then replace `openspec-explore` with `openspec-explore-done`. |
 | `performance_evidence` | Read-only bounded evidence bundle for one derived performance observation window.          |
 | `performance_window` | `claim`, `freeze`, `complete`, `recover`, or `read` the private performance window journal.  |
 | `tokenomics_evidence` | Read-only bounded cost evidence bundle for one tokenomics observation window.                |
@@ -147,7 +148,7 @@ never modifies provider billing.
   label events request a stage; status labels grant no authority. The preflight requires all nine
   plus the existing approval, automation, discovery, and priority labels.
 
-## Issue sessions and the two archive approvals
+## Issue sessions and the single archive approval
 
 Each participating issue gets one persistent Harness task (`target: new_once`) and one unique
 repository/issue/task/session binding in the automation checkout. The first delivery records the
@@ -156,13 +157,19 @@ serialized per issue and parallel across issues. The optional public `sessionId`
 description is maintained only by the Host marker operation (preserving owner text and unrelated
 markers), is verified against local ownership before delivery, and never grants authority.
 
-The owner's approval of the presented implementation head H1 authorizes archiving H1 only. The
-monitor then presents the current archive head (H2 or a verified clean base successor) and waits
-for the owner's separate APPROVED review on that presented commit, in addition to green checks and
-the verified H1 adoption receipt and archive-only transition. It restores the active change on a
-late remark or revoked approval, reports incompatible branch protection without bypass, and never
-merges an archive head without its own approval. Release pull requests remain owner-merged;
-removals stop for the owner's major decision.
+On `openspec-explore`, the monitor delivers the issue URL and owner event id to the bound issue
+session. Run the `openspec-explore` method and, when the analysis is complete, call
+`backlog_issue(action: "complete-explore", issue, event, body)` from that same bound session. The
+Host sanitizes and publishes the report mentioning the owner, verifies the report marker, records
+the completed stage, and only then replaces `openspec-explore` with `openspec-explore-done`.
+
+The owner's approval of the presented implementation head H1 authorizes archiving H1 and merging
+its verified archive-only successor H2 while that H1 approval remains valid. The monitor retains
+the H1 presentation and accepted review identity, waits for green H2 checks, and merges the
+verified archive-only H2 without requesting a second owner approval. It restores the active change
+on a late remark, revoked approval, or base merge, reports incompatible branch protection without
+bypass, and never lets an arbitrary successor inherit H1 approval. Release pull requests remain
+owner-merged; removals stop for the owner's major decision.
 
 ## Writes, claims, and state
 

@@ -2,10 +2,13 @@
 
 ## Context
 
-The initial implementation of `add-backlog-automation` has completed 41 of its 48 tasks. It already provides
-the job registry, GitHub App authentication, automation checkout, checkout lock, publisher, proposal and
-implementation jobs, monitor, owner board, and the `workflows` receipt integration. The remaining work includes
-documentation and integrated acceptance.
+The implementation of `add-backlog-automation` provides the job registry, GitHub App authentication,
+automation checkout, checkout lock, publisher, proposal and implementation jobs, monitor, owner board,
+and the `workflows` receipt integration. The 2026-12-18 audit reopened sections 5, 8, 11–13, 15, and 16
+because their latest task reviews are FINDINGS/ERROR without a current PASS and several checked tasks
+relied on tested helpers or old behavior rather than production wiring. See "Implementation status"
+below and the task preamble for the exact remaining scope; documentation and integrated acceptance
+also remain open.
 
 This revision extends that implementation with an issue-driven OpenSpec lifecycle. The owner chooses when to
 explore, propose, and implement an issue through GitHub labels. The existing nightly jobs continue alongside
@@ -942,6 +945,39 @@ available for recovery.
     checkout and operational records, and downgrade the package version if necessary. Reconcile any
     in-progress archive against its recorded approval protocol before resuming an older version. The
     retired `add-autobatch` change remains historical throughout migration and rollback.
+
+## Implementation status (2026-12-18)
+
+This status record scopes what is wired in production after the design→repair cycle; normative
+requirements above remain the target and are not weakened by an open task.
+
+- **Implemented and wired in this cycle.** The monitor implements D25 single-approval archiving:
+  it reconciles a recorded archive before the new-head presentation rule, keeps the H1 presentation
+  and live H1 review across H2, waits for green H2 checks, merges the verified archive-only H2
+  without presenting or asking for H2 approval, and unarchives when the H1 approval is revoked, a
+  remark arrives, or a base merge or other edit invalidates the archive relationship. Legacy H2
+  approval waits convert only with proven live H1 approval and a verified exact archive-only
+  successor. `backlog_issue(action: "complete-explore")` is the production host for
+  `completeExploreRequest`, restricted to the issue binding's recorded session; the monitor prompt
+  carries the owner event id and the completion tool name. Multi-issue proposal completion records
+  the shared change on each binding and assigns the lowest-numbered participating bound session as
+  coordinator through `assignSharedChange` when every covered issue has a session. A label-driven
+  `openspec-apply` request records its bound change, and a confirmed implementation merge records
+  the completed apply stage without duplicating a retry. The shipped backlog, implementation, and
+  monitor skills and the operator approval guide no longer ask for a second H2 approval.
+- **Helpers exist but production wiring is incomplete or deferred.** The optional public `sessionId`
+  marker writer (`writeIssueSessionMarker`) has tests but no production caller; the local binding
+  and existing marker verification remain the delivered path. `deliverSharedDecision` and
+  cross-session delivery of shared results have unit tests but no production caller, and an
+  approved-only shared proposal without bound issue sessions receives no coordinator. Nightly
+  proposal and implementation jobs do not deliver into persistent issue sessions; only the monitor
+  dispatches stage requests, remarks, and completion transitions.
+- **Review and acceptance status.** Sections 5, 8, 11–13, 15, and 16 are reopened in `tasks.md`
+  (latest task reviews: section 5 FINDINGS with P0 findings; the others ERROR; no current PASS).
+  Sections 1–4, 6–7, 9, 10.2, 10.4, and 14 keep their checked tasks and current portable approvals.
+  The integrated acceptance items 10.1, 10.3, 10.5, and 10.6 remain open. The plugin row stays
+  disabled until #55 closes, the reopened tasks obtain current PASS evidence, and isolated
+  acceptance is recorded.
 
 ## Open Questions
 
