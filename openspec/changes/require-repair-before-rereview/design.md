@@ -10,7 +10,7 @@ The approved behavior is a digest guard with one exceptional owner-authorized un
 
 **Goals:**
 
-- Make unchanged inputs carrying a current `FINDINGS` or published `ERROR` ineligible for every ordinary review-dispatch path until inputs change or the owner authorizes one exception.
+- Make unchanged inputs carrying a current `FINDINGS` or terminal published `ERROR` ineligible for every ordinary review-dispatch path until inputs change or the owner authorizes one exception.
 - Let a `FINDINGS` unit close as a repair handoff without granting approval or hiding its findings.
 - Keep `PASS` as the sole approval and archive/merge boundary while preserving bounded retries for verdict-less transport attempts.
 - Reuse the existing review records, digest calculations, scheduler admission lock, host question service, and review-close gate.
@@ -33,16 +33,16 @@ Compute one internal disposition from the authoritative settlement, the unit's c
 | `approved` | Existing evidence contract accepts the matching `PASS` | Reuse; zero activations |
 | `live` | Authenticated live admission, reviewer, or covering wait owns the unit | Reuse coverage; zero activations |
 | `needs_repair` | Current `FINDINGS` matches the unit and no reviewer is live | Suppress; return stored result |
-| `review_error` | Current published `ERROR` matches the unit | Suppress ordinary unchanged round |
+| `review_error` | Current terminal published `ERROR` (`isTerminalReviewError`, such as `invalid-output`) matches the unit | Suppress ordinary unchanged round |
 | `due` | No approval, live coverage, or applicable settled hold covers the unit | Existing admission rules |
 
-The stored verdict remains `PASS`, `FINDINGS`, or `ERROR`; a pending or blocked run without a live executor is not live coverage. The same disposition function is used by start admission, the pre-activation scheduler check, turn close, status, recovery, and readiness so no entry point can bypass another.
+The stored verdict remains `PASS`, `FINDINGS`, or `ERROR`; a pending or blocked run without a live executor is not live coverage. A nonterminal transport, start, or discarded-input `ERROR` does not produce `review_error` suppression; it retains the existing retry policy unless a prior blocking settlement is preserved by an exceptional round. The same disposition function is used by start admission, the pre-activation scheduler check, turn close, status, recovery, and readiness so no entry point can bypass another.
 
 **Alternative considered:** Persist a new `needs_repair` run state. Rejected because it creates a second durable lifecycle that can drift from the authoritative verdict record; deriving from evidence keeps cancellation, restart, and cross-session cases correct.
 
 ### D2. Apply the guard at admission and immediately before activation
 
-Treat `explicitReview` as selection intent only, not as owner authorization. Before reserving or activating an ordinary round, re-evaluate the current prepared inputs and authoritative record. A matching current `FINDINGS` or published `ERROR` returns the stored result with zero provider activation. A matching `PASS` still reuses the approval. Changed applicable digest, checked-task set, task text, or conflict coverage restores `due`; unrelated writes outside a scoped binding do not.
+Treat `explicitReview` as selection intent only, not as owner authorization. Before reserving or activating an ordinary round, re-evaluate the current prepared inputs and authoritative record. A matching current `FINDINGS` or terminal published `ERROR` returns the stored result with zero provider activation. A matching `PASS` still reuses the approval. Changed applicable digest, checked-task set, task text, or required integration conflict revision restores `due` for an unresolved non-`PASS` unit; unrelated writes outside a scoped binding do not. A source change after `FINDINGS` restores eligibility for that section, while the same source change after a historical accepted task or section `PASS` does not make that approval due.
 
 The same guard applies to model starts, managed explicit starts, batch starts, recovery/adoption, unconsumed explicit retries, and concurrent starts. The final check runs after queued preparation and under the existing admission synchronization, before provider activation, so a record published during admission cannot be overwritten or duplicated. Bounded retries of an unfinished attempt that published no verdict, and discarded-input/stale-record handling, remain unchanged. Historical task `PASS` approvals retain their existing validity.
 
@@ -52,7 +52,7 @@ The same guard applies to model starts, managed explicit starts, batch starts, r
 
 Extend the logical review-close input to carry `needsRepair` separately from `uncovered` and `live`. A current `needs_repair` unit releases its own review refusal: if all outstanding review units are live or awaiting repair, allow the close without approval, `VIOLATION`, fresh-start steering, or a claim of live coverage. Preserve findings and open obligations for the next turn.
 
-Do not let the generic missing-portable-approval completion message recreate a review-start refusal for the same current `needs_repair` unit. Uncovered units still refuse with their actionable start; published `ERROR` retains its diagnostic and bounded handling without dispatching an unchanged ordinary round; independent checkpoint, verification, intake, and other obligations still apply. Archive, integration readiness, completion coverage, and managed merge still require their current `PASS` evidence.
+Do not let the generic missing-portable-approval completion message recreate a review-start refusal for the same current `needs_repair` unit. Uncovered units still refuse with their actionable start; a terminal published `ERROR` retains its diagnostic and bounded handling without dispatching an unchanged ordinary round; independent checkpoint, verification, intake, and other obligations still apply. Archive, integration readiness, completion coverage, and managed merge still require their current `PASS` evidence.
 
 **Alternative considered:** Make `FINDINGS` satisfy the review obligation. Rejected because it would weaken approval; `needs_repair` releases only the turn-close steering, not the approval boundary.
 
@@ -61,6 +61,8 @@ Do not let the generic missing-portable-approval completion message recreate a r
 Add optional `requestOwnerOverride` to `workflows start`. It is valid only for one explicit review unit and one review definition; reject it on batch starts, other actions, non-review definitions, and ambiguous selectors. When a matching non-`PASS` settlement suppresses the start, the host asks the owner directly through the existing question service, naming the unit, verdict, and unchanged digest. The model cannot supply the answer through tool arguments.
 
 Bind the one-use authorization to host-resolved workspace, change, rule, phase, unit identity, covered task ids, digest, optional scope digest, and the authoritative settlement fingerprint. Revalidate live coverage, stop state, binding, and settlement under the existing admission synchronization before consumption and again before activation. Denial, timeout, unavailable question service, changed binding/settlement, restart loss, or replay activates nothing. A matching `PASS` or live review takes precedence; an override never creates approval or readiness.
+
+The authorization covers one attempt and its bounded transport retries inside that round. It never replaces the prior blocking settlement: if the round ends without a new verdict (exhausted retries, discarded input, host restart, or cancellation), the prior `FINDINGS` or terminal `ERROR` remains authoritative and continues to suppress ordinary dispatch. Keep the failed attempt's diagnostic on the run instead of overwriting the unit's blocking record; a further unchanged attempt requires a new direct owner confirmation.
 
 **Alternative considered:** Let any `workflows start` be an owner exception. Rejected because the turn-close gate itself suggests starts and agents call the tool routinely; that is the loop being removed. A non-interactive gate cannot provide direct owner consent.
 
@@ -80,14 +82,15 @@ Use the existing repair guidance and verdict record facts at initial publication
 | Unrelated writes block valid review | Reuse existing scoped digest and coverage calculations; only the applicable binding matters |
 | Old runs or records lack new fields | Dispositions derive from existing records; no data migration and old verdicts remain authoritative |
 | Cancelling a run erases repair state | Derive `needs_repair` from the published record, not from run liveness; cancellation preserves the settlement |
-| A retryable transport failure is frozen like a published verdict | Keep unfinished-attempt retry classification separate from published `ERROR`; only published verdicts suppress ordinary starts |
+| A retryable transport failure is frozen like a published verdict | Keep unfinished-attempt retry classification separate from published `ERROR`; only current `FINDINGS` and terminal `ERROR` suppress ordinary starts |
+| A failed owner-authorized round erases the blocking findings | Preserve the prior settlement across exhausted retries, restart, cancellation, or discarded input; keep failure diagnostics on the run and require fresh confirmation for another try |
 | Mixed live, repair, and uncovered units confuse close | Evaluate each disposition independently; unsafe uncovered or independent obligations still refuse |
 
 ## Risk posture
 
 The trust boundary is the model tool interface versus the direct owner question service. Model-generated arguments, prior confirmations, run context, and another session's records are untrusted for authorizing an exceptional unchanged round; only a direct affirmative answer bound by the host to one explicit unit and its current settlement publication can authorize one use. Revalidate under the existing admission synchronization and again before activation. Denied, timed-out, unavailable, stale, replayed, stopped, or concurrently superseded confirmations activate nothing.
 
-Activating a reviewer for an unchanged current `FINDINGS` or terminal `ERROR` settlement without valid owner authorization is a security/gate bypass. Converting a non-`PASS` record into approval, losing or corrupting a persisted verdict, approving completion/archive/merge from `needs_repair`, or suppressing an eligible nonterminal transport retry is a P0 failure. A suppressed batch unit missing from the bounded report or a missing regression is P1 unless it causes one of those failures. The repair-round budget for additional P1-only fixes is zero; defer P1 observations beyond the approved scope.
+Activating a reviewer for an unchanged current `FINDINGS` or terminal `ERROR` settlement without valid owner authorization is a security/gate bypass. Converting a non-`PASS` record into approval, losing or corrupting a persisted verdict, replacing or clearing a prior blocking settlement when an owner-authorized round fails without a verdict, approving completion/archive/merge from `needs_repair`, or suppressing a legitimately eligible nonterminal transport retry (when no prior blocking settlement is preserved) is a P0 failure. A suppressed batch unit missing from the bounded report or a missing regression is P1 unless it causes one of those failures. The repair-round budget for additional P1-only fixes is zero; defer P1 observations beyond the approved scope.
 
 ## Migration Plan
 

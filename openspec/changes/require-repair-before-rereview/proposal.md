@@ -9,8 +9,9 @@ A settled `FINDINGS` or `ERROR` verdict at unchanged reviewed inputs can still t
 - Derive each review unit's disposition from existing authoritative evidence and live coverage: `approved`, `live`, `needs_repair`, `review_error`, or `due`.
 - Suppress ordinary review dispatch for unchanged inputs carrying a current `FINDINGS` or terminal published `ERROR` across model starts, managed starts, batch starts, recovery, and cross-session paths. Nonterminal transport, start, and discarded-input `ERROR` records keep their existing retry policy; only changed inputs, coverage, or direct owner authorization make another eligible round.
 - Permit a repair handoff close when the only outstanding review obligations are live reviews or current `FINDINGS` units in `needs_repair`. The close grants no approval, preserves the findings, records no `VIOLATION`, and issues no fresh-review steering.
-- Keep uncovered units and published `ERROR` diagnostics subject to their existing bounded close handling.
+- Keep uncovered units and terminal published `ERROR` diagnostics subject to their existing bounded close handling.
 - Add an optional `requestOwnerOverride` flag to `workflows start` for one explicitly selected review unit. The host asks the owner directly and binds the one-use confirmation to the exact workspace, unit, coverage, digest, and settlement publication.
+- Preserve the prior blocking `FINDINGS` or terminal `ERROR` when an owner-authorized exceptional round ends without a new verdict; a failed attempt never clears findings or opens another ordinary round.
 - Make repair guidance consistent across settlement, status, recovery, close, and readiness surfaces: repair reproduced P0s, defer P1s locally, and re-review after reviewed inputs change. Remove ordinary fresh-round commands as an alternative to repair.
 
 Review severity, P0 acceptance, reviewer eligibility, engine round eligibility, approval records, archive rules, integration readiness, and managed merge authorization remain unchanged.
