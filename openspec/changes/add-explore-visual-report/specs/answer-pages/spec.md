@@ -46,13 +46,14 @@ The lead agent SHALL use synthetic demonstration data and exclude credentials, s
 
 ### Requirement: Page from a drafted source
 
-The agent SHALL render a compact Markdown draft with the bundled CLI for a requested page, a qualifying complex explanation, or an eligible substantive Explore report. Explore's text-only rules and fallback for missing or incompatible skills MUST override automatic rendering. The CLI MUST produce one self-contained HTML file. The agent MUST NOT hand-write HTML, CSS, or SVG coordinates except for the bounded HTML and CSS prototype permitted in Explore reports.
+The agent SHALL render a compact Markdown draft with the bundled CLI for a requested page, a qualifying complex explanation, or an eligible Explore report. An explicit page or visual explanation request takes precedence over automatic exclusions. Explore's missing or incompatible skill fallback applies to both paths. The CLI MUST produce one self-contained HTML file. Hand-written HTML, CSS, and SVG coordinates are forbidden except for bounded Explore prototype HTML and CSS.
 
 #### Scenario: Requested page
 
 - **GIVEN** a compatible rendering skill is available
-- **WHEN** the user asks for a visual explanation or a page
-- **THEN** the agent renders the drafted page with the bundled CLI and returns the rendered file
+- **WHEN** the user explicitly asks for a visual explanation or a page
+- **THEN** the agent renders the drafted page with the bundled CLI and returns the rendered file subject to the applicable rendering and verification fallback
+- **AND** an automatic exclusion for a simple answer or minor clarification does not suppress the explicit request
 
 #### Scenario: Proactive page for a complex explanation
 
@@ -62,15 +63,23 @@ The agent SHALL render a compact Markdown draft with the bundled CLI for a reque
 
 #### Scenario: Simple answer stays text
 
-- **WHEN** the answer is a one-line fact, a code-change reply that is only a diff, an internal delegated report returned to a parent agent, a minor Explore clarification that leaves the proposal unchanged, or a request for plain text
+- **GIVEN** the user has not explicitly requested a page or visual explanation
+- **WHEN** the answer is a one-line fact, a code-change reply that is only a diff, an internal delegated report returned to a parent agent, a minor Explore clarification that leaves the proposal unchanged, or a request for plain text only
 - **THEN** the agent answers in text and renders no page
 
 #### Scenario: An Explore clarification explains an existing flow
 
 - **GIVEN** the loaded Explore skill classifies a follow-up as a minor clarification that leaves the proposal unchanged
-- **WHEN** the answer explains a previously proposed flow or sequence of state transitions
+- **WHEN** the answer explains a previously proposed flow or sequence of state transitions without an explicit request for a page or visual explanation
 - **THEN** the Explore text-only exception takes precedence over the general automatic rendering policy
 - **AND** the agent neither creates a page nor updates the existing report
+
+#### Scenario: An Explore clarification explicitly requests a page
+
+- **GIVEN** the current Explore investigation already has a report and a compatible rendering skill is available
+- **WHEN** the user explicitly requests an HTML page repeating the existing state sequence without changing the proposal
+- **THEN** the agent renders the clarification at the existing report path and repeats the applicable verification checks
+- **AND** it presents the updated report without creating a second page for the investigation
 
 #### Scenario: Delegated research contributes to a user-facing reply
 
@@ -89,17 +98,18 @@ The agent SHALL render a compact Markdown draft with the bundled CLI for a reque
 
 - **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the packaged skill
 - **AND** the resolved skill lacks a compatible offline adapter policy
-- **WHEN** an Explore answer would otherwise trigger automatic rendering
+- **WHEN** an Explore report is explicitly requested or would otherwise trigger automatic rendering
 - **THEN** the agent respects the local override and follows the Explore unavailable-skill fallback without rendering or writing report artifacts
 - **AND** it preserves the chat answer, states that no report was produced, and omits missing or stale report links and presentation cards
 
 ### Requirement: Workspace page and presentation
 
-The draft MUST be written inside the session workspace and rendered by file path so the CLI saves no draft copy of its own. The page MUST be written under `<workspace>/.tmp/answers/`, never in a home or system temporary directory. The agent SHALL call `present` with the absolute page path and end the reply with a link to it. Its own accompanying text MUST stay within 2–3 lines without repeating the page content. Required verbatim quotations and their attribution MUST be excluded from this limit.
+The agent MUST render a draft by its workspace file path to avoid saved copies. The page MUST stay under `<workspace>/.tmp/answers/`, never in a home or system temporary directory. After applicable checks and handling any defects, the agent SHALL call `present` with the final absolute path and end its 2–3 lines of commentary with a link to it. The commentary MUST NOT repeat page content. Required verbatim quotations and attribution are outside this limit.
 
 #### Scenario: Page delivered inside the app
 
-- **WHEN** a page renders successfully
+- **GIVEN** rendering succeeds and the agent has completed the applicable verification or fallback procedure
+- **WHEN** the agent delivers the resulting page
 - **THEN** the file exists under the workspace `.tmp/answers/`, the reply carries a link to it, and the page is presented as a deliverable card
 
 #### Scenario: No writes outside the workspace
@@ -117,13 +127,21 @@ The draft MUST be written inside the session workspace and rendered by file path
 #### Scenario: An Explore report is refined
 
 - **GIVEN** the lead agent has already presented a report for the current investigation
-- **WHEN** an eligible material refinement requires an updated report and a compatible rendering skill remains available
+- **WHEN** an eligible material refinement or explicit page request requires an updated report and a compatible rendering skill remains available
 - **THEN** the revised page is rendered at the same absolute path
-- **AND** the agent presents and links the updated page without producing a second report for the investigation
+- **AND** the agent completes the applicable verification or fallback procedure before presenting and linking the updated page
+
+#### Scenario: Visual inspection finds a defect after successful rendering
+
+- **GIVEN** an Explore report renders successfully and its controls work
+- **WHEN** the lead agent observes clipping, overlapping content, or unreadable text
+- **THEN** the agent attempts correction and repeats the affected checks before presentation
+- **AND** if verification remains unsuccessful, it prefers a verified static storyboard and discloses remaining limitations
+- **AND** it never presents a known defective page as verified
 
 ### Requirement: Always-on trigger section
 
-The plugin SHALL register one always-on system-prompt section `dsh-studio:answer-page` at order 140. Before composing a reply it SHALL direct the agent to load `answer-me-with-html` and render one page automatically for a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings, or state machine. It MUST defer to Explore's text-only rules and exclude delegated reports to a parent. With `alwaysOn: false` the plugin SHALL register only the skill.
+The plugin SHALL register one always-on system-prompt section `dsh-studio:answer-page` at order 140. Before composing a reply it SHALL direct the agent to load `answer-me-with-html` and render one page automatically for a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings, or state machine. It MUST defer to Explore's automatic exclusions and exclude delegated reports to a parent. With `alwaysOn: false` the plugin SHALL register only the skill.
 
 #### Scenario: Default prompt
 
@@ -139,9 +157,15 @@ The plugin SHALL register one always-on system-prompt section `dsh-studio:answer
 #### Scenario: Explore text-only rules override the trigger
 
 - **GIVEN** the automatic trigger is registered and the Explore skill is loaded
-- **WHEN** a minor clarification matches the general flow or state-machine trigger without changing the proposal
+- **WHEN** a minor clarification matches the general flow or state-machine trigger without changing the proposal or explicitly requesting a page or visual explanation
 - **THEN** the section's wording defers to the Explore text-only rules
 - **AND** the agent answers in text without creating or updating a page
+
+#### Scenario: An explicit request bypasses automatic exclusions
+
+- **GIVEN** the automatic trigger is registered and a compatible rendering skill is available
+- **WHEN** the user explicitly requests HTML for a clarification that would otherwise stay in text
+- **THEN** the agent applies the requested-page policy independently of the automatic exclusions
 
 #### Scenario: Configuration opt-out
 
@@ -171,7 +195,7 @@ The section SHALL state that "stop answer pages" suspends automatic page creatio
 #### Scenario: Suspension applies to Explore refinements
 
 - **GIVEN** an Explore report exists and the user has suspended answer pages
-- **WHEN** a substantive follow-up changes the proposal
+- **WHEN** a substantive follow-up changes the proposal without explicitly requesting a page or visual explanation
 - **THEN** the lead agent provides its chat reply without automatically rendering a new page or updating the existing report
 
 #### Scenario: Upstream reminder stays off

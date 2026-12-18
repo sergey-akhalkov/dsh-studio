@@ -4,7 +4,7 @@
 
 ### Requirement: Lead-owned Explore visual report
 
-The Explore addendum SHALL direct the lead to produce one self-contained HTML report with `answer-me-with-html` by default for each substantive investigation. The report SHALL summarize findings and distinguish observed behavior, proposals, and open questions. Pure fact lookups, minor clarifications that leave the proposal unchanged, explicit plain-text requests, and suspended pages MUST stay text-only. These exceptions SHALL override automatic page triggers.
+The Explore addendum SHALL direct the lead to produce one self-contained HTML report with `answer-me-with-html` by default for each substantive investigation. It SHALL distinguish findings, proposals, and open questions. Explicit page or visual explanation requests take precedence over automatic exclusions. Without such a request, fact lookups, minor clarifications that leave the proposal unchanged, and suspended pages MUST stay text-only. Plain-text-only requests MUST stay in chat.
 
 #### Scenario: Substantive investigation receives a visual report
 
@@ -21,33 +21,42 @@ The Explore addendum SHALL direct the lead to produce one self-contained HTML re
 
 #### Scenario: A simple exchange stays in chat
 
+- **GIVEN** the user has not explicitly requested a page or visual explanation
 - **WHEN** the user requests a single verifiable fact or a minor clarification that leaves the proposal unchanged
 - **THEN** the lead agent answers in text without creating or updating a report
 
 #### Scenario: A minor clarification matches an automatic page trigger
 
 - **GIVEN** an Explore investigation already has a report and the automatic answer-page trigger is active
-- **WHEN** the user asks the lead agent to repeat the previously proposed sequence of state transitions without changing the proposal
+- **WHEN** the user asks the lead agent to repeat the previously proposed sequence of state transitions without changing the proposal or explicitly requesting a page or visual explanation
 - **THEN** the lead agent answers in text even though the explanation matches the ordinary flow or state-machine trigger
 - **AND** it neither creates a report nor updates the existing report
 
+#### Scenario: The user explicitly requests HTML for a minor clarification
+
+- **GIVEN** an Explore investigation already has a report and a compatible answer-page skill is available
+- **WHEN** the user explicitly asks for an HTML explanation of the previously proposed sequence of state transitions without changing the proposal
+- **THEN** the lead agent renders the requested clarification at the existing report path
+- **AND** it repeats the applicable verification checks and presents the updated report without creating a second report
+
 #### Scenario: The user requests plain text
 
-- **WHEN** the user explicitly requests a plain-text answer to a substantive Explore question
+- **WHEN** the user explicitly requests a plain-text-only answer to a substantive Explore question
 - **THEN** the lead agent answers in text without creating or updating a report
 
 #### Scenario: Answer pages are suspended
 
 - **GIVEN** the user has said "stop answer pages" during the session
-- **WHEN** the user continues a substantive Explore investigation
+- **WHEN** the user continues a substantive Explore investigation without explicitly requesting a page or visual explanation
 - **THEN** the lead agent provides the chat answer without automatically creating or updating a report
 
 ### Requirement: Explore report availability and fallback
 
-The Explore addendum SHALL preserve project and user skill precedence and require a compatible offline adapter policy before any report write. If `answer-me-with-html` is missing, its resolved instructions lack that policy, or rendering fails after permitted retries, the lead MUST preserve the chat answer, state that no report was produced, and omit missing or stale report links and presentation cards.
+The Explore addendum SHALL preserve project and user skill precedence and require a compatible offline adapter policy before any report write. If a requested or eligible report cannot be produced because `answer-me-with-html` is missing, its resolved instructions lack that policy, or rendering fails after permitted retries, the lead MUST preserve the chat answer, state that no report was produced, and omit missing or stale report links and presentation cards.
 
 #### Scenario: A report cannot be produced
 
+- **GIVEN** a report is explicitly requested or qualifies for automatic rendering
 - **WHEN** the answer-page skill is unavailable or rendering fails after the permitted retries
 - **THEN** the lead agent preserves the chat answer and states that no report was produced
 - **AND** it does not present a missing or stale report as the result of the investigation
@@ -56,25 +65,25 @@ The Explore addendum SHALL preserve project and user skill precedence and requir
 
 - **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the packaged skill
 - **AND** the resolved skill lacks a compatible policy for offline rendering, workspace-confined writes, and bounded Explore prototypes
-- **WHEN** a substantive Explore investigation qualifies for a report
+- **WHEN** an Explore report is explicitly requested or qualifies for automatic rendering
 - **THEN** the lead agent respects the local skill's precedence and performs no report writes or rendering
 - **AND** it preserves the chat answer, states that no report was produced, and presents no report link or card
 
 #### Scenario: A previous report exists when the adapter becomes unavailable
 
 - **GIVEN** an Explore investigation already has a report
-- **WHEN** a material refinement requires an update and the resolved answer-page skill lacks a compatible offline adapter policy
+- **WHEN** a material refinement or explicit page request requires an update and the resolved answer-page skill lacks a compatible offline adapter policy
 - **THEN** the lead agent leaves the existing report unchanged and provides the updated answer in chat
-- **AND** it states that no report was produced for the refinement and does not present the previous report as current
+- **AND** it states that no report was produced for the follow-up and does not present the previous report as current
 
 ### Requirement: Material refinements update the existing Explore report
 
-When a substantive follow-up changes the proposal and remains eligible for a report, the lead agent SHALL update the existing report at the same workspace path and repeat the applicable verification checks. It MUST preserve the existing delegation, answer-page suspension, and report availability rules.
+When a substantive follow-up changes the proposal and remains eligible for a report, or the user explicitly requests a page for the same investigation, the lead agent SHALL reuse the existing report path and repeat the applicable verification checks. It MUST preserve delegation and report availability rules. Automatic updates remain subject to answer-page suspension.
 
 #### Scenario: A new constraint changes the proposal
 
 - **GIVEN** an Explore investigation already has a report, a compatible answer-page skill is available, and delegation and answer pages remain active
-- **WHEN** the user supplies a constraint that changes the proposed interaction
+- **WHEN** the user supplies a constraint that changes the proposed interaction without requesting plain text only
 - **THEN** the lead agent continues the discussion with the same Codex child
 - **AND** it updates the report and its affected prototype states at the existing path
 - **AND** it verifies the revised report before describing the changes as verified
@@ -91,7 +100,8 @@ The Explore addendum SHALL permit the lead agent to write only the report draft,
 
 #### Scenario: The lead agent prepares a report
 
-- **WHEN** a substantive Explore answer qualifies for a visual report and a compatible offline adapter policy is available
+- **GIVEN** a compatible offline adapter policy is available
+- **WHEN** an Explore report is explicitly requested or qualifies for automatic rendering
 - **THEN** the lead agent can create the temporary report artifacts without requesting separate permission to capture a change
 - **AND** all report-related writes remain under the workspace `.tmp/answers/` directory
 
@@ -108,11 +118,11 @@ The Explore addendum SHALL permit the lead agent to write only the report draft,
 
 ### Requirement: Explore prototypes demonstrate relevant user-visible behavior
 
-The lead agent SHALL include a clearly labelled illustrative prototype when it helps the user evaluate a proposed interface, interaction, state transition, or visible outcome. The prototype MUST reflect the current project's visual design and interaction patterns, use synthetic data, and demonstrate a hardcoded scenario through manually navigable steps with animated transitions.
+The lead agent SHALL include a clearly labelled illustrative prototype when it helps the user evaluate a proposed interface, interaction, state transition, or visible outcome. The prototype MUST reflect the current project's visual design and interaction patterns, use synthetic data, and demonstrate a hardcoded scenario through manually navigable steps with animated transitions, subject to the verification fallback.
 
 #### Scenario: A new interface is proposed
 
-- **GIVEN** the project contains an existing interface with identifiable visual conventions
+- **GIVEN** the project contains an existing interface with identifiable visual conventions and interactive verification succeeds
 - **WHEN** the investigation proposes a new user-facing feature
 - **THEN** the report includes a prototype that follows the project's existing layout, controls, typography, and colors
 - **AND** the user can advance through the proposed interaction, inspect its outcome, and return to an earlier state
@@ -136,7 +146,7 @@ The lead agent SHALL include a clearly labelled illustrative prototype when it h
 
 ### Requirement: Explore visual reports require verification
 
-The lead agent SHALL verify that the rendered report opens and displays its intended content. For a prototype, it SHALL inspect visual consistency with the project and exercise the demonstrated interactions before claiming they work. When interactive verification is unavailable, the lead agent SHALL prefer a verified static storyboard and MUST disclose any remaining verification limits.
+The lead agent SHALL check opening, readability, visual consistency, and demonstrated interactions where possible. It MUST correct and recheck observed display or interaction defects before claiming success. When correction or interactive verification is unavailable, it SHALL prefer a verified static storyboard and disclose remaining defects and unverified aspects. A known defective report MUST NOT be presented as verified.
 
 #### Scenario: An interactive prototype passes verification
 
@@ -149,8 +159,22 @@ The lead agent SHALL verify that the rendered report opens and displays its inte
 
 - **GIVEN** the renderer reports success
 - **WHEN** a demonstrated control fails to reach its intended state
-- **THEN** the lead agent corrects and rechecks the demonstration or replaces it with a verified static storyboard
-- **AND** it does not describe the failed interaction as working
+- **THEN** the lead agent attempts to correct and recheck the demonstration
+- **AND** if the interaction remains defective, it follows the verification fallback and does not describe the failed interaction as working
+
+#### Scenario: Rendering and interactions succeed but the display is defective
+
+- **GIVEN** the renderer reports success and every demonstrated transition reaches its intended state
+- **WHEN** visual inspection reveals a clipped final-state label, overlapping content, or unreadable text
+- **THEN** the lead agent corrects the display defect where possible, renders again, and rechecks the affected layout and interactions
+- **AND** successful rendering and working transitions alone do not establish visual acceptance
+
+#### Scenario: A detected defect cannot be resolved
+
+- **GIVEN** a display or interaction defect remains unresolved or cannot be rechecked
+- **WHEN** the lead agent prepares the report for delivery
+- **THEN** it prefers a verified static storyboard showing the intended states when one can be produced
+- **AND** it discloses any remaining defects or verification limits and does not present a defective or unchecked result as verified
 
 #### Scenario: Interactive verification is unavailable
 
