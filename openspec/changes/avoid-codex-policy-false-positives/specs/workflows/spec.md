@@ -98,9 +98,10 @@ applicable prior findings, evidence, and reviewer thread continuity.
 ### Requirement: Policy refusal admission
 
 A current `CYBER_POLICY` review record SHALL prevent automatic and model-initiated redispatch of
-the affected review unit against unchanged reviewed inputs. The restriction SHALL survive session
-changes, host restarts, and run recovery. It MUST NOT approve the unit, consume another transport
-attempt, or prevent independent eligible units from starting.
+the affected review unit against unchanged reviewed inputs. Refusal matching SHALL use actual
+reviewed content with the applicable snapshot exclusions and artifact normalization. The restriction
+SHALL survive session changes, host restarts, and run recovery. It MUST NOT approve the unit,
+consume another transport attempt, or prevent independent eligible units from starting.
 
 #### Scenario: Repeated model start is refused
 
@@ -148,6 +149,36 @@ attempt, or prevent independent eligible units from starting.
 
 - **WHEN** the host restarts, another session opens, an unrelated file changes, or a spec-review task checkbox changes without changing the normalized reviewed plan digest
 - **THEN** the refusal remains effective for the unchanged review inputs
+
+#### Scenario: Live-fallback refusal uses reviewed content identity
+
+- **WHEN** an unscoped task or section review publishes a `CYBER_POLICY` refusal through the live-worktree fallback
+- **THEN** the engine SHALL retain the refused attempt's reviewed content identity using the same worktree input selection, change-artifact normalization, and coverage rules as the corresponding snapshot review
+- **AND** the authoritative verdict SHALL retain its original prepared digest
+- **AND** a difference in the ordinary live worktree digest alone MUST NOT establish that the reviewed inputs changed
+- **AND** switching between snapshot and live-fallback execution MUST NOT independently clear the refusal
+
+#### Scenario: Another task's approval preserves a live-fallback refusal
+
+- **WHEN** two already checked standalone tasks A and B have no scoped input binding, A publishes a live-fallback `CYBER_POLICY` refusal, and B subsequently publishes its portable approval under the same change's `reviews/` directory
+- **AND** A's reviewed implementation and normalized change artifacts remain unchanged
+- **THEN** repeated explicit `workflows start` requests for A SHALL produce zero additional reviewer activations even when the ordinary live worktree digest changes
+- **AND** the engine SHALL preserve A's authoritative refusal and original verdict digest without creating an eligible pending retry
+- **AND** B's valid approval SHALL remain unaffected
+- **AND** the same restriction SHALL apply after host recovery
+
+#### Scenario: A material implementation change permits a new live-fallback round
+
+- **WHEN** an implementation input covered by a live-fallback policy refusal changes and the engine verifies the resulting difference in reviewed content
+- **THEN** the next eligible explicit request SHALL permit a fresh review under the existing admission rules
+- **AND** the prior refusal grants no approval for the revised inputs
+
+#### Scenario: Unverifiable reviewed inputs preserve the refusal
+
+- **WHEN** a confirmed policy refusal applies to the selected review unit and the engine cannot establish its refused input baseline or reliably compare the applicable current reviewed inputs
+- **THEN** the engine SHALL retain the admission restriction and report the unavailable comparison
+- **AND** missing digest candidates, an unreadable input tree, or an unavailable artifact digest MUST NOT establish a material input change
+- **AND** no automatic or ordinary model-initiated reviewer activation SHALL occur
 
 #### Scenario: Operator requests a review after external resolution
 

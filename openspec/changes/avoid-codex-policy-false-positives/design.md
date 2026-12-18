@@ -353,8 +353,8 @@ a review finding.
 
 ### 5. Bind refusal admission to the actual reviewed inputs
 
-Use the existing authoritative review record and existing scope-specific
-digest calculations. No additional persistent refusal store is required.
+Use the existing authoritative review record and scope-specific digest
+calculations. No additional persistent refusal store is required.
 
 The admission decision identifies the workspace, review rule and store,
 change, review phase, and task or section unit. It then determines whether
@@ -363,25 +363,96 @@ the refused reviewed inputs still apply.
 | Review scope | Refusal matching inputs |
 | --- | --- |
 | Whole specification | Current normalized change-artifact digest |
-| Task | Task identity and current prepared implementation digest |
-| Section | Section identity, exact covered checked-task set, and current prepared implementation digest |
+| Task | Task identity and current reviewed implementation and artifact content |
+| Section | Section identity, exact covered checked-task set, and current reviewed implementation and artifact content |
 | Integration | Current prepared integration digest and applicable conflict-resolution identity |
 
 Use an existing valid `scopeDigest` when the review has a scoped input
-binding. Otherwise use the existing applicable full-digest calculation.
-Preserve the accepted snapshot and live-fallback digest representations.
+binding. Preserve the existing scoped tree calculation and exact coverage
+comparison.
 
 For specification review, checkbox-only changes and unrelated worktree
 writes retain their existing normalization and cannot clear the refusal.
 
-For task and section review, the historical treatment of successful
-approvals remains unchanged. A policy refusal requires a separate current-input
-comparison when an explicit fresh review is requested. Reuse
-`currentReviewUnitDigests()`, `preparedReviewDigest()`, the existing scoped
-tree calculation, and the existing coverage comparison.
+**Unscoped task and section reviews**
 
-A materially changed implementation can therefore become eligible without
-invalidating a historical `PASS` for another task.
+Preserve the existing verdict digest calculations for both snapshot and
+live-fallback execution. A live-fallback verdict may bind
+`worktreeDigest()`, which incorporates Git status, revision information,
+and changes to portable approval files. A difference in that digest alone
+cannot establish that reviewed inputs changed.
+
+For policy refusal admission, use a content identity with the same input
+selection and normalization as a snapshot review.
+
+1. For a snapshot attempt, reuse the prepared snapshot tree and frozen
+   change-artifact digest.
+2. For a live-fallback attempt, obtain the reviewed content tree through
+   `reviewInputTree()` and the normalized change-artifact digest through
+   `specDigest()` or the equivalent already prepared artifact digest.
+3. Apply `preparedReviewDigest()` with that content tree, normalized
+   artifact digest, and applicable section coverage. Retain the existing
+   task identity and section membership checks.
+4. Capture this identity from the inputs prepared for the attempt.
+   Preserve existing live mutation guards and publication checks.
+   Never reconstruct the refused attempt's baseline from a later
+   worktree state.
+5. Persist the resulting identity as an optional `refusalInputDigest`
+   on the authoritative local `CYBER_POLICY` record for an unscoped
+   task or section review. A snapshot attempt can reuse its existing
+   equivalent prepared digest.
+
+`reviewInputTree()` supplies the Git-visible implementation content
+outside the change directory, with the existing snapshot exclusions.
+The change artifacts are incorporated separately through `specDigest()`,
+which excludes the change-root `reviews/` approval directory, normalizes
+task checkbox state and line endings, and binds the effective
+`skip_specs` declaration.
+
+The combined identity preserves actual implementation and artifact
+changes while excluding portable approval publication and other
+established non-input state.
+
+The additional refusal identity is local admission evidence. Preserve
+the original `record.digest`, `scopeDigest`, reviewed revision, tree
+evidence, reviewer prompt digest, and portable approval format. Do not
+change `worktreeDigest()` or the existing verdict acceptance contract.
+
+**Current-input comparison**
+
+Before admitting another review, recompute the applicable reviewed-input
+identity using the same scope, input selection, normalization, and coverage
+as the refused attempt. Apply the same comparison at the scheduler's
+final activation boundary using its prepared inputs.
+
+For an unscoped task or section refusal, compare the current content
+identity with the stored `refusalInputDigest`. A transition between
+snapshot and live-fallback execution cannot establish a material input
+change by itself.
+
+Reuse `currentReviewUnitDigests()` and existing verdict digest comparisons
+where their evidence establishes equivalence. Failure to reproduce the
+original live-fallback verdict digest is insufficient evidence of changed
+reviewed content.
+
+Distinguish three comparison outcomes.
+
+- Equivalent reviewed inputs retain the refusal.
+- A verified material change to the reviewed inputs permits ordinary
+  eligibility evaluation for a new round.
+- Unavailable or inconclusive comparison retains the refusal and reports
+  the unavailable evidence.
+
+If a confirmed refusal lacks a usable comparison baseline, or the engine
+cannot obtain the required current tree, artifacts, scope, or coverage,
+retain the restriction unless existing trusted evidence establishes the
+applicable comparison. Never treat missing digest candidates or a failed
+read as proof of input change.
+
+For task and section review, the historical treatment of successful
+approvals remains unchanged. A materially changed implementation can
+become eligible without invalidating a historical `PASS` for another
+task.
 
 For integration review, preserve conflict identity checks. Clean integration
 coverage that applies to an existing `PASS` cannot turn a refusal into
@@ -391,26 +462,32 @@ Reviewer id, provider, model, reasoning effort, owning Session, thread id,
 timestamps, and run id are excluded from the input-change decision. These
 values remain relevant to execution and provenance.
 
-When a matching refusal exists and the engine cannot establish current input
-identity, it will retain the blocked state and report the unavailable
-comparison. An unreadable digest is not evidence that the underlying work
-has changed.
-
 The restriction applies only to the affected review unit. Independent units
 continue through the existing parallel admission rules.
 
-**Rationale.** The refused operation concerns a particular set of reviewed
-inputs. Reusing the existing digest definitions gives the admission decision
-the same scope as the review evidence and avoids a second interpretation of
-what constitutes a change.
+**Rationale.** Portable approval publication changes the Git worktree
+without changing the reviewed implementation or normalized change
+artifacts. The snapshot content tree and artifact normalization already
+define the reviewed input set. Reusing them for refusal admission allows
+the engine to recognize unchanged inputs across execution modes while
+preserving existing verdict and approval contracts.
 
 **Alternatives considered**
 
+- Comparing only the live-fallback verdict digest would allow publication
+  of another task's approval to clear the refusal.
+- Changing `worktreeDigest()` globally would alter unrelated worktree
+  evidence and existing verdict semantics.
+- Recomputing both sides of the comparison after refusal publication
+  would lose the original reviewed-input baseline.
+- Treating an unavailable comparison as an input change would permit
+  automatic redispatch without evidence of remediation.
 - A cooldown permits the same refused request after an arbitrary delay.
 - A session-local counter disappears after recovery and fails across sessions.
 - A restriction keyed by reviewer configuration can be cleared by a routing
   change without addressing the reviewed work.
 - A workspace-wide restriction would unnecessarily block independent changes.
+
 
 ### 6. Enforce the admission decision before explicit-start shortcuts
 
@@ -928,9 +1005,11 @@ rounds. Only a current `PASS` satisfies the review obligation.
   `0.2.2-rc.2` result shape directly and preserve ordinary failure
   handling when neither trusted source supplies policy evidence.
 
-- [A later write accidentally clears an unchanged refusal] → Use the
-  existing normalized, scoped, and prepared digest calculations with exact
-  coverage and conflict identity checks.
+- [Publication of another task's approval clears an unchanged live-fallback
+  refusal] → Capture the refused attempt's reviewed content identity using
+  the snapshot input selection and normalized change artifacts. Compare
+  that identity independently of the original live-fallback verdict
+  digest. Preserve the refusal when equivalence cannot be established.
 
 - [A legitimate repair remains blocked by historical task settlement] →
   Compare current implementation inputs during explicit policy recovery
@@ -964,9 +1043,11 @@ rounds. Only a current `PASS` satisfies the review obligation.
   run is unavailable] → Fail closed for that override and report the missing
   authenticated evidence. Preserve ordinary admission for revised inputs.
 
-- [Additional digest checks increase start latency] → Perform policy-specific
-  comparisons only when a validated refusal record exists and reuse already
-  prepared input facts whenever available.
+- [Additional digest checks increase start latency] → Reuse prepared
+  snapshot trees, normalized artifact digests, and valid scoped bindings.
+  Compute the additional content identity for unscoped live-fallback
+  task and section attempts during preparation. Perform subsequent
+  policy-specific comparisons only for validated refusal records.
 
 - [Shorter instructions weaken review coverage] → Test complete rendered
   prompts, preserve mandatory evidence and severity rules, and include
@@ -1108,6 +1189,43 @@ The representative incident regression will deliver a confirmed policy
 failure and then issue the ordinary explicit starts that previously created
 additional review rounds. The provider activation count must remain one
 for the unchanged refused inputs.
+
+Add a live-fallback regression for independent task approval publication.
+
+1. Create a temporary Git workspace with two already checked standalone
+   tasks A and B in the same change, outside sections declaring owned
+   paths. Verify that A has no scoped digest binding.
+2. Force the supported live-fallback review path for A and return a
+   confirmed `CYBER_POLICY` failure.
+3. Retain A's original verdict digest, reviewed-input identity, refusal
+   record, and provider activation count.
+4. Publish B's valid portable approval under
+   `openspec/changes/<change>/reviews/<taskId>.json` without changing
+   the reviewed implementation or change artifacts.
+5. Verify that the ordinary live worktree digest changes while A's
+   reviewed content identity remains equivalent.
+6. Issue repeated explicit `workflows start` requests for A. Assert zero
+   additional reviewer activations, no pending explicit retry, no
+   replacement review record, and preservation of A's original refusal
+   and B's approval.
+7. Repeat admission after host recovery and with snapshot preparation
+   available again. Verify that changing the execution mode cannot clear
+   A's refusal.
+8. Modify an actual implementation input reviewed by A. Verify that the
+   content identity changes and the next eligible explicit request
+   admits one fresh round under the existing review rules.
+
+Exercise the corresponding unscoped section comparison with unchanged
+coverage. Verify separately that changed covered tasks retain their
+existing eligibility behavior.
+
+Add negative cases for unavailable `reviewInputTree()` results,
+unreadable normalized artifacts, and an unavailable refusal comparison
+baseline. Assert that an inconclusive comparison preserves the refusal
+and produces zero additional activations.
+
+Verify that the original verdict digest, live mutation guard, scoped
+review bindings, and historical approval semantics remain unchanged.
 
 Add a separate restart regression for an interrupted operator-confirmed
 round.
