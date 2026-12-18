@@ -276,7 +276,7 @@ user gates SHALL remain in effect for the fix phase.
 
 #### Scenario: Discovery writes no code
 
-- **WHEN** an exploratory, refactoring, or tokenomics discovery job completes
+- **WHEN** an exploratory, refactoring, performance, or tokenomics discovery job completes
 - **THEN** tracked working-tree files, indexes, and the OpenSpec change set are unchanged
 
 #### Scenario: The issue cap applies
