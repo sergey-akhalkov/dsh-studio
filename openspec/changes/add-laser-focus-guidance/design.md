@@ -29,13 +29,14 @@ respecting the same concurrency limit at every instant. The named session histor
 
 ### 1. Keep a stable set of changes through delivery
 
-Prepend four sentences to the first `## Delegate only to parallelize` bullet:
+Prepend the compressed laser-focus and spare-capacity clause to the first
+`## Delegate only to parallelize` bullet:
 
-> Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.
+> Laser focus: pick what capacity allows, finish same set, release if authorized; use all spare capacity on other ready authorized work until set needs it.
 
-Keep the existing `One agent is the default.` sentence and the rest of the bullet unchanged. The
-clause lives in the existing always-on section, not a new one. After the edit the longest rendered
-policy section stays within the enforced 6,900-byte and 1,725-estimated-token ceilings.
+Keep `One agent default.` and the rest of the bullet unchanged. The clause lives in the existing
+always-on section, not a new one. After the edit the longest rendered policy section stays within
+the enforced 6,300-byte and 1,575-estimated-token ceilings.
 
 A concurrency limit alone cannot prevent fragmented execution. Select the smallest set of
 authorized changes that can use available capacity productively. Keep its membership stable across
