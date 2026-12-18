@@ -792,25 +792,46 @@ describe('shared Change Lead capacity accounting', () => {
   })
 
   it('evaluates each candidate checkout independently of order without substituting the pinned revision', async () => {
-    const parent = leadFixture(0, false)
-    const make = async (baseRevision: string): Promise<string> => {
-      const gamma = writeExecutionFixture({
-        executionId: `exec-gamma-${baseRevision}`,
-        change: 'gamma',
-        laneId: 'gamma#1',
-      })
-      const lane = gamma.lane.baseRevision === undefined ? gamma.lane : gamma.lane
-      const execution = {
-        ...gamma.execution,
-        lanes: gamma.execution.lanes.map((entry) =>
-          entry.id === lane.id ? { ...entry, baseRevision } : entry,
-        ),
+    const parent: ChangeLeadAssignment = {
+      ...leadFixture(0, false),
+      delivery: { ...leadFixture(0, false).delivery, implementationRevision: 'impl-v1' },
+    }
+    const entry = (executionId: string, laneId: string, baseRevision?: string) => {
+      const fixture = writeExecutionFixture({ executionId, change: 'gamma', laneId })
+      const authorization = {
+        ...fixture.authorization,
+        authorizationId: `auth-${executionId}`,
       }
+      const lane: ExecutionLane = {
+        ...fixture.lane,
+        ...(baseRevision === undefined ? {} : { baseRevision }),
+      }
+      const execution = {
+        ...fixture.execution,
+        authorizationId: authorization.authorizationId,
+        lanes: [lane],
+      }
+      return { execution, authorization, lane }
+    }
+    const run = async (options: {
+      readonly bases?: readonly [string | undefined, string | undefined]
+      readonly checkouts?: Readonly<Record<string, string>>
+      readonly reverse?: boolean
+    }): Promise<string[]> => {
+      const oldEntry = entry('exec-gamma-old', 'gamma#1', options.bases?.[0])
+      const implEntry = entry('exec-gamma-impl', 'gamma#2', options.bases?.[1])
+      const entries = options.reverse ? [implEntry, oldEntry] : [oldEntry, implEntry]
       const state: ExecutionRegistryState = {
         ...EMPTY_EXECUTION_REGISTRY,
-        executions: { [execution.executionId]: execution },
-        authorizations: { [gamma.authorization.authorizationId]: gamma.authorization },
-        lanes: { [`${execution.executionId}\u0000${lane.id}`]: { ...lane, baseRevision } },
+        executions: Object.fromEntries(
+          entries.map((item) => [item.execution.executionId, item.execution]),
+        ),
+        authorizations: Object.fromEntries(
+          entries.map((item) => [item.authorization.authorizationId, item.authorization]),
+        ),
+        lanes: Object.fromEntries(
+          entries.map((item) => [`${item.execution.executionId}\u0000${item.lane.id}`, item.lane]),
+        ),
         changeLeads: { 'change-00': parent },
         changeDependencies: {
           'gamma->change-00': {
@@ -830,62 +851,33 @@ describe('shared Change Lead capacity accounting', () => {
           runtime: [{ treeId: ROOT, limit: 32, occupants: [] }],
           repositoryWritingLimit: 8,
           dependencyWorld: {
-            facts: [{ kind: 'implementation_ready', targetId: 'change-00', revision: 'impl-v1' }],
+            facts: [],
             commitParents: { 'impl-v1': ['old-base'], 'old-base': [] },
+            ...(options.checkouts === undefined ? {} : { checkouts: options.checkouts }),
           },
         },
         submitted,
       )
       const pass = await scheduler.reconcile()
       scheduler.dispose()
-      return (
-        pass?.admissions
-          .map((entry) => entry.executionId)
-          .sort()
-          .join(',') ?? ''
-      )
+      return (pass?.admissions.map((item) => item.executionId) ?? []).sort()
     }
-    expect(await make('impl-v1')).toBe('exec-gamma-impl-v1')
-    expect(await make('old-base')).toBe('')
-    const unobserved: AssignmentSubmission[] = []
-    const gamma = writeExecutionFixture({
-      executionId: 'exec-gamma-unobserved',
-      change: 'gamma',
-      laneId: 'gamma#1',
-    })
-    const unobservedState: ExecutionRegistryState = {
-      ...EMPTY_EXECUTION_REGISTRY,
-      executions: { [gamma.execution.executionId]: gamma.execution },
-      authorizations: { [gamma.authorization.authorizationId]: gamma.authorization },
-      lanes: { [`${gamma.execution.executionId}\u0000${gamma.lane.id}`]: gamma.lane },
-      changeLeads: {
-        'change-00': {
-          ...parent,
-          delivery: { ...parent.delivery, implementationRevision: 'impl-v1' },
-        },
-      },
-      changeDependencies: {
-        'gamma->change-00': {
-          id: 'gamma->change-00',
-          change: 'gamma',
-          predecessor: 'change-00',
-          kind: 'implementation',
-          prerequisite: 'implementation input',
-          requiredRevision: 'impl-v1',
-        },
-      },
+    for (const reverse of [false, true]) {
+      expect(await run({ bases: ['old-base', 'impl-v1'], reverse })).toEqual(['exec-gamma-impl'])
+      expect(
+        await run({
+          bases: ['old-base', 'impl-v1'],
+          checkouts: { gamma: 'impl-v1' },
+          reverse,
+        }),
+      ).toEqual(['exec-gamma-impl'])
+      expect(
+        await run({
+          checkouts: { 'gamma#1': 'old-base', 'gamma#2': 'impl-v1' },
+          reverse,
+        }),
+      ).toEqual(['exec-gamma-impl'])
+      expect(await run({ reverse })).toEqual([])
     }
-    const scheduler = recordingScheduler(
-      unobservedState,
-      {
-        runtime: [{ treeId: ROOT, limit: 32, occupants: [] }],
-        repositoryWritingLimit: 8,
-        dependencyWorld: { facts: [], commitParents: {} },
-      },
-      unobserved,
-    )
-    const pass = await scheduler.reconcile()
-    expect(pass?.admissions).toEqual([])
-    scheduler.dispose()
   })
 })

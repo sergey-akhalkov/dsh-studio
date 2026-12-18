@@ -11,6 +11,7 @@ import {
   EMPTY_EXECUTION_REGISTRY,
   type ExecutionRegistryState,
 } from '../../src/host/execution/contracts.ts'
+import { computeIntegrationBatchDigest } from '../../src/host/execution/integration.ts'
 import { createContinuousExecutionManager } from '../../src/host/execution/manager.ts'
 import { ExecutionMetrics } from '../../src/host/execution/metrics.ts'
 import { executionCoordinationPaths } from '../../src/host/execution/registry.ts'
@@ -2272,8 +2273,67 @@ describe('Change Lead ownership lifecycle', () => {
       readonly state: ExecutionRegistryState
       readonly signature: string
     }
+    const persist = async (state: ExecutionRegistryState): Promise<void> => {
+      await writeFile(
+        file,
+        `${JSON.stringify({ version: 1, state, signature: AUTH.sign(STATE_DOMAIN, state) })}\n`,
+        'utf8',
+      )
+    }
+    const betaLead = await manager.getChangeLead(repo, 'beta')
+    const gammaLead = await manager.getChangeLead(repo, 'gamma')
+    expect(betaLead).toBeDefined()
+    expect(gammaLead).toBeDefined()
+    if (betaLead === undefined || gammaLead === undefined) return
+    const passedBatch = (
+      batchId: string,
+      change: string,
+      lead: NonNullable<typeof betaLead>,
+      obligations: readonly string[],
+    ) => {
+      const candidate = {
+        change,
+        workspace: lead.canonicalWorkspace,
+        branch: lead.branch,
+        head: lead.delivery.implementationRevision ?? 'impl-gamma',
+        obligations,
+      }
+      const targetBaseHead = 'base-rev'
+      const frozenRevision = `frozen-${batchId}`
+      return {
+        batchId,
+        targetBaseRef: 'main',
+        targetBaseHead,
+        candidates: [candidate],
+        frozenRevision,
+        status: 'passed' as const,
+        gateRequests: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        verification: {
+          exitCode: 0,
+          verifiedRevision: frozenRevision,
+          verifiedBaseHead: targetBaseHead,
+          verifiedHeads: { [change]: candidate.head },
+          coveredInputDigest: computeIntegrationBatchDigest({
+            baseHead: targetBaseHead,
+            candidates: [candidate],
+          }),
+          checkedAt: 1,
+        },
+      }
+    }
+    const batch3 = passedBatch('batch-3', 'beta', betaLead, [
+      'reconcile:alpha@impl-v2',
+      'reverify:alpha@impl-v2',
+    ])
+    const batch4 = passedBatch('batch-4', 'beta', betaLead, [
+      'reconcile:alpha@impl-v3',
+      'reverify:alpha@impl-v3',
+    ])
     const withDependency: ExecutionRegistryState = {
       ...envelope.state,
+      integrationBatches: { 'batch-3': batch3, 'batch-4': batch4 },
       changeDependencies: {
         'beta->alpha': {
           id: 'beta->alpha',
@@ -2411,5 +2471,330 @@ describe('Change Lead ownership lifecycle', () => {
     expect((await manager.snapshotState(repo)).changeDependencies?.['beta->alpha']).toMatchObject({
       requiredRevision: 'impl-v3',
     })
+
+    // Two changed parents are covered by one verified batch with per-input
+    // obligations and updated atomically together.
+    const withGammaDependencies: ExecutionRegistryState = {
+      ...(await manager.snapshotState(repo)),
+      changeDependencies: {
+        ...((await manager.snapshotState(repo)).changeDependencies ?? {}),
+        'gamma->alpha': {
+          id: 'gamma->alpha',
+          change: 'gamma',
+          predecessor: 'alpha',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-v2',
+        },
+        'gamma->beta': {
+          id: 'gamma->beta',
+          change: 'gamma',
+          predecessor: 'beta',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-consumer',
+        },
+      },
+    }
+    await persist(withGammaDependencies)
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v4',
+        now: 27_000,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        implementationRevision: 'impl-beta-v2',
+        obligations: [],
+        outstanding: [],
+        now: 27_100,
+      }),
+    ).toMatchObject({ ok: true })
+    const gammaPending = await manager.getChangeLead(repo, 'gamma')
+    expect(gammaPending?.obligations).toEqual(
+      expect.arrayContaining([
+        'reconcile:alpha@impl-v4',
+        'reverify:alpha@impl-v4',
+        'reconcile:beta@impl-beta-v2',
+        'reverify:beta@impl-beta-v2',
+      ]),
+    )
+    const multiBatch = passedBatch('batch-multi', 'gamma', gammaLead, [
+      'reconcile:alpha@impl-v4',
+      'reverify:alpha@impl-v4',
+      'reconcile:beta@impl-beta-v2',
+      'reverify:beta@impl-beta-v2',
+    ])
+    const withMulti: ExecutionRegistryState = {
+      ...(await manager.snapshotState(repo)),
+      integrationBatches: {
+        ...((await manager.snapshotState(repo)).integrationBatches ?? {}),
+        'batch-multi': multiBatch,
+      },
+    }
+    await persist(withMulti)
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-multi',
+        verificationRevision: 'impl-gamma',
+        verificationInputDigest: 'digest-multi',
+        obligations: [],
+        outstanding: [],
+        completedOperations: [
+          'reconcile:alpha@impl-v4',
+          'reverify:alpha@impl-v4',
+          'reconcile:beta@impl-beta-v2',
+          'reverify:beta@impl-beta-v2',
+        ],
+        now: 28_000,
+      }),
+    ).toMatchObject({ ok: true })
+    const finalState = await manager.snapshotState(repo)
+    expect(finalState.changeDependencies?.['gamma->alpha']?.requiredRevision).toBe('impl-v4')
+    expect(finalState.changeDependencies?.['gamma->beta']?.requiredRevision).toBe('impl-beta-v2')
+
+    // A passed batch for an earlier completion input cannot be revived after
+    // the parent archive revision moves, even with completed operation ids.
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        archivedRevision: 'archive-v1',
+        now: 28_500,
+      }),
+    ).toMatchObject({ ok: true })
+    await persist({
+      ...(await manager.snapshotState(repo)),
+      changeDependencies: {
+        ...((await manager.snapshotState(repo)).changeDependencies ?? {}),
+        'gamma->alpha-archive': {
+          id: 'gamma->alpha-archive',
+          change: 'gamma',
+          predecessor: 'alpha',
+          kind: 'completion',
+          prerequisite: 'archive and accepted main spec',
+          requiredRevision: 'archive-v1',
+        },
+      },
+    })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        archivedRevision: 'archive-v2',
+        now: 28_700,
+      }),
+    ).toMatchObject({ ok: true })
+    const oldCompletionBatch = passedBatch('batch-old-archive', 'gamma', gammaLead, [
+      'reconcile:alpha@archive-v1',
+      'reverify:alpha@archive-v1',
+    ])
+    await persist({
+      ...(await manager.snapshotState(repo)),
+      integrationBatches: {
+        ...((await manager.snapshotState(repo)).integrationBatches ?? {}),
+        'batch-old-archive': oldCompletionBatch,
+      },
+    })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-old-archive',
+        verificationRevision: 'archive-v2',
+        verificationInputDigest: 'digest-old',
+        obligations: [],
+        outstanding: [],
+        completedOperations: ['reconcile:alpha@archive-v2', 'reverify:alpha@archive-v2'],
+        now: 29_000,
+      }),
+    ).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
+  })
+
+  it('refuses managed replacement when the effective runtime limit is unreadable', async () => {
+    const { repo, base } = await leadRepository()
+    const fake = fakeRuntime()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 50_000,
+      runtime: { runtime: () => fake.runtime as never, agent: () => undefined },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'limit-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-limit',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(
+      await manager.assignChangeLead(repo, {
+        rootSessionId: 'session-limit',
+        rootExecutionId: intake.executionId,
+        change: 'alpha',
+        baseRevision: base,
+        leadSessionId: 'lead-alpha',
+      }),
+    ).toMatchObject({ ok: true })
+    fake.runtime.config.maxActiveSubagents = {
+      get: () => {
+        throw new Error('limit is unreadable')
+      },
+    }
+    const refused = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 1,
+      leadSessionId: 'lead-alpha-replacement',
+      confirmedInactiveSessions: ['lead-alpha'],
+      writing: true,
+      now: 50_100,
+    })
+    expect(refused).toMatchObject({ ok: false, code: 'CAPABILITY_UNAVAILABLE' })
+    expect(await manager.getChangeLead(repo, 'alpha')).toMatchObject({
+      generation: 1,
+      leadSessionId: 'lead-alpha',
+      writing: false,
+    })
+    fake.runtime.config.maxActiveSubagents = { get: () => 8 }
+    expect(
+      await manager.replaceChangeLead(repo, {
+        change: 'alpha',
+        expectedGeneration: 1,
+        leadSessionId: 'lead-alpha-replacement',
+        confirmedInactiveSessions: ['lead-alpha'],
+        writing: true,
+        now: 50_200,
+      }),
+    ).toMatchObject({ ok: true, previousGeneration: 1 })
+  })
+
+  it('delivers combined verification failures to the responsible Change Lead session', async () => {
+    const { repo, base } = await leadRepository()
+    const fake = fakeRuntime()
+    const steered: string[] = []
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 60_000,
+      runtime: {
+        runtime: () => fake.runtime as never,
+        agent: (sessionId) =>
+          sessionId === 'lead-alpha'
+            ? ({
+                status: 'idle',
+                steer: (message: { readonly content?: Array<{ readonly text?: string }> }) => {
+                  steered.push(message.content?.[0]?.text ?? '')
+                },
+              } as never)
+            : undefined,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'verify-fail-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-verify-fail',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const assigned = await manager.assignChangeLead(repo, {
+      rootSessionId: 'session-verify-fail',
+      rootExecutionId: intake.executionId,
+      change: 'alpha',
+      baseRevision: base,
+      leadSessionId: 'lead-alpha',
+    })
+    expect(assigned.ok).toBe(true)
+    if (!assigned.ok) return
+    await mkdir(join(assigned.assignment.canonicalWorkspace, 'src'), { recursive: true })
+    await writeFile(
+      join(assigned.assignment.canonicalWorkspace, 'src', 'alpha.ts'),
+      'export const alpha = 1\n',
+      'utf8',
+    )
+    await runGit('git', ['add', '-A'], { cwd: assigned.assignment.canonicalWorkspace })
+    await runGit('git', ['commit', '-m', 'alpha implementation'], {
+      cwd: assigned.assignment.canonicalWorkspace,
+    })
+    const head = (
+      await runGit('git', ['rev-parse', 'HEAD'], {
+        cwd: assigned.assignment.canonicalWorkspace,
+      })
+    ).stdout.trim()
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        milestone: 'prepared_for_verification',
+        baseRevision: base,
+        implementationRevision: head,
+      }),
+    ).toMatchObject({ ok: true })
+    const queued = await manager.enqueueIntegrationBatches(repo, {
+      targetBaseRef: 'main',
+      changes: ['alpha'],
+    })
+    expect(queued.ok).toBe(true)
+    if (!queued.ok) return
+    const batch = queued.batches[0]
+    expect(batch).toBeDefined()
+    if (batch === undefined) return
+    expect(
+      await manager.verifyQueuedIntegrationBatch(repo, {
+        batchId: batch.batchId,
+        runGate: async () => ({
+          exitCode: 1,
+          reason: 'gate failed',
+          failedChanges: ['alpha'],
+        }),
+      }),
+    ).toMatchObject({ ok: false, code: 'VERIFICATION_FAILED' })
+    const failedLead = await manager.getChangeLead(repo, 'alpha')
+    expect(failedLead?.obligations).toEqual(
+      expect.arrayContaining([
+        `verify-failed:${batch.batchId}:alpha:${batch.frozenRevision}:${batch.targetBaseHead}`,
+      ]),
+    )
+    await manager.deliverLeadReturns(repo)
+    const failureMessage = steered.find((message) =>
+      message.includes('combined verification failed'),
+    )
+    expect(failureMessage).toBeDefined()
+    expect(failureMessage).toContain('alpha')
+    const state = (await manager.snapshotState(repo)) as ExecutionRegistryState & {
+      readonly leadObligations?: Readonly<Record<string, { readonly state: string }>>
+    }
+    expect(
+      Object.values(state.leadObligations ?? {}).some(
+        (obligation) => obligation.state === 'delivered',
+      ),
+    ).toBe(true)
   })
 })

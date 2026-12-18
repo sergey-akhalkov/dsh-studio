@@ -1050,6 +1050,9 @@ export interface BatchAdministrativeTransition {
   readonly kind: 'approval' | 'task_tick' | 'archive' | 'administrative'
   readonly verified: boolean
   readonly changedPaths: readonly string[]
+  /** The verified transition is bound to exactly these candidate revisions. */
+  readonly reviewedHead?: string
+  readonly head?: string
 }
 
 /**
@@ -1312,6 +1315,16 @@ export function validateBatchCoverage(input: {
     }
   }
   if (
+    (transition.reviewedHead !== undefined && transition.reviewedHead !== candidate.head) ||
+    (transition.head !== undefined && transition.head !== input.head)
+  ) {
+    return {
+      ok: false,
+      code: 'ADMIN_TRANSITION_UNVERIFIED',
+      reason: 'the verified administrative transition is bound to different candidate revisions',
+    }
+  }
+  if (
     transition.changedPaths.length === 0 ||
     transition.changedPaths.some(
       (path) => !allowedAdministrativePath(input.change, transition.kind, path),
@@ -1372,7 +1385,7 @@ export async function integrateRootCandidate(input: {
   }
   readonly dependenciesSatisfied: boolean
   readonly verificationInputs?: Readonly<Record<string, string>>
-  readonly verifiedBaseTransition?: boolean
+  readonly verifiedBaseTransition?: boolean | { readonly from: string; readonly to: string }
   readonly administrativeTransition?: BatchAdministrativeTransition
   readonly authorize: (
     input: RootIntegrationAuthorizeInput,
@@ -1432,6 +1445,23 @@ export async function integrateRootCandidate(input: {
       { failedChange: input.change },
     )
   }
+  let boundBaseTransition: boolean | undefined
+  if (typeof input.verifiedBaseTransition === 'object') {
+    if (
+      baseHead !== input.verifiedBaseTransition.to ||
+      input.verifiedBaseTransition.from !== input.batch.targetBaseHead
+    ) {
+      return fail(
+        'BASE_MOVED',
+        'the verified base transition does not bind the current target base revision; renewed coverage is required',
+        true,
+        { failedChange: input.change },
+      )
+    }
+    boundBaseTransition = true
+  } else {
+    boundBaseTransition = input.verifiedBaseTransition
+  }
   const coverage = validateBatchCoverage({
     batch: input.batch,
     change: input.change,
@@ -1442,9 +1472,7 @@ export async function integrateRootCandidate(input: {
     ...(input.verificationInputs === undefined
       ? {}
       : { verificationInputs: input.verificationInputs }),
-    ...(input.verifiedBaseTransition === undefined
-      ? {}
-      : { verifiedBaseTransition: input.verifiedBaseTransition }),
+    ...(boundBaseTransition === undefined ? {} : { verifiedBaseTransition: boundBaseTransition }),
     ...(input.administrativeTransition === undefined
       ? {}
       : { administrativeTransition: input.administrativeTransition }),

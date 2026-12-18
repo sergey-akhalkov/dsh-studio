@@ -4,7 +4,13 @@
  * contract can release interface consumers before producer behavior is done.
  */
 
-import type { ChangeDependency, ChangeDependencyKind, ExecutionRegistryState } from './contracts.js'
+import { createHash } from 'node:crypto'
+import type {
+  ChangeDependency,
+  ChangeDependencyKind,
+  ChangeLeadAssignment,
+  ExecutionRegistryState,
+} from './contracts.js'
 
 export type PrerequisiteKind =
   | 'contract_committed'
@@ -833,6 +839,74 @@ export function reconcileDependentInputs(input: {
   }
 }
 
+function coveredBatchDigest(
+  baseHead: string,
+  candidates: readonly {
+    readonly change: string
+    readonly head: string
+    readonly verificationInputs?: Readonly<Record<string, string>>
+  }[],
+): string {
+  const hash = createHash('sha256')
+  hash.update(baseHead)
+  for (const candidate of [...candidates].sort((left, right) =>
+    left.change.localeCompare(right.change),
+  )) {
+    hash.update('\0change\0')
+    hash.update(candidate.change)
+    hash.update('\0head\0')
+    hash.update(candidate.head)
+    const inputs = candidate.verificationInputs ?? {}
+    for (const key of Object.keys(inputs).sort()) {
+      hash.update('\0input\0')
+      hash.update(key)
+      hash.update('\0')
+      hash.update(inputs[key] ?? '')
+    }
+  }
+  return hash.digest('hex')
+}
+
+function normalizedPath(value: string): string {
+  const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+/**
+ * The accepted main-spec revision of one parent change, derived only from
+ * verified evidence: either it has been merged into the target or its archived
+ * revision is bound to a valid passed integration batch.
+ */
+export function acceptedMainSpecRevision(
+  state: ExecutionRegistryState,
+  lead: ChangeLeadAssignment,
+): string | undefined {
+  const archivedRevision = lead.delivery.archivedRevision
+  if (archivedRevision === undefined) return undefined
+  if (lead.delivery.mergedRevision !== undefined) return archivedRevision
+  for (const batch of Object.values(state.integrationBatches ?? {})) {
+    if (batch.status !== 'passed' || batch.verification === undefined) continue
+    const verification = batch.verification
+    if (
+      verification.exitCode !== 0 ||
+      verification.verifiedRevision !== batch.frozenRevision ||
+      verification.verifiedBaseHead !== batch.targetBaseHead ||
+      verification.coveredInputDigest !== coveredBatchDigest(batch.targetBaseHead, batch.candidates)
+    ) {
+      continue
+    }
+    const candidate = batch.candidates.find(
+      (entry) =>
+        entry.change === lead.change &&
+        entry.head === archivedRevision &&
+        entry.branch === lead.branch &&
+        normalizedPath(entry.workspace) === normalizedPath(lead.canonicalWorkspace),
+    )
+    if (candidate !== undefined) return archivedRevision
+  }
+  return undefined
+}
+
 /**
  * Completion blockers for every change with explicit dependencies, computed
  * from the persisted delivery facts and observed checkouts.
@@ -845,8 +919,7 @@ export function changeDependencyBlockers(
   const facts: DependencyFact[] = []
   for (const lead of Object.values(state.changeLeads ?? {})) {
     const delivery = lead.delivery
-    const contractRevision =
-      delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision
+    const contractRevision = delivery.contractRevision
     if (contractRevision !== undefined) {
       facts.push({ kind: 'contract_committed', targetId: lead.change, revision: contractRevision })
     }
@@ -864,15 +937,12 @@ export function changeDependencyBlockers(
         targetId: lead.change,
         revision: delivery.archivedRevision,
       })
-      if (
-        delivery.milestone === 'ready_for_merge' ||
-        delivery.milestone === 'merged' ||
-        lead.state === 'delivered'
-      ) {
+      const accepted = acceptedMainSpecRevision(state, lead)
+      if (accepted !== undefined) {
         facts.push({
           kind: 'main_spec_accepted',
           targetId: lead.change,
-          revision: delivery.archivedRevision,
+          revision: accepted,
         })
       }
     }

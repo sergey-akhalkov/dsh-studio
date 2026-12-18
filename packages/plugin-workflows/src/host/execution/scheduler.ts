@@ -11,6 +11,7 @@ import type {
 } from './contracts.js'
 import { EMPTY_EXECUTION_REGISTRY } from './contracts.js'
 import {
+  acceptedMainSpecRevision,
   type DependencyFact,
   type DependencyWorld,
   evaluateChangeDependencies,
@@ -403,8 +404,7 @@ function dependencyWorldFor(
         revision: implementationRevision,
       })
     }
-    const contractRevision =
-      delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision
+    const contractRevision = delivery.contractRevision
     if (contractRevision !== undefined) {
       facts.push({
         kind: 'contract_committed',
@@ -418,15 +418,12 @@ function dependencyWorldFor(
         targetId: assignment.change,
         revision: delivery.archivedRevision,
       })
-      if (
-        delivery.milestone === 'ready_for_merge' ||
-        delivery.milestone === 'merged' ||
-        assignment.state === 'delivered'
-      ) {
+      const accepted = acceptedMainSpecRevision(state, assignment)
+      if (accepted !== undefined) {
         facts.push({
           kind: 'main_spec_accepted',
           targetId: assignment.change,
-          revision: delivery.archivedRevision,
+          revision: accepted,
         })
       }
     }
@@ -456,6 +453,44 @@ function dependencyWorldFor(
   }
 }
 
+function lanesForChange(
+  state: ExecutionRegistryState,
+  change: string,
+): Array<{ readonly execution: ExecutionSummary; readonly lane: ExecutionLane }> {
+  const lanes: Array<{ readonly execution: ExecutionSummary; readonly lane: ExecutionLane }> = []
+  for (const execution of Object.values(state.executions)) {
+    for (const lane of execution.lanes) {
+      if (changeOfLane(lane, execution) === change) lanes.push({ execution, lane })
+    }
+  }
+  return lanes
+}
+
+function normalizedCheckoutKey(value: string): string {
+  return value.replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase()
+}
+
+function explicitLaneCheckout(
+  checkouts: Readonly<Record<string, string>>,
+  executionId: string,
+  lane: ExecutionLane,
+): string | undefined {
+  for (const key of [`${executionId}:${lane.id}`, lane.id]) {
+    const value = checkouts[key]
+    if (typeof value === 'string' && value !== '') return value
+  }
+  if (lane.worktree === undefined || lane.worktree === '') return undefined
+  const direct = checkouts[lane.worktree]
+  if (typeof direct === 'string' && direct !== '') return direct
+  const folded = normalizedCheckoutKey(lane.worktree)
+  for (const [key, value] of Object.entries(checkouts)) {
+    if (normalizedCheckoutKey(key) === folded && typeof value === 'string' && value !== '') {
+      return value
+    }
+  }
+  return undefined
+}
+
 function changeDependencyBlocker(
   lane: ExecutionLane,
   execution: ExecutionSummary,
@@ -480,11 +515,18 @@ function changeDependencyBlocker(
     })),
     world: (() => {
       const baseWorld = dependencyWorldFor(state, environment)
-      const explicitCheckout = environment.dependencyWorld?.checkouts?.[change]
+      const explicitCheckouts = environment.dependencyWorld?.checkouts ?? {}
+      const candidates = lanesForChange(state, change)
+      const specific = explicitLaneCheckout(explicitCheckouts, execution.executionId, lane)
+      const generic =
+        candidates.length <= 1 && typeof explicitCheckouts[change] === 'string'
+          ? explicitCheckouts[change]
+          : undefined
       // Each candidate lane is checked against its own observed checkout; there
       // is no substitution of a pinned revision for a missing observation.
       const observed =
-        explicitCheckout ??
+        specific ??
+        generic ??
         (lane.baseRevision !== undefined && lane.baseRevision !== ''
           ? lane.baseRevision
           : undefined)

@@ -1,6 +1,6 @@
 import { PLAN_LANE_ID } from '../lanes.js';
 import { EMPTY_EXECUTION_REGISTRY } from './contracts.js';
-import { evaluateChangeDependencies, } from './dependencies.js';
+import { acceptedMainSpecRevision, evaluateChangeDependencies, } from './dependencies.js';
 import { ACTIVE_ATTEMPT_STATES, activeAttemptForLane, applyRuntimeObservation, assignmentTagFor, checkpointIdFor, createStandaloneBinding, matchRuntimeObservationAttempt, resolveManagedStart, updateBindingAttempt, } from './dispatch.js';
 /**
  * Event-driven admission and five-second reconciliation for managed writing
@@ -222,7 +222,7 @@ function dependencyWorldFor(state, environment) {
                 revision: implementationRevision,
             });
         }
-        const contractRevision = delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision;
+        const contractRevision = delivery.contractRevision;
         if (contractRevision !== undefined) {
             facts.push({
                 kind: 'contract_committed',
@@ -236,13 +236,12 @@ function dependencyWorldFor(state, environment) {
                 targetId: assignment.change,
                 revision: delivery.archivedRevision,
             });
-            if (delivery.milestone === 'ready_for_merge' ||
-                delivery.milestone === 'merged' ||
-                assignment.state === 'delivered') {
+            const accepted = acceptedMainSpecRevision(state, assignment);
+            if (accepted !== undefined) {
                 facts.push({
                     kind: 'main_spec_accepted',
                     targetId: assignment.change,
-                    revision: delivery.archivedRevision,
+                    revision: accepted,
                 });
             }
         }
@@ -271,6 +270,38 @@ function dependencyWorldFor(state, environment) {
         checkouts,
     };
 }
+function lanesForChange(state, change) {
+    const lanes = [];
+    for (const execution of Object.values(state.executions)) {
+        for (const lane of execution.lanes) {
+            if (changeOfLane(lane, execution) === change)
+                lanes.push({ execution, lane });
+        }
+    }
+    return lanes;
+}
+function normalizedCheckoutKey(value) {
+    return value.replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase();
+}
+function explicitLaneCheckout(checkouts, executionId, lane) {
+    for (const key of [`${executionId}:${lane.id}`, lane.id]) {
+        const value = checkouts[key];
+        if (typeof value === 'string' && value !== '')
+            return value;
+    }
+    if (lane.worktree === undefined || lane.worktree === '')
+        return undefined;
+    const direct = checkouts[lane.worktree];
+    if (typeof direct === 'string' && direct !== '')
+        return direct;
+    const folded = normalizedCheckoutKey(lane.worktree);
+    for (const [key, value] of Object.entries(checkouts)) {
+        if (normalizedCheckoutKey(key) === folded && typeof value === 'string' && value !== '') {
+            return value;
+        }
+    }
+    return undefined;
+}
 function changeDependencyBlocker(lane, execution, state, environment) {
     const dependencies = Object.values(state.changeDependencies ?? {});
     if (dependencies.length === 0)
@@ -295,10 +326,16 @@ function changeDependencyBlocker(lane, execution, state, environment) {
         })),
         world: (() => {
             const baseWorld = dependencyWorldFor(state, environment);
-            const explicitCheckout = environment.dependencyWorld?.checkouts?.[change];
+            const explicitCheckouts = environment.dependencyWorld?.checkouts ?? {};
+            const candidates = lanesForChange(state, change);
+            const specific = explicitLaneCheckout(explicitCheckouts, execution.executionId, lane);
+            const generic = candidates.length <= 1 && typeof explicitCheckouts[change] === 'string'
+                ? explicitCheckouts[change]
+                : undefined;
             // Each candidate lane is checked against its own observed checkout; there
             // is no substitution of a pinned revision for a missing observation.
-            const observed = explicitCheckout ??
+            const observed = specific ??
+                generic ??
                 (lane.baseRevision !== undefined && lane.baseRevision !== ''
                     ? lane.baseRevision
                     : undefined);
