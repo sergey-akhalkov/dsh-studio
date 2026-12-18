@@ -96,6 +96,23 @@ function stripFrontmatter(text: string): string {
   return text.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/^\n+/, '')
 }
 
+async function loadExploreText(config?: { alwaysOn?: boolean }): Promise<{
+  text: string
+  candidates: SkillCandidateShape[]
+  sections: SectionShape[]
+}> {
+  const plugin = await loadPlugin()
+  const { ctx, providers, sections } = createContext()
+  plugin.apply(ctx, config)
+  const provider = providers[0]
+  if (provider === undefined) throw new Error('provider was not registered')
+  const candidates = await provider.list()
+  const candidate = candidates.find((entry) => entry.name === exploreSkill)
+  if (candidate === undefined) throw new Error('explore candidate was not listed')
+  const definition = await provider.get(candidate, {})
+  return { text: (definition?.content ?? '').replace(/\s+/gu, ' '), candidates, sections }
+}
+
 describe('openspec plugin', () => {
   it('exports the package identity and the injected service', async () => {
     const plugin = await loadPlugin()
@@ -185,63 +202,148 @@ describe('openspec plugin', () => {
   })
 
   it('states the explore handoff contract in the loaded explore text', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    if (provider === undefined) throw new Error('provider was not registered')
-    const candidate = (await provider.list()).find((entry) => entry.name === exploreSkill)
-    if (candidate === undefined) throw new Error('explore candidate was not listed')
-    const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
+    const { text } = await loadExploreText()
 
     expect(text).toContain('## Explore handoff (dsh-studio guidance)')
-    expect(text).toContain('this section overrides "The Stance" and "Planning a Change"')
-    expect(text).toContain('Every other explore guardrail still applies')
-    expect(text).toContain('explore mode never implements')
-    expect(text).toContain('Answer pure fact lookups directly')
-    expect(text).toContain('start a read-only `codex_subagent`')
-    expect(text).toContain("user's request verbatim in its original language")
-    expect(text).toContain("Request a chat answer in the user's language")
-    expect(text).toContain('`Facts` holds one workspace-verifiable claim per line')
-    expect(text).toContain('`path:line-line`')
-    expect(text).toContain('a command with its observable output, or a quote')
-    expect(text).toContain('each naming its source')
-    expect(text).toContain('`Open questions` holds questions only')
+    expect(text).toContain('For the first answer with delegation active')
+    expect(text).toContain('this overrides "The Stance" and "Planning a Change"')
+    expect(text).toContain('other guardrails apply, explore never implements')
+    expect(text).toContain('Answer fact lookups directly')
+    expect(text).toContain('start read-only, text-only `codex_subagent`')
     expect(text).toContain(
-      'Exclude unverifiable claims, analysis, recommendations, preferences, rankings, option comparisons, and proposed designs',
+      'with the redacted verbatim request in its original language and evidence pack',
     )
-    expect(text).toContain('returned text verbatim beneath one line naming Codex')
-    expect(text).toContain('send a substantive follow-up to the same child through `send_message`')
-    expect(text).toContain('keeps the discussion context')
+    expect(text).toContain("request a text-only answer in user's language")
+    expect(text).toContain(
+      '`Facts` (workspace-verifiable claims with `path:line-line`, command output, or quote)',
+    )
+    expect(text).toContain('`Constraints` (sourced)')
+    expect(text).toContain('`Open questions` (questions only)')
+    expect(text).toContain(
+      'exclude unverifiable claims, analysis, recommendations, preferences, rankings, option comparisons, proposed designs',
+    )
+    expect(text).toContain('Put complete Codex text verbatim under one line naming Codex')
+    expect(text).toContain('Use `send_message` with the same child for context')
     const suspensionStart = text.indexOf('`stop change delegation`')
     expect(suspensionStart).toBeGreaterThanOrEqual(0)
-    const suspension = text.slice(suspensionStart, suspensionStart + 200)
+    const suspension = text.slice(suspensionStart, suspensionStart + 400)
     expect(suspension).toContain('`normal mode`')
-    expect(suspension).toContain('answer directly for the rest of the session')
-    expect(suspension).toContain('without calling `codex_subagent` or `send_message`')
-    expect(text).toContain('report the failure in one line')
-    expect(text).toContain("answer as yourself in the user's language")
-    expect(text).toContain('Never attribute that answer to Codex')
-    expect(text).toContain('Before every `codex_subagent` call and every `send_message`')
-    expect(text).toContain('synthetic marker')
-    expect(text).toContain('first supplied in a follow-up')
-    expect(text).toContain('Identify each redaction to the user without repeating the value')
+    expect(suspension).toContain('ends `codex_subagent`/`send_message`')
+    expect(suspension).toContain('`stop answer pages`')
+    expect(suspension).toContain('not explicit requests or future automatic pages')
+    expect(text).toContain(
+      "If Codex fails/unusable, report it in one line and answer yourself in the user's language",
+    )
+    expect(text).toContain('never attribute answer/report to Codex')
+    expect(text).toContain('Before each `codex_subagent` call/`send_message`')
+    expect(text).toContain(
+      'replace credentials, tokens, keys, and secrets, including follow-ups, with synthetic markers',
+    )
+    expect(text).toContain('name redactions without values')
+    expect(text).toContain('raw exposure is disclosure')
+  })
+
+  it('assigns eligible visual reports to the lead and keeps automatic exclusions text-only', async () => {
+    const { text } = await loadExploreText()
+
+    expect(text).toContain('Lead owns the report')
+    expect(text).toContain(
+      'produce one self-contained HTML report with `answer-me-with-html` for substantive investigations',
+    )
+    expect(text).toContain('Unless plain-text-only or pages suspended')
+    expect(text).toContain('Explicit page/visual requests override automatic exclusions')
+    expect(text).toContain(
+      'facts, unchanged minor clarifications (even explaining a flow/state sequence), suspended pages',
+    )
+    expect(text).toContain('explicit requests update that path without resuming automatic pages')
+    expect(text).toContain("Separate findings, proposals, questions; not Codex's")
+  })
+
+  it('covers missing and incompatible local skills without registering Answer Page', async () => {
+    const { text, candidates } = await loadExploreText()
+
+    expect(candidates.map((candidate) => candidate.name)).not.toContain('answer-me-with-html')
+    expect(text).toContain('Respect local skill precedence')
+    expect(text).toContain("don't bypass overrides or call the packaged renderer")
+    expect(text).toContain(
+      'Before writing, require compatible offline adapter policy from resolved `answer-me-with-html` (offline, workspace-confined, bounded prototypes)',
+    )
+    expect(text).toContain(
+      'If missing/incompatible or retries fail: keep chat answer, write no report, say no report was produced, leave old reports, omit stale links/cards',
+    )
+  })
+
+  it('authorizes only lead-owned temporary report writes without child writes or implementation', async () => {
+    const { text } = await loadExploreText()
+
+    expect(text).toContain(
+      'As lead, write only draft/HTML/renderer state under `<workspace>/.tmp/answers/` without separate confirmation',
+    )
+    expect(text).toContain('forbid child writes, installs, implementation')
+    expect(text).toContain(
+      'Neither agent implements, installs, or edits project files; other restrictions stay',
+    )
+  })
+
+  it('requires project-faithful prototypes, verified states, and one reused report', async () => {
+    const { text } = await loadExploreText()
+
+    expect(text).toContain(
+      'Include a clearly labelled illustrative prototype for proposed interfaces, interactions, state transitions, or visible outcomes',
+    )
+    expect(text).toContain('Match project layout, controls, typography, colors, interactions')
+    expect(text).toContain(
+      'Use synthetic data, hardcoded states, manual navigation, animated transitions, background states without running',
+    )
+    expect(text).toContain('Label proposed behavior/demo data, not existing features')
+    expect(text).toContain('Internal changes with no visible behavior: diagrams/text, no prototype')
+    expect(text).toContain(
+      'Material refinements or explicit page requests update draft/prototype at existing paths, recheck, never create a second report',
+    )
+    expect(text).toContain(
+      'Minor clarifications/suspended pages leave artifacts untouched unless requested; separate investigations use distinct slugs',
+    )
+    expect(text).toContain(
+      'Failed refinement: leave old report, keep updated chat answer, state no updated report was produced, omit stale links/cards',
+    )
+  })
+
+  it('requires correction and rechecking of display and interaction defects', async () => {
+    const { text } = await loadExploreText()
+
+    expect(text).toContain(
+      'Open if possible; check readability, clipping, overlap, controls, transitions, return',
+    )
+    expect(text).toContain('Fix and recheck display/interaction defects, re-rendering same path')
+    expect(text).toContain('Disclose unverified opening/appearance/interactions')
+    expect(text).toContain(
+      'if inspection is unavailable or defects unresolved/uncheckable, prefer verified static storyboard and disclose limits',
+    )
+    expect(text).toContain('Never present known defective/unchecked results as verified')
+  })
+
+  it('places separately identified lead commentary after the full Codex quotation', async () => {
+    const { text } = await loadExploreText()
+
+    const quotation = text.indexOf('Put complete Codex text verbatim under one line naming Codex')
+    const lead = text.indexOf('After it, add separately identified lead commentary/report link')
+    expect(quotation).toBeGreaterThanOrEqual(0)
+    expect(lead).toBeGreaterThan(quotation)
+    expect(text).toContain('the 2-3 line limit excludes quotation/attribution')
+    expect(text).toContain(
+      "If Codex fails/unusable, report it in one line and answer yourself in the user's language",
+    )
+    expect(text).toContain('never attribute answer/report to Codex')
   })
 
   it('keeps the explore fallback in the skill when alwaysOn is false', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers, sections } = createContext()
-    plugin.apply(ctx, { alwaysOn: false })
+    const { sections, text } = await loadExploreText({ alwaysOn: false })
     expect(sections).toHaveLength(0)
-    const provider = providers[0]
-    if (provider === undefined) throw new Error('provider was not registered')
-    const candidate = (await provider.list()).find((entry) => entry.name === exploreSkill)
-    if (candidate === undefined) throw new Error('explore candidate was not listed')
-    const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
-
-    expect(text).toContain('report the failure in one line')
-    expect(text).toContain("answer as yourself in the user's language")
-    expect(text).toContain('Never attribute that answer to Codex')
+    expect(text).toContain(
+      "If Codex fails/unusable, report it in one line and answer yourself in the user's language",
+    )
+    expect(text).toContain('never attribute answer/report to Codex')
+    expect(text).toContain('report policy still applies')
     expect(text).toContain('`alwaysOn: false`')
   })
 
@@ -269,6 +371,7 @@ describe('openspec plugin', () => {
     expect(exploreGuidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
     expect(Buffer.byteLength(exploreGuidance, 'utf8')).toBeLessThan(4096)
     expect(exploreGuidance).not.toContain('\r')
+    expect(exploreGuidance.endsWith('\n')).toBe(true)
   })
 
   it('requires a work-only single-lane reason and one apply-start lane check', () => {

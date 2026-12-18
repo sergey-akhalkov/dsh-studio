@@ -47,21 +47,99 @@ the user has suspended delegation, it overrides "The Stance" and "Planning a Cha
 substantive answer; every other explore guardrail still applies, so explore still never implements.
 
 - A pure fact lookup is answered directly.
-- A substantive question starts a read-only `codex_subagent` with the user's request verbatim in its
-  original language plus an evidence pack. `Facts` holds one workspace-verifiable claim per line,
-  anchored to `path:line-line`, a command with its observable output, or a quote; `Constraints` names
-  each constraint's source; `Open questions` holds questions only. Unverifiable claims, analysis,
-  recommendations, preferences, rankings, option comparisons, and proposed designs stay out.
-- The returned Codex answer appears verbatim beneath one line naming Codex. Follow-ups continue in
-  the same child through `send_message`, so Codex keeps the conversation context.
+- A substantive question starts a read-only, text-only `codex_subagent` with the redacted request
+  verbatim in its original language plus an evidence pack. `Facts` holds workspace-verifiable claims
+  anchored to `path:line-line`, a command with its observable output, or a quote; `Constraints` is
+  sourced; `Open questions` holds questions only. Unverifiable claims, analysis, recommendations,
+  preferences, rankings, option comparisons, and proposed designs stay out. The child writes
+  nothing.
+- The returned Codex answer appears verbatim under one line naming Codex, followed by separately
+  identified lead commentary and the report link. The 2-3 line limit applies only to that lead
+  commentary and link, not to the quotation or its attribution. Follow-ups continue in the same
+  child through `send_message`, so Codex keeps the conversation context.
+- While answer pages are active, the lead produces one self-contained HTML report with
+  `answer-me-with-html` for each substantive investigation, including when the reply contains
+  delegated research. An explicit page or visual explanation request overrides automatic exclusions.
+  Without one, fact lookups, unchanged minor clarifications (even when explaining a flow or state
+  sequence), plain-text-only requests, and suspended pages stay in text and leave existing reports
+  untouched; an explicit request still updates the existing path without resuming automatic pages.
+  The report separates findings, proposals, and open questions and is the lead's work, not Codex's.
 - Every message to the child replaces credentials, tokens, keys, and other secrets with synthetic
   markers, including a secret first supplied in a follow-up; the selected model names each redaction
-  without repeating the value.
-- `stop change delegation` or `normal mode` suspends the handoff: the selected model answers directly
-  for the rest of the session without starting or messaging a child.
-- If Codex fails or returns no usable answer, the selected model reports the failure in one line and
-  answers as itself in the user's language, without Codex attribution. The fallback lives in the
-  addendum, so it also applies with `alwaysOn: false`.
+  without repeating the value (raw exposure to the child is disclosure).
+- `stop change delegation` or `normal mode` ends `codex_subagent` and `send_message` use for the
+  session; the report policy still applies. `stop answer pages` independently ends automatic report
+  creation and refinements, but not explicit requests or future automatic pages. If Codex fails or is
+  unavailable, the lead reports the failure in one line and answers as itself in the user's
+  language, without attributing the answer or report to Codex. These fallback and visual-report
+  rules apply even with `alwaysOn: false`.
+- Before writing any report, the lead checks that the resolved `answer-me-with-html` supplies a
+  compatible offline adapter policy covering offline rendering, workspace-confined writes, and
+  bounded Explore prototypes. Project and user skill precedence is preserved; an override is never
+  bypassed and the packaged renderer is never called directly. If the skill is missing, incompatible,
+  or the runtime is unsupported, or rendering fails after the permitted retries, the lead preserves
+  the chat answer, writes no report, states that no report was produced, leaves an existing report
+  unchanged, and omits missing or stale links and cards.
+- As a narrow Explore exception, the lead may write only the report draft, rendered HTML, and
+  renderer state under `<workspace>/.tmp/answers/` without separate confirmation. The Codex child
+  writes nothing, including those temporary files. Neither agent implements the proposal, installs
+  dependencies, or edits project source, configuration, application data, or OpenSpec artifacts for a
+  report; all other Explore restrictions remain.
+- When a proposed interface, interaction, state transition, or visible outcome benefits from a
+  demonstration, the report includes a clearly labelled illustrative prototype matched to the
+  project's layout, controls, typography, colors, and interaction patterns, using synthetic data,
+  hardcoded manually navigable states, animated transitions, and background states shown without
+  execution. It is labelled as proposed behavior using demonstration data, distinct from existing
+  features. Architecture, refactoring, or internal APIs without meaningful user-visible behavior use
+  diagrams or text with no prototype.
+- Where possible, the lead opens the report, checks readability, clipping, overlap, controls,
+  transitions, and return paths, and compares its appearance with project references. Detected
+  display or interaction defects are corrected in the draft, re-rendered at the same path, and
+  rechecked before presentation. If inspection is unavailable or a defect remains
+  unresolved/uncheckable, the lead prefers a verified static storyboard, discloses defects and
+  limits, and never presents a known defective or unchecked result as verified.
+- The lead keeps one report path per investigation. Material refinements or explicit page requests
+  for the same investigation update the draft and prototype at the existing paths, repeat checks,
+  and never create a second report. Minor clarifications and suspended automatic pages leave the
+  artifacts untouched unless a page is explicitly requested; separate investigations use distinct
+  slugs. A failed refinement leaves the old report unchanged, preserves the updated chat answer,
+  states that no updated report was produced, and omits stale links and cards.
+
+### Live acceptance cases
+
+Run these in a throwaway profile or dev host, never the live Desktop profile, and record the observed
+result or environmental limitation in the change's acceptance evidence:
+
+1. **User-facing interaction.** Ask a substantive Explore question that proposes a new visible
+   interaction. Confirm one offline report under `.tmp/answers/`, a prototype matching the project's
+   visual patterns, forward and return paths, a visibly labelled synthetic demonstration, complete
+   Codex quotation with separate lead commentary and matching card/link, and sanitized draft and
+   embedded `#am-source`.
+2. **Internal architecture investigation.** Ask about an internal architecture or refactoring with no
+   meaningful user-visible outcome. Confirm the report uses diagrams or text and omits the interface
+   prototype.
+3. **Material refinement.** Change a constraint in the same investigation. Confirm the existing
+   draft and HTML are updated at the same path, the affected prototype states are rechecked, and no
+   second report is created.
+4. **Same flow clarification, without and with an explicit HTML request.** With automatic pages
+   active and an existing report, ask to repeat the proposed state sequence without changing the
+   proposal. Confirm a text-only reply and unchanged draft and HTML. Repeat the request explicitly
+   asking for HTML; confirm rendering, renewed checks, and presentation at the same path without a
+   second report.
+5. **Suspension independence.** Say `stop answer pages` and continue with a substantive change; confirm
+   no automatic report or refinement, while an explicit page request still updates without resuming
+   automatic pages. Confirm `stop change delegation` or `normal mode` leaves the visual-report policy
+   active.
+6. **Disabled Answer Page plugin and incompatible local override.** Repeat a substantive
+   investigation and a refinement with a previous report first when the plugin is disabled and the
+   skill is unavailable, then with a same-name project or user skill lacking the compatible adapter
+   policy. Confirm local precedence, no report writes, preserved chat answer, an explicit statement
+   that no report was produced, and no missing or stale link or card; the previous report stays
+   unchanged.
+7. **Unavailable or defective inspection.** Exercise unavailable interactive inspection, rendering
+   failure, and a working prototype with a clipped final-state label. Confirm correction and renewed
+   inspection, or the documented verified static-storyboard fallback and disclosure of unresolved
+   defects; never confirm a known defective result as verified or present a missing or stale report.
 
 ## Prerequisite: the OpenSpec CLI
 
