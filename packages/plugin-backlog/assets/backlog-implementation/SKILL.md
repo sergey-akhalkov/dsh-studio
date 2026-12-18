@@ -4,8 +4,9 @@ description: >
   Backlog implementation job: select the merged changes whose receipt matches the current whole-spec
   PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane,
   start the task reviews explicitly, open one app-authored implementation pull request per change,
-  run the owner H1 approval, the shell archive, obtain the separate archive-head approval on H2 or
-  its verified clean successor, and open or update the batched release pull request. Also supports
+  run the owner H1 approval, the shell archive, merge the verified archive-only H2 under that
+  standing approval without a second owner approval, and open or update the batched release pull
+  request. Also supports
   direct `openspec-apply`
   entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review
   verdict and never force-pushes.
@@ -85,11 +86,10 @@ stop and name the `dsh-studio-workflows` row as the remedy.
 
 ## Archive path
 
-The owner's `APPROVED` review on the implementation head H1 authorizes archiving H1 only. After the
-archive commit H2 is pushed, the monitor presents the current archive head (H2 or a verified clean
-base successor recorded beside immutable H2) and obtains the owner's separate `APPROVED` review on
-that presented commit; the H1 adoption receipt and exact archive-only transition must still verify,
-but H1 approval never authorizes merging the archive head.
+The owner's `APPROVED` review on the implementation head H1 authorizes archiving H1 and merging
+its verified archive-only successor H2 while the H1 approval remains valid. The monitor retains
+the H1 presentation and accepted review identity throughout the archive cycle and merges H2 after
+its checks are green without requesting a second owner approval of H2.
 
 1. The monitor presents the implementation head. Once the owner approves it, the monitor checks
    shared readiness (tasks, committed approvals, settled task reviews, current whole-spec PASS,
@@ -106,19 +106,20 @@ but H1 approval never authorizes merging the archive head.
    the live `APPROVED` owner review on H1 — verifies the change moved under
    `openspec/changes/archive/`, commits the archive and the synced specs as one commit, and pushes it
    as H2. A moved branch, a dismissed review, or a replaced receipt refuses the commit and pushes
-   nothing. The monitor presents the current archive head, waits for the owner's own approval and
-   green checks on that head, re-verifies the H1 receipt and archive transition, and merges only
-   after `workflowsMergeGate.authorize` for the live pair. Only after the merge does it add and
-   confirm `openspec-apply-done` on every covered issue and remove the consumed apply labels.
+   nothing. The monitor waits for green checks on the verified archive-only H2, re-reads the H1
+   approval, adoption receipt, owner discussion, and exact H1-to-H2 relationship, and merges only
+   after `workflowsMergeGate.authorize` for the live pair. It never presents or asks for approval of
+   H2. Only after the merge does it add and confirm `openspec-apply-done` on every covered issue and
+   remove the consumed apply labels.
 
-A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
-the change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
-the affected reviews re-run, the conflict obligation and intervening base changes are preserved, and
-a new owner approval, fresh covering integration `PASS`, and new archive of the resulting head are
-required. A clean base update preserves the integration `PASS`; an implementation-changing remark
-invalidates it. Never amend or force-push; every update is an ordinary commit, and the monitor obtains
-`workflowsMergeGate.authorize` for the live source/base pair immediately before merging the
-implementation pull request.
+A remark after the archive commit cancels the pending merge; a base merge or implementation edit
+after H1 also invalidates the archive authorization. The monitor's `unarchive` step restores the
+change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
+the affected reviews re-run, the conflict obligation and intervening base changes are preserved,
+and a new owner approval, fresh covering integration `PASS`, and new archive of the resulting head
+are required. Never amend or force-push; every update is an ordinary commit, and the monitor
+obtains `workflowsMergeGate.authorize` for the live source/base pair immediately before merging
+the implementation pull request.
 
 ## Release
 

@@ -6,7 +6,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
-import { completeExploreRequest } from '../src/host/issue-delivery.ts'
+import { buildIssueTool, completeExploreRequest } from '../src/host/issue-delivery.ts'
 import {
   buildPublishTool,
   fingerprintOf,
@@ -20,7 +20,13 @@ import {
   transitionIssueLabels,
   writeIssueSessionMarker,
 } from '../src/host/publisher.ts'
-import { readPublication, writeIdentity, writePublication } from '../src/host/state.ts'
+import {
+  readIssueBinding,
+  readPublication,
+  writeIdentity,
+  writeIssueBinding,
+  writePublication,
+} from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -2752,6 +2758,72 @@ describe('stage reports, routing marker, and label transitions', () => {
       gh: github.runner,
       identity: IDENTITY,
     })
+    expect(replay.report.action).toBe('unchanged')
+    expect(replay.labels.action).toBe('unchanged')
+    expect(issue.comments).toHaveLength(1)
+  })
+
+  it('publishes exploration only through the bound issue session tool action', async () => {
+    const { root, github, config } = await setup()
+    const issue = github.seed({
+      title: 'Explore issue',
+      body: 'Owner description',
+      labels: ['openspec-explore', 'unrelated'],
+    })
+    await writeIssueBinding(root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: issue.number,
+      checkout: root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      participation: 'label-driven',
+      stage: 'explore',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const tool = buildIssueTool({
+      resolveRoot: () => root,
+      gh: github.runner,
+      token: () => Promise.resolve('ghs_app'),
+      readConfig: () => config,
+      now: () => 0,
+      callerSessionId: (exec) => (exec.agent as { readonly id?: string } | undefined)?.id,
+    })
+    const args = {
+      action: 'complete-explore',
+      issue: issue.number,
+      event: 'event-explore-1',
+      body: 'Findings: reproduced on a warm cache. Possible approach: reuse the cache key.',
+    }
+    await expect(tool.execute(args, sessionExec('session-other'))).rejects.toThrow(/bound session/u)
+    expect(github.calls).toEqual([])
+    const first = (await tool.execute(args, sessionExec('session-7'))) as {
+      report: { action: string; marker: string }
+      labels: { action: string }
+    }
+    expect(first.report.action).toBe('commented')
+    expect(first.labels.action).toBe('changed')
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]?.body).toContain('@owner')
+    expect(issue.comments[0]?.body).toContain(first.report.marker)
+    expect(issue.labels).toEqual(['unrelated', 'openspec-explore-done'])
+    const binding = await readIssueBinding(root, issue.number)
+    expect(binding?.stageHistory.at(-1)).toMatchObject({
+      stage: 'explore',
+      event: 'event-explore-1',
+      status: 'completed',
+      report: first.report.marker,
+    })
+    const replay = (await tool.execute(args, sessionExec('session-7'))) as {
+      report: { action: string }
+      labels: { action: string }
+    }
     expect(replay.report.action).toBe('unchanged')
     expect(replay.labels.action).toBe('unchanged')
     expect(issue.comments).toHaveLength(1)

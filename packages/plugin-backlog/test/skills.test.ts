@@ -15,7 +15,7 @@ function prose(text: string): string {
 }
 
 describe('backlog job skills', () => {
-  it('rejects obsolete change quotas and single-approval archive instructions', () => {
+  it('rejects obsolete change quotas and two-approval archive instructions', () => {
     for (const name of [
       'backlog',
       'backlog-proposal',
@@ -29,9 +29,9 @@ describe('backlog job skills', () => {
       expect(text).not.toContain('H2 approval are the merge permission')
       expect(text).not.toContain("waits for the owner's `APPROVED` review on H2")
       expect(text).not.toContain('the implementation H1/H2 approvals')
-      expect(text).not.toMatch(
-        /single[- ]approval|one approval|no H2 approval|never requests H2 approval|without asking for a second approval|standing H1 approval authorizes/iu,
-      )
+      expect(text).not.toContain('separate archive-head approval')
+      expect(text).not.toContain('separate `APPROVED` review')
+      expect(text).not.toContain('archive-head approval')
     }
     for (const name of [
       'backlog',
@@ -48,12 +48,15 @@ describe('backlog job skills', () => {
         expect(text).toContain('no change-count cap')
       }
     }
-    for (const name of ['backlog', 'backlog-implementation', 'backlog-monitor']) {
-      const text = prose(skill(name))
-      expect(text).toMatch(
-        /separate (?:`APPROVED` review|archive-head approval|approval)|its own approval|separate approvals/iu,
-      )
-    }
+    expect(prose(skill('backlog'))).toMatch(
+      /H1 approval remains valid.*without requesting a second owner approval/iu,
+    )
+    expect(prose(skill('backlog-implementation'))).toMatch(
+      /without requesting a second owner approval of H2/iu,
+    )
+    expect(prose(skill('backlog-monitor'))).toMatch(
+      /never presents H2 or asks for a second owner approval/iu,
+    )
     expect(prose(skill('backlog'))).toContain('target: new_once')
     expect(prose(skill('backlog'))).toContain('sessionId')
   })

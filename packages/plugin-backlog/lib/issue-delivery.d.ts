@@ -1,4 +1,6 @@
-import type { BacklogConfig } from './config.js';
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { CommandRunner } from './command.js';
+import { type BacklogConfig } from './config.js';
 import type { ScheduleApi } from './schedule.js';
 import { type IssueBinding, type IssueDeliveryRecord } from './state.js';
 /**
@@ -189,3 +191,18 @@ export declare function deliverSharedDecision(input: SharedDecisionInput): Promi
     readonly coordinator: string | undefined;
     readonly result: IssueDeliveryResult;
 }[]>;
+export interface IssueToolDeps {
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    readonly gh: CommandRunner;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
+    readonly readConfig?: (root: string) => BacklogConfig;
+    readonly now?: () => number;
+    /** The calling Host session, checked against the issue's authoritative binding. */
+    readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
+}
+/**
+ * The persistent issue session's Host action. Only the session recorded on the
+ * issue binding may publish that issue's exploration report and complete the
+ * verified `openspec-explore` label transition.
+ */
+export declare function buildIssueTool(deps: IssueToolDeps): ToolDefinition;

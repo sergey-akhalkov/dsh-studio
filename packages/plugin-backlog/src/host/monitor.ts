@@ -22,6 +22,7 @@ import {
   prepareArchive,
   pushEnvironment,
   type ReviewStatusApi,
+  readArchivePreparation,
   resolveChangeWorkspace,
   unarchiveChange,
   verifyArchiveCommit,
@@ -140,6 +141,8 @@ export interface MonitorEntry {
   readonly dependencyAssessment?: { readonly ok: boolean; readonly reason?: string }
   /** Whether the current integration review PASS exists for the change. */
   readonly integration: boolean
+  /** Why the dedicated implementation worktree could not be resolved for this change. */
+  readonly workspaceError?: string
   /** The shared readiness and merge-state decision when the workflows service exposes it. */
   readonly integrationStatus?: {
     readonly readiness: {
@@ -670,7 +673,10 @@ export function legacyH1Approval(
 }
 
 /** Why the monitor must not automate this pull request, or undefined when it may. */
-function foreignPullRequest(entry: MonitorEntry, input: MonitorSnapshot): string | undefined {
+function foreignPullRequest(
+  entry: Pick<MonitorEntry, 'pullRequest' | 'monitor'>,
+  input: Pick<MonitorSnapshot, 'identity' | 'repository'>,
+): string | undefined {
   const app = input.identity.appLogin.trim()
   const pullRequest = entry.pullRequest
   const authorAccount: GithubAccount = pullRequest.authorAccount ?? { login: pullRequest.author }
@@ -771,6 +777,17 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
+  if (kind.kind === 'implementation' && entry.workspaceError !== undefined) {
+    return {
+      number: entry.pullRequest.number,
+      kind: 'implementation',
+      change: kind.change,
+      head,
+      action: 'wait',
+      reasons: [entry.workspaceError],
+      ignored,
+    }
+  }
   const remarks = outstandingRemarks(entry, input.identity)
   const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined
   const base = {
@@ -842,8 +859,80 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
+  if (entry.pullRequest.mergeable === 'CONFLICTING') {
+    const status = entry.integrationStatus
+    if (kind.kind === 'implementation') {
+      if (status === undefined) {
+        return {
+          ...base,
+          action: 'wait',
+          reasons: [
+            'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
+          ],
+          ignored,
+        }
+      }
+      if (status.state === 'review-required') {
+        const attemptHead = status.conflictAt?.branchHead
+        if (attemptHead === undefined || !COMMIT.test(attemptHead)) {
+          return {
+            ...base,
+            action: 'wait',
+            reasons: [
+              'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
+            ],
+            ignored,
+          }
+        }
+        if (head === attemptHead) {
+          if (status.readiness.ready) {
+            return {
+              ...base,
+              action: 'update',
+              reasons: [
+                'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
+              ],
+              ignored,
+            }
+          }
+          if (entry.monitor?.escalatedAt === undefined) {
+            return {
+              ...base,
+              action: 'escalate',
+              reasons: [
+                'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
+              ],
+              ignored,
+            }
+          }
+          return {
+            ...base,
+            action: 'wait',
+            reasons: [
+              'the recorded conflict obligation waits for a completed resolution on the branch',
+            ],
+            ignored,
+          }
+        }
+      } else {
+        return {
+          ...base,
+          action: 'update',
+          reasons: ['the branch conflicts with its base and is updated by a base merge'],
+          ignored,
+        }
+      }
+    } else {
+      return {
+        ...base,
+        action: 'update',
+        reasons: ['the branch conflicts with its base and is updated by a base merge'],
+        ignored,
+      }
+    }
+  }
 
-  if (presentation === undefined || presentation.headSha !== head) {
+  if (archive === undefined && (presentation === undefined || presentation.headSha !== head)) {
     if (
       presentation !== undefined &&
       kind.kind !== 'dependency' &&
@@ -883,70 +972,6 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
-  if (entry.pullRequest.mergeable === 'CONFLICTING') {
-    const status = entry.integrationStatus
-    if (kind.kind === 'implementation') {
-      if (status === undefined) {
-        return {
-          ...base,
-          action: 'wait',
-          reasons: [
-            'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
-          ],
-          ignored,
-        }
-      }
-      if (status.state === 'review-required') {
-        const attemptHead = status.conflictAt?.branchHead
-        if (attemptHead === undefined || !COMMIT.test(attemptHead)) {
-          return {
-            ...base,
-            action: 'wait',
-            reasons: [
-              'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
-            ],
-            ignored,
-          }
-        }
-        if (head === attemptHead) {
-          if (entry.monitor?.escalatedAt === undefined) {
-            return {
-              ...base,
-              action: 'escalate',
-              reasons: [
-                'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
-              ],
-              ignored,
-            }
-          }
-          return {
-            ...base,
-            action: 'wait',
-            reasons: [
-              status.readiness.ready
-                ? 'the recorded conflict has a completed local resolution; update publishes it through the ordinary push flow and requires a fresh integration PASS'
-                : 'the recorded conflict obligation waits for a completed resolution on the branch',
-            ],
-            ignored,
-          }
-        }
-      } else {
-        return {
-          ...base,
-          action: 'update',
-          reasons: ['the branch conflicts with its base and is updated by a base merge'],
-          ignored,
-        }
-      }
-    } else {
-      return {
-        ...base,
-        action: 'update',
-        reasons: ['the branch conflicts with its base and is updated by a base merge'],
-        ignored,
-      }
-    }
-  }
   // A red check never merges; a repeated failure escalates once.
   if (!green) {
     const failures = entry.monitor?.failures ?? 0
@@ -965,8 +990,78 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
+  if (archive !== undefined) {
+    if (entry.integrationStatus?.state === 'review-required') {
+      return {
+        ...base,
+        action: 'unarchive',
+        reasons: [
+          'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+        ],
+        ignored,
+      }
+    }
+    if (archive.h2 === archive.h1) {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: [
+          'the archive record names no distinct H1 -> H2 successor; the archive transition cannot be verified',
+        ],
+        ignored,
+      }
+    }
+    if (entry.receipt !== 'match') {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: ['H1 adoption evidence no longer verifies; the archive merge is blocked'],
+        ignored,
+      }
+    }
+    // A verified archive-only successor keeps the H1 approval: it never asks
+    // the owner for a second approval of H2.
+    const direct =
+      presentation?.headSha === archive.h1 &&
+      entry.approval?.commitSha === archive.h1 &&
+      approval !== undefined &&
+      approval.commitId === archive.h1 &&
+      (archive.reviewId === undefined || String(approval.id) === String(archive.reviewId))
+        ? approval
+        : undefined
+    const legacyEvidence = legacyH1Evidence(entry, input.identity)
+    if (archive.verified !== true && direct === undefined && legacyEvidence === undefined) {
+      return {
+        ...base,
+        action: 'wait',
+        reasons: [
+          'the legacy archive record has no confirmed original H1 approval; the archive merge is blocked',
+        ],
+        ignored,
+      }
+    }
+    const h1Approval = direct ?? legacyEvidence?.review
+    if (h1Approval === undefined) {
+      return {
+        ...base,
+        action: 'unarchive',
+        reasons: [
+          'the standing H1 approval is no longer valid; restore the active change and obtain fresh approval before another archive cycle',
+        ],
+        ignored,
+      }
+    }
+    return {
+      ...base,
+      action: 'merge',
+      reasons: [
+        'the standing H1 approval authorizes merging the verified archive-only successor; its checks are green',
+      ],
+      ignored,
+    }
+  }
   if (approval === undefined) {
-    const presentedAt = parseTime(presentation.presentedAt)
+    const presentedAt = parseTime(presentation?.presentedAt ?? '')
     const stale = input.staleMs ?? STALE_MS
     const idle = input.now - presentedAt
     if (idle >= stale && entry.monitor?.escalatedAt === undefined) {
@@ -1047,50 +1142,6 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ...base,
       action: 'merge',
       reasons: ['the owner approved the presented dependency head and its checks are green'],
-      ignored,
-    }
-  }
-  if (archive !== undefined) {
-    if (entry.integrationStatus?.state === 'review-required') {
-      return {
-        ...base,
-        action: 'unarchive',
-        reasons: [
-          'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
-        ],
-        ignored,
-      }
-    }
-    if (entry.receipt !== 'match') {
-      return {
-        ...base,
-        action: 'wait',
-        reasons: ['H1 adoption evidence no longer verifies; the archive merge is blocked'],
-        ignored,
-      }
-    }
-    const recorded = entry.approval
-    if (
-      recorded === undefined ||
-      recorded.commitSha !== head ||
-      approval === undefined ||
-      String(approval.id) !== String(recorded.reviewId)
-    ) {
-      return {
-        ...base,
-        action: 'approve',
-        reasons: [
-          'the owner approved the presented archive head; record its own approval for the merge candidate',
-        ],
-        ignored,
-      }
-    }
-    return {
-      ...base,
-      action: 'merge',
-      reasons: [
-        'the owner separately approved the presented archive head, the H1 adoption evidence verifies, and its checks are green',
-      ],
       ignored,
     }
   }
@@ -1771,6 +1822,7 @@ async function readEntry(
   repository: string,
   token: string,
   pullRequest: OpenPullRequest,
+  identity: MonitorSnapshot['identity'],
   signal?: AbortSignal,
 ): Promise<MonitorEntry> {
   const split = pullRequestKind(pullRequest.headRefName)
@@ -1782,11 +1834,17 @@ async function readEntry(
     readApproval(root, pullRequest.number),
     readMonitorRecord(root, pullRequest.number),
   ])
+  const foreign =
+    foreignPullRequest(
+      { pullRequest, ...(monitor === undefined ? {} : { monitor }) },
+      { identity, repository },
+    ) !== undefined
   let receipt: MonitorEntry['receipt'] = 'missing'
   let integration = false
   let integrationStatus: MonitorEntry['integrationStatus']
   let dependencyAssessment: MonitorEntry['dependencyAssessment']
-  if (split !== undefined && split.kind !== 'dependency') {
+  let workspaceError: string | undefined
+  if (!foreign && split !== undefined && split.kind !== 'dependency') {
     const receipts = deps.receipts()
     if (receipts !== undefined) {
       // An archived candidate (H2 or its recorded clean successor) inherits
@@ -1813,21 +1871,28 @@ async function readEntry(
           : 'mismatch'
     }
     if (split.kind === 'implementation') {
-      const changeWorkspace = await resolveChangeWorkspace({
-        root,
-        change: split.change,
-        git: deps.git,
-        ...(signal === undefined ? {} : { signal }),
-      })
-      integration = await integrationPass(deps, changeWorkspace, split.change)
-      const reviewsService = deps.reviews()
-      if (reviewsService?.integrationStatus !== undefined) {
-        integrationStatus = await reviewsService
-          .integrationStatus(changeWorkspace, split.change)
-          .catch(() => undefined)
+      let changeWorkspace: string | undefined
+      try {
+        changeWorkspace = await resolveChangeWorkspace({
+          root,
+          change: split.change,
+          git: deps.git,
+          ...(signal === undefined ? {} : { signal }),
+        })
+      } catch (error) {
+        workspaceError = error instanceof Error ? error.message : String(error)
+      }
+      if (changeWorkspace !== undefined) {
+        integration = await integrationPass(deps, changeWorkspace, split.change)
+        const reviewsService = deps.reviews()
+        if (reviewsService?.integrationStatus !== undefined) {
+          integrationStatus = await reviewsService
+            .integrationStatus(changeWorkspace, split.change)
+            .catch(() => undefined)
+        }
       }
     }
-  } else if (split?.kind === 'dependency') {
+  } else if (!foreign && split?.kind === 'dependency') {
     dependencyAssessment = await dependencyMergeGate(root, {
       number: pullRequest.number,
       headRefOid: pullRequest.headRefOid,
@@ -1860,6 +1925,7 @@ async function readEntry(
     ...(monitor === undefined ? {} : { monitor }),
     receipt,
     integration,
+    ...(workspaceError === undefined ? {} : { workspaceError }),
     ...(dependencyAssessment === undefined ? {} : { dependencyAssessment }),
     ...(integrationStatus === undefined ? {} : { integrationStatus }),
   }
@@ -1887,7 +1953,21 @@ async function readSnapshot(
   const pullRequests = await listOpenPullRequests(deps, root, repository, token, signal)
   const entries: MonitorEntry[] = []
   for (const pullRequest of pullRequests) {
-    entries.push(await readEntry(deps, root, repository, token, pullRequest, signal))
+    entries.push(
+      await readEntry(
+        deps,
+        root,
+        repository,
+        token,
+        pullRequest,
+        {
+          ownerLogin: identity.ownerLogin,
+          appLogin: identity.appLogin,
+          ...(identity.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
+        },
+        signal,
+      ),
+    )
   }
   return { identity, entries }
 }
@@ -1915,7 +1995,19 @@ async function readLive(
   const pullRequests = await listOpenPullRequests(deps, root, repository, token, signal)
   const pullRequest = pullRequests.find((entry) => entry.number === number)
   if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
-  const entry = await readEntry(deps, root, repository, token, pullRequest, signal)
+  const entry = await readEntry(
+    deps,
+    root,
+    repository,
+    token,
+    pullRequest,
+    {
+      ownerLogin: identity.ownerLogin,
+      appLogin: identity.appLogin,
+      ...(identity.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
+    },
+    signal,
+  )
   const decision = decideEntry(entry, {
     entries: [entry],
     identity: {
@@ -1956,6 +2048,49 @@ function extendedMonitorRecord(
   extra: Partial<ExtendedMonitorRecord>,
 ): MonitorRecord {
   return { ...(base ?? {}), ...extra } as MonitorRecord
+}
+
+async function recordApplyCompleted(input: {
+  readonly root: string
+  readonly issue: number
+  readonly change: string | undefined
+  readonly pullRequest: number
+  readonly now: () => number
+}): Promise<void> {
+  const binding = await readIssueBinding(input.root, input.issue)
+  if (binding === undefined) return
+  const at = new Date(input.now()).toISOString()
+  const event = `pull-request:${String(input.pullRequest)}`
+  await updateIssueBinding(input.root, input.issue, (current) => {
+    if (
+      current.stageHistory.some(
+        (entry) =>
+          entry.stage === 'apply' &&
+          entry.change === input.change &&
+          entry.pullRequest === input.pullRequest &&
+          entry.status === 'completed',
+      )
+    ) {
+      return current
+    }
+    return {
+      ...current,
+      ...(input.change === undefined ? {} : { change: input.change }),
+      stage: 'apply',
+      stageHistory: [
+        ...current.stageHistory,
+        {
+          stage: 'apply',
+          event,
+          status: 'completed',
+          at,
+          ...(input.change === undefined ? {} : { change: input.change }),
+          pullRequest: input.pullRequest,
+        },
+      ],
+      updatedAt: at,
+    }
+  })
 }
 
 function approvalRecordOf(
@@ -2101,21 +2236,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             }
             const legacy = legacyH1Evidence(entry, snapshotIdentity)
             if (legacy === undefined) continue
-            // A legacy H2 approval wait resumes only when the current archive
-            // head has its own presentation and recorded approval; the H1
-            // evidence proves the archive transition, not the merge permission.
-            if (
-              entry.presentation?.headSha !== archive.h2 ||
-              entry.approval?.commitSha !== archive.h2
-            ) {
-              continue
-            }
             if (
               foreignPullRequest(entry, {
-                entries,
                 identity: snapshotIdentity,
                 repository,
-                now: now(),
               }) !== undefined
             ) {
               continue
@@ -2147,7 +2271,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               h1: archive.h1,
               h2: archive.h2,
               h1ReviewId: legacy.review.id,
-              h2ReviewId: entry.approval.reviewId,
+              h2ReviewId: entry.approval?.reviewId,
             })
           }
           // Count one distinct completed failed check-attempt per head; repeated
@@ -2156,7 +2280,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             const state = entry.monitor ?? {}
             if (
               foreignPullRequest(entry, {
-                entries,
                 identity: {
                   ownerLogin: identity.ownerLogin,
                   appLogin: identity.appLogin,
@@ -2165,7 +2288,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                     : { appAccountId: identity.appAccountId }),
                 },
                 repository,
-                now: now(),
               }) !== undefined
             ) {
               continue
@@ -2218,7 +2340,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             if (knownNumbers.has(entry.pullRequest.number)) continue
             if (
               foreignPullRequest(entry, {
-                entries: refreshed.entries,
                 identity: {
                   ownerLogin: refreshed.identity.ownerLogin,
                   appLogin: refreshed.identity.appLogin,
@@ -2227,7 +2348,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                     : { appAccountId: refreshed.identity.appAccountId }),
                 },
                 repository,
-                now: now(),
               }) !== undefined
             ) {
               continue
@@ -2263,6 +2383,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           const applyIssueTransitions = async (
             pullRequest: number,
             kind: 'proposal' | 'implementation',
+            change: string | undefined,
             issues: readonly number[],
             completedBefore: readonly number[],
             recordBase: MonitorRecord,
@@ -2307,6 +2428,9 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                       })
                 transitions.push({ issue, action: transition.action })
                 completed.push(issue)
+                if (kind === 'implementation') {
+                  await recordApplyCompleted({ root, issue, change, pullRequest, now })
+                }
                 await writeMonitorRecord(
                   root,
                   pullRequest,
@@ -2398,6 +2522,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               const applied = await applyIssueTransitions(
                 tracked.pullRequest,
                 kind,
+                change,
                 covered,
                 already,
                 record,
@@ -2588,6 +2713,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               const applied = await applyIssueTransitions(
                 tracked.pullRequest,
                 kind,
+                change,
                 savedCovered,
                 existingCompleted,
                 mergedRecord,
@@ -2881,13 +3007,17 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               }
               {
                 const url = `https://github.com/${repository}/issues/${String(issue)}`
+                const prompt =
+                  chosen.stage === 'explore'
+                    ? `The owner requested openspec-explore for issue ${url}. Request event: ${chosen.eventId}. Read the issue and its full discussion, follow the explore protocol, then publish the findings with backlog_issue(action: "complete-explore", issue: ${String(issue)}, event: "${chosen.eventId}", body: ...).`
+                    : `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Request event: ${chosen.eventId}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`
                 const delivery = await deliverIssueWork({
                   root,
                   repository,
                   issue,
                   stage: chosen.stage,
                   event: chosen.eventId,
-                  prompt: `The owner requested openspec-${chosen.stage === 'apply' ? 'apply' : chosen.stage} for issue ${url}. Read the issue and its full discussion and follow the ${chosen.stage} protocol.`,
+                  prompt,
                   session,
                   ...(signal === undefined ? {} : { signal }),
                   now,
@@ -2912,6 +3042,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   stage: chosen.stage,
                   event: chosen.eventId,
                   status: 'requested',
+                  ...(binding.change === undefined ? {} : { change: binding.change }),
                   now,
                 })
               }
@@ -3265,21 +3396,25 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   'the pull-request head is not the confirmed archive commit or its recorded clean successor; merge refused',
               }
             }
-            if (archiveRecord.h2 !== archiveRecord.h1) {
-              const proof = await verifyArchiveSuccessor({
-                deps,
-                root,
-                change: mergeChange,
-                h1: archiveRecord.h1,
-                h2: archiveRecord.h2,
-                ...(signal === undefined ? {} : { signal }),
-                verifyDiff: true,
-              })
-              if (!proof.ok) {
-                return {
-                  ok: false,
-                  reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}): ${proof.reason}; merge refused`,
-                }
+            if (archiveRecord.h2 === archiveRecord.h1) {
+              return {
+                ok: false,
+                reason: 'the archive record names no distinct H1 -> H2 successor; merge refused',
+              }
+            }
+            const proof = await verifyArchiveSuccessor({
+              deps,
+              root,
+              change: mergeChange,
+              h1: archiveRecord.h1,
+              h2: archiveRecord.h2,
+              ...(signal === undefined ? {} : { signal }),
+              verifyDiff: true,
+            })
+            if (!proof.ok) {
+              return {
+                ok: false,
+                reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}): ${proof.reason}; merge refused`,
               }
             }
             if (
@@ -3489,21 +3624,26 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 reason: 'the archive relationship changed before merge; merge refused',
               }
             }
-            if (freshArchive.h2 !== freshArchive.h1) {
-              const freshProof = await verifyArchiveSuccessor({
-                deps,
-                root,
-                change: mergeChange,
-                h1: freshArchive.h1,
-                h2: freshArchive.h2,
-                ...(signal === undefined ? {} : { signal }),
-                verifyDiff: true,
-              })
-              if (!freshProof.ok) {
-                return {
-                  ok: false,
-                  reason: `the live archive proof no longer verifies before merge: ${freshProof.reason}; merge refused`,
-                }
+            if (freshArchive.h2 === freshArchive.h1) {
+              return {
+                ok: false,
+                reason:
+                  'the live archive record names no distinct H1 -> H2 successor; merge refused',
+              }
+            }
+            const freshProof = await verifyArchiveSuccessor({
+              deps,
+              root,
+              change: mergeChange,
+              h1: freshArchive.h1,
+              h2: freshArchive.h2,
+              ...(signal === undefined ? {} : { signal }),
+              verifyDiff: true,
+            })
+            if (!freshProof.ok) {
+              return {
+                ok: false,
+                reason: `the live archive proof no longer verifies before merge: ${freshProof.reason}; merge refused`,
               }
             }
           }
@@ -3735,6 +3875,15 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                     })
               transitions.push({ issue, action: transition.action })
               completed.push(issue)
+              if (mergeKind === 'implementation') {
+                await recordApplyCompleted({
+                  root,
+                  issue,
+                  change: mergeChange,
+                  pullRequest: number,
+                  now,
+                })
+              }
               await writeMonitorRecord(
                 root,
                 number,
@@ -3785,10 +3934,11 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           if (change === undefined) {
             return { ok: false, reason: 'the update does not identify one change' }
           }
+          const implementation = live.decision.kind === 'implementation'
           const dependency = live.decision.kind === 'dependency'
           const gate = deps.mergeGate?.()
           if (
-            !dependency &&
+            implementation &&
             (gate === undefined ||
               typeof gate.authorize !== 'function' ||
               typeof gate.baseUpdate !== 'function')
@@ -3830,14 +3980,14 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             }
           }
           const branch = pullRequest.headRefName
-          const workspace = dependency
-            ? root
-            : await resolveChangeWorkspace({
+          const workspace = implementation
+            ? await resolveChangeWorkspace({
                 root,
                 change,
                 git: deps.git,
                 ...(signal === undefined ? {} : { signal }),
               })
+            : root
           const switched = await deps.git.run('git', ['switch', branch], { cwd: workspace })
           if (switched.exitCode !== 0) {
             fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`)
@@ -3880,8 +4030,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           }
           let head: string
           let noOp: boolean
-          let transitionKind: 'no-op' | 'updated' = 'no-op'
-          if (dependency) {
+          if (!implementation) {
             const merged = await deps.git.run(
               'git',
               ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`],
@@ -3897,7 +4046,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   path: `/repos/${repository}/issues/${String(number)}/comments`,
                   token,
                   body: {
-                    body: `The automation escalated pull request #${String(number)} once: the dependency branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
+                    body: `The automation escalated pull request #${String(number)} once: the ${live.decision.kind} branch conflicts with its base and the merge was aborted without a force-push. The owner action is to resolve the conflict.`,
                   },
                   ...(signal === undefined ? {} : { signal }),
                 })
@@ -3913,8 +4062,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 ok: false,
                 conflict: true,
                 ...(escalated ? { escalated: true } : {}),
-                reason:
-                  'the dependency base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed',
+                reason: `the ${live.decision.kind} base merge conflicts; the branch was aborted and is unchanged, so the owner is escalated once instead of force-pushed`,
               }
             }
             head = (
@@ -3971,7 +4119,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 }
               }
               head = candidateHead
-              transitionKind = transition
               noOp = transition === 'no-op'
             } else if (updated['ok'] === false) {
               const reason =
@@ -4051,7 +4198,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                       'pnpm validate:installer',
                     ],
                   }
-              : remark !== undefined || hadConflictObligation
+              : implementation && (remark !== undefined || hadConflictObligation)
                 ? { change, definition: 'integration-review' }
                 : undefined
             // A base merge can be a no-op. The remark content is then the whole
@@ -4124,21 +4271,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
             }
           }
-          // Only a verified clean base update of an archive commit is recorded
-          // as its successor. A resolution or implementation edit stays a new
-          // head that needs restoration first.
-          const cleanArchiveSuccessor =
-            records?.archive !== undefined &&
-            transitionKind === 'updated' &&
-            remark === undefined &&
-            !hadConflictObligation &&
-            !localAhead
-          await writeMonitorRecord(root, number, {
-            ...records,
-            ...(cleanArchiveSuccessor && records?.archive !== undefined
-              ? { archive: { ...records.archive, branchHead: head } }
-              : {}),
-          })
           const revalidate = dependency
             ? {
                 checks: [
@@ -4150,7 +4282,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   'pnpm validate:installer',
                 ],
               }
-            : remark !== undefined || hadConflictObligation || localAhead
+            : implementation && (remark !== undefined || hadConflictObligation || localAhead)
               ? { change, definition: 'integration-review' }
               : undefined
           return {
@@ -4174,7 +4306,21 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           if (live.decision.kind === 'unknown' || live.decision.change === undefined) {
             return { ok: false, reason: 'an unknown automation branch prefix never archives' }
           }
-          if (live.decision.action !== (action === 'unarchive' ? 'unarchive' : 'archive')) {
+          const h1 = typeof args.h1 === 'string' ? args.h1 : ''
+          if (action === 'commit-archive') {
+            const preparation = await readArchivePreparation(root, number)
+            if (
+              live.decision.kind !== 'implementation' ||
+              live.decision.action === 'unarchive' ||
+              !COMMIT.test(h1) ||
+              preparation === undefined ||
+              preparation.change !== live.decision.change ||
+              preparation.pullRequest !== number ||
+              preparation.h1 !== h1
+            ) {
+              return refusal('archived')
+            }
+          } else if (live.decision.action !== (action === 'unarchive' ? 'unarchive' : 'archive')) {
             return refusal('archived')
           }
           const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
@@ -4214,7 +4360,6 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             }
             return unarchiveChange(io)
           }
-          const h1 = typeof args.h1 === 'string' ? args.h1 : ''
           if (action === 'commit-archive') return commitArchive({ ...io, h1 })
           if (!COMMIT.test(h1)) {
             return { ok: false, reason: 'archive needs the owner-approved h1 commit' }

@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -119,7 +121,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the fifteen Host tools without spawning or using the network', async () => {
+  it('registers the sixteen Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -130,6 +132,7 @@ describe('backlog plugin', () => {
       'backlog_config',
       'backlog_dependency',
       'backlog_implementation',
+      'backlog_issue',
       'backlog_lock',
       'backlog_monitor',
       'backlog_proposal',
@@ -273,5 +276,69 @@ describe('backlog plugin', () => {
     expect(() => plugin.apply(ctx)).not.toThrow()
     expect(tools.some((tool) => tool.name === 'backlog_monitor')).toBe(true)
     expect(tools.some((tool) => tool.name === 'backlog_implementation')).toBe(true)
+  })
+
+  it('refuses incompatible workflow services when registered tools call their adapters', async () => {
+    const plugin = (await loadPlugin()) as PluginModule & {
+      readonly reviewStatusService: (service: unknown) => Record<string, unknown> | undefined
+      readonly automationReceiptService: (service: unknown) => Record<string, unknown> | undefined
+      readonly mergeGateService: (service: unknown) => Record<string, unknown> | undefined
+    }
+    expect(plugin.reviewStatusService({ summaries: 'not-a-function' })).toBeUndefined()
+    expect(plugin.automationReceiptService({ verify: () => undefined })).toBeUndefined()
+    expect(plugin.mergeGateService({ authorize: 'not-a-function' })).toBeUndefined()
+
+    const root = await mkdtemp(join(tmpdir(), 'backlog-plugin-'))
+    try {
+      await mkdir(join(root, '.dsh', 'backlog'), { recursive: true })
+      await writeFile(
+        join(root, '.dsh', 'backlog', 'tasks.json'),
+        JSON.stringify({ checkout: root, jobs: {} }),
+        'utf8',
+      )
+      const incompatible = createContext({
+        workflowsReviewStatus: { summaries: 'not-a-function', integrationStatus: 42 },
+        workflowsAutomationReceipt: { verify: () => undefined },
+        workflowsMergeGate: { authorize: 'not-a-function' },
+      })
+      plugin.apply(incompatible.ctx)
+      const implementation = incompatible.tools.find(
+        (tool) => tool.name === 'backlog_implementation',
+      )
+      const exec = { agent: { session: { header: { cwd: root } } } }
+      await expect(
+        implementation?.execute({ action: 'status', change: 'auth' }, exec),
+      ).rejects.toThrow(/workflows review status service is unavailable/u)
+      await expect(
+        implementation?.execute(
+          { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+          exec,
+        ),
+      ).rejects.toThrow(/workflows automation receipt service is unavailable/u)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(spawned).toEqual([])
+
+      const seen: unknown[][] = []
+      const workflowsReviewStatus = {
+        summaries: async () => ({}),
+        integrationStatus: async (workspace: string, change: string) => {
+          seen.push([workspace, change])
+          return {
+            readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+            state: 'ready',
+          }
+        },
+      }
+      const bound = plugin.reviewStatusService(workflowsReviewStatus)
+      expect(bound).toBeDefined()
+      if (bound === undefined) throw new Error('compatible review status service was rejected')
+      await (bound.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
+        'D:/separate/change-workspace',
+        'auth',
+      )
+      expect(seen).toEqual([['D:/separate/change-workspace', 'auth']])
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 })

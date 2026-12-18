@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -18,7 +18,9 @@ import {
   acquireCheckoutLock,
   acquireLease,
   journalFile,
+  leaseFile,
   readLease,
+  reconcileExpiration,
   writeTaskBinding,
 } from '../src/host/state.ts'
 
@@ -1128,7 +1130,7 @@ describe('dependency write boundary', () => {
     ['a missing binding', null],
     ['a binding naming another checkout', '../owner-checkout'],
   ])(
-    'refuses check and prepare under %s before the lease or any write',
+    'refuses check, prepare, and open under %s before the lease or any write',
     async (_label, binding) => {
       const root = await tempRoot()
       const testCase = ROW_CASES[0] as RowCase
@@ -1152,6 +1154,8 @@ describe('dependency write boundary', () => {
         assessments: [assessment(testCase.id, testCase.current, testCase.target)],
       })
       expect(prepared).toMatchObject({ ok: false, reason: 'binding' })
+      const opened = await call(tool, { action: 'open', runId: 'run-1' })
+      expect(opened).toMatchObject({ ok: false, reason: 'binding' })
 
       expect(harnessed.checkCalls).toHaveLength(0)
       expect(existsSync(dependencyReportFile(root))).toBe(false)
@@ -3931,5 +3935,115 @@ describe('dependency code P1 regressions', () => {
     expect(harnessed.calls.some((line) => line.includes('uv') && line.includes('--version'))).toBe(
       true,
     )
+  })
+})
+
+describe('dependency P0 62 and 63 regressions', () => {
+  it('binds the report to the owner and attempt that open takes over', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const { root, tool } = await checkoutFor(testCase, { now: () => clock })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+    const before = await reportOf(root)
+    clock = NOW + 31 * 60_000
+
+    expect(await call(tool, { action: 'open', runId: 'run-2' })).toMatchObject({
+      ok: true,
+      action: 'open',
+      ready: true,
+    })
+    const after = await reportOf(root)
+    const confirmed = (await journalEntries(root)).find(
+      (entry) =>
+        entry.kind === 'lease' &&
+        entry.runId === 'run-2' &&
+        entry.phase === 'confirmed' &&
+        entry.attempt !== undefined,
+    )
+    expect(confirmed?.attempt).toEqual(expect.any(String))
+    expect(after.owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect(after.attempt).toBe(confirmed?.attempt)
+    expect(after.attempt).not.toBe(before.attempt)
+    const batches = (await journalEntries(root)).filter((entry) => entry.kind === 'batch')
+    expect(batches.map((entry) => `${entry.runId}:${entry.phase}`)).toContain('run-1:expired')
+  })
+
+  it('holds the lease lock through the report write so takeover waits for it', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const root = await tempRoot()
+    const leaseGuard = `${leaseFile(root, JOB)}.guard`
+    const ownershipChecked = pending()
+    let armed = false
+    await writeCheckout(root, {
+      fixtures: testCase.fixtures,
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const atBlockedRead = pending()
+    const releaseRead = pending()
+    const harnessed = harness(root, {
+      rows: [updateRow(testCase)],
+      now: () => {
+        const reading = clock
+        if (armed && clock === NOW && existsSync(leaseGuard)) {
+          clock = NOW + 31 * 60_000
+          ownershipChecked.resolve()
+        }
+        return reading
+      },
+      headGate: (read) => {
+        if (read !== 1) return undefined
+        atBlockedRead.resolve()
+        return releaseRead.promise
+      },
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    const first = call(tool, { action: 'check', runId: 'run-1' })
+    await atBlockedRead.promise
+    const reportGuard = `${dependencyReportFile(root)}.guard`
+    await mkdir(dirname(reportGuard), { recursive: true })
+    await writeFile(reportGuard, 'test-held-report-lock', 'utf8')
+    armed = true
+    releaseRead.resolve()
+    let takeover: ReturnType<typeof acquireLease> | undefined
+    try {
+      let heldLease = false
+      for (let spin = 0; spin < 100; spin += 1) {
+        if (existsSync(leaseGuard)) {
+          heldLease = true
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      expect(heldLease).toBe(true)
+      await ownershipChecked.promise
+      await reconcileExpiration(root, { clock: () => clock, confirm: async () => false })
+      takeover = acquireLease({
+        root,
+        job: JOB,
+        runId: 'run-2',
+        ttlMs: 60_000,
+        now: () => clock,
+      })
+      const settled = takeover.then((result) => ({ state: 'settled' as const, result }))
+      const waiting = new Promise<{ state: 'waiting' }>((resolve) => {
+        setTimeout(() => resolve({ state: 'waiting' }), 100)
+      })
+      const outcome = await Promise.race([settled, waiting])
+      expect(outcome.state).toBe('waiting')
+    } finally {
+      await unlink(reportGuard).catch(() => undefined)
+      await Promise.allSettled([first, ...(takeover === undefined ? [] : [takeover])])
+    }
+    expect(await first).toMatchObject({ ok: true, action: 'check' })
+    if (takeover === undefined) throw new Error('takeover was not started')
+    expect((await takeover).acquired).toBe(true)
   })
 })

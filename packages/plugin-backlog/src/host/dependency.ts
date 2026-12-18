@@ -13,6 +13,7 @@ import {
   acquireLease,
   appendJournalEntry,
   compareAndSwapJsonFile,
+  leaseFile,
   type Owner,
   readIdentity,
   readJournal,
@@ -21,6 +22,7 @@ import {
   reconcileExpiration,
   releaseLease,
   withCheckoutLock,
+  withStateLock,
 } from './state.js'
 
 /**
@@ -986,18 +988,22 @@ async function ownedReportWrite(
   expected: DependencyReport | undefined,
   report: DependencyReport,
 ): Promise<RunOutcome | undefined> {
-  let current: DependencyReport | undefined | null = expected
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (!(await stillOwns(root, seams, ownership))) return leaseLost(action)
-    const swapped = await compareAndSwapJsonFile(dependencyReportFile(root), current, report)
-    if (swapped) return undefined
-    // A legitimate live owner retries against the current report on conflict;
-    // it never blind-writes over the document that changed underneath it.
-    if (!(await stillOwns(root, seams, ownership))) return leaseLost(action)
-    const reread = await readReport(root)
-    current = reread === undefined ? undefined : reread
-  }
-  return leaseLost(action)
+  // Hold the lease's own state lock around the ownership check and the report
+  // CAS: an expired attempt can never write after a takeover acquired the lease.
+  return withStateLock(leaseFile(root, JOB), async () => {
+    let current: DependencyReport | undefined | null = expected
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!(await stillOwns(root, seams, ownership))) return leaseLost(action)
+      const swapped = await compareAndSwapJsonFile(dependencyReportFile(root), current, report)
+      if (swapped) return undefined
+      // A live owner retries against the current report on conflict; it never
+      // blind-writes over the document that changed underneath it.
+      if (!(await stillOwns(root, seams, ownership))) return leaseLost(action)
+      const reread = await readReport(root)
+      current = reread === undefined ? undefined : reread
+    }
+    return leaseLost(action)
+  })
 }
 
 /** Read the inventory from the target checkout's `dependencies.yml`. */
@@ -3073,12 +3079,10 @@ async function openAction(
   }
   if (routine.length === 0) {
     if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
-    await journalBatch(
-      root,
-      await handedOff(root, report, ownership),
-      'consumed',
-      ownership.attempt,
-    )
+    const ownedReport = await handedOff(root, report, ownership)
+    const ownedLost = await ownedReportWrite(root, seams, ownership, 'open', report, ownedReport)
+    if (ownedLost !== undefined) return ownedLost
+    await journalBatch(root, ownedReport, 'consumed', ownership.attempt)
     return {
       result: success('open', {
         sha: report.sha,
@@ -3116,6 +3120,17 @@ async function openAction(
       }
     }
   }
+  // A new owner taking over the prepared batch is journaled before its first
+  // report write, and every write below carries the live owner pair and attempt.
+  if (reportOwner(report).runId !== ownership.runId) {
+    if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
+    await journalBatch(root, report, 'expired')
+  }
+  const bound: DependencyReport = {
+    ...report,
+    owner: { job: ownership.job, runId: ownership.runId },
+    attempt: ownership.attempt,
+  }
   // The publication gate runs in one fixed order; the first non-zero result
   // stops the run, persists its evidence, leaves edits uncommitted, and opens nothing.
   const gates: GateRecord[] = [...report.gates]
@@ -3125,7 +3140,7 @@ async function openAction(
     gates.push(gate)
     if (gate.exitCode !== 0) {
       const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
-        ...report,
+        ...bound,
         gates,
       })
       if (failedLost !== undefined) return failedLost
@@ -3174,7 +3189,7 @@ async function openAction(
     gates.push(gate)
     if (gate.exitCode !== 0) {
       const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
-        ...report,
+        ...bound,
         gates,
         machineActions,
       })
@@ -3190,7 +3205,7 @@ async function openAction(
     }
   }
   if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
-  const persisted: DependencyReport = { ...report, gates, machineActions }
+  const persisted: DependencyReport = { ...bound, gates, machineActions }
   const persistedLost = await ownedReportWrite(root, seams, ownership, 'open', report, persisted)
   if (persistedLost !== undefined) return persistedLost
 

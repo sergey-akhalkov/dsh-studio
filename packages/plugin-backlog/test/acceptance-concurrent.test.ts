@@ -228,7 +228,7 @@ describe('isolated combined monitor and nightly acceptance fixture', () => {
         body: 'Refs #12\nRefs #13\n',
       },
     ]
-    let checkoutBranch = 'automation/impl/alpha'
+    let checkoutBranch = 'main'
     const alphaWorktree = join(fixture, 'worktree-alpha')
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'fetch') return ok()
@@ -236,6 +236,10 @@ describe('isolated combined monitor and nightly acceptance fixture', () => {
         return ok(
           `worktree ${root}\nbranch refs/heads/main\n\nworktree ${alphaWorktree}\nbranch refs/heads/automation/impl/alpha\n\n`,
         )
+      }
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'add') {
+        if (args[2] === '-b') checkoutBranch = args[3] ?? checkoutBranch
+        return ok()
       }
       if (command === 'git' && args[0] === 'switch') {
         if (args[1] === '-c') checkoutBranch = args[2] ?? checkoutBranch

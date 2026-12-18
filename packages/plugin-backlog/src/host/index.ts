@@ -22,7 +22,7 @@ import {
   type MergeGateApi,
   type ReviewStatusApi,
 } from './implementation.js'
-import type { IssueSessionApi } from './issue-delivery.js'
+import { buildIssueTool, type IssueSessionApi } from './issue-delivery.js'
 import { buildMonitorTool } from './monitor.js'
 import {
   type EvidenceQuery,
@@ -152,13 +152,13 @@ const SKILLS: readonly SkillAsset[] = [
     name: 'backlog-implementation',
     directory: 'backlog-implementation',
     description:
-      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive, obtain the separate archive-head approval on H2 or its verified clean successor, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive, merge the verified archive-only H2 under that standing approval without a second owner approval, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
   },
   {
     name: 'backlog-monitor',
     directory: 'backlog-monitor',
     description:
-      'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the H1 archive approval and separate archive-head approval flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
+      'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single H1 archive approval flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
   },
   {
     name: 'backlog-dependency-update',
@@ -236,6 +236,75 @@ function workspaceOf(exec: ToolRunContext): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Validate and bind the workflows review-status service contract. */
+export function reviewStatusService(service: unknown): ReviewStatusApi | undefined {
+  if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
+  const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
+  return {
+    summaries,
+    ...(typeof service.integrationPass === 'function'
+      ? {
+          integrationPass: service.integrationPass.bind(service) as NonNullable<
+            ReviewStatusApi['integrationPass']
+          >,
+        }
+      : {}),
+    ...(typeof service.integrationStatus === 'function'
+      ? {
+          integrationStatus: service.integrationStatus.bind(service) as NonNullable<
+            ReviewStatusApi['integrationStatus']
+          >,
+        }
+      : {}),
+    ...(typeof service.sectionVerdicts === 'function'
+      ? {
+          sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<
+            ReviewStatusApi['sectionVerdicts']
+          >,
+        }
+      : {}),
+    ...(typeof service.assignmentStatus === 'function'
+      ? {
+          assignmentStatus: service.assignmentStatus.bind(service) as NonNullable<
+            ReviewStatusApi['assignmentStatus']
+          >,
+        }
+      : {}),
+  }
+}
+
+/** Validate and bind the workflows automation-receipt service contract. */
+export function automationReceiptService(service: unknown): AutomationReceiptApi | undefined {
+  if (
+    !isRecord(service) ||
+    typeof service.verify !== 'function' ||
+    typeof service.planDigest !== 'function' ||
+    typeof service.issue !== 'function'
+  ) {
+    return undefined
+  }
+  return {
+    verify: service.verify.bind(service) as AutomationReceiptApi['verify'],
+    planDigest: service.planDigest.bind(service) as AutomationReceiptApi['planDigest'],
+    issue: service.issue.bind(service) as AutomationReceiptApi['issue'],
+  }
+}
+
+/** Validate and bind the workflows merge-gate service contract. */
+export function mergeGateService(service: unknown): MergeGateApi | undefined {
+  if (
+    !isRecord(service) ||
+    typeof service.authorize !== 'function' ||
+    typeof service.baseUpdate !== 'function'
+  ) {
+    return undefined
+  }
+  return {
+    authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
+    baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
+  }
 }
 
 /**
@@ -352,60 +421,14 @@ export function apply(ctx: Context): void {
   /** The workflows services are optional; the job stops with a remedy when absent. */
   const reviews = (): ReviewStatusApi | undefined => {
     try {
-      const service = ctx.get('workflowsReviewStatus') as unknown
-      if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
-      const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
-      return {
-        summaries,
-        ...(typeof service.integrationPass === 'function'
-          ? {
-              integrationPass: service.integrationPass.bind(service) as NonNullable<
-                ReviewStatusApi['integrationPass']
-              >,
-            }
-          : {}),
-        ...(typeof service.integrationStatus === 'function'
-          ? {
-              integrationStatus: service.integrationStatus.bind(service) as NonNullable<
-                ReviewStatusApi['integrationStatus']
-              >,
-            }
-          : {}),
-        ...(typeof service.sectionVerdicts === 'function'
-          ? {
-              sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<
-                ReviewStatusApi['sectionVerdicts']
-              >,
-            }
-          : {}),
-        ...(typeof service.assignmentStatus === 'function'
-          ? {
-              assignmentStatus: service.assignmentStatus.bind(service) as NonNullable<
-                ReviewStatusApi['assignmentStatus']
-              >,
-            }
-          : {}),
-      }
+      return reviewStatusService(ctx.get('workflowsReviewStatus'))
     } catch {
       return undefined
     }
   }
   const receipts = (): AutomationReceiptApi | undefined => {
     try {
-      const service = ctx.get('workflowsAutomationReceipt') as unknown
-      if (
-        !isRecord(service) ||
-        typeof service.verify !== 'function' ||
-        typeof service.planDigest !== 'function' ||
-        typeof service.issue !== 'function'
-      ) {
-        return undefined
-      }
-      return {
-        verify: service.verify.bind(service) as AutomationReceiptApi['verify'],
-        planDigest: service.planDigest.bind(service) as AutomationReceiptApi['planDigest'],
-        issue: service.issue.bind(service) as AutomationReceiptApi['issue'],
-      }
+      return automationReceiptService(ctx.get('workflowsAutomationReceipt'))
     } catch {
       return undefined
     }
@@ -424,18 +447,7 @@ export function apply(ctx: Context): void {
   }
   const mergeGate = (): MergeGateApi | undefined => {
     try {
-      const service = ctx.get('workflowsMergeGate') as unknown
-      if (
-        !isRecord(service) ||
-        typeof service.authorize !== 'function' ||
-        typeof service.baseUpdate !== 'function'
-      ) {
-        return undefined
-      }
-      return {
-        authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
-        baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
-      }
+      return mergeGateService(ctx.get('workflowsMergeGate'))
     } catch {
       return undefined
     }
@@ -621,6 +633,14 @@ export function apply(ctx: Context): void {
           )
         }
       },
+    }),
+    buildIssueTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      token,
+      readConfig,
+      now: () => Date.now(),
+      callerSessionId: callerSessionIdOf,
     }),
     buildPerformanceEvidenceTool({
       resolveRoot: workspaceOf,

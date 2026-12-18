@@ -81,6 +81,8 @@ export interface MonitorEntry {
     };
     /** Whether the current integration review PASS exists for the change. */
     readonly integration: boolean;
+    /** Why the dedicated implementation worktree could not be resolved for this change. */
+    readonly workspaceError?: string;
     /** The shared readiness and merge-state decision when the workflows service exposes it. */
     readonly integrationStatus?: {
         readonly readiness: {

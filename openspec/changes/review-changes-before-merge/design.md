@@ -190,8 +190,9 @@ the exact spec synchronization derived from the reviewed deltas. Verify that eve
 implementation input is unchanged. Record the verified H1-to-H2 relationship through the
 existing archive handoff and commit identities.
 
-The same verification applies to a clean base update after H2. Keep H2 immutable and record
-the successor independently, as the backlog monitor already does.
+A clean base update or implementation commit after H2 invalidates the standing H1 archive
+authorization. Keep H2 immutable, record no new successor, and restore the active change for
+fresh reviews and approval.
 
 Reconstruct the verified transitions from their pinned Git commits when the gate needs to
 compare the current candidate with the reviewed inputs. Compare the reviewed contribution
@@ -360,6 +361,16 @@ worktree for review status, readiness, archive, conflict state, and merge author
 The checkout lock still protects mutable checkout operations. Do not hold it while waiting for
 independent reviewers.
 
+Direct `openspec-apply` prepares its plan in the dedicated implementation worktree, not in the
+shared automation root. The root stays free for selection's detached target checkout, so preparing
+a second change still works after the first change's lock was released during review. Both
+dedicated-worktree resolution and dispatch reject the shared root as a candidate worktree.
+
+A pull request's ownership is checked before its implementation worktree is resolved. A foreign
+PR or a malformed PR is ignored without touching another change's worktree. A missing or ambiguous
+worktree for an owned change is a refusal for that change's decision, and scanning continues for
+the remaining pull requests.
+
 Preserve the following implementation sequence.
 
 1. The owner approves the presented implementation head H1.
@@ -367,10 +378,34 @@ Preserve the following implementation sequence.
    explicit review start only when a review is eligible and missing.
 3. The current integration PASS and the normal archive gate permit the standard archive.
    Recheck H1 and the receipt before the archive operation and commit.
-4. Record the verified archive commit H2. Obtain the owner's approval on the current presented
-   archive head and wait for its green checks.
+4. Record the verified archive commit H2. Keep the standing H1 approval and its presentation
+   and wait for H2's green checks; never request a second owner approval for H2.
 5. Re-read the live PR decision and exact head pair. Call `workflowsMergeGate.authorize`
    immediately before the existing merge operation. A missing service or denial merges nothing.
+
+An archive merge always requires distinct H1 and H2 and verifies the exact archive-only
+transition from the standing H1 approval. A legacy archive record without that verification also
+requires confirmed original H1 approval evidence; missing H1 evidence blocks the merge.
+`commit-archive` is authorized by the saved archive preparation binding plus the existing H1,
+receipt, owner, and archive-transition checks, so the active change directory may already have
+moved. Proposal PR updates keep their own path without requiring the implementation merge gate
+service. Workflow service adapters validate their method contracts and forward the resolved
+change worktree.
+
+A clean base update or local implementation commit on top of the archived head never becomes a
+recorded clean successor. The monitor records no new `branchHead` and the next decision restores
+the active change for fresh reviews and approval.
+
+Conflict handling precedes waiting for checks on a stale presentation and precedes remark
+processing. An unresolved conflict escalates once without consuming an outstanding remark; the
+remark stays for the subsequent update. When local resolution is confirmed complete and still
+unpublished, the scheduler returns `update` so the ordinary push publishes it and a fresh
+integration PASS remains required.
+
+Archive restoration verifies the exact reverse of the H1–H2 spec transition relative to the
+pre-restore state rather than replaying the original delta block. Independent edits to another
+scenario in the same requirement therefore survive restoration, both before commit and when a
+committed restoration resumes after restart.
 
 Replace the unconditional `revalidate: integration-review` responses in `monitor.ts`.
 A verified clean update or no-op preserves integration evidence. A changed head still needs
@@ -384,8 +419,8 @@ completed resolution through an ordinary branch update and push. Never force-pus
 When an archived implementation needs renewed review, reuse the restore path in
 `implementation.ts`. Restore the active change and reverse only the archive's own spec sync,
 preserving intervening base changes and conflict evidence. Require the current implementation
-approval, applicable reviews, a new archive, and approval of its resulting head. Never start a
-normal active-change review against a missing change directory.
+approval, applicable reviews, a new archive, and fresh H1 approval covering that archive. Never
+start a normal active-change review against a missing change directory.
 
 Proposal PRs keep their existing whole-spec approval and receipt path. Release PR ownership
 and the monitor's existing app-authorship restrictions remain unchanged.

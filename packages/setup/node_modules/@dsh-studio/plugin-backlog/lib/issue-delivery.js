@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
+import { samePath } from './checkout.js';
+import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { publishStageReport, readIssueSessionMarker, transitionIssueLabels } from './publisher.js';
 import { listAllTasks, registryIdOf } from './schedule.js';
-import { acquireIssueDispatch, appendJournalEntry, bindIssueTask, issueBindingFile, listIssueBindings, readIssueBinding, reconcileExpiration, recordIssueSession, releaseIssueDispatch, reserveIssueBinding, suspendIssueBinding, updateIssueBinding, withStateLock, } from './state.js';
+import { acquireIssueDispatch, appendJournalEntry, bindIssueTask, issueBindingFile, listIssueBindings, readIdentity, readIssueBinding, reconcileExpiration, recordIssueSession, releaseIssueDispatch, reserveIssueBinding, suspendIssueBinding, updateIssueBinding, withStateLock, } from './state.js';
 /**
  * Persistent issue sessions: one dedicated `new_once` task per participating
  * issue, one local binding authoritative over the public routing marker, and
@@ -555,4 +557,102 @@ export async function deliverSharedDecision(input) {
         results.push({ issue: binding.issue, coordinator: binding.coordinator, result });
     }
     return results;
+}
+const ISSUE_OUTPUT = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args, value) => [
+        { type: 'text', text: JSON.stringify(value, null, 2) },
+    ],
+};
+/**
+ * The persistent issue session's Host action. Only the session recorded on the
+ * issue binding may publish that issue's exploration report and complete the
+ * verified `openspec-explore` label transition.
+ */
+export function buildIssueTool(deps) {
+    const readConfig = deps.readConfig ?? readBacklogConfig;
+    return {
+        name: 'backlog_issue',
+        description: 'Complete the owner-requested exploration of the bound issue session. "complete-explore" sanitizes and publishes the findings, evidence, approaches, and questions as an app-authored comment mentioning the owner, verifies the report marker, records the completed stage, and only then adds openspec-explore-done and removes openspec-explore. A retry returns the existing report without posting a duplicate; a wrong issue or session writes nothing.',
+        parameters: {
+            action: {
+                type: 'string',
+                required: true,
+                enum: ['complete-explore'],
+                description: 'Which issue-session step to run.',
+            },
+            issue: {
+                type: 'integer',
+                required: true,
+                description: 'The bound issue number.',
+            },
+            event: {
+                type: 'string',
+                required: true,
+                description: 'The owner label event identity the monitor delivered.',
+            },
+            body: {
+                type: 'string',
+                required: true,
+                description: 'Public exploration report: findings, relevant evidence, possible approaches, and unresolved questions.',
+            },
+        },
+        output: ISSUE_OUTPUT,
+        async execute(args, exec) {
+            if (typeof args !== 'object' || args === null) {
+                throw new Error('backlog issue: arguments must be an object');
+            }
+            const record = args;
+            const action = typeof record.action === 'string' ? record.action : '';
+            if (action !== 'complete-explore') {
+                throw new Error('backlog issue: action must be complete-explore');
+            }
+            const issue = record.issue;
+            if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0) {
+                throw new Error('backlog issue: complete-explore needs a positive issue number');
+            }
+            const event = typeof record.event === 'string' ? record.event.trim() : '';
+            if (event === '') {
+                throw new Error('backlog issue: complete-explore needs the owner event identity');
+            }
+            const body = typeof record.body === 'string' ? record.body.trim() : '';
+            if (body === '') {
+                throw new Error('backlog issue: complete-explore needs a non-empty report body');
+            }
+            const root = deps.resolveRoot(exec);
+            const config = readConfig(root);
+            const trackerError = trackerBoundaryError(config);
+            if (trackerError !== undefined)
+                throw new Error(trackerError);
+            const binding = await readIssueBinding(root, issue);
+            if (binding === undefined || !samePath(binding.checkout, root)) {
+                throw new Error(`backlog issue: issue #${String(issue)} has no binding for this automation checkout; nothing was sent`);
+            }
+            const callerSessionId = deps.callerSessionId?.(exec);
+            if (binding.sessionId === undefined ||
+                callerSessionId === undefined ||
+                callerSessionId !== binding.sessionId) {
+                throw new Error(`backlog issue: only the issue's bound session may complete its exploration; nothing was sent`);
+            }
+            const identity = await readIdentity(root);
+            const ownerLogin = identity?.ownerLogin.trim() ?? '';
+            if (identity === undefined || ownerLogin === '') {
+                throw new Error('backlog issue: the repository owner identity is not recorded in this checkout; nothing was sent');
+            }
+            const token = await deps.token(root, exec.signal);
+            return completeExploreRequest({
+                root,
+                config,
+                issue,
+                event,
+                ownerLogin,
+                body,
+                token,
+                gh: deps.gh,
+                identity,
+                ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+                ...(deps.now === undefined ? {} : { now: deps.now }),
+            });
+        },
+    };
 }
