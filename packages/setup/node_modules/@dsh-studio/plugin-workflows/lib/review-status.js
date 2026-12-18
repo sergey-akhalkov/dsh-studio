@@ -9,7 +9,7 @@ import { SESSION_ID } from './involvement.js';
 import { readMergeState } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
-import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, sanitizeReviewText, workspacePattern, } from './review.js';
+import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
 import { reviewInputTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
 import { RUN_ID, reviewDurationsView, sameWorkspace, } from './runs.js';
 import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf, } from './tasks.js';
@@ -1142,23 +1142,41 @@ function stepDiagnostics(step, definition) {
         durations: reviewDurationsView(step.phases, coverageObligationOf(definition) || step.phases?.coverageAt !== undefined),
     };
 }
-function reviewStepFor(definition, unit, run) {
-    const steps = definition.steps.filter((step) => step.executor === 'review' && unitOf(step) === unit);
+/** The signed step identity behind one in-memory row; never serialized. */
+const reviewEntryIdentities = new WeakMap();
+function rememberReviewIdentity(entry, identity) {
+    reviewEntryIdentities.set(entry, identity);
+    return entry;
+}
+function copyReviewIdentity(from, to) {
+    const identity = reviewEntryIdentities.get(from);
+    if (identity !== undefined)
+        reviewEntryIdentities.set(to, identity);
+    return to;
+}
+function settledEntryKey(entry) {
+    const identity = reviewEntryIdentities.get(entry);
+    return `${entry.runId}\u0000${entry.unit}${identity?.stepId === undefined ? '' : `\u0000${identity.stepId}`}`;
+}
+function reviewStepForEntry(definition, entry) {
+    const steps = definition.steps.filter((step) => step.executor === 'review');
     if (steps.length === 0)
         return undefined;
-    if (steps.length === 1)
-        return steps[0];
-    // A run with several steps of the same unit: the pending one is executing,
-    // otherwise the one whose stored step carries diagnostics.
-    return (steps.find((step) => {
-        const stored = run.steps.find((entry) => entry.id === step.id);
-        return stored !== undefined && (stored.state === 'open' || stored.state === 'blocked');
-    }) ??
-        steps.find((step) => {
-            const stored = run.steps.find((entry) => entry.id === step.id);
-            return stored !== undefined && stepDiagnostics(stored, definition).durations !== undefined;
-        }) ??
-        steps[0]);
+    const identity = reviewEntryIdentities.get(entry);
+    if (identity?.stepId !== undefined) {
+        const step = steps.find((candidate) => candidate.id === identity.stepId);
+        if (step === undefined || unitOf(step) !== entry.unit)
+            return undefined;
+        if (entry.store !== undefined && reviewStoreOf(definition, step) !== entry.store) {
+            return undefined;
+        }
+        return step;
+    }
+    // Rows restored from disk carry their exact signed step; a plain row is
+    // accepted only when unit and store identify one review step unambiguously.
+    const matches = steps.filter((step) => unitOf(step) === entry.unit &&
+        (entry.store === undefined || reviewStoreOf(definition, step) === entry.store));
+    return matches.length === 1 ? matches[0] : undefined;
 }
 function withoutDiagnostics(entry) {
     const { reviewMode: _mode, fallbackReason: _reason, durations: _durations, ...rest } = entry;
@@ -1170,27 +1188,29 @@ async function verifiedDiagnostics(workspace, entry, definitions, authenticatedR
     if (definition === undefined)
         return {};
     const run = await authenticatedRun(workspace, entry.runId).catch(() => undefined);
+    const identity = reviewEntryIdentities.get(entry);
+    const expectedCovered = identity?.covered ?? entry.covered;
     if (run === undefined ||
         run.id !== entry.runId ||
         run.definition.id !== definition.id ||
         run.context.name !== entry.change ||
         (entry.session !== '' && run.session !== entry.session) ||
         (entry.unitKey !== undefined && entry.unitKey !== unitKeyOf(run.context)) ||
-        (entry.covered !== undefined &&
+        (expectedCovered !== undefined &&
             (() => {
                 const actual = new Set(coveredIdsOf(run.context));
-                const expected = new Set(entry.covered);
+                const expected = new Set(expectedCovered);
                 return actual.size !== expected.size || [...expected].some((id) => !actual.has(id));
             })())) {
         return {};
     }
-    const step = reviewStepFor(definition, entry.unit, run);
+    const step = reviewStepForEntry(definition, entry);
     if (step === undefined)
         return {};
     return stepDiagnostics(run.steps.find((candidate) => candidate.id === step.id), definition);
 }
 function withVerifiedDiagnostics(entry, diagnostics) {
-    return { ...withoutDiagnostics(entry), ...diagnostics };
+    return copyReviewIdentity(entry, { ...withoutDiagnostics(entry), ...diagnostics });
 }
 /**
  * Re-read the authenticated run for every live row at the read boundary, so a
@@ -1347,6 +1367,7 @@ export function live(workspace, source) {
             ...(ageMs === undefined ? {} : { ageMs }),
             ...(expired ? { expired: true, expiryReason: REVIEW_LIVE_EXPIRED_REASON } : {}),
         };
+        rememberReviewIdentity(entry, { stepId: step.id, covered });
         // A unit can be both running and waited on; the first entry a client picks
         // for that unit must be the running one, never its waiter.
         if (liveness.state === 'waiting')
@@ -1379,7 +1400,7 @@ export function settled(workspace, facts, definitions) {
     const unitKey = unitKeyOf(run.context);
     const covered = coveredIdsOf(run.context);
     const stored = run.steps.find((entry) => entry.id === step.id);
-    return {
+    const entry = {
         session: run.session,
         runId: run.id,
         change,
@@ -1403,6 +1424,7 @@ export function settled(workspace, facts, definitions) {
         settledAt: new Date(facts.settledAt).toISOString(),
         ...stepDiagnostics(stored, definition),
     };
+    return rememberReviewIdentity(entry, { stepId: step.id, covered });
 }
 /**
  * The record files the scan reads: the 1,000 most recently modified of up to
@@ -1445,7 +1467,7 @@ function recordDefinition(definitions, record) {
 /** Merge the in-memory tail with the durable records: one row per run and unit, newest settlement first. */
 export function mergeSettledReviews(memory, durable, cap = MAX_RETAINED_REVIEWS) {
     const byUnit = new Map();
-    const keyOf = (entry) => `${entry.runId}\u0000${entry.unit}`;
+    const keyOf = (entry) => settledEntryKey(entry);
     for (const entry of [...memory, ...durable]) {
         const prior = byUnit.get(keyOf(entry));
         if (prior === undefined) {
@@ -1454,7 +1476,7 @@ export function mergeSettledReviews(memory, durable, cap = MAX_RETAINED_REVIEWS)
         }
         // The in-memory row wins, but identity fields the durable record knows and
         // the memory copy omitted are preserved: coverage must not lose the digest.
-        byUnit.set(keyOf(entry), {
+        const merged = {
             ...prior,
             ...(prior.digest === undefined && entry.digest !== undefined ? { digest: entry.digest } : {}),
             ...(prior.scopeDigest === undefined && entry.scopeDigest !== undefined
@@ -1472,7 +1494,11 @@ export function mergeSettledReviews(memory, durable, cap = MAX_RETAINED_REVIEWS)
             ...(prior.durations === undefined && entry.durations !== undefined
                 ? { durations: entry.durations }
                 : {}),
-        });
+        };
+        const identity = reviewEntryIdentities.get(prior) ?? reviewEntryIdentities.get(entry);
+        if (identity !== undefined)
+            reviewEntryIdentities.set(merged, identity);
+        byUnit.set(keyOf(entry), merged);
     }
     return [...byUnit.values()]
         .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
@@ -1483,10 +1509,7 @@ export function mergeSettledReviews(memory, durable, cap = MAX_RETAINED_REVIEWS)
  * settlement time, so a review that started early and settled last stays.
  */
 export function retainSettledReview(previous, entry, cap = MAX_RETAINED_REVIEWS) {
-    return [
-        entry,
-        ...previous.filter((row) => !(row.runId === entry.runId && row.unit === entry.unit)),
-    ]
+    return [entry, ...previous.filter((row) => settledEntryKey(row) !== settledEntryKey(entry))]
         .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
         .slice(0, cap);
 }
@@ -1680,9 +1703,22 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
             // producing workflow may differ from the record's store (change-intake
             // writes the spec-review store), so prefer the run's own definition.
             const producer = definitions.find((entry) => entry.id === meta?.definitionId);
-            const reviewStep = (producer ?? definition)?.steps
-                .filter((entry) => entry.executor === 'review')
-                .find((entry) => unitOf(entry) === unit) ?? undefined;
+            const producerDefinition = producer ?? definition;
+            const reviewSteps = producerDefinition?.steps.filter((entry) => entry.executor === 'review') ?? [];
+            let matchingStep;
+            if (producerDefinition !== undefined) {
+                try {
+                    matchingStep = reviewSteps.find((entry) => unitOf(entry) === unit &&
+                        reviewStoreOf(producerDefinition, entry) === key &&
+                        (phase === undefined ||
+                            reviewPhase(entry.review?.scope ?? 'whole', entry.review?.phase) === phase));
+                }
+                catch {
+                    // Legacy partial definitions may omit settings/evidence.
+                    matchingStep = undefined;
+                }
+            }
+            const reviewStep = matchingStep ?? reviewSteps.find((entry) => unitOf(entry) === unit);
             const stepAt = reviewStep === undefined ? undefined : meta?.stepAt?.get(reviewStep.id);
             const settledAtFinal = canonicalTimestamp(raw.settledAt) ?? stepAt ?? settledAt;
             const label = nonEmpty(raw.sectionTitle) ?? taskId;
@@ -1737,14 +1773,19 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
                 : undefined;
             const diagnostics = suppliedRunId === undefined || authenticatedRun === undefined
                 ? {}
-                : await verifiedDiagnostics(workspace, {
+                : await verifiedDiagnostics(workspace, rememberReviewIdentity({
                     runId: suppliedRunId,
                     session,
                     change,
                     definition: producer?.id ?? key,
+                    store: key,
                     unit,
-                }, definitions, authenticatedRun);
-            entries.push({
+                    ...(unitKey === undefined ? {} : { unitKey }),
+                }, {
+                    ...(matchingStep === undefined ? {} : { stepId: matchingStep.id }),
+                    covered: coveredIds,
+                }), definitions, authenticatedRun);
+            const entry = {
                 session,
                 runId,
                 change,
@@ -1767,7 +1808,11 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
                 classes: concentratedFindingClasses(findings).classes,
                 settledAt: settledAtFinal,
                 ...diagnostics,
-            });
+            };
+            if (matchingStep !== undefined) {
+                rememberReviewIdentity(entry, { stepId: matchingStep.id, covered: coveredIds });
+            }
+            entries.push(entry);
         }
         catch { }
     }
@@ -1775,7 +1820,7 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
     return entries
         .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
         .filter((entry) => {
-        const key = `${entry.runId}\u0000${entry.unit}`;
+        const key = settledEntryKey(entry);
         if (seen.has(key))
             return false;
         seen.add(key);

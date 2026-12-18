@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeAtomic } from './approval-store.js'
-import { reviewStoreOf } from './definitions.js'
+import { type Definition, reviewStoreOf } from './definitions.js'
 import { reviewDigest } from './evidence.js'
 import type { MergeConflictIdentity } from './merge-authorization.js'
 import {
@@ -13,6 +13,7 @@ import {
   concentratedFindingClasses,
   consumeReviewRequest,
   containedRecordTarget,
+  isTerminalReviewError,
   preparedReviewDigest,
   publishReviewOutcome,
   type ResolvedReviewer,
@@ -124,6 +125,10 @@ interface ScheduledEntry extends QueueRun {
   threadBefore?: string
   /** Unique token for this provider attempt, stable across its settlement replay. */
   settlementId?: string
+  /** This attempt's own confirmed activation time, never a predecessor's. */
+  activationAt?: number
+  /** Aborts the attempt's own dispatch signal on fence or disposal. */
+  readonly cancel: AbortController
   reprepare?: (reprepared: boolean) => Promise<ReviewReprepareOutcome>
 }
 
@@ -163,6 +168,8 @@ export interface ReviewSchedulerHost {
     runId: string,
     stepId: string,
     phases: ReviewPhases,
+    replaceAttempt?: boolean,
+    replaceActivation?: boolean,
   ) => Promise<void>
   /** Clear a superseded attempt's activation before its replacement starts. */
   resetReviewActivation?: (workspace: string, runId: string, stepId: string) => Promise<void>
@@ -267,6 +274,16 @@ function coverageOf(request: ReviewRunInput): string[] {
   const section = request.prepared.section
   if (section !== undefined) return section.covered.map((task) => task.id)
   return request.task === undefined ? [] : [request.task.id]
+}
+
+/** Whether the definition carries the task-review completion coverage obligation. */
+function hasCoverageObligation(definition: Definition): boolean {
+  return definition.steps.some(
+    (step) =>
+      step.executor === 'main' &&
+      step.evidence?.kind === 'check' &&
+      step.evidence.source === 'task-review-coverage',
+  )
 }
 
 /** The attempt's actual working directory: its checkout, live fallback, or the workspace. */
@@ -488,6 +505,7 @@ export class ReviewScheduler {
     this.fenced.add(runId)
     this.fencedRuns.add(runId)
     const entry = this.admitted.get(runId)
+    entry?.cancel.abort()
     if (entry === undefined) return
     const written = this.attemptApprovals.get(runId)
     void this.discardFencedRecord(
@@ -1403,7 +1421,17 @@ export class ReviewScheduler {
     await this.host
       .resetReviewActivation?.(entry.workspace, entry.run.id, entry.request.step.id)
       .catch(() => undefined)
-    const attempt = await beginReviewAttempt(this.attemptRequest(entry))
+    entry.activationAt = undefined
+    const attemptRequest = this.attemptRequest(entry)
+    const attemptSignal =
+      attemptRequest.signal === undefined
+        ? entry.cancel.signal
+        : AbortSignal.any([attemptRequest.signal, entry.cancel.signal])
+    const attempt = await beginReviewAttempt({
+      ...attemptRequest,
+      signal: attemptSignal,
+      cancelled: () => entry.cancel.signal.aborted || attemptRequest.cancelled?.() === true,
+    })
     // Disposal can land while the asynchronous preparation reads its inputs.
     if (this.disposed || !this.queue.owns(entry.file.id)) {
       void attempt.result.catch(() => undefined)
@@ -1430,6 +1458,7 @@ export class ReviewScheduler {
         attempt.started.then(
           (confirmedAt) => {
             activationAt = confirmedAt
+            entry.activationAt = confirmedAt
             resolve('started')
           },
           (error: unknown) => reject(error),
@@ -1457,9 +1486,14 @@ export class ReviewScheduler {
       }
       if (activationAt !== undefined) {
         await this.host
-          .persistReviewPhases?.(entry.workspace, entry.run.id, entry.request.step.id, {
-            activationAt,
-          })
+          .persistReviewPhases?.(
+            entry.workspace,
+            entry.run.id,
+            entry.request.step.id,
+            { activationAt },
+            false,
+            true,
+          )
           .catch(() => undefined)
       }
     } catch (error) {
@@ -1468,6 +1502,11 @@ export class ReviewScheduler {
       // must not offer its assignment during the retry delay.
       this.previews.delete(entry.run.id)
       void attempt.result.catch(() => undefined)
+      if (this.fenced.has(entry.run.id)) {
+        if (await this.teardownConfirmed(entry)) await this.queue.complete(entry, 'discarded')
+        else this.quarantine(entry, 'discarded')
+        return
+      }
       // The rejected start consumed no settlement: refresh an older baseline
       // before the retry, so its own settlement is not fenced out as stale by
       // an unrelated newer thread.
@@ -1566,7 +1605,17 @@ export class ReviewScheduler {
       // published no round, so the owner's fresh round still dispatches.
       if (!accepted && explicitPending) return false
       const run = accepted ? consumeReviewRequest(settledRun) : settledRun
-      await this.host.persistRun(entry.workspace, run).catch(() => undefined)
+      const persisted = await this.host.persistRun(entry.workspace, run).then(
+        () => true,
+        () => false,
+      )
+      if (persisted && accepted) {
+        this.host.onRecordedReview?.(
+          entry.workspace,
+          { run, record: settled.record, recordPath: settled.recordPath },
+          entry.request.step.id,
+        )
+      }
       // Verification may reject a stored PASS (a section whose coverage does not
       // match, or a replacement publication): report the settlement the step
       // actually carries, never the refused PASS candidate.
@@ -2004,31 +2053,39 @@ export class ReviewScheduler {
           result.approvalRestores ?? [],
         )
         await this.queue.complete(entry, 'discarded')
+        endPublication()
         return
+      }
+    } catch (error) {
+      endPublication()
+      throw error
+    }
+    try {
+      const state: SettledRunState =
+        result.discarded === true
+          ? 'discarded'
+          : result.record?.verdict === 'PASS'
+            ? 'completed'
+            : 'failed'
+      if (!teardownConfirmed) {
+        this.quarantine(entry, state)
+        return
+      }
+      await this.queue.complete(entry, state)
+      // Only after the queue write is confirmed: a fence landing during it still
+      // needs the staged copy to restore the previous approval.
+      if (!this.fenced.has(entry.run.id)) {
+        const stamp = (result.approvalTime ?? '').replace(/[^0-9A-Za-z]/g, '')
+        for (const restore of result.approvalRestores ?? []) {
+          // A held rollback owns its staged copy until its retry settles it.
+          if (this.pendingRestores.has(restoreKey(entry.workspace, restore.path))) continue
+          await unlink(join(entry.workspace, `${restore.path}.${stamp}.orig`)).catch(
+            () => undefined,
+          )
+        }
       }
     } finally {
       endPublication()
-    }
-    const state: SettledRunState =
-      result.discarded === true
-        ? 'discarded'
-        : result.record?.verdict === 'PASS'
-          ? 'completed'
-          : 'failed'
-    if (!teardownConfirmed) {
-      this.quarantine(entry, state)
-      return
-    }
-    await this.queue.complete(entry, state)
-    // Only after the queue write is confirmed: a fence landing during it still
-    // needs the staged copy to restore the previous approval.
-    if (!this.fenced.has(entry.run.id)) {
-      const stamp = (result.approvalTime ?? '').replace(/[^0-9A-Za-z]/g, '')
-      for (const restore of result.approvalRestores ?? []) {
-        // A held rollback owns its staged copy until its retry settles it.
-        if (this.pendingRestores.has(restoreKey(entry.workspace, restore.path))) continue
-        await unlink(join(entry.workspace, `${restore.path}.${stamp}.orig`)).catch(() => undefined)
-      }
     }
   }
 
@@ -2101,20 +2158,29 @@ export class ReviewScheduler {
     // a pending completion step stamps its own settlement later.
     let publishedRun = result.run
     const confirmedAt = Date.now()
-    if (
-      result.record !== undefined &&
-      result.recordPath !== undefined &&
-      result.discarded !== true
-    ) {
-      const stepId = entry.request.step.id
+    const stepId = entry.request.step.id
+    const confirmedPublication =
+      result.record !== undefined && result.recordPath !== undefined && result.discarded !== true
+    const retryableError =
+      result.record?.verdict === 'ERROR' && !isTerminalReviewError(result.record.failureClass)
+    if (confirmedPublication && !retryableError) {
       publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: confirmedAt })
-      const index = publishedRun.steps.findIndex((step) => step.id === stepId)
-      const later = index < 0 ? [] : publishedRun.steps.slice(index + 1)
-      if (later.every((step) => step.state === 'done' || step.state === 'cancelled')) {
-        publishedRun = stampReviewPhase(publishedRun, stepId, { settledAt: confirmedAt })
-      }
     }
-    await this.host.persistRun(entry.workspace, publishedRun).catch(() => undefined)
+    const persisted = await this.host.persistRun(entry.workspace, publishedRun).then(
+      () => true,
+      () => false,
+    )
+    if (persisted && confirmedPublication) {
+      const attemptPhases: { activationAt?: number; settledAt?: number } = {
+        ...(entry.activationAt === undefined ? {} : { activationAt: entry.activationAt }),
+      }
+      if (!retryableError && !hasCoverageObligation(entry.request.definition)) {
+        attemptPhases.settledAt = Date.now()
+      }
+      await this.host
+        .persistReviewPhases?.(entry.workspace, entry.run.id, stepId, attemptPhases, false, true)
+        .catch(() => undefined)
+    }
     if (!this.disposed && !this.fenced.has(entry.run.id))
       this.host.onRecordedReview?.(entry.workspace, result, entry.request.step.id)
     const state: SettledRunState =
@@ -2283,8 +2349,9 @@ export class ReviewScheduler {
     }
     // The registry file stays intact: a replacement scheduler resumes it.
     this.pendingRestores.clear()
-    this.queue.dispose()
     const admitted = [...this.admitted.values()]
+    for (const entry of admitted) entry.cancel.abort()
+    this.queue.dispose()
     this.admitted.clear()
     this.liveRuns.clear()
     this.liveKeys.clear()
@@ -2386,9 +2453,11 @@ export class ReviewScheduler {
       change: input.change,
       ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
       snapshotKey: input.snapshotKey ?? input.run.id,
+      cancel: new AbortController(),
       request: {
         ...input.request,
-        cancelled: () => this.disposed || this.fenced.has(input.run.id),
+        cancelled: () =>
+          this.disposed || this.fenced.has(input.run.id) || input.request.cancelled?.() === true,
       },
       ...(input.phase === undefined ? {} : { phase: input.phase }),
       digest: input.digest,

@@ -152,4 +152,4 @@ export interface WorkflowsToolHost {
 /** Parse and validate the tool arguments; an unknown field is refused. */
 export declare function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest;
 /** Execute one tool action. */
-export declare function executeWorkflowsTool(value: unknown, host: WorkflowsToolHost): Promise<string>;
+export declare function executeWorkflowsTool(value: unknown, host: WorkflowsToolHost, requestedAt?: number): Promise<string>;

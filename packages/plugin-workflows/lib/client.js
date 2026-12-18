@@ -14868,7 +14868,9 @@ window.__ModuleLoader__.load({
       }
       const leftPrompt = "prompt" in entry ? entry.prompt : void 0;
       const rightPrompt = "prompt" in other ? other.prompt : void 0;
-      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && entry.ageMs === other.ageMs && entry.expired === other.expired && entry.expiryReason === other.expiryReason && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
+      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && entry.ageMs === other.ageMs && entry.expired === other.expired && entry.expiryReason === other.expiryReason && entry.reviewMode === other.reviewMode && entry.fallbackReason === other.fallbackReason && REVIEW_DIAGNOSTIC_INTERVALS.every(
+        (interval) => entry.durations?.[interval] === other.durations?.[interval]
+      ) && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
         (row, rowIndex) => row.class === other.classes[rowIndex]?.class && row.count === other.classes[rowIndex]?.count
       ));
     }

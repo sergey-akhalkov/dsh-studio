@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { specDigest } from './evidence.js'
-import { type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
+import { GitError, type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
 
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
@@ -25,6 +25,18 @@ import { type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
 
 export const SNAPSHOT_DIR = '.dsh/workflows/snapshots'
 export const SCRATCH_DIR = '.dsh/workflows/scratch'
+
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function throwIfAborted(signal: AbortSignal, error?: unknown): void {
+  if (!signal.aborted) return
+  if (signal.reason !== undefined) throw signal.reason
+  if (error !== undefined) throw error
+  throw new Error('the review snapshot preparation was aborted')
+}
 const SNAPSHOT_LEASE_MS = 5 * 60_000
 const SNAPSHOT_REFRESH_MS = 30_000
 const SNAPSHOT_SWEEP_MS = 10 * 60_000
@@ -847,9 +859,11 @@ async function writeInputTree(
     if (ownedPaths !== undefined && !ownedPathMatches(path, ownedPaths)) continue
     try {
       await lstat(resolve(root, path))
-    } catch {
-      // A tracked path deleted from the worktree is what a live review sees.
-      continue
+    } catch (error) {
+      // A tracked path deleted from the worktree is what a live review sees;
+      // any other read failure leaves the input set incomplete.
+      if (isMissingPathError(error)) continue
+      throw error
     }
     paths.push(path)
   }
@@ -1005,7 +1019,8 @@ async function ensureScratchIgnored(
     try {
       await runGit(['check-ignore', '-q', '--no-index', '.dsh'], cwd, signal)
       return true
-    } catch {
+    } catch (error) {
+      throwIfAborted(signal, error)
       return false
     }
   }
@@ -1025,7 +1040,8 @@ async function ensureScratchIgnored(
       const separator = existing === '' || existing.endsWith('\n') ? '' : '\n'
       await appendFile(file, `${separator}.dsh/\n`, 'utf8')
     }
-  } catch {
+  } catch (error) {
+    throwIfAborted(signal, error)
     return false
   }
   return ignored()
@@ -1043,7 +1059,8 @@ async function changeCopyFilter(changeDir: string, source: string): Promise<bool
   if (containsHarnessState(rel)) return false
   try {
     return !(await lstat(source)).isSymbolicLink()
-  } catch {
+  } catch (error) {
+    if (!isMissingPathError(error)) throw error
     return false
   }
 }
@@ -1106,7 +1123,8 @@ export async function createReviewSnapshot(
     if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
       return unavailable('unmerged-index')
     }
-  } catch {
+  } catch (error) {
+    throwIfAborted(signal, error)
     return unavailable('unmerged-index')
   }
 
@@ -1141,8 +1159,20 @@ export async function createReviewSnapshot(
         parent = (await runGit(['rev-parse', '--verify', 'HEAD'], root, signal))
           .toString('utf8')
           .trim()
-      } catch {
-        parent = undefined
+      } catch (error) {
+        // Only a proven unborn HEAD has no parent; every other read error is
+        // the commit stage failing, never a parentless snapshot.
+        if (
+          error instanceof GitError &&
+          error.exitCode === 128 &&
+          /Needed a single revision|unknown revision|bad revision|ambiguous argument 'HEAD'/u.test(
+            error.message,
+          )
+        ) {
+          parent = undefined
+        } else {
+          throw error
+        }
       }
       const commit = (
         await runGit(
@@ -1194,10 +1224,11 @@ export async function createReviewSnapshot(
         specDigest: frozenSpec,
         threadSequence,
       }
-    } catch {
+    } catch (error) {
       // The category was decided before this cleanup: a failed removal cannot
       // replace the decisive stage.
       await discardSnapshotUnlocked(cwd, name, key, runGit).catch(() => undefined)
+      if (signal.aborted) throw signal.reason ?? error
       return unavailable(stage)
     }
   })
@@ -1233,12 +1264,23 @@ async function inputStat(path: string): Promise<string> {
   }
 }
 
+async function inputDirectoryStat(path: string): Promise<string | undefined> {
+  try {
+    const info = await stat(path, { bigint: true })
+    return `dir:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
 async function inputSignature(
   root: string,
   excludes: ReadonlySet<string> = new Set(),
 ): Promise<InputSignature> {
   const entries = new Map<string, string>()
   async function walk(directory: string, prefix: string): Promise<void> {
+    const directorySignature = await inputDirectoryStat(directory)
+    if (directorySignature !== undefined) entries.set(directory, directorySignature)
     let dirents: Dirent<string>[]
     try {
       dirents = await readdir(directory, { withFileTypes: true })
@@ -1289,6 +1331,23 @@ async function gitInputSignature(
     if (path === '' || ignoredForDigest(path)) continue
     entries.set(resolve(root, path), await inputStat(resolve(root, path)))
   }
+  // A file created and removed between two checks leaves file entries intact;
+  // the containing directory's own mutation still reveals the transient input.
+  const directories = new Set<string>([root])
+  for (const absolute of [...entries.keys()]) {
+    let parent = dirname(absolute)
+    for (;;) {
+      directories.add(parent)
+      if (parent === root) break
+      const next = dirname(parent)
+      if (next === parent) break
+      parent = next
+    }
+  }
+  for (const directory of directories) {
+    const directorySignature = await inputDirectoryStat(directory)
+    if (directorySignature !== undefined) entries.set(directory, directorySignature)
+  }
   return { root, entries }
 }
 
@@ -1335,7 +1394,8 @@ export function changedInputPaths(signature: InputSignature, current: InputSigna
 }
 
 function toRelative(root: string, path: string): string {
-  return relative(root, path).split(sep).join('/')
+  const rel = relative(root, path).split(sep).join('/')
+  return rel === '' ? '.' : rel
 }
 
 /** Stable hash of the source input set a queued review re-checks before start. */

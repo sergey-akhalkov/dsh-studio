@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
-import type { SubagentRunner } from '../src/host/executors.ts'
+import { OwnedCalls, type SubagentRunner } from '../src/host/executors.ts'
 import { defaultGit } from '../src/host/git.ts'
+import { advanceIntake } from '../src/host/intake.ts'
 import {
   localReviewRecordPath,
   portableApprovalPath,
@@ -45,6 +46,8 @@ import {
   mergeReviewPhases,
   type ReviewPhases,
   resetReviewActivation,
+  reviewDurations,
+  setRunStatus,
   stampReviewPhase,
   type WorkflowRun,
 } from '../src/host/runs.ts'
@@ -323,11 +326,13 @@ describe('review scheduler', () => {
       change: 'auth',
       digest,
     })
-    await waitFor(async () => persisted.length === 1)
+    await waitFor(async () => phases.some((entry) => entry.phases.settledAt !== undefined))
     expect(resets).toBe(1)
     expect(phases).toContainEqual({ stepId: 'review', phases: { activationAt: 4_242 } })
     expect(persisted[0]?.steps[0]?.phases?.verdictAt).toBeTypeOf('number')
-    expect(persisted[0]?.steps[0]?.phases?.settledAt).toBeTypeOf('number')
+    expect(
+      phases.find((entry) => entry.phases.settledAt !== undefined)?.phases.settledAt,
+    ).toBeTypeOf('number')
     scheduler.dispose()
   })
 
@@ -491,6 +496,16 @@ describe('review scheduler', () => {
       persistEntered = resolve
     })
     let pause = false
+    let waitingOtherTask = createRun({
+      definition: def.id,
+      trigger: 'turn.stopping',
+      session: 'session-other',
+      workspace: root,
+      context: { name: 'auth', taskId: 'another-task' },
+      steps: ['review'],
+      now: 2_000,
+    })
+    let waitingCheck: Promise<void> = Promise.resolve()
     const scheduler = scheduledWithSignals(
       {
         enabled: true,
@@ -507,7 +522,15 @@ describe('review scheduler', () => {
         // Arm the gate only once the PASS is published: the next queue write is
         // the final persistence, not the earlier running-state write.
         onRecordedReview: (_workspace, result) => {
-          if (result.record?.verdict === 'PASS') pause = true
+          if (result.record?.verdict === 'PASS') {
+            pause = true
+            // A waiting run of another task observes the publication barrier
+            // before deciding whether its coverage can complete.
+            waitingCheck = scheduler.whenPublicationsSettled(root).then(() => {
+              if (statuses.at(-1)?.state === 'discarded') return
+              waitingOtherTask = setRunStatus(waitingOtherTask, 'completed', Date.now())
+            })
+          }
         },
         persistReviewAttempts: async () => {
           if (!pause) return
@@ -548,12 +571,17 @@ describe('review scheduler', () => {
       digest,
     })
     await entered
+    expect(scheduler.publicationsBusy(root)).toBe(true)
+    expect(waitingOtherTask.status).toBe('running')
     scheduler.fence(run.id)
     releasePersist?.()
     await waitFor(async () => statuses.length === 1, 5_000)
+    await waitingCheck
     expect(statuses[0]).toMatchObject({ state: 'discarded', attempt: 1 })
     expect(statuses[0]).not.toHaveProperty('verdict')
     expect(statuses[0]).not.toHaveProperty('recordPath')
+    expect(waitingOtherTask.status).toBe('running')
+    expect(waitingOtherTask.steps[0]?.state).toBe('open')
     scheduler.dispose()
   })
 
@@ -1072,6 +1100,379 @@ describe('review scheduler', () => {
   })
 })
 
+describe('review scheduler cancellation and phase boundaries', () => {
+  it.each(['signal', 'cancelled'] as const)(
+    'does not dispatch a reviewer when %s cancellation lands during preparation',
+    async (mode) => {
+      const { root, digest } = await reviewWorkspace()
+      const controller = new AbortController()
+      let cancelled = false
+      let calls = 0
+      const statuses: ReviewSettlementStatus[] = []
+      const phaseWrites: ReviewPhases[] = []
+      let resetEntered!: () => void
+      const resetEnteredPromise = new Promise<void>((resolve) => {
+        resetEntered = resolve
+      })
+      let releaseReset!: () => void
+      const resetGate = new Promise<void>((resolve) => {
+        releaseReset = resolve
+      })
+      const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        resetReviewActivation: async () => {
+          resetEntered()
+          await resetGate
+          if (mode === 'signal') controller.abort()
+          else cancelled = true
+        },
+        persistReviewPhases: async (_workspace, _runId, _stepId, phases) => {
+          phaseWrites.push(phases)
+        },
+        onSettled: (status) => statuses.push(status),
+      })
+      const runner: SubagentRunner = {
+        run: async () => {
+          calls += 1
+          return { childId: 'child-1', completed: true, text: fencedPASS(digest) }
+        },
+        awaitStart: async () => 4_242,
+      }
+      const request = requestFor(root, digest, {
+        runner,
+        ...(mode === 'signal' ? { signal: controller.signal } : { cancelled: () => cancelled }),
+      })
+      const admission = scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await resetEnteredPromise
+      releaseReset()
+      await admission
+      expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+      expect(calls).toBe(0)
+      expect(phaseWrites.some((phases) => phases.activationAt !== undefined)).toBe(false)
+      expect(statuses[0]?.state).not.toBe('completed')
+      scheduler.dispose()
+    },
+  )
+
+  it('records settledAt after the terminal persist is confirmed', async () => {
+    const { root, digest } = await reviewWorkspace()
+    await mkdir(join(root, '.dsh'), { recursive: true })
+    const phaseWrites: ReviewPhases[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    let terminalRun: WorkflowRun | undefined
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        if (run.steps[0]?.state === 'done') {
+          terminalRun = run
+          await new Promise((resolve) => setTimeout(resolve, 90))
+        }
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      persistReviewPhases: async (_workspace, _runId, _stepId, phases) => {
+        phaseWrites.push(phases)
+      },
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = requestFor(root, digest)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+    const verdictAt = terminalRun?.steps[0]?.phases?.verdictAt
+    expect(verdictAt).toBeTypeOf('number')
+    expect(terminalRun?.steps[0]?.phases?.settledAt).toBeUndefined()
+    const settledAt = phaseWrites.find((phases) => phases.settledAt !== undefined)?.settledAt
+    expect(settledAt).toBeTypeOf('number')
+    expect((settledAt ?? 0) - (verdictAt ?? 0)).toBeGreaterThanOrEqual(60)
+    scheduler.dispose()
+  })
+
+  it('records settledAt for a single review while a later approval step is open', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const raw = JSON.parse(JSON.stringify(definition())) as {
+      steps: Array<Record<string, unknown>>
+    }
+    raw.steps[0]!.next = 'approval'
+    raw.steps.push({
+      id: 'approval',
+      title: 'Approve',
+      executor: 'main',
+      prompt: 'Approve the change.',
+      evidence: { kind: 'file', path: 'approval.md' },
+      next: 'end',
+      blockTurnClose: true,
+    })
+    const def = validateDefinition(raw)
+    const run = createRun({
+      definition: def.id,
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace: '/workspace',
+      context: { name: 'auth' },
+      steps: ['review', 'approval'],
+      now: 1_000,
+    })
+    const phaseWrites: ReviewPhases[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, settled) => settled,
+      discardSnapshot: async () => undefined,
+      persistReviewPhases: async (_workspace, _runId, _stepId, phases) => {
+        phaseWrites.push(phases)
+      },
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = requestFor(root, digest, {
+      run,
+      definition: def,
+      step: def.steps[0] as Definition['steps'][number],
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+    expect(phaseWrites.some((phases) => phases.settledAt !== undefined)).toBe(true)
+    scheduler.dispose()
+  })
+
+  it('does not stamp settledAt when the terminal persist fails', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const persisted: WorkflowRun[] = []
+    const phaseWrites: ReviewPhases[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        if (run.steps[0]?.state === 'done') throw new Error('injected terminal persist failure')
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      persistReviewPhases: async (_workspace, _runId, _stepId, phases) => {
+        phaseWrites.push(phases)
+      },
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = requestFor(root, digest)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+    const terminal = persisted.find((run) => run.steps[0]?.state === 'done')
+    expect(terminal?.steps[0]?.phases?.settledAt).toBeUndefined()
+    expect(phaseWrites.some((phases) => phases.settledAt !== undefined)).toBe(false)
+    scheduler.dispose()
+  })
+
+  it('keeps the current attempt activation or absence when clearing the old activation fails', async () => {
+    const scenario = async (confirmSecond: boolean): Promise<ReviewPhases | undefined> => {
+      const { root, digest } = await reviewWorkspace()
+      const def = definition()
+      let calls = 0
+      let stored = runFor(def)
+      const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 2 }), {
+        persistRun: async (_workspace, run) => {
+          stored = {
+            ...run,
+            steps: run.steps.map((step) => {
+              const before = stored.steps.find((entry) => entry.id === step.id)
+              const phases = mergeReviewPhases(before?.phases, step.phases)
+              return phases === undefined ? step : { ...step, phases }
+            }),
+          }
+          return stored
+        },
+        discardSnapshot: async () => undefined,
+        persistReviewPhases: async (
+          _workspace,
+          _runId,
+          stepId,
+          phases,
+          _replaceAttempt,
+          replaceActivation,
+        ) => {
+          const base = replaceActivation === true ? resetReviewActivation(stored, stepId) : stored
+          stored = stampReviewPhase(base, stepId, phases)
+        },
+        resetReviewActivation: async () => {
+          throw new Error('EBUSY')
+        },
+      })
+      const runner: SubagentRunner = {
+        run: async () => {
+          calls += 1
+          if (calls === 1) {
+            return { childId: 'child-1', completed: false, error: 'active child limit reached' }
+          }
+          return { childId: 'child-2', completed: true, text: fencedPASS(digest) }
+        },
+        awaitStart: async () => (calls === 1 ? 100 : confirmSecond ? 200 : undefined),
+      }
+      const run = runFor(def)
+      const request = requestFor(root, digest, { run, runner })
+      await scheduler.enqueue({
+        workspace: root,
+        run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      expect(await waitBounded(() => stored.steps[0]?.state === 'done')).toBe(true)
+      scheduler.dispose()
+      return stored.steps[0]?.phases
+    }
+    expect((await scenario(true))?.activationAt).toBe(200)
+    expect((await scenario(false))?.activationAt).toBeUndefined()
+  })
+
+  it('reopens a retryable ERROR without restoring provisional outcome phases', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    let stored = runFor(def)
+    const host = {
+      persistRun: async (_workspace: string, run: WorkflowRun): Promise<WorkflowRun> => {
+        stored = {
+          ...run,
+          steps: run.steps.map((step) => {
+            const before = stored.steps.find((entry) => entry.id === step.id)
+            const phases = mergeReviewPhases(
+              step.state === 'open' ? clearOutcome(before?.phases) : before?.phases,
+              step.state === 'open' ? clearOutcome(step.phases) : step.phases,
+            )
+            return phases === undefined ? step : { ...step, phases }
+          }),
+        }
+        return stored
+      },
+      discardSnapshot: async (): Promise<void> => undefined,
+      persistReviewPhases: async (
+        _workspace: string,
+        _runId: string,
+        stepId: string,
+        phases: ReviewPhases,
+        _replaceAttempt?: boolean,
+        replaceActivation?: boolean,
+      ): Promise<void> => {
+        const base = replaceActivation === true ? resetReviewActivation(stored, stepId) : stored
+        stored = stampReviewPhase(base, stepId, phases)
+      },
+      resetReviewActivation: async (
+        _workspace: string,
+        _runId: string,
+        stepId: string,
+      ): Promise<void> => {
+        stored = resetReviewActivation(stored, stepId)
+      },
+    }
+    const statuses: ReviewSettlementStatus[] = []
+    const first = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      ...host,
+      onSettled: (status) => statuses.push(status),
+    })
+    const errorRunner: SubagentRunner = {
+      run: async () => ({
+        childId: 'child-1',
+        completed: false,
+        error: 'active child limit reached',
+      }),
+      awaitStart: async () => 100,
+    }
+    const run = runFor(def)
+    await first.enqueue({
+      workspace: root,
+      run,
+      request: requestFor(root, digest, { run, runner: errorRunner }),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+    const errorPhases = stored.steps[0]?.phases
+    expect(errorPhases?.verdictAt).toBeUndefined()
+    expect(errorPhases?.settledAt).toBeUndefined()
+    first.dispose()
+    const reopened = await advanceIntake({
+      run: stored,
+      definition: def,
+      values: { name: 'auth' },
+      evidenceContext: { workspace: root, values: { name: 'auth' } },
+      owned: new OwnedCalls(),
+      installedLegacy: new Set(),
+      enabledLegacy: new Set(),
+      now: Date.now(),
+    })
+    expect(reopened.run.steps[0]?.state).toBe('open')
+    expect(reopened.run.steps[0]?.phases?.verdictAt).toBeUndefined()
+    expect(reopened.run.steps[0]?.phases?.settledAt).toBeUndefined()
+    await host.persistRun(root, reopened.run)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const secondStatuses: ReviewSettlementStatus[] = []
+    const second = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      ...host,
+      onSettled: (status) => secondStatuses.push(status),
+    })
+    const passRunner: SubagentRunner = {
+      run: async () => ({ childId: 'child-2', completed: true, text: fencedPASS(digest) }),
+      awaitStart: async () => Date.now(),
+    }
+    const attemptRun = stored
+    await second.enqueue({
+      workspace: root,
+      run: attemptRun,
+      request: requestFor(root, digest, { run: attemptRun, runner: passRunner }),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => secondStatuses.length === 1)).toBe(true)
+    const finalPhases = stored.steps[0]?.phases
+    expect(finalPhases?.activationAt).toBeTypeOf('number')
+    expect(finalPhases?.verdictAt).toBeTypeOf('number')
+    expect(finalPhases?.settledAt).toBeTypeOf('number')
+    expect(reviewDurations(finalPhases).reviewerExecution).toBeTypeOf('number')
+    second.dispose()
+  })
+})
+
+function clearOutcome(phases: ReviewPhases | undefined): ReviewPhases | undefined {
+  if (phases === undefined) return undefined
+  const { verdictAt: _verdict, coverageAt: _coverage, settledAt: _settled, ...rest } = phases
+  return Object.keys(rest).length === 0 ? undefined : rest
+}
+
+async function waitBounded(check: () => boolean | Promise<boolean>, ms = 5_000): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return await check()
+}
+
 describe('publication confirmation and transaction barrier', () => {
   it('does not stamp verdictAt or settledAt when the local verdict write fails', async () => {
     const { root, digest } = await reviewWorkspace()
@@ -1275,7 +1676,13 @@ it('keeps each retry attempt’s own activation and settlement facts', async () 
         },
         discardSnapshot: async () => undefined,
         persistReviewPhases: async (_workspace, _runId, stepId, phases) => {
-          if (phases.activationAt !== undefined) activations.push(phases.activationAt)
+          if (
+            phases.activationAt !== undefined &&
+            stored.steps.find((step) => step.id === stepId)?.phases?.activationAt !==
+              phases.activationAt
+          ) {
+            activations.push(phases.activationAt)
+          }
           stored = stampReviewPhase(stored, stepId, phases)
         },
         resetReviewActivation: async (_workspace, _runId, stepId) => {
@@ -1833,6 +2240,7 @@ describe('review scheduler retries and publication', () => {
     const { root, digest } = await reviewWorkspace()
     const statuses: ReviewSettlementStatus[] = []
     const persisted: WorkflowRun[] = []
+    const recorded: ReviewRunResult[] = []
     let calls = 0
     const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 200 }),
@@ -1842,6 +2250,7 @@ describe('review scheduler retries and publication', () => {
           return run
         },
         discardSnapshot: async () => undefined,
+        onRecordedReview: (_workspace, result) => recorded.push(result),
         onSettled: (status) => statuses.push(status),
       },
     )
@@ -1882,6 +2291,9 @@ describe('review scheduler retries and publication', () => {
     expect(calls).toBe(1)
     expect(persisted[0]?.steps[0]?.state).toBe('done')
     expect(statuses[0]).toMatchObject({ state: 'completed', verdict: 'PASS' })
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]?.record?.verdict).toBe('PASS')
+    expect(recorded[0]?.run.steps[0]?.state).toBe('done')
     scheduler.dispose()
   })
 

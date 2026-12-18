@@ -455,7 +455,7 @@ async function sessionRun(host, runId, options = {}) {
     return run;
 }
 /** Execute one tool action. */
-export async function executeWorkflowsTool(value, host) {
+export async function executeWorkflowsTool(value, host, requestedAt) {
     let request;
     try {
         request = parseWorkflowsToolArgs(value);
@@ -472,7 +472,7 @@ export async function executeWorkflowsTool(value, host) {
         }
         throw error;
     }
-    const at = host.now?.() ?? Date.now();
+    const at = requestedAt ?? host.now?.() ?? Date.now();
     switch (request.action) {
         case 'list': {
             const lines = host.definitions.map((definition) => `- ${definition.id} (${definition.settings.risk}, ${definition.trigger.mode}, ${definition.settings.allowModelStart ? 'model-start allowed' : 'user-started'})`);

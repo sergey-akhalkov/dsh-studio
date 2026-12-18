@@ -19099,6 +19099,49 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 
+  it('verifies the run store revision once per lock acquisition for an explicit review start', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const fillerCount = 12
+    for (let index = 0; index < fillerCount; index += 1) {
+      const filler = runs.createRun({
+        definition: 'filler',
+        trigger: 'turn.stopping',
+        session: 'session-filler',
+        workspace: dir,
+        context: {},
+        steps: ['only'],
+        now: 500 + index,
+      })
+      await runs.writeRun(
+        dir,
+        { ...filler, status: 'completed', nextStep: 'end', updatedAt: 500 + index },
+        auth,
+      )
+    }
+    runStoreFaults.runStatCount = 0
+    const text = await runStart(host, {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      section: '1',
+    })
+    expect(text).toContain('started at step "review"')
+    await waitFor(() => stub.releases.length > 0)
+    // One store walk for the verified revision; the pre-fix duplicate check
+    // walked every run file a second time under the same lock.
+    expect(runStoreFaults.runStatCount).toBeLessThan(96)
+    for (const release of stub.releases.splice(0)) release()
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
   it('keeps workflows status observational when a recovery write failed', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const dir = await sectionWorkspace('- [x] 1.1 Task\n')

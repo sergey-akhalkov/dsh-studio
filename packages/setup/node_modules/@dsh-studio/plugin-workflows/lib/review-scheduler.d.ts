@@ -61,7 +61,7 @@ export interface ReviewSchedulerHost {
     /** Persist the bounded attempt facts on the stored review step of a run. */
     persistReviewAttempts?: (workspace: string, runId: string, stepId: string, attempts: number, failureClass?: FailureClass) => Promise<void>;
     /** Persist observed review-cycle boundaries on the stored review step. */
-    persistReviewPhases?: (workspace: string, runId: string, stepId: string, phases: ReviewPhases) => Promise<void>;
+    persistReviewPhases?: (workspace: string, runId: string, stepId: string, phases: ReviewPhases, replaceAttempt?: boolean, replaceActivation?: boolean) => Promise<void>;
     /** Clear a superseded attempt's activation before its replacement starts. */
     resetReviewActivation?: (workspace: string, runId: string, stepId: string) => Promise<void>;
     onSettled?: (status: ReviewSettlementStatus) => void;

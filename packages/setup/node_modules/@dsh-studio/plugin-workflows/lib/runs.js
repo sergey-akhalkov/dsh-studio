@@ -180,6 +180,28 @@ export function resetReviewActivation(run, stepId) {
         }),
     };
 }
+/** Drop the terminal review outcomes that a reopened step no longer proves. */
+export function clearReviewOutcomePhases(phases) {
+    if (phases === undefined)
+        return undefined;
+    const { verdictAt: _verdict, coverageAt: _coverage, settledAt: _settled, ...rest } = phases;
+    return Object.keys(rest).length === 0 ? undefined : rest;
+}
+/** Clear terminal review outcome phases on one reopened review step. */
+export function resetReviewOutcomePhases(run, stepId) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => {
+            if (step.id !== stepId)
+                return step;
+            const phases = clearReviewOutcomePhases(step.phases);
+            if (phases === step.phases)
+                return step;
+            const { phases: _old, ...bare } = step;
+            return phases === undefined ? bare : { ...bare, phases };
+        }),
+    };
+}
 /**
  * The producer-owned failure vocabulary. The editor renders the stored value
  * verbatim and never derives a class from a message; executors and gates embed

@@ -1,4 +1,8 @@
-import type { LiveReviewEntry, ReviewEntry } from './review-store.ts'
+import {
+  type LiveReviewEntry,
+  REVIEW_DIAGNOSTIC_INTERVALS,
+  type ReviewEntry,
+} from './review-store.ts'
 
 /**
  * The session-row review mark's pure part: the entry comparison that keeps a
@@ -44,6 +48,11 @@ function sameEntry(entry: ReviewEntry, other: ReviewEntry | undefined): boolean 
     entry.ageMs === other.ageMs &&
     entry.expired === other.expired &&
     entry.expiryReason === other.expiryReason &&
+    entry.reviewMode === other.reviewMode &&
+    entry.fallbackReason === other.fallbackReason &&
+    REVIEW_DIAGNOSTIC_INTERVALS.every(
+      (interval) => entry.durations?.[interval] === other.durations?.[interval],
+    ) &&
     leftPrompt === rightPrompt &&
     (entry.state !== 'settled' ||
       (other.state === 'settled' &&

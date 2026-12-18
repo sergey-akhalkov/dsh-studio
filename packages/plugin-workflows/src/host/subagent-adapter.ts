@@ -124,6 +124,10 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       else waiter.reject(error)
     }
   }
+  const stoppedBeforeDispatch = (reviewer: string | undefined, provider: string): ConfigError =>
+    new ConfigError(
+      `review target "${reviewer ?? provider}" (provider "${provider}") was stopped before the reviewer was dispatched; no reviewer started`,
+    )
 
   /** Run one dispose attempt and remember whether it confirmed the teardown. */
   const teardown = (item: PendingTeardown): Promise<void> => {
@@ -250,6 +254,11 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
         role === undefined
           ? undefined
           : await readReviewRole(role.workspace, role.key).catch(() => undefined)
+      if (role !== undefined && controller.aborted) {
+        const error = stoppedBeforeDispatch(request.reviewer, request.provider)
+        settleStart(error)
+        throw error
+      }
       const needsStoredThread =
         typeof request.agentOptions?.provider === 'string' &&
         request.agentOptions.provider === 'codex-cli'
@@ -316,6 +325,11 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       // later rounds continue that same row. Parent delivery supplies exactly
       // one native notice, so the engine never forwards a second one.
       const delivery = role === undefined ? (request.delivery ?? 'caller') : 'parent'
+      if (role !== undefined && controller.aborted) {
+        const error = stoppedBeforeDispatch(request.reviewer, request.provider)
+        settleStart(error)
+        throw error
+      }
       let activation: Awaited<ReturnType<SubagentRuntime['startActivation']>>
       // An activation that never resolves still owns the review slot and
       // snapshot: track it as a pending teardown until it settles.
@@ -481,6 +495,11 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     // The disposable checkout is rebuilt at the unit's stable path: put the
     // stored thread into it before the child resumes.
     if (before !== undefined) await restoreReviewRoleThread(role.cwd, before).catch(() => undefined)
+    if (controller.aborted) {
+      const error = stoppedBeforeDispatch(role.key.reviewer, provider)
+      settleStart(error)
+      throw error
+    }
     let settled = false
     let off: (() => boolean) | undefined
     // The settlement must belong to the activation that consumed the accepted

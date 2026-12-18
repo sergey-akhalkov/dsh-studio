@@ -6,7 +6,7 @@ import {
   sameEntries,
   sessionEntries,
 } from '../src/client/review-mark-view.ts'
-import type { LiveReviewEntry } from '../src/client/review-store.ts'
+import { type LiveReviewEntry, REVIEW_DIAGNOSTIC_INTERVALS } from '../src/client/review-store.ts'
 
 /**
  * The session-row review mark: a running review names its unit and attempt, a
@@ -73,6 +73,41 @@ describe('session review mark', () => {
     expect(markEntry([expired])).toBeUndefined()
     expect(sameEntries([entry()], [expired])).toBe(false)
     expect(sameEntries([expired], [{ ...expired }])).toBe(true)
+  })
+
+  it('refreshes a settled row when diagnostics appear and when they are withdrawn', () => {
+    const settled = {
+      ...entry(),
+      state: 'settled' as const,
+      title: 'Task review',
+      verdict: 'PASS' as const,
+      findings: 0,
+      classes: [],
+      settledAt: '2026-11-19T10:01:00.000Z',
+    }
+    const measured = {
+      ...settled,
+      reviewMode: 'live' as const,
+      fallbackReason: 'unmerged-index' as const,
+      durations: { postVerdictCompletion: 6_000, totalCycle: 7_000 },
+    }
+    expect(sameEntries([settled], [measured])).toBe(false)
+    expect(sameEntries([measured], [settled])).toBe(false)
+    expect(sameEntries([measured], [{ ...measured }])).toBe(true)
+    expect(sameEntries([settled], [{ ...settled, reviewMode: 'snapshot' as const }])).toBe(false)
+    expect(sameEntries([settled], [{ ...settled, reviewMode: 'live' as const }])).toBe(false)
+    expect(
+      sameEntries([settled], [{ ...settled, reviewMode: 'live', fallbackReason: 'tree' }]),
+    ).toBe(false)
+    for (const interval of REVIEW_DIAGNOSTIC_INTERVALS) {
+      expect(
+        sameEntries(
+          [settled],
+          [{ ...settled, reviewMode: 'live', durations: { [interval]: 1, totalCycle: 7_000 } }],
+        ),
+        interval,
+      ).toBe(false)
+    }
   })
 
   it('scopes a retained batch to its session, so a switch never shows the old count', () => {
