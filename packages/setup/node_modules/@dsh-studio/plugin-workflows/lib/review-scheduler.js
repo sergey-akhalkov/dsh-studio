@@ -1636,32 +1636,39 @@ export class ReviewScheduler {
             if (this.fenced.has(entry.run.id)) {
                 await this.discardFencedRecord(entry, result.approvalPaths, result.approvalTime, result.record?.verdict === 'ERROR', result.approvalRestores ?? []);
                 await this.queue.complete(entry, 'discarded');
+                endPublication();
                 return;
+            }
+        }
+        catch (error) {
+            endPublication();
+            throw error;
+        }
+        try {
+            const state = result.discarded === true
+                ? 'discarded'
+                : result.record?.verdict === 'PASS'
+                    ? 'completed'
+                    : 'failed';
+            if (!teardownConfirmed) {
+                this.quarantine(entry, state);
+                return;
+            }
+            await this.queue.complete(entry, state);
+            // Only after the queue write is confirmed: a fence landing during it still
+            // needs the staged copy to restore the previous approval.
+            if (!this.fenced.has(entry.run.id)) {
+                const stamp = (result.approvalTime ?? '').replace(/[^0-9A-Za-z]/g, '');
+                for (const restore of result.approvalRestores ?? []) {
+                    // A held rollback owns its staged copy until its retry settles it.
+                    if (this.pendingRestores.has(restoreKey(entry.workspace, restore.path)))
+                        continue;
+                    await unlink(join(entry.workspace, `${restore.path}.${stamp}.orig`)).catch(() => undefined);
+                }
             }
         }
         finally {
             endPublication();
-        }
-        const state = result.discarded === true
-            ? 'discarded'
-            : result.record?.verdict === 'PASS'
-                ? 'completed'
-                : 'failed';
-        if (!teardownConfirmed) {
-            this.quarantine(entry, state);
-            return;
-        }
-        await this.queue.complete(entry, state);
-        // Only after the queue write is confirmed: a fence landing during it still
-        // needs the staged copy to restore the previous approval.
-        if (!this.fenced.has(entry.run.id)) {
-            const stamp = (result.approvalTime ?? '').replace(/[^0-9A-Za-z]/g, '');
-            for (const restore of result.approvalRestores ?? []) {
-                // A held rollback owns its staged copy until its retry settles it.
-                if (this.pendingRestores.has(restoreKey(entry.workspace, restore.path)))
-                    continue;
-                await unlink(join(entry.workspace, `${restore.path}.${stamp}.orig`)).catch(() => undefined);
-            }
         }
     }
     /** The request's live-input guard, treated as a failure when it throws. */
