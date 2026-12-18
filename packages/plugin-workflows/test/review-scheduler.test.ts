@@ -1436,7 +1436,7 @@ describe('review scheduler cancellation and phase boundaries', () => {
       ...host,
       onSettled: (status) => secondStatuses.push(status),
     })
-    const passRunner: SubagentRunner = {
+    const passRunner: ReviewSubagentRunner = {
       run: async () => ({ childId: 'child-2', completed: true, text: fencedPASS(digest) }),
       awaitStart: async () => Date.now(),
     }
