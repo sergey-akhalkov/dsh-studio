@@ -333,10 +333,10 @@ describe('backlog plugin', () => {
       expect(bound).toBeDefined()
       if (bound === undefined) throw new Error('compatible review status service was rejected')
       await (bound.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
-        'D:/separate/change-workspace',
+        '/separate/change-workspace',
         'auth',
       )
-      expect(seen).toEqual([['D:/separate/change-workspace', 'auth']])
+      expect(seen).toEqual([['/separate/change-workspace', 'auth']])
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
