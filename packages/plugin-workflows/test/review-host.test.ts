@@ -4042,15 +4042,20 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       releaseDefinitions?.()
       await firstEvent
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const taskReviewRun = async (): Promise<
+        Awaited<ReturnType<typeof listAuthenticatedRuns>>[number] | undefined
+      > =>
+        (await listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'task-review',
+        )
       expect(
-        await waitUntilBounded(async () =>
-          (await listAuthenticatedRuns(workspace, auth)).some(
-            (entry) => entry.definition.id === 'task-review',
-          ),
-        ),
+        await waitUntilBounded(async () => {
+          const entry = await taskReviewRun()
+          const phases = entry?.steps.find((step) => step.id === 'review')?.phases
+          return phases?.requestedAt !== undefined && phases.admittedAt !== undefined
+        }),
       ).toBe(true)
-      const runs = await listAuthenticatedRuns(workspace, auth)
-      const run = runs.find((entry) => entry.definition.id === 'task-review')
+      const run = await taskReviewRun()
       const phases = run?.steps.find((step) => step.id === 'review')?.phases
       expect(phases?.requestedAt).toBeTypeOf('number')
       expect(phases?.requestedAt ?? Number.POSITIVE_INFINITY).toBeLessThan(releasedAt - 100)
@@ -5139,15 +5144,26 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
       // Every run has a genuinely accepted reviewer PASS and awaits the final
       // approval supplied externally below.
       const approvalByChange = new Map<string, Record<string, unknown>>()
-      for (const { change } of started) {
-        const raw = await readFile(
-          join(workspace, 'openspec', 'changes', change, 'reviews', `${taskA}.json`),
-          'utf8',
-        )
-        const approval = JSON.parse(raw) as Record<string, unknown>
+      expect(
+        await waitUntilBounded(async () => {
+          for (const { change } of started) {
+            if (approvalByChange.has(change)) continue
+            try {
+              const raw = await readFile(
+                join(workspace, 'openspec', 'changes', change, 'reviews', `${taskA}.json`),
+                'utf8',
+              )
+              approvalByChange.set(change, JSON.parse(raw) as Record<string, unknown>)
+            } catch {
+              return false
+            }
+          }
+          return true
+        }),
+      ).toBe(true)
+      for (const approval of approvalByChange.values()) {
         expect(approval.verdict).toBe('PASS')
         expect(approval.taskId).toBe(taskA)
-        approvalByChange.set(change, approval)
       }
       const samples: number[] = []
       for (const [index, { change, runId }] of started.entries()) {
