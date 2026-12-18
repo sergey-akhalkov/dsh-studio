@@ -688,13 +688,33 @@ async function previewRead<T>(
   request: Request,
   keep: readonly string[],
   name: string,
+  changeName: string,
+  archived: boolean,
   run: () => Promise<T>,
 ): Promise<VersionedRead<T>> {
   const observe = new URL(request.url).searchParams.get('observe')
   if (observe !== null && reads.applyObservation(workspace, observe)) {
     reads.invalidate(workspace, keep)
   }
-  return reads.preview(workspace, name, run)
+  const excluded = (): boolean => {
+    if (archived) {
+      const rows = reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')
+      return rows !== undefined && !rows.archived.some((row) => row.name === changeName)
+    }
+    const active =
+      reads.lastConfirmed<readonly WorkspaceChangeRow[]>(workspace, 'activeRows') ??
+      reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')?.changes
+    return active !== undefined && !active.some((row) => row.name === changeName)
+  }
+  const refuse = (): never => {
+    throw new UnreportedItemError(
+      archived ? unreportedArchivedChangeMessage(changeName) : unreportedChangeMessage(changeName),
+    )
+  }
+  if (excluded()) refuse()
+  const result = await reads.preview(workspace, name, run)
+  if (excluded()) refuse()
+  return result
 }
 
 /** The additive response fields every read route carries. */
@@ -1048,6 +1068,8 @@ function registerRoutes(ctx: Context): void {
                   request,
                   [],
                   `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
+                  name,
+                  archived,
                   () => runFast(false),
                 )
               : await routeRead(
@@ -1144,6 +1166,8 @@ function registerRoutes(ctx: Context): void {
                   request,
                   [],
                   `change-${part}:${family}:${name}`,
+                  name,
+                  archived,
                   () => runPart(false),
                 )
               : await routeRead(

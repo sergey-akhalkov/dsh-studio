@@ -4709,14 +4709,13 @@ describe('section1 fresh findings', () => {
     expect((await archive).status).toBe(200)
 
     // A save preview must not read files on the strength of the older active
-    // confirmation; it asks the current active list and gets refused.
+    // confirmation; the newer negative membership refuses it immediately.
     const token = encodeURIComponent('aabbccddeeff0011@v2')
     const preview = harness.request(
       CHANGE_DETAIL_ROUTE,
       `?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1&version=0&observe=${token}`,
     )
-    expect(children).toHaveLength(4)
-    complete(children[3] as FakeChild, 0, listOutput(cwd, []))
+    expect(children).toHaveLength(3)
     const refused = await preview
     expect(refused.status).toBe(400)
     await expect(refused.json()).resolves.toEqual({

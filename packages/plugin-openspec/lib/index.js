@@ -470,12 +470,29 @@ function forcedReadReconciles(reads, workspace, request) {
  * membership before the replacement CLI read settles; caching it would let a
  * later ordinary request bypass the negative membership confirmation.
  */
-async function previewRead(reads, workspace, request, keep, name, run) {
+async function previewRead(reads, workspace, request, keep, name, changeName, archived, run) {
     const observe = new URL(request.url).searchParams.get('observe');
     if (observe !== null && reads.applyObservation(workspace, observe)) {
         reads.invalidate(workspace, keep);
     }
-    return reads.preview(workspace, name, run);
+    const excluded = () => {
+        if (archived) {
+            const rows = reads.lastConfirmed(workspace, 'rows');
+            return rows !== undefined && !rows.archived.some((row) => row.name === changeName);
+        }
+        const active = reads.lastConfirmed(workspace, 'activeRows') ??
+            reads.lastConfirmed(workspace, 'rows')?.changes;
+        return active !== undefined && !active.some((row) => row.name === changeName);
+    };
+    const refuse = () => {
+        throw new UnreportedItemError(archived ? unreportedArchivedChangeMessage(changeName) : unreportedChangeMessage(changeName));
+    };
+    if (excluded())
+        refuse();
+    const result = await reads.preview(workspace, name, run);
+    if (excluded())
+        refuse();
+    return result;
 }
 /** The additive response fields every read route carries. */
 function readResponse(workspace, version) {
@@ -784,7 +801,7 @@ function registerRoutes(ctx) {
                             await requireCurrentMembership();
                         }
                         const result = saveUpdate
-                            ? await previewRead(reads, workspace, request, [], `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, () => runFast(false))
+                            ? await previewRead(reads, workspace, request, [], `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, name, archived, () => runFast(false))
                             : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast);
                         return jsonResponse(200, {
                             ...result.value,
@@ -859,7 +876,7 @@ function registerRoutes(ctx) {
                             await requireCurrentMembership();
                         }
                         const result = saveUpdate
-                            ? await previewRead(reads, workspace, request, [], `change-${part}:${family}:${name}`, () => runPart(false))
+                            ? await previewRead(reads, workspace, request, [], `change-${part}:${family}:${name}`, name, archived, () => runPart(false))
                             : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart);
                         return jsonResponse(200, {
                             ...result.value,
