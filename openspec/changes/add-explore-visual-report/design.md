@@ -38,11 +38,13 @@ Keep the policy in three existing locations.
 
 | Location | Responsibility |
 | --- | --- |
-| `packages/plugin-openspec/assets/guidance/explore-handoff.md` | Decide when Explore needs a report, assign ownership to the lead, preserve attribution, authorize temporary report writes, and require appropriate prototypes and verification. |
+| `packages/plugin-openspec/assets/guidance/explore-handoff.md` | Decide when Explore needs a report, assign ownership to the lead, preserve attribution, authorize temporary report writes, require appropriate prototypes and verification, and handle an unavailable answer-page skill. |
 | `SECTION_TEXT` in `packages/plugin-answer-page/src/host/index.ts` | Clarify the recipient of an excluded delegated report and limit the brevity instruction to the agent's own accompanying text. |
-| `skillAdapterNote()` in the same file | Define the detailed rendering exception, prototype constraints, privacy rules, verification procedure, presentation, and fallback behavior. |
+| `skillAdapterNote()` in the same file | Define the detailed rendering exception, prototype constraints, privacy rules, verification procedure, presentation, and rendering failure handling. |
 
 The Explore addendum explicitly directs the lead to load `answer-me-with-html` for qualifying investigations. This makes the Explore-specific trigger independent of the ordinary complexity heuristic. The adapter supplies the detailed instructions once loaded.
+
+The Explore addendum owns the fallback when `answer-me-with-html` is unavailable because a disabled or missing Answer Page plugin cannot supply its adapter note. In that case, the lead preserves the chat answer, states that no report was produced, and omits any missing or stale report link and presentation card, including a previous report from the same investigation.
 
 Keep the general trigger at order 140. Preserve its existing conditions, suspension command, and registration behavior. A compact wording change replacing “keep the reply to a few lines” with “keep your note short” and “a delegated report” with “a delegated report to a parent” measures 595 bytes against the current section. Measure the final registered text during apply.
 
@@ -54,7 +56,7 @@ The existing evidence pack, secret redaction, read-only Codex invocation, and sa
 
 Determine whether the delegated-report exclusion applies by the recipient. A child returning research to its parent produces text. A lead answering the user evaluates the visual report policy, including when its answer contains delegated research.
 
-The lead prepares the report after receiving the research and verifies it before completing the user-facing reply. The chat preserves the following order.
+The lead prepares the report after receiving the research and verifies it before completing the user-facing reply. The chat preserves the following order when a report is produced.
 
 1. One line identifying Codex.
 2. The complete, unchanged Codex answer.
@@ -136,11 +138,11 @@ A mandatory browser automation dependency would narrow portability across instal
 
 Update the existing skill-provider and budget tests alongside the prompt text. Preserve existing assertions for delegation, attribution, redaction, suspension, pinned provenance, and offline rendering.
 
-Extend coverage for the lead-only write exception, report eligibility, recipient distinction, quotation length exception, prototype boundaries, refinement behavior, and verification fallback. Check the actual assembled skill content and registered trigger so conflicting instructions cannot survive unnoticed across prompt contributions.
+Extend coverage for the lead-only write exception, report eligibility, recipient distinction, quotation length exception, prototype boundaries, refinement behavior, and verification fallback. Load the Explore skill without registering Answer Page and assert that its own addendum requires preserving the chat answer, reporting that no report was produced, and withholding missing or stale links. Check the actual assembled skill content and registered trigger so conflicting instructions cannot survive unnoticed across prompt contributions.
 
 Keep the Explore guidance below 4,096 UTF-8 bytes with LF endings and the Answer Page trigger within 600 bytes. Record the final measured trigger size in `docs/answer-pages.md`.
 
-Document the combined workflow in `docs/openspec.md` and the rendering contract in `docs/answer-pages.md`. Include live acceptance cases for a user-facing interaction, an internal architecture investigation, a material refinement, suspended pages, and unavailable interactive verification.
+Document the combined workflow in `docs/openspec.md` and the rendering contract in `docs/answer-pages.md`. Include live acceptance cases for a user-facing interaction, an internal architecture investigation, a material refinement, suspended pages, a disabled Answer Page plugin, and unavailable interactive verification.
 
 Prompt assertions establish that the instructions are delivered. Live acceptance checks establish whether an agent follows them and whether a representative prototype works in the available preview environment.
 
@@ -157,7 +159,7 @@ Prompt assertions establish that the instructions are delivered. Live acceptance
 ## Migration Plan
 
 1. During apply, update the plugin-owned guidance, trigger, adapter note, corresponding tests, and documentation together. Leave pinned upstream assets and provenance locks unchanged.
-2. Run the focused provider and budget tests, then regenerate the committed build and setup outputs through the repository's standard `pnpm build` and `pnpm gen` workflows. Never edit generated files manually.
+2. Outside any live review, run `pnpm build` followed by `pnpm gen` to regenerate the committed build and setup outputs. Then run the focused provider and budget tests against the freshly built `lib/index.js` files. Never edit generated files manually.
 3. Verify generated-file consistency, run the integration gate, and perform representative live acceptance against the assembled guidance. Complete the normal OpenSpec review, synchronization, and archive workflow.
 4. Distribute the change through the existing plugin and setup/release process. Existing profiles require no configuration changes or data migration.
 
