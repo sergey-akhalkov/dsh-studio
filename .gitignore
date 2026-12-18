@@ -16,6 +16,7 @@ coverage/
 
 # Workspace-local Harness state (skills installed into this checkout)
 .dsh/
+.local/
 
 # Local Serena project state (generated project.yml, caches, memories)
 .serena/
