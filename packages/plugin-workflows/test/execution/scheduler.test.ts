@@ -730,7 +730,9 @@ describe('shared Change Lead capacity accounting', () => {
       completionSubmitted,
     )
     const completionBlocked = await completionScheduler.reconcile()
-    expect(completionBlocked?.admissions).toEqual([])
+    // Completion prerequisites gate the final operation only; independent
+    // implementation is still admitted for archive and integrate targets.
+    expect(completionBlocked?.admissions.map((entry) => entry.executionId)).toEqual(['exec-omega'])
     completionScheduler.dispose()
     const implementSubmitted: AssignmentSubmission[] = []
     const implementScheduler = recordingScheduler(
@@ -761,5 +763,129 @@ describe('shared Change Lead capacity accounting', () => {
     const ready = await readyScheduler.reconcile()
     expect(ready?.admissions.map((entry) => entry.executionId)).toEqual(['exec-omega'])
     readyScheduler.dispose()
+  })
+
+  it('refuses managed resumption when runtime capacity observation is unavailable', () => {
+    const state = stateWithLeads([leadFixture(0, false)])
+    const blocked = resumeChangeLeadSession({
+      state,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-replacement',
+      confirmedInactiveSessions: ['lead-change-00'],
+      environment: { repositoryWritingLimit: 8 },
+      requireRuntimeObservation: true,
+      now: 30_000,
+    })
+    expect(blocked).toMatchObject({ ok: false, code: 'CAPACITY_WAIT' })
+    expect(blocked.ok ? undefined : blocked.existingAssignment).toMatchObject({
+      leadSessionId: 'lead-change-00',
+      writing: false,
+    })
+    const manual = resumeChangeLeadSession({
+      state,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-replacement',
+      confirmedInactiveSessions: ['lead-change-00'],
+      now: 31_000,
+    })
+    expect(manual.ok).toBe(true)
+  })
+
+  it('evaluates each candidate checkout independently of order without substituting the pinned revision', async () => {
+    const parent = leadFixture(0, false)
+    const make = async (baseRevision: string): Promise<string> => {
+      const gamma = writeExecutionFixture({
+        executionId: `exec-gamma-${baseRevision}`,
+        change: 'gamma',
+        laneId: 'gamma#1',
+      })
+      const lane = gamma.lane.baseRevision === undefined ? gamma.lane : gamma.lane
+      const execution = {
+        ...gamma.execution,
+        lanes: gamma.execution.lanes.map((entry) =>
+          entry.id === lane.id ? { ...entry, baseRevision } : entry,
+        ),
+      }
+      const state: ExecutionRegistryState = {
+        ...EMPTY_EXECUTION_REGISTRY,
+        executions: { [execution.executionId]: execution },
+        authorizations: { [gamma.authorization.authorizationId]: gamma.authorization },
+        lanes: { [`${execution.executionId}\u0000${lane.id}`]: { ...lane, baseRevision } },
+        changeLeads: { 'change-00': parent },
+        changeDependencies: {
+          'gamma->change-00': {
+            id: 'gamma->change-00',
+            change: 'gamma',
+            predecessor: 'change-00',
+            kind: 'implementation',
+            prerequisite: 'implementation input',
+            requiredRevision: 'impl-v1',
+          },
+        },
+      }
+      const submitted: AssignmentSubmission[] = []
+      const scheduler = recordingScheduler(
+        state,
+        {
+          runtime: [{ treeId: ROOT, limit: 32, occupants: [] }],
+          repositoryWritingLimit: 8,
+          dependencyWorld: {
+            facts: [{ kind: 'implementation_ready', targetId: 'change-00', revision: 'impl-v1' }],
+            commitParents: { 'impl-v1': ['old-base'], 'old-base': [] },
+          },
+        },
+        submitted,
+      )
+      const pass = await scheduler.reconcile()
+      scheduler.dispose()
+      return (
+        pass?.admissions
+          .map((entry) => entry.executionId)
+          .sort()
+          .join(',') ?? ''
+      )
+    }
+    expect(await make('impl-v1')).toBe('exec-gamma-impl-v1')
+    expect(await make('old-base')).toBe('')
+    const unobserved: AssignmentSubmission[] = []
+    const gamma = writeExecutionFixture({
+      executionId: 'exec-gamma-unobserved',
+      change: 'gamma',
+      laneId: 'gamma#1',
+    })
+    const unobservedState: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: { [gamma.execution.executionId]: gamma.execution },
+      authorizations: { [gamma.authorization.authorizationId]: gamma.authorization },
+      lanes: { [`${gamma.execution.executionId}\u0000${gamma.lane.id}`]: gamma.lane },
+      changeLeads: {
+        'change-00': {
+          ...parent,
+          delivery: { ...parent.delivery, implementationRevision: 'impl-v1' },
+        },
+      },
+      changeDependencies: {
+        'gamma->change-00': {
+          id: 'gamma->change-00',
+          change: 'gamma',
+          predecessor: 'change-00',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-v1',
+        },
+      },
+    }
+    const scheduler = recordingScheduler(
+      unobservedState,
+      {
+        runtime: [{ treeId: ROOT, limit: 32, occupants: [] }],
+        repositoryWritingLimit: 8,
+        dependencyWorld: { facts: [], commitParents: {} },
+      },
+      unobserved,
+    )
+    const pass = await scheduler.reconcile()
+    expect(pass?.admissions).toEqual([])
+    scheduler.dispose()
   })
 })

@@ -221,10 +221,13 @@ function dependencyWorldFor(state, environment) {
                 targetId: assignment.change,
                 revision: implementationRevision,
             });
+        }
+        const contractRevision = delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision;
+        if (contractRevision !== undefined) {
             facts.push({
                 kind: 'contract_committed',
                 targetId: assignment.change,
-                revision: implementationRevision,
+                revision: contractRevision,
             });
         }
         if (delivery.archivedRevision !== undefined) {
@@ -258,40 +261,7 @@ function dependencyWorldFor(state, environment) {
             });
         }
     }
-    const dependencies = Object.values(state.changeDependencies ?? {});
     const checkouts = {};
-    for (const dependency of dependencies) {
-        const change = dependency.change;
-        if (checkouts[change] !== undefined)
-            continue;
-        let checkout = explicit?.checkouts?.[change];
-        if (checkout === undefined) {
-            for (const execution of Object.values(state.executions)) {
-                const unit = execution.units.find((entry) => entry.change === change);
-                if (unit === undefined)
-                    continue;
-                const lane = execution.lanes.find((entry) => entry.unitId === unit.id &&
-                    entry.baseRevision !== undefined &&
-                    entry.baseRevision !== '');
-                if (lane?.baseRevision !== undefined) {
-                    checkout = lane.baseRevision;
-                    break;
-                }
-            }
-        }
-        if (checkout === undefined) {
-            const assignment = state.changeLeads?.[change];
-            if (assignment?.delivery.baseRevision !== undefined) {
-                checkout = assignment.delivery.baseRevision;
-            }
-        }
-        if (checkout === undefined) {
-            // Without a persisted checkout observation, the pinned verified revision is the declared input.
-            checkout = dependency.requiredRevision;
-        }
-        if (checkout !== undefined)
-            checkouts[change] = checkout;
-    }
     for (const [change, checkout] of Object.entries(explicit?.checkouts ?? {})) {
         checkouts[change] = checkout;
     }
@@ -323,17 +293,32 @@ function changeDependencyBlocker(lane, execution, state, environment) {
             change: name,
             dependencies: list,
         })),
-        world: dependencyWorldFor(state, environment),
+        world: (() => {
+            const baseWorld = dependencyWorldFor(state, environment);
+            const explicitCheckout = environment.dependencyWorld?.checkouts?.[change];
+            // Each candidate lane is checked against its own observed checkout; there
+            // is no substitution of a pinned revision for a missing observation.
+            const observed = explicitCheckout ??
+                (lane.baseRevision !== undefined && lane.baseRevision !== ''
+                    ? lane.baseRevision
+                    : undefined);
+            const checkouts = { ...(baseWorld.checkouts ?? {}) };
+            if (observed === undefined)
+                delete checkouts[change];
+            else
+                checkouts[change] = observed;
+            return { ...baseWorld, checkouts };
+        })(),
     });
     const readiness = report.changes.find((entry) => entry.change === change);
     if (readiness === undefined)
         return undefined;
-    const operation = execution.completion === 'implement' ? 'implementation' : 'completion';
-    const ready = operation === 'implementation' ? readiness.implementationReady : readiness.completionReady;
-    if (ready)
+    // Lane admission covers implementation against contract and implementation
+    // inputs only; completion prerequisites gate the final completion operation.
+    if (readiness.implementationReady)
         return undefined;
     return (readiness.blockers[0]?.message ??
-        `change "${change}" has unmet ${operation} dependency prerequisites`);
+        `change "${change}" has unmet implementation dependency prerequisites`);
 }
 function repositoryOf(execution) {
     return execution.repositoryId;
@@ -1904,6 +1889,16 @@ export function replaceChangeLeadOwner(input) {
     const owner = nextState.executions[nextAssignment.rootExecutionId];
     const treeId = owner?.rootSessionId ?? nextAssignment.rootSessionId;
     const tree = capacity.trees[treeId];
+    if (input.requireRuntimeObservation === true &&
+        (input.environment?.runtime === undefined ||
+            !input.environment.runtime.some((snapshot) => snapshot.treeId === treeId))) {
+        return {
+            ok: false,
+            code: 'CAPACITY_WAIT',
+            reason: `managed resumption for change "${input.change}" requires an observable runtime capacity snapshot; no slot was consumed`,
+            existingAssignment: assignment,
+        };
+    }
     if (tree !== undefined &&
         tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit) {
         return {
@@ -1948,6 +1943,9 @@ export function resumeChangeLeadSession(input) {
             ? {}
             : { confirmedInactiveAssignmentIds: input.confirmedInactiveAssignmentIds }),
         ...(input.environment === undefined ? {} : { environment: input.environment }),
+        ...(input.requireRuntimeObservation === undefined
+            ? {}
+            : { requireRuntimeObservation: input.requireRuntimeObservation }),
         now: input.now,
     });
     if (!result.ok)

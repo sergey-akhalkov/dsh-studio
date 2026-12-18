@@ -15,6 +15,7 @@ import type {
   LaneMode,
   LaneState,
 } from './contracts.js'
+import { changeDependencyBlockers } from './dependencies.js'
 import { computeSchedulingCapacity, type SchedulerEnvironment } from './scheduler.js'
 
 /**
@@ -477,6 +478,10 @@ export interface ChangePortfolioView {
 export interface ChangePortfolioOptions {
   readonly now: number
   readonly workspaceId?: string
+  /** Authorized root execution ids for the requesting worktree; isolates neighboring worktrees. */
+  readonly authorizedExecutionIds?: ReadonlySet<string>
+  /** Changes authorized for the requesting execution; missing assignments stay unresolved. */
+  readonly authorizedChanges?: readonly string[]
   readonly limit?: number
   readonly offset?: number
   readonly change?: string
@@ -491,17 +496,29 @@ export function projectChangePortfolio(
   state: ExecutionRegistryState,
   options: ChangePortfolioOptions,
 ): ChangePortfolioView {
-  const allAssignments = Object.values(state.changeLeads ?? {}).filter(
-    (assignment) =>
+  const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => {
+    if (options.authorizedExecutionIds !== undefined) {
+      return options.authorizedExecutionIds.has(assignment.rootExecutionId)
+    }
+    return (
       options.workspaceId === undefined ||
       assignment.rootSessionId === options.workspaceId ||
-      assignment.repositoryId === options.workspaceId,
-  )
+      assignment.repositoryId === options.workspaceId
+    )
+  })
+  const authorizedChanges = [...new Set(options.authorizedChanges ?? [])].sort(compareText)
+  const assignedChanges = new Set(allAssignments.map((assignment) => assignment.change))
+  const missingChanges = authorizedChanges.filter((change) => !assignedChanges.has(change))
+  const dependencyBlockers = options.dependencyBlockers ?? changeDependencyBlockers(state)
   const filtered =
     options.change === undefined
       ? allAssignments
       : allAssignments.filter((assignment) => assignment.change === options.change)
   const sorted = [...filtered].sort((left, right) => compareText(left.change, right.change))
+  const filteredMissing =
+    options.change === undefined
+      ? missingChanges
+      : missingChanges.filter((change) => change === options.change)
   const limit =
     options.limit !== undefined && Number.isSafeInteger(options.limit) && options.limit > 0
       ? Math.min(options.limit, CHANGE_PORTFOLIO_MAX_LIMIT)
@@ -510,69 +527,96 @@ export function projectChangePortfolio(
     options.offset !== undefined && Number.isSafeInteger(options.offset) && options.offset >= 0
       ? options.offset
       : 0
-  const entries = sorted
-    .slice(offset, offset + limit)
-    .map((assignment): ChangePortfolioEntryView => {
-      const outstanding = [
-        ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
-      ].sort(compareText)
-      const dependency = options.dependencyBlockers?.[assignment.change]
-      const derivedState: ChangePortfolioEntryView['state'] =
-        assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
-          ? 'delivered'
-          : assignment.state === 'parked'
-            ? 'waiting'
-            : assignment.state === 'suspended' ||
-                assignment.state === 'stopped' ||
-                assignment.state === 'replaced'
-              ? 'blocked'
-              : 'active'
-      const reviewState = outstanding.some((entry) => entry.startsWith('review:'))
-        ? 'pending'
-        : assignment.phase === 'reviewing'
-          ? 'reviewing'
-          : undefined
-      const nextAction =
-        derivedState === 'delivered'
-          ? undefined
-          : dependency !== undefined
-            ? `unmet dependency: ${dependency}`
-            : outstanding[0] !== undefined
-              ? `resolve obligation: ${outstanding[0]}`
-              : assignment.state === 'parked'
-                ? 'resume the Change Lead session'
-                : assignment.state === 'suspended' || assignment.state === 'stopped'
-                  ? 'renewed owner authorization required to resume'
-                  : assignment.delivery.milestone === 'prepared_for_verification'
-                    ? 'shared full verification batch pending'
-                    : assignment.delivery.milestone === 'ready_for_merge'
-                      ? 'root integration verification'
-                      : undefined
+  const rows: Array<
+    | { readonly kind: 'assignment'; readonly assignment: ChangeLeadAssignment }
+    | { readonly kind: 'missing'; readonly change: string }
+  > = [
+    ...sorted.map((assignment) => ({ kind: 'assignment' as const, assignment })),
+    ...filteredMissing.map((change) => ({ kind: 'missing' as const, change })),
+  ].sort((left, right) =>
+    compareText(
+      left.kind === 'assignment' ? left.assignment.change : left.change,
+      right.kind === 'assignment' ? right.assignment.change : right.change,
+    ),
+  )
+  const entries = rows.slice(offset, offset + limit).map((row): ChangePortfolioEntryView => {
+    if (row.kind === 'missing') {
       return {
-        change: safeIdentity(assignment.change) ?? '',
-        phase: assignment.phase,
-        state: derivedState,
-        ...(assignment.leadSessionId === undefined
-          ? {}
-          : { accountableLead: safeIdentity(assignment.leadSessionId) }),
-        assignmentId: safeIdentity(assignment.assignmentId) ?? '',
-        generation: assignment.generation,
-        milestone: assignment.delivery.milestone,
-        preparedForVerification:
-          assignment.delivery.milestone === 'prepared_for_verification' ||
-          assignment.delivery.milestone === 'ready_for_merge' ||
-          assignment.delivery.milestone === 'merged',
-        readyForMerge:
-          assignment.delivery.milestone === 'ready_for_merge' ||
-          assignment.delivery.milestone === 'merged',
-        merged: assignment.delivery.milestone === 'merged',
-        ...(reviewState === undefined ? {} : { reviewState }),
-        ...(dependency === undefined ? {} : { unmetDependency: safeText(dependency) }),
-        ...(nextAction === undefined ? {} : { nextAction: safeText(nextAction) }),
-        outstandingObligations: safeList(outstanding, 10),
-        outstandingCount: outstanding.length,
+        change: safeIdentity(row.change) ?? '',
+        phase: 'planned',
+        state: 'blocked',
+        assignmentId: `unassigned:${row.change}`,
+        generation: 0,
+        milestone: 'implementing',
+        preparedForVerification: false,
+        readyForMerge: false,
+        merged: false,
+        nextAction: 'assign an accountable Change Lead',
+        outstandingObligations: ['assignment:missing'],
+        outstandingCount: 1,
       }
-    })
+    }
+    const assignment = row.assignment
+    const outstanding = [
+      ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
+    ].sort(compareText)
+    const dependency = dependencyBlockers[assignment.change]
+    const derivedState: ChangePortfolioEntryView['state'] =
+      assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
+        ? 'delivered'
+        : assignment.state === 'parked'
+          ? 'waiting'
+          : assignment.state === 'suspended' ||
+              assignment.state === 'stopped' ||
+              assignment.state === 'replaced'
+            ? 'blocked'
+            : 'active'
+    const reviewState = outstanding.some((entry) => entry.startsWith('review:'))
+      ? 'pending'
+      : assignment.phase === 'reviewing'
+        ? 'reviewing'
+        : undefined
+    const nextAction =
+      derivedState === 'delivered'
+        ? undefined
+        : dependency !== undefined
+          ? `unmet dependency: ${dependency}`
+          : outstanding[0] !== undefined
+            ? `resolve obligation: ${outstanding[0]}`
+            : assignment.state === 'parked'
+              ? 'resume the Change Lead session'
+              : assignment.state === 'suspended' || assignment.state === 'stopped'
+                ? 'renewed owner authorization required to resume'
+                : assignment.delivery.milestone === 'prepared_for_verification'
+                  ? 'shared full verification batch pending'
+                  : assignment.delivery.milestone === 'ready_for_merge'
+                    ? 'root integration verification'
+                    : undefined
+    return {
+      change: safeIdentity(assignment.change) ?? '',
+      phase: assignment.phase,
+      state: derivedState,
+      ...(assignment.leadSessionId === undefined
+        ? {}
+        : { accountableLead: safeIdentity(assignment.leadSessionId) }),
+      assignmentId: safeIdentity(assignment.assignmentId) ?? '',
+      generation: assignment.generation,
+      milestone: assignment.delivery.milestone,
+      preparedForVerification:
+        assignment.delivery.milestone === 'prepared_for_verification' ||
+        assignment.delivery.milestone === 'ready_for_merge' ||
+        assignment.delivery.milestone === 'merged',
+      readyForMerge:
+        assignment.delivery.milestone === 'ready_for_merge' ||
+        assignment.delivery.milestone === 'merged',
+      merged: assignment.delivery.milestone === 'merged',
+      ...(reviewState === undefined ? {} : { reviewState }),
+      ...(dependency === undefined ? {} : { unmetDependency: safeText(dependency) }),
+      ...(nextAction === undefined ? {} : { nextAction: safeText(nextAction) }),
+      outstandingObligations: safeList(outstanding, 10),
+      outstandingCount: outstanding.length,
+    }
+  })
   const allEntries = sorted.map((assignment) => {
     const outstanding = new Set([...assignment.obligations, ...assignment.delivery.outstanding])
     return {
@@ -580,8 +624,8 @@ export function projectChangePortfolio(
       outstanding: outstanding.size,
     }
   })
-  const nextOffset = offset + entries.length < sorted.length ? offset + entries.length : undefined
-  const totalChanges = allAssignments.length
+  const nextOffset = offset + entries.length < rows.length ? offset + entries.length : undefined
+  const totalChanges = allAssignments.length + missingChanges.length
   const delivered = allAssignments.filter(
     (assignment) => assignment.state === 'delivered' && assignment.delivery.milestone === 'merged',
   ).length
@@ -604,16 +648,19 @@ export function projectChangePortfolio(
           entry.assignment.delivery.milestone !== 'ready_for_merge',
       ).length,
       waiting: allEntries.filter((entry) => entry.assignment.state === 'parked').length,
-      blocked: allEntries.filter(
-        (entry) =>
-          entry.assignment.state === 'suspended' ||
-          entry.assignment.state === 'stopped' ||
-          entry.assignment.state === 'replaced',
-      ).length,
-      outstandingObligations: allEntries.reduce((sum, entry) => sum + entry.outstanding, 0),
+      blocked:
+        allEntries.filter(
+          (entry) =>
+            entry.assignment.state === 'suspended' ||
+            entry.assignment.state === 'stopped' ||
+            entry.assignment.state === 'replaced',
+        ).length + missingChanges.length,
+      outstandingObligations:
+        allEntries.reduce((sum, entry) => sum + entry.outstanding, 0) + missingChanges.length,
     },
     complete:
       totalChanges > 0 &&
+      missingChanges.length === 0 &&
       allAssignments.every(
         (assignment) =>
           assignment.state === 'delivered' &&
@@ -623,8 +670,8 @@ export function projectChangePortfolio(
       ),
     changes: {
       items: entries,
-      total: sorted.length,
-      truncated: sorted.length > offset + entries.length || offset > 0,
+      total: rows.length,
+      truncated: rows.length > offset + entries.length || offset > 0,
     },
     offset,
     limit,
@@ -2013,6 +2060,21 @@ export function projectExecutionStatus(
     },
     ...(registry.changeLeads === undefined
       ? {}
-      : { changePortfolio: projectChangePortfolio(registry, { now }) }),
+      : {
+          changePortfolio: projectChangePortfolio(registry, {
+            now,
+            workspaceId,
+            authorizedExecutionIds: ownExecutionIds,
+            authorizedChanges: [
+              ...new Set(
+                ownSummaries.flatMap((summary) =>
+                  summary.units
+                    .map((unit) => unit.change)
+                    .filter((change): change is string => change !== undefined),
+                ),
+              ),
+            ],
+          }),
+        }),
   }
 }

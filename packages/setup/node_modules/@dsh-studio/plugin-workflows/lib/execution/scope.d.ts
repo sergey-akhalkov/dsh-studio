@@ -1,4 +1,5 @@
-import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
+import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type ChangeLeadRuntimeCapability, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
+import type { ChangePortfolioView } from './projection.js';
 /** Persisted intake facts kept alongside the execution registry state. */
 export interface ProcessedOwnerEvent {
     readonly scopeRevision: number;
@@ -96,6 +97,8 @@ export interface ExecutionBeginInput {
 }
 export interface ExecutionStatusInput {
     readonly executionId: string;
+    /** Bounded portfolio pagination offset. */
+    readonly offset?: number;
 }
 export interface ExecutionStopInput {
     readonly executionId: string;
@@ -114,6 +117,7 @@ export interface ExecutionBeginResult {
     readonly outcomes: readonly AuthorizedOutcome[];
     readonly units: readonly ExecutableUnit[];
     readonly lanes: readonly ExecutionLane[];
+    readonly changeLeadCapability?: ChangeLeadRuntimeCapability;
 }
 export interface ExecutionCoverage {
     readonly total: number;
@@ -164,6 +168,8 @@ export interface ExecutionStatusResult {
     readonly remedies: readonly string[];
     readonly idleReasons: readonly string[];
     readonly decisionNeeds: readonly string[];
+    readonly changePortfolio?: ChangePortfolioView;
+    readonly changeLeadCapability?: ChangeLeadRuntimeCapability;
 }
 export interface ExecutionStopResult {
     readonly executionId: string;

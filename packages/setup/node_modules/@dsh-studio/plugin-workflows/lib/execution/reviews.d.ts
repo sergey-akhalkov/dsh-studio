@@ -340,6 +340,9 @@ export interface SiblingHandoffRecord {
     readonly sectionKey: string;
     readonly owner: string;
     readonly leadSessionId: string;
+    /** Logical assignment that accepted the handoff, across physical generations. */
+    readonly leadAssignmentId?: string;
+    readonly leadGeneration?: number;
     readonly worktree: string;
     readonly canonicalRoot: string;
     readonly branch: string;

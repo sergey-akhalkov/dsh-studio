@@ -305,6 +305,7 @@ export declare function replaceChangeLeadOwner(input: {
     readonly confirmedInactiveAssignmentIds?: readonly string[];
     readonly writing?: boolean;
     readonly environment?: SchedulerEnvironment;
+    readonly requireRuntimeObservation?: boolean;
     readonly now: number;
 }): ChangeLeadOwnerResult;
 /**
@@ -318,5 +319,6 @@ export declare function resumeChangeLeadSession(input: {
     readonly confirmedInactiveSessions?: readonly string[];
     readonly confirmedInactiveAssignmentIds?: readonly string[];
     readonly environment?: SchedulerEnvironment;
+    readonly requireRuntimeObservation?: boolean;
     readonly now: number;
 }): ResumeChangeLeadResult;

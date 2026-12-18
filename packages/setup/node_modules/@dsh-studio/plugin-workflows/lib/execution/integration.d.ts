@@ -208,6 +208,8 @@ export declare function verifyIntegrationBatch(input: {
     readonly live?: readonly ReviewLiveEntry[];
     readonly runGate: (request: IntegrationBatchGateRequest) => Promise<IntegrationBatchGateResult>;
     readonly now: number;
+    /** The caller already atomically reserved this batch as verifying. */
+    readonly reserved?: boolean;
 }): Promise<VerifyIntegrationBatchResult>;
 /** Leads that must receive a failed batch verification result. */
 export declare function batchFailureRecipients(batch: IntegrationBatchRecord): readonly {
@@ -215,10 +217,25 @@ export declare function batchFailureRecipients(batch: IntegrationBatchRecord): r
     readonly workspace: string;
 }[];
 export interface BatchAdministrativeTransition {
-    readonly kind: 'approval' | 'task_tick' | 'archive';
+    readonly kind: 'approval' | 'task_tick' | 'archive' | 'administrative';
     readonly verified: boolean;
     readonly changedPaths: readonly string[];
 }
+/**
+ * Confirm that every commit between a verified candidate revision and the
+ * current branch head is a standard administrative transition: review/task
+ * updates on the active change or a verified standard archive moving the
+ * change with synchronized specs. Any other changed path returns undefined so
+ * coverage requires a replacement candidate.
+ */
+export declare function verifyAdministrativeTransition(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly reviewedHead: string;
+    readonly head: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<BatchAdministrativeTransition | undefined>;
 export type BatchCoverageResult = {
     readonly ok: true;
     readonly coveredObligations: readonly string[];

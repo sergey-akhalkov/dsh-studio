@@ -407,6 +407,10 @@ export interface ChangePortfolioView {
 export interface ChangePortfolioOptions {
     readonly now: number;
     readonly workspaceId?: string;
+    /** Authorized root execution ids for the requesting worktree; isolates neighboring worktrees. */
+    readonly authorizedExecutionIds?: ReadonlySet<string>;
+    /** Changes authorized for the requesting execution; missing assignments stay unresolved. */
+    readonly authorizedChanges?: readonly string[];
     readonly limit?: number;
     readonly offset?: number;
     readonly change?: string;

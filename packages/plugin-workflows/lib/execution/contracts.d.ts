@@ -214,6 +214,8 @@ export interface ChangeDependency {
 export interface ChangeDeliveryState {
     readonly milestone: DeliveryMilestone;
     readonly baseRevision?: string;
+    /** Confirmed contract revision; distinct from implementationRevision when pinned separately. */
+    readonly contractRevision?: string;
     readonly implementationRevision?: string;
     readonly archivedRevision?: string;
     readonly archivedPath?: string;

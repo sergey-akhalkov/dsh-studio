@@ -2365,5 +2365,51 @@ describe('Change Lead ownership lifecycle', () => {
         outstanding: [],
       },
     })
+    expect((await manager.snapshotState(repo)).changeDependencies?.['beta->alpha']).toMatchObject({
+      requiredRevision: 'impl-v2',
+    })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v3',
+        now: 24_500,
+      }),
+    ).toMatchObject({ ok: true })
+    const revived = await manager.updateChangeLeadDelivery(repo, {
+      change: 'beta',
+      generation: 1,
+      leadSessionId: 'lead-beta',
+      milestone: 'prepared_for_verification',
+      verificationBatchId: 'batch-3',
+      verificationRevision: 'impl-v2',
+      verificationInputDigest: 'digest-3',
+      obligations: [],
+      outstanding: [],
+      completedOperations: ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
+      now: 25_000,
+    })
+    expect(revived).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
+    const staleAfterRevival = await manager.getChangeLead(repo, 'beta')
+    expect(staleAfterRevival?.delivery.verificationBatchId).toBeUndefined()
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-4',
+        verificationRevision: 'impl-v3',
+        verificationInputDigest: 'digest-4',
+        obligations: [],
+        outstanding: [],
+        completedOperations: ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
+        now: 26_000,
+      }),
+    ).toMatchObject({ ok: true })
+    expect((await manager.snapshotState(repo)).changeDependencies?.['beta->alpha']).toMatchObject({
+      requiredRevision: 'impl-v3',
+    })
   })
 })

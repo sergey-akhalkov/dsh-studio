@@ -111,6 +111,15 @@ An assigned change may remain resumable without holding an active child slot. Pe
 before releasing the physical session. Reuse an existing compatible session where supported.
 Count capacity as released only after the runtime confirms release.
 
+Managed resumption or lead replacement is permitted only while runtime capacity is observable. When a
+runtime adapter is configured, an unavailable runtime, missing observability, or an unobserved
+capacity tree refuses the resumption without granting a writing permit or consuming a slot; the
+logical assignment keeps its obligations. Only the manual path without a configured adapter may
+resume without runtime observation. The scheduler verifies the observed checkout revision of the
+concrete candidate lane or worktree it is considering; it never substitutes a required or pinned
+revision for a missing observation, and results for one lane never depend on iteration order across
+other lanes.
+
 When nested delegation or safe resumption is unavailable, expose the capability gap and retain
 the existing supported manual orchestration path. Never advertise successful managed delegation
 without runtime evidence.
@@ -143,6 +152,28 @@ When a parent revision changes, identify affected consumers, refresh their input
 existing verification and review freshness rules. Do not silently include unreviewed parent work
 in a child's delivery.
 
+Keep contract and implementation revisions as separate facts and delivery fields. A contract
+prerequisite is compared with the parent's contract revision and an implementation prerequisite with
+the parent's implementation revision; an applied revision satisfies a pinned input only through the
+verified Git ancestry of the checkout, and changing one kind of revision never invalidates or
+creates obligations for the other kind.
+
+Completion prerequisites apply only to the final dependent operation (specification synchronization,
+archive and merge readiness). Independent implementation and review work is admitted against
+contract and implementation inputs regardless of whether the execution's final target is
+`implement`, `archive` or `integrate`.
+
+Automatic reconciliation runs before any stored evidence is used, on every path: the periodic timer,
+event-driven dependency release and explicit reconciliation. The shared entry point reconciles
+persisted assignments against current parent revisions and pending obligations before the scheduler
+or completion guards read verification state. When a consumer completes reconciliation and supplies
+covering verification for the changed input, the applied dependency revision is updated atomically
+with the obligations and evidence in one registry mutation. Completed operation identifiers never
+revive stale verification: closing a re-verification obligation requires evidence covering the
+changed input, and a stored batch, verification revision or milestone that does not cover the
+current input is rejected. Classification of consumers is aggregated per consumer with affected
+taking precedence over unaffected or already-reconciled for the same consumer.
+
 Detect missing predecessors and dependency cycles. Expose a bounded actionable blocker while
 unaffected changes continue.
 
@@ -170,6 +201,25 @@ can begin. A lead's progress message cannot replace that decision.
 
 A lead retains responsibility after reporting readiness. Conflicts, failed verification or stale
 evidence return to the same logical owner.
+
+Executor completion routes the verified handoff to the responsible active Change Lead of the
+change through the existing continuation mechanism; root-session delivery is only the fallback when
+no assignment exists. Handoff ownership is bound to the logical assignment and its current
+generation: a confirmed replacement generation inherits accepted handoffs, and tick, release and
+assembly authorization check the current accountable owner rather than the physical session that
+originally accepted the work. Task-review runs in the verified handoff worktree only when the
+existing handoff review-unit resolution confirms the current assignment and listed handoffs;
+whole-spec and integration reviews stay in the canonical change workspace. Blocking findings from
+task-review and whole-spec spec-review both route to the responsible lead; the existing non-blocking
+P1 policy is unchanged.
+
+Exit and integration readiness read the saved lane handoffs and the exact ticked and verified
+revisions, not the current branch head. Every dispatched lane without a delivered head, every
+released handoff and every delivered revision not included in the assembled candidate blocks
+readiness, as do missing lead ticks and approvals. Assembly verifies that symbolic `HEAD` targets
+the assignment branch in the canonical worktree, merges only the confirmed handoff and verified tick
+revisions, records the assembled revision, and never aborts a pre-existing `MERGE_HEAD` that the
+operation did not start.
 
 **Alternative considered.** Transferring integration review and archive to the root would require
 the root to reconstruct change-specific context and would complicate workspace-local evidence
@@ -204,6 +254,19 @@ must preserve the tested implementation. Reconcile generated output and shared s
 before integration. If final assembly changes tested implementation or verification inputs, prepare
 and verify a replacement candidate.
 
+Batch verification is reserved atomically under the registry lock by transitioning the frozen batch
+to `verifying` before any gate process starts. A concurrent request for the same batch observes the
+in-progress verification and returns without launching a second gate; only the completed run stores
+the passed or failed result and increments the request count.
+
+Administrative preservation is confirmed from Git history rather than declared by the caller. The
+integration queue compares the verified batch candidate with the current archived candidate using
+the existing archive-transition verifier and allowed administrative path classes, and recomputes
+current verification inputs from the actual base and candidate trees. A descendant of the tested
+base preserves coverage only when its transition leaves every covered verification input unchanged;
+any implementation, dependency configuration, lockfile or generated-output change requires a new
+verified batch.
+
 A failed batch identifies the affected change or interaction where evidence permits. Return the
 failure to the responsible leads. A reduced compatible batch may proceed after its own successful
 verification.
@@ -217,6 +280,26 @@ an unnecessary global barrier.
 The root treats readiness messages as notifications. Before delivery, independently verify
 the canonical workspace, candidate identity, completed plan, committed task approvals, current
 review evidence, verified archive transition, dependency satisfaction and batch coverage.
+
+Immediately before merge, dependencies are evaluated with current confirmed facts (actual parent
+deliveries, archive and accepted-spec facts, verified Git ancestry) through the existing
+`evaluateChangeDependencies` contract; any unmet dependency refuses the merge before merge
+authorization is requested. The integration queue verifies that symbolic `HEAD` in the target
+worktree resolves to the base branch being updated and that its head equals the authorized base,
+then verifies the resulting merge commit with the existing merge-commit verifier. A pre-existing
+unfinished merge or dirty index prevents the attempt; only a merge started by the current attempt
+may be aborted, and the conflict obligation is preserved and returned to the responsible lead.
+
+Failed combined verification is persisted as an obligation on every recipient assignment returned
+by `batchFailureRecipients`, and authorization or merge conflicts are persisted on the responsible
+candidate assignment, naming the reason and exact revisions. The failure or conflict is returned to
+the accountable lead rather than only reported; unrelated candidates stay eligible.
+
+Every root queue operation authenticates the caller's session against the active owning root
+execution and assignment ownership; a foreign or subordinate session is refused without
+authorizing, merging or mutating another portfolio's batches. Combined verification gathers live
+review facts from every participating canonical lead worktree and the target workspace before it
+starts a gate, so a build cannot interrupt a review recorded outside the caller's checkout.
 
 Use the existing service immediately before every managed merge.
 
@@ -258,6 +341,18 @@ existing cancellation rules. Resumption requires valid authorization.
 Expose bounded status through existing surfaces, including total changes, current phase,
 accountable lead, active or waiting state, unmet dependency, review state, integration readiness
 and the next actionable blocker. Detailed records remain in their owning workspace.
+
+The Host wires capability evaluation, assignment creation, activation, delivery and completion
+through the public execution path: authorizing changes in a managed runtime creates the durable
+assignments, and an unavailable capability reports the manual fallback without claiming managed
+delegation. Status and checkpoint responses attach the bounded change portfolio with a verifiable
+pagination offset, computed unmet dependency and next action per entry, and allow discovery of
+omitted entries. Portfolio and projection entries are scoped to the authorized execution and
+worktree: neighboring worktrees on a shared registry contribute only aggregate load and never expose
+their change names, assignments or blockers. Root completion compares the full authorized change
+set with assignments and confirmed delivery, counting an authorized change without an assignment as
+an unresolved obligation. Archive readiness and merge evidence use only the existing boundary and
+merge authorization checks; local readiness claims never replace them.
 
 **Alternative considered.** Reconstructing the portfolio from chat summaries after every interruption
 loses authoritative ownership and risks duplicate execution.

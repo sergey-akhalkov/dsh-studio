@@ -7,6 +7,7 @@
 - [x] 1.5 Bind delegated lead operations to the assigned change, workspace and current generation. Verify unauthorized cross-change operations, root-only decisions and self-granted lead authority are refused without changing legitimate root behavior.
 - [x] 1.6 Reconcile persisted assignments, live occupants, Git heads, completed operations and outstanding obligations before resuming or replacing a lead. Verify pause, restart, child loss, context exhaustion, duplicate delivery, uncertain outcomes and stale-generation rejection.
 - [x] 1.7 Connect root stop and authorized resume to the existing cancellation and continuation paths. Verify no new subordinate admission follows Stop and that a valid resume restores outstanding work without repeating completed operations.
+- [ ] 1.8 Separate contract and implementation revisions in the shared change-delivery contracts and fixtures. Verify distinct confirmed revisions and applied-dependency revision updates preserve compatibility with existing single-change execution.
 
 ## 2. Shared capacity and dependency scheduling — owns `packages/plugin-workflows/src/host/execution/scheduler.ts`, `packages/plugin-workflows/src/host/execution/planning.ts`, `packages/plugin-workflows/src/host/execution/dependencies.ts`, `packages/plugin-workflows/test/execution/scheduler.test.ts`, `packages/plugin-workflows/test/execution/planning.test.ts`
 
@@ -14,6 +15,12 @@
 - [x] 2.2 Release confirmed inactive lead sessions while retaining recoverable logical assignments. Verify waiting leads do not permanently occupy available capacity, eligible work refills released slots and resumed assignments cannot overlap their predecessors.
 - [x] 2.3 Schedule contract, implementation and completion prerequisites against identified parent revisions. Verify independent child work proceeds, required parent archive and main-spec dependencies block only affected operations, and missing or cyclic dependencies leave unrelated changes runnable.
 - [x] 2.4 Reconsider consumers when a parent revision or prerequisite changes. Verify affected inputs require reconciliation and applicable fresh verification, while unchanged independent work retains its valid evidence.
+- [ ] 2.5 Refuse managed resumption or replacement while the configured runtime adapter's capacity or observation is unavailable, without granting a writing permit; keep the manual no-adapter path and add a regression with a lowered limit and lost observability.
+- [ ] 2.6 Verify the observed checkout revision of each concrete candidate lane/worktree without substituting the required or pinned revision, and evaluate multiple lanes with different observed bases independently of iteration order.
+- [ ] 2.7 Enforce completion prerequisites only for final completion operations while admitting independent implementation and review for archive and integrate targets as well as implement; update the scheduler regression.
+- [ ] 2.8 Check contract and implementation facts separately against their pinned revisions using verified Git ancestry, so a parent phase or implementation change does not invalidate contract consumers or emit wrong reconciliation obligations.
+- [ ] 2.9 Run automatic input reconciliation before stored evidence on both periodic and event paths, and update each consumer's applied dependency revision atomically with completed obligations and covering verification evidence.
+- [ ] 2.10 Reject completed-operation submissions that try to revive stale verification without coverage for the changed input, and aggregate affected/unaffected classification per consumer with affected precedence.
 
 ## 3. Change Lead delivery and review handoffs — owns `packages/plugin-workflows/src/host/execution/reviews.ts`, `packages/plugin-workflows/src/host/lane-handoff.ts`, `packages/plugin-workflows/test/execution/reviews.test.ts`
 
@@ -21,6 +28,13 @@
 - [x] 3.2 Connect each Change Lead to existing task and spec review submission, findings delivery and repair obligations. Verify independent reviewer authority, committed portable approvals, P0 handling and the existing non-blocking P1 policy.
 - [x] 3.3 Assemble dispatched lane heads in the canonical change branch and reuse `evaluateIntegrationReadiness` before exit review. Verify missing approvals, unsettled reviews, stale spec evidence and incomplete lane ancestry prevent readiness, while two independent ready changes can review concurrently.
 - [x] 3.4 Complete specification synchronization and archive through the existing gates before reporting merge readiness. Verify workspace-local integration evidence remains in the canonical worktree and the archived candidate preserves the verified implementation and portable approvals.
+- [ ] 3.5 Route executor completion handoffs to the responsible active Change Lead session instead of always the root, preserving root fallback only for unassigned execution; cover distinct root and lead session identifiers.
+- [ ] 3.6 Bind handoff reservation, tick and release ownership to the logical assignment and current generation so a confirmed replacement lead can finish an accepted handoff while stale generations are refused.
+- [ ] 3.7 Admit task-review in a verified handoff worktree confirmed for the current assignment while keeping whole-spec and integration reviews canonical; cover committed portable PASS publication end to end.
+- [ ] 3.8 Route whole-spec spec-review P0 findings to the responsible lead with rule, phase, freshness and assignment validation, preserving non-blocking P1 policy; add P0/P1 and concurrent exit-review regressions.
+- [ ] 3.9 Evaluate exit and integration readiness from saved lane handoffs and exact ticked and verified revisions instead of the current unverified branch head; block missing heads, released handoffs, missing ticks and unincluded revisions.
+- [ ] 3.10 Verify the assignment branch symbolic HEAD before assembly, merge only confirmed handoff and tick revisions, and never abort a pre-existing unfinished merge; cover moved branches and existing MERGE_HEAD with staged resolutions.
+- [ ] 3.11 Require current integration PASS and required portable approvals for archive readiness using existing boundary, archive-transition, digest and readiness checks; reject foreign-revision records, missing approvals and stale digests.
 
 ## 4. Root integration queue and combined verification — owns `packages/plugin-workflows/src/host/execution/integration.ts`, `packages/plugin-workflows/test/execution/integration.test.ts`
 
@@ -28,6 +42,12 @@
 - [x] 4.2 Bind successful batch verification to the tested base, participating heads, resulting revision and covered inputs. Verify changed implementation, incompatible generated output and failed verification require renewed coverage, while verified administrative transitions preserve applicable results.
 - [x] 4.3 Independently reconcile reported completion with canonical Workflows evidence, committed approvals, dependency satisfaction, archive state and batch coverage. Call `workflowsMergeGate.authorize({workspace, change, branch, base})` immediately before each managed merge. Verify stale heads, missing evidence and completion messages alone execute no merge.
 - [x] 4.4 Serialize target updates and return conflicts or combined verification failures to their accountable leads. Verify clean base advancement retains eligible PASS evidence, resolved conflicts and implementation edits require fresh covering review, and unaffected candidates remain eligible.
+- [ ] 4.5 Atomically reserve batch verification under the registry lock (frozen to verifying) before starting the gate; return in-progress for concurrent requests and persist the single result and request count.
+- [ ] 4.6 Confirm post-verification administrative archive transitions from Git history with the existing archive-transition verifier and allowed administrative path classes, supporting the prepared-verify-archive-merge sequence without a second gate.
+- [ ] 4.7 Recompute current verification inputs from actual base and candidate trees, reject base descendants or heads that changed covered inputs or dependencies, and keep covered inputs unchanged only through verified transitions.
+- [ ] 4.8 Evaluate change dependencies with current facts, revisions and Git ancestry immediately before merge, refusing unmet dependencies before any merge-authorization call.
+- [ ] 4.9 Verify symbolic HEAD resolves to the authorized base branch in the target worktree, verify the resulting merge commit, refuse pre-existing unfinished merges, and abort only the attempt's own merge.
+- [ ] 4.10 Persist combined-verification failures and merge conflicts as obligations on the responsible lead assignments with reason and exact revisions, returning them to the lead while independent candidates remain eligible; cover the branch-moved-during-authorize regression.
 
 ## 5. Host integration, bounded status and acceptance (serial, owns `packages/plugin-workflows/src/host/index.ts`, `packages/plugin-workflows/src/host/execution/projection.ts`, `packages/plugin-workflows/test/execution/change-lead-acceptance.test.ts`, `docs/workflows.md`, `docs/contributing.md`, `packages/setup/`, `resource:integration-build`)
 
@@ -41,6 +61,12 @@
     plugin packages, no problems); `pnpm validate:composition` passed; `pnpm validate:installer`
     passed; `openspec validate add-change-lead-orchestration --strict` valid; `git diff --exit-code`
     clean with no generated drift.
+- [ ] 5.5 Wire runtime capability evaluation, Change Lead assignment creation, activation, delivery updates and completion through the authorized Host path, with an isolated public-entry test for fifteen changes and manual fallback.
+- [ ] 5.6 Authenticate the caller session and assignment ownership on every root integration queue operation in Host tools and manager, refusing foreign root and subordinate sessions.
+- [ ] 5.7 Attach the bounded change portfolio to status and checkpoint with verifiable offset paging and computed unmet dependency and next action per entry, and verify all fifteen changes and blockers through the Host path.
+- [ ] 5.8 Isolate portfolio and checkpoint projection to the requesting worktree's authorized executions, and include authorized changes without assignments as unresolved completion obligations; add neighboring-worktree and partial-portfolio regressions.
+- [ ] 5.9 Collect live review facts across every participating canonical Change Lead worktree and the target workspace before combined verification starts; add an active-review regression in a separate canonical worktree.
+- [ ] 5.10 Strengthen the isolated acceptance harness to measure actual duplicate writes, wire nested completion to the responsible lead, exercise dependency and conflict obligations from empty state and after restart, and keep the full P0/P1 and parallel-review regressions green.
 
 ## Workflow follow-up
 

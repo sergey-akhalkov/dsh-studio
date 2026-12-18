@@ -74,6 +74,13 @@ The system SHALL allocate runtime and repository writing capacity across partici
 - **THEN** the scheduler reconsiders eligible waiting work without requiring completion of the current wave
 - **AND** it preserves existing fairness and ownership constraints
 
+#### Scenario: Managed resume cannot observe capacity
+
+- **WHEN** a runtime adapter is configured and managed resumption or lead replacement is requested while runtime capacity or its observation is unavailable
+- **THEN** the system refuses the managed resumption without granting a writing permit
+- **AND** the logical assignment and its outstanding obligations are preserved
+- **AND** a manual execution path without a configured adapter remains available
+
 ### Requirement: Dependency-aware change scheduling
 
 The system SHALL distinguish contract, implementation and completion prerequisites between changes. It SHALL allow work with available inputs to proceed and defer only operations that require unmet prerequisites. A dependency on another change's implementation SHALL identify the revision supplying that implementation.
@@ -105,6 +112,50 @@ The system SHALL distinguish contract, implementation and completion prerequisit
 - **THEN** the system reports the affected changes and unresolved prerequisite
 - **AND** unrelated eligible changes continue
 
+#### Scenario: Candidate lane checkout is unobserved or has another base
+
+- **WHEN** a candidate lane or worktree has no observed checkout revision
+- **THEN** the scheduler does not substitute the pinned or required revision for that observation
+- **AND** only work requiring the unverified checkout is blocked
+- **AND** when candidate lanes have different observed bases, each lane is evaluated against its own checkout in any iteration order
+
+#### Scenario: Contract and implementation revisions differ
+
+- **WHEN** a parent change has separate confirmed contract and implementation revisions with a Git ancestry relationship
+- **THEN** contract consumers are checked against the contract revision and implementation consumers against the implementation revision
+- **AND** a descendant revision satisfies a pinned input only through verified Git ancestry
+- **AND** changing one revision kind neither invalidates nor creates obligations for the other kind
+
+#### Scenario: Final target is archive or integrate
+
+- **WHEN** a change still requires a parent change's archive and accepted main specification and its execution targets archive or integrate
+- **THEN** independent implementation and review work is admitted against contract and implementation inputs
+- **AND** only the dependent completion operation is deferred until the prerequisite is satisfied
+
+#### Scenario: Automatic reconciliation before stored evidence
+
+- **WHEN** periodic, event-driven or explicit reconciliation runs after a parent revision moved
+- **THEN** reconciliation of dependent inputs runs before stored verification or evidence is used
+- **AND** both the periodic and event paths record the required reconciliation and re-verification obligations
+
+#### Scenario: Reconciled input updates the applied dependency revision
+
+- **WHEN** a consumer completes the reconciliation and re-verification obligations for a changed parent input with covering verification evidence
+- **THEN** the applied dependency revision is updated atomically with the obligations and evidence in the same registry mutation
+- **AND** subsequent scheduling uses the updated applied revision
+
+#### Scenario: Completed operations cannot revive stale verification
+
+- **WHEN** a consumer reports completed reconciliation operations but its stored batch, verification revision or milestone does not cover the changed input
+- **THEN** the system rejects the stale verification and requires renewed coverage
+- **AND** completed operation identifiers alone never restore the earlier confirmation
+
+#### Scenario: Consumer with mixed inputs
+
+- **WHEN** a consumer depends on two inputs and only one changed
+- **THEN** the consumer is classified once as affected
+- **AND** it is not also reported as unaffected or already reconciled
+
 ### Requirement: Change Lead delivery lifecycle
 
 The Change Lead SHALL own assembly, task completion, review handoffs, applicable verification, integration review, specification synchronization and archive for its assigned change. It SHALL use the existing Workflows and OpenSpec gates in the canonical change workspace before reporting the change ready for merge.
@@ -130,11 +181,54 @@ The Change Lead SHALL own assembly, task completion, review handoffs, applicable
 - **AND** existing review severity and repair rules govern further work
 - **AND** independent changes remain eligible to progress
 
+#### Scenario: Blocking whole-spec specification finding
+
+- **WHEN** a whole-spec spec-review returns a P0 finding
+- **THEN** the finding is routed to the responsible Change Lead as a repair obligation
+- **AND** the rule, phase, freshness and accountable assignment are validated
+- **AND** a PASS with only P1 findings creates no blocking obligation
+
+#### Scenario: Executor completes work for an assigned change
+
+- **WHEN** an executor finishes with a verified handoff for a change that has an active Change Lead
+- **THEN** the handoff is delivered to that responsible lead session rather than the root session
+- **AND** root-session delivery is used only when no assignment exists
+
+#### Scenario: Replacement lead finishes accepted handoff
+
+- **WHEN** the accountable lead is replaced by a confirmed new generation after accepting a verified handoff
+- **THEN** ownership of the handoff, its tick and its reservation transfers to the new generation
+- **AND** the new lead can tick tasks and release the handoff while stale generations are refused
+
+#### Scenario: Task review of a verified handoff
+
+- **WHEN** a task-review is requested in a verified handoff worktree confirmed for the current assignment
+- **THEN** the task-review is admitted in that worktree
+- **AND** whole-spec and integration reviews remain confined to the canonical change workspace
+
 #### Scenario: Concurrent integration reviews
 
 - **WHEN** two independent changes satisfy their respective integration readiness checks
 - **THEN** their Change Leads may obtain integration reviews concurrently in their own canonical workspaces
 - **AND** neither review requires the other change to complete first
+
+#### Scenario: Exit readiness uses saved handoffs and exact revisions
+
+- **WHEN** the change branch head has moved beyond the verified delivered and ticked revisions
+- **THEN** exit and integration readiness evaluate the saved lane handoffs and the exact ticked and verified revisions, never the unverified current head
+- **AND** a dispatched lane without a delivered head, a released handoff, a missing lead tick or a revision not included in the assembled candidate blocks readiness
+
+#### Scenario: Assembly with foreign unfinished merge
+
+- **WHEN** the canonical change worktree contains a pre-existing unfinished merge or dirty index
+- **THEN** assembly refuses or preserves that state without aborting the foreign merge
+- **AND** only a merge started by the current assembly attempt may be aborted
+
+#### Scenario: Archive readiness evidence
+
+- **WHEN** archive readiness is evaluated with a local record from another revision, an outdated digest or a missing required portable approval
+- **THEN** the existing archive boundary and archive-transition checks reject the evidence
+- **AND** a current integration PASS and all required approvals are required before reporting merge readiness
 
 ### Requirement: Durable Change Lead recovery
 
@@ -195,6 +289,25 @@ The system SHALL distinguish prepared revisions awaiting shared verification fro
 - **THEN** the system requires a replacement verified integration candidate
 - **AND** a previous successful result cannot authorize the uncovered inputs
 
+#### Scenario: Batch verification already in flight
+
+- **WHEN** a second verification request arrives for a frozen batch whose verification is already reserved or running
+- **THEN** the batch is transitioned from frozen to verifying atomically before the gate starts
+- **AND** the second request returns an in-progress result without launching another gate
+- **AND** the request count reflects one actual gate run
+
+#### Scenario: Administrative archive after successful batch
+
+- **WHEN** a prepared revision passes batch verification and its branch head later advances through a verified administrative archive transition
+- **THEN** coverage is confirmed from the Git history and existing archive-transition verifier
+- **AND** the successful batch can authorize the archived candidate without a second gate
+
+#### Scenario: Covered input changes in a base descendant
+
+- **WHEN** the target base advances to a descendant of the tested base and that transition changes a covered verification input, checkpoint, lockfile or generated output
+- **THEN** current verification inputs are recomputed from the actual trees
+- **AND** the batch coverage is rejected and a replacement batch is required
+
 ### Requirement: Verified root integration
 
 The root SHALL independently verify authoritative change readiness and batch coverage. Immediately before each managed merge it MUST obtain existing Workflows merge authorization for the exact change workspace, branch and base heads. A lead message alone SHALL never authorize a target update.
@@ -231,6 +344,41 @@ The root SHALL independently verify authoritative change readiness and batch cov
 - **THEN** the root refuses the managed merge
 - **AND** it does not substitute a copied local record or a textual completion claim
 
+#### Scenario: Queue operation by another session
+
+- **WHEN** a session other than the authenticated owning root session or its accountable assignment attempts a root integration queue operation
+- **THEN** the operation is refused without authorizing or merging
+- **AND** another portfolio's batches and assignments remain unchanged
+
+#### Scenario: Dependencies re-evaluated before merge
+
+- **WHEN** the root is about to merge a candidate whose dependency is unmet under current facts and revisions
+- **THEN** dependencies are evaluated with the existing dependency evaluator immediately before merge
+- **AND** the merge is refused with zero merge-authorization calls
+
+#### Scenario: Target checkout is on another branch
+
+- **WHEN** the target worktree's symbolic HEAD does not resolve to the base branch being updated even though the base and current head share a SHA
+- **THEN** the integration refuses the merge without updating the wrong branch
+- **AND** the resulting merge commit is verified for the authorized base and candidate parents
+
+#### Scenario: Foreign merge state in target worktree
+
+- **WHEN** the target worktree already has an unfinished merge before integration starts
+- **THEN** the integration does not abort or modify the pre-existing merge state
+
+#### Scenario: Failures returned to responsible lead
+
+- **WHEN** combined verification fails or integration authorization or merge conflicts
+- **THEN** the failure or conflict is persisted as an outstanding obligation on the responsible Change Lead assignment with the reason and exact revisions
+- **AND** the failure is returned to that lead while independent candidates remain eligible
+
+#### Scenario: Active review in another canonical lead worktree
+
+- **WHEN** combined verification is requested while an active review runs in a participating Change Lead's canonical worktree
+- **THEN** the live review facts from every participating canonical worktree and the target workspace are collected before the gate starts
+- **AND** the gate is refused while that review could be interrupted
+
 ### Requirement: Bounded portfolio progress and completion
 
 The system SHALL expose bounded progress for the authorized changes through existing execution status and checkpoint surfaces. Root completion SHALL require verified delivery of every required change and satisfaction of all remaining root obligations.
@@ -253,3 +401,27 @@ The system SHALL expose bounded progress for the authorized changes through exis
 - **WHEN** every required change has been verified, archived and integrated into the target
 - **AND** all remaining authorized root obligations are satisfied
 - **THEN** the root may report completion with the delivered change identities and target revision
+
+#### Scenario: Authorized change has no assignment
+
+- **WHEN** the authorized execution covers changes for which no Change Lead assignment or confirmed delivery exists
+- **THEN** root completion is refused and the missing assignment is preserved as an unresolved obligation
+- **AND** a single delivered assignment never completes a partially assigned portfolio
+
+#### Scenario: Status reveals all authorized changes and blockers
+
+- **WHEN** the root requests status for a fifteen-change portfolio
+- **THEN** the response includes the bounded change portfolio with a verifiable offset to discover omitted entries
+- **AND** each entry reports its computed unmet dependency and next actionable blocker where applicable
+
+#### Scenario: Neighboring worktree isolation
+
+- **WHEN** a projection or checkpoint is computed for one worktree on a shared registry containing assignments for another worktree
+- **THEN** portfolio and checkpoint entries are limited to executions authorized for the requesting worktree
+- **AND** neighboring change names, lead identifiers and blockers are not exposed while aggregate load may remain visible
+
+#### Scenario: Host lifecycle wiring and manual fallback
+
+- **WHEN** an authorized root execution is admitted through the Host for changes
+- **THEN** the Host evaluates runtime capability and creates durable Change Lead assignments for the authorized changes
+- **AND** when nested capability is unavailable it reports the manual fallback without claiming managed delegation

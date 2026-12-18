@@ -110,19 +110,27 @@ export function evaluatePrerequisite(prerequisite, world, laneId) {
     }
     if (prerequisite.requiredRevision !== undefined &&
         fact.revision !== prerequisite.requiredRevision) {
-        return {
-            code: 'PREREQUISITE_REVISION_MISMATCH',
-            prerequisite,
-            message: `${prerequisite.kind}:${prerequisite.targetId} is at ${fact.revision}, required ${prerequisite.requiredRevision}`,
-            releaseCondition: releaseConditionFor(prerequisite),
-        };
+        // Contract and implementation inputs may advance past the pinned revision;
+        // the pinned revision stays available only through verified Git ancestry.
+        const ancestryKinds = prerequisite.kind === 'contract_committed' || prerequisite.kind === 'implementation_ready';
+        const contains = ancestryKinds &&
+            world.commitParents !== undefined &&
+            revisionContains(world.commitParents, fact.revision, prerequisite.requiredRevision);
+        if (!contains) {
+            return {
+                code: 'PREREQUISITE_REVISION_MISMATCH',
+                prerequisite,
+                message: `${prerequisite.kind}:${prerequisite.targetId} is at ${fact.revision}, required ${prerequisite.requiredRevision}`,
+                releaseCondition: releaseConditionFor(prerequisite),
+            };
+        }
     }
     if (prerequisite.kind === 'review_passed') {
         if (prerequisite.requiredRevision !== undefined)
             return null;
         return checkoutContains(world, laneId, fact.revision, prerequisite);
     }
-    return checkoutContains(world, laneId, fact.revision, prerequisite);
+    return checkoutContains(world, laneId, prerequisite.requiredRevision ?? fact.revision, prerequisite);
 }
 /**
  * Strongly connected lane groups, including self-loops. Only lanes that wait
@@ -591,10 +599,102 @@ export function reconcileDependentInputs(input) {
             requiresFreshVerification: true,
         });
     }
+    const affectedConsumers = new Set(affected.map((entry) => entry.consumer));
     return {
         affected: affected.sort((left, right) => left.consumer.localeCompare(right.consumer) ||
             left.predecessor.localeCompare(right.predecessor)),
-        unaffected: [...new Set(unaffected)].sort(),
-        alreadyReconciled: [...new Set(alreadyReconciled)].sort(),
+        unaffected: [...new Set(unaffected)]
+            .filter((consumer) => !affectedConsumers.has(consumer))
+            .sort(),
+        alreadyReconciled: [...new Set(alreadyReconciled)]
+            .filter((consumer) => !affectedConsumers.has(consumer))
+            .sort(),
     };
+}
+/**
+ * Completion blockers for every change with explicit dependencies, computed
+ * from the persisted delivery facts and observed checkouts.
+ */
+export function changeDependencyBlockers(state) {
+    const dependencies = Object.values(state.changeDependencies ?? {});
+    if (dependencies.length === 0)
+        return {};
+    const facts = [];
+    for (const lead of Object.values(state.changeLeads ?? {})) {
+        const delivery = lead.delivery;
+        const contractRevision = delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision;
+        if (contractRevision !== undefined) {
+            facts.push({ kind: 'contract_committed', targetId: lead.change, revision: contractRevision });
+        }
+        const implementationRevision = delivery.implementationRevision ?? delivery.mergedRevision;
+        if (implementationRevision !== undefined) {
+            facts.push({
+                kind: 'implementation_ready',
+                targetId: lead.change,
+                revision: implementationRevision,
+            });
+        }
+        if (delivery.archivedRevision !== undefined) {
+            facts.push({
+                kind: 'change_archived',
+                targetId: lead.change,
+                revision: delivery.archivedRevision,
+            });
+            if (delivery.milestone === 'ready_for_merge' ||
+                delivery.milestone === 'merged' ||
+                lead.state === 'delivered') {
+                facts.push({
+                    kind: 'main_spec_accepted',
+                    targetId: lead.change,
+                    revision: delivery.archivedRevision,
+                });
+            }
+        }
+        if (delivery.mergedRevision !== undefined) {
+            facts.push({ kind: 'integrated', targetId: lead.change, revision: delivery.mergedRevision });
+        }
+        if (delivery.verificationRevision !== undefined) {
+            facts.push({
+                kind: 'review_passed',
+                targetId: lead.change,
+                revision: delivery.verificationRevision,
+            });
+        }
+    }
+    const checkouts = {};
+    for (const execution of Object.values(state.executions)) {
+        for (const lane of execution.lanes) {
+            const unit = execution.units.find((entry) => entry.id === lane.unitId);
+            const change = unit?.change;
+            if (change !== undefined &&
+                lane.baseRevision !== undefined &&
+                lane.baseRevision !== '' &&
+                checkouts[change] === undefined) {
+                checkouts[change] = lane.baseRevision;
+            }
+        }
+    }
+    for (const lead of Object.values(state.changeLeads ?? {})) {
+        if (checkouts[lead.change] === undefined &&
+            lead.delivery.baseRevision !== undefined &&
+            lead.delivery.baseRevision !== '') {
+            checkouts[lead.change] = lead.delivery.baseRevision;
+        }
+    }
+    const names = [...new Set(dependencies.flatMap((entry) => [entry.change, entry.predecessor]))];
+    const report = evaluateChangeDependencies({
+        changes: names.map((change) => ({
+            change,
+            dependencies: dependencies.filter((entry) => entry.change === change),
+        })),
+        world: { facts, checkouts },
+    });
+    const blockers = {};
+    for (const entry of report.changes) {
+        if (entry.completionReady)
+            continue;
+        blockers[entry.change] =
+            entry.blockers[0]?.message ?? 'completion dependency prerequisite unsatisfied';
+    }
+    return blockers;
 }
