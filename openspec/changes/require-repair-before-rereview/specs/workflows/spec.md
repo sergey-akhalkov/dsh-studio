@@ -4,7 +4,7 @@
 
 ### Requirement: Turn-close gate
 
-When a root turn stops and an active run has an open `blockTurnClose` step that is owned and not deferred, the engine SHALL steer and refuse the close up to `maxBlocks`. After the cap it SHALL allow the close once and record a visible `VIOLATION` that is not a pass. A run that has reached its owned `review` step MUST NOT be released by that budget: while a due review unit that is not awaiting repair has no live review the engine SHALL record no pass and no `VIOLATION` and MUST keep the run open; a unit whose current settlement is `FINDINGS` is awaiting repair and permits the repair handoff close under `Repair handoff for settled findings`, without approval and without review-start steering. Every close refusal that has no terminal outcome of its own SHALL be steered under one per-turn delivery bound of `maxBlocks` — a review refusal, a published `ERROR`, a failed dispatch, the parity-report refusal, and an engine-owned progress or lane refusal: while the bound is not reached the engine SHALL submit the refusal and hold the turn open; once it is reached the engine SHALL submit no further such refusal in that turn, MUST NOT hold the turn for the refusing obligation, and MUST continue evaluating every unrelated obligation (verification, checkpoint, completion) under its own rules. The checkpoint and run-step obligations keep their own per-turn budget and their own visible `VIOLATION` close, so every close obligation is bounded and no state is held forever. Ending the turn after the bound MUST NOT release, settle, cancel, or close the review run; the next turn SHALL evaluate it again and submit its own bounded refusal. While every due unit has a live review the close SHALL be allowed as a waiting close with no `VIOLATION` and no message. A review run whose recorded change has been archived MUST NOT hold the close: its failed or blocked review is not a due unit. An unresolved run MUST be settled cancelled once instead of being advanced into a review, so it releases its slot without recording a failed attempt; a terminal run MUST stay unchanged. It MUST fail open on an internal error and MUST NOT evaluate a subagent turn.
+When a root turn stops and an active run has an open `blockTurnClose` step that is owned and not deferred, the engine SHALL steer and refuse the close up to `maxBlocks`. After the cap it SHALL allow the close once and record a visible `VIOLATION` that is not a pass. A run that has reached its owned `review` step MUST NOT be released by that budget: while a due review unit that is not awaiting repair has no live review the engine SHALL record no pass and no `VIOLATION` and MUST keep the run open; a unit whose current settlement is `FINDINGS` is awaiting repair and permits the repair handoff close under `Repair handoff for settled findings`, without approval and without review-start steering. Every close refusal that has no terminal outcome of its own SHALL be steered under one per-turn delivery bound of `maxBlocks` — a review refusal, a terminal published `ERROR`, a failed dispatch, the parity-report refusal, and an engine-owned progress or lane refusal: while the bound is not reached the engine SHALL submit the refusal and hold the turn open; once it is reached the engine SHALL submit no further such refusal in that turn, MUST NOT hold the turn for the refusing obligation, and MUST continue evaluating every unrelated obligation (verification, checkpoint, completion) under its own rules. The checkpoint and run-step obligations keep their own per-turn budget and their own visible `VIOLATION` close, so every close obligation is bounded and no state is held forever. Ending the turn after the bound MUST NOT release, settle, cancel, or close the review run; the next turn SHALL evaluate it again and submit its own bounded refusal. While every due unit has a live review the close SHALL be allowed as a waiting close with no `VIOLATION` and no message. A review run whose recorded change has been archived MUST NOT hold the close: its failed or blocked review is not a due unit. An unresolved run MUST be settled cancelled once instead of being advanced into a review, so it releases its slot without recording a failed attempt; a terminal run MUST stay unchanged. It MUST fail open on an internal error and MUST NOT evaluate a subagent turn.
 
 A user stop SHALL win over the gate: when the turn's abort signal is set, the gate MUST NOT start a
 review, persist an outcome, or submit a message, and a message it already submitted SHALL be removed
@@ -32,7 +32,7 @@ from the agent inbox when that signal aborts, so no queued gate message resumes 
 
 #### Scenario: Review refusals are bounded per turn
 
-- **WHEN** the model attempts the close more than `maxBlocks` times in one turn while a due review unit has no live review, a review start keeps failing, a published `ERROR` remains due, or the review status is unavailable and the owned-review fallback refuses
+- **WHEN** the model attempts the close more than `maxBlocks` times in one turn while a due review unit has no live review, a review start keeps failing, a terminal published `ERROR` remains due, or the review status is unavailable and the owned-review fallback refuses
 - **THEN** every attempt leaves the run open, exactly `maxBlocks` review-refusal messages are submitted for that turn across every review-refusal steer site, no later attempt submits a review-refusal message, no `VIOLATION` is recorded for a review obligation, and the turn may end after the bound
 
 #### Scenario: A failed review start stays retryable
@@ -133,11 +133,12 @@ from the agent inbox when that signal aborts, so no queued gate message resumes 
 ### Requirement: Owned task-review gate
 
 When `task-review` is `own`, the workflow SHALL start the review through the review executor only when
-no matching `PASS` or non-`PASS` settlement binds the run's unit at its current reviewed inputs; a
-matching `PASS` SHALL settle the review step from that record without starting a review. The unit
+no matching `PASS`, current `FINDINGS`, or terminal `ERROR` settlement binds the run's unit at its
+current reviewed inputs; a matching `PASS` SHALL settle the review step from that record without
+starting a review. The unit
 SHALL be the lane unit of `Lane review unit` or a per-task unit. It SHALL accept a matching `PASS` as
 intermediate turn-close evidence and SHALL refuse the close while the unit's latest record is missing
-or a published `ERROR`; a current `FINDINGS` record SHALL place the unit in `needs_repair` and allow
+or a terminal `ERROR`; a current `FINDINGS` record SHALL place the unit in `needs_repair` and allow
 the repair handoff close without approval. A matching `FINDINGS` or terminal `ERROR` MUST suppress an
 ordinary review start and MUST NOT be bypassed by an explicit `workflows start` unless the relevant
 inputs changed or the owner authorizes one exceptional unchanged round. A `FINDINGS` or `ERROR`
@@ -163,7 +164,7 @@ refusal SHALL name the spec-review start, and an oversized section's per-task re
 that task's settlement.
 #### Scenario: Review is started
 
-- **WHEN** a unit has no current `PASS`, no matching `FINDINGS` or `ERROR` settlement, the workflow is `own`, no live run covers it, and its latest terminal record does not match its current reviewed inputs
+- **WHEN** a unit has no current `PASS`, no matching `FINDINGS` or terminal `ERROR` settlement, the workflow is `own`, no live run covers it, and its latest terminal record does not match its current reviewed inputs
 - **THEN** the workflow starts the review through the review executor and records the run
 
 #### Scenario: Matching record settles the start step
@@ -239,7 +240,7 @@ that task's settlement.
 #### Scenario: Exhausted dispatch is terminal
 
 - **WHEN** the transport retries for one attempt are exhausted and `reviewAutostart` is true
-- **THEN** an `ERROR` is recorded and the run may fail, but the unit stays due and the next close starts a new round at the same digest because no verdict was delivered; the obligation never becomes terminal. A matching published `ERROR` stays visible with its diagnostic and suppresses an ordinary unchanged fresh round; a changed input or an owner-authorized unchanged round follows the retry rules
+- **THEN** a nonterminal `ERROR` is recorded and the run may fail, but the unit stays due and the next close starts a new round at the same digest under the existing retry policy because no verdict was delivered; the obligation never becomes terminal. Only a terminal published `ERROR` such as `invalid-output` suppresses an ordinary unchanged fresh round; a changed input or an owner-authorized unchanged round starts a new round
 
 #### Scenario: Failed step resumes
 
@@ -254,7 +255,7 @@ that task's settlement.
 #### Scenario: ERROR closes an intermediate turn but does not approve
 
 - **WHEN** the review returns a retryable `ERROR` (its failure class is transient and no settled terminal record matches the unit's current reviewed inputs) and `reviewAutostart` is true
-- **THEN** the unit stays unapproved and no ordinary unchanged fresh round starts while the published `ERROR` matches; an unfinished transport attempt keeps its existing bounded retry policy, and the close retains the `ERROR` diagnostic rather than becoming a waiting close
+- **THEN** the unit stays unapproved, its nonterminal `ERROR` record remains retryable under the existing policy, and the next close may start a new round at the same digest; it is not suppressed as a terminal verdict
 
 #### Scenario: PASS approves
 
@@ -511,7 +512,7 @@ While every due review unit has a live review run, the turn close SHALL be allow
 #### Scenario: ERROR is not a pass
 
 - **WHEN** a review settles `ERROR` at the unit's current digest
-- **THEN** the unit is `review_error` and unapproved, the close retains its diagnostic and bounded handling, and no ordinary unchanged round starts until the reviewed digest changes or the owner authorizes an exception
+- **THEN** a terminal `ERROR` places the unit in `review_error` and unapproved with bounded diagnostic handling, while a nonterminal transport/start/discarded-input `ERROR` keeps its existing retry eligibility and is not suppressed by the unchanged-input guard
 
 ### Requirement: Required integration review
 
@@ -578,9 +579,10 @@ MUST NOT refuse a start, and the start SHALL create a fresh run.
 ### Requirement: Review round settlement
 
 A review verdict SHALL settle its unit at the digest it reviewed: the publishing run records the
-verdict on its review step, and the engine MUST NOT start another reviewer for that unit while the
-unit's reviewed digest and covered checked-task set still match the verdict's. A matching digest
-`PASS` MUST NOT be re-reviewed. A settled verdict is not liveness.
+verdict on its review step, and no ordinary start may activate another reviewer for that unit while
+the unit's reviewed digest and covered checked-task set still match the verdict's. A matching digest
+`PASS` MUST NOT be re-reviewed. One exceptional unchanged round requires direct owner authorization.
+A settled verdict is not liveness.
 
 #### Scenario: A lane verdict is historical
 
@@ -590,7 +592,7 @@ unit's reviewed digest and covered checked-task set still match the verdict's. A
 #### Scenario: Verdict settles its unit
 
 - **WHEN** a review returns `FINDINGS` for the unit's current digest
-- **THEN** the run records the verdict with its record path and digest, and no reviewer starts for that unit while the digest and the covered task set are unchanged
+- **THEN** the run records the verdict with its record path and digest, and no ordinary start activates a reviewer for that unit while the digest and the covered task set are unchanged; a direct owner-authorized exception may start one round
 
 #### Scenario: Matching PASS is not re-reviewed
 
@@ -605,12 +607,12 @@ unit's reviewed digest and covered checked-task set still match the verdict's. A
 #### Scenario: A settled verdict covers every session
 
 - **WHEN** the settled verdict was published by another session's run
-- **THEN** it settles the unit in the same way and no session starts a second reviewer for it
+- **THEN** it settles the unit in the same way and no session starts a second ordinary reviewer for it; only the host-mediated owner exception may authorize an unchanged round
 
 #### Scenario: A fallback record settles its run
 
 - **WHEN** snapshot creation failed and the run published a `FINDINGS` or `PASS` record at its fallback digest
-- **THEN** the next close settles the step from that record and starts no reviewer while the recorded digest and coverage are unchanged
+- **THEN** the next close settles the step from that record and starts no ordinary reviewer while the recorded digest and coverage are unchanged
 
 #### Scenario: A later write keeps a task PASS historical
 
@@ -619,8 +621,8 @@ unit's reviewed digest and covered checked-task set still match the verdict's. A
 
 ### Requirement: Review round restart eligibility
 
-A fresh ordinary review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs
-from the settled verdict's digest, or the unit's covered checked-task set or task text changed. An
+A fresh ordinary review round SHALL be eligible when the unit's applicable reviewed digest differs
+from the settled verdict's digest, including a section source change with unchanged task texts, or when the unit's covered checked-task set, task text, or required integration conflict revision changed. An
 ordinary explicit `workflows start` is a selection, not authorization, and MUST NOT start a reviewer
 while a matching `FINDINGS` or terminal `ERROR` binds the unit's current inputs; one exceptional
 unchanged round requires direct owner authorization. A historical task or section `PASS` MUST NOT become
@@ -641,6 +643,16 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 - **WHEN** a checked task is added to a section unit after its settled verdict without changing the change-artifact digest and `reviewAutostart` is true
 - **THEN** the unit is reviewed again because its covered task set changed
+
+#### Scenario: Section repair opens eligibility
+
+- **WHEN** a section settled on `FINDINGS` is repaired in its reviewed source files while the covered checked tasks and their texts stay unchanged
+- **THEN** its applicable reviewed digest changes, the unit becomes due, and an ordinary round may start under the normal admission rules
+
+#### Scenario: Changed conflict revision opens eligibility
+
+- **WHEN** an integration unit's applicable digest is unchanged but its required conflict resolution revision changes
+- **THEN** the unit becomes due and may start a new ordinary round
 
 #### Scenario: Explicit start begins a fresh round
 
@@ -730,7 +742,7 @@ executor MUST NOT justify a waiting close.
 
 #### Scenario: The delivery bound grants no approval
 
-- **WHEN** the per-turn refusal delivery bound is exhausted while a published `ERROR` or uncovered review obligation remains
+- **WHEN** the per-turn refusal delivery bound is exhausted while a terminal published `ERROR` or uncovered review obligation remains
 - **THEN** the turn may end while the unit remains unapproved and completion remains unapproved
 
 ### Requirement: Unconsumed explicit review retry
@@ -861,11 +873,122 @@ eligibility. Only a current `PASS` ends the obligation.
 - **THEN** the review obligation remains open and unapproved and the existing review, completion, merge, and archive rules continue to apply
 - **AND** engine review eligibility remains uncapped, digest and coverage requirements remain enforced, and `maxBlocks` continues to bound steering
 
+### Requirement: Review verdict contract
+
+A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction
+and change, task, and digest context, and accept one fenced JSON verdict echoing that digest.
+The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 and `PASS` otherwise,
+listing remaining P1 observations in either case. The engine SHALL validate focused confirmations,
+reject a `PASS` containing a P0, and never convert `FINDINGS` or `ERROR` into approval. An ordinary
+request SHALL reuse a matching verdict; only a direct owner-authorized unchanged round may start one
+more review.
+
+#### Scenario: Passing review
+
+- **WHEN** the reviewer returns zero P0/P1 findings with the matching digest in the reviewing session
+- **THEN** the engine writes a `PASS` record carrying the reviewing session and settles the step from it
+
+#### Scenario: Findings
+
+- **WHEN** the reviewer reproduces at least one in-envelope P0
+- **THEN** the engine writes a `FINDINGS` record and reports every blocking finding with evidence and fix
+- **AND** the record retains any additional P1 observations and the unit remains unapproved
+
+#### Scenario: Malformed verdict
+
+- **WHEN** the reviewer returns no single matching verdict, an invalid severity, or prose only
+- **THEN** an `ERROR` record is written, no `PASS` exists, and the run names the failure and the next action
+
+#### Scenario: Matching verdict is reused
+
+- **WHEN** the unit's record already holds a `PASS`, `FINDINGS`, or terminal `ERROR` at the current digest
+- **THEN** an ordinary request reuses that verdict with zero activations; a matching `PASS` is never re-reviewed, while a directly owner-authorized unchanged round may start one new reviewer without granting approval
+
+#### Scenario: Scheduled observations remain visible
+
+- **WHEN** a full spec, task, section, or integration review identifies only P1 observations
+- **THEN** the reviewer returns `PASS` and lists those observations with their evidence and fixes
+- **AND** the engine retains them in the local record and settles the review step without another round
+- **AND** any committed portable task approval retains its existing empty findings array
+
+#### Scenario: A claimed PASS contains a P0
+
+- **WHEN** a reviewer returns `PASS` with a P0 finding
+- **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
+
+#### Scenario: The verdict record preserves its review context
+
+- **WHEN** the engine publishes a valid review verdict
+- **THEN** it atomically writes the definition, scope, task ID when task-scoped, digest, verdict, findings, reviewer identity, time, and reviewing session
+
+#### Scenario: A stale whole-scope record cannot approve current inputs
+
+- **WHEN** a whole-scope record binds a digest different from the current reviewed inputs
+- **THEN** the engine ignores that record for current approval and applies the existing review restart rules
+
+#### Scenario: A failure without a verdict remains retryable
+
+- **WHEN** a start, transport, or discarded-input failure produces no verdict
+- **THEN** the engine retains the existing retry behavior
+- **AND** only an `ERROR` whose attempt produced unusable output is terminal
+
+### Requirement: Section run identity
+
+The section run identity SHALL include the definition, change, section key, the sorted checked task ids
+and texts, the frozen change-artifact digest, and the snapshot content tree; unchanged content MUST
+reuse a `FINDINGS` record for an ordinary request. Checking or unchecking a task, changing a covered
+task's text, or changing the reviewed snapshot content MUST change the digest and require a new section
+or task review.
+
+#### Scenario: Unchanged section reuses FINDINGS
+
+- **WHEN** the same section is delegated again with unchanged content and a FINDINGS record exists
+- **THEN** an ordinary request reuses that record without another paid run; only direct owner authorization may start one exceptional unchanged round without approval
+
+#### Scenario: Newly checked task needs a new review
+
+- **WHEN** a task is checked after the section PASS
+- **THEN** the section digest changes and the task is covered only by a new section or task review
+
+#### Scenario: Changed task text needs a new review
+
+- **WHEN** a covered task's normalized text changes after the section PASS
+- **THEN** the digest changes and the task is covered only by a new review
+
+### Requirement: Owned completion coverage
+
+When the session's tick completes the change's task list, the owned task-review gate SHALL require a portable PASS for every checked task in the change, including tasks this session did not attribute. A missing record or terminal `ERROR` MUST keep completion and the archive blocked and the close unapproved, except that when every checked task still missing a portable `PASS` is either live or in `needs_repair`, the close SHALL be allowed with no message, no fresh-start steer, and no `VIOLATION`: a silent waiting close when all are live, a repair handoff when any is `needs_repair`; completion and the archive remain blocked. Uncovered tasks and terminal `ERROR` refusals SHALL obey the per-turn review delivery bound, after which the turn MAY end with completion still blocked. A nonterminal transport or start `ERROR` keeps its existing retry policy; only an intermediate turn that does not complete the list MAY close on such an `ERROR`.
+
+#### Scenario: Final tick with an unapproved foreign task is refused
+
+- **WHEN** the session's tick completes the task list, an earlier checked task from another session has no portable `PASS`, its review is not live, and it does not have a current `FINDINGS` settlement
+- **THEN** the close stays unapproved and the steer names that task and its review call
+
+#### Scenario: Final tick with a foreign task awaiting repair permits handoff
+
+- **WHEN** the session's tick completes the task list, an earlier checked foreign task has a current `FINDINGS` settlement in `needs_repair` with no live review, and no other obligation is open
+- **THEN** the close is allowed as a repair handoff with no message and no `VIOLATION`, while completion, the archive, and every approval remain blocked
+
+#### Scenario: Final tick with an ERROR foreign task is refused
+
+- **WHEN** the session's tick completes the task list and an earlier checked foreign task has only a terminal `ERROR` record with no live review
+- **THEN** the close stays unapproved because `ERROR` is not a portable `PASS`
+
+#### Scenario: Final tick waits on a live review
+
+- **WHEN** the session's tick completes the task list and every checked task still missing a portable `PASS` has a live review
+- **THEN** the turn close is allowed as the silent waiting close with no steer and no `VIOLATION`, completion and the archive stay blocked, and the next round's `PASS` releases completion
+
+#### Scenario: Completed list with PASS coverage closes
+
+- **WHEN** the session's tick completes the task list and every checked task has a portable `PASS`
+- **THEN** the turn close is allowed and the archive is ready
+
 ## ADDED Requirements
 
 ### Requirement: Review disposition and unchanged-input guard
 
-A review unit SHALL have a derived disposition from its authoritative settlement, current input binding, and live coverage: approved, live, needs_repair, review_error, or due. Ordinary dispatch SHALL be eligible only for due units; a matching current FINDINGS or published ERROR MUST suppress ordinary fresh rounds across model, managed, batch, recovery, and cross-session paths without changing stored verdicts or approval rules.
+Each review unit SHALL derive one disposition from its authoritative settlement, current input binding, and live coverage: approved, live, needs_repair, review_error, or due. Only due units are eligible for ordinary dispatch. Current FINDINGS and terminal published ERROR records (`isTerminalReviewError`) MUST suppress ordinary fresh rounds everywhere; nonterminal transport, start, and discarded-input ERROR records retain existing retry eligibility.
 
 #### Scenario: Unchanged FINDINGS suppresses an explicit start
 
@@ -874,8 +997,13 @@ A review unit SHALL have a derived disposition from its authoritative settlement
 
 #### Scenario: Batch start skips every unchanged non-passing unit
 
-- **WHEN** a batch `start` selects a workspace where four sections carry current `FINDINGS` records and one carries a current published `ERROR`
+- **WHEN** a batch `start` selects a workspace where four sections carry current `FINDINGS` records and one carries a current terminal published `ERROR`
 - **THEN** every suppressed unit reports its stored disposition with zero provider activations and no portable approval
+
+#### Scenario: Batch report retains every suppressed unit
+
+- **WHEN** a batch `start` encounters four unchanged `FINDINGS` units and one unchanged terminal `ERROR` unit
+- **THEN** the bounded report names all five unit identifiers and their stored dispositions or failure classes; it does not collapse them into `no due review units`
 
 #### Scenario: Changed inputs restore eligibility
 
@@ -884,7 +1012,7 @@ A review unit SHALL have a derived disposition from its authoritative settlement
 
 #### Scenario: Cancellation does not erase settlement
 
-- **WHEN** a run that published a current `FINDINGS` or `ERROR` record is later cancelled, interrupted, or recovered
+- **WHEN** a run that published a current `FINDINGS` or terminal `ERROR` record is later cancelled, interrupted, or recovered
 - **THEN** the authoritative settlement remains in force and an ordinary start still activates no reviewer while inputs are unchanged
 
 #### Scenario: Concurrent publication blocks a duplicate
@@ -892,10 +1020,15 @@ A review unit SHALL have a derived disposition from its authoritative settlement
 - **WHEN** a settlement matching a queued or starting review is published during admission
 - **THEN** the final pre-activation check settles the queued attempt without provider activation and no duplicate reviewer starts
 
-#### Scenario: Published ERROR resists ordinary starts
+#### Scenario: Terminal published ERROR resists ordinary starts
 
-- **WHEN** an ordinary explicit start finds a current published `ERROR` at unchanged inputs
+- **WHEN** an ordinary explicit start finds a current terminal published `ERROR` (`invalid-output`) at unchanged inputs
 - **THEN** zero reviewers start and the failure class and record are returned; only changed inputs or owner authorization makes a new round eligible
+
+#### Scenario: Nonterminal transport ERROR keeps retry eligibility
+
+- **WHEN** an attempt exhausts transport retries and publishes a timeout `ERROR`, or a start or discarded-input `ERROR` record exists at the same digest, including after restart
+- **THEN** the unchanged-input guard does not suppress the existing retry policy, and an automatic or ordinary round may start at the same digest without owner confirmation
 
 #### Scenario: Unfinished transport attempt keeps retrying
 
@@ -908,7 +1041,7 @@ The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for 
 
 #### Scenario: Owner confirmation starts one exceptional round
 
-- **WHEN** the owner directly answers yes to the host confirmation for one selected unchanged `FINDINGS` or `ERROR` unit
+- **WHEN** the owner directly answers yes to the host confirmation for one selected unchanged `FINDINGS` or terminal `ERROR` unit
 - **THEN** exactly one additional review round starts for that unit, and it still grants no approval
 
 #### Scenario: Denial or unavailable confirmation starts nothing
@@ -933,7 +1066,7 @@ The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for 
 
 ### Requirement: Repair handoff for settled findings
 
-A current `FINDINGS` settlement SHALL place its unit in `needs_repair` without approval and allow the turn to close when no uncovered unit or other independent obligation remains. The repair handoff MUST preserve findings, issue no fresh-review steering, record no `VIOLATION`, and grant no portable approval, integration readiness, archive eligibility, or merge authorization. Mixed live and `needs_repair` units close; uncovered units and published `ERROR` keep their existing handling.
+A current `FINDINGS` settlement SHALL place its unit in `needs_repair` without approval and allow the turn to close when no uncovered unit or other independent obligation remains. The repair handoff MUST preserve findings, issue no fresh-review steering, record no `VIOLATION`, and grant no portable approval, integration readiness, archive eligibility, or merge authorization. Mixed live and `needs_repair` units close; uncovered units and terminal published `ERROR` keep their existing handling.
 
 #### Scenario: Only units awaiting repair remain
 

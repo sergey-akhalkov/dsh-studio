@@ -83,6 +83,12 @@ Use the existing repair guidance and verdict record facts at initial publication
 | A retryable transport failure is frozen like a published verdict | Keep unfinished-attempt retry classification separate from published `ERROR`; only published verdicts suppress ordinary starts |
 | Mixed live, repair, and uncovered units confuse close | Evaluate each disposition independently; unsafe uncovered or independent obligations still refuse |
 
+## Risk posture
+
+The trust boundary is the model tool interface versus the direct owner question service. Model-generated arguments, prior confirmations, run context, and another session's records are untrusted for authorizing an exceptional unchanged round; only a direct affirmative answer bound by the host to one explicit unit and its current settlement publication can authorize one use. Revalidate under the existing admission synchronization and again before activation. Denied, timed-out, unavailable, stale, replayed, stopped, or concurrently superseded confirmations activate nothing.
+
+Activating a reviewer for an unchanged current `FINDINGS` or terminal `ERROR` settlement without valid owner authorization is a security/gate bypass. Converting a non-`PASS` record into approval, losing or corrupting a persisted verdict, approving completion/archive/merge from `needs_repair`, or suppressing an eligible nonterminal transport retry is a P0 failure. A suppressed batch unit missing from the bounded report or a missing regression is P1 unless it causes one of those failures. The repair-round budget for additional P1-only fixes is zero; defer P1 observations beyond the approved scope.
+
 ## Migration Plan
 
 1. Implement the derived disposition and guard in the existing review scheduler, admission, recovery, and close paths; no persisted state migration is required.
