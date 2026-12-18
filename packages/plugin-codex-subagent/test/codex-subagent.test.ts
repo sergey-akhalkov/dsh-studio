@@ -127,6 +127,7 @@ interface FakeCodexWire {
     signal: AbortSignal,
   ) => Promise<{ output: { type: string; text: string }[]; stopReason: string }>
   collectTranscript: () => string
+  collectFailure: () => Record<string, unknown> | undefined
   close: () => void
 }
 
@@ -286,6 +287,7 @@ type AppServerMode =
   | 'crash'
   | 'active'
   | 'progress'
+  | 'failed'
 
 interface FakeAppServer {
   handle: FakeHandle
@@ -293,8 +295,8 @@ interface FakeAppServer {
   terminated: () => boolean
   /** Resolves once the turn is active and the adapter has committed its turn id. */
   turnActive: Promise<void>
-  /** Complete an active turn successfully, as the real app-server would. */
-  completeTurn: () => void
+  /** Complete an active turn, successfully or with the supplied failed-turn error. */
+  completeTurn: (turnError?: unknown) => void
   /** The thread id this app-server currently serves. */
   threadId: () => string
 }
@@ -333,6 +335,8 @@ interface FakeAppServerOptions {
   stderrText?: string
   /** Throw from the handle's `waitForExit` to simulate unconfirmed quiescence. */
   waitForExitError?: string
+  /** The `turn.error` object carried by a failed terminal turn. */
+  turnError?: unknown
 }
 
 function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}): FakeAppServer {
@@ -415,9 +419,21 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
   const turnActive = new Promise<void>((resolve) => {
     resolveTurnActive = resolve
   })
-  const completeTurn = (): void => {
+  const completeTurn = (turnError?: unknown): void => {
     if (!turnHeld) return
     turnHeld = false
+    if (turnError !== undefined) {
+      sendUsage()
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: {
+          threadId: activeThreadId,
+          turn: { id: 'turn-1', status: 'failed', error: turnError },
+        },
+      })
+      return
+    }
     send({
       jsonrpc: '2.0',
       method: 'item/completed',
@@ -556,7 +572,12 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
         return
       }
       setTimeout(() => {
-        if (mode === 'success' || mode === 'max-tokens' || mode === 'interrupted') {
+        if (
+          mode === 'success' ||
+          mode === 'max-tokens' ||
+          mode === 'interrupted' ||
+          mode === 'failed'
+        ) {
           send({
             jsonrpc: '2.0',
             method: 'turn/started',
@@ -656,6 +677,28 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
                 id: 'turn-1',
                 status: 'failed',
                 error: { codexErrorInfo: 'unauthorized' },
+              },
+            },
+          })
+        } else if (mode === 'failed') {
+          sendAssistantDeltas()
+          for (const item of options.items ?? []) {
+            send({
+              jsonrpc: '2.0',
+              method: 'item/completed',
+              params: { threadId: activeThreadId, turnId: 'turn-1', item },
+            })
+          }
+          sendUsage()
+          send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: {
+              threadId: activeThreadId,
+              turn: {
+                id: 'turn-1',
+                status: 'failed',
+                ...(options.turnError === undefined ? {} : { error: options.turnError }),
               },
             },
           })
@@ -1714,6 +1757,32 @@ async function adapterFor(
   }
 }
 
+/** Collect the structured failure fact the wire records for one synthetic failed turn. */
+async function wireFailureFor(turnError: unknown): Promise<Record<string, unknown> | undefined> {
+  const plugin = await loadPlugin()
+  const server = createAppServer('failed', { turnError, usage: false })
+  const wire = new plugin.CodexAppServerWire(
+    server.handle.stdout,
+    server.handle.stdin,
+    'approve-for-me',
+    undefined,
+    'read-only',
+    undefined,
+    false,
+  )
+  const signal = new AbortController().signal
+  wire.start()
+  try {
+    await wire.initialize(signal)
+    await wire.startThread(temporaryDirectory(), signal)
+    await expect(wire.runTurn(['Review.'], signal)).rejects.toThrow(/Codex turn ended/u)
+    return wire.collectFailure()
+  } finally {
+    wire.close()
+    server.handle.terminate()
+  }
+}
+
 describe('codex-cli LLM adapter stream', () => {
   it('streams the transcript as reasoning, the answer as text, then usage and the completed finish', async () => {
     const { adapter, spawn } = await adapterFor(['success'])
@@ -2321,6 +2390,303 @@ describe('codex-cli LLM adapter stream', () => {
     expect(failure.message).toContain('stage: turn')
     expect(failure.message).toContain('Codex is not authenticated')
     expect(failure.message).not.toContain('HTTP status')
+  })
+
+  it('records the structured cyberPolicy fact only for explicit cyberPolicy', async () => {
+    await expect(
+      wireFailureFor({ codexErrorInfo: 'cyberPolicy', message: 'raw-provider-body-canary' }),
+    ).resolves.toMatchObject({
+      stage: 'turn',
+      category: 'access-policy',
+      cyberPolicy: true,
+    })
+    const negatives: readonly unknown[] = [
+      { codexErrorInfo: 'misalignmentPolicyViolation' },
+      { codexErrorInfo: 'unauthorized' },
+      { codexErrorInfo: 'sandboxError' },
+      { codexErrorInfo: 'other', message: 'cyberPolicy CYBER_POLICY access-policy' },
+      { codexErrorInfo: 'unknown' },
+      { codexErrorInfo: { cyberPolicy: true } },
+      undefined,
+    ]
+    for (const turnError of negatives) {
+      const facts = await wireFailureFor(turnError)
+      expect(facts).toBeDefined()
+      expect(facts).not.toHaveProperty('cyberPolicy')
+    }
+  })
+
+  it('maps an explicit cyberPolicy failure to CYBER_POLICY with a safe bounded diagnostic', async () => {
+    const rawBody = 'provider-body-canary-7a1c5e9f'
+    const promptCanary = 'prompt-canary-2d6b8c4e'
+    const { adapter, spawn } = await adapterFor(['failed'], {
+      turnError: {
+        codexErrorInfo: 'cyberPolicy',
+        message: rawBody,
+        additionalDetails: 'private-provider-detail',
+      },
+    })
+    const chunks = await collectAdapterChunks(
+      adapter.stream(
+        createAdapterRequest({
+          messages: [
+            {
+              id: 'user-message',
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: promptCanary }],
+            },
+          ],
+        }),
+      ),
+    )
+    const finish = finishOf(chunks)
+
+    expect(finish.reason).toMatchObject({
+      kind: 'error',
+      failure: { code: 'CYBER_POLICY' },
+    })
+    const failure = (
+      finish.reason as { failure: { message: string; code: string; status?: number } }
+    ).failure
+    expect(failure.status).toBeUndefined()
+    expect(failure.message).toContain('stage: turn')
+    expect(failure.message).toContain('category: access-policy')
+    expect(failure.message).toContain('policy: cyberPolicy')
+    expect(failure.message).toContain('CYBER_POLICY')
+    expect(failure.message).toContain('cybersecurity policy')
+    expect(failure.message).not.toContain(rawBody)
+    expect(failure.message).not.toContain('private-provider-detail')
+    expect(failure.message).not.toContain(promptCanary)
+    expect(chunks.filter((chunk) => (chunk as { type?: string }).type === 'finish')).toHaveLength(1)
+
+    // The code-only native diagnostic projection still carries the classification.
+    const codeOnly = {
+      code: failure.code,
+      ...(failure.status === undefined ? {} : { status: failure.status }),
+    }
+    expect(codeOnly).toEqual({ code: 'CYBER_POLICY' })
+    expect(adapter.providerRetryPolicy(CODEX_CLI_CONTRACT.provider)).toMatchObject({
+      mode: 'normal',
+      maxRetries: 0,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(spawn.appServers).toHaveLength(1)
+    expect(
+      spawn.appServers[0]?.requests.filter((request) => request.method === 'turn/start'),
+    ).toHaveLength(1)
+    expect(spawn.specs.filter((spec) => spec.argv.includes('app-server'))).toHaveLength(1)
+  })
+
+  it('retains partial progress and usage but never a successful finish for a policy refusal', async () => {
+    const { adapter, spawn } = await adapterFor(['failed'], {
+      turnError: { codexErrorInfo: 'cyberPolicy' },
+      assistantDeltas: [
+        { itemId: 'message-live', delta: 'partial ' },
+        { itemId: 'message-live', delta: 'answer' },
+      ],
+      items: [{ type: 'agentMessage', phase: 'partial_answer', text: 'partial answer' }],
+    })
+    const chunks = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+
+    expect(finishOf(chunks).reason).toMatchObject({
+      kind: 'error',
+      failure: { code: 'CYBER_POLICY' },
+    })
+    expect(
+      chunks.some((chunk) => {
+        const entry = chunk as { type?: string; text?: string }
+        return entry.type === 'reasoning-delta' && entry.text?.includes('partial answer') === true
+      }),
+    ).toBe(true)
+    expect(chunks).toContainEqual({ type: 'text-delta', index: 1, text: 'partial answer' })
+    expect(chunks).toContainEqual({ type: 'usage', usage: ADAPTER_USAGE })
+    expect(chunks.filter((chunk) => (chunk as { type?: string }).type === 'finish')).toHaveLength(1)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(spawn.appServers).toHaveLength(1)
+  })
+
+  it('keeps an established policy refusal when secondary disposal fails', async () => {
+    const { adapter, spawn } = await adapterFor(['failed'], {
+      turnError: { codexErrorInfo: 'cyberPolicy' },
+      waitForExitError: 'waitForExit could not confirm quiescence for canary',
+    })
+    const chunks = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+    const finish = finishOf(chunks)
+
+    expect(finish.reason).toMatchObject({
+      kind: 'error',
+      failure: { code: 'CYBER_POLICY' },
+    })
+    const failure = (finish.reason as { failure: { message: string } }).failure
+    expect(failure.message).toContain('policy: cyberPolicy')
+    expect(failure.message).toContain('CYBER_POLICY')
+    expect(failure.message).not.toContain('stage: teardown')
+    expect(failure.message).not.toContain('waitForExit could not confirm')
+    expect(spawn.appServers[0]?.terminated()).toBe(true)
+  })
+
+  it('keeps teardown handling for a non-policy failed turn', async () => {
+    const { adapter } = await adapterFor(['failed'], {
+      turnError: { codexErrorInfo: 'other' },
+      waitForExitError: 'waitForExit could not confirm quiescence',
+    })
+    const chunks = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+    const finish = finishOf(chunks)
+
+    expect(finish.reason).toMatchObject({ kind: 'error', failure: { code: 'UNKNOWN' } })
+    const failure = (finish.reason as { failure: { message: string } }).failure
+    expect(failure.message).toContain('stage: teardown')
+    expect(failure.message).not.toContain('waitForExit could not confirm')
+  })
+
+  it('keeps cancellation authoritative while handling a policy refusal', async () => {
+    const controller = new AbortController()
+    const { adapter, spawn } = await adapterFor(['active'])
+    const streaming = collectAdapterChunks(
+      adapter.stream(createAdapterRequest({ signal: controller.signal })),
+    )
+    await waitFor(() => spawn.appServers.length === 1, 'one app-server')
+    const appServer = spawn.appServers[0]
+    if (appServer === undefined) throw new Error('app-server missing')
+    await appServer.turnActive
+    const waitForExit = appServer.handle.waitForExit
+    let releaseWait: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseWait = resolve
+    })
+    appServer.handle.waitForExit = async () => {
+      await gate
+      await waitForExit()
+    }
+
+    appServer.completeTurn({ codexErrorInfo: 'cyberPolicy' })
+    await waitFor(() => appServer.terminated(), 'disposal to start')
+    controller.abort(new Error('stop during policy failure disposal'))
+    releaseWait()
+    const chunks = await streaming
+
+    expect(finishOf(chunks).reason).toMatchObject({
+      kind: 'aborted',
+      failure: { code: 'ABORTED' },
+    })
+    expect(spawn.appServers).toHaveLength(1)
+  })
+
+  it('keeps authentication, sandbox, other policy, quota, context, service, protocol, and unknown failures distinct', async () => {
+    const rawBody = 'provider-body-canary-8b2d6f1a'
+    const cases: readonly {
+      label: string
+      turnError: unknown
+      code: string
+      category: string
+      contains?: string
+    }[] = [
+      {
+        label: 'authentication',
+        turnError: { codexErrorInfo: 'unauthorized' },
+        code: 'INVALID_CREDENTIAL',
+        category: 'access-policy',
+        contains: 'Codex is not authenticated',
+      },
+      {
+        label: 'sandbox',
+        turnError: { codexErrorInfo: 'sandboxError' },
+        code: 'UNKNOWN',
+        category: 'access-policy',
+        contains: 'Codex reported a sandbox failure',
+      },
+      {
+        label: 'other policy',
+        turnError: { codexErrorInfo: 'misalignmentPolicyViolation' },
+        code: 'UNKNOWN',
+        category: 'access-policy',
+      },
+      {
+        label: 'usage quota',
+        turnError: { codexErrorInfo: 'usageLimitExceeded' },
+        code: 'UNKNOWN',
+        category: 'limit',
+      },
+      {
+        label: 'session budget',
+        turnError: { codexErrorInfo: 'sessionBudgetExceeded' },
+        code: 'UNKNOWN',
+        category: 'limit',
+      },
+      {
+        label: 'service overloaded',
+        turnError: { codexErrorInfo: 'serverOverloaded' },
+        code: 'UNKNOWN',
+        category: 'service',
+      },
+      {
+        label: 'service internal',
+        turnError: { codexErrorInfo: 'internalServerError' },
+        code: 'UNKNOWN',
+        category: 'service',
+      },
+      {
+        label: 'unknown string',
+        turnError: { codexErrorInfo: 'notACodexClassification' },
+        code: 'UNKNOWN',
+        category: 'unknown',
+      },
+      {
+        label: 'free-form text',
+        turnError: {
+          codexErrorInfo: 'other',
+          message: `cyberPolicy CYBER_POLICY access-policy ${rawBody}`,
+        },
+        code: 'UNKNOWN',
+        category: 'product-error',
+      },
+      {
+        label: 'missing classification',
+        turnError: undefined,
+        code: 'UNKNOWN',
+        category: 'unknown',
+      },
+    ]
+    for (const entry of cases) {
+      const { adapter } = await adapterFor(['failed'], { turnError: entry.turnError })
+      const chunks = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+      const finish = finishOf(chunks)
+      expect(finish.reason, entry.label).toMatchObject({
+        kind: 'error',
+        failure: { code: entry.code },
+      })
+      const failure = (finish.reason as { failure: { message: string } }).failure
+      expect(failure.message, entry.label).toContain(`category: ${entry.category}`)
+      expect(failure.message, entry.label).not.toContain('CYBER_POLICY')
+      expect(failure.message, entry.label).not.toContain('cybersecurity policy')
+      expect(failure.message, entry.label).not.toContain(rawBody)
+      if (entry.contains !== undefined)
+        expect(failure.message, entry.label).toContain(entry.contains)
+    }
+
+    const context = await adapterFor(['failed'], {
+      turnError: { codexErrorInfo: 'contextWindowExceeded' },
+      items: [{ type: 'agentMessage', phase: 'partial_answer', text: 'partial answer' }],
+    })
+    const contextChunks = await collectAdapterChunks(context.adapter.stream(createAdapterRequest()))
+    expect(finishOf(contextChunks).reason).toEqual({ kind: 'max-tokens' })
+
+    const protocol = await adapterFor(['mismatch'])
+    const protocolChunks = await collectAdapterChunks(
+      protocol.adapter.stream(createAdapterRequest()),
+    )
+    const protocolFinish = finishOf(protocolChunks)
+    expect(protocolFinish.reason).toMatchObject({
+      kind: 'error',
+      failure: { code: 'UNKNOWN' },
+    })
+    const protocolFailure = (protocolFinish.reason as { failure: { message: string } }).failure
+    expect(protocolFailure.message).toContain('stage: thread-start')
+    expect(protocolFailure.message).not.toContain('CYBER_POLICY')
+    expect(
+      protocol.spawn.appServers[0]?.requests.some((request) => request.method === 'turn/start'),
+    ).toBe(false)
   })
 
   it('starts exactly one app-server and no retry turn for a failed turn', async () => {
