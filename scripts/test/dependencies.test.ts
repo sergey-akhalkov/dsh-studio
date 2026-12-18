@@ -785,7 +785,16 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     // repository, run the entry point clean, then remove one required row.
     const workspace = mkdtempSync(join(tmpdir(), 'dsh-validate-deps-'))
     // `openspec/` is not read by the validator; skipping it keeps the copy small.
-    const skip = new Set(['.git', '.tmp', '.dsh', 'node_modules', 'coverage', 'market', 'openspec'])
+    const skip = new Set([
+      '.git',
+      '.tmp',
+      '.dsh',
+      '.agents',
+      'node_modules',
+      'coverage',
+      'market',
+      'openspec',
+    ])
     const run = (): ReturnType<typeof spawnSync> =>
       spawnSync(process.execPath, ['scripts/validate-repo.ts'], {
         cwd: workspace,
