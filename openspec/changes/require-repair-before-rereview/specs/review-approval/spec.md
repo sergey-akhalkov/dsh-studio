@@ -89,7 +89,7 @@ and portable record formats stay unchanged.
 
 ### Requirement: Staged archive audit
 
-The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githooks/pre-commit` hook selected by `pnpm hooks:install` once per clone. The command SHALL audit every staged change under `openspec/changes/archive/` and fail closed when a checked task lacks a matching PASS, and SHALL also inspect staged portable approvals under an active change: a staged approval covered by a pending exceptional-publication rollback MUST be refused before it can be committed and carried to another worktree, and an added or modified active approval in the index MUST match the currently accepted approval bytes on disk. A missing or mismatched on-disk approval (including a staged blob left behind after rollback) is refused without changing the index. A missing rollback journal means no pending rollback; an unreadable or malformed journal fails closed. A commit with no staged archive or approval path passes; an unknown range or unreadable evidence fails closed and names `pnpm reviews:check --all`. The pre-push and CI audits remain authoritative.
+The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githooks/pre-commit` hook selected by `pnpm hooks:install` once per clone. The command SHALL audit every staged change under `openspec/changes/archive/` and fail closed when a checked task lacks a matching PASS. It SHALL also inspect staged portable approvals under an active change or a newly indexed archived change: a staged approval covered by a pending exceptional-publication rollback for its change MUST be refused before it can be committed and carried to another worktree, and an added or modified approval in the index MUST match the currently accepted approval bytes on disk. A missing or mismatched on-disk approval (including a staged blob left behind after rollback) is refused without changing the index. A missing rollback journal means no pending rollback; an unreadable or malformed journal fails closed. A commit with no staged archive or approval path passes; an unknown range or unreadable evidence fails closed and names `pnpm reviews:check --all`. The pre-push and CI audits remain authoritative.
 
 #### Scenario: Staged unapproved archive
 
@@ -105,6 +105,11 @@ The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githo
 
 - **WHEN** an approval was staged before rollback, the hook refused the first commit, recovery then removed or restored that on-disk approval, and the same staged blob is committed again without being unstaged or restaged
 - **THEN** the index content does not match the current accepted on-disk approval, `reviews:check --staged` exits non-zero, the commit is refused, and the index is not modified
+
+#### Scenario: Staged manual archive of an unfinished approval is refused
+
+- **WHEN** an exceptional publication wrote the last missing portable approval, the host stopped before the local verdict commit, and the owner manually moves the change directory under `openspec/changes/archive/` and stages that approval for the first time
+- **THEN** `reviews:check --staged` maps the archived path to its change, consults the pending rollback for that change, refuses the commit, and leaves the pending approval out of the repository
 
 #### Scenario: Staged approved archive
 
