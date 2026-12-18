@@ -14,7 +14,7 @@ import {
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { runManagedBaseUpdate } from '../src/host/merge-authorization.ts'
+import { runManagedBaseUpdate, verifyIntegrationCoverage } from '../src/host/merge-authorization.ts'
 import { sectionReviewDigest } from '../src/host/review.ts'
 import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
@@ -1406,6 +1406,9 @@ describe('integration review summary', () => {
       integration: shippedIntegrationEvidence(),
     })
     expect(dirty?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    expect(
+      await verifyIntegrationCoverage({ workspace, change: CHANGE, runGit: defaultGit }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
     git('add', '-A')
     git('commit', '-m', 'self implementation edit')
     const edited = await reviewSummary(workspace, CHANGE, undefined, {

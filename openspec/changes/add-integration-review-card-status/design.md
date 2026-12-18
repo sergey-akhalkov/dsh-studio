@@ -26,11 +26,12 @@ settled integration unit exists.
 
 - A settled integration unit on an active change row, gated by the same obligation the archive gate
   enforces.
-- One definition of "current": the same shared integration coverage decision and conflict-resolution
-  obligation the archive gate applies to a standard `PASS` (scoped or full digest, a verified clean
-  base update with a matching current worktree, and any outstanding conflict-resolution obligation),
-  so the card cannot disagree with an archive decision; `FINDINGS` and `ERROR` stay judged at the
-  digest the record binds.
+- The card's standard `PASS` currentness uses the archive gate's shared integration coverage decision
+  and conflict-resolution obligation (scoped or full digest, a verified clean base update, and any
+  outstanding `review-required` conflict resolution), plus a card-only requirement after a clean base
+  update that the current change-artifact digest and reviewed worktree match the resulting branch
+  head. The card is intentionally stricter than the commit-bound shared check for an uncommitted self
+  edit; `FINDINGS` and `ERROR` stay judged at the digest the record binds.
 - An additive payload that keeps every older client and every row without the unit rendering as
   before.
 
@@ -62,7 +63,9 @@ verified clean automatic base update through `verifyCleanIntegrationCoverage`, a
 `review-required` conflict resolution through the merge state and `conflictObligationStatus`; after a
 confirmed clean base update the current change-artifact digest must match the committed digest at the
 resulting branch head and the current reviewed worktree must match that head, so a committed or
-uncommitted self edit or plan edit makes the unit outdated. A `FINDINGS` or `ERROR` record keeps
+uncommitted self edit or plan edit makes the unit outdated. This worktree and digest comparison is
+card-only: the shared `verifyIntegrationCoverage` check and the archive gate stay commit-bound and can
+accept the same uncommitted edit. A `FINDINGS` or `ERROR` record keeps
 the separate digest comparison (scoped `scopeDigest` when present, otherwise the full reviewed-input
 tree digest) and the `reviewedRevisionError` committed-input check when it names `reviewedHead`, so a
 current finding never misreads as outdated. Alternative: force the record evidence to verdict `PASS`

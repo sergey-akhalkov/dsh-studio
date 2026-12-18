@@ -13,7 +13,10 @@ evidence each record binds: the current change-artifact digest for a whole-spec 
 integration record, a standard `PASS` MUST use the same shared integration coverage decision as the
 archive gate (reviewer binding, the scoped worktree digest when the record carries one or the whole
 reviewed-input tree digest otherwise, a verified clean automatic base update, and any outstanding
-`review-required` conflict resolution check), while `FINDINGS` and `ERROR` MUST use the digest the
+`review-required` conflict resolution check) and, after a verified clean automatic base update, MUST
+also require the current change-artifact digest and reviewed worktree to match the resulting branch
+head; this extra card check makes it outdated after an uncommitted self edit that the commit-bound
+archive check accepts. `FINDINGS` and `ERROR` MUST use the digest the
 record binds (scoped when present, otherwise the whole reviewed-input tree digest). A confirmed missing
 local record MUST read as not run, never as a failed review; an existing unreadable or oversized
 record is a read failure and MUST omit the integration unit without hiding the row.
