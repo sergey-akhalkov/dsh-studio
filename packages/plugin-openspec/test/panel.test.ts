@@ -11041,7 +11041,7 @@ describe('spec-review regression fixes', () => {
                 {
                   path: planPath,
                   body: tasksCall === 1 ? '- [ ] before\n' : '- [x] after recovery\n',
-                  modified: '2026-11-05T15:20:00',
+                  modified: tasksCall === 1 ? '2026-11-05T15:20:00' : '2026-11-05T16:30:00',
                 },
               ],
               workspace: 'w',
@@ -11086,6 +11086,10 @@ describe('spec-review regression fixes', () => {
       await settle()
       body.render()
       expect(textOf(body.tree)).toContain('task refresh failed')
+      const retained = viewProps(body.tree, ChangeView).change as ChangeDetail
+      expect(retained.taskFiles?.[0]?.body).toContain('before')
+      expect(retained.modified).toBe('2026-11-05T15:20:00')
+      expect(textOf(ChangeView(viewProps(body.tree, ChangeView) as never))).toContain('before')
       expect(findPlanWatch()).toBeDefined()
       const secondWatch = findPlanWatch()
       if (secondWatch === undefined) throw new Error('plan watch missing')
@@ -11096,6 +11100,8 @@ describe('spec-review regression fixes', () => {
       expect(textOf(ChangeView(viewProps(body.tree, ChangeView) as never))).toContain(
         'after recovery',
       )
+      const recovered = viewProps(body.tree, ChangeView).change as ChangeDetail
+      expect(recovered.modified).toBe('2026-11-05T16:30:00')
       body.destroy()
     } finally {
       vi.useRealTimers()
