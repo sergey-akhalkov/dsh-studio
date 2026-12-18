@@ -169,9 +169,9 @@ export declare function reconcileDependentInputs(input: {
     readonly updates: readonly ParentRevisionObservation[];
 }): ReconcileConsumersResult;
 /**
- * The accepted main-spec revision of one parent change, derived only from
- * verified evidence: either it has been merged into the target or its archived
- * revision is bound to a valid passed integration batch.
+ * The accepted main-spec revision of one parent change, derived from the
+ * actual Git archive transition and synchronized main specs, never from a
+ * declared delivery milestone or prepared batch result.
  */
 export declare function acceptedMainSpecRevision(state: ExecutionRegistryState, lead: ChangeLeadAssignment): string | undefined;
 /**

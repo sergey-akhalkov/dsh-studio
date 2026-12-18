@@ -169,6 +169,8 @@ export interface ManagedFindingsInput {
     readonly record: ReviewRecord;
     readonly accountableOwner: string;
     readonly changeLead?: ChangeLeadBinding;
+    /** The verified handoff worktree the task review actually read, when available. */
+    readonly reviewWorkspace?: string;
     readonly now?: number;
 }
 export type ManagedFindingsRouteResult = {

@@ -1008,6 +1008,38 @@ const MAX_EXECUTION_RESPONSE_CHARS = 16_000
 function serializeExecutionResponse(response: ExecutionResponse<unknown>): string {
   const text = JSON.stringify(response)
   if (text.length <= MAX_EXECUTION_RESPONSE_CHARS) return text
+  if (
+    typeof response === 'object' &&
+    response !== null &&
+    !Array.isArray(response) &&
+    (response as { readonly ok?: unknown }).ok === true
+  ) {
+    const record = response as Record<string, unknown>
+    const boundedFields = [
+      'outcomes',
+      'units',
+      'lanes',
+      'assignments',
+      'assessmentsDue',
+      'blockers',
+    ] as const
+    for (const cap of [8, 6, 4, 3, 2, 1, 0]) {
+      const compact: Record<string, unknown> = { ...record }
+      const omitted: Record<string, number> = {}
+      for (const field of boundedFields) {
+        const value = record[field]
+        if (Array.isArray(value) && value.length > cap) {
+          compact[field] = value.slice(0, cap)
+          omitted[field] = value.length - cap
+        }
+      }
+      if (Object.keys(omitted).length === 0) continue
+      compact.bounded = true
+      compact.omitted = omitted
+      const candidate = JSON.stringify(compact)
+      if (candidate.length <= MAX_EXECUTION_RESPONSE_CHARS) return candidate
+    }
+  }
   return JSON.stringify(
     executionFailure(
       'INTERNAL_ERROR',
