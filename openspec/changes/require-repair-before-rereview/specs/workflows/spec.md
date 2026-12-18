@@ -1629,6 +1629,25 @@ A current `FINDINGS` settlement SHALL place its unit in `needs_repair` without a
 - **WHEN** the run that published a current `FINDINGS` record is cancelled and no local run remains
 - **THEN** the unit is still `needs_repair`, the close may end without approval, and no reviewer starts
 
+### Requirement: Archive and downgrade safety
+
+Manual archive authorization SHALL NOT bypass an unfinished exceptional-publication rollback: before an active change directory is moved to archive, pending rollback for that change SHALL be completed under the current version, while the owner's ability to archive without task approvals remains otherwise unchanged. Before downgrading to a version without this transaction, recovery SHALL finish and verify that no pending rollback remains.
+
+#### Scenario: Manual archive completes pending rollback first
+
+- **WHEN** the owner archives an active change while a portable approval from an unfinished exceptional publication is pending rollback
+- **THEN** the archive path completes rollback for that change before moving its directory, so the archived change contains no approval from the unfinished attempt
+
+#### Scenario: Owner archive still overrides task approvals
+
+- **WHEN** the owner archives a change with missing or stale task approvals and no pending exceptional-publication rollback
+- **THEN** the existing owner archive authorization remains available as before
+
+#### Scenario: Downgrade requires recovery complete
+
+- **WHEN** an operator prepares to downgrade to a bundle version without pending-rollback awareness
+- **THEN** recovery under the current version completes first and verifies that no pending rollback remains before the older version reads portable approvals
+
 ### Requirement: Repair-first review guidance
 
 Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, digest, record, and finding counts, direct repair of reproduced P0s and local deferral of P1s, and require changed reviewed inputs for an ordinary re-review. Routine guidance MUST NOT offer starting an unchanged fresh round as an alternative to repair; the owner exception SHALL appear only as a separate host-mediated action.
