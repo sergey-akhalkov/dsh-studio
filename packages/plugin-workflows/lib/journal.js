@@ -319,6 +319,9 @@ export class Journal {
         if (size <= this.maxSessionBytes)
             return;
         const rotated = `${file}.1`;
+        const priorRotated = state.sizes.get(rotated);
+        if (priorRotated !== undefined)
+            state.total -= priorRotated;
         await this.removeFile(rotated).catch(() => undefined);
         await this.renameFile(file, rotated);
         state.sizes.delete(rotated);

@@ -3115,6 +3115,30 @@ export function apply(ctx, config = {}, observers) {
     const observationSeq = new Map();
     /** Invocation order per call, so a result recorded later keeps its call order. */
     const pendingCallSeq = new Map();
+    /** In-process tool-result records still applying observations for a session. */
+    const pendingObservations = new Map();
+    const observationKey = (workspace, session) => `${workspaceStoreKey(workspace)}\u0000${session}`;
+    const trackObservation = (workspace, session, work) => {
+        const key = observationKey(workspace, session);
+        const pending = pendingObservations.get(key) ?? new Set();
+        pending.add(work);
+        pendingObservations.set(key, pending);
+        void work.finally(() => {
+            pending.delete(work);
+            if (pending.size === 0 && pendingObservations.get(key) === pending) {
+                pendingObservations.delete(key);
+            }
+        });
+    };
+    const awaitObservations = async (workspace, session) => {
+        const key = observationKey(workspace, session);
+        for (;;) {
+            const pending = pendingObservations.get(key);
+            if (pending === undefined || pending.size === 0)
+                return;
+            await Promise.allSettled([...pending]);
+        }
+    };
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
         observationSeq.set(session, next + 1);
@@ -5646,7 +5670,7 @@ export function apply(ctx, config = {}, observers) {
                     results.shift();
                 sessionShellResults.set(sessionId, results);
             }
-            void record(workspace, {
+            const observationWork = record(workspace, {
                 at: journal.time(),
                 session: String(session.id),
                 ...(turns.get(String(session.id)) === undefined
@@ -5660,6 +5684,7 @@ export function apply(ctx, config = {}, observers) {
                 bytes,
                 truncated: bytes > MAX_RECORD_BYTES,
             }, { kind: 'tool.result', subject: exec.name, tool: exec.name }, undefined, false, statusRead).catch((error) => publishListenerError(workspace, error));
+            trackObservation(workspace, sessionId, observationWork);
             // A mid-turn reload can make this tool result the owner's first live
             // event: the same bounded adoption pass runs here. The turn comes from
             // the live map, or from the durable journal only with a live execution
@@ -10793,6 +10818,7 @@ export function apply(ctx, config = {}, observers) {
                     }
                     if (!statusRead)
                         await recoverIfNeeded(workspace);
+                    await awaitObservations(workspace, sessionId);
                     let archiveAuth = auth;
                     if (archiveAuth === undefined) {
                         try {
@@ -10808,6 +10834,9 @@ export function apply(ctx, config = {}, observers) {
                         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                     });
                     try {
+                        if (cancelled()) {
+                            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                        }
                         const decision = await decideArchiveAuthorization(workspace, archive.change, {
                             ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
                             definitions,
@@ -10822,6 +10851,9 @@ export function apply(ctx, config = {}, observers) {
                     finally {
                         await releaseArchive();
                     }
+                }
+                if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+                    await awaitObservations(workspace, sessionId);
                 }
                 const managedMerge = await managedMergeDecision(workspace, command);
                 if (managedMerge.kind === 'deny') {
@@ -10871,6 +10903,8 @@ export function apply(ctx, config = {}, observers) {
                 }
                 return undefined;
             })();
+            if (exec.name === 'update_goal')
+                await awaitObservations(workspace, sessionId);
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,

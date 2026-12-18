@@ -4042,6 +4042,30 @@ export function apply(
   const observationSeq = new Map<string, number>()
   /** Invocation order per call, so a result recorded later keeps its call order. */
   const pendingCallSeq = new Map<string, number>()
+  /** In-process tool-result records still applying observations for a session. */
+  const pendingObservations = new Map<string, Set<Promise<void>>>()
+  const observationKey = (workspace: string, session: string): string =>
+    `${workspaceStoreKey(workspace)}\u0000${session}`
+  const trackObservation = (workspace: string, session: string, work: Promise<void>): void => {
+    const key = observationKey(workspace, session)
+    const pending = pendingObservations.get(key) ?? new Set<Promise<void>>()
+    pending.add(work)
+    pendingObservations.set(key, pending)
+    void work.finally(() => {
+      pending.delete(work)
+      if (pending.size === 0 && pendingObservations.get(key) === pending) {
+        pendingObservations.delete(key)
+      }
+    })
+  }
+  const awaitObservations = async (workspace: string, session: string): Promise<void> => {
+    const key = observationKey(workspace, session)
+    for (;;) {
+      const pending = pendingObservations.get(key)
+      if (pending === undefined || pending.size === 0) return
+      await Promise.allSettled([...pending])
+    }
+  }
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
     observationSeq.set(session, next + 1)
@@ -7005,7 +7029,7 @@ export function apply(
           if (results.length > 50) results.shift()
           sessionShellResults.set(sessionId, results)
         }
-        void record(
+        const observationWork = record(
           workspace,
           {
             at: journal.time(),
@@ -7026,6 +7050,7 @@ export function apply(
           false,
           statusRead,
         ).catch((error: unknown) => publishListenerError(workspace, error))
+        trackObservation(workspace, sessionId, observationWork)
         // A mid-turn reload can make this tool result the owner's first live
         // event: the same bounded adoption pass runs here. The turn comes from
         // the live map, or from the durable journal only with a live execution
@@ -13079,6 +13104,7 @@ export function apply(
               }
             }
             if (!statusRead) await recoverIfNeeded(workspace)
+            await awaitObservations(workspace, sessionId)
             let archiveAuth = auth
             if (archiveAuth === undefined) {
               try {
@@ -13093,6 +13119,9 @@ export function apply(
               ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             })
             try {
+              if (cancelled()) {
+                return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+              }
               const decision = await decideArchiveAuthorization(workspace, archive.change, {
                 ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
                 definitions,
@@ -13109,6 +13138,9 @@ export function apply(
             } finally {
               await releaseArchive()
             }
+          }
+          if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+            await awaitObservations(workspace, sessionId)
           }
           const managedMerge = await managedMergeDecision(workspace, command)
           if (managedMerge.kind === 'deny') {
@@ -13160,6 +13192,7 @@ export function apply(
           }
           return undefined
         })()
+        if (exec.name === 'update_goal') await awaitObservations(workspace, sessionId)
         const goalRefusal = await goalCompletionRefusal({
           workspace,
           definitions,
