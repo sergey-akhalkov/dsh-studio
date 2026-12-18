@@ -1,0 +1,1731 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import z from '@deepseek-ai/schemastery';
+import { buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, parseBlockerProposal, projectPhase, projectStatus, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
+export * from './core.js';
+export const name = '@dsh-studio/plugin-goal-controller';
+export const inject = ['agents', 'goals', 'tools', 'sessions'];
+export const DEFAULT_CONFIG = Object.freeze({
+    enabled: true,
+    retryDelaysMs: Object.freeze([5000, 15000, 60000, 300000, 900000]),
+    leaseMs: 120000,
+    reconcileIntervalMs: 30000,
+    roundCeilingIncrement: 1000,
+    verificationTimeoutMs: 60000,
+});
+export const Config = z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
+    retryDelaysMs: z.array(z.number()).default([...DEFAULT_CONFIG.retryDelaysMs]),
+    leaseMs: z.number().default(DEFAULT_CONFIG.leaseMs),
+    reconcileIntervalMs: z.number().default(DEFAULT_CONFIG.reconcileIntervalMs),
+    roundCeilingIncrement: z.number().default(DEFAULT_CONFIG.roundCeilingIncrement),
+    verificationTimeoutMs: z.number().default(DEFAULT_CONFIG.verificationTimeoutMs),
+});
+function positiveInteger(value, field) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+        throw new TypeError(`${field} must be a positive safe integer`);
+    }
+    return value;
+}
+export function resolveConfig(config) {
+    const retryDelaysMs = config?.retryDelaysMs ?? [...DEFAULT_CONFIG.retryDelaysMs];
+    if (!Array.isArray(retryDelaysMs) || retryDelaysMs.length === 0) {
+        throw new TypeError('retryDelaysMs must be a non-empty array');
+    }
+    for (const delay of retryDelaysMs)
+        positiveInteger(delay, 'retryDelaysMs entry');
+    return Object.freeze({
+        enabled: config?.enabled ?? DEFAULT_CONFIG.enabled,
+        retryDelaysMs: Object.freeze([...retryDelaysMs]),
+        leaseMs: positiveInteger(config?.leaseMs ?? DEFAULT_CONFIG.leaseMs, 'leaseMs'),
+        reconcileIntervalMs: positiveInteger(config?.reconcileIntervalMs ?? DEFAULT_CONFIG.reconcileIntervalMs, 'reconcileIntervalMs'),
+        roundCeilingIncrement: positiveInteger(config?.roundCeilingIncrement ?? DEFAULT_CONFIG.roundCeilingIncrement, 'roundCeilingIncrement'),
+        verificationTimeoutMs: positiveInteger(config?.verificationTimeoutMs ?? DEFAULT_CONFIG.verificationTimeoutMs, 'verificationTimeoutMs'),
+    });
+}
+class DomainRecordStore {
+    domain;
+    table;
+    constructor(domain, table) {
+        this.domain = domain;
+        this.table = table;
+    }
+    static async open(facility) {
+        const schema = {
+            parse(value) {
+                if (!validatePersistedRecord(value))
+                    throw new Error('invalid goal-controller execution record');
+                return value;
+            },
+            safeParse(value) {
+                return validatePersistedRecord(value) ? { success: true, data: value } : { success: false };
+            },
+        };
+        const domain = await facility.open({
+            name: 'goal_controller',
+            version: 1,
+            layout: 'per-record',
+            invalidRecords: 'backup-and-skip',
+            tables: { executions: { valueSchema: schema } },
+        });
+        return new DomainRecordStore(domain, domain.table('executions'));
+    }
+    get(sessionId) {
+        const value = this.table.get(sessionId);
+        return validatePersistedRecord(value) ? value : undefined;
+    }
+    async put(record) {
+        await this.table.put(record.sessionId, record);
+    }
+    async delete(sessionId) {
+        const existed = this.table.get(sessionId);
+        if (existed !== undefined)
+            await this.table.delete(sessionId);
+    }
+    async close() {
+        await this.domain.close();
+    }
+}
+export class MemoryRecordStore {
+    records = new Map();
+    get(sessionId) {
+        return this.records.get(sessionId);
+    }
+    async put(record) {
+        this.records.set(record.sessionId, record);
+    }
+    async delete(sessionId) {
+        this.records.delete(sessionId);
+    }
+}
+function isSubagent(agent) {
+    try {
+        const header = agent.session.header;
+        return header?.origin === 'subagent' || header?.origin === 'side';
+    }
+    catch {
+        return false;
+    }
+}
+function sessionEvents(agent) {
+    try {
+        return agent.session.snapshotEvents();
+    }
+    catch {
+        return [];
+    }
+}
+function goalRef(goal) {
+    return { id: goal.id, revision: goal.revision };
+}
+function goalLike(goal) {
+    return {
+        id: goal.id,
+        revision: goal.revision,
+        objective: goal.objective,
+        phase: goal.phase,
+        ...(goal.blockedReason === undefined ? {} : { blockedReason: goal.blockedReason }),
+        roundsStarted: goal.roundsStarted,
+        maxGoalRounds: goal.maxGoalRounds,
+    };
+}
+function goalMessage(attempt, text) {
+    return Object.freeze({
+        id: attempt.messageId,
+        role: 'user',
+        content: Object.freeze([{ type: 'text', text }]),
+        source: Object.freeze({
+            kind: 'goal',
+            goalId: attempt.goalId,
+            revision: attempt.revision,
+            round: attempt.round,
+        }),
+    });
+}
+function inboxHasMessage(agent, messageId) {
+    if (messageId === undefined)
+        return false;
+    try {
+        const inbox = agent.inbox;
+        return (inbox.nextTurn?.some((message) => String(message.id) === messageId) === true ||
+            inbox.nextStep?.some((message) => String(message.id) === messageId) === true);
+    }
+    catch {
+        return false;
+    }
+}
+function findGoalMessageIndex(events, attempt) {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event?.type !== 'user/message')
+            continue;
+        const data = event.data;
+        const source = data.source;
+        if (source?.kind !== 'goal')
+            continue;
+        if (source.goalId !== attempt.goalId ||
+            source.revision !== attempt.revision ||
+            source.round !== attempt.round)
+            continue;
+        if (data.id !== attempt.messageId)
+            continue;
+        return index;
+    }
+    return -1;
+}
+export function inspectAttempt(agent, record) {
+    const attempt = record.attempt;
+    if (attempt === undefined)
+        return undefined;
+    const events = sessionEvents(agent);
+    const index = findGoalMessageIndex(events, attempt);
+    if (index < 0)
+        return { state: 'not-admitted' };
+    for (let cursor = index + 1; cursor < events.length; cursor += 1) {
+        const event = events[cursor];
+        if (event?.type !== 'turn/end')
+            continue;
+        const classified = classifyTurnEnd(event.data.reason);
+        return {
+            state: 'settled',
+            outcome: classified.outcome,
+            ...(classified.detail === undefined ? {} : { detail: classified.detail }),
+            evidence: inspectProgress(agent, index),
+        };
+    }
+    if (agent.status === 'running') {
+        return { state: 'admitted' };
+    }
+    return {
+        state: 'settled',
+        outcome: 'unknown',
+        detail: 'admitted attempt ended without a recorded turn/end',
+        evidence: inspectProgress(agent, index),
+    };
+}
+export function inspectProgress(agent, goalMessageIndex) {
+    const events = sessionEvents(agent);
+    const result = [];
+    let toolCalls = 0;
+    let toolErrors = 0;
+    let lastAssistant = '';
+    for (let index = Math.max(0, goalMessageIndex); index < events.length; index += 1) {
+        const event = events[index];
+        if (event === undefined)
+            continue;
+        if (event.type === 'tool/call')
+            toolCalls += 1;
+        else if (event.type === 'tool/result') {
+            const message = event.data.message;
+            if (message.isError === true)
+                toolErrors += 1;
+        }
+        else if (event.type === 'assistant/message') {
+            const message = event.data.message;
+            const text = (message.content ?? [])
+                .filter((block) => block.type === 'text')
+                .map((block) => block.text ?? '')
+                .join(' ')
+                .trim();
+            if (text.length > 0)
+                lastAssistant = text.slice(0, 240);
+        }
+        else if (event.type === 'turn/end') {
+            const reason = event.data.reason;
+            if (reason.kind !== 'completed')
+                break;
+        }
+    }
+    result.push(`tool calls: ${toolCalls}; tool errors: ${toolErrors}`);
+    if (lastAssistant.length > 0)
+        result.push(`last assistant summary: ${lastAssistant}`);
+    return result;
+}
+function argsObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? value
+        : undefined;
+}
+/** Detect an explicit owner-requested round limit from goal tool calls in the log. */
+export function detectExplicitRoundLimit(events) {
+    let explicit;
+    let pendingCreateLimit;
+    for (const event of events) {
+        if (event.type === 'tool/call') {
+            const data = event.data;
+            let args;
+            try {
+                args = argsObject(JSON.parse(data.arguments ?? '{}'));
+            }
+            catch {
+                args = undefined;
+            }
+            if (data.name === 'create_goal') {
+                const value = args?.max_goal_rounds;
+                pendingCreateLimit =
+                    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+            }
+            else if (data.name === 'update_goal' && args?.action === 'edit') {
+                const value = args?.max_goal_rounds;
+                if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+                    explicit = value;
+            }
+        }
+        else if (event.type === 'goal/change') {
+            const data = event.data;
+            if (data.operation === 'create') {
+                explicit = pendingCreateLimit;
+                pendingCreateLimit = undefined;
+            }
+            else if (data.operation === 'clear') {
+                explicit = undefined;
+            }
+        }
+    }
+    return explicit;
+}
+/** Whether the latest goal round ended with an explicit owner Stop not lifted by resume. */
+export function detectOwnerStop(events) {
+    let stopActive = false;
+    let turnHasGoalRound = false;
+    let inTurn = false;
+    for (const event of events) {
+        if (event.type === 'turn/start') {
+            inTurn = true;
+            turnHasGoalRound = false;
+        }
+        else if (event.type === 'user/message') {
+            const source = event.data.source;
+            if (source?.kind === 'goal')
+                turnHasGoalRound = true;
+        }
+        else if (event.type === 'turn/end') {
+            const reason = event.data.reason;
+            if (inTurn &&
+                turnHasGoalRound &&
+                reason.kind === 'aborted' &&
+                reason.reason?.kind === 'user') {
+                stopActive = true;
+            }
+            inTurn = false;
+            turnHasGoalRound = false;
+        }
+        else if (event.type === 'goal/change') {
+            const operation = event.data.operation;
+            if (operation === 'resume' || operation === 'create' || operation === 'clear')
+                stopActive = false;
+        }
+    }
+    return stopActive;
+}
+/** Whether a cold persisted session has a current unfinished goal. */
+export function coldSessionHasUnfinishedGoal(events) {
+    let current;
+    for (const event of events) {
+        if (event.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        if (data.operation === 'clear')
+            current = undefined;
+        else
+            current = data.goal;
+    }
+    return current?.phase === 'active' || current?.phase === 'blocked';
+}
+function hasGoalRoundInTurn(events, turnEndIndex) {
+    for (let index = turnEndIndex - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event?.type === 'turn/start')
+            return false;
+        if (event?.type === 'user/message') {
+            const source = event.data.source;
+            if (source?.kind === 'goal')
+                return true;
+        }
+    }
+    return false;
+}
+function touchGoalChange(state, change) {
+    const operation = change.operation;
+    if (operation === 'clear') {
+        state.lastGoalRevision = undefined;
+        return {
+            kind: 'owner-clear',
+            ...(change.ref === undefined ? {} : { goalId: change.ref.id, revision: change.ref.revision }),
+        };
+    }
+    if (operation === 'pause') {
+        return {
+            kind: 'owner-pause',
+            ...(change.ref === undefined ? {} : { goalId: change.ref.id, revision: change.ref.revision }),
+        };
+    }
+    if (operation === 'resume') {
+        return {
+            kind: 'owner-resume',
+            ...(change.ref === undefined ? {} : { goalId: change.ref.id, revision: change.ref.revision }),
+            goalPhase: change.goal?.phase,
+        };
+    }
+    if (operation === 'edit') {
+        return {
+            kind: 'goal-changed',
+            operation: 'edit',
+            ...(change.ref === undefined ? {} : { goalId: change.ref.id, revision: change.ref.revision }),
+        };
+    }
+    return {
+        kind: 'goal-changed',
+        operation,
+        ...(change.ref === undefined ? {} : { goalId: change.ref.id, revision: change.ref.revision }),
+    };
+}
+function notificationKind(kind) {
+    return (kind === 'worker-event' ||
+        kind === 'checkpoint' ||
+        kind === 'guard-reset' ||
+        kind === 'dependency-cleared' ||
+        kind === 'owner-input' ||
+        kind === 'owner-message');
+}
+function workspaceFilePath(workspace, ref) {
+    if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0'))
+        return undefined;
+    if (isAbsolute(ref))
+        return undefined;
+    const root = resolve(workspace);
+    const absolute = resolve(root, ref);
+    const rel = relative(root, absolute);
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
+        return undefined;
+    return { absolute, relative: rel.split(sep).join('/') };
+}
+async function digestMatches(absolute, expected) {
+    if (expected === undefined)
+        return true;
+    if (typeof expected !== 'string' || expected.trim() === '')
+        return false;
+    const data = await readFile(absolute);
+    const actual = createHash('sha256').update(data).digest('hex');
+    return (actual ===
+        expected
+            .trim()
+            .replace(/^sha256:/i, '')
+            .toLowerCase());
+}
+/** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
+export async function verifyMechanicalEvidence(input) {
+    const missing = [];
+    for (const criterion of input.criteria) {
+        let covered = false;
+        for (const entry of input.evidence) {
+            if (entry.current === false)
+                continue;
+            if (entry.revision !== undefined && entry.revision !== input.goal.revision)
+                continue;
+            if (entry.criterion !== criterion && entry.criterion !== '*')
+                continue;
+            if (entry.evidence.trim().length === 0)
+                continue;
+            if (entry.kind === 'file') {
+                const path = workspaceFilePath(input.workspace, entry.ref);
+                if (path === undefined)
+                    continue;
+                try {
+                    const info = await stat(path.absolute);
+                    if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
+                        continue;
+                    if (!(await digestMatches(path.absolute, entry.digest)))
+                        continue;
+                    covered = true;
+                    break;
+                }
+                catch { }
+            }
+            else if (entry.kind === 'workflow') {
+                const path = workspaceFilePath(input.workspace, entry.ref);
+                if (path === undefined || !path.relative.startsWith('.dsh/workflows/records/'))
+                    continue;
+                try {
+                    const info = await stat(path.absolute);
+                    if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
+                        continue;
+                    if (!(await digestMatches(path.absolute, entry.digest)))
+                        continue;
+                    const record = JSON.parse(await readFile(path.absolute, 'utf8'));
+                    if (typeof record !== 'object' || record === null || Array.isArray(record))
+                        continue;
+                    if (record.verdict !== 'PASS')
+                        continue;
+                    covered = true;
+                    break;
+                }
+                catch { }
+            }
+        }
+        if (!covered)
+            missing.push(criterion);
+    }
+    return missing.length === 0 ? { verified: true } : { verified: false, missing };
+}
+export class GoalControllerRuntime {
+    host;
+    deps;
+    config;
+    states = new Map();
+    storePromise;
+    store;
+    stopped = false;
+    now;
+    random;
+    nextId;
+    setTimer;
+    clearTimer;
+    discoveryStarted = false;
+    constructor(host, config = {}, deps = {}) {
+        this.host = host;
+        this.deps = deps;
+        this.config = resolveConfig(config);
+        this.now = deps.now ?? (() => Date.now());
+        this.random = deps.random ?? Math.random;
+        this.nextId = deps.nextId ?? (() => `gc-${randomUUID()}`);
+        this.setTimer =
+            deps.setTimer ??
+                ((callback, ms) => {
+                    const handle = setTimeout(callback, ms);
+                    handle.unref?.();
+                    return handle;
+                });
+        this.clearTimer =
+            deps.clearTimer ?? ((handle) => clearTimeout(handle));
+        if (deps.store !== undefined) {
+            this.store = deps.store;
+            this.storePromise = Promise.resolve(deps.store);
+        }
+        else if (deps.storePromise !== undefined) {
+            this.storePromise = deps.storePromise;
+        }
+        else {
+            this.storePromise = Promise.resolve(undefined);
+        }
+    }
+    async attachStore(store) {
+        if (store === undefined)
+            return;
+        // Prefer the injected store when present.
+        if (this.deps.store !== undefined)
+            return;
+        this.store = store;
+    }
+    async ensureStore() {
+        if (this.store !== undefined)
+            return this.store;
+        this.store = await this.storePromise;
+        return this.store;
+    }
+    /** Attach one live agent and evaluate its durable obligation. */
+    async attach(agent) {
+        if (this.stopped || !this.config.enabled)
+            return;
+        if (isSubagent(agent))
+            return;
+        let state = this.states.get(agent.id);
+        let fresh = false;
+        if (state === undefined) {
+            fresh = true;
+            state = {
+                agent,
+                reading: Promise.resolve(),
+                queue: [],
+                pumping: false,
+                applyingGoalMutation: 0,
+                turnHasGoalRound: false,
+                disposed: false,
+            };
+            this.states.set(agent.id, state);
+        }
+        if (!fresh)
+            return;
+        this.purgeStaleGoalInbox(agent);
+        await this.ensureRecord(state);
+        this.pump(state);
+        const events = sessionEvents(agent);
+        const ownerStopped = detectOwnerStop(events);
+        const record = state.record;
+        const schedule = () => {
+            if (ownerStopped &&
+                record !== undefined &&
+                record.state !== 'PAUSED' &&
+                record.state !== 'COMPLETED') {
+                this.enqueue(state, { event: { kind: 'owner-stop' } });
+            }
+            else {
+                this.enqueue(state, {
+                    event: { kind: 'startup' },
+                    options: { admission: inspectAttempt(agent, record ?? createPlaceholder(agent)) },
+                });
+            }
+        };
+        // agent/created is awaited before the new Agent's session announcement completes;
+        // defer the first evaluation one turn so dispatch never races that boundary.
+        const handle = setTimeout(schedule, 0);
+        handle.unref?.();
+    }
+    detach(agentId) {
+        const state = this.states.get(agentId);
+        if (state === undefined)
+            return;
+        state.disposed = true;
+        if (state.timer !== undefined)
+            this.clearTimer(state.timer);
+        this.states.delete(agentId);
+    }
+    /** Remove goal messages restored from a previous process before claiming a fresh intent. */
+    purgeStaleGoalInbox(agent) {
+        try {
+            const inbox = agent.inbox;
+            if (typeof inbox.remove !== 'function')
+                return;
+            for (const message of [...(inbox.nextTurn ?? []), ...(inbox.nextStep ?? [])]) {
+                if (message.source?.kind === 'goal' && message.id !== undefined)
+                    inbox.remove(message.id);
+            }
+        }
+        catch {
+            // Disposed agents fail open.
+        }
+    }
+    dispose() {
+        this.stopped = true;
+        for (const state of this.states.values()) {
+            state.disposed = true;
+            if (state.timer !== undefined)
+                this.clearTimer(state.timer);
+        }
+        this.states.clear();
+        void this.store?.close?.().catch(() => undefined);
+    }
+    readGoal(agent) {
+        try {
+            return this.host.goals.get(agent);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    async ensureRecord(state) {
+        if (state.record !== undefined)
+            return;
+        const store = await this.ensureStore();
+        if (store === undefined)
+            return;
+        try {
+            state.record = store.get(state.agent.id);
+        }
+        catch (error) {
+            this.host.logger?.warn?.(`goal-controller: could not read execution record: ${String(error)}`);
+        }
+    }
+    enqueue(state, trigger) {
+        if (state.disposed) {
+            trigger.resolve?.();
+            return;
+        }
+        state.queue.push(trigger);
+        this.pump(state);
+    }
+    enqueueWait(state, event, options) {
+        return new Promise((resolve, reject) => {
+            this.enqueue(state, { event, options, resolve, reject });
+        });
+    }
+    pump(state) {
+        if (state.pumping || state.disposed)
+            return;
+        state.pumping = true;
+        void (async () => {
+            try {
+                while (!state.disposed && state.queue.length > 0) {
+                    const trigger = state.queue.shift();
+                    if (trigger === undefined)
+                        break;
+                    try {
+                        await this.runEvaluation(state, trigger);
+                        trigger.resolve?.();
+                    }
+                    catch (error) {
+                        this.host.logger?.warn?.(`goal-controller: evaluation failed: ${String(error)}`);
+                        trigger.reject?.(error);
+                    }
+                }
+            }
+            finally {
+                state.pumping = false;
+                if (!state.disposed && state.queue.length > 0)
+                    this.pump(state);
+            }
+        })();
+    }
+    scheduleTimer(state, at) {
+        if (state.timer !== undefined) {
+            this.clearTimer(state.timer);
+            state.timer = undefined;
+        }
+        if (at === undefined || state.disposed)
+            return;
+        const delay = Math.max(0, at - this.now());
+        state.timer = this.setTimer(() => {
+            state.timer = undefined;
+            this.enqueue(state, { event: { kind: 'timer' } });
+        }, delay);
+    }
+    nextWakeAt(record) {
+        const now = this.now();
+        if (record.state === 'PAUSED' || record.state === 'COMPLETED')
+            return undefined;
+        if (record.state === 'RETRY_WAIT') {
+            const due = record.nextDueAt ?? now;
+            return Math.min(due, now + this.config.reconcileIntervalMs);
+        }
+        if (record.state === 'RUNNING') {
+            const lease = record.attempt?.leaseExpiresAt;
+            return Math.min(lease ?? now + this.config.reconcileIntervalMs, now + this.config.reconcileIntervalMs);
+        }
+        if (record.state === 'WAITING_USER') {
+            // Periodic re-evaluation only when a structured dependency resolver exists.
+            return this.deps.resolveBlocker === undefined
+                ? undefined
+                : now + this.config.reconcileIntervalMs;
+        }
+        if (record.state === 'READY')
+            return record.nextDueAt ?? now;
+        return undefined;
+    }
+    async runEvaluation(state, trigger) {
+        const agent = state.agent;
+        if (state.disposed || this.host.agents.get(agent.id) !== agent)
+            return;
+        const now = this.now();
+        await this.ensureRecord(state);
+        const goal = this.readGoal(agent);
+        const previousRecord = state.record;
+        const events = sessionEvents(agent);
+        const explicitRoundLimit = detectExplicitRoundLimit(events);
+        const recordForAdmission = previousRecord ??
+            (goal === undefined
+                ? undefined
+                : createRecord(agent.id, goalLike(goal), now, explicitRoundLimit));
+        let event = trigger.event;
+        // Cold/durable reconstruction of a confirmed owner Stop or legacy ambiguity.
+        if (event.kind === 'startup' &&
+            previousRecord === undefined &&
+            detectOwnerStop(events) &&
+            goal !== undefined &&
+            goal.phase === 'active') {
+            event = { kind: 'owner-stop' };
+        }
+        let blockerResolved;
+        if ((event.kind === 'owner-resume' ||
+            event.kind === 'owner-message' ||
+            event.kind === 'owner-input' ||
+            event.kind === 'dependency-cleared') &&
+            previousRecord?.blocker !== undefined &&
+            this.deps.resolveBlocker !== undefined) {
+            try {
+                const resolution = await this.deps.resolveBlocker({
+                    agent,
+                    blocker: previousRecord.blocker,
+                    event,
+                });
+                blockerResolved = resolution === true || resolution === 'resolved';
+            }
+            catch {
+                blockerResolved = false;
+            }
+        }
+        if (event.kind === 'owner-resume' && previousRecord?.state === 'PAUSED')
+            blockerResolved = true;
+        let blockerCheck;
+        if (event.kind === 'blocker-proposal' &&
+            this.deps.blockerCheck !== undefined &&
+            goal !== undefined) {
+            const parsed = parseBlockerProposal(event.raw);
+            if (parsed.ok) {
+                try {
+                    blockerCheck = await this.deps.blockerCheck({ agent, proposal: parsed.proposal, goal });
+                }
+                catch (error) {
+                    blockerCheck = {
+                        ok: false,
+                        reason: `independent blocker check failed: ${String(error)}`,
+                        unavailable: true,
+                    };
+                }
+            }
+        }
+        const admission = trigger.options?.admission ??
+            (recordForAdmission === undefined ? undefined : inspectAttempt(agent, recordForAdmission));
+        const options = {
+            now,
+            sessionId: agent.id,
+            retryDelaysMs: this.config.retryDelaysMs,
+            roundCeilingIncrement: this.config.roundCeilingIncrement,
+            leaseMs: this.config.leaseMs,
+            random: this.random,
+            nextId: this.nextId,
+            explicitRoundLimit,
+            ...(admission === undefined ? {} : { admission }),
+            inboxHasMessage: inboxHasMessage(agent, recordForAdmission?.attempt?.messageId),
+            agentRunning: agent.status === 'running',
+            ...(blockerResolved === undefined ? {} : { blockerResolved }),
+            ...(blockerCheck === undefined ? {} : { blockerCheck }),
+            ...(trigger.options?.technicalWaitUntil === undefined
+                ? {}
+                : { technicalWaitUntil: trigger.options.technicalWaitUntil }),
+            ...(trigger.options?.retryAfterAt === undefined
+                ? {}
+                : { retryAfterAt: trigger.options.retryAfterAt }),
+        };
+        const decision = decide({
+            ...(goal === undefined ? {} : { goal: goalLike(goal) }),
+            ...(previousRecord === undefined ? {} : { previous: previousRecord }),
+            event,
+            options,
+        });
+        await this.applyDecision(state, goal, previousRecord, decision, options);
+    }
+    async applyDecision(state, goal, previousRecord, decision, options) {
+        const agent = state.agent;
+        const now = options.now;
+        const store = await this.ensureStore();
+        if (decision.record === undefined) {
+            state.record = undefined;
+            this.scheduleTimer(state, undefined);
+            if (previousRecord?.attempt !== undefined) {
+                this.removeInboxMessage(agent, previousRecord.attempt.messageId);
+                if (decision.cancelAttempt === true && agent.status === 'running')
+                    this.cancelAgent(agent);
+            }
+            if (store !== undefined && previousRecord !== undefined) {
+                try {
+                    await store.delete(agent.id);
+                }
+                catch (error) {
+                    this.host.logger?.warn?.(`goal-controller: could not clear execution record: ${String(error)}`);
+                }
+            }
+            return;
+        }
+        let record = decision.record;
+        const previousAttempt = previousRecord?.attempt;
+        if (previousAttempt !== undefined && previousAttempt.id !== record.attempt?.id) {
+            this.removeInboxMessage(agent, previousAttempt.messageId);
+        }
+        if (decision.cancelAttempt === true ||
+            (previousAttempt !== undefined && record.attempt === undefined)) {
+            if (previousAttempt !== undefined)
+                this.removeInboxMessage(agent, previousAttempt.messageId);
+            if (agent.status === 'running' && state.record?.attempt?.status === 'admitted')
+                this.cancelAgent(agent);
+        }
+        if (decision.startAttempt && record.attempt !== undefined && goal !== undefined) {
+            if (store === undefined) {
+                // Durable intent is required before dispatch: refuse to start without persistence.
+                this.host.logger?.warn?.('goal-controller: durable record store unavailable; goal round not dispatched');
+                record = {
+                    ...record,
+                    state: 'RETRY_WAIT',
+                    attempt: undefined,
+                    nextDueAt: now + this.config.reconcileIntervalMs,
+                    retryCount: record.retryCount + 1,
+                    lastDecision: {
+                        at: now,
+                        code: 'persistence-unavailable',
+                        reason: 'durable record store unavailable before dispatch',
+                    },
+                };
+                state.record = record;
+                this.scheduleTimer(state, this.nextWakeAt(record));
+                return;
+            }
+            try {
+                await store.put(record);
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                record = {
+                    ...record,
+                    state: 'RETRY_WAIT',
+                    attempt: undefined,
+                    nextDueAt: now + retryDelayMs(record.retryCount, this.config.retryDelaysMs, this.random),
+                    retryCount: record.retryCount + 1,
+                    nextAction: `Recover from persistence failure (${message}) and retry the outstanding goal work safely.`,
+                    lastDecision: {
+                        at: now,
+                        code: 'persistence-failure',
+                        reason: 'execution intent could not be persisted before dispatch',
+                        detail: message,
+                    },
+                };
+                state.record = record;
+                this.scheduleTimer(state, this.nextWakeAt(record));
+                return;
+            }
+            state.record = record;
+            const message = goalMessage(record.attempt, buildRoundContext(record, goalLike(goal), previousRecord));
+            try {
+                const deliver = () => {
+                    agent.followup(message);
+                };
+                if (this.host.agents.withoutInitiator !== undefined)
+                    this.host.agents.withoutInitiator(deliver);
+                else
+                    deliver();
+            }
+            catch (error) {
+                const detail = error instanceof Error ? error.message : String(error);
+                // Queue/pre-step rejection before admission releases the claim and schedules retry.
+                this.enqueue(state, {
+                    event: {
+                        kind: 'round-end',
+                        attemptId: record.attempt.id,
+                        outcome: 'queue-rejected',
+                        detail,
+                    },
+                });
+                return;
+            }
+            // Wait briefly for admission notification; timer/reconcile handles lost events.
+            this.scheduleTimer(state, this.nextWakeAt(record));
+            return;
+        }
+        if (store !== undefined && (decision.changed || record !== previousRecord)) {
+            try {
+                await store.put(record);
+            }
+            catch (error) {
+                this.host.logger?.warn?.(`goal-controller: could not persist execution record: ${String(error)}`);
+            }
+        }
+        state.record = record;
+        if (decision.goalAction !== undefined && goal !== undefined) {
+            const updated = this.applyGoalAction(agent, goal, decision.goalAction, record);
+            if (updated !== undefined) {
+                record = updated.record;
+                state.record = record;
+                if (store !== undefined) {
+                    try {
+                        await store.put(record);
+                    }
+                    catch (error) {
+                        this.host.logger?.warn?.(`goal-controller: could not persist projected record: ${String(error)}`);
+                    }
+                }
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            }
+        }
+        if (decision.verify === true &&
+            record.verification !== undefined &&
+            record.verification.result === undefined) {
+            void this.runVerification(state, record.goalId, record.revision, record.verification.proposalRevision);
+        }
+        if (decision.startAttempt === false &&
+            record.state === 'READY' &&
+            record.attempt === undefined &&
+            record.verification === undefined &&
+            record.blocker === undefined &&
+            decision.goalAction === undefined) {
+            const due = record.nextDueAt ?? now;
+            if (due <= now && goal?.phase === 'active') {
+                this.scheduleTimer(state, now);
+                return;
+            }
+        }
+        this.scheduleTimer(state, this.nextWakeAt(record));
+    }
+    removeInboxMessage(agent, messageId) {
+        try {
+            const inbox = agent.inbox;
+            if (inboxHasMessage(agent, messageId))
+                inbox.remove?.(messageId);
+        }
+        catch {
+            // Disposed agents fail open.
+        }
+    }
+    cancelAgent(agent) {
+        try {
+            agent.cancel({ kind: 'user' }, { keepInbox: true });
+        }
+        catch {
+            // Disposed agents fail open.
+        }
+    }
+    applyGoalAction(agent, goal, action, record) {
+        const state = this.states.get(agent.id);
+        if (state === undefined)
+            return undefined;
+        state.applyingGoalMutation += 1;
+        try {
+            let updated;
+            if (action.kind === 'pause') {
+                if (goal.phase === 'active') {
+                    updated = this.host.goals.pause(agent, goalRef(goal));
+                    if (agent.status === 'running')
+                        this.cancelAgent(agent);
+                }
+            }
+            else if (action.kind === 'block') {
+                if (goal.phase === 'active') {
+                    updated = this.host.goals.block(agent, goalRef(goal), {
+                        code: action.code,
+                        message: action.message,
+                    });
+                }
+            }
+            else if (action.kind === 'complete') {
+                if (goal.phase !== 'complete') {
+                    updated = this.host.goals.complete(agent, goalRef(goal));
+                }
+            }
+            else if (action.kind === 'resume') {
+                if (goal.phase === 'blocked' || goal.phase === 'paused') {
+                    updated = this.host.goals.resume(agent, goalRef(goal));
+                }
+            }
+            else if (action.kind === 'edit-cap') {
+                if (goal.roundsStarted >= goal.maxGoalRounds || action.maxGoalRounds > goal.maxGoalRounds) {
+                    updated = this.host.goals.edit(agent, goalRef(goal), {
+                        maxGoalRounds: action.maxGoalRounds,
+                    });
+                }
+            }
+            if (updated === undefined)
+                return { record };
+            const revision = updated.revision;
+            let next = {
+                ...record,
+                revision,
+                blocker: record.blocker === undefined ? undefined : { ...record.blocker, revision },
+            };
+            if (action.kind === 'pause') {
+                next = {
+                    ...next,
+                    state: 'PAUSED',
+                    nextDueAt: undefined,
+                    nextAction: undefined,
+                    pausedAt: record.pausedAt ?? updated.updatedAt,
+                };
+            }
+            else if (action.kind === 'block') {
+                next = { ...next, state: 'WAITING_USER', nextDueAt: undefined, nextAction: undefined };
+            }
+            else if (action.kind === 'complete') {
+                next = {
+                    ...next,
+                    state: 'COMPLETED',
+                    nextDueAt: undefined,
+                    nextAction: undefined,
+                    completedAt: record.completedAt ?? updated.updatedAt,
+                };
+            }
+            else if (action.kind === 'resume' || action.kind === 'edit-cap') {
+                next = {
+                    ...next,
+                    state: 'READY',
+                    nextDueAt: this.now(),
+                    blocker: undefined,
+                    nextAction: action.kind === 'edit-cap'
+                        ? record.nextAction
+                        : 'Resume after owner dependency cleared and continue eligible work.',
+                };
+            }
+            return { record: next, goal: updated };
+        }
+        catch (error) {
+            this.host.logger?.warn?.(`goal-controller: goal action ${action.kind} failed: ${String(error)}`);
+            // Stale revision or rejected transition: re-evaluate from authoritative goal state.
+            return { record };
+        }
+        finally {
+            state.applyingGoalMutation -= 1;
+        }
+    }
+    async runVerification(state, goalId, revision, proposalRevision) {
+        const agent = state.agent;
+        const goal = this.readGoal(agent);
+        const record = state.record;
+        if (goal === undefined ||
+            record === undefined ||
+            goal.id !== goalId ||
+            record.revision !== revision)
+            return;
+        if (record.verification === undefined ||
+            record.verification.proposalRevision !== proposalRevision)
+            return;
+        const proposal = {
+            source: record.verification.source,
+            evidence: record.verification.evidence,
+            revision: record.verification.proposalRevision,
+            proposedAt: record.verification.requestedAt,
+        };
+        let result;
+        try {
+            const external = this.deps.externalVerifier?.();
+            const verifier = external?.verify?.bind(external) ?? this.deps.verify;
+            result =
+                verifier !== undefined
+                    ? await this.withVerificationTimeout(Promise.resolve(verifier({
+                        goal,
+                        record,
+                        criteria: record.criteria,
+                        evidence: proposal.evidence,
+                        source: proposal.source,
+                    })))
+                    : await verifyMechanicalEvidence({
+                        workspace: agent.session.header?.cwd ??
+                            process.cwd(),
+                        goal: goalLike(goal),
+                        criteria: record.criteria,
+                        evidence: proposal.evidence,
+                    });
+            if (typeof result !== 'object' || result === null || typeof result.verified !== 'boolean') {
+                result = { verified: false, malformed: true, missing: ['malformed verification output'] };
+            }
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const unavailable = /quota|unavailable|timeout|exhaust|rate.?limit/i.test(message);
+            result = unavailable
+                ? { verified: false, unavailable: true, missing: [`verifier unavailable: ${message}`] }
+                : { verified: false, malformed: true, missing: [`verification failed: ${message}`] };
+        }
+        this.enqueue(state, {
+            event: { kind: 'verification-result', proposalRevision, result },
+        });
+    }
+    async withVerificationTimeout(verification) {
+        let timer;
+        try {
+            return await Promise.race([
+                verification,
+                new Promise((resolve) => {
+                    timer = setTimeout(() => {
+                        resolve({
+                            verified: false,
+                            unavailable: true,
+                            missing: ['verifier timeout'],
+                        });
+                    }, this.config.verificationTimeoutMs);
+                }),
+            ]);
+        }
+        finally {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
+    }
+    /** Handle `agent/pre-step` for goal-round admission fencing. */
+    async preStep(payload, next) {
+        const agent = payload.agent;
+        const submitted = payload.messages.find((message) => {
+            const source = message.source;
+            return source.kind === 'goal';
+        });
+        if (submitted === undefined)
+            return next();
+        const state = this.states.get(agent.id);
+        const record = state?.record;
+        const goal = this.readGoal(agent);
+        const source = submitted.source;
+        const attempt = record?.attempt;
+        const valid = state !== undefined &&
+            record !== undefined &&
+            goal !== undefined &&
+            attempt !== undefined &&
+            attempt.status === 'queued' &&
+            attempt.messageId === String(submitted.id) &&
+            attempt.goalId === source.goalId &&
+            attempt.revision === source.revision &&
+            attempt.round === source.round &&
+            goal.id === source.goalId &&
+            goal.revision === source.revision &&
+            goal.phase === 'active' &&
+            source.round === goal.roundsStarted + 1 &&
+            record.state === 'RUNNING' &&
+            record.blocker === undefined;
+        if (!valid) {
+            if (state !== undefined)
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            return { kind: 'reject' };
+        }
+        let decision;
+        try {
+            decision = await next();
+        }
+        catch (error) {
+            if (state !== undefined && attempt !== undefined) {
+                this.enqueue(state, {
+                    event: {
+                        kind: 'round-end',
+                        attemptId: attempt.id,
+                        outcome: 'prompt-rejected',
+                        detail: 'pre-step threw',
+                    },
+                });
+            }
+            throw error;
+        }
+        if (decision.kind === 'reject') {
+            if (state !== undefined && attempt !== undefined) {
+                this.enqueue(state, {
+                    event: {
+                        kind: 'round-end',
+                        attemptId: attempt.id,
+                        outcome: 'prompt-rejected',
+                        detail: 'pre-step rejected the goal round',
+                    },
+                });
+            }
+            return decision;
+        }
+        return { ...decision, startsRequestSeries: true };
+    }
+    /** Mediate model-originated terminal goal transitions before the tool body runs. */
+    async preTool(exec, next) {
+        if (exec.name !== 'update_goal' || exec.agent === undefined)
+            return next();
+        const args = argsObject(exec.arguments);
+        if (args === undefined)
+            return next();
+        const action = args.action;
+        if (action !== 'complete' && action !== 'blocked')
+            return next();
+        const agent = exec.agent;
+        if (isSubagent(agent))
+            return next();
+        const state = this.states.get(agent.id);
+        if (state === undefined)
+            return next();
+        await this.ensureRecord(state);
+        const goal = this.readGoal(agent);
+        if (goal === undefined) {
+            return { kind: 'deny', reason: 'No current goal exists; the goal update was not applied.' };
+        }
+        const goalId = args.goal_id;
+        const revision = args.revision;
+        if (goalId !== goal.id || revision !== goal.revision) {
+            return {
+                kind: 'deny',
+                reason: `Stale goal reference; current goal is ${goal.id} revision ${goal.revision}. Refresh with get_goal and submit again.`,
+            };
+        }
+        if (action === 'complete') {
+            await this.enqueueWait(state, {
+                kind: 'completion-proposal',
+                source: 'model',
+                evidence: [],
+                goalId: goal.id,
+                revision: goal.revision,
+            });
+            return {
+                kind: 'deny',
+                reason: 'Completion is a proposal for Goal Controller verification; it was not committed. Current evidence must satisfy every accepted criterion.',
+            };
+        }
+        const raw = args.blocked_reason;
+        await this.enqueueWait(state, {
+            kind: 'blocker-proposal',
+            raw,
+            goalId: goal.id,
+            revision: goal.revision,
+        });
+        const record = state.record;
+        if (record?.state === 'WAITING_USER' &&
+            record.blocker !== undefined &&
+            record.lastDecision.code === 'waiting-user') {
+            return {
+                kind: 'deny',
+                reason: `Blocker proposal accepted: owner action required (${record.blocker.category}): ${record.blocker.action}. No model rounds run while waiting.`,
+            };
+        }
+        const nextAction = record?.nextAction ?? 'Continue diagnosis and authorized work.';
+        return { kind: 'deny', reason: `Blocker proposal rejected: ${nextAction}` };
+    }
+    /** Route successful work checkpoint `done` proposals to verification; never let it decide completion. */
+    onToolResult(exec, result) {
+        if (exec.name !== 'work_checkpoint' || exec.agent === undefined || result.isError)
+            return;
+        const state = this.states.get(exec.agent.id);
+        if (state === undefined)
+            return;
+        const args = argsObject(exec.arguments);
+        if (args?.outcome !== 'done')
+            return;
+        const goal = this.readGoal(exec.agent);
+        if (goal === undefined || goal.phase !== 'active')
+            return;
+        const verified = Array.isArray(args.verified)
+            ? args.verified.filter((value) => typeof value === 'string')
+            : [];
+        const evidence = verified.map((text) => ({
+            criterion: goal.objective,
+            evidence: text,
+            kind: 'checkpoint',
+            current: true,
+            revision: goal.revision,
+        }));
+        this.enqueue(state, {
+            event: {
+                kind: 'completion-proposal',
+                source: 'checkpoint',
+                evidence,
+                goalId: goal.id,
+                revision: goal.revision,
+            },
+        });
+    }
+    /** Observe one session event and route work-relevant transitions to serialized evaluation. */
+    onSessionEvent(session, event) {
+        const state = [...this.states.values()].find((candidate) => candidate.agent.session.id === session.id && !candidate.disposed);
+        if (state === undefined)
+            return;
+        if (event.type === 'turn/start') {
+            state.currentTurn = event.data.turn;
+            state.turnHasGoalRound = false;
+            return;
+        }
+        if (event.type === 'user/message') {
+            const source = event.data.source;
+            if (source.kind === 'goal') {
+                state.turnHasGoalRound = true;
+                const attempt = state.record?.attempt;
+                if (attempt !== undefined &&
+                    String(event.data.id) === attempt.messageId &&
+                    attempt.goalId === source.goalId &&
+                    attempt.revision === source.revision &&
+                    attempt.round === source.round) {
+                    this.enqueue(state, {
+                        event: {
+                            kind: 'attempt-admitted',
+                            attemptId: attempt.id,
+                            ...(state.currentTurn === undefined ? {} : { turn: state.currentTurn }),
+                        },
+                    });
+                }
+            }
+            return;
+        }
+        if (event.type === 'turn/end') {
+            const reason = event.data.reason;
+            const classified = classifyTurnEnd(reason);
+            const attempt = state.record?.attempt;
+            const turn = event.data.turn;
+            state.turnHasGoalRound = false;
+            if (attempt !== undefined &&
+                attempt.status === 'admitted' &&
+                (attempt.turn === undefined || attempt.turn === turn)) {
+                const evidence = inspectProgress(state.agent, findGoalMessageIndex(sessionEvents(state.agent), attempt));
+                this.enqueue(state, {
+                    event: {
+                        kind: 'round-end',
+                        attemptId: attempt.id,
+                        outcome: classified.outcome,
+                        ...(classified.detail === undefined ? {} : { detail: classified.detail }),
+                        evidence,
+                    },
+                });
+                return;
+            }
+            // UI Stop during an admitted goal round whose admission notification was missed.
+            if (classified.outcome === 'aborted-user' &&
+                hasGoalRoundInTurn(sessionEvents(state.agent), sessionEvents(state.agent).length)) {
+                if (state.record !== undefined &&
+                    state.record.state !== 'PAUSED' &&
+                    state.record.state !== 'COMPLETED') {
+                    const goal = this.readGoal(state.agent);
+                    if (goal !== undefined && goal.phase === 'active') {
+                        this.enqueue(state, { event: { kind: 'owner-stop' } });
+                    }
+                }
+            }
+            return;
+        }
+        if (event.type === 'goal/change')
+            return;
+    }
+    onGoalChanged(agent, change) {
+        const state = this.states.get(agent.id);
+        if (state === undefined || state.applyingGoalMutation > 0)
+            return;
+        this.enqueue(state, { event: touchGoalChange(state, change) });
+    }
+    onAgentStatus(agent, status) {
+        if (status !== 'idle')
+            return;
+        const state = this.states.get(agent.id);
+        if (state === undefined)
+            return;
+        this.enqueue(state, { event: { kind: 'reconcile' } });
+    }
+    onAgentError(agent) {
+        const state = this.states.get(agent.id);
+        if (state === undefined)
+            return;
+        this.enqueue(state, { event: { kind: 'reconcile' } });
+    }
+    /** Public service notify path for Workflows, workers, Loop Guard, and checkpoints. */
+    notify(sessionId, event) {
+        const state = this.states.get(sessionId);
+        if (state === undefined)
+            return Promise.resolve();
+        if (!notificationKind(event.kind))
+            return Promise.resolve();
+        if (event.kind === 'dependency-cleared') {
+            return this.enqueueWait(state, {
+                kind: 'dependency-cleared',
+                ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+                ...(event.blockerResolved === undefined ? {} : { blockerResolved: event.blockerResolved }),
+            });
+        }
+        if (event.kind === 'owner-input' || event.kind === 'owner-message') {
+            return this.enqueueWait(state, {
+                kind: event.kind,
+                ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+            }, event.blockerResolved === undefined
+                ? undefined
+                : { blockerResolved: event.blockerResolved });
+        }
+        return this.enqueueWait(state, {
+            kind: event.kind,
+            ...(event.detail === undefined ? {} : { detail: event.detail }),
+            ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+            ...(event.technicalWaitUntil === undefined
+                ? {}
+                : { technicalWaitUntil: event.technicalWaitUntil }),
+        });
+    }
+    status(sessionId) {
+        const live = this.states.get(sessionId);
+        if (live !== undefined)
+            return projectStatus(live.record);
+        try {
+            return projectStatus(this.store?.get(sessionId));
+        }
+        catch {
+            return projectStatus(undefined);
+        }
+    }
+    record(sessionId) {
+        return this.states.get(sessionId)?.record;
+    }
+    async submitCompletionProposal(agent, evidence) {
+        const state = this.states.get(agent.id);
+        if (state === undefined)
+            return;
+        const goal = this.readGoal(agent);
+        if (goal === undefined)
+            return;
+        await this.enqueueWait(state, {
+            kind: 'completion-proposal',
+            source: 'model',
+            evidence,
+            goalId: goal.id,
+            revision: goal.revision,
+        });
+    }
+    /** Cold-session discovery and automatic restoration for Hosts exposing the Session controller. */
+    async discoverUnfinishedSessions(services) {
+        if (this.discoveryStarted || this.stopped || !this.config.enabled)
+            return 0;
+        this.discoveryStarted = true;
+        const controller = services.sessionController;
+        if (controller === undefined)
+            return 0;
+        let resumed = 0;
+        const abort = new AbortController();
+        try {
+            const listed = await controller.list({}, abort.signal);
+            for (const item of listed.items) {
+                if (this.stopped)
+                    break;
+                if (item.running ||
+                    item.agentAvailable ||
+                    item.origin === 'subagent' ||
+                    item.origin === 'side' ||
+                    item.cwd === undefined)
+                    continue;
+                if (this.host.agents.get(item.sessionId) !== undefined)
+                    continue;
+                let unfinished = false;
+                const query = services.sessionQuery;
+                if (query !== undefined) {
+                    try {
+                        const observation = await query.observeSession(item.sessionId, { signal: abort.signal });
+                        try {
+                            if (observation.header.origin === 'subagent' || observation.header.origin === 'side')
+                                continue;
+                            unfinished = coldSessionHasUnfinishedGoal(observation.events);
+                        }
+                        finally {
+                            observation[Symbol.dispose]();
+                        }
+                    }
+                    catch {
+                        unfinished = false;
+                    }
+                }
+                if (!unfinished)
+                    continue;
+                try {
+                    const resolved = await controller.resolveAgent(item.sessionId);
+                    if (resolved.agent !== undefined) {
+                        await this.attach(resolved.agent);
+                        resumed += 1;
+                    }
+                }
+                catch (error) {
+                    this.host.logger?.warn?.(`goal-controller: cold discovery could not restore session "${item.sessionId}": ${String(error)}`);
+                }
+            }
+        }
+        catch (error) {
+            this.host.logger?.warn?.(`goal-controller: cold discovery failed: ${String(error)}`);
+        }
+        return resumed;
+    }
+}
+function createPlaceholder(agent) {
+    return {
+        v: 1,
+        sessionId: agent.id,
+        goalId: '',
+        revision: 0,
+        objective: '',
+        criteria: [],
+        state: 'READY',
+        lastDecision: { at: 0, code: 'placeholder', reason: 'no record' },
+        corrections: [],
+        progress: [],
+        retryCount: 0,
+        repeatedFailureCount: 0,
+    };
+}
+function registerGuidance(ctx) {
+    const injectable = ctx;
+    if (typeof injectable.inject !== 'function')
+        return;
+    injectable.inject(['systemPrompt'], (scope) => {
+        const prompt = scope.get('systemPrompt');
+        if (prompt?.section === undefined)
+            return;
+        prompt.section({
+            name: 'tool:goal-controller',
+            text: 'Goal Controller owns automatic goal execution. Continue authorized work while a technical issue or question is pending and use reversible in-scope defaults. Propose blocked only when every remaining path depends on one owner-only action in payment, login/MFA, physical access, owner-held data, or authority beyond a grant; provide blocked_reason as a JSON object with category, action, ownerOnlyReason, alternativesChecked (non-empty array), dependentWork (non-empty array), evidence (non-empty array), and independentWorkRemaining (boolean). Submit a completion proposal with goal_controller_propose_completion using current evidence for every accepted criterion: file evidence needs a workspace-relative ref to a non-empty artifact (optional sha256 digest); workflow evidence needs a ref under .dsh/workflows/records/ whose record verdict is PASS. Completion and blocker reports are proposals until the Goal Controller validates current evidence; update_goal complete/blocked and work_checkpoint done are proposals only. Omit max_goal_rounds unless the owner explicitly requests a round limit; never report a blocker or completion because an internal limit was reached.',
+            retirement: 'The Goal Controller is inactive; its goal execution guidance no longer applies.',
+        });
+    });
+}
+function parseCompletionEvidence(args) {
+    const raw = args.evidence;
+    if (!Array.isArray(raw))
+        return undefined;
+    const evidence = [];
+    for (const item of raw) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item))
+            return undefined;
+        const entry = item;
+        if (typeof entry.criterion !== 'string' ||
+            typeof entry.evidence !== 'string' ||
+            typeof entry.kind !== 'string' ||
+            !['file', 'workflow', 'check', 'assessment'].includes(entry.kind)) {
+            return undefined;
+        }
+        if (entry.ref !== undefined && typeof entry.ref !== 'string')
+            return undefined;
+        if (entry.digest !== undefined && typeof entry.digest !== 'string')
+            return undefined;
+        if (entry.current !== undefined && typeof entry.current !== 'boolean')
+            return undefined;
+        if (entry.revision !== undefined &&
+            (typeof entry.revision !== 'number' || !Number.isSafeInteger(entry.revision))) {
+            return undefined;
+        }
+        evidence.push({
+            criterion: entry.criterion,
+            evidence: entry.evidence,
+            kind: entry.kind,
+            ...(typeof entry.ref === 'string' ? { ref: entry.ref } : {}),
+            ...(typeof entry.digest === 'string' ? { digest: entry.digest } : {}),
+            ...(typeof entry.current === 'boolean' ? { current: entry.current } : {}),
+            ...(typeof entry.revision === 'number' ? { revision: entry.revision } : {}),
+        });
+    }
+    return evidence;
+}
+function installCompletionTool(ctx, runtime) {
+    const tools = ctx.get('tools');
+    if (tools?.register === undefined)
+        return;
+    tools.register({
+        name: 'goal_controller_propose_completion',
+        description: 'Submit a completion proposal for the current goal with current structured evidence for every accepted criterion. The Goal Controller verifies it; this tool never marks the goal complete. Use kind "file" with a workspace-relative non-empty artifact ref (optional sha256 digest) or kind "workflow" with a ref under .dsh/workflows/records/ whose verdict is PASS.',
+        parameters: {
+            type: 'object',
+            properties: {
+                goal_id: { type: 'string', description: 'Current goal id from get_goal.' },
+                revision: { type: 'integer', description: 'Current goal revision from get_goal.' },
+                evidence: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            criterion: { type: 'string' },
+                            evidence: { type: 'string' },
+                            kind: { type: 'string', enum: ['file', 'workflow', 'check', 'assessment'] },
+                            ref: { type: 'string' },
+                            digest: { type: 'string' },
+                            current: { type: 'boolean' },
+                            revision: { type: 'integer' },
+                        },
+                        required: ['criterion', 'evidence', 'kind'],
+                        additionalProperties: false,
+                    },
+                },
+            },
+            required: ['goal_id', 'revision', 'evidence'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                properties: { text: { type: 'string' } },
+                required: ['text'],
+            },
+            render: (_args, value) => [
+                { type: 'text', text: String(value.text ?? '') },
+            ],
+        },
+        execute: async (rawArgs, exec) => {
+            const agent = exec.agent;
+            if (agent === undefined)
+                throw new Error('goal_controller_propose_completion requires a calling agent');
+            const args = typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
+                ? rawArgs
+                : undefined;
+            if (args === undefined)
+                throw new Error('goal_controller_propose_completion requires an object argument');
+            const goal = ctx.goals.get(agent);
+            if (goal === undefined)
+                throw new Error('No current goal exists; nothing was proposed.');
+            if (args.goal_id !== goal.id || args.revision !== goal.revision) {
+                throw new Error(`Stale goal reference; current goal is ${goal.id} revision ${goal.revision}. Refresh with get_goal and submit current evidence.`);
+            }
+            const evidence = parseCompletionEvidence(args);
+            if (evidence === undefined) {
+                throw new Error('evidence must be an array of objects with criterion, evidence, kind (file|workflow|check|assessment), and optional ref, digest, current, revision.');
+            }
+            await runtime.submitCompletionProposal(agent, evidence);
+            return {
+                text: `Completion proposal recorded for goal ${goal.id} revision ${goal.revision}; the Goal Controller will verify current evidence and return any unmet criteria.`,
+            };
+        },
+    });
+}
+function hostFromContext(ctx) {
+    return {
+        agents: ctx.agents,
+        goals: ctx.goals,
+        sessions: ctx.sessions,
+        logger: ctx.logger,
+    };
+}
+export function apply(ctx, config) {
+    const resolved = resolveConfig(config);
+    if (!resolved.enabled)
+        return;
+    let resolveStore = () => undefined;
+    const storePromise = new Promise((resolve) => {
+        resolveStore = resolve;
+    });
+    const facility = ctx.get('storageDomain');
+    if (facility !== undefined) {
+        void DomainRecordStore.open(facility).then((opened) => {
+            resolveStore(opened);
+        }, (error) => {
+            ctx.logger?.warn?.(`goal-controller: durable record domain unavailable: ${String(error)}`);
+            resolveStore(undefined);
+        });
+    }
+    else {
+        resolveStore(undefined);
+    }
+    const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
+        storePromise,
+        externalVerifier: () => ctx.get('goalControllerVerifier'),
+    });
+    registerGuidance(ctx);
+    const injectable = ctx;
+    const service = {
+        notify: (sessionId, event) => runtime.notify(sessionId, event),
+        status: (sessionId) => runtime.status(sessionId),
+        record: (sessionId) => runtime.record(sessionId),
+    };
+    try {
+        ctx.provide('goalController', service);
+    }
+    catch {
+        // A duplicate provider is contained: the existing instance owns the service.
+    }
+    installCompletionTool(ctx, runtime);
+    ctx.on('agent/created', async ({ agent }) => {
+        await runtime.attach(agent);
+    });
+    ctx.on('agent/disposed', ({ agent }) => {
+        runtime.detach(agent.id);
+    });
+    ctx.on('agent/status', ({ agent, status }) => {
+        runtime.onAgentStatus(agent, status);
+    });
+    ctx.on('agent/error', ({ agent }) => {
+        runtime.onAgentError(agent);
+    });
+    ctx.on('session/event', (session, event) => {
+        runtime.onSessionEvent(session, event);
+    });
+    ctx.on('goal/changed', ({ agent, change }) => {
+        runtime.onGoalChanged(agent, change);
+    });
+    ctx.on('agent/pre-step', async (payload, next) => runtime.preStep(payload, next));
+    ctx.on('tools/pre-execute', async (exec, next) => runtime.preTool(exec, next));
+    ctx.on('tools/result', (exec, result) => {
+        runtime.onToolResult(exec, result);
+    });
+    ctx.effect(() => () => {
+        runtime.dispose();
+        void storePromise.then((store) => store?.close?.()).catch(() => undefined);
+    }, 'goal-controller lifecycle');
+    const startDiscovery = () => {
+        const discovery = ctx.get('sessionController');
+        const query = ctx.get('sessionQuery');
+        if (discovery === undefined)
+            return;
+        void runtime.discoverUnfinishedSessions({
+            sessionController: discovery,
+            ...(query === undefined ? {} : { sessionQuery: query }),
+        });
+    };
+    if (typeof injectable.inject === 'function') {
+        injectable.inject(['sessionController'], () => {
+            startDiscovery();
+        });
+    }
+    else {
+        startDiscovery();
+    }
+    // Invariant check is exposed for acceptance diagnostics without mutating runtime state.
+    void invariantViolations;
+    void projectPhase;
+    void validateBlockerProposal;
+}

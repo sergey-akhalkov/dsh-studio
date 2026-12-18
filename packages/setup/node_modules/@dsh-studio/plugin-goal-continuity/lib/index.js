@@ -52,6 +52,7 @@ export const DEFAULT_CHECKPOINT_CONFIG = Object.freeze({
 /** Documented defaults; the composition fragment repeats them for the generated patch. */
 export const DEFAULT_CONFIG = Object.freeze({
     enabled: true,
+    supervise: true,
     resumeAfterRestart: 'unattended',
     resumeAfterUserStop: 'never',
     autoGoal: 'substantial',
@@ -340,6 +341,7 @@ export function resolveConfig(raw) {
     boolean('defaultOnPending');
     return Object.freeze({
         enabled: boolean('enabled'),
+        supervise: boolean('supervise'),
         resumeAfterRestart,
         resumeAfterUserStop,
         autoGoal,
@@ -400,6 +402,7 @@ function boundedInteger(field) {
 }
 const configSchema = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
+    supervise: z.boolean().default(DEFAULT_CONFIG.supervise),
     resumeAfterRestart: z.any(),
     resumeAfterUserStop: z.any(),
     autoGoal: z.any(),
@@ -9184,7 +9187,7 @@ export function apply(ctx, config) {
     let reviewerPresetAvailable = true;
     /** The assumption policy is effective only when a usable reviewer runtime exists. */
     function effectiveDefaultOnPending() {
-        if (!resolved.enabled || !resolved.defaultOnPending)
+        if (!resolved.enabled || !resolved.supervise || !resolved.defaultOnPending)
             return false;
         if (!checkpointToolInstalled)
             return false;
@@ -9331,11 +9334,14 @@ export function apply(ctx, config) {
     });
     if (!resolved.enabled)
         return;
-    if (resolved.blockReview.enabled) {
+    if (resolved.supervise && resolved.blockReview.enabled) {
         installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
     }
-    installBlockReview(ctx, resolved.blockReview);
+    if (resolved.supervise)
+        installBlockReview(ctx, resolved.blockReview);
     ctx.inject(['agentPresets'], (scope) => {
+        if (!resolved.supervise)
+            return;
         const service = scope.get('agentPresets');
         if (service === undefined || typeof service.remoteExportList !== 'function')
             return;
@@ -9348,7 +9354,8 @@ export function apply(ctx, config) {
             reviewerPresetAvailable = false;
         });
     });
-    installReviewerPresetHiding(ctx);
+    if (resolved.supervise)
+        installReviewerPresetHiding(ctx);
     const mountedAt = Date.now();
     if (resolved.checkpoint.enabled) {
         checkpointToolInstalled = installCheckpointTool(ctx, stateFor, resolved, effectiveDefaultOnPending);
@@ -9358,6 +9365,10 @@ export function apply(ctx, config) {
         installLaneLifecycle(ctx, stateFor);
         installLaneRootGuard(ctx, stateFor);
     }
+    // Checkpoint-only retirement for an external Goal Controller: no legacy
+    // continuation, recovery, assumption, or blocker-review policy is installed.
+    if (!resolved.supervise)
+        return;
     function stateFor(agent) {
         let state = states.get(agent);
         if (state === undefined) {

@@ -608,6 +608,16 @@ request stays open for the owner to close or merge. The shipped `dsh-studio-back
 `disabled`; enabling the job, creating the label, and installing a future release remain owner
 decisions.
 
+## Goal Controller
+
+[`packages/plugin-goal-controller`](../packages/plugin-goal-controller) is the
+Host-only execution owner for accepted goals in the setup. It replaces the
+stock `goal-round-driver` and runs the legacy supervisor in checkpoint-only
+mode (`supervise: false`), keeping `work_checkpoint` and its close gates for
+Workflows. See [docs/goal-controller.md](goal-controller.md) for the six
+states, ordered policy, structured blocker validation, verified completion,
+durable execution record, migration/rollback, and recorded feasibility limits.
+
 ## Goal continuity
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor

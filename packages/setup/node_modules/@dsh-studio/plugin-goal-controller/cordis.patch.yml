@@ -1,0 +1,16 @@
+# Generated from cordis.fragment.yml by scripts/generate.ts; do not edit.
+# Bundle layer for @dsh-studio/plugin-goal-controller.
+- insert:
+    - id: dsh-studio-goal-controller
+      name: "@dsh-studio/plugin-goal-controller"
+      config:
+        enabled: true
+        retryDelaysMs:
+          - 5000
+          - 15000
+          - 60000
+          - 300000
+          - 900000
+        leaseMs: 120000
+        reconcileIntervalMs: 30000
+        roundCeilingIncrement: 1000

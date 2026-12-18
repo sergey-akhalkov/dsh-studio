@@ -229,6 +229,13 @@ export interface Config {
   /** Supervise goals at all (default true). */
   enabled?: boolean
   /**
+   * Run the legacy continuity supervisor (default true). When false, the
+   * supervisor, assumptions, and blocker review are retired while the
+   * work_checkpoint tool and checkpoint close gates remain available for the
+   * Goal Controller.
+   */
+  supervise?: boolean
+  /**
    * Resume an active goal observed after process start (default `unattended`):
    * `false` never resumes, `true` and `unattended` resume under the restart table.
    */
@@ -311,6 +318,7 @@ export interface ResolvedRecoveryConfig {
 /** Fully resolved configuration; the plugin never runs on partial values. */
 export interface ResolvedConfig {
   readonly enabled: boolean
+  readonly supervise: boolean
   readonly resumeAfterRestart: boolean | 'unattended'
   readonly resumeAfterUserStop: 'non-goal' | 'never'
   readonly autoGoal: 'checkpoint' | 'substantial' | 'off'
@@ -365,6 +373,7 @@ export const DEFAULT_CHECKPOINT_CONFIG: ResolvedCheckpointConfig = Object.freeze
 /** Documented defaults; the composition fragment repeats them for the generated patch. */
 export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   enabled: true,
+  supervise: true,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',
@@ -623,7 +632,7 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
     warnLegacySpeedReview()
   }
 
-  const boolean = (field: 'enabled' | 'defaultOnPending'): boolean => {
+  const boolean = (field: 'enabled' | 'supervise' | 'defaultOnPending'): boolean => {
     const value = current(record[field])
     if (value === undefined) return DEFAULT_CONFIG[field]
     if (typeof value !== 'boolean') throw fieldError(field, 'must be a boolean')
@@ -676,6 +685,7 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
   boolean('defaultOnPending')
   return Object.freeze({
     enabled: boolean('enabled'),
+    supervise: boolean('supervise'),
     resumeAfterRestart,
     resumeAfterUserStop,
     autoGoal,
@@ -749,6 +759,7 @@ function boundedInteger(
 
 const configSchema: ReturnType<typeof z.object> = z.object({
   enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
+  supervise: z.boolean().default(DEFAULT_CONFIG.supervise),
   resumeAfterRestart: z.any(),
   resumeAfterUserStop: z.any(),
   autoGoal: z.any(),
@@ -11868,7 +11879,7 @@ export function apply(ctx: Context, config?: Config): void {
   let reviewerPresetAvailable = true
   /** The assumption policy is effective only when a usable reviewer runtime exists. */
   function effectiveDefaultOnPending(): boolean {
-    if (!resolved.enabled || !resolved.defaultOnPending) return false
+    if (!resolved.enabled || !resolved.supervise || !resolved.defaultOnPending) return false
     if (!checkpointToolInstalled) return false
     if (!resolved.blockReview.enabled || !resolved.blockReview.reviewQuestions) return false
     return reviewRuntimeAvailable(ctx, resolved.blockReview, reviewerPresetAvailable)
@@ -12015,11 +12026,12 @@ export function apply(ctx: Context, config?: Config): void {
     },
   })
   if (!resolved.enabled) return
-  if (resolved.blockReview.enabled) {
+  if (resolved.supervise && resolved.blockReview.enabled) {
     installReviewerScope(ctx, resolved.blockReview.reviewerPreset)
   }
-  installBlockReview(ctx, resolved.blockReview)
+  if (resolved.supervise) installBlockReview(ctx, resolved.blockReview)
   ctx.inject(['agentPresets'], (scope) => {
+    if (!resolved.supervise) return
     const service = scope.get('agentPresets') as Partial<PresetRosterService> | undefined
     if (service === undefined || typeof service.remoteExportList !== 'function') return
     void service
@@ -12033,7 +12045,7 @@ export function apply(ctx: Context, config?: Config): void {
         reviewerPresetAvailable = false
       })
   })
-  installReviewerPresetHiding(ctx)
+  if (resolved.supervise) installReviewerPresetHiding(ctx)
   const mountedAt = Date.now()
 
   if (resolved.checkpoint.enabled) {
@@ -12049,6 +12061,10 @@ export function apply(ctx: Context, config?: Config): void {
     installLaneLifecycle(ctx, stateFor)
     installLaneRootGuard(ctx, stateFor)
   }
+
+  // Checkpoint-only retirement for an external Goal Controller: no legacy
+  // continuation, recovery, assumption, or blocker-review policy is installed.
+  if (!resolved.supervise) return
 
   function stateFor(agent: Agent): AgentState {
     let state = states.get(agent)
