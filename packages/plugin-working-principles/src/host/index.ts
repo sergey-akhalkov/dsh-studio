@@ -98,7 +98,7 @@ export function alwaysOnFooter(): string {
   return [
     '',
     '',
-    'Always-on: this contract ships in @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend it; set `alwaysOn: false` on the row to disable it.',
+    'Always-on: @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend; set `alwaysOn: false` to disable.',
   ].join('\n')
 }
 

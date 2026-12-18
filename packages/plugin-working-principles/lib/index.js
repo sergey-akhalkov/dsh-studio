@@ -67,7 +67,7 @@ export function alwaysOnFooter() {
     return [
         '',
         '',
-        'Always-on: this contract ships in @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend it; set `alwaysOn: false` on the row to disable it.',
+        'Always-on: @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend; set `alwaysOn: false` to disable.',
     ].join('\n');
 }
 /** Build the provider that lists both candidates and reads a body on demand. */

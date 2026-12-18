@@ -97,47 +97,43 @@ describe('effective defaultOnPending in the working contract', () => {
     apply(reversible.ctx)
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(normalized).toContain('Reversible defaults: `(Recommended)`')
-    expect(normalized).toContain('reversible, restore granted resources after use')
-    expect(normalized).toContain('Timed `pending` needs host confirmation')
+    expect(normalized).toContain('reversible, restore grants after use')
+    expect(normalized).toContain('Timed `pending`: host confirmation')
     expect(normalized).toContain('reuse ask/outcome')
     expect(normalized).toContain('late answer supersedes')
-    expect(normalized).toContain('Never repeat a pending or assumed decision')
+    expect(normalized).toContain('never repeat pending/assumed decisions')
     expect(normalized).toContain(
       'Direct turn, no goal, failed write, multi-question ask: no confirmation',
     )
-    expect(normalized).toContain('independent work continues, dependent work waits')
+    expect(normalized).toContain('independent work continues, dependent waits')
     expect(normalized).toContain('No reversible default (even enabled)')
     expect(normalized).toContain('`timeout: -1`, block')
     expect(normalized).toContain('`workspace` under either policy')
     expect(normalized).toContain('`granted` fixture only under `reversible`')
-    expect(normalized).toContain('restore granted resources after use')
+    expect(normalized).toContain('restore grants after use')
+    expect(normalized).toContain('decisions never end a turn while independent work continues')
+    expect(normalized).toContain('`continue` checkpoint adopts one')
+    expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
+    expect(normalized).toContain('substantial turn adopts only with configured tool-call minimum')
+    expect(normalized).toContain('worker start alone insufficient')
+    expect(normalized).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(normalized).toContain('sole viable operational option: state/take it')
+    expect(normalized).toContain('plan lanes/owners/scopes before edit')
     expect(normalized).toContain(
-      'decision questions never end the turn while independent work continues',
-    )
-    expect(normalized).toContain('A `continue` checkpoint adopts one')
-    expect(normalized).toContain('A `continue` checkpoint adopts one on an eligible root turn')
-    expect(normalized).toContain(
-      'A substantial turn adopts one only with configured tool-call minimum',
-    )
-    expect(normalized).toContain('a worker start alone is not enough')
-    expect(normalized).toContain('Stopped, done, one-line, single-turn requests adopt nothing')
-    expect(normalized).toContain('state/take a sole viable operational option')
-    expect(normalized).toContain('write lanes, owners, scopes in the plan before first edit')
-    expect(normalized).toContain(
-      'each checkpoint refreshes the whole remaining plan and challenges earlier serial assumptions',
+      'checkpoints refresh remaining plan and challenge serial assumptions',
     )
     // The dissent rule must survive into the always-on prompt.
     expect(normalized).toContain('reopen only for new evidence/harm')
     // A completion reply must still cite the commit and its passing check.
-    expect(normalized).toContain('Name the commit and check in the reply')
-    expect(normalized).toContain('lifecycle behavior, or acceptance scenario')
+    expect(normalized).toContain('Name commit and check in reply')
+    expect(normalized).toContain('lifecycle/acceptance scenario')
     expect(normalized).toContain('Pick tests for agreed result')
     expect(normalized).toContain('Do not edit in plan mode')
-    expect(normalized).toContain('A named, scoped grant needs no new approval')
-    expect(normalized).toContain("execute the reviewer's next action")
-    expect(normalized).toContain('with an authorized route')
+    expect(normalized).toContain('Named scoped grant: no new approval')
+    expect(normalized).toContain("execute reviewer's next action")
+    expect(normalized).toContain('with authorized route')
     expect(normalized).toContain('Verify tools, commands, inputs first')
-    expect(normalized).toContain('tracked files or output')
+    expect(normalized).toContain('tracked files/output')
   })
 
   it('carries the verification-cost rule into the assembled prompt', () => {
@@ -151,7 +147,7 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('rerun after code/asset changes')
     expect(assembled).toContain('launch expected overrun in background')
     expect(assembled).toContain('configured command outranks')
-    expect(assembled).toContain('report the unmet gate')
+    expect(assembled).toContain('report unmet gate')
   })
 
   it('carries laser focus into the assembled prompt without a skill load', () => {
@@ -160,10 +156,10 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
+      'Laser focus: pick what capacity allows, finish same set, release if authorized',
     )
     expect(assembled).toContain(
-      'Use all spare capacity on other ready, authorized work until the set needs it.',
+      'use all spare capacity on other ready authorized work until set needs it',
     )
   })
 
@@ -171,16 +167,12 @@ describe('effective defaultOnPending in the working contract', () => {
     const { ctx, prompt } = fakeContext(true, 'operational')
     apply(ctx)
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
-    expect(assembled).toContain(
-      'Never use heuristics, keyword lists, substring matching, or guessed intent',
-    )
-    expect(assembled).toContain('under any condition')
+    expect(assembled).toContain('No heuristics, keyword/substring matching, or guessed intent')
+    expect(assembled).toContain('scope, permission, routing, or state')
     expect(assembled).toContain('require explicit structured input or verified evidence')
-    expect(assembled).toContain(
-      'Any code-changing task runs only in its own fresh sibling Git worktree',
-    )
-    expect(assembled).toContain('switch into it before the first edit')
-    expect(assembled).toContain('never edit code in the main checkout')
+    expect(assembled).toContain('Code changes: fresh sibling Git worktree from main')
+    expect(assembled).toContain('switch before first edit')
+    expect(assembled).toContain('never edit main')
   })
 
   it('treats a timed-out foreground check as still running', () => {
@@ -192,7 +184,7 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('observe timed-out handle, never relaunch')
     expect(assembled).toContain('background result leaves gate unmet')
     expect(assembled).toContain('one foreground retry with enough timeout')
-    expect(assembled).toContain('else report the unmet gate')
+    expect(assembled).toContain('else report unmet gate')
   })
 
   it('directs one batched review start and a lane-worktree review with no skill or run active', () => {
@@ -201,9 +193,9 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     // The contract section alone carries both tactics: no skill is loaded and no run is active.
     expect(prompt.sections).toHaveLength(1)
+    expect(assembled).toContain('once per due wave')
     expect(assembled).toContain('one selector-free `workflows(action: "start", all: true)` call')
-    expect(assembled).toContain('per calling session/workspace')
-    expect(assembled).toContain('not per unit')
+    expect(assembled).toContain('in calling session/workspace')
     expect(assembled).toContain(
       'owning session starts each lane task/section review in its worktree before merge',
     )
@@ -218,19 +210,17 @@ describe('effective defaultOnPending in the working contract', () => {
       'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
     )
     expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
-    expect(assembled).toContain('Use Host-confirmed assignments and verified waits')
+    expect(assembled).toContain('Host-confirmed assignments/verified waits')
     expect(assembled).toContain(
-      'check coverage, split new independent work, resolve gaps, decide semantics',
+      'check coverage, split independent work, resolve gaps, decide semantics',
     )
     expect(assembled).toContain('never repeat starts or ask owner to schedule')
-    expect(assembled).toContain(
-      'Lead-only mode keeps permitted assessment and required independent review',
-    )
+    expect(assembled).toContain('Lead-only: permitted assessment, required independent review')
     expect(assembled).toContain(
       'full child ban blocks mandatory child review without self-approval',
     )
     expect(assembled).toContain(
-      'Disabled/unsupported: note it, keep tagged delegation, explicit review',
+      'Disabled/unsupported: note, keep tagged delegation, explicit review',
     )
   })
 
@@ -252,10 +242,10 @@ describe('effective defaultOnPending in the working contract', () => {
       apply(ctx)
       const assembled = assemble(prompt, policy.label).replace(/\s+/gu, ' ')
       expect(assembled).toContain(
-        'Only the lead ticks verified tasks after exclusive working-copy handoff, in the handed-off sibling; never batch ticks',
+        'Only lead ticks verified tasks after exclusive working-copy handoff in handed-off sibling; never batch ticks',
       )
       expect(assembled).toContain(
-        'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+        'manual name/description; managed authenticated assignment description/metadata, not DSH child name',
       )
     }
   })
