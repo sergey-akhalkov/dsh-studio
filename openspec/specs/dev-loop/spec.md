@@ -202,11 +202,7 @@ process that holds the page port.
 
 ### Requirement: Legacy row targets refused in the development profile
 
-The development command SHALL inspect the effective development patch before it writes the patch
-or starts the host: its own `cordis.patch.yml`, otherwise the Desktop patch it would seed from. A
-`dsh-setup-*` row id with a current `dsh-studio-*` counterpart MUST stop the command before the
-host or watcher starts, naming each stale id and its retarget. The command MUST NOT rewrite the
-Desktop patch or remove user entries; a retired id with no counterpart stays a no-op.
+The development command SHALL inspect the effective development patch before it writes the patch or starts the host, using its own `cordis.patch.yml` or the Desktop patch it would seed from. A `dsh-setup-*` row id with a current `dsh-studio-*` counterpart MUST stop the command before the host or watcher starts and name each stale id and retarget. The command MUST NOT rewrite the Desktop patch or remove user entries. A retired id with no counterpart stays a no-op.
 
 #### Scenario: Empty profile seeded from a legacy Desktop
 
@@ -220,8 +216,8 @@ Desktop patch or remove user entries; a retired id with no counterpart stays a n
 
 #### Scenario: Retired id does not block
 
-- **WHEN** the effective patch carries only a retired id such as `dsh-setup-nuphus-mcp`, which has no current counterpart
-- **THEN** the command proceeds, because that entry is a documented no-op
+- **WHEN** the effective patch carries only retired ids with no current counterpart, such as `dsh-setup-serena` or a removed desktop automation guidance id
+- **THEN** the command proceeds, preserves those patch entries, and reports no retarget for them
 
 #### Scenario: Clean profile unchanged
 
@@ -230,10 +226,7 @@ Desktop patch or remove user entries; a retired id with no counterpart stays a n
 
 ### Requirement: Retired first-party packages are managed
 
-The development command SHALL treat the retired standalone `@dsh-setup/plugin-delegation-rules`
-package as managed: reconciling a reused development profile removes its dependency and selection,
-and the read-only Desktop mirror omits it. Unrelated user bundles and dependencies MUST be
-preserved, and the retired plugin's review runtime MUST NOT be mounted.
+The development command SHALL manage the retired `@dsh-setup/plugin-delegation-rules` package and both scope identities of the retired desktop automation guidance package. Reconciliation MUST remove their dependencies and selections from a reused development profile. The read-only Desktop mirror MUST omit them. Unrelated user bundles and dependencies MUST be preserved, and no retired plugin runtime may mount.
 
 #### Scenario: Reused dev profile with the retired plugin
 
@@ -244,3 +237,18 @@ preserved, and the retired plugin's review runtime MUST NOT be mounted.
 
 - **WHEN** the Desktop mirror contains `@dsh-setup/plugin-delegation-rules` and unrelated user bundles
 - **THEN** the mirrored selection omits the retired plugin and keeps the unrelated bundles
+
+#### Scenario: Reused profile with retired desktop guidance
+
+- **WHEN** a reused development profile records the retired desktop automation guidance package under `@dsh-studio/`, `@dsh-setup/`, or both, as a dependency, a bundle selection, or both
+- **THEN** reconciliation removes every recorded retired package identity, preserves unrelated dependencies and selections, and links the requested development package
+
+#### Scenario: Desktop mirror with retired desktop guidance
+
+- **WHEN** the Desktop manifest or existing local development selection contains either identity of the retired desktop automation guidance package
+- **THEN** the mirror omits both identities from its installation plan and bundle selection, preserves unrelated bundles including any independently selected Computer use bundle, and leaves Desktop unchanged
+
+#### Scenario: Retired guidance requested directly
+
+- **WHEN** a contributor requests the removed desktop automation plugin through `--plugin`
+- **THEN** the development command rejects it as an unknown workspace plugin before starting the host or watcher

@@ -157,35 +157,35 @@ enabled row that is still initializing, failed, or retrying counts as a conflict
 - **WHEN** a lazy call targets a server whose enabled static adapter row exists but has registered no tools yet because it is initializing, failed, or retrying
 - **THEN** the call fails with a one-home error naming the adapter row, and no server process starts
 
-### Requirement: Shipped lazy MCP servers
+### Requirement: Serena lazy server
 
-The setup bundle SHALL configure `nuphus-mcp` and `serena` as the `dsh-studio-mcp-lazy` servers,
-carrying each server's command, arguments (including `--confirm-write` for Nuphus), working directory
-and tool-call timeout. It MUST NOT mount a static `@deepseek-ai/dsh-mcp-client` row for either server.
-The Nuphus and Serena guidance bundles SHALL ship only their enabled guidance row and state that the
-server is reached through the lazy proxy, not static `mcp__<serverName>__*` tools.
+The setup bundle SHALL configure only `serena` in `dsh-studio-mcp-lazy`, preserving its stdio transport, command, arguments, working-directory behavior, and `toolCallTimeoutMs: 120000`. It MUST NOT mount a static `@deepseek-ai/dsh-mcp-client` row for Serena. The Serena guidance bundle SHALL ship only its enabled guidance row and describe access through the lazy proxy.
 
 #### Scenario: Fresh setup composition
 
 - **WHEN** the setup is installed with no override
-- **THEN** the lazy row lists `nuphus-mcp` and `serena`, no static adapter row for either server is mounted, the guidance rows are enabled, and the model-facing request contains `mcp_tools`/`mcp_call` but no `mcp__nuphus-mcp__*` or `mcp__serena__*`
+- **THEN** the lazy row lists exactly `serena`, no static adapter row is mounted, the Serena guidance row is enabled, and the model-facing request contains `mcp_tools` and `mcp_call` without `mcp__serena__*` tools
 
-#### Scenario: Nuphus confirmation
+#### Scenario: Unconfigured desktop automation server
 
-- **WHEN** a lazy Nuphus call reaches a machine-mutating tool without the confirmation argument
-- **THEN** the server rejects the call, the model sees the failure, and no machine action occurs
-
-#### Scenario: Serena on demand
-
-- **WHEN** the model lists and calls the `serena` server through `mcp_tools`/`mcp_call`
-- **THEN** the server starts on the first call, its text result reaches the model, later calls reuse the process, and the symbol tools are available after `activate_project`
+- **WHEN** a proxy call names the removed desktop automation server in a fresh setup
+- **THEN** the call fails with an unknown-server error listing `serena` as the only configured server, and no process starts
 
 #### Scenario: No static home
 
-- **WHEN** a profile mounts a static `@deepseek-ai/dsh-mcp-client` row for `nuphus-mcp` or `serena`
+- **WHEN** a profile mounts an enabled static `@deepseek-ai/dsh-mcp-client` row for `serena` while retaining its lazy entry
 - **THEN** the lazy call fails with the one-home error naming the server and the static row or tool, and no second process starts
 
 #### Scenario: Profile override
 
 - **WHEN** a profile patch adds, removes, or replaces a lazy server entry
 - **THEN** the profile patch restates the complete `servers` list, and the setup's shipped list is unchanged
+
+### Requirement: Serena verification boundary
+
+The proxy lifecycle and Serena on-demand contract SHALL be verified through the existing fixture tests. A successful live on-demand Serena smoke test MUST NOT be claimed while the separate `ctx.tools.schemas is not a function` defect remains unfixed in the lazy runtime; the live smoke test depends on a separate fix or issue.
+
+#### Scenario: Serena on demand fixture contract
+
+- **WHEN** the fixture-backed lazy test harness lists and calls the configured `serena` server through `mcp_tools`/`mcp_call`
+- **THEN** the proxy starts the server on the first call, delivers its text result, reuses the process for later calls, and exposes symbol tools after `activate_project` as asserted by the proxy fixtures
