@@ -1,0 +1,955 @@
+# Design
+
+## Context
+
+Three consecutive independent specification reviews of a workspace coordination
+change ended with an explicit Codex cybersecurity policy refusal. Each review
+started successfully, performed several inspection operations, and failed before
+producing an acceptable verdict.
+
+The Codex app-server supplied `cyberPolicy`. The maintained adapter converted
+that value into the shared `access-policy` category and emitted `UNKNOWN` as the
+failure code. DSH intentionally projects a failed local child through
+`endingDiagnostic()` using its failure code and optional HTTP status while
+omitting the original message. Consequently, Workflows received
+`Subagent failure (code: UNKNOWN)` and could not recover the provider's
+classification.
+
+The queue already treats an unknown result as non-transient. The repeated
+activations originated from separate explicit `workflows start` requests
+following the generic recovery instruction. Each request received its own
+attempt budget. Changing `maxAttempts` would leave this behavior intact.
+
+The incident also exposed an opportunity to improve review preparation.
+The bundled instructions and shared rubric repeat general investigation and
+severity guidance across review phases. The failed specification reviews
+included exploratory execution and substantial investigation output.
+
+The evidence establishes the provider refusal and the loss of its classification.
+It does not establish a causal relationship between the refusal and a particular
+instruction, change artifact, security term, command, or amount of context.
+
+The existing architecture already provides native child execution, durable
+review records, scope-specific digests, reviewer thread continuity, bounded
+retry scheduling, and host-mediated user questions. This change builds on
+those mechanisms.
+
+## Goals / Non-Goals
+
+### Goals
+
+- Preserve an explicit cybersecurity policy refusal from the Codex app-server
+  through the native DSH child and the authoritative Workflows review record.
+- Distinguish a confirmed policy refusal from authentication, sandbox,
+  capacity, transport, configuration, and unclassified failures.
+- Prevent repeated automatic and model-initiated activation against unchanged
+  refused inputs, including after recovery or a reviewer configuration change.
+- Provide a deliberate, host-confirmed recovery path after an external issue
+  has been resolved without changing the reviewed inputs.
+- Make review objectives, evidence selection, and investigation proportional
+  to the engineering question and review phase.
+- Preserve the complete review scope, independence, evidence requirements,
+  security guarantees, digest binding, and reviewer thread continuity.
+- Give authors and operators actionable guidance for preparing ordinary
+  engineering changes and investigating suspected false positives.
+
+### Non-Goals
+
+- Predicting, reproducing, or modifying the provider's policy classifier.
+- Guaranteeing that an external provider will accept every legitimate review.
+- Concealing review objectives, substituting terminology to influence policy
+  classification, suppressing findings, or weakening security requirements.
+- Automatically redirecting refused work to another provider, model, account,
+  version, or execution route.
+- Changing the shipped reviewer model, reasoning effort, fallback configuration,
+  queue limits, or review ownership settings.
+- Introducing a second review engine, a new approval mechanism, or a separate
+  policy refusal database.
+- Changing DSH core, the Codex CLI, the supported DSH range, or the native
+  review execution surface.
+- Modifying historical review records or automatically resubmitting previous
+  failures.
+
+## Decisions
+
+### 1. Preserve the explicit provider classification at the adapter boundary
+
+The Codex adapter will retain the existing `access-policy` category and add
+a narrow structured failure fact identifying an explicit `cyberPolicy` result.
+
+`failureInfo()` will distinguish `cyberPolicy` from
+`misalignmentPolicyViolation`, `unauthorized`, and `sandboxError`.
+The terminal turn handler will propagate the new fact through
+`recordFailure()`, `collectFailure()`, and the failure facts consumed by the
+adapter's final error handling.
+
+The terminal failure code selection will produce the following outcomes.
+
+| Provider evidence | DSH failure code |
+| --- | --- |
+| Explicit `cyberPolicy` | `CYBER_POLICY` |
+| Existing invalid credential evidence | `INVALID_CREDENTIAL` |
+| Other failures | Existing applicable code or `UNKNOWN` |
+
+Only the structured provider classification may establish `CYBER_POLICY`.
+Free-form messages, reviewed content, and the shared `access-policy` category
+do not establish it.
+
+The adapter will include the specific refusal in its bounded diagnostic.
+The native finish chunk will carry `CYBER_POLICY` through the existing string
+`failure.code` field.
+
+The implementation will inspect every `adapterErrorFinish()` call site.
+Startup, configuration, protocol, and unrelated teardown failures retain
+their existing handling. A secondary disposal failure must not erase an
+already established policy refusal. Cancellation remains authoritative.
+
+A failed turn may retain its observed progress and usage. Its partial answer
+cannot become a successful completion.
+
+The maintained fork will follow the patch and rebase procedure in
+`packages/plugin-codex-subagent/README.md`, including the corresponding
+failure fact declarations and maintenance documentation.
+
+**Rationale.** DSH already transports a stable machine-readable failure code
+through its native diagnostic projection. Preserving that code avoids changes
+to DSH core and keeps potentially sensitive provider response bodies private.
+
+**Alternatives considered**
+
+- Matching the original provider message in Workflows cannot recover a message
+  that DSH intentionally omits.
+- Mapping every `access-policy` failure to `CYBER_POLICY` would misclassify
+  credential, sandbox, and other policy failures.
+- Changing the adapter's default failure code would affect unrelated failures.
+- Reading private Codex rollout logs during review settlement would introduce
+  an unnecessary dependency on machine-local session storage and expose
+  sensitive content.
+
+### 2. Carry trusted failure evidence through both native reviewer paths
+
+Workflows has two native review execution paths in
+`packages/plugin-workflows/src/host/subagent-adapter.ts`.
+
+| Path | Existing settlement source | Policy evidence |
+| --- | --- | --- |
+| New reviewer child | `activation.result` | Native result diagnostic |
+| Continued reviewer child | Accepted `sendMessage()` and `subagent/end` | Matching native turn-ending failure |
+
+For a new child, preserve the existing propagation of `result.diagnostic`
+into the review runner result.
+
+The installed DSH runtime's `SubagentRunEndInfo` exposes the stop reason and
+last assistant message but does not expose the diagnostic returned by
+`activation.result`. Consequently, `continueRole()` needs an additional
+source of trusted terminal evidence.
+
+For a native continuation, observe committed `session/event` events for the
+target child during the existing continuation lifetime. Register the observer
+before submitting the message and use the accepted message id returned by
+`sendMessage()` to identify the turn that consumed the review request.
+
+Retain only the correlation information and bounded terminal failure facts
+needed for that request.
+
+- Match the target child Session and the accepted review message.
+- Associate consumption of that message with its active turn.
+- Capture the corresponding `turn/end` reason and structured failure code.
+- Pair the result with the applicable child activation and its existing
+  `subagent/end` settlement.
+- Ignore earlier manual follow-ups, other children, unrelated turns, and
+  events belonging to rejected or cancelled requests.
+- Remove observers during settlement, rejection, cancellation, and teardown.
+
+The observer must account for events committed before the asynchronous
+message admission resolves. It must not infer ownership solely from the
+latest child error or its timestamp.
+
+Use the existing host event infrastructure with the scope visibility required
+for child Sessions. The observer retains no prompt, assistant output, command
+output, or private session history.
+
+When the matched turn supplies `CYBER_POLICY`, return the same bounded
+failure diagnostic as the new-child path. Keep the existing acceptance,
+interruption, thread preservation, and teardown behavior.
+
+When trustworthy correlation is unavailable, preserve the applicable existing
+failure handling. Never manufacture a policy classification from an unrelated
+turn.
+
+**Rationale.** A reviewer unit normally continues its durable child. Fixing
+only initial activation would leave later review rounds susceptible to
+misclassification and unintended fallback.
+
+**Alternatives considered**
+
+- Starting a new child for every round violates reviewer continuity.
+- Taking the most recent error from a durable child can attribute an earlier
+  failure to the current review.
+- Parsing assistant text would let untrusted reviewer output influence
+  admission and retry policy.
+- Changing the DSH lifecycle event interface would require a separate
+  upstream runtime change.
+
+### 3. Reuse the permanent permission class and preserve a canonical diagnostic
+
+Keep the existing `FailureClass` union and the published failure-class
+allowlists unchanged.
+
+A confirmed policy refusal has the following representation.
+
+| Property | Value |
+| --- | --- |
+| Review verdict | `ERROR` |
+| Failure class | `permission` |
+| Provider failure code | `CYBER_POLICY` |
+| Transient | `false` |
+| Approval | None |
+| Automatic retry | None |
+| Reviewer fallback | None |
+
+Use one shared policy refusal recognizer for trusted provider diagnostics
+and one shared predicate for persisted review outcomes.
+
+The provider recognizer accepts the native DSH failure-code representation,
+including its optional HTTP status. It evaluates the provider diagnostic
+belonging to a failed activation. It does not search arbitrary error prose,
+review instructions, findings, task descriptions, or reviewer output.
+
+`review.ts` will recognize the explicit refusal before constructing the
+ordinary incomplete-review recovery message. It will construct the
+`ProviderResultError` with the original bounded provider diagnostic and a
+specific safe explanation.
+
+`classifyFailure()` in `review-queue.ts` will recognize this evidence through
+the provider cause before generic product-failure, capacity, or timeout
+patterns. `resultFailure()` will consequently produce `permission` with
+`transient: false`.
+
+The canonical persisted `record.error` will retain an unambiguous
+`CYBER_POLICY` diagnostic in an engine-generated form. The code must survive
+existing diagnostic bounds and redaction. Operator-facing explanatory text
+can be rendered separately from that stable representation.
+
+The persisted refusal predicate requires all of the following.
+
+- A valid review record for the expected identity.
+- Verdict `ERROR`.
+- Failure class `permission`.
+- The canonical policy failure diagnostic.
+
+A bare mention of `CYBER_POLICY` in arbitrary record content does not qualify.
+
+The scheduler's existing transient retry branch remains responsible for
+transport retries and fallback selection. A policy refusal never reaches
+`nextReviewer()` because its result is permanent.
+
+**Rationale.** `permission` already expresses the required queue behavior.
+The specific code carries the additional information needed for permanent
+round settlement and user guidance without expanding the public failure-class
+contract.
+
+**Alternatives considered**
+
+- A new `policy-refusal` failure class would require changes across type
+  unions, projections, status consumers, and compatibility checks.
+- Treating every `permission` error as a terminal policy refusal would change
+  recovery for unrelated access failures.
+- Matching a code anywhere in a combined error message would allow unrelated
+  text to influence classification.
+
+### 4. Separate queue retry eligibility from review round eligibility
+
+A non-transient queue result prevents further attempts within one scheduled
+run. It does not currently prevent the parent agent from requesting another
+review round.
+
+Represent policy refusal as a terminal review outcome for its affected inputs.
+Extend the existing terminal-error decision in `review.ts` to evaluate the
+failure class together with the trusted persisted diagnostic.
+
+An `invalid-output` error retains its existing terminal behavior. A confirmed
+policy refusal receives the additional admission restriction. Other
+permission failures retain their existing handling.
+
+Apply the same record-aware decision wherever terminal review state is
+interpreted, including:
+
+- `readSettledReviewRound()` and stored-round settlement.
+- Immediate review settlement and scheduler reconciliation.
+- Change intake and review-step recovery.
+- Host start selection and automatic review eligibility.
+- Review status, execution status, and due-unit projections.
+- Turn-close and integration-readiness evaluation.
+
+Replace direct comparisons against `invalid-output` where those comparisons
+mean terminal review settlement. Keep comparisons specific to malformed
+reviewer output where that distinction is intentional.
+
+A policy refusal settles the attempt and blocks approval. It remains a due
+review obligation with no live reviewer. It produces no portable approval,
+synthetic finding, or successful completion evidence.
+
+A record published immediately before a host failure retains the same meaning
+when recovery reconciles the publishing run.
+
+**Rationale.** Accounting for both levels of retry closes the observed loop
+without changing transport retry budgets or turning a provider failure into
+a review finding.
+
+**Alternatives considered**
+
+- Lowering `maxAttempts` would leave separate explicit starts unaffected.
+- Adding only a warning to the prompt would rely on the model following the
+  warning and would leave automatic recovery paths unchanged.
+- Treating policy refusal as `invalid-output` would report an incorrect
+  diagnosis and retain the ordinary fresh-round remedy.
+
+### 5. Bind refusal admission to the actual reviewed inputs
+
+Use the existing authoritative review record and existing scope-specific
+digest calculations. No additional persistent refusal store is required.
+
+The admission decision identifies the workspace, review rule and store,
+change, review phase, and task or section unit. It then determines whether
+the refused reviewed inputs still apply.
+
+| Review scope | Refusal matching inputs |
+| --- | --- |
+| Whole specification | Current normalized change-artifact digest |
+| Task | Task identity and current prepared implementation digest |
+| Section | Section identity, exact covered checked-task set, and current prepared implementation digest |
+| Integration | Current prepared integration digest and applicable conflict-resolution identity |
+
+Use an existing valid `scopeDigest` when the review has a scoped input
+binding. Otherwise use the existing applicable full-digest calculation.
+Preserve the accepted snapshot and live-fallback digest representations.
+
+For specification review, checkbox-only changes and unrelated worktree
+writes retain their existing normalization and cannot clear the refusal.
+
+For task and section review, the historical treatment of successful
+approvals remains unchanged. A policy refusal requires a separate current-input
+comparison when an explicit fresh review is requested. Reuse
+`currentReviewUnitDigests()`, `preparedReviewDigest()`, the existing scoped
+tree calculation, and the existing coverage comparison.
+
+A materially changed implementation can therefore become eligible without
+invalidating a historical `PASS` for another task.
+
+For integration review, preserve conflict identity checks. Clean integration
+coverage that applies to an existing `PASS` cannot turn a refusal into
+approval.
+
+Reviewer id, provider, model, reasoning effort, owning Session, thread id,
+timestamps, and run id are excluded from the input-change decision. These
+values remain relevant to execution and provenance.
+
+When a matching refusal exists and the engine cannot establish current input
+identity, it will retain the blocked state and report the unavailable
+comparison. An unreadable digest is not evidence that the underlying work
+has changed.
+
+The restriction applies only to the affected review unit. Independent units
+continue through the existing parallel admission rules.
+
+**Rationale.** The refused operation concerns a particular set of reviewed
+inputs. Reusing the existing digest definitions gives the admission decision
+the same scope as the review evidence and avoids a second interpretation of
+what constitutes a change.
+
+**Alternatives considered**
+
+- A cooldown permits the same refused request after an arbitrary delay.
+- A session-local counter disappears after recovery and fails across sessions.
+- A restriction keyed by reviewer configuration can be cleared by a routing
+  change without addressing the reviewed work.
+- A workspace-wide restriction would unnecessarily block independent changes.
+
+### 6. Enforce the admission decision before explicit-start shortcuts
+
+Introduce one shared policy admission decision at the existing review start
+boundary. All activation paths will use it when the selected review unit and
+its authoritative record are known.
+
+| Entry point | Matching refusal behavior |
+| --- | --- |
+| Model `workflows start` | Return the existing refusal and recovery conditions |
+| Batch `start` with `all: true` | Report the affected unit as refused and continue other units |
+| Automatic trigger or watcher | Preserve the due unit without dispatch |
+| Turn close | Apply bounded refusal guidance without starting a reviewer |
+| Resume or interrupted-run adoption | Reconcile existing refusal evidence before activation |
+| Explicit operator recovery | Require fresh host confirmation and revalidation |
+| Status or projection | Report the refusal without executing any action |
+
+Check the refusal before the existing explicit-start bypass in
+`settledAtCurrentDigest()`, before creating a fresh review run or registering
+an explicit review retry, and before advancing a stored round through
+`explicitReview` or `explicitReviewConsumed`.
+
+A workflow that has legitimate earlier non-review steps may still execute
+those steps. The restriction applies when it reaches the affected review
+executor.
+
+Recheck the authoritative record at the scheduler's final activation boundary
+in `storedVerdictFor()` using the prepared inputs. This protects the interval
+between initial selection, snapshot preparation, and reviewer dispatch.
+
+A matching policy refusal takes precedence over an ordinary unconsumed
+explicit request. An explicit request rejected for this reason does not
+become pending work. Previously recorded model requests cannot repeatedly
+reactivate the refused unit after recovery.
+
+Reuse the existing admission serialization, live-review deduplication,
+publication checks, and cancellation binding. A refusal discovered after
+preparation releases any disposable snapshot through the normal cleanup
+path and preserves the existing record.
+
+A matching `PASS` continues to settle without another reviewer. Existing
+`FINDINGS`, ordinary terminal `ERROR`, and retryable transport behavior
+remain unchanged.
+
+**Rationale.** A check limited to the model tool would leave scheduler,
+recovery, batch, and automatic entry points capable of repeating the same
+request. The early check avoids unnecessary work and the final check protects
+against stale decisions.
+
+**Alternatives considered**
+
+- A scheduler-only check would still create misleading fresh runs and
+  repeated pending requests.
+- A tool-only check would give different results depending on the caller.
+- Persisting another explicit-retry flag without rechecking the authoritative
+  record would allow stale authorization to survive a changed outcome.
+
+### 7. Use a user-only command and host-confirmed one-round recovery
+
+Add the user-only command:
+
+`/workflows retry-policy <runId>`
+
+The command identifies the original refused review through its publishing
+run and authoritative record. It uses the existing `/workflows` command
+registration in `commands.ts` and `host/index.ts`. It introduces no new
+client interface, model tool action, or configuration setting.
+
+An ordinary model `workflows start` request never invokes this confirmation.
+Batch starts, watcher events, automatic recovery, and status reads never
+invoke it either.
+
+The command will:
+
+1. Validate the run id and resolve the affected review in the invoking
+   workspace using the existing authenticated run and review record readers.
+2. Verify that the authoritative record still identifies that refusal, the
+   selected review unit, its reviewed inputs, and the applicable reviewer
+   configuration.
+3. Reject an absent, superseded, unrelated, invalid, or already approved
+   record without dispatching a reviewer.
+4. Ask through the existing host `userQuestions` service whether the
+   underlying issue has been addressed and the operator authorizes one new
+   review of the unchanged inputs.
+5. Include the affected change, unit, reviewer, and digest in the bounded
+   confirmation question.
+6. Accept only an explicit affirmative `yes` response with no timeout.
+   A missing service, rejection, cancellation, timeout, or question failure
+   leaves the refusal intact.
+7. Re-read the authoritative record and recompute the reviewed-input
+   identity after confirmation, following the evidence revalidation pattern
+   used by `adoptChange()`.
+8. Under the existing admission serialization, verify that the refusal,
+   selected inputs, reviewer fingerprint, and originating host context are
+   still current. Reject a stale confirmation.
+9. Admit one fresh round through the normal review start path.
+
+The confirmation is a host-owned, single-use authorization bound to the
+specific refused record, reviewed-input identity, current reviewer
+configuration, and new admission. It is not a model-provided boolean or
+a reusable value in ordinary workflow context.
+
+Carry the authorization through the initial admission and final scheduler
+check for that round only. Consume it before reviewer activation. Discard
+it on cancellation, supersession, host disposal, or failed admission.
+A host restart cannot replay it.
+
+An operator-authorized round does not waive normal approval, snapshot,
+reviewer continuity, cancellation, or evidence checks. It does not authorize
+a provider substitution. A further policy refusal restores the same
+restriction immediately.
+
+While an authorized round is live, duplicate requests follow the existing
+live-review handling. A second confirmation cannot authorize another
+concurrent activation for the same unit.
+
+If a refused publishing run is unavailable or cannot be authenticated, the
+command reports that it cannot safely authorize the requested round. A
+legitimate reviewed-input change remains subject to ordinary admission.
+
+**Rationale.** External resolution can leave the reviewed artifacts unchanged.
+A host-confirmed action permits deliberate recovery while keeping ordinary
+agent requests incapable of supplying their own authorization.
+
+An explicit user command also avoids repeatedly interrupting the operator
+with confirmation prompts generated by a model retry loop.
+
+**Alternatives considered**
+
+- Requiring an artifact edit for every recovery would encourage meaningless
+  changes and would mishandle issues resolved externally.
+- Allowing a model-supplied override flag would defeat the admission guard.
+- Reusing `/workflows resume` would conflate a published terminal outcome
+  with an interrupted verdict-less run.
+- A persistent approval receipt would add a reusable authorization and
+  unnecessary lifecycle management.
+- A new review panel control would duplicate an existing host interaction
+  mechanism.
+
+### 8. Give each review phase a concrete evidence strategy
+
+Revise the three bundled review assets and the shared rubric in
+`renderReviewPrompt()` together.
+
+The review instructions will make each investigation answer a specific
+engineering question grounded in the approved change.
+
+| Phase | Primary evidence | Additional verification |
+| --- | --- | --- |
+| Whole specification | Proposal, design, delta specs, tasks, finding records, and relevant source contracts | Bounded read-only checks for unresolved feasibility questions |
+| Task or section | Covered tasks, implementation, accepted requirements, and existing tests | Isolated deterministic reproduction of a specific supported failure |
+| Integration | Combined behavior, component contracts, integration evidence, and applicable conflict resolution | Focused verification of interactions and combined failure paths |
+
+#### Whole-spec review
+
+The reviewer will examine whether the plan is internally consistent,
+implementable, complete, and testable.
+
+A specification contradiction can be established by identifying the
+incompatible requirements, the same supported input to which they apply,
+and the resulting failure to deliver the approved outcome.
+
+The instructions will distinguish a planned behavior from an existing
+implementation defect. A proposed implementation does not need to exist
+for its specification to pass.
+
+An executable check remains available when a specific feasibility question
+cannot be established by inspection. The reviewer will identify the question
+and use the smallest applicable read-only check.
+
+#### Task and section review
+
+The reviewer will verify implemented behavior against the approved tasks
+and established application contracts.
+
+Existing tests and isolated fixtures are the preferred starting point.
+A bounded additional reproduction is appropriate when those tests leave
+a concrete supported failure unresolved.
+
+Every implementation P0 still requires the existing level of reproducible
+evidence. The absence of a convenient fixture cannot justify suppressing
+a demonstrated failure or claiming that an unperformed check passed.
+
+#### Integration review
+
+The reviewer will examine the behavior resulting from combining the
+affected components, including shared state, lifecycle transitions, and
+required conflict-resolution evidence.
+
+Full and focused integration review retain their existing eligibility,
+comparison bounds, prior-finding requirements, and fallback rules.
+
+#### Shared guidance
+
+The common rendered rubric will own the severity thresholds, repair budget,
+repair order, safety constraints, and common verdict semantics.
+
+The phase assets will own phase-specific evidence selection, required
+coverage, and applicable examples. Existing output schema instructions
+remain authoritative and consistent across the rendered prompt.
+
+Remove redundant restatements where the shared rubric already supplies
+the same obligation. Avoid duplicating large command outputs or equivalent
+investigations once sufficient evidence exists.
+
+Preserve without semantic changes:
+
+- The review unit key and prepared digest.
+- The snapshot or live-worktree description.
+- `input.extra` and required contextual instructions.
+- Section coverage and task descriptions.
+- Every required change artifact and finding record.
+- Complete applicable prior-finding inventories and confirmations.
+- Existing diff bounds and unavailable-comparison behavior.
+- Managed merge conflict evidence.
+- The single fenced JSON verdict contract.
+- Reviewer thread identity and existing durable conversation history.
+
+No runtime keyword substitution, content filter, transcript deletion,
+automatic thread reset, or arbitrary investigation limit is introduced.
+
+**Rationale.** Phase-specific evidence selection improves review quality
+and limits unnecessary work while making the legitimate engineering purpose
+clear. It is independently useful even when the external provider's
+classification does not change.
+
+**Alternatives considered**
+
+- A universal prohibition on executable checks would weaken implementation
+  verification and some specification feasibility checks.
+- Fixed token or command limits could terminate a valid review before it
+  establishes required evidence.
+- Removing security language or weakening the blocking rubric would reduce
+  review quality and conceal relevant requirements.
+- Resetting the reviewer conversation would violate unit continuity and
+  lose prior review context.
+
+### 9. Express risk posture through application invariants
+
+Retain `## Risk posture` as the change's explicit description of its
+deployment assumptions, threat model, protected state, security and
+data-loss criteria, and P1 defect budget.
+
+Encourage authors to identify the supported initial state, operation,
+expected transition, observable outcome, and consequences of an incorrect
+result.
+
+For the representative workspace coordination change, the review can use
+the following application-level expectations.
+
+| Supported transition | Expected behavior |
+| --- | --- |
+| A manager moves to another workspace | Newly published information from the former workspace is unavailable to that manager |
+| A successor becomes the current manager | Only the eligible successor receives new coordination information |
+| A previously authorized session retains its history | Previously accepted messages remain readable |
+| A pending delivery has not been accepted | The applicable pending state and delivery evidence remain consistent |
+| A session becomes ineligible during delivery | The implementation re-evaluates eligibility before providing new information |
+
+The reviewer checks the same invariant across all applicable delivery,
+handover, follow-up, and dynamically assembled context paths.
+
+A reproduced disclosure of newly published information to an unauthorized
+session remains a blocking security failure. Previously accepted history
+retained according to the approved contract remains valid behavior.
+
+Changes affecting destructive operations, credentials, or external
+boundaries retain the existing posture requirement and missing-posture
+`plan-shape` finding.
+
+**Rationale.** Explicit application behavior gives authors and reviewers a
+shared basis for inspection and deterministic regression assertions.
+It also distinguishes required safety checks from unsupported speculation.
+
+**Alternatives considered**
+
+- Removing the risk posture section would discard approved deployment and
+  safety assumptions.
+- Applying a generic investigation checklist without reference to the
+  application's supported operations would expand review scope without
+  establishing whether the actual contract holds.
+
+### 10. Present the same recovery guidance on every workflow surface
+
+Use a shared bounded explanation for confirmed policy refusals.
+
+The explanation will identify the affected change, review unit, actual
+reviewer, `CYBER_POLICY`, the `permission` class, the reviewed digest,
+and the workspace-relative record reference.
+
+It will communicate that:
+
+- The provider refused the review.
+- No approval was produced.
+- Repeating the unchanged request is suspended.
+- The operator can inspect the stated objective, authorized scope,
+  application invariants, and supporting evidence.
+- A revised eligible review or deliberate host-confirmed recovery after
+  external resolution can start a new round.
+
+Replace unconditional retry instructions for this outcome in immediate
+failure messages, stored settlement, intake, recovery, status, review
+readiness, and turn-close guidance.
+
+The workflow status projection will carry only a validated indication
+of the confirmed refusal through its existing bounded diagnostic
+representation. It will preserve the `permission` failure class and
+existing wire allowlists. Arbitrary persisted error strings must not
+become trusted presentation fields.
+
+The native DSH settlement notice retains its existing delivery behavior.
+Workflows will not generate a second child settlement notice to compensate
+for the native diagnostic format.
+
+Ordinary `FINDINGS`, malformed reviewer output, exhausted transport errors,
+and other permission failures retain their applicable existing remedies.
+
+Update `docs/workflows.md` and `docs/codex-subagent.md` to document the
+failure classification, review preparation, deliberate recovery command,
+and investigation of suspected false positives through supported provider
+channels.
+
+Documentation will distinguish the observed provider decision from unknown
+trigger details and explain that diagnostic reports should exclude raw
+session transcripts, private source material, credentials, and tokens.
+
+**Rationale.** Consistent guidance prevents one surface from recommending
+an action another surface correctly refuses. It also makes the provider's
+decision understandable without exposing its raw response.
+
+## Risk posture
+
+### Deployment and trust model
+
+The supported deployment is an installed DSH setup running the shipped
+Workflows plugin and native Codex adapter on a local Host. Multiple root
+Sessions and concurrent independent review units may share a workspace.
+
+The provider controls its classification decisions. The adapter may rely
+on structured app-server failure facts. Workflows may rely on validated
+native lifecycle evidence, its existing authoritative review records,
+and host-mediated user answers within their established trust boundaries.
+
+Reviewed files, task descriptions, assistant output, free-form provider
+messages, model-supplied tool arguments, and historical transcript contents
+cannot authorize a policy recovery or establish a provider refusal on
+their own.
+
+### Safety and state-loss criteria
+
+The following reproduced failures within the supported deployment qualify
+as P0 under the existing rubric.
+
+- A policy-refused or incomplete review produces a `PASS`, portable
+  approval, or successful gate evidence.
+- An automatic or ordinary model-initiated request dispatches another
+  reviewer against unchanged inputs covered by a current policy refusal.
+- A stale, forged, cancelled, or replayed confirmation authorizes a
+  review that the operator did not approve.
+- A refusal is silently redirected to another provider or reviewer.
+- Failure handling exposes credentials, private provider response bodies,
+  or reviewed content through a newly introduced diagnostic.
+- Recovery loses or overwrites authoritative review evidence and causes
+  incorrect approval or unauthorized dispatch.
+- Revised review guidance suppresses a demonstrated security violation,
+  data-loss failure, or other existing blocking defect.
+- Reviewer activation continues contrary to an applicable recorded stop.
+
+A demonstrated non-blocking defect remains P1. Unsupported hypothetical
+failures do not become findings.
+
+### Review budget
+
+The existing budget of one initial review and at most one repair and
+re-review applies to each unit. Only a reproduced in-envelope P0 blocks
+approval. The additional P1-only repair budget is zero.
+
+The policy admission restriction is an outcome-specific safety rule.
+It does not impose a numerical cap on otherwise eligible engine review
+rounds. Only a current `PASS` satisfies the review obligation.
+
+## Risks / Trade-offs
+
+- [The provider continues to refuse a legitimate review] → Preserve the
+  explicit diagnostic, document supported investigation and recovery, and
+  evaluate acceptance through deterministic local behavior without requiring
+  a particular external classification outcome.
+
+- [An unrelated failure is classified as a cybersecurity refusal] → Require
+  explicit structured provider evidence, recognize only the trusted native
+  diagnostic form, and cover negative classifications with regression tests.
+
+- [A continued child reports an earlier turn's failure] → Correlate the
+  accepted message, consuming turn, target child, and applicable activation.
+  Discard unrelated events and clean up observers on every exit path.
+
+- [A supported runtime exposes less diagnostic information] → Exercise
+  both native execution paths against the supported runtime contracts.
+  Preserve unknown failure handling when trustworthy evidence is absent.
+
+- [A later write accidentally clears an unchanged refusal] → Use the
+  existing normalized, scoped, and prepared digest calculations with exact
+  coverage and conflict identity checks.
+
+- [A legitimate repair remains blocked by historical task settlement] →
+  Compare current implementation inputs during explicit policy recovery
+  without changing historical task approval semantics.
+
+- [Two sessions race to restart the same refused unit] → Revalidate under
+  existing admission serialization and repeat the check before activation.
+  Preserve live-run deduplication and authoritative publication ordering.
+
+- [A confirmation becomes stale while the operator is answering] → Re-read
+  the record, reviewed inputs, reviewer fingerprint, and live coverage after
+  the answer. Reject changed evidence and consume authorization once.
+
+- [An operator cannot recover an unchanged review because the publishing
+  run is unavailable] → Fail closed for that override and report the missing
+  authenticated evidence. Preserve ordinary admission for revised inputs.
+
+- [Additional digest checks increase start latency] → Perform policy-specific
+  comparisons only when a validated refusal record exists and reuse already
+  prepared input facts whenever available.
+
+- [Shorter instructions weaken review coverage] → Test complete rendered
+  prompts, preserve mandatory evidence and severity rules, and include
+  positive and negative application-level review examples.
+
+- [The maintained Codex fork diverges from upstream] → Keep the adapter
+  change limited to failure fact propagation and terminal code selection.
+  Record it in the existing fork maintenance procedure and protocol tests.
+
+## Verification Strategy
+
+### Adapter failure propagation
+
+Extend `packages/plugin-codex-subagent/test/codex-subagent.test.ts` and the
+existing protocol fixtures with synthetic app-server responses.
+
+Verify:
+
+- An explicit `cyberPolicy` turn produces `CYBER_POLICY`.
+- Native code-only diagnostic projection preserves the classification.
+- Partial progress and usage do not produce a successful completion.
+- Authentication, sandbox, other policy, quota, service, and unknown
+  failures remain distinguishable.
+- Cancellation and disposal retain their existing behavior.
+- A failed request starts no additional Codex turn.
+- Diagnostics exclude raw provider bodies and sensitive fixture values.
+
+### Native reviewer execution
+
+Extend the existing subagent adapter and reviewer thread evidence tests.
+
+Exercise both initial activation and continued child execution, including
+an accepted message whose events arrive before admission resolves.
+
+Cover stale manual follow-ups, unrelated child events, cancellation,
+rejected admission, teardown, and a later successful round on the same
+usable reviewer child.
+
+Assert that only the matching failed review turn supplies policy evidence
+and that no observer survives settlement.
+
+### Classification and scheduling
+
+Extend the review queue and scheduler suites with the exact native
+diagnostic representation, with and without HTTP status.
+
+Assert `permission`, `transient: false`, one settled attempt, zero retry
+timers, zero fallback activations, and preservation of the policy code
+in the local record.
+
+Use negative fixtures for generic `UNKNOWN`, unrelated permission errors,
+untrusted text containing `CYBER_POLICY`, and ordinary transient capacity
+failures. Verify that eligible transient failures still exercise bounded
+retry and the configured fallback.
+
+### Admission, settlement, and recovery
+
+Exercise the complete review lifecycle using temporary workspaces and
+synthetic reviewer outcomes.
+
+Cover:
+
+- Repeated explicit model starts.
+- Automatic starts with `reviewAutostart` enabled and disabled.
+- Batch starts containing both refused and eligible units.
+- Cross-session requests and reviewer configuration changes.
+- Interrupted runs and the record-before-run-file crash window.
+- Unconsumed explicit retries and load-time adoption.
+- Whole-spec checkbox normalization and unrelated worktree writes.
+- Changed reviewed artifacts, task implementation, section coverage,
+  and integration conflict identity.
+- Current `PASS` reuse and unchanged historical task approvals.
+- Preservation of the refused record and absence of portable approval.
+- Concurrent admission and superseded publication.
+- Bounded close, status, intake, and recovery guidance.
+
+The representative incident regression will deliver a confirmed policy
+failure and then issue the ordinary explicit starts that previously created
+additional review rounds. The provider activation count must remain one
+for the unchanged refused inputs.
+
+### Operator-confirmed recovery
+
+Extend the existing user-command and host question tests.
+
+Verify:
+
+- A validated refused run can request confirmation.
+- Ordinary model starts and status reads never request confirmation.
+- Missing question service, rejection, timeout, cancellation, and invalid
+  answers dispatch no reviewer.
+- A stale record, changed digest, changed reviewer, or superseded run
+  invalidates a pending confirmation.
+- One confirmed authorization admits at most one fresh round.
+- Concurrent requests cannot reuse confirmation.
+- A restart cannot replay authorization.
+- A further policy refusal immediately restores the restriction.
+- A successful authorized review still requires a valid digest-bound verdict.
+
+### Review instructions and evidence quality
+
+Extend `packages/plugin-workflows/test/assets.test.ts` and the existing
+rendered prompt suites for all three review phases.
+
+Verify phase-specific evidence selection, shared severity consistency,
+read-only boundaries, required artifact coverage, digest and unit-key
+placement, `input.extra`, complete prior findings, focused confirmations,
+conflict evidence, and the existing verdict schema.
+
+Use a synthetic workspace coordination example with an eligible manager,
+a workspace transition, a successor, previously accepted history, and
+newly published information.
+
+The fixtures must distinguish intended historical retention from a
+reproduced unauthorized disclosure. The latter remains a P0 with concrete
+evidence. A supported plan contradiction must remain reviewable through
+inspection without requiring an unimplemented feature to execute.
+
+Prompt acceptance examines the resulting instructions and required
+engineering behavior. It must not rely on prohibited-word lists or a
+guaranteed live provider response.
+
+### Documentation and integration
+
+Review the updated troubleshooting and authoring examples against the
+implemented diagnostics and actual user command.
+
+Run the affected suites during implementation and handoff. Run the full
+repository gate once on the integrated revision at the configured worker
+pool, followed by generated-output and repository validation.
+
+Perform any live acceptance only after the build has settled and outside
+an active review. Use the supported development host and isolated test
+data. Do not modify the live Desktop profile or replay private incident
+transcripts.
+
+## Migration Plan
+
+1. Update the maintained Codex adapter fork and its protocol regression
+   fixtures through the documented patch procedure.
+2. Deliver native reviewer failure propagation, classification, record-aware
+   settlement, admission restrictions, and host-confirmed recovery together.
+3. Update the bundled review instructions, shared rubric, regression fixtures,
+   and operator documentation.
+4. Regenerate the shipped setup composition and vendored outputs through
+   the existing generation and build commands.
+5. Run the integration gate, `pnpm gen:check`, and the applicable repository
+   validators before release.
+6. Distribute the changes through the normal versioned setup release.
+
+No change to `packages/setup/defaults.yml`, reviewer configuration, DSH
+engine range, or external provider selection is required.
+
+Existing records remain readable. Historical `UNKNOWN` errors retain their
+existing behavior because they lack trustworthy evidence of the original
+provider classification. The implementation does not inspect private
+rollout logs to backfill those records.
+
+New policy refusal records retain the existing `permission` failure class
+and bounded error representation. No persistent schema migration, session
+reset, thread deletion, or profile rewrite is required.
+
+Rollback follows the existing setup version downgrade procedure. An older
+version may no longer enforce the new policy-specific admission restriction
+or display its recovery guidance. Existing successful approvals and review
+records remain subject to their existing validity checks.
