@@ -2930,6 +2930,17 @@ export function apply(
   ): Promise<boolean> => {
     const stored = run.steps.find((step) => step.id === reviewStep.id)
     if (stored?.state !== 'done' || stored.evidence?.kind !== 'record') return true
+    if (
+      stored.evidence.detail ===
+      'recovered from the portable approval; the local record was never written'
+    ) {
+      const recovered = portableRecoveredEvidence(workspace, reviewStep.evidence, run.context)
+      return (
+        recovered !== undefined &&
+        recovered.path === stored.evidence.path &&
+        recovered.detail === stored.evidence.detail
+      )
+    }
     const contract = passContractOf(reviewStep.evidence ?? { kind: 'declaration' })
     if (contract === undefined) return true
     const check = await verifyEvidence(contract, {
