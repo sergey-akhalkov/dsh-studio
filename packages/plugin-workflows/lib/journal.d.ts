@@ -147,6 +147,7 @@ export declare class Journal {
     private readonly readText;
     private readonly truncateFile;
     private readonly listFiles;
+    private readonly statFile;
     private readonly renameFile;
     private readonly removeFile;
     private readonly queues;

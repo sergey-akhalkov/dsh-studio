@@ -677,6 +677,33 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     expect(listCalls).toBeLessThanOrEqual(1)
   })
 
+  it('does not rotate on a stale size estimate after another instance rotated the file', async () => {
+    const workspace = await tempWorkspace()
+    const proto = new Journal()
+    const { record } = proto.record({
+      at: 1,
+      session: 'session-1',
+      kind: 'tools/pre-execute',
+      subject: 'read',
+      summary: 'entry',
+      bytes: 5,
+      truncated: false,
+    })
+    const lineBytes = Buffer.byteLength(`${JSON.stringify(record)}\n`, 'utf8')
+    const maxSessionBytes = lineBytes * 3
+    const first = new Journal({ maxSessionBytes })
+    for (let index = 0; index < 3; index += 1) {
+      expect((await first.append(workspace, record)).ok).toBe(true)
+    }
+    const second = new Journal({ maxSessionBytes })
+    expect((await second.append(workspace, record)).ok).toBe(true)
+    expect((await first.append(workspace, record)).ok).toBe(true)
+    const { records } = await first.read(workspace, 'session-1', 0, 10)
+    expect(records).toHaveLength(5)
+    const files = await readdir(eventsDirectory(workspace))
+    expect(files.filter((name) => name.startsWith('session-1.jsonl'))).toHaveLength(2)
+  })
+
   it('rotates a full session file and keeps its newest records readable', async () => {
     const workspace = await tempWorkspace()
     const journal = new Journal({ maxSessionBytes: 260 })

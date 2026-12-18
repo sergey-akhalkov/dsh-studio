@@ -161,8 +161,25 @@ async function listJournalFiles(directory: string): Promise<JournalFileInfo[]> {
   }
 }
 
+async function statJournalFile(
+  file: string,
+): Promise<{ size: number; mtimeMs: number } | undefined> {
+  try {
+    const info = await stat(file)
+    return { size: info.size, mtimeMs: info.mtimeMs }
+  } catch {
+    return undefined
+  }
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+interface JournalMaintenance {
+  readonly sizes: Map<string, number>
+  total: number
+  lastAt: number
 }
 
 /** The text a tool result carries, without any structured payload. */
@@ -272,13 +289,13 @@ export class Journal {
   private readonly readText: (file: string) => Promise<string>
   private readonly truncateFile: (file: string, size: number) => Promise<void>
   private readonly listFiles: (directory: string) => Promise<JournalFileInfo[]>
+  private readonly statFile: (
+    file: string,
+  ) => Promise<{ size: number; mtimeMs: number } | undefined>
   private readonly renameFile: (from: string, to: string) => Promise<void>
   private readonly removeFile: (file: string) => Promise<void>
   private readonly queues = new Map<string, Promise<unknown>>()
-  private readonly maintenance = new Map<
-    string,
-    { readonly sizes: Map<string, number>; lastAt: number }
-  >()
+  private readonly maintenance = new Map<string, JournalMaintenance>()
   /** Session files whose last append left a torn line that must be repaired. */
   private readonly repairNeeded = new Set<string>()
   /** Session files whose trailing boundary this instance has already validated. */
@@ -294,6 +311,7 @@ export class Journal {
     this.readText = options.readText ?? ((file) => readFile(file, 'utf8'))
     this.truncateFile = options.truncateFile ?? ((file, size) => truncate(file, size))
     this.listFiles = options.listFiles ?? listJournalFiles
+    this.statFile = options.statFile ?? statJournalFile
     this.renameFile = options.renameFile ?? ((from, to) => rename(from, to))
     this.removeFile = options.removeFile ?? ((file) => unlink(file))
   }
@@ -356,23 +374,27 @@ export class Journal {
       // never remove a readable record. Maintenance uses in-memory size
       // estimates; a full list/stat scan runs on the first append, when the
       // workspace cap is reached, and periodically for retention.
+      // shortcut: cross-process workspace cap/age is refreshed on the periodic
+      // scan, not on every append; upgrade to a shared journal index if strict
+      // cross-process enforcement on each write is required.
       let state = this.maintenance.get(directory)
       const first = state === undefined
       if (state === undefined) {
-        state = { sizes: new Map(), lastAt: 0 }
+        state = { sizes: new Map(), total: 0, lastAt: 0 }
         this.maintenance.set(directory, state)
       }
       if (first) {
         await this.prune(directory, state)
       } else {
-        state.sizes.set(file, (state.sizes.get(file) ?? 0) + Buffer.byteLength(line, 'utf8'))
+        const added = Buffer.byteLength(line, 'utf8')
+        state.sizes.set(file, (state.sizes.get(file) ?? 0) + added)
+        state.total += added
       }
       await this.rotateIfNeeded(file, state).catch(() => undefined)
-      const total = [...state.sizes.values()].reduce((sum, size) => sum + size, 0)
       if (
         !first &&
-        (total > this.maxWorkspaceBytes ||
-          this.now() - state.lastAt >= Math.min(this.retentionMs, 60_000))
+        (state.total > this.maxWorkspaceBytes ||
+          this.now() - state.lastAt >= Math.min(this.retentionMs, 5_000))
       ) {
         await this.prune(directory, state)
       }
@@ -408,11 +430,13 @@ export class Journal {
   }
 
   /** Rotate the current file to `.1` once its estimated size exceeds the per-session cap. */
-  private async rotateIfNeeded(
-    file: string,
-    state: { readonly sizes: Map<string, number>; lastAt: number },
-  ): Promise<void> {
-    const size = state.sizes.get(file) ?? 0
+  private async rotateIfNeeded(file: string, state: JournalMaintenance): Promise<void> {
+    const estimated = state.sizes.get(file) ?? 0
+    const actual = await this.statFile(file)
+    if (actual === undefined) return
+    const size = actual.size
+    state.total += size - estimated
+    state.sizes.set(file, size)
     if (size <= this.maxSessionBytes) return
     const rotated = `${file}.1`
     await this.removeFile(rotated).catch(() => undefined)
@@ -423,10 +447,7 @@ export class Journal {
   }
 
   /** Drop expired files, then the oldest files until the workspace cap holds. */
-  private async prune(
-    directory: string,
-    state: { readonly sizes: Map<string, number>; lastAt: number },
-  ): Promise<void> {
+  private async prune(directory: string, state: JournalMaintenance): Promise<void> {
     try {
       for (;;) {
         const files = (await this.listFiles(directory)).filter((file) => isJournalFile(file.name))
@@ -456,7 +477,11 @@ export class Journal {
         }
         if (!removed) {
           state.sizes.clear()
-          for (const file of files) state.sizes.set(join(directory, file.name), file.size)
+          state.total = 0
+          for (const file of files) {
+            state.sizes.set(join(directory, file.name), file.size)
+            state.total += file.size
+          }
           state.lastAt = this.now()
           return
         }

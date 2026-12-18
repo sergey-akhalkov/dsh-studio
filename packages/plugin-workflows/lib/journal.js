@@ -52,6 +52,15 @@ async function listJournalFiles(directory) {
         return [];
     }
 }
+async function statJournalFile(file) {
+    try {
+        const info = await stat(file);
+        return { size: info.size, mtimeMs: info.mtimeMs };
+    }
+    catch {
+        return undefined;
+    }
+}
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -160,6 +169,7 @@ export class Journal {
     readText;
     truncateFile;
     listFiles;
+    statFile;
     renameFile;
     removeFile;
     queues = new Map();
@@ -178,6 +188,7 @@ export class Journal {
         this.readText = options.readText ?? ((file) => readFile(file, 'utf8'));
         this.truncateFile = options.truncateFile ?? ((file, size) => truncate(file, size));
         this.listFiles = options.listFiles ?? listJournalFiles;
+        this.statFile = options.statFile ?? statJournalFile;
         this.renameFile = options.renameFile ?? ((from, to) => rename(from, to));
         this.removeFile = options.removeFile ?? ((file) => unlink(file));
     }
@@ -239,23 +250,27 @@ export class Journal {
             // never remove a readable record. Maintenance uses in-memory size
             // estimates; a full list/stat scan runs on the first append, when the
             // workspace cap is reached, and periodically for retention.
+            // shortcut: cross-process workspace cap/age is refreshed on the periodic
+            // scan, not on every append; upgrade to a shared journal index if strict
+            // cross-process enforcement on each write is required.
             let state = this.maintenance.get(directory);
             const first = state === undefined;
             if (state === undefined) {
-                state = { sizes: new Map(), lastAt: 0 };
+                state = { sizes: new Map(), total: 0, lastAt: 0 };
                 this.maintenance.set(directory, state);
             }
             if (first) {
                 await this.prune(directory, state);
             }
             else {
-                state.sizes.set(file, (state.sizes.get(file) ?? 0) + Buffer.byteLength(line, 'utf8'));
+                const added = Buffer.byteLength(line, 'utf8');
+                state.sizes.set(file, (state.sizes.get(file) ?? 0) + added);
+                state.total += added;
             }
             await this.rotateIfNeeded(file, state).catch(() => undefined);
-            const total = [...state.sizes.values()].reduce((sum, size) => sum + size, 0);
             if (!first &&
-                (total > this.maxWorkspaceBytes ||
-                    this.now() - state.lastAt >= Math.min(this.retentionMs, 60_000))) {
+                (state.total > this.maxWorkspaceBytes ||
+                    this.now() - state.lastAt >= Math.min(this.retentionMs, 5_000))) {
                 await this.prune(directory, state);
             }
         });
@@ -294,7 +309,13 @@ export class Journal {
     }
     /** Rotate the current file to `.1` once its estimated size exceeds the per-session cap. */
     async rotateIfNeeded(file, state) {
-        const size = state.sizes.get(file) ?? 0;
+        const estimated = state.sizes.get(file) ?? 0;
+        const actual = await this.statFile(file);
+        if (actual === undefined)
+            return;
+        const size = actual.size;
+        state.total += size - estimated;
+        state.sizes.set(file, size);
         if (size <= this.maxSessionBytes)
             return;
         const rotated = `${file}.1`;
@@ -339,8 +360,11 @@ export class Journal {
                 }
                 if (!removed) {
                     state.sizes.clear();
-                    for (const file of files)
+                    state.total = 0;
+                    for (const file of files) {
                         state.sizes.set(join(directory, file.name), file.size);
+                        state.total += file.size;
+                    }
                     state.lastAt = this.now();
                     return;
                 }

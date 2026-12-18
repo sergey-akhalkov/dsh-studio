@@ -12446,13 +12446,34 @@ export function apply(
           ...(entryTurn === undefined ? {} : { turn: entryTurn }),
           ...(command === undefined ? {} : { command }),
         }
-        const previews = definitions.map((definition) => ({
-          definition,
-          evaluation: evaluateDefinitionTrigger(definition, observed, {
-            isDuplicate: () => false,
-          }),
-        }))
+        const previewMetrics = turnMetrics.get(sessionId)
+        const previews = definitions.map((definition) => {
+          const applicability =
+            definition.trigger.applicability === 'checkpoint-required'
+              ? checkpointRequired({
+                  toolCalls: previewMetrics?.toolCalls ?? 0,
+                  ...(previewMetrics?.lastTool === undefined
+                    ? {}
+                    : { lastTool: previewMetrics.lastTool }),
+                  ...(previewMetrics?.lastAskOutcome === undefined
+                    ? {}
+                    : { lastAskOutcome: previewMetrics.lastAskOutcome }),
+                  written: previewMetrics?.written ?? 0,
+                  workers: previewMetrics?.workers ?? 0,
+                })
+              : undefined
+          return {
+            definition,
+            evaluation: evaluateDefinitionTrigger(definition, observed, {
+              ...(applicability === undefined ? {} : { applicability }),
+              isDuplicate: () => false,
+            }),
+          }
+        })
         const couldAct = previews.some(({ evaluation }) => evaluation.matched)
+        if (cancelled()) {
+          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        }
         if (!couldAct) {
           const triggerRows: TriggerEvaluationRecord[] = previews.map(
             ({ definition, evaluation }) => ({
@@ -13066,18 +13087,27 @@ export function apply(
                 archiveAuth = undefined
               }
             }
-            const decision = await decideArchiveAuthorization(workspace, archive.change, {
-              ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
-              definitions,
+            const releaseArchive = await acquireAdmission(workspace, {
+              session: sessionId,
+              ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             })
-            if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
-            const integrationRefusal = await integrationArchiveRefusal(
-              workspace,
-              archive.change,
-              definitions,
-            )
-            if (integrationRefusal !== undefined) {
-              return { kind: 'deny', reason: integrationRefusal }
+            try {
+              const decision = await decideArchiveAuthorization(workspace, archive.change, {
+                ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
+                definitions,
+              })
+              if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+              const integrationRefusal = await integrationArchiveRefusal(
+                workspace,
+                archive.change,
+                definitions,
+              )
+              if (integrationRefusal !== undefined) {
+                return { kind: 'deny', reason: integrationRefusal }
+              }
+            } finally {
+              await releaseArchive()
             }
           }
           const managedMerge = await managedMergeDecision(workspace, command)
