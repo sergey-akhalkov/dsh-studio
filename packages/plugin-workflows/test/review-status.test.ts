@@ -8,6 +8,7 @@ import {
   type Definition,
   loadShippedDefinitions,
   type RecordEvidence,
+  validateDefinition,
   withSource,
 } from '../src/host/definitions.ts'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
@@ -3221,5 +3222,298 @@ describe('review-cycle diagnostics projection', () => {
     )
     expect(verified[0]).not.toHaveProperty('reviewMode')
     expect(verified[0]).not.toHaveProperty('durations')
+  })
+})
+
+describe('review history diagnostic identity', () => {
+  const auth = HostAuth.fromKey(Buffer.from('a'.repeat(64), 'hex'))
+  const reviewer = async (workspace: string, runId: string) =>
+    await readAuthenticatedRun(workspace, runId, auth)
+  const phases = (requestedAt: number, admittedAt: number) => ({
+    requestedAt,
+    admittedAt,
+    snapshotPreparedAt: admittedAt,
+  })
+  const record = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+    rule: 'spec-review',
+    change: 'auth',
+    phase: 'spec',
+    scope: 'whole',
+    verdict: 'PASS',
+    findings: [],
+    digest: 'a'.repeat(64),
+    reviewer: 'codex',
+    target: { provider: 'codex-subagent' },
+    time: '2026-11-18T20:55:00.000Z',
+    ...overrides,
+  })
+
+  it('keeps two completed phases of one signed run on their own step diagnostics', async () => {
+    const workspace = await tempWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'two-phase-process',
+      name: 'Two phase process',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'spec-review',
+          title: 'Spec phase',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole', phase: 'spec' },
+          evidence: {
+            kind: 'record',
+            rule: 'two-phase-process',
+            change: '{name}',
+            phase: 'spec',
+            scope: 'whole',
+            digest: 'current',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/two-phase-process/{name}/spec.json',
+          },
+          next: 'quality-review',
+          blockTurnClose: true,
+        },
+        {
+          id: 'quality-review',
+          title: 'Quality phase',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole', phase: 'quality' },
+          evidence: {
+            kind: 'record',
+            rule: 'two-phase-process',
+            change: '{name}',
+            phase: 'quality',
+            scope: 'whole',
+            digest: 'current',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/two-phase-process/{name}/quality.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const definitions = [...shipped, definition]
+    const run = createRun({
+      definition: { id: definition.id, name: definition.name, version: definition.version },
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['spec-review', 'quality-review'],
+      now: 1_000,
+    })
+    const signed: WorkflowRun = {
+      ...run,
+      steps: run.steps.map((step) =>
+        step.id === 'spec-review'
+          ? {
+              ...step,
+              state: 'done' as const,
+              reviewMode: 'snapshot' as const,
+              phases: phases(100, 110),
+            }
+          : {
+              ...step,
+              state: 'done' as const,
+              reviewMode: 'live' as const,
+              fallbackReason: 'scratch-ignore' as const,
+              phases: phases(200, 260),
+            },
+      ),
+    }
+    await writeRun(workspace, signed, auth)
+    for (const [phase, minute] of [
+      ['spec', '01'],
+      ['quality', '02'],
+    ] as const) {
+      await writeJson(workspace, `.dsh/workflows/records/two-phase-process/auth/${phase}.json`, {
+        definition: 'two-phase-process',
+        rule: 'two-phase-process',
+        change: 'auth',
+        phase,
+        scope: 'whole',
+        verdict: 'PASS',
+        findings: [],
+        digest: 'a'.repeat(64),
+        target: { provider: 'codex-subagent' },
+        session: 'session-1',
+        runId: run.id,
+        time: `2026-11-18T20:${minute}:00.000Z`,
+        settledAt: `2026-11-18T20:${minute}:30.000Z`,
+      })
+    }
+    const inMemory = signed.steps.map((step) =>
+      settled(
+        workspace,
+        {
+          run: signed,
+          verdict: 'PASS',
+          findings: 0,
+          classes: [],
+          attempt: 1,
+          stepId: step.id,
+          settledAt: 500,
+        },
+        definitions,
+      ),
+    )
+    const beforeHistory = await enrichSettledReviewDiagnostics(
+      workspace,
+      inMemory.filter((entry): entry is ReviewSettledEntry => entry !== undefined),
+      definitions,
+      reviewer,
+    )
+    expect(beforeHistory.find((entry) => entry.reviewMode === 'snapshot')).toMatchObject({
+      reviewMode: 'snapshot',
+      durations: { admission: 10 },
+    })
+    expect(beforeHistory.find((entry) => entry.reviewMode === 'live')).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      durations: { admission: 60 },
+    })
+    const afterRestart = await enrichSettledReviewDiagnostics(
+      workspace,
+      await settledFromRecords(workspace, definitions, reviewer),
+      definitions,
+      reviewer,
+    )
+    expect(afterRestart.find((entry) => entry.reviewMode === 'snapshot')).toMatchObject({
+      reviewMode: 'snapshot',
+      durations: { admission: 10 },
+    })
+    expect(afterRestart.find((entry) => entry.reviewMode === 'live')).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      durations: { admission: 60 },
+    })
+  })
+
+  it('withholds signed diagnostics from a record written to another definition store', async () => {
+    for (const [recordDefinition, expected] of [
+      ['another-spec', false],
+      ['spec-review', true],
+    ] as const) {
+      const workspace = await tempWorkspace()
+      const definition = definitionOf('spec-review')
+      const reviewStep = definition.steps.find((step) => step.executor === 'review')
+      if (reviewStep === undefined) throw new Error('spec-review has no review step')
+      const base = createRun({
+        definition: { id: definition.id, name: definition.name, version: definition.version },
+        trigger: definition.trigger.kind,
+        session: 'session-1',
+        workspace,
+        context: { name: 'auth' },
+        steps: definition.steps.map((step) => step.id),
+        now: 1_000,
+      })
+      const signed: WorkflowRun = {
+        ...base,
+        steps: base.steps.map((step) =>
+          step.id === reviewStep.id
+            ? {
+                ...step,
+                state: 'done' as const,
+                reviewMode: 'live' as const,
+                fallbackReason: 'scratch-ignore' as const,
+                phases: phases(200, 260),
+              }
+            : step,
+        ),
+      }
+      await writeRun(workspace, signed, auth)
+      await writeJson(workspace, `.dsh/workflows/records/${recordDefinition}/auth/spec.json`, {
+        ...record({
+          definition: recordDefinition,
+          rule: recordDefinition,
+          session: signed.session,
+          runId: signed.id,
+        }),
+      })
+      const entries = await settledFromRecords(workspace, shipped, reviewer)
+      expect(entries[0]?.verdict).toBe('PASS')
+      if (expected) {
+        expect(entries[0]).toMatchObject({
+          reviewMode: 'live',
+          fallbackReason: 'scratch-ignore',
+          durations: { admission: 60 },
+        })
+      } else {
+        expect(entries[0]).not.toHaveProperty('reviewMode')
+        expect(entries[0]).not.toHaveProperty('durations')
+      }
+    }
+  })
+
+  it('withholds section diagnostics when the record task set differs, including empty', async () => {
+    const taskA = taskId('Lane A task')
+    const taskB = taskId('Lane B task')
+    for (const ids of [[], [taskA]] as const) {
+      const workspace = await tempWorkspace()
+      const definition = definitionOf('task-review')
+      const reviewStep = definition.steps.find((step) => step.executor === 'review')
+      if (reviewStep === undefined) throw new Error('task-review has no review step')
+      const run = createRun({
+        definition: { id: definition.id, name: definition.name, version: definition.version },
+        trigger: 'fs.change',
+        session: 'session-1',
+        workspace,
+        context: {
+          name: 'auth',
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskId: sectionRecordId('1'),
+          taskIds: [taskA, taskB],
+        },
+        steps: ['review', 'complete-review'],
+        now: 1_000,
+      })
+      const signed: WorkflowRun = {
+        ...run,
+        steps: run.steps.map((step) =>
+          step.id === reviewStep.id
+            ? {
+                ...step,
+                state: 'done' as const,
+                reviewMode: 'live' as const,
+                fallbackReason: 'scratch-ignore' as const,
+                phases: phases(200, 260),
+              }
+            : step,
+        ),
+      }
+      await writeRun(workspace, signed, auth)
+      await writeJson(
+        workspace,
+        `.dsh/workflows/records/task-review/auth/tasks/${sectionRecordId('1')}.json`,
+        record({
+          definition: 'task-review',
+          rule: 'task-review',
+          phase: 'task',
+          scope: 'task',
+          taskId: sectionRecordId('1'),
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskIds: ids,
+          session: 'session-1',
+          runId: signed.id,
+        }),
+      )
+      const entries = await settledFromRecords(workspace, shipped, reviewer)
+      expect(entries[0]?.verdict).toBe('PASS')
+      expect(entries[0]).not.toHaveProperty('reviewMode')
+      expect(entries[0]).not.toHaveProperty('durations')
+      expect(entries[0]?.unitKey).toBe(`section:${sectionRecordId('1')}`)
+    }
   })
 })

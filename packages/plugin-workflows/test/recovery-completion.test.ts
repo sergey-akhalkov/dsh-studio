@@ -1757,4 +1757,89 @@ describe('completion evidence phases and deferral', { timeout: 300_000 }, () => 
     expect(settled?.status).not.toBe('completed')
     expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
   })
+
+  it('does not auto-complete a local review copy whose complete-review step is a tool', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await approvedWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'local-tool-review',
+      name: 'Local tool review',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        allowTools: ['shell'],
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/local-tool-review/{name}/tasks/{taskId}.json',
+          },
+          next: 'complete-review',
+          blockTurnClose: true,
+        },
+        {
+          id: 'complete-review',
+          title: 'Run the completion tool',
+          executor: 'tool',
+          tool: { name: 'shell', command: 'echo task-review-coverage' },
+          evidence: { kind: 'check', source: 'task-review-coverage' },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    registerTestDefinition({ source: 'workflows-test', definitions: [definition] })
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const run = settleStep(
+      createRun({
+        definition: definition.id,
+        trigger: 'turn.stopping',
+        session: 'session-tool',
+        workspace,
+        context: { name: 'auth', taskId: TASK_ID, section: '1', taskIds: [TASK_ID] },
+        steps: ['review', 'complete-review'],
+        now: 1_000,
+      }),
+      'review',
+      'done',
+      { at: 1_100 },
+    )
+    await writeRun(workspace, run, auth)
+    const activations: string[] = []
+    apply(
+      fakeHost(workspace, {
+        subagents: {
+          getProvider: () => ({ capabilities: { agentOptions: false } }),
+          startActivation: async () => {
+            activations.push('started')
+            throw new Error('automatic completion must not activate a reviewer')
+          },
+        },
+      }).ctx as never,
+      { reviewers: { codex: { provider: 'codex-subagent' } } },
+    )
+    await waitForRunStatus(workspace, run.id, (current) => current.status !== 'running')
+    const settled = await readAuthenticatedRun(workspace, run.id, auth)
+    expect(settled?.status).not.toBe('completed')
+    expect(settled?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+    expect(activations).toEqual([])
+  })
 })

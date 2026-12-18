@@ -37,6 +37,7 @@ import {
   concentratedFindingClasses,
   currentReviewUnitDigests,
   localReviewRecordPath,
+  reviewPhase,
   type SectionReview,
   sanitizeReviewText,
   workspacePattern,
@@ -1765,29 +1766,53 @@ function stepDiagnostics(
   }
 }
 
-function reviewStepFor(
+interface ReviewEntryIdentity {
+  readonly stepId?: string
+  readonly covered?: readonly string[]
+}
+
+/** The signed step identity behind one in-memory row; never serialized. */
+const reviewEntryIdentities = new WeakMap<object, ReviewEntryIdentity>()
+
+function rememberReviewIdentity<T extends object>(entry: T, identity: ReviewEntryIdentity): T {
+  reviewEntryIdentities.set(entry, identity)
+  return entry
+}
+
+function copyReviewIdentity<T extends object>(from: object, to: T): T {
+  const identity = reviewEntryIdentities.get(from)
+  if (identity !== undefined) reviewEntryIdentities.set(to, identity)
+  return to
+}
+
+function settledEntryKey(entry: Pick<ReviewSettledEntry, 'runId' | 'unit'>): string {
+  const identity = reviewEntryIdentities.get(entry)
+  return `${entry.runId}\u0000${entry.unit}${identity?.stepId === undefined ? '' : `\u0000${identity.stepId}`}`
+}
+
+function reviewStepForEntry(
   definition: Definition,
-  unit: ReviewLiveEntry['unit'],
-  run: WorkflowRun,
+  entry: Pick<ReviewLiveEntry, 'unit' | 'store'> & object,
 ): Step | undefined {
-  const steps = definition.steps.filter(
-    (step) => step.executor === 'review' && unitOf(step) === unit,
-  )
+  const steps = definition.steps.filter((step) => step.executor === 'review')
   if (steps.length === 0) return undefined
-  if (steps.length === 1) return steps[0]
-  // A run with several steps of the same unit: the pending one is executing,
-  // otherwise the one whose stored step carries diagnostics.
-  return (
-    steps.find((step) => {
-      const stored = run.steps.find((entry) => entry.id === step.id)
-      return stored !== undefined && (stored.state === 'open' || stored.state === 'blocked')
-    }) ??
-    steps.find((step) => {
-      const stored = run.steps.find((entry) => entry.id === step.id)
-      return stored !== undefined && stepDiagnostics(stored, definition).durations !== undefined
-    }) ??
-    steps[0]
+  const identity = reviewEntryIdentities.get(entry)
+  if (identity?.stepId !== undefined) {
+    const step = steps.find((candidate) => candidate.id === identity.stepId)
+    if (step === undefined || unitOf(step) !== entry.unit) return undefined
+    if (entry.store !== undefined && reviewStoreOf(definition, step) !== entry.store) {
+      return undefined
+    }
+    return step
+  }
+  // Rows restored from disk carry their exact signed step; a plain row is
+  // accepted only when unit and store identify one review step unambiguously.
+  const matches = steps.filter(
+    (step) =>
+      unitOf(step) === entry.unit &&
+      (entry.store === undefined || reviewStoreOf(definition, step) === entry.store),
   )
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 type DiagnosticFields = {
@@ -1812,6 +1837,7 @@ async function verifiedDiagnostics(
     | 'session'
     | 'change'
     | 'definition'
+    | 'store'
     | 'unit'
     | 'unitKey'
     | 'covered'
@@ -1825,6 +1851,8 @@ async function verifiedDiagnostics(
   const definition = definitions.find((candidate) => candidate.id === entry.definition)
   if (definition === undefined) return {}
   const run = await authenticatedRun(workspace, entry.runId).catch(() => undefined)
+  const identity = reviewEntryIdentities.get(entry)
+  const expectedCovered = identity?.covered ?? entry.covered
   if (
     run === undefined ||
     run.id !== entry.runId ||
@@ -1832,16 +1860,16 @@ async function verifiedDiagnostics(
     run.context.name !== entry.change ||
     (entry.session !== '' && run.session !== entry.session) ||
     (entry.unitKey !== undefined && entry.unitKey !== unitKeyOf(run.context)) ||
-    (entry.covered !== undefined &&
+    (expectedCovered !== undefined &&
       (() => {
         const actual = new Set(coveredIdsOf(run.context))
-        const expected = new Set(entry.covered)
+        const expected = new Set(expectedCovered)
         return actual.size !== expected.size || [...expected].some((id) => !actual.has(id))
       })())
   ) {
     return {}
   }
-  const step = reviewStepFor(definition, entry.unit, run)
+  const step = reviewStepForEntry(definition, entry)
   if (step === undefined) return {}
   return stepDiagnostics(
     run.steps.find((candidate) => candidate.id === step.id),
@@ -1853,7 +1881,7 @@ function withVerifiedDiagnostics<T extends DiagnosticFields>(
   entry: T,
   diagnostics: Pick<ReviewLiveEntry, 'reviewMode' | 'fallbackReason' | 'durations'>,
 ): T {
-  return { ...withoutDiagnostics(entry), ...diagnostics }
+  return copyReviewIdentity(entry, { ...withoutDiagnostics(entry), ...diagnostics })
 }
 
 /**
@@ -2042,6 +2070,7 @@ export function live(workspace: string, source: ReviewLiveSource): ReviewLiveEnt
       ...(ageMs === undefined ? {} : { ageMs }),
       ...(expired ? { expired: true, expiryReason: REVIEW_LIVE_EXPIRED_REASON } : {}),
     }
+    rememberReviewIdentity(entry, { stepId: step.id, covered })
     // A unit can be both running and waited on; the first entry a client picks
     // for that unit must be the running one, never its waiter.
     if (liveness.state === 'waiting') waiting.push(entry)
@@ -2076,7 +2105,7 @@ export function settled(
   const unitKey = unitKeyOf(run.context)
   const covered = coveredIdsOf(run.context)
   const stored = run.steps.find((entry) => entry.id === step.id)
-  return {
+  const entry: ReviewSettledEntry = {
     session: run.session,
     runId: run.id,
     change,
@@ -2100,6 +2129,7 @@ export function settled(
     settledAt: new Date(facts.settledAt).toISOString(),
     ...stepDiagnostics(stored, definition),
   }
+  return rememberReviewIdentity(entry, { stepId: step.id, covered })
 }
 
 /**
@@ -2153,7 +2183,7 @@ export function mergeSettledReviews(
   cap = MAX_RETAINED_REVIEWS,
 ): ReviewSettledEntry[] {
   const byUnit = new Map<string, ReviewSettledEntry>()
-  const keyOf = (entry: ReviewSettledEntry): string => `${entry.runId}\u0000${entry.unit}`
+  const keyOf = (entry: ReviewSettledEntry): string => settledEntryKey(entry)
   for (const entry of [...memory, ...durable]) {
     const prior = byUnit.get(keyOf(entry))
     if (prior === undefined) {
@@ -2162,7 +2192,7 @@ export function mergeSettledReviews(
     }
     // The in-memory row wins, but identity fields the durable record knows and
     // the memory copy omitted are preserved: coverage must not lose the digest.
-    byUnit.set(keyOf(entry), {
+    const merged: ReviewSettledEntry = {
       ...prior,
       ...(prior.digest === undefined && entry.digest !== undefined ? { digest: entry.digest } : {}),
       ...(prior.scopeDigest === undefined && entry.scopeDigest !== undefined
@@ -2180,7 +2210,10 @@ export function mergeSettledReviews(
       ...(prior.durations === undefined && entry.durations !== undefined
         ? { durations: entry.durations }
         : {}),
-    })
+    }
+    const identity = reviewEntryIdentities.get(prior) ?? reviewEntryIdentities.get(entry)
+    if (identity !== undefined) reviewEntryIdentities.set(merged, identity)
+    byUnit.set(keyOf(entry), merged)
   }
   return [...byUnit.values()]
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
@@ -2196,10 +2229,7 @@ export function retainSettledReview(
   entry: ReviewSettledEntry,
   cap = MAX_RETAINED_REVIEWS,
 ): ReviewSettledEntry[] {
-  return [
-    entry,
-    ...previous.filter((row) => !(row.runId === entry.runId && row.unit === entry.unit)),
-  ]
+  return [entry, ...previous.filter((row) => settledEntryKey(row) !== settledEntryKey(entry))]
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
     .slice(0, cap)
 }
@@ -2440,10 +2470,25 @@ export async function settledFromRecords(
       // producing workflow may differ from the record's store (change-intake
       // writes the spec-review store), so prefer the run's own definition.
       const producer = definitions.find((entry) => entry.id === meta?.definitionId)
-      const reviewStep =
-        (producer ?? definition)?.steps
-          .filter((entry) => entry.executor === 'review')
-          .find((entry) => unitOf(entry) === unit) ?? undefined
+      const producerDefinition = producer ?? definition
+      const reviewSteps =
+        producerDefinition?.steps.filter((entry) => entry.executor === 'review') ?? []
+      let matchingStep: Step | undefined
+      if (producerDefinition !== undefined) {
+        try {
+          matchingStep = reviewSteps.find(
+            (entry) =>
+              unitOf(entry) === unit &&
+              reviewStoreOf(producerDefinition, entry) === key &&
+              (phase === undefined ||
+                reviewPhase(entry.review?.scope ?? 'whole', entry.review?.phase) === phase),
+          )
+        } catch {
+          // Legacy partial definitions may omit settings/evidence.
+          matchingStep = undefined
+        }
+      }
+      const reviewStep = matchingStep ?? reviewSteps.find((entry) => unitOf(entry) === unit)
       const stepAt = reviewStep === undefined ? undefined : meta?.stepAt?.get(reviewStep.id)
       const settledAtFinal = canonicalTimestamp(raw.settledAt) ?? stepAt ?? settledAt
       const label = nonEmpty(raw.sectionTitle) ?? taskId
@@ -2506,17 +2551,25 @@ export async function settledFromRecords(
           ? {}
           : await verifiedDiagnostics(
               workspace,
-              {
-                runId: suppliedRunId,
-                session,
-                change,
-                definition: producer?.id ?? key,
-                unit,
-              },
+              rememberReviewIdentity(
+                {
+                  runId: suppliedRunId,
+                  session,
+                  change,
+                  definition: producer?.id ?? key,
+                  store: key,
+                  unit,
+                  ...(unitKey === undefined ? {} : { unitKey }),
+                },
+                {
+                  ...(matchingStep === undefined ? {} : { stepId: matchingStep.id }),
+                  covered: coveredIds,
+                },
+              ),
               definitions,
               authenticatedRun,
             )
-      entries.push({
+      const entry: ReviewSettledEntry = {
         session,
         runId,
         change,
@@ -2539,14 +2592,18 @@ export async function settledFromRecords(
         classes: concentratedFindingClasses(findings as readonly { class?: unknown }[]).classes,
         settledAt: settledAtFinal,
         ...diagnostics,
-      })
+      }
+      if (matchingStep !== undefined) {
+        rememberReviewIdentity(entry, { stepId: matchingStep.id, covered: coveredIds })
+      }
+      entries.push(entry)
     } catch {}
   }
   const seen = new Set<string>()
   return entries
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
     .filter((entry) => {
-      const key = `${entry.runId}\u0000${entry.unit}`
+      const key = settledEntryKey(entry)
       if (seen.has(key)) return false
       seen.add(key)
       return true

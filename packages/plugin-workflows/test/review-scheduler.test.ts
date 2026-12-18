@@ -47,6 +47,7 @@ import {
   type ReviewPhases,
   resetReviewActivation,
   reviewDurations,
+  setRunStatus,
   stampReviewPhase,
   type WorkflowRun,
 } from '../src/host/runs.ts'
@@ -495,6 +496,16 @@ describe('review scheduler', () => {
       persistEntered = resolve
     })
     let pause = false
+    let waitingOtherTask = createRun({
+      definition: def.id,
+      trigger: 'turn.stopping',
+      session: 'session-other',
+      workspace: root,
+      context: { name: 'auth', taskId: 'another-task' },
+      steps: ['review'],
+      now: 2_000,
+    })
+    let waitingCheck: Promise<void> = Promise.resolve()
     const scheduler = scheduledWithSignals(
       {
         enabled: true,
@@ -511,7 +522,15 @@ describe('review scheduler', () => {
         // Arm the gate only once the PASS is published: the next queue write is
         // the final persistence, not the earlier running-state write.
         onRecordedReview: (_workspace, result) => {
-          if (result.record?.verdict === 'PASS') pause = true
+          if (result.record?.verdict === 'PASS') {
+            pause = true
+            // A waiting run of another task observes the publication barrier
+            // before deciding whether its coverage can complete.
+            waitingCheck = scheduler.whenPublicationsSettled(root).then(() => {
+              if (statuses.at(-1)?.state === 'discarded') return
+              waitingOtherTask = setRunStatus(waitingOtherTask, 'completed', Date.now())
+            })
+          }
         },
         persistReviewAttempts: async () => {
           if (!pause) return
@@ -552,12 +571,17 @@ describe('review scheduler', () => {
       digest,
     })
     await entered
+    expect(scheduler.publicationsBusy(root)).toBe(true)
+    expect(waitingOtherTask.status).toBe('running')
     scheduler.fence(run.id)
     releasePersist?.()
     await waitFor(async () => statuses.length === 1, 5_000)
+    await waitingCheck
     expect(statuses[0]).toMatchObject({ state: 'discarded', attempt: 1 })
     expect(statuses[0]).not.toHaveProperty('verdict')
     expect(statuses[0]).not.toHaveProperty('recordPath')
+    expect(waitingOtherTask.status).toBe('running')
+    expect(waitingOtherTask.steps[0]?.state).toBe('open')
     scheduler.dispose()
   })
 

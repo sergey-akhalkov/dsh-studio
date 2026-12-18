@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
+import { acquireFileLock } from '../src/host/admission-lock.ts'
 import { type FetchRoute, LIVE_REVIEWS_ROUTE } from '../src/host/api.ts'
 import { validateDefinition } from '../src/host/definitions.ts'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
@@ -23,6 +24,7 @@ import {
   readAuthenticatedRun,
   setRunStatus,
   settleStep,
+  stampReviewPhase,
   type WorkflowRun,
   writeRun,
 } from '../src/host/runs.ts'
@@ -57,6 +59,93 @@ vi.mock('../src/host/approval-store.ts', async (importOriginal) => {
   }
 })
 
+const fsFaults = vi.hoisted(() => ({
+  pauseRead: undefined as Promise<void> | undefined,
+  pauseReadFor: undefined as ((path: string) => boolean) | undefined,
+  onReadPaused: undefined as (() => void) | undefined,
+  failReadFor: undefined as ((path: string) => boolean) | undefined,
+  pauseWrite: undefined as Promise<void> | undefined,
+  pauseWriteFor: undefined as ((path: string) => boolean) | undefined,
+  onWritePaused: undefined as (() => void) | undefined,
+  pauseRename: undefined as Promise<void> | undefined,
+  pauseRenameFor: undefined as ((path: string) => boolean) | undefined,
+  onRenamePaused: undefined as ((path: string) => void) | undefined,
+  pauseStat: undefined as Promise<void> | undefined,
+  pauseStatFor: undefined as ((path: string) => boolean) | undefined,
+  onStatPaused: undefined as (() => void) | undefined,
+  failWriteFor: undefined as ((path: string) => boolean) | undefined,
+}))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const normalize = (value: unknown): string => String(value).replaceAll('\\', '/')
+  return {
+    ...actual,
+    readFile: (async (...args: Parameters<typeof actual.readFile>) => {
+      const target = normalize(args[0])
+      if (fsFaults.failReadFor?.(target) === true) {
+        throw Object.assign(new Error('simulated run-store read failure'), { code: 'EIO' })
+      }
+      if (
+        fsFaults.pauseRead !== undefined &&
+        (fsFaults.pauseReadFor === undefined || fsFaults.pauseReadFor(target))
+      ) {
+        const wait = fsFaults.pauseRead
+        fsFaults.pauseRead = undefined
+        fsFaults.onReadPaused?.()
+        await wait
+      }
+      return actual.readFile(...args)
+    }) as typeof actual.readFile,
+    writeFile: (async (...args: Parameters<typeof actual.writeFile>) => {
+      const target = normalize(args[0])
+      if (fsFaults.failWriteFor?.(target) === true) {
+        throw Object.assign(new Error('simulated run-store write failure'), { code: 'EIO' })
+      }
+      if (
+        fsFaults.pauseWrite !== undefined &&
+        (fsFaults.pauseWriteFor === undefined || fsFaults.pauseWriteFor(target))
+      ) {
+        const wait = fsFaults.pauseWrite
+        fsFaults.pauseWrite = undefined
+        fsFaults.onWritePaused?.()
+        await wait
+        if (fsFaults.failWriteFor?.(target) === true) {
+          throw Object.assign(new Error('simulated run-store write failure'), { code: 'EIO' })
+        }
+      }
+      return actual.writeFile(...args)
+    }) as typeof actual.writeFile,
+    rename: (async (...args: Parameters<typeof actual.rename>) => {
+      const renamed = await actual.rename(...args)
+      const target = normalize(args[1])
+      if (
+        fsFaults.pauseRename !== undefined &&
+        (fsFaults.pauseRenameFor === undefined || fsFaults.pauseRenameFor(target))
+      ) {
+        const wait = fsFaults.pauseRename
+        fsFaults.pauseRename = undefined
+        fsFaults.onRenamePaused?.(target)
+        await wait
+      }
+      return renamed
+    }) as typeof actual.rename,
+    stat: (async (...args: Parameters<typeof actual.stat>) => {
+      const target = normalize(args[0])
+      if (
+        fsFaults.pauseStat !== undefined &&
+        (fsFaults.pauseStatFor === undefined || fsFaults.pauseStatFor(target))
+      ) {
+        const wait = fsFaults.pauseStat
+        fsFaults.pauseStat = undefined
+        fsFaults.onStatPaused?.()
+        await wait
+      }
+      return actual.stat(...args)
+    }) as typeof actual.stat,
+  }
+})
+
 const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
 
 async function waitUntilBounded(
@@ -69,6 +158,53 @@ async function waitUntilBounded(
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   return await check()
+}
+
+async function writeTaskApproval(workspace: string, taskId: string, minute = '01'): Promise<void> {
+  const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+  await mkdir(reviews, { recursive: true })
+  await writeFile(
+    join(reviews, `${taskId}.json`),
+    `${JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      time: `2026-11-19T09:${minute}:00.000Z`,
+    })}\n`,
+    'utf8',
+  )
+}
+
+async function seedWaitingCompletion(
+  workspace: string,
+  definition: ReturnType<typeof validateDefinition>,
+  session = 'session-1',
+): Promise<WorkflowRun> {
+  const firstTask = taskIdOf('Task')
+  const secondTask = taskIdOf('Second task')
+  const run = createRun({
+    definition: { id: definition.id, name: definition.name, version: definition.version },
+    trigger: 'turn.stopping',
+    session,
+    workspace,
+    context: {
+      name: 'auth',
+      section: '1',
+      sectionTitle: '1. Engine (lane 1, owns `src/**`)',
+      taskId: sectionRecordId('1'),
+      taskIds: [firstTask, secondTask],
+    },
+    steps: ['review', 'complete-review'],
+    now: Date.now(),
+  })
+  const seeded = settleStep(run, 'review', 'done', { at: Date.now() })
+  await writeRun(workspace, seeded, HostAuth.fromKey(Buffer.from(KEY, 'hex')))
+  return seeded
 }
 
 function apply(
@@ -120,6 +256,20 @@ function isWindowsBusy(error: unknown): boolean {
 
 afterEach(async () => {
   delete process.env.DSH_WORKFLOWS_HOST_KEY
+  fsFaults.pauseRead = undefined
+  fsFaults.pauseReadFor = undefined
+  fsFaults.onReadPaused = undefined
+  fsFaults.failReadFor = undefined
+  fsFaults.pauseWrite = undefined
+  fsFaults.pauseWriteFor = undefined
+  fsFaults.onWritePaused = undefined
+  fsFaults.pauseRename = undefined
+  fsFaults.pauseRenameFor = undefined
+  fsFaults.onRenamePaused = undefined
+  fsFaults.pauseStat = undefined
+  fsFaults.pauseStatFor = undefined
+  fsFaults.onStatPaused = undefined
+  fsFaults.failWriteFor = undefined
   for (const cleanup of DEFINITION_CLEANUPS.splice(0)) cleanup()
   for (let index = EFFECT_CLEANUPS.length - 1; index >= 0; index -= 1) {
     try {
@@ -4160,6 +4310,587 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       unregister()
     }
   }, 300_000)
+
+  it('keeps a live review running when an explicit start repeats before the held reviewer finishes', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      const firstTask = taskIdOf('Task')
+      // A prior portable PASS exists but no local record was ever written.
+      await writeTaskApproval(workspace, firstTask)
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const start = async (): Promise<string | undefined> => {
+        const started = await tool?.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+          { agent: host.agent, signal: new AbortController().signal },
+        )
+        return /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      }
+      const runId = await start()
+      if (runId === undefined) throw new Error('the start named no run')
+      await host.waitForActivation(1)
+      // The repeated start reuses the held live reviewer, never settles its
+      // open step from the older portable approval.
+      expect(await start()).toBe(runId)
+      expect(
+        await waitUntilBounded(async () => {
+          const stored = await readAuthenticatedRun(workspace, runId, auth)
+          return stored?.status === 'completed'
+        }, 800),
+      ).toBe(false)
+      const live = await readAuthenticatedRun(workspace, runId, auth)
+      expect(['running', 'blocked']).toContain(live?.status)
+      expect(live?.steps.find((step) => step.id === 'review')?.state).not.toBe('done')
+      expect(live?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+      expect(host.digests).toHaveLength(1)
+      host.releases[0]?.()
+      await host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.status === 'completed',
+      )
+      expect((await readAuthenticatedRun(workspace, runId, auth))?.status).toBe('completed')
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('does not complete a waiting run when its stored PASS was replaced by FINDINGS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const secondText = 'Second task'
+    await writeFile(
+      join(workspace, 'openspec/changes/auth/tasks.md'),
+      `# Tasks\n\n## 1. Engine (lane 1, owns \`src/**\`)\n\n- [x] 1.1 Task\n- [x] 1.2 ${secondText}\n`,
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'second task'], { cwd: workspace, stdio: 'ignore' })
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const firstTask = taskIdOf('Task')
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      host.releases[0]?.()
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === runId &&
+          event.run.steps.find((step) => step.id === 'review')?.state === 'done',
+      )
+      const accepted = await readAuthenticatedRun(workspace, runId, auth)
+      const review = accepted?.steps.find((step) => step.id === 'review')
+      if (review?.evidence?.kind !== 'record') throw new Error('the local record is missing')
+      const recordPath = join(workspace, review.evidence.path)
+      const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+      await writeFile(
+        recordPath,
+        `${JSON.stringify({
+          ...record,
+          verdict: 'FINDINGS',
+          findings: [
+            {
+              severity: 'P0',
+              class: 'state-persistence',
+              title: 'the accepted verdict was replaced',
+              evidence: 'evidence',
+              fix: 'fix',
+            },
+          ],
+        })}\n`,
+        'utf8',
+      )
+      const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+      const first = JSON.parse(
+        await readFile(join(reviews, `${firstTask}.json`), 'utf8'),
+      ) as Record<string, unknown>
+      const secondTask = taskIdOf(secondText)
+      await writeFile(
+        join(reviews, `${secondTask}.json`),
+        `${JSON.stringify({ ...first, taskId: secondTask }, null, 2)}\n`,
+        'utf8',
+      )
+      await host.watches.wait(() => true)
+      for (const trigger of host.watchTriggers) trigger.changed()
+      const completedEvents = host.signals.runs
+        .values()
+        .filter((event) => event.run.id === runId && event.run.status === 'completed')
+      expect(await waitUntilBounded(async () => completedEvents.length > 0, 800)).toBe(false)
+      const stored = await readAuthenticatedRun(workspace, runId, auth)
+      expect(stored?.status).not.toBe('completed')
+      expect(stored?.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+      expect(
+        host.signals.runs
+          .values()
+          .filter((event) => event.run.id === runId && event.run.status === 'completed'),
+      ).toHaveLength(0)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('retries completion after an unrelated run-store change during the approval event', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const secondText = 'Second task'
+    await writeFile(
+      join(workspace, 'openspec/changes/auth/tasks.md'),
+      `# Tasks\n\n## 1. Engine (lane 1, owns \`src/**\`)\n\n- [x] 1.1 Task\n- [x] 1.2 ${secondText}\n`,
+      'utf8',
+    )
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'second task'], { cwd: workspace, stdio: 'ignore' })
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      const waiting = await seedWaitingCompletion(workspace, definition, 'session-waiting')
+      const unrelated = createRun({
+        definition: { id: definition.id, name: definition.name, version: definition.version },
+        trigger: 'turn.stopping',
+        session: 'unrelated-session',
+        workspace,
+        context: { name: 'unrelated' },
+        steps: ['review', 'complete-review'],
+        now: Date.now(),
+      })
+      await writeRun(workspace, unrelated, auth)
+      let releaseStat: () => void = () => undefined
+      const statGate = new Promise<void>((resolve) => {
+        releaseStat = resolve
+      })
+      let paused = false
+      let pausedOnce = false
+      fsFaults.pauseStat = statGate
+      fsFaults.pauseStatFor = (path) => {
+        if (pausedOnce) return false
+        if (!path.includes('/workflows/runs/') || !path.endsWith('.json')) return false
+        if (path.includes(waiting.id) || path.includes(unrelated.id)) {
+          pausedOnce = true
+          paused = true
+          return true
+        }
+        return false
+      }
+      await host.watches.wait(() => true)
+      await writeTaskApproval(workspace, firstTask, '01')
+      await writeTaskApproval(workspace, secondTask, '02')
+      for (const trigger of host.watchTriggers) trigger.changed()
+      expect(await waitUntilBounded(() => paused, 5_000)).toBe(true)
+      // Change the history revision while the completion event is listing runs.
+      await writeRun(workspace, { ...unrelated, updatedAt: Date.now() + 1_000 }, auth)
+      releaseStat()
+      const completedEvent = await host.signals.waitForRun(
+        (event) => event.run.id === waiting.id && event.run.status === 'completed',
+      )
+      expect(completedEvent.run.session).toBe('session-waiting')
+      expect((await readAuthenticatedRun(workspace, waiting.id, auth))?.status).toBe('completed')
+    } finally {
+      fsFaults.pauseStat = undefined
+      fsFaults.pauseStatFor = undefined
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('settles both waiting owners once after a parallel publication interrupts recovery', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const secondText = 'Second task'
+    const changeDir = join(workspace, 'openspec/changes/auth')
+    await writeFile(
+      join(changeDir, 'tasks.md'),
+      `# Tasks\n\n## 1. Engine (lane 1, owns \`src/**\`)\n\n- [x] 1.1 Task\n- [x] 1.2 ${secondText}\n`,
+      'utf8',
+    )
+    const otherDir = join(workspace, 'openspec/changes/other')
+    await mkdir(join(otherDir, 'specs', 'other'), { recursive: true })
+    await writeFile(join(otherDir, 'proposal.md'), '# Other proposal\n', 'utf8')
+    await writeFile(join(otherDir, 'design.md'), '# Other design\n', 'utf8')
+    await writeFile(join(otherDir, 'specs', 'other', 'spec.md'), '# Other spec\n', 'utf8')
+    await writeFile(
+      join(otherDir, 'tasks.md'),
+      '# Tasks\n\n## 1. Other\n\n- [x] 1.1 Other task\n',
+      'utf8',
+    )
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    git('add', '-A')
+    git('commit', '-m', 'second task and other change')
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releaseFirstWrite: () => void = () => undefined
+    let releasePublication: () => void = () => undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      const runA = await seedWaitingCompletion(workspace, definition, 'session-a')
+      const runB = await seedWaitingCompletion(workspace, definition, 'session-b')
+      await host.watches.wait(() => true)
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const otherStarted = await tool?.execute(
+        {
+          action: 'start',
+          definitionId: definition.id,
+          change: 'other',
+          task: taskIdOf('Other task'),
+        },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const otherRunId = /run (\S+) started/u.exec(otherStarted?.text ?? '')?.[1]
+      if (otherRunId === undefined) throw new Error('the other review named no run')
+      await host.waitForActivation(1)
+      // Hold the first ordinary coverage write after its rename is durable.
+      const firstWriteGate = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve
+      })
+      let firstPausedId: string | undefined
+      fsFaults.pauseRename = firstWriteGate
+      fsFaults.pauseRenameFor = (path) => {
+        if (!path.endsWith('.json')) return false
+        if (path.includes(runA.id)) {
+          firstPausedId = runA.id
+          return true
+        }
+        if (path.includes(runB.id)) {
+          firstPausedId = runB.id
+          return true
+        }
+        return false
+      }
+      fsFaults.onRenamePaused = (path) => {
+        firstPausedId = path.includes(runA.id) ? runA.id : runB.id
+      }
+      // Hold the other change's publication in its local record write.
+      const publicationGate = new Promise<void>((resolve) => {
+        releasePublication = resolve
+      })
+      let publicationPaused = false
+      fsFaults.pauseWrite = publicationGate
+      fsFaults.pauseWriteFor = (path) =>
+        path.includes('/workflows/records/') && path.includes('/other/')
+      fsFaults.onWritePaused = () => {
+        publicationPaused = true
+      }
+      await writeTaskApproval(workspace, firstTask, '01')
+      await writeTaskApproval(workspace, secondTask, '02')
+      for (const trigger of host.watchTriggers) trigger.changed()
+      expect(await waitUntilBounded(() => firstPausedId !== undefined, 5_000)).toBe(true)
+      // Start the parallel publication while the first completion is paused
+      // just after its coverage write.
+      host.releases[0]?.()
+      expect(await waitUntilBounded(() => publicationPaused, 5_000)).toBe(true)
+      releaseFirstWrite()
+      const firstId = firstPausedId as string
+      const secondId = firstId === runA.id ? runB.id : runA.id
+      expect(
+        await waitUntilBounded(async () => {
+          const stored = await readAuthenticatedRun(workspace, firstId, auth)
+          const step = stored?.steps.find((entry) => entry.id === 'review')
+          const coverage = stored?.steps.find((entry) => entry.id === 'complete-review')
+          return (
+            stored?.status === 'running' &&
+            coverage?.state === 'done' &&
+            step?.phases?.coverageAt !== undefined &&
+            step.phases.settledAt === undefined
+          )
+        }, 5_000),
+      ).toBe(true)
+      // The parallel change finishes its publication; both waiting runs must
+      // settle themselves once without another approval or close event.
+      releasePublication()
+      const completedA = await host.signals.waitForRun(
+        (event) => event.run.id === runA.id && event.run.status === 'completed',
+      )
+      const completedB = await host.signals.waitForRun(
+        (event) => event.run.id === runB.id && event.run.status === 'completed',
+      )
+      expect(completedA.run.session).toBe('session-a')
+      expect(completedB.run.session).toBe('session-b')
+      expect(
+        host.signals.runs
+          .values()
+          .filter((event) => event.run.id === runA.id && event.run.status === 'completed'),
+      ).toHaveLength(1)
+      expect(
+        host.signals.runs
+          .values()
+          .filter((event) => event.run.id === runB.id && event.run.status === 'completed'),
+      ).toHaveLength(1)
+      expect((await readAuthenticatedRun(workspace, secondId, auth))?.status).toBe('completed')
+      expect((await readAuthenticatedRun(workspace, firstId, auth))?.status).toBe('completed')
+      expect(otherRunId).toBeDefined()
+    } finally {
+      fsFaults.pauseRename = undefined
+      fsFaults.pauseRenameFor = undefined
+      fsFaults.onRenamePaused = undefined
+      fsFaults.pauseWrite = undefined
+      fsFaults.pauseWriteFor = undefined
+      fsFaults.onWritePaused = undefined
+      fsFaults.failWriteFor = undefined
+      releaseFirstWrite()
+      releasePublication()
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('finishes an intermediate post-coverage run on a second startup without reactivation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const firstTask = taskIdOf('Task')
+    const secondTask = taskIdOf(secondText)
+    await writeTaskApproval(workspace, firstTask, '01')
+    await writeTaskApproval(workspace, secondTask, '02')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const seeded = await seedWaitingCompletion(workspace, definition, 'session-interrupted')
+    let runWrites = 0
+    fsFaults.failWriteFor = (path) => {
+      if (!path.includes(seeded.id) || !path.endsWith('.tmp')) return false
+      runWrites += 1
+      return runWrites === 3
+    }
+    const host1 = delayedReviewHost(workspace, 'PASS')
+    const host2 = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host1.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      expect(
+        await waitUntilBounded(async () => {
+          const stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+          const review = stored?.steps.find((step) => step.id === 'review')
+          const coverage = stored?.steps.find((step) => step.id === 'complete-review')
+          return (
+            runWrites >= 3 &&
+            stored?.status === 'running' &&
+            coverage?.state === 'done' &&
+            review?.phases?.coverageAt !== undefined &&
+            review.phases.settledAt === undefined
+          )
+        }, 8_000),
+      ).toBe(true)
+      expect(
+        host1.signals.runs
+          .values()
+          .filter((event) => event.run.id === seeded.id && event.run.status === 'completed'),
+      ).toHaveLength(0)
+      fsFaults.failWriteFor = undefined
+      const completedOnRestart = host2.signals.waitForRun(
+        (event) => event.run.id === seeded.id && event.run.status === 'completed',
+      )
+      apply(host2.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await completedOnRestart
+      const settled = await readAuthenticatedRun(workspace, seeded.id, auth)
+      expect(settled?.status).toBe('completed')
+      expect(settled?.session).toBe('session-interrupted')
+      expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+      expect(settled?.steps.find((step) => step.id === 'review')?.phases?.settledAt).toBeTypeOf(
+        'number',
+      )
+      expect(host2.digests).toEqual([])
+    } finally {
+      fsFaults.failWriteFor = undefined
+      for (const release of host1.releases) release()
+      for (const release of host2.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('completes an interrupted task review on load when the missing approval arrives between loads', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const firstTask = taskIdOf('Task')
+    const secondTask = taskIdOf(secondText)
+    await writeTaskApproval(workspace, firstTask, '01')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const seeded = await seedWaitingCompletion(workspace, definition, 'session-load')
+    await writeRun(workspace, setRunStatus(seeded, 'interrupted', Date.now()), auth)
+    const host1 = delayedReviewHost(workspace, 'PASS')
+    const host2 = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host1.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await host1.watches.wait(() => true)
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const stillInterrupted = await readAuthenticatedRun(workspace, seeded.id, auth)
+      expect(stillInterrupted?.status).toBe('interrupted')
+      expect(
+        stillInterrupted?.steps.find((step) => step.id === 'review')?.phases?.coverageAt,
+      ).toBeUndefined()
+      await writeTaskApproval(workspace, secondTask, '02')
+      const completedOnLoad = host2.signals.waitForRun(
+        (event) => event.run.id === seeded.id && event.run.status === 'completed',
+      )
+      apply(host2.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await completedOnLoad
+      const settled = await readAuthenticatedRun(workspace, seeded.id, auth)
+      expect(settled?.status).toBe('completed')
+      expect(settled?.session).toBe('session-load')
+      expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+      expect(host2.digests).toEqual([])
+    } finally {
+      for (const release of host1.releases) release()
+      for (const release of host2.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('finalizes a recovered PASS instead of persisting an unsettled intermediate run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const hostGen = delayedReviewHost(workspace, 'PASS')
+    const hostRecover = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(hostGen.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const firstTask = taskIdOf('Task')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      await hostGen.watches.wait(() => true)
+      const tool = hostGen.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+        { agent: hostGen.agent, signal: new AbortController().signal },
+      )
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the generation review did not start')
+      await hostGen.waitForActivation(1)
+      hostGen.releases[0]?.()
+      await hostGen.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.status === 'completed',
+      )
+      const generated = await readAuthenticatedRun(workspace, runId, auth)
+      const generatedReview = generated?.steps.find((step) => step.id === 'review')
+      if (generatedReview?.evidence?.kind !== 'record') {
+        throw new Error('the generation record is missing')
+      }
+      const recordPath = join(workspace, generatedReview.evidence.path).replaceAll('\\', '/')
+      // The record was published, but the crash left the signed run unsettled.
+      const crashed = {
+        ...generated,
+        status: 'running' as const,
+        steps: generated.steps.map((step) => {
+          const {
+            evidence: _evidence,
+            settlement: _settlement,
+            phases: _phases,
+            failureClass: _failureClass,
+            reason: _reason,
+            ...rest
+          } = step
+          return { ...rest, state: 'open' as const }
+        }),
+        updatedAt: Date.now() + 5_000,
+      } as WorkflowRun
+      await writeRun(workspace, crashed, auth)
+      let recordReadFailed = false
+      fsFaults.failReadFor = (path) => {
+        if (path !== recordPath) return false
+        recordReadFailed = true
+        return true
+      }
+      apply(hostRecover.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      expect(await waitUntilBounded(() => recordReadFailed, 8_000)).toBe(true)
+      fsFaults.failReadFor = undefined
+      const recoverTool = hostRecover.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      await recoverTool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+        { agent: hostRecover.agent, signal: new AbortController().signal },
+      )
+      const settled = await readAuthenticatedRun(workspace, runId, auth)
+      expect(settled?.status).toBe('completed')
+      expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+      expect(settled?.steps.find((step) => step.id === 'review')?.phases?.settledAt).toBeTypeOf(
+        'number',
+      )
+      expect(hostRecover.digests).toEqual([])
+      expect(hostRecover.releases).toHaveLength(0)
+    } finally {
+      fsFaults.failReadFor = undefined
+      for (const release of hostGen.releases) release()
+      for (const release of hostRecover.releases) release()
+      unregister()
+    }
+  }, 300_000)
 })
 
 describe('review admission races and completion acceptance', { timeout: 300_000 }, () => {
@@ -4731,4 +5462,591 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
       unregister()
     }
   })
+})
+
+async function twoTaskWorkspace(): Promise<{ workspace: string; secondText: string }> {
+  const workspace = await ownedWorkspace()
+  const secondText = 'Second task'
+  await writeFile(
+    join(workspace, 'openspec/changes/auth/tasks.md'),
+    `# Tasks\n\n## 1. Engine (lane 1, owns \`src/**\`)\n\n- [x] 1.1 Task\n- [x] 1.2 ${secondText}\n`,
+    'utf8',
+  )
+  execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'second task'], { cwd: workspace, stdio: 'ignore' })
+  return { workspace, secondText }
+}
+
+describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
+  it('waits for a paused publication to fail and roll back before completing coverage', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releasePublication: () => void = () => undefined
+    const releaseClose: () => void = () => undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      await host.watches.wait(() => true)
+      const waiting = await seedWaitingCompletion(workspace, definition)
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth', task: secondTask },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      if (/run (\S+) started/u.exec(started?.text ?? '') === null) {
+        throw new Error('the second task review did not start')
+      }
+      await host.waitForActivation(1)
+      await writeTaskApproval(workspace, firstTask, '01')
+      const publicationGate = new Promise<void>((resolve) => {
+        releasePublication = resolve
+      })
+      let publicationPaused = false
+      let recordWrites = 0
+      fsFaults.pauseWrite = publicationGate
+      fsFaults.pauseWriteFor = (path) => {
+        if (!path.includes('/workflows/records/') || !path.endsWith('.tmp')) return false
+        recordWrites += 1
+        return recordWrites === 1
+      }
+      fsFaults.onWritePaused = () => {
+        publicationPaused = true
+      }
+      host.releases[0]?.()
+      expect(await waitUntilBounded(() => publicationPaused, 10_000)).toBe(true)
+      // The portable PASS exists while writeLocal is paused; ordinary
+      // advancement must wait for the publication outcome, not trust it.
+      let closingSettled = false
+      const closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 }).then(() => {
+        closingSettled = true
+      })
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      expect(closingSettled).toBe(false)
+      expect(
+        (await readAuthenticatedRun(workspace, waiting.id, auth))?.steps.find(
+          (step) => step.id === 'complete-review',
+        )?.state,
+      ).toBe('open')
+      expect((await readAuthenticatedRun(workspace, waiting.id, auth))?.status).not.toBe(
+        'completed',
+      )
+      fsFaults.failWriteFor = (path) =>
+        path.includes('/workflows/records/') && path.endsWith('.tmp')
+      releasePublication()
+      await closing
+      expect((await readAuthenticatedRun(workspace, waiting.id, auth))?.status).not.toBe(
+        'completed',
+      )
+      const approvalPath = join(
+        workspace,
+        'openspec',
+        'changes',
+        'auth',
+        'reviews',
+        `${secondTask}.json`,
+      )
+      await expect(readFile(approvalPath, 'utf8')).rejects.toThrow()
+    } finally {
+      fsFaults.pauseWrite = undefined
+      fsFaults.pauseWriteFor = undefined
+      fsFaults.onWritePaused = undefined
+      fsFaults.failWriteFor = undefined
+      releasePublication()
+      releaseClose()
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('stops a reclaim when the run owner turns stopped during the final write', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releaseFinal: () => void = () => undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      await host.watches.wait(() => true)
+      const seeded = await seedWaitingCompletion(workspace, definition, 'session-1')
+      await writeRun(workspace, setRunStatus(seeded, 'interrupted', Date.now()), auth)
+      await writeTaskApproval(workspace, firstTask, '01')
+      const ownerStop = new AbortController()
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: ownerStop.signal,
+      })
+      const finalGate = new Promise<void>((resolve) => {
+        releaseFinal = resolve
+      })
+      let writes = 0
+      let finalPaused = false
+      fsFaults.pauseWrite = finalGate
+      fsFaults.pauseWriteFor = (path) => {
+        if (!path.includes(seeded.id) || !path.endsWith('.tmp')) return false
+        writes += 1
+        if (writes === 2) finalPaused = true
+        return writes === 2
+      }
+      await writeTaskApproval(workspace, secondTask, '02')
+      const closingAgent = {
+        ...host.agent,
+        id: 'session-2',
+        session: { id: 'session-2', header: { origin: 'root' } },
+      }
+      const closing = host.emit('agent/turn-stopping', { agent: closingAgent, turn: 1 })
+      expect(await waitUntilBounded(() => finalPaused, 10_000)).toBe(true)
+      ownerStop.abort()
+      releaseFinal()
+      await closing
+      const stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      expect(stored?.status).toBe('running')
+      const review = stored?.steps.find((step) => step.id === 'review')
+      expect(review?.phases?.coverageAt).toBeTypeOf('number')
+      expect(review?.phases?.settledAt).toBeUndefined()
+      expect(stored?.steps.find((step) => step.id === 'complete-review')?.state).toBe('done')
+    } finally {
+      fsFaults.pauseWrite = undefined
+      fsFaults.pauseWriteFor = undefined
+      releaseFinal()
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('does not finalize completion after the change is archived during the final write', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releaseFinal: () => void = () => undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      await host.watches.wait(() => true)
+      const waiting = await seedWaitingCompletion(workspace, definition, 'session-1')
+      const finalGate = new Promise<void>((resolve) => {
+        releaseFinal = resolve
+      })
+      let writes = 0
+      let finalPaused = false
+      fsFaults.pauseWrite = finalGate
+      fsFaults.pauseWriteFor = (path) => {
+        if (!path.includes(waiting.id) || !path.endsWith('.tmp')) return false
+        writes += 1
+        if (writes === 2) finalPaused = true
+        return writes === 2
+      }
+      await writeTaskApproval(workspace, firstTask, '01')
+      await writeTaskApproval(workspace, secondTask, '02')
+      for (const trigger of host.watchTriggers) trigger.changed()
+      expect(await waitUntilBounded(() => finalPaused, 10_000)).toBe(true)
+      const archive = join(workspace, 'openspec', 'changes', 'archive')
+      await mkdir(archive, { recursive: true })
+      await rename(join(workspace, 'openspec', 'changes', 'auth'), join(archive, 'auth'))
+      releaseFinal()
+      expect(
+        await waitUntilBounded(async () => {
+          const stored = await readAuthenticatedRun(workspace, waiting.id, auth)
+          return stored?.status === 'completed'
+        }, 500),
+      ).toBe(false)
+      const stored = await readAuthenticatedRun(workspace, waiting.id, auth)
+      expect(stored?.status).not.toBe('completed')
+      expect(stored?.steps.find((step) => step.id === 'review')?.phases?.settledAt).toBeUndefined()
+    } finally {
+      fsFaults.pauseWrite = undefined
+      fsFaults.pauseWriteFor = undefined
+      releaseFinal()
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('does not republish a completed run after a losing ordinary advance resumes', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releaseRead: () => void = () => undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      await host.watches.wait(() => true)
+      const waiting = await seedWaitingCompletion(workspace, definition, 'session-1')
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
+      })
+      let readPaused = false
+      fsFaults.pauseRead = readGate
+      fsFaults.pauseReadFor = (path) =>
+        path.includes('/openspec/changes/auth/reviews/') && path.endsWith('.json')
+      fsFaults.onReadPaused = () => {
+        readPaused = true
+      }
+      await writeTaskApproval(workspace, firstTask, '01')
+      await writeTaskApproval(workspace, secondTask, '02')
+      const closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      expect(await waitUntilBounded(() => readPaused, 10_000)).toBe(true)
+      // The background completion wins while the ordinary advance is paused.
+      const winnerAt = Date.now() + 1_000
+      let winner = settleStep(waiting, 'complete-review', 'done', { at: winnerAt })
+      winner = stampReviewPhase(winner, 'review', {
+        coverageAt: winnerAt - 10,
+        settledAt: winnerAt,
+      })
+      winner = setRunStatus(winner, 'completed', winnerAt)
+      await writeRun(workspace, winner, auth)
+      const completedBefore = host.signals.runs
+        .values()
+        .filter((event) => event.run.id === waiting.id && event.run.status === 'completed').length
+      releaseRead()
+      await closing
+      const completedAfter = host.signals.runs
+        .values()
+        .filter((event) => event.run.id === waiting.id && event.run.status === 'completed').length
+      expect(completedAfter).toBe(completedBefore)
+      const stored = await readAuthenticatedRun(workspace, waiting.id, auth)
+      expect(stored?.status).toBe('completed')
+      expect(stored?.updatedAt).toBe(winner.updatedAt)
+      expect(host.digests).toEqual([])
+    } finally {
+      fsFaults.pauseRead = undefined
+      fsFaults.pauseReadFor = undefined
+      fsFaults.onReadPaused = undefined
+      releaseRead()
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('does not reclaim after the closing turn stops while waiting for the run lock', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, secondText } = await twoTaskWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    let releaseFileLock: (() => Promise<void>) | undefined
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const firstTask = taskIdOf('Task')
+      const secondTask = taskIdOf(secondText)
+      await host.watches.wait(() => true)
+      const seeded = await seedWaitingCompletion(workspace, definition, 'session-1')
+      await writeRun(workspace, setRunStatus(seeded, 'interrupted', Date.now()), auth)
+      await writeTaskApproval(workspace, firstTask, '01')
+      await writeTaskApproval(workspace, secondTask, '02')
+      releaseFileLock = await acquireFileLock(workspace, `run-${seeded.id}`)
+      const closingStop = new AbortController()
+      const closingAgent = {
+        ...host.agent,
+        id: 'session-2',
+        session: { id: 'session-2', header: { origin: 'root' } },
+      }
+      const closing = host.emit('agent/turn-stopping', {
+        agent: closingAgent,
+        turn: 1,
+        signal: closingStop.signal,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      closingStop.abort()
+      await releaseFileLock()
+      releaseFileLock = undefined
+      await closing
+      const stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      expect(stored?.status).toBe('interrupted')
+      expect(stored?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeUndefined()
+      expect(host.digests).toEqual([])
+    } finally {
+      await releaseFileLock?.().catch(() => undefined)
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+})
+
+describe('review history route diagnostic identity', { timeout: 300_000 }, () => {
+  const historyRecord = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+    rule: 'spec-review',
+    change: 'auth',
+    phase: 'spec',
+    scope: 'whole',
+    verdict: 'PASS',
+    findings: [],
+    digest: 'a'.repeat(64),
+    reviewer: 'codex',
+    target: { provider: 'codex-subagent' },
+    time: '2026-11-18T20:55:00.000Z',
+    ...overrides,
+  })
+  const writeHistory = async (
+    workspace: string,
+    path: string,
+    value: Record<string, unknown>,
+  ): Promise<void> => {
+    await mkdir(join(workspace, path, '..'), { recursive: true })
+    await writeFile(join(workspace, path), `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  }
+  const fetchSettled = async (
+    host: DelayedReviewHost,
+    runId: string,
+  ): Promise<Record<string, unknown> | undefined> => {
+    const route = host.routes.find((entry) => entry.path === LIVE_REVIEWS_ROUTE)
+    if (route === undefined) throw new Error('the live review route is missing')
+    const response = await route.fetch(
+      new Request(`http://localhost${LIVE_REVIEWS_ROUTE}?sessions=session-1`),
+    )
+    const body = (await response.json()) as {
+      settled: ReadonlyArray<Record<string, unknown>>
+    }
+    return body.settled.find((entry) => entry.runId === runId)
+  }
+
+  it('keeps shared spec-review diagnostics but withholds them from another definition store on cold and warm reads', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'another-spec',
+      name: 'Another spec',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'another-spec',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the whole spec',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole', phase: 'spec' },
+          evidence: {
+            kind: 'record',
+            rule: 'another-spec',
+            change: '{name}',
+            phase: 'spec',
+            scope: 'whole',
+            digest: 'current',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/another-spec/{name}/spec.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await host.watches.wait(() => true)
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const run = createRun({
+        definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace,
+        context: { name: 'auth' },
+        steps: ['review'],
+        now: 1_000,
+      })
+      const signed: WorkflowRun = {
+        ...run,
+        steps: run.steps.map((step) => ({
+          ...step,
+          state: 'done' as const,
+          reviewMode: 'live' as const,
+          fallbackReason: 'scratch-ignore' as const,
+          phases: { requestedAt: 200, admittedAt: 260 },
+        })),
+      }
+      await writeRun(workspace, signed, auth)
+      await writeHistory(
+        workspace,
+        '.dsh/workflows/records/another-spec/auth/spec.json',
+        historyRecord({
+          definition: 'another-spec',
+          rule: 'another-spec',
+          session: 'session-1',
+          runId: signed.id,
+        }),
+      )
+      for (let read = 0; read < 2; read += 1) {
+        const entry = await fetchSettled(host, signed.id)
+        expect(entry?.verdict).toBe('PASS')
+        expect(entry?.store).toBe('another-spec')
+        expect(entry).not.toHaveProperty('reviewMode')
+        expect(entry).not.toHaveProperty('fallbackReason')
+        expect(entry).not.toHaveProperty('durations')
+      }
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('retains the signed shared spec-review diagnostics on cold and warm reads', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await host.watches.wait(() => true)
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const run = createRun({
+        definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace,
+        context: { name: 'auth' },
+        steps: ['review'],
+        now: 1_000,
+      })
+      const signed: WorkflowRun = {
+        ...run,
+        steps: run.steps.map((step) => ({
+          ...step,
+          state: 'done' as const,
+          reviewMode: 'live' as const,
+          fallbackReason: 'scratch-ignore' as const,
+          phases: { requestedAt: 200, admittedAt: 260 },
+        })),
+      }
+      await writeRun(workspace, signed, auth)
+      await writeHistory(
+        workspace,
+        '.dsh/workflows/records/spec-review/auth/spec.json',
+        historyRecord({
+          definition: 'spec-review',
+          rule: 'spec-review',
+          session: 'session-1',
+          runId: signed.id,
+        }),
+      )
+      for (let read = 0; read < 2; read += 1) {
+        const entry = await fetchSettled(host, signed.id)
+        expect(entry?.verdict).toBe('PASS')
+        expect(entry?.reviewMode).toBe('live')
+        expect(entry?.fallbackReason).toBe('scratch-ignore')
+        expect(entry?.durations).toMatchObject({ admission: 60 })
+      }
+    } finally {
+      for (const release of host.releases) release()
+    }
+  }, 300_000)
+
+  it('withholds task-review diagnostics from a mismatched section task set on cold and warm reads', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await host.watches.wait(() => true)
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const taskA = taskIdOf('Task')
+      const taskB = taskIdOf('Second task')
+      const sectionId = sectionRecordId('1')
+      const run = createRun({
+        definition: { id: 'task-review', name: 'Task review', version: 1 },
+        trigger: 'fs.change',
+        session: 'session-1',
+        workspace,
+        context: {
+          name: 'auth',
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskId: sectionId,
+          taskIds: [taskA, taskB],
+        },
+        steps: ['review', 'complete-review'],
+        now: 1_000,
+      })
+      const signed: WorkflowRun = {
+        ...run,
+        steps: run.steps.map((step) =>
+          step.id === 'review'
+            ? {
+                ...step,
+                state: 'done' as const,
+                reviewMode: 'live' as const,
+                fallbackReason: 'scratch-ignore' as const,
+                phases: { requestedAt: 200, admittedAt: 260 },
+              }
+            : step,
+        ),
+      }
+      await writeRun(workspace, signed, auth)
+      await writeHistory(
+        workspace,
+        `.dsh/workflows/records/task-review/auth/tasks/${sectionId}.json`,
+        historyRecord({
+          definition: 'task-review',
+          rule: 'task-review',
+          phase: 'task',
+          scope: 'task',
+          taskId: sectionId,
+          section: '1',
+          sectionTitle: '1. Engine',
+          taskIds: [],
+          session: 'session-1',
+          runId: signed.id,
+        }),
+      )
+      for (let read = 0; read < 2; read += 1) {
+        const entry = await fetchSettled(host, signed.id)
+        expect(entry?.verdict).toBe('PASS')
+        expect(entry).not.toHaveProperty('reviewMode')
+        expect(entry).not.toHaveProperty('fallbackReason')
+        expect(entry).not.toHaveProperty('durations')
+      }
+    } finally {
+      for (const release of host.releases) release()
+    }
+  }, 300_000)
 })
