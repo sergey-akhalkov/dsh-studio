@@ -246,7 +246,7 @@ that task's settlement.
 #### Scenario: Failed step resumes
 
 - **WHEN** a failed task-review run is resumed
-- **THEN** its review step reopens and a later advance starts the review again
+- **THEN** its review step reopens and a later advance starts the review again only when no matching current blocking settlement exists; a preserved blocking settlement is not replaced and zero reviewers start
 
 #### Scenario: FINDINGS is refused
 
@@ -297,8 +297,11 @@ Approval SHALL be evaluated only through the existing verdict, scope, digest, an
 archive or push. A run with no matching record SHALL be marked interrupted, never a `PASS`. When that
 run's review step is still pending and the run is resumable by the next start (same session, same
 definition, same stable review key, review step as pending step, no authoritative record naming the
-run), the start SHALL resume it in place; otherwise the next close that dispatches a fresh round for
-the same unit SHALL settle the superseded run `cancelled` with a bounded reason naming the restart.
+run), the start SHALL resume it in place only if the unit has no matching current blocking settlement
+(`FINDINGS` or terminal `ERROR`) and the round is otherwise eligible; a matching blocking settlement
+from any publisher suppresses resume and ordinary activation. Otherwise the next close that dispatches
+an eligible fresh round for the same unit SHALL settle the superseded run `cancelled` with a bounded
+reason naming the restart.
 Recovery, resume, and the supersede write MUST NOT synthesize a review record. A record naming the run
 as publisher proves the round is published even when the run file was never updated; such a run MUST
 NOT be resumed as verdict-less. Recovery SHALL class the record by what it proves: a `PASS` the step
@@ -308,14 +311,15 @@ task-review's completion coverage); a record that settles the unit without appro
 terminal `ERROR` such as `invalid-output`) settles the review step `blocked` with the record as its
 evidence and the run `blocked`, grants no approval, and starts no reviewer while the unit's digest
 and coverage are unchanged; a record that proves no attempt outcome (a start, transport, or
-discarded-input `ERROR`) MUST NOT settle the unit and keeps the existing retry eligibility. The
+discarded-input `ERROR`) MUST NOT settle the unit and keeps the existing retry eligibility unless a
+prior blocking settlement is preserved by an owner-authorized exceptional round. The
 gated-flow branch applies only when the run's owned review step is its pending step and the record
 names the run; it MUST NOT settle any other pending step.
 
 #### Scenario: Crash before publication
 
 - **WHEN** a run file is left `running` and no authoritative record exists
-- **THEN** the run is marked interrupted, no PASS is synthesized, and the next start resumes it when it is resumable
+- **THEN** the run is marked interrupted, no PASS is synthesized, and the next start resumes it when it is resumable and no matching current blocking settlement exists
 
 #### Scenario: Crash between record and run file
 
@@ -344,7 +348,7 @@ names the run; it MUST NOT settle any other pending step.
 
 #### Scenario: Transport error keeps retrying
 
-- **WHEN** the record is a start, transport, or discarded-input `ERROR` that proves no attempt outcome
+- **WHEN** the record is a start, transport, or discarded-input `ERROR` that proves no attempt outcome and no prior blocking settlement is preserved by an owner-authorized exceptional round
 - **THEN** the unit keeps its existing retry eligibility, is not settled `blocked`, and the next close may retry at the same digest
 
 #### Scenario: Gated flow recovers only its review step
@@ -359,8 +363,13 @@ names the run; it MUST NOT settle any other pending step.
 
 #### Scenario: Interrupted review run resumes
 
-- **WHEN** the next start targets the unit of a resumable interrupted run
+- **WHEN** the next start targets the unit of a resumable interrupted run and the unit has no matching current blocking settlement
 - **THEN** the run is resumed in place with its existing id and pending step, and no supersede cancellation is written
+
+#### Scenario: Different publisher settlement blocks resume
+
+- **WHEN** run A published a current `FINDINGS` or terminal `ERROR` for a unit and a verdict-less interrupted run B of the same unit satisfies the restart resume key
+- **THEN** recovery and the next start do not resume or activate B, A's settlement remains authoritative, and zero reviewers start while inputs are unchanged
 
 #### Scenario: Interrupted review run is superseded
 
@@ -822,7 +831,7 @@ reason and MUST NOT publish a record.
 #### Scenario: Retryable error keeps the unit retryable
 
 - **WHEN** the record naming the candidate is a start, transport, or discarded-input `ERROR`
-- **THEN** the candidate is not resumed in place, but the unit keeps retry eligibility at the same digest and a new attempt may start
+- **THEN** the candidate is not resumed in place, but the unit keeps retry eligibility at the same digest and a new attempt may start only when no prior blocking settlement is preserved by an owner-authorized exceptional round
 
 #### Scenario: Same-section predecessor is cleaned up
 
@@ -1014,6 +1023,248 @@ When the session's tick completes the change's task list, the owned task-review 
 - **WHEN** the session's tick completes the task list and every checked task has a portable `PASS`
 - **THEN** the turn close is allowed and the archive is ready
 
+### Requirement: Whole-spec review evidence
+
+A whole-spec review record SHALL be read from `.dsh/workflows/records/spec-review/<change>/spec.json`.
+The legacy `.dsh/delegation/spec-review/<change>/spec.json` path and the `defer` ownership path are
+removed with the delegation plugin, so no enabled legacy switch can select a legacy record. The
+record MUST match `rule: spec-review`, the change name, `phase: spec`, `scope: whole`, and a digest
+equal to the current change spec digest; only `PASS` completes the step. A terminal `ERROR`
+(`isTerminalReviewError`) settles the attempt, MUST NOT approve, and keeps the unit in `review_error`
+without an ordinary unchanged next round until the digest changes or the owner authorizes one
+exception; a nonterminal transport, start, or discarded-input `ERROR` keeps its existing retry
+eligibility. A task-scoped record MUST NOT satisfy a whole-spec step.
+
+#### Scenario: Whole-spec record completes the review step
+
+- **WHEN** `.dsh/workflows/records/spec-review/auth/spec.json` has rule `spec-review`, change `auth`, phase `spec`, scope `whole`, verdict `PASS`, and the current spec digest
+- **THEN** the review step is marked done with the record path and digest
+
+#### Scenario: ERROR allows an intermediate close
+
+- **WHEN** the whole-spec record is a nonterminal transport `ERROR` and no prior blocking settlement exists, and the next close starts a new review
+- **THEN** the turn may close as a waiting close with the failure visible, no `PASS` exists, and the review continues on the same thread
+
+#### Scenario: Terminal ERROR blocks an unchanged fresh round
+
+- **WHEN** the current whole-spec record is a terminal `ERROR` (`invalid-output`) at the current digest and no owner exception applies
+- **THEN** the next close activates no reviewer, the failure remains visible, and the change stays unapproved
+
+#### Scenario: Legacy record is not consulted
+
+- **WHEN** only `.dsh/delegation/spec-review/auth/spec.json` exists
+- **THEN** the step reads no record and its ownership cannot select a legacy path
+
+#### Scenario: Stale whole-spec record blocks
+
+- **WHEN** the record's digest differs from the current change spec digest
+- **THEN** the step is not done and the close steers a fresh whole-spec review
+
+#### Scenario: Task-scoped record is not whole-spec evidence
+
+- **WHEN** only a task-scoped `PASS` exists for the change
+- **THEN** the whole-spec step remains open
+
+### Requirement: Deferred spec-review
+
+The contributed `spec-review` step SHALL be owned and SHALL start the whole-spec review through the
+review executor only when no current whole-spec `PASS` or terminal `ERROR` record exists for the
+change. A matching `PASS` SHALL complete the step. A matching terminal `ERROR` SHALL allow an
+intermediate close with the failure visible, MUST NOT approve, and MUST NOT start a new ordinary round
+while the digest is unchanged. A nonterminal transport, start, or discarded-input `ERROR` keeps its
+existing retry eligibility and lets the next close start a new review when no prior blocking
+settlement is preserved.
+
+#### Scenario: Deferred spec-review does not dispatch
+
+- **WHEN** the intake reaches the `spec-review` step and a current whole-spec PASS record already exists
+- **THEN** the engine settles the step from that record and starts no review
+
+#### Scenario: Legacy gate supplies the review
+
+- **WHEN** the review executor writes a current whole-spec PASS record for the change
+- **THEN** the step completes from that record without a second review run
+
+#### Scenario: Terminal ERROR does not redispatch
+
+- **WHEN** the change has a current terminal whole-spec `ERROR` record and unchanged inputs
+- **THEN** a close starts zero reviewers and reports the terminal failure
+
+#### Scenario: Retryable ERROR keeps retry
+
+- **WHEN** the change has a nonterminal transport `ERROR` record and no prior blocking settlement
+- **THEN** the next close may start the existing retry round under the normal policy
+
+### Requirement: Review executor
+
+A step MAY use the `review` executor with a `target`, an `instruction`, a `scope` (`whole` or
+`task`), and an optional `phase`. The engine SHALL resolve the target from `reviewers`, run the
+reviewer with the configured model and effort, render the unit key and the prepared digest into the
+prompt, accept exactly one fenced JSON verdict that echoes the prepared digest, write the record, and
+settle the step from a matching record. A task or section review SHALL read a frozen snapshot; a
+whole-scope review SHALL read a frozen snapshot of its inputs. A malformed verdict, a digest mismatch,
+a target failure, or a timeout SHALL write an `ERROR` record and publish no `PASS`. When such a failure
+occurs in an owner-authorized exceptional unchanged round with a prior blocking settlement, the prior
+settlement remains authoritative and the failure diagnostic stays on the run instead of replacing
+it; a newly published verdict replaces the prior settlement under existing record rules. A
+reviewed-input change SHALL discard a verdict only on the live fallback.
+
+#### Scenario: Task review reads a frozen snapshot
+
+- **WHEN** a task-scope review starts
+- **THEN** it reads a frozen worktree snapshot taken at the start, so a later write neither enters nor invalidates its evidence
+
+#### Scenario: Whole-scope review reads a frozen snapshot
+
+- **WHEN** a whole-scope review starts
+- **THEN** it reads a frozen snapshot of its worktree and change-artifact inputs, and a later write makes its record stale instead of discarding the verdict
+
+#### Scenario: Task review settles from its record
+
+- **WHEN** a task-scope review returns PASS for the prepared snapshot digest
+- **THEN** the local record and the committed approval are written and the step is marked done with the record path
+
+#### Scenario: Malformed verdict writes an error
+
+- **WHEN** the reviewer returns prose, two fenced blocks, an invalid severity, or a digest that does not match outside a preserved exceptional settlement
+- **THEN** an `ERROR` record is written, no `PASS` exists, and the run names the failure and the next action
+
+#### Scenario: Exceptional attempt failure preserves prior settlement
+
+- **WHEN** an owner-authorized exceptional unchanged round fails or times out without a new verdict and the unit has a prior blocking `FINDINGS` or terminal `ERROR`
+- **THEN** the prior settlement record remains authoritative, the attempt diagnostic stays on the run, and no `ERROR` record replaces the prior settlement
+
+#### Scenario: Exceptional PASS replaces prior findings
+
+- **WHEN** an owner-authorized exceptional unchanged round publishes a valid new `PASS`
+- **THEN** the new `PASS` is authoritative and replaces the prior `FINDINGS` under existing record and approval rules
+
+#### Scenario: Changed whole-scope inputs discard the verdict
+
+- **WHEN** the snapshot is unavailable and a git-visible reviewed input changes while a whole-scope live-fallback review runs
+- **THEN** the verdict is discarded, no `PASS` is published, and the error names the changed paths
+
+#### Scenario: Disabled queue fails loud
+
+- **WHEN** the row sets `reviewQueue.enabled` to false
+- **THEN** the review step publishes one `config` `ERROR` explaining that reviews run only through the queue, starts no reviewer, and discards any prepared snapshot
+
+### Requirement: Asynchronous review runs
+
+A review SHALL validate its definition, reviewer, and change (and an explicit unit when supplied),
+admit the run through the review queue, and return a run id before the reviewer completes. The run MUST
+start when the queue admits it, MUST continue in the background, MUST write the digest-bound
+`PASS`/`FINDINGS`/`ERROR` record when it finishes, and MUST stay visible in the status surface. A
+failed owner-authorized exceptional attempt that preserves a prior blocking settlement keeps its
+failure diagnostic on the run and does not replace that settlement; a newly published verdict still
+writes its normal record.
+Multiple runs MUST proceed concurrently without an engine concurrency cap.
+
+#### Scenario: Review starts and returns
+
+- **WHEN** a review is requested
+- **THEN** the call returns a run id and record path after admission, and the turn can continue
+
+#### Scenario: Concurrent reviews
+
+- **WHEN** several reviews start for different units or changes
+- **THEN** the runs proceed concurrently and each writes its own record
+
+#### Scenario: Failed run
+
+- **WHEN** a background review run fails after its retries and is not a preserved exceptional attempt
+- **THEN** an `ERROR` record with the failure class is written and the status reports it
+
+#### Scenario: Failed exceptional run keeps prior settlement
+
+- **WHEN** an owner-authorized exceptional unchanged round fails after its retries while a prior blocking settlement exists
+- **THEN** the run reports the failure diagnostic, the prior authoritative record is unchanged, and no replacement `ERROR` record is published
+
+### Requirement: Load-time adoption of a stranded review
+
+On the first eligible event after a host load, the host SHALL adopt each stranded review run that is
+resumable, verdict-less, interrupted with the host-ended reason, and either an explicit round or an
+automatic round while `reviewAutostart` is enabled. An eligible event is one from the run's owning
+session that establishes a live turn and its cancellation state — a pre-step, a tool result while a
+live turn is known, or the turn close — and an event that cannot establish the live turn leaves the
+attempt available for the next one. Candidates are considered newest first, one unit gets one winner,
+a rejected newer candidate does not consume the unit, and a stranded run whose change is archived is
+settled cancelled once instead of adopted. It SHALL re-dispatch the run through the resume seam under
+the run lock, keep its run id, recheck the selection and live coverage, and MUST NOT create a second
+run for the unit. Adoption is subordinate to the unchanged-input eligibility guard: a matching current
+`FINDINGS` or terminal `ERROR` settlement for the unit suppresses adoption and resume and activates
+no reviewer while inputs are unchanged.
+
+#### Scenario: A reloaded host adopts the stranded round
+
+- **WHEN** the host loads with an interrupted, verdict-less review run whose review step is pending and no matching current blocking settlement exists for the unit
+- **THEN** its first eligible event from the owning session re-dispatches that run once, and the gate sees a live review without a user start
+
+#### Scenario: Matching settlement suppresses adoption
+
+- **WHEN** a stranded verdict-less run of a unit exists and another run published a current matching `FINDINGS` or terminal `ERROR` settlement for that unit
+- **THEN** adoption and resume activate zero reviewers, the stranded run is not re-dispatched, and the blocking settlement remains authoritative
+
+#### Scenario: A tool result before any live turn leaves the attempt
+
+- **WHEN** the first event after the load is a tool result and no pre-step has established the live owning turn
+- **THEN** the adoption waits for the next eligible event instead of resuming on an unverified turn
+
+#### Scenario: An archived change is settled, not adopted
+
+- **WHEN** a stranded run's change is archived
+- **THEN** the run is settled cancelled once with no reviewer activation
+
+#### Scenario: Excluded interruptions start nothing
+
+- **WHEN** the run was interrupted because its session ended, or it is an automatic round while `reviewAutostart` is disabled
+- **THEN** the adoption starts zero reviewers
+
+#### Scenario: Adoption refuses a fresh run
+
+- **WHEN** the stranded run no longer matches the current selection or live coverage
+- **THEN** the adoption attempt ends without creating a run, and the next start path decides
+
+### Requirement: Interrupted review run resume
+
+A review start SHALL resume an interrupted run of the same session, definition, and stable review
+key when its pending step is the review step, that step carries no verdict evidence, and the unit's
+authoritative record does not name it as publisher, dispatching the review on that run and returning
+its id, only when the unit has no matching current blocking settlement (`FINDINGS` or terminal
+`ERROR`). A matching blocking settlement from another publisher suppresses resume; changed inputs or
+direct owner authorization for one unchanged round is required before dispatch. The resumed run SHALL
+keep its id, pending step, unit key, and selection.
+
+#### Scenario: Same-key interrupted run resumes
+
+- **WHEN** a review start targets a unit whose matching interrupted run belongs to the same session and definition, uses the same stable review key, has the review step as its pending step, that step carries no verdict evidence, no authoritative record names that run, and no matching current blocking settlement exists
+- **THEN** that run is resumed, its review is dispatched, and the start returns its existing run id with no second run
+
+#### Scenario: Different publisher settlement blocks resume
+
+- **WHEN** run A published a current `FINDINGS` or terminal `ERROR` for a unit and an interrupted verdict-less run B of the same unit and key has no verdict evidence
+- **THEN** the start does not resume or activate B, zero reviewers start, and A's blocking settlement remains authoritative until inputs change or the owner authorizes an exception
+
+#### Scenario: Interrupted publisher after record replacement is not resumed
+
+- **WHEN** an interrupted run's review step still carries its own verdict record and a successor has since replaced the shared unit record
+- **THEN** the run is not resumed as verdict-less and the start creates a fresh run
+
+#### Scenario: Resume writes no verdict
+
+- **WHEN** an interrupted run is resumed
+- **THEN** no `PASS`, `FINDINGS`, or `ERROR` record is written by the resume itself
+
+#### Scenario: Same thread when the entry is valid
+
+- **WHEN** the resumed run prepares its snapshot and a valid thread entry exists
+- **THEN** the entry is restored into the rebuilt snapshot and the provider resumes the prior conversation
+
+#### Scenario: Fresh thread when the entry is missing
+
+- **WHEN** the resumed run prepares its snapshot and the thread entry is absent or unusable, or the provider rejects the resume
+- **THEN** the provider starts a fresh thread, the run id is still the resumed run, and no prior conversation is claimed
+
 ## ADDED Requirements
 
 ### Requirement: Review disposition and unchanged-input guard
@@ -1096,7 +1347,7 @@ The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for 
 
 ### Requirement: Preservation during an owner-authorized round
 
-An owner-authorized unchanged round SHALL NOT replace or clear the prior blocking `FINDINGS` or terminal `ERROR` at its unit. If the exceptional attempt ends without a new verdict, including exhausted transport retries, discarded input, cancellation, or host restart, the prior settlement remains authoritative, ordinary dispatch remains suppressed, and failed-attempt details stay with the run; another unchanged attempt requires a new direct owner confirmation.
+Until a new verdict is published, an owner-authorized unchanged round SHALL NOT replace or clear the prior blocking FINDINGS or terminal ERROR. If the attempt ends without a new verdict, including exhausted retries, discarded input, cancellation, or restart, the prior settlement remains authoritative, ordinary dispatch stays suppressed, and attempt diagnostics stay on the run; another attempt needs fresh owner confirmation. A new verdict replaces the prior settlement.
 
 #### Scenario: Exhausted exceptional attempt preserves prior findings
 
@@ -1112,6 +1363,11 @@ An owner-authorized unchanged round SHALL NOT replace or clear the prior blockin
 
 - **WHEN** the owner confirms one unchanged round for a unit settled on a terminal `ERROR` and the attempt fails without a new verdict
 - **THEN** the terminal `ERROR` remains the authoritative blocking settlement, the failed attempt is diagnostic only, and zero ordinary reviewers start
+
+#### Scenario: Exceptional PASS replaces prior FINDINGS
+
+- **WHEN** an owner-authorized unchanged round publishes a valid new `PASS` for a unit settled on `FINDINGS` or terminal `ERROR`
+- **THEN** the new `PASS` becomes the authoritative record under existing approval rules and replaces the prior blocking settlement
 
 ### Requirement: Repair handoff for settled findings
 
