@@ -942,8 +942,13 @@ more review.
 
 #### Scenario: Matching verdict is reused
 
-- **WHEN** the unit's record already holds a `PASS`, `FINDINGS`, or terminal `ERROR` at the current digest and required conflict revision binding
-- **THEN** an ordinary request reuses that verdict with zero activations; a matching `PASS` is never re-reviewed, while a directly owner-authorized unchanged round may start one new reviewer without granting approval
+- **WHEN** the unit's record already holds a `PASS` accepted by the current evidence contract, including portable approvals for every covered task, or holds `FINDINGS` or terminal `ERROR`, at the current digest and required conflict revision binding
+- **THEN** an ordinary request reuses that verdict with zero activations; a matching accepted `PASS` is never re-reviewed, while a directly owner-authorized unchanged round may start one new reviewer without granting approval
+
+#### Scenario: Rejected local PASS does not suppress a required round
+
+- **WHEN** a local section `PASS` exists at the current digest but a covered task's committed portable approval is missing or nonmatching and the current evidence contract rejects it
+- **THEN** the local `PASS` does not satisfy the review obligation and an otherwise eligible round may proceed under the existing admission rules
 
 #### Scenario: Scheduled observations remain visible
 
@@ -1296,9 +1301,11 @@ the effective `skip_specs` declaration is a reviewed input: a marker change or a
 during the run MUST discard the verdict as `reviewed-inputs-changed` instead of publishing a `PASS`.
 A task-scoped review MUST freeze the change directory in its snapshot and compute the digest from that
 copy; the live fallback tracks the union including `.openspec.yaml`. In an owner-authorized
-exceptional unchanged round with a prior blocking settlement, a discarded input change keeps the
-prior blocking record authoritative and reports `reviewed-inputs-changed` on the run instead of
-replacing that record.
+exceptional unchanged round with a prior blocking settlement, a discarded input change never
+replaces that prior record with an `ERROR`; the diagnostic stays on the run. If the binding is
+restored to match the prior verdict it remains authoritative and suppresses ordinary dispatch; if
+reviewed inputs remain changed, the prior verdict is historical and normal eligibility applies at
+the new binding.
 
 #### Scenario: Change artifact changes during a whole-spec review
 
@@ -1317,13 +1324,13 @@ replacing that record.
 
 #### Scenario: Marker changes during a live fallback spec review
 
-- **WHEN** the snapshot was unavailable and `.openspec.yaml` changes its `skip_specs` declaration while a whole-spec fallback review runs outside a preserved exceptional settlement
-- **THEN** no `PASS` is published, the record is an `ERROR` with failure class `reviewed-inputs-changed`, and the error names `.openspec.yaml`; when a prior blocking settlement is preserved by an owner-authorized exceptional round, that prior record stays authoritative and the diagnostic stays on the run
+- **WHEN** the snapshot was unavailable and `.openspec.yaml` changes its `skip_specs` declaration while a whole-spec fallback review runs outside an owner-authorized exceptional round with a prior blocking settlement
+- **THEN** no `PASS` is published, the record is an `ERROR` with failure class `reviewed-inputs-changed`, and the error names `.openspec.yaml`; in an exceptional round with a prior blocking settlement, no replacement `ERROR` is written, the diagnostic stays on the run, and the prior record is authoritative only while the restored binding matches it
 
 #### Scenario: Marker change-and-restore during a live fallback spec review
 
 - **WHEN** the marker is changed and restored before a live fallback review settles
-- **THEN** the changed `.openspec.yaml` stat still discards the verdict and no `PASS` is published; in an owner-authorized exceptional round with a prior blocking settlement, the prior record remains authoritative and the diagnostic stays on the run
+- **THEN** the changed `.openspec.yaml` stat still discards the verdict and no `PASS` is published; in an exceptional round with a prior blocking settlement, no replacement `ERROR` is written, the diagnostic stays on the run, and the prior record suppresses ordinary dispatch when the restored binding again matches that verdict
 
 ### Requirement: Review queue configuration and off switch
 
@@ -1354,6 +1361,33 @@ diagnostic on the run.
 
 - **WHEN** `reviewQueue.enabled` is false and no prior blocking settlement is preserved by an owner-authorized exceptional round
 - **THEN** the review step publishes one `config` `ERROR`, starts no reviewer, and discards any prepared snapshot; when a preserved blocking settlement exists, the prior record stays authoritative and the config diagnostic stays on the run
+
+### Requirement: Review record store
+
+Review records SHALL live under `.dsh/workflows/records/<definition>/<change>/` as `<phase>.json` for
+whole scope and `tasks/<taskId>.json` for task scope. A task-scope `PASS` SHALL also write
+`openspec/changes/<change>/reviews/<taskId>.json` atomically and before the local record; a failed
+write SHALL publish an `ERROR` and no `PASS`, except that in an owner-authorized exceptional unchanged
+round with a prior blocking settlement the failed publication SHALL roll back every partial approval,
+keep the prior local record byte-identical and authoritative while the applicable binding still
+matches, leave the failure diagnostic on the run, and publish no new `PASS`. The committed approval
+MUST keep its unchanged field set and stay portable: no session id, run id, machine path, or error
+text.
+
+#### Scenario: Local and committed records are written
+
+- **WHEN** a task review returns PASS
+- **THEN** the committed approval is written first and the local record second, and both carry the same digest and verdict
+
+#### Scenario: Failed approval publication publishes nothing
+
+- **WHEN** the committed approval cannot be written
+- **THEN** outside a preserved exceptional settlement the local record becomes `ERROR`, no `PASS` exists, and the run names the failed path; in an owner-authorized exceptional round with a prior blocking settlement the prior record stays byte-identical and authoritative, partial approvals are rolled back, and the diagnostic stays on the run
+
+#### Scenario: Committed approval is portable
+
+- **WHEN** a fresh clone runs the approval audit for a change with committed approvals and no `.dsh` state
+- **THEN** every approval is readable and the audit result is unchanged
 
 ## ADDED Requirements
 
@@ -1437,22 +1471,32 @@ The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for 
 
 ### Requirement: Preservation during an owner-authorized round
 
-Until a new verdict is published, an owner-authorized unchanged round SHALL NOT replace or clear the prior blocking FINDINGS or terminal ERROR. If the attempt ends without a new verdict, including exhausted retries, discarded input, cancellation, or restart, the prior settlement remains authoritative, ordinary dispatch stays suppressed, and attempt diagnostics stay on the run; another attempt needs fresh owner confirmation. A new verdict replaces the prior settlement.
+Until a new verdict is published, an owner-authorized unchanged round SHALL NOT replace or clear a prior blocking FINDINGS or terminal ERROR while the current applicable binding still matches that verdict. If the attempt ends without a new verdict, including exhausted retries, discarded input, cancellation, or restart, the prior record and diagnostics stay on the run when the binding is unchanged; if reviewed inputs remain changed, the prior verdict is historical and normal eligibility applies.
 
 #### Scenario: Exhausted exceptional attempt preserves prior findings
 
-- **WHEN** the owner confirms one unchanged round for a unit settled on `FINDINGS` and that attempt exhausts its retry budget with a timeout `ERROR`
+- **WHEN** the owner confirms one unchanged round for a unit settled on `FINDINGS` at binding A and the attempt ends at unchanged binding A with exhausted timeout retries
 - **THEN** the prior `FINDINGS` record remains authoritative and the unit stays in `needs_repair`, the timeout diagnostic stays on the run, an ordinary start or close activates no reviewer, and another unchanged round requires fresh owner confirmation
 
 #### Scenario: Restart during an exceptional attempt preserves prior settlement
 
-- **WHEN** the host restarts during an owner-authorized exceptional attempt before any new verdict is published
+- **WHEN** the host restarts during an owner-authorized exceptional attempt before any new verdict is published while the current applicable binding still matches the prior verdict
 - **THEN** the prior blocking `FINDINGS` or terminal `ERROR` remains in force, no ordinary round starts, and bounded retries remain confined to the consumed authorization
 
 #### Scenario: Failed authorized attempt does not clear terminal ERROR
 
-- **WHEN** the owner confirms one unchanged round for a unit settled on a terminal `ERROR` and the attempt fails without a new verdict
+- **WHEN** the owner confirms one unchanged round for a unit settled on a terminal `ERROR` at unchanged binding and the attempt fails without a new verdict
 - **THEN** the terminal `ERROR` remains the authoritative blocking settlement, the failed attempt is diagnostic only, and zero ordinary reviewers start
+
+#### Scenario: Changed inputs remain eligible after a discarded exceptional attempt
+
+- **WHEN** an owner-authorized exceptional attempt encounters a reviewed-input change to binding B that remains current, so no new verdict is published
+- **THEN** the prior verdict at binding A is historical, no replacement `ERROR` record is written, and normal ordinary eligibility applies at binding B without owner confirmation
+
+#### Scenario: Restored inputs preserve prior settlement
+
+- **WHEN** a reviewed-input change during an owner-authorized exceptional attempt is restored so the current applicable binding again matches the prior verdict
+- **THEN** the prior blocking record remains authoritative, its diagnostic stays on the run, and an ordinary start activates zero reviewers
 
 #### Scenario: Exceptional PASS replaces prior FINDINGS
 
