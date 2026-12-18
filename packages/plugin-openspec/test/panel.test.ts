@@ -304,7 +304,8 @@ const COPY: Record<string, string> = {
   'review.waiting': 'Waiting for the AI reviewer',
   'review.passTooltip': 'AI spec review of the plan ·',
   'review.integrationPassTooltip': 'AI integration review of the worktree ·',
-  'review.staleTooltip': 'Click to ask the agent to refresh it: the plan changed after the review',
+  'review.staleTooltip':
+    'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
   'review.integrationStaleTooltip':
     'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
   'review.missingTooltip': 'No AI review yet for tasks',
@@ -10225,7 +10226,7 @@ describe('OpenSpec review state', () => {
       action: 'refresh-review',
     })
     expect(units[0]?.tooltip).toBe(
-      'Click to ask the agent to refresh it: the plan changed after the review',
+      'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
     )
   })
 
@@ -10405,11 +10406,29 @@ describe('OpenSpec review state', () => {
       { ...integration, current: 'yes' },
       { ...integration, at: undefined },
       { ...integration, at: '' },
+      { ...integration, model: 12 },
+      { ...integration, verdict: 'FINDINGS', findings: 0 },
     ]) {
       const decoded = decodeReview({ spec: null, tasks: null, integration: invalid })
       expect(decoded).toEqual({ spec: null, tasks: null })
       expect(decoded).not.toHaveProperty('integration')
     }
+    const validSpec = {
+      verdict: 'PASS',
+      current: true,
+      at: '2026-11-05T16:00:00Z',
+      findings: 0,
+      reviewer: 'codex',
+    }
+    const validTasks = { checked: 2, passed: 1, missing: ['1.2'] }
+    const kept = decodeReview({
+      spec: validSpec,
+      tasks: validTasks,
+      integration: { ...integration, model: 12 },
+    })
+    expect(kept?.spec).toEqual(validSpec)
+    expect(kept?.tasks).toEqual(validTasks)
+    expect(kept).not.toHaveProperty('integration')
     // An older host without the field still decodes.
     expect(decodeReview({ spec: null, tasks: null })).toEqual({ spec: null, tasks: null })
   })

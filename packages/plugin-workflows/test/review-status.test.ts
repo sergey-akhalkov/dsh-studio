@@ -1649,6 +1649,26 @@ describe('integration review summary', () => {
     expect(summary?.tasks).toMatchObject({ checked: 1 })
   })
 
+  it('omits the unit for an invalid record time or reviewer but keeps the row', async () => {
+    const workspace = await tempWorkspace()
+    await completePlan(workspace)
+    for (const override of [
+      { time: 'not-a-date' },
+      { reviewer: 42 },
+      { reviewer: '' },
+      { reviewer: null },
+    ]) {
+      await writeJson(workspace, INTEGRATION_RECORD, integrationValue('a'.repeat(64), override))
+      const summary = await reviewSummary(workspace, CHANGE, undefined, {
+        integration: shippedIntegrationEvidence(),
+      })
+      expect(summary).toBeDefined()
+      expect(summary).not.toHaveProperty('integration')
+      expect(summary?.spec).toBeNull()
+      expect(summary?.tasks).toMatchObject({ checked: 1 })
+    }
+  })
+
   it('omits the unit instead of claiming not run for an unreadable or oversized record', async () => {
     const workspace = await tempWorkspace()
     await completePlan(workspace)

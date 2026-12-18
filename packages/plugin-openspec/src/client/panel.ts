@@ -1305,7 +1305,10 @@ export function decodeReview(value: unknown): ChangeReviewSummary | undefined {
       isRecord(rawIntegration) &&
       typeof rawIntegration.current === 'boolean' &&
       typeof rawIntegration.at === 'string' &&
-      rawIntegration.at !== ''
+      rawIntegration.at !== '' &&
+      (rawIntegration.model === undefined ||
+        (typeof rawIntegration.model === 'string' && rawIntegration.model.trim() !== '')) &&
+      (rawIntegration.verdict !== 'FINDINGS' || (integer(rawIntegration.findings) ?? 0) > 0)
     if (required) integration = decodeReviewSpec(rawIntegration) ?? undefined
   }
   return { spec, tasks, ...(integration === undefined ? {} : { integration }) }

@@ -362,7 +362,8 @@ const EN: Record<string, string> = {
   'review.integrationUnit': 'AI code review ·',
   'review.waiting': 'Waiting for the AI reviewer',
   'review.passTooltip': 'AI spec review of the plan ·',
-  'review.staleTooltip': 'Click to ask the agent to refresh it: the plan changed after the review',
+  'review.staleTooltip':
+    'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
   'review.missingTooltip': 'No AI review yet for tasks',
   'review.missingSpecTooltip': 'Click to ask the agent to run it. Archive needs it',
   'review.findingsTooltip': 'Click to ask the agent to fix the findings and re-run the review',

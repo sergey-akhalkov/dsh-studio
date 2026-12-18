@@ -646,7 +646,7 @@ window.__ModuleLoader__.load({
       const rawIntegration = value.integration;
       if (rawIntegration === null) integration = null;
       else if (rawIntegration !== void 0) {
-        const required = isRecord(rawIntegration) && typeof rawIntegration.current === "boolean" && typeof rawIntegration.at === "string" && rawIntegration.at !== "";
+        const required = isRecord(rawIntegration) && typeof rawIntegration.current === "boolean" && typeof rawIntegration.at === "string" && rawIntegration.at !== "" && (rawIntegration.model === void 0 || typeof rawIntegration.model === "string" && rawIntegration.model.trim() !== "") && (rawIntegration.verdict !== "FINDINGS" || (integer(rawIntegration.findings) ?? 0) > 0);
         if (required) integration = decodeReviewSpec(rawIntegration) ?? void 0;
       }
       return { spec, tasks, ...integration === void 0 ? {} : { integration } };
@@ -1800,7 +1800,7 @@ window.__ModuleLoader__.load({
       "review.integrationUnit": "AI code review \xB7",
       "review.waiting": "Waiting for the AI reviewer",
       "review.passTooltip": "AI spec review of the plan \xB7",
-      "review.staleTooltip": "Click to ask the agent to refresh it: the plan changed after the review",
+      "review.staleTooltip": "Click to ask the agent to refresh it: the plan changed after the review, and archive needs it",
       "review.missingTooltip": "No AI review yet for tasks",
       "review.missingSpecTooltip": "Click to ask the agent to run it. Archive needs it",
       "review.findingsTooltip": "Click to ask the agent to fix the findings and re-run the review",

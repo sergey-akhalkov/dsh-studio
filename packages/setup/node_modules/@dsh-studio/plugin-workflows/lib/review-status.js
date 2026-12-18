@@ -339,6 +339,10 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
         return undefined;
     if (raw.scope !== 'whole')
         return undefined;
+    if (canonicalTimestamp(raw.time) === undefined)
+        return undefined;
+    if (raw.reviewer !== undefined && nonEmpty(raw.reviewer) === undefined)
+        return undefined;
     let current = false;
     if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
         // The archive gate and managed merge share this decision: reviewer binding,
