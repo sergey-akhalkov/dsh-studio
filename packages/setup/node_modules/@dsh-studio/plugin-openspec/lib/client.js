@@ -1047,6 +1047,8 @@ window.__ModuleLoader__.load({
     };
     var SessionLostError = class extends Error {
     };
+    var AbsentItemError = class extends Error {
+    };
     var bindingListeners = /* @__PURE__ */ new Set();
     function onBindingNotice(listener) {
       bindingListeners.add(listener);
@@ -1127,12 +1129,22 @@ window.__ModuleLoader__.load({
       if (version === void 0) return;
       if (version > (workspaceVersions.get(workspace) ?? 0)) workspaceVersions.set(workspace, version);
     }
+    function observationId(path) {
+      let a = 2166136261;
+      let b = 2654435769;
+      for (let index = 0; index < path.length; index += 1) {
+        const code = path.charCodeAt(index);
+        a = Math.imul(a ^ code, 16777619) >>> 0;
+        b = Math.imul(b ^ code, 2246822507) >>> 0;
+      }
+      return `${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`;
+    }
     function observationFreshness(entries) {
       if (entries.length === 0) return true;
       const parts = entries.map(([address, version, previousVersion]) => {
         const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
         const observed = version ?? (previousVersion === void 0 ? "absent" : `absent:${previousVersion}`);
-        return `${match?.[1] ?? address}@${observed}`;
+        return `${observationId(match?.[1] ?? address)}@${observed}`;
       }).sort();
       return { observe: parts.join("\n") };
     }
@@ -1202,6 +1214,10 @@ window.__ModuleLoader__.load({
           if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
           loseBinding(sessionId, message);
           throw new SessionLostError(message);
+        }
+        if (response.status === 400 && body2?.code === "absent") {
+          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
+          throw new AbsentItemError(message);
         }
         throw new Error(message);
       }
@@ -2093,6 +2109,10 @@ window.__ModuleLoader__.load({
         busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof AbsentItemError) {
+          lose(message);
+          return;
+        }
         if (error instanceof SessionLostError) {
           lose(message);
           return;
@@ -2477,6 +2497,10 @@ window.__ModuleLoader__.load({
         busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof AbsentItemError) {
+          lose(message);
+          return;
+        }
         if (error instanceof SessionLostError) {
           lose(message);
           return;
@@ -2544,6 +2568,10 @@ window.__ModuleLoader__.load({
           (error) => {
             if (sequence.current !== current) return;
             if (error instanceof StaleBindingError) return;
+            if (error instanceof AbsentItemError) {
+              fail(error);
+              return;
+            }
             if (error instanceof SessionLostError) {
               fail(error);
               return;
@@ -2595,6 +2623,10 @@ window.__ModuleLoader__.load({
             (error) => {
               if (sequence.current !== current2) return;
               if (error instanceof StaleBindingError) return;
+              if (error instanceof AbsentItemError) {
+                fail(error);
+                return;
+              }
               if (error instanceof SessionLostError) {
                 fail(error);
                 return;
@@ -2636,6 +2668,10 @@ window.__ModuleLoader__.load({
           (error) => {
             if (sequence.current !== current) return;
             if (error instanceof StaleBindingError) return;
+            if (error instanceof AbsentItemError) {
+              fail(error);
+              return;
+            }
             if (error instanceof SessionLostError) {
               fail(error);
               return;
@@ -2780,6 +2816,7 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(
         () => () => {
           disposed.current = true;
+          for (const address of batch.current.versions.keys()) forgetObservedVersion(address);
         },
         []
       );
@@ -2829,6 +2866,12 @@ window.__ModuleLoader__.load({
     }
     function DirectoryObservation(props) {
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address2 of dirty.current.keys()) forgetObservedVersion(address2);
+        },
+        []
+      );
       const notify = useLiveReload(() => {
         const entries = [...dirty.current.entries()].map(
           ([address2, [version, previous]]) => [address2, version, previous]
@@ -3362,12 +3405,20 @@ window.__ModuleLoader__.load({
         }
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address of dirty.current.keys()) forgetObservedVersion(address);
+        },
+        []
+      );
       const notify = useLiveReload(() => {
         const entries = [...dirty.current.entries()].map(
           ([address, [version, previous]]) => [address, version, previous]
         );
         dirty.current.clear();
-        read.reload(entries.length > 0 ? observationFreshness(entries) : true);
+        read.reload(
+          entries.some(([, version]) => version === void 0) || entries.length === 0 ? "verify" : observationFreshness(entries)
+        );
       });
       const observation = useObservation(() => notify());
       const changeWorkspace = workspaceOf(sessionId);
@@ -3512,6 +3563,12 @@ window.__ModuleLoader__.load({
         }
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address2 of dirty.current.keys()) forgetObservedVersion(address2);
+        },
+        []
+      );
       const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
       const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
       const notify = useLiveReload(() => {

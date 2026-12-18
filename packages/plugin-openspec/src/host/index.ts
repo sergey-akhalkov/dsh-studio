@@ -383,7 +383,7 @@ function errorResponse(error: unknown, fallback: string): Response {
 /** The 400 for an item the CLI did not report, otherwise the readable 500. */
 function readErrorResponse(error: unknown, fallback: string): Response {
   if (error instanceof UnreportedItemError) {
-    return jsonResponse(400, { error: error.message })
+    return jsonResponse(400, { error: error.message, code: 'absent' })
   }
   return errorResponse(error, fallback)
 }

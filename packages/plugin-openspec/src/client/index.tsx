@@ -33,6 +33,7 @@ import {
 import type { ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AbsentItemError,
   ARTIFACT_KINDS,
   type ArtifactKind,
   applyDraft,
@@ -883,6 +884,10 @@ function usePartialRead<T, F, X>(options: {
     busy.current = false
     if (error instanceof StaleBindingError) return
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof AbsentItemError) {
+      lose(message)
+      return
+    }
     if (error instanceof SessionLostError) {
       lose(message)
       return
@@ -1403,6 +1408,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     busy.current = false
     if (error instanceof StaleBindingError) return
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof AbsentItemError) {
+      lose(message)
+      return
+    }
     if (error instanceof SessionLostError) {
       lose(message)
       return
@@ -1481,6 +1490,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       (error: unknown) => {
         if (sequence.current !== current) return
         if (error instanceof StaleBindingError) return
+        if (error instanceof AbsentItemError) {
+          fail(error)
+          return
+        }
         if (error instanceof SessionLostError) {
           fail(error)
           return
@@ -1546,6 +1559,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         (error: unknown) => {
           if (sequence.current !== current) return
           if (error instanceof StaleBindingError) return
+          if (error instanceof AbsentItemError) {
+            fail(error)
+            return
+          }
           if (error instanceof SessionLostError) {
             fail(error)
             return
@@ -1601,6 +1618,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       (error: unknown) => {
         if (sequence.current !== current) return
         if (error instanceof StaleBindingError) return
+        if (error instanceof AbsentItemError) {
+          fail(error)
+          return
+        }
         if (error instanceof SessionLostError) {
           fail(error)
           return
@@ -1801,6 +1822,7 @@ export function ChangeListObservation(props: {
   useEffect(
     () => () => {
       disposed.current = true
+      for (const address of batch.current.versions.keys()) forgetObservedVersion(address)
     },
     [],
   )
@@ -1860,6 +1882,12 @@ export function DirectoryObservation(props: {
   reload(fresh?: ReadFreshness): void
 }): ReactNode {
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
   const notify = useLiveReload(() => {
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
@@ -2565,12 +2593,24 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     },
   )
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
   const notify = useLiveReload(() => {
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
-    read.reload(entries.length > 0 ? observationFreshness(entries) : true)
+    // A vanished observed file may mean another session archived this change:
+    // recheck family membership from the source instead of trusting the token.
+    read.reload(
+      entries.some(([, version]) => version === undefined) || entries.length === 0
+        ? 'verify'
+        : observationFreshness(entries),
+    )
   })
   const observation = useObservation(() => notify())
   const changeWorkspace = workspaceOf(sessionId)
@@ -2782,6 +2822,12 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     },
   )
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
   const confirmed =
     read.state.phase === 'ready' &&
     (read.state.value.workspace === undefined ||

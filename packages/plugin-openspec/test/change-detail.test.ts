@@ -1913,6 +1913,7 @@ describe('openspec read routes', () => {
     expect(active.status).toBe(400)
     await expect(active.json()).resolves.toEqual({
       error: unreportedChangeMessage('2026-10-27-old'),
+      code: 'absent',
     })
 
     const missingArchived = await harness.request(
@@ -1922,6 +1923,7 @@ describe('openspec read routes', () => {
     expect(missingArchived.status).toBe(400)
     await expect(missingArchived.json()).resolves.toEqual({
       error: unreportedArchivedChangeMessage('add-auth'),
+      code: 'absent',
     })
   })
 
@@ -2204,7 +2206,10 @@ describe('openspec read routes', () => {
       `?session=s1&name=add-auth&fresh=1&version=${String(firstBody.version)}`,
     )
     expect(detail.status).toBe(400)
-    await expect(detail.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+    await expect(detail.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
+    })
     expect(spawnedCommands().filter((command) => command[1] === '--json')).toHaveLength(2)
   })
 
@@ -3552,6 +3557,7 @@ describe('openspec read routes', () => {
     expect(refused.status).toBe(400)
     await expect(refused.json()).resolves.toEqual({
       error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
     })
   })
 
@@ -3904,7 +3910,10 @@ describe('openspec read routes', () => {
     serveDetail(cwd, { rows: [], capabilities: [] })
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(400)
-    await expect(change.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+    await expect(change.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
+    })
     // Only the active family list ran; no named show or status call reached the CLI.
     expect(spawnedCommands()).toEqual([['list', '--json']])
 
@@ -3912,6 +3921,7 @@ describe('openspec read routes', () => {
     expect(capability.status).toBe(400)
     await expect(capability.json()).resolves.toEqual({
       error: unreportedCapabilityMessage('missing'),
+      code: 'absent',
     })
     expect(spawnedCommands()).toEqual([
       ['list', '--json'],
@@ -4152,7 +4162,10 @@ describe('spec-review regressions', () => {
         '?session=s2&name=add-auth&part=bodies',
       )
       expect(bodies.status).toBe(400)
-      await expect(bodies.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+      await expect(bodies.json()).resolves.toEqual({
+        error: unreportedChangeMessage('add-auth'),
+        code: 'absent',
+      })
     }
     expect(listCalls()).toBeGreaterThan(before)
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -4161,7 +4174,10 @@ describe('spec-review regressions', () => {
         '?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1',
       )
       expect(fast.status).toBe(400)
-      await expect(fast.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+      await expect(fast.json()).resolves.toEqual({
+        error: unreportedChangeMessage('add-auth'),
+        code: 'absent',
+      })
     }
     const progress = await harness.request(
       CHANGE_DETAIL_ROUTE,
@@ -4588,7 +4604,10 @@ describe('section1 fresh findings', () => {
     ]) {
       const refused = await harness.request(CHANGE_DETAIL_ROUTE, query)
       expect(refused.status).toBe(400)
-      await expect(refused.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+      await expect(refused.json()).resolves.toEqual({
+        error: unreportedChangeMessage('add-auth'),
+        code: 'absent',
+      })
     }
     expect(children).toHaveLength(2)
     // A forced fresh read invalidates first and checks the name against its own
@@ -4603,6 +4622,7 @@ describe('section1 fresh findings', () => {
     expect(refusedFresh.status).toBe(400)
     await expect(refusedFresh.json()).resolves.toEqual({
       error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
     })
     expect(children).toHaveLength(3)
   })

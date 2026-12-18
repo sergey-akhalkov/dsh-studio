@@ -1594,13 +1594,18 @@ describe('OpenSpec panel data layer', () => {
     )
   })
 
-  it('builds stable observation tokens from relative paths and live versions', () => {
+  it('builds stable opaque observation tokens from relative paths and live versions', () => {
     const tasks = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
     const proposal = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
     const token = observationFreshness([
       [tasks, 'v2'],
       [proposal, 'v1'],
     ])
+    const encoded = (token as { observe: string }).observe
+    expect(encoded).toMatch(/^[0-9a-f]{16}@v1\n[0-9a-f]{16}@v2$/u)
+    expect(encoded).not.toContain('openspec')
+    expect(encoded).not.toContain('add-auth')
+    expect(encoded).not.toContain('/')
     expect(token).toEqual(
       observationFreshness([
         [fileAddress('s2', 'openspec/changes/add-auth/proposal.md'), 'v1'],
@@ -6233,7 +6238,10 @@ describe('OpenSpec panel snapshot paint', () => {
       const savedHeader = new URL(savedHeaderUrl as string, 'http://host')
       expect(savedHeader.searchParams.get('fresh')).toBe('1')
       const saveToken = savedHeader.searchParams.get('observe')
-      expect(saveToken).toContain('openspec/changes/add-auth/plan.md@v2')
+      expect(saveToken).toMatch(/^[0-9a-f]{16}@v2$/u)
+      expect(saveToken).not.toContain('openspec')
+      expect(saveToken).not.toContain('add-auth')
+      expect(saveToken).not.toContain('plan.md')
       const savedParts = new Map(
         savedUrls
           .map((url) => new URL(url, 'http://host'))
@@ -8629,6 +8637,131 @@ describe('OpenSpec live observation', () => {
       expect(vi.getTimerCount()).toBe(0)
       vi.advanceTimersByTime(300)
       expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rechecks a saved file when unmount cancels the pending debounce before reconciliation', async () => {
+    vi.useFakeTimers()
+    try {
+      let saved = false
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        const fresh = saved && target.includes('fresh=1') && !target.includes('observe=')
+        const change: ChangeDetail = {
+          ...FULL,
+          artifacts: { ...FULL.artifacts, proposal: fresh ? '# Why saved' : '# Why' },
+          version: fresh ? 1 : 0,
+        }
+        return response({ change, workspace: 'w', version: fresh ? 1 : 0 })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const proposalAddress = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
+      const body = mount(ChangeBody as never, changeProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      let file: ResourceFacts = { status: 'live', value: { version: 'v1' } }
+      const useResource = (address: string): ResourceFacts =>
+        address === proposalAddress ? file : liveV1()
+      const watches = new Map<string, WatchMount>()
+      syncWatches(body.tree, watches, useResource)
+      expect(vi.getTimerCount()).toBe(1)
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      const settledReads = fetchMock.mock.calls.length
+
+      // The save bumps the live version; the view closes before the 300 ms debounce.
+      saved = true
+      file = { status: 'live', value: { version: 'v2' } }
+      syncWatches(body.tree, watches, useResource)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      destroyWatches(watches)
+      body.destroy()
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(300)
+      await settle()
+      expect(fetchMock.mock.calls.length).toBe(settledReads)
+
+      // Reopening may paint the remembered pre-save text, but continuity is unproven:
+      // one post-subscription check fetches the saved version.
+      const reopened = mount(ChangeBody as never, changeProps() as never)
+      reopened.render()
+      await settle()
+      reopened.render()
+      const watchesAgain = new Map<string, WatchMount>()
+      syncWatches(reopened.tree, watchesAgain, useResource)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      vi.advanceTimersByTime(300)
+      await settle()
+      reopened.render()
+      await settle()
+      reopened.render()
+      expect((viewProps(reopened.tree, ChangeView).change as ChangeDetail).artifacts.proposal).toBe(
+        '# Why saved',
+      )
+      expect(
+        fetchMock.mock.calls.some(([url]) => {
+          const target = String(url)
+          return target.includes('fresh=1') && !target.includes('observe=')
+        }),
+      ).toBe(true)
+      destroyWatches(watchesAgain)
+      reopened.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears an open change when a vanished file reveals another page archived it', async () => {
+    vi.useFakeTimers()
+    try {
+      let archivedElsewhere = false
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (archivedElsewhere && target.includes('name=add-auth')) {
+          return response(
+            {
+              error: 'The change "add-auth" is not reported for this workspace.',
+              code: 'absent',
+            },
+            false,
+            400,
+          )
+        }
+        return response({ change: { ...COMPLETE, version: 0 }, workspace: 'w', version: 0 })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const body = mount(ChangeBody as never, changeProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(true)
+
+      // Another browser profile archives the change; this page receives no
+      // invalidation notice, only the disappearance of its observed file.
+      archivedElsewhere = true
+      const proposalAddress = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
+      const listing = watchesOf(body.tree).find((node) => node.props.address === proposalAddress)
+      if (listing === undefined) throw new Error('proposal watch missing')
+      ;(listing.props.change as (version?: string, previous?: string) => void)(undefined, 'v1')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
+      expect(textOf(body.tree)).toContain('not reported for this workspace')
+      expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+      expect(
+        fetchMock.mock.calls.some(([url]) => {
+          const target = new URL(String(url), 'http://host')
+          return target.searchParams.get('fresh') === '1' && !target.searchParams.has('observe')
+        }),
+      ).toBe(true)
+      body.destroy()
     } finally {
       vi.useRealTimers()
     }

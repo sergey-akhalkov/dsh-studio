@@ -1811,6 +1811,9 @@ export class StaleBindingError extends Error {}
 /** The Host no longer knows the session; the view must clear its content. */
 export class SessionLostError extends Error {}
 
+/** The Host confirmed the item is absent from the requested family; clear its card. */
+export class AbsentItemError extends Error {}
+
 /** One central report of a session's binding being confirmed, rebound or lost. */
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
@@ -2038,10 +2041,22 @@ export interface ObservedFreshness {
   readonly observe: string
 }
 
+/** A deterministic opaque id for one workspace-relative path; sessions of a workspace agree. */
+function observationId(path: string): string {
+  let a = 0x811c9dc5
+  let b = 0x9e3779b9
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index)
+    a = Math.imul(a ^ code, 0x01000193) >>> 0
+    b = Math.imul(b ^ code, 0x85ebca6b) >>> 0
+  }
+  return `${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`
+}
+
 /**
  * Build one observation token from the live file versions that triggered a
- * view's batch. Paths are workspace-relative so two sessions observing one
- * save produce the same token.
+ * view's batch. Each address becomes a deterministic opaque id, so two
+ * sessions observing one save produce the same token without carrying paths.
  */
 export function observationFreshness(
   entries: readonly (readonly [string, string | undefined, string?])[],
@@ -2052,7 +2067,7 @@ export function observationFreshness(
       const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
       const observed =
         version ?? (previousVersion === undefined ? 'absent' : `absent:${previousVersion}`)
-      return `${match?.[1] ?? address}@${observed}`
+      return `${observationId(match?.[1] ?? address)}@${observed}`
     })
     .sort()
   return { observe: parts.join('\n') }
@@ -2183,6 +2198,10 @@ async function request<T>(
       if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
+    }
+    if (response.status === 400 && body?.code === 'absent') {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      throw new AbsentItemError(message)
     }
     throw new Error(message)
   }

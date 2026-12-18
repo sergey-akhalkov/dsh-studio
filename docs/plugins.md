@@ -1531,8 +1531,9 @@ work, and the unparameterized route remains the full read), and
 `fast=1` paints its header while `rest=1` or the full route supplies requirements and history).
 Every read response adds the Host-issued `workspace` and `version`; `fresh=1` asks for source
 reconciliation, a displayed `version` lets a post-write reload join the current version's work, and
-save-triggered reloads also send an opaque `observe` token built from the sorted workspace-relative
-paths and live file versions that triggered the batch. The one write route is
+save-triggered reloads also send an opaque `observe` token built from the sorted live file versions
+and deterministic opaque identifiers derived from the workspace-relative paths that triggered the
+batch; the token itself carries no file path. The one write route is
 `POST /api/plugins/dsh-studio-openspec/archive` with
 `{ session, name }`: it resolves the workspace from the live session, requires a CLI-reported active
 change whose tasks are all done, asks the engine gate when present, and runs the bounded
@@ -1560,6 +1561,11 @@ save-triggered refresh carrying an observation token (containment checks still r
 Refresh, Retry, hidden-to-visible return and part reads without that save context validate the
 current family membership, and a negative check never serves cached parts. A new name always waits
 for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
+A Host-confirmed absent item is its own 400 cause (`code: absent`): the client clears the open card,
+its parts and its actions instead of keeping stale content beside an error. When any observed file
+disappears, the view forces a current family membership check rather than sending a save token, and
+closing a view before its pending debounce forgets unconfirmed versions so reopening proves
+continuity with one source check.
 Save-triggered previews produced from last-confirmed membership are not retained in the shared route
 cache. A forced fresh request invalidates first and checks the name against its single new CLI
 membership result; non-forced ordinary fast and named-part requests validate current family
