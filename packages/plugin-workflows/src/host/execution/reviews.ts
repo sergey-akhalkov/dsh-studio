@@ -1091,6 +1091,8 @@ export interface ManagedFindingsInput {
   readonly record: ReviewRecord
   readonly accountableOwner: string
   readonly changeLead?: ChangeLeadBinding
+  /** The verified handoff worktree the task review actually read, when available. */
+  readonly reviewWorkspace?: string
   readonly now?: number
 }
 
@@ -1164,7 +1166,32 @@ export async function routeManagedFindings(
   if (input.accountableOwner.trim() === '') {
     return { ok: false, reason: 'a findings route needs its accountable owner' }
   }
-  const markdown = await readPlan(workspace, change)
+  let planWorkspace = workspace
+  if (taskReview) {
+    const candidateWorkspace =
+      input.reviewWorkspace ??
+      (record.reviewedWorktree !== undefined && record.reviewedWorktree !== ''
+        ? record.reviewedWorktree
+        : undefined)
+    if (candidateWorkspace !== undefined && foldPath(candidateWorkspace) !== foldPath(workspace)) {
+      const handoffs = await readSiblingHandoffs(workspace, change)
+      if (!handoffs.ok) return { ok: false, reason: handoffs.reason }
+      const verifiedHandoff = handoffs.handoffs.find(
+        (entry) =>
+          entry.change === change &&
+          entry.status === 'active' &&
+          foldPath(entry.worktree) === foldPath(candidateWorkspace),
+      )
+      if (verifiedHandoff === undefined) {
+        return {
+          ok: false,
+          reason: 'the task-review findings worktree is not a verified handoff for this change',
+        }
+      }
+      planWorkspace = verifiedHandoff.worktree
+    }
+  }
+  const markdown = await readPlan(planWorkspace, change)
   if (taskReview && markdown === undefined) {
     return {
       ok: false,
@@ -2199,6 +2226,13 @@ async function adoptHandoffRecord(input: {
   | { readonly ok: false; readonly code: string; readonly reason: string }
 > {
   const { record, changeLead } = input
+  if (changeLead !== undefined && record.change !== changeLead.assignment.change) {
+    return {
+      ok: false,
+      code: 'change_mismatch',
+      reason: `handoff "${record.handoffId}" belongs to change "${record.change}", not the assigned change "${changeLead.assignment.change}"`,
+    }
+  }
   if (record.leadSessionId === input.leadSessionId) {
     if (changeLead !== undefined && record.leadGeneration !== undefined) {
       if (record.leadGeneration > changeLead.assignment.generation) {
@@ -3753,6 +3787,89 @@ export async function assembleChangeLeadLanes(
   if (refusal !== undefined) return { ok: false, ...refusal }
   const read = await readSiblingHandoffs(input.workspace, input.change)
   if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
+  const delivered = await readLaneHandoff(input.workspace, input.change)
+  const assignmentByLane = new Map<string, string | undefined>()
+  if (delivered.ok) {
+    for (const delivery of delivered.deliveries) {
+      assignmentByLane.set(delivery.lane, delivery.assignment)
+    }
+  }
+
+  /**
+   * Confirm that everything after the verified lead tick on the handoff branch
+   * consists only of committed portable review approvals for this change.
+   */
+  async function verifiedApprovalBranchHead(input: {
+    readonly workspace: string
+    readonly change: string
+    readonly from: string
+    readonly to: string
+    readonly runGit: GitRunner
+    readonly signal?: AbortSignal
+  }): Promise<string | undefined> {
+    const ancestor = await isAncestor(
+      input.workspace,
+      input.from,
+      input.to,
+      input.runGit,
+      input.signal,
+    )
+    if (ancestor !== true) return undefined
+    let commits: string[]
+    try {
+      const raw = await input.runGit(
+        ['rev-list', '--reverse', '--first-parent', `${input.from}..${input.to}`],
+        input.workspace,
+        input.signal,
+      )
+      commits = raw
+        .toString('utf8')
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '')
+    } catch {
+      return undefined
+    }
+    if (commits.length === 0) return undefined
+    const prefix = `openspec/changes/${input.change}/reviews/`
+    for (const commit of commits) {
+      let parents: string[]
+      try {
+        const raw = await input.runGit(
+          ['rev-list', '--parents', '-n', '1', commit],
+          input.workspace,
+          input.signal,
+        )
+        parents = raw.toString('utf8').trim().split(/\s+/u).slice(1)
+      } catch {
+        return undefined
+      }
+      const parent = parents[0]
+      if (parent === undefined || parents.length !== 1) return undefined
+      let paths: string[]
+      try {
+        const raw = await input.runGit(
+          ['diff', '--name-only', parent, commit],
+          input.workspace,
+          input.signal,
+        )
+        paths = raw
+          .toString('utf8')
+          .split(/\r?\n/u)
+          .map((line) => line.trim())
+          .filter((line) => line !== '')
+      } catch {
+        return undefined
+      }
+      if (
+        paths.length === 0 ||
+        paths.some((path) => !(path.startsWith(prefix) && path.endsWith('.json')))
+      ) {
+        return undefined
+      }
+    }
+    return input.to
+  }
   const expectedRef = `refs/heads/${input.changeLead.assignment.branch.replace(/^refs\/heads\//u, '')}`
   let symbolic: string | undefined
   try {
@@ -3849,7 +3966,27 @@ export async function assembleChangeLeadLanes(
       }
     }
     const branchHead = await resolveCommit(input.workspace, handoff.branch, runGit, signal)
-    const revision = handoff.tickRevision
+    const tickRevision = handoff.tickRevision
+    let revision = tickRevision
+    if (branchHead !== undefined && branchHead !== tickRevision) {
+      const approvalHead = await verifiedApprovalBranchHead({
+        workspace: input.workspace,
+        change: input.change,
+        from: tickRevision,
+        to: branchHead,
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (approvalHead === undefined) {
+        return {
+          ok: false,
+          code: 'REVISION_CHANGED',
+          reason: `handoff "${handoff.handoffId}" branch has changes beyond its verified lead tick that are not portable approvals`,
+          handoffId: handoff.handoffId,
+        }
+      }
+      revision = approvalHead
+    }
     const implementationIncluded = await isAncestor(
       input.workspace,
       handoff.implementationRevision,
@@ -3911,7 +4048,13 @@ export async function assembleChangeLeadLanes(
       }
     }
     included.push({ handoffId: handoff.handoffId, laneKey: handoff.laneKey, revision })
-    await recordLaneDelivery(input.workspace, input.change, handoff.laneKey, revision)
+    await recordLaneDelivery(
+      input.workspace,
+      input.change,
+      handoff.laneKey,
+      handoff.implementationRevision,
+      assignmentByLane.get(handoff.laneKey),
+    )
   }
   const head = await resolveCommit(input.workspace, 'HEAD', runGit, signal)
   if (head === undefined) {
@@ -3996,14 +4139,14 @@ export async function verifyChangeLeadExitReadiness(input: {
       }
     }
     const recorded = laneHeads.get(handoff.laneKey)
-    if (recorded !== undefined && recorded !== handoff.tickRevision) {
+    if (recorded !== undefined && recorded !== handoff.implementationRevision) {
       return {
         ok: false,
         code: 'REVISION_CHANGED',
-        reason: `lane "${handoff.laneKey}" delivered revision differs from its confirmed lead tick revision`,
+        reason: `lane "${handoff.laneKey}" delivered executor revision differs from the accepted implementation revision`,
       }
     }
-    laneHeads.set(handoff.laneKey, handoff.tickRevision)
+    laneHeads.set(handoff.laneKey, handoff.implementationRevision)
   }
   const lanes: Array<{ readonly lane: string; readonly head?: string }> = []
   for (const [lane, laneHead] of laneHeads.entries()) {

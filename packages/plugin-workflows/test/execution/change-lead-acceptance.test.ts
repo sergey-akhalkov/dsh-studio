@@ -267,6 +267,11 @@ async function prepareArchivedCandidate(
   for (const [path, content] of Object.entries(files)) await write(worktree, path, content)
   await write(
     worktree,
+    `openspec/changes/${change}/specs/${change}/spec.md`,
+    `# ${change}\n\n## ADDED Requirements\n\n### Requirement: ${change} behavior\n${change} behavior.\n`,
+  )
+  await write(
+    worktree,
     `openspec/changes/${change}/reviews/${taskId}.json`,
     JSON.stringify({
       rule: 'task-review',
@@ -319,6 +324,24 @@ async function prepareArchivedCandidate(
   )
   await mkdir(join(worktree, 'openspec', 'changes', 'archive'), { recursive: true })
   git(worktree, 'mv', `openspec/changes/${change}`, `openspec/changes/archive/2026-12-17-${change}`)
+  try {
+    const deltaSpec = await readFile(
+      join(
+        worktree,
+        'openspec',
+        'changes',
+        'archive',
+        `2026-12-17-${change}`,
+        'specs',
+        change,
+        'spec.md',
+      ),
+      'utf8',
+    )
+    await write(worktree, `openspec/specs/${change}/spec.md`, deltaSpec)
+  } catch {
+    // Changes without delta specs need no main-spec synchronization.
+  }
   const archivedHead = await commit(worktree, `${change} archive`)
   return {
     activeHead,
@@ -1056,14 +1079,13 @@ describe('Host integration queue and Change Lead write admission', () => {
       ['beta', betaAssigned.assignment],
       ['gamma', gammaAssigned.assignment],
     ] as const) {
-      expect(
-        await manager.updateChangeLeadDelivery(workspace.repo, {
-          change,
-          generation: assignment.generation,
-          leadSessionId: assignment.leadSessionId,
-          milestone: 'ready_for_merge',
-        }),
-      ).toMatchObject({ ok: true })
+      const updated = await manager.updateChangeLeadDelivery(workspace.repo, {
+        change,
+        generation: assignment.generation,
+        leadSessionId: assignment.leadSessionId,
+        milestone: 'ready_for_merge',
+      })
+      expect(updated, JSON.stringify(updated)).toMatchObject({ ok: true })
     }
     await write(workspace.repo, 'docs/shared.md', 'main\n')
     const advancedBase = await commit(workspace.repo, 'advance target base')
