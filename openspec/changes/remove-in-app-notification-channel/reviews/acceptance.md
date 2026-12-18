@@ -157,6 +157,9 @@ built bundles are unchanged.
 - `pnpm gen:check`: `1068 generated files match (29 plugin(s))`.
 - `pnpm validate:repo`: `2569 file(s) scanned, 29 plugin package(s), AGENTS.md 15996 bytes
   (budget 16000), no problems`.
+- `pnpm exec openspec validate remove-in-app-notification-channel --strict`: exit 0,
+  `Change 'remove-in-app-notification-channel' is valid`, run after task 5.1 was ticked at
+  commit `2fce53654`.
 
 An earlier full `pnpm check` attempt on `265f5bef1` at the same worker pool was interrupted by a
 Host restart after 93 minutes. In it typecheck, lint, and build passed and seven cases in five
@@ -213,8 +216,9 @@ Task 5.1 was completed on 2026-12-18 by the `pnpm release:prepare --version 7.4.
 Task 5.2 was verified and ticked on the branch revision `2e911770b` on 2026-12-16:
 `pnpm gen:check`, `pnpm validate:repo`, and
 `pnpm exec openspec validate remove-in-app-notification-channel --strict` all exited `0` (results in
-the table above). The full suite was not rerun in this lane; if lead's frozen integration revision
-differs from `2e911770b`, rerun the three validators there as part of 5.1.
+the table above). All three were re-verified on the final integration tree on 2026-12-18:
+`gen:check` and `validate:repo` in the release gate above, and strict OpenSpec validation at
+`2fce53654` with exit 0.
 
 ## Review, sync, and archive remainder
 
