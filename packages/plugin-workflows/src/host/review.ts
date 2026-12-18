@@ -3056,6 +3056,17 @@ async function executeAttempt(
   controller: AbortController,
   stopped: Promise<never>,
 ): Promise<ReviewAttemptOutcome> {
+  if (controller.signal.aborted) {
+    return {
+      record,
+      result: {
+        kind: 'failure',
+        error: 'the review attempt was stopped before the reviewer was dispatched',
+        failureClass: 'config',
+        transient: false,
+      },
+    }
+  }
   let child: SubagentRunResult
   // A frozen snapshot runs in its checkout; a live fallback runs where the
   // session works, not implicitly in the parent's directory.
@@ -3232,7 +3243,7 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
   // The asynchronous preparation (prior record, focused diff) can outlive the
   // scheduler's disposal or a fence: a disposed run must not start a reviewer on
   // a checkout that was already released.
-  if (input.cancelled?.() === true) {
+  if (input.cancelled?.() === true || input.signal?.aborted === true) {
     return {
       started: Promise.resolve(undefined),
       result: Promise.resolve(

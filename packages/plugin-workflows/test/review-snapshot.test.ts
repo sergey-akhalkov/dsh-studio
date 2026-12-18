@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { specDigest } from '../src/host/evidence.ts'
 import { defaultGit, type GitRunner, ignoredForDigest } from '../src/host/git.ts'
 import {
@@ -31,6 +31,24 @@ import {
   sweepReviewSnapshots,
   syncSnapshotLeaseSequence,
 } from '../src/host/review-snapshot.ts'
+
+const snapshotFsFault = vi.hoisted(() => ({
+  lstatEioFor: undefined as ((path: string) => boolean) | undefined,
+}))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>): ReturnType<typeof actual.lstat> => {
+      const target = String(args[0]).replaceAll('\\', '/')
+      if (snapshotFsFault.lstatEioFor?.(target) === true) {
+        throw Object.assign(new Error('simulated EIO reading path'), { code: 'EIO' })
+      }
+      return actual.lstat(...args)
+    },
+  }
+})
 
 const cleanups: Array<() => Promise<void>> = []
 const SNAPSHOTS = join('.dsh', 'workflows', 'snapshots')
@@ -605,6 +623,124 @@ describe('snapshot fallback classification', () => {
       return {}
     })
     expect(categories).toEqual(['thread-context'])
+  })
+
+  it.each([
+    { name: 'check-ignore', match: (args: readonly string[]) => args[0] === 'check-ignore' },
+    {
+      name: 'unmerged-index',
+      match: (args: readonly string[]) => args[0] === 'ls-files' && args.includes('-u'),
+    },
+    { name: 'write-tree', match: (args: readonly string[]) => args[0] === 'write-tree' },
+  ])(
+    'rejects preparation when cancelled during $name instead of falling back',
+    async ({ match }) => {
+      const dir = await repository()
+      await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+      const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+      await mkdir(changeDir, { recursive: true })
+      await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+      const controller = new AbortController()
+      const categories: SnapshotFallbackCategory[] = []
+      const cancelledGit: GitRunner = async (args, cwd, signal, env, stdin) => {
+        if (match(args)) {
+          controller.abort(new Error('snapshot preparation cancelled'))
+          throw new Error('git call aborted')
+        }
+        return defaultGit(args, cwd, signal ?? controller.signal, env, stdin)
+      }
+      await expect(
+        createReviewSnapshot(
+          dir,
+          change('change-a', changeDir),
+          'run-cancel-stage',
+          cancelledGit,
+          controller.signal,
+          undefined,
+          (category) => {
+            categories.push(category)
+          },
+        ),
+      ).rejects.toThrow(/cancelled|aborted/u)
+      expect(categories).toEqual([])
+    },
+  )
+
+  it('propagates an lstat I/O error while building the input tree', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await writeFile(join(dir, 'package.json'), '{"name":"fixture"}\n')
+    await writeFile(join(dir, 'README.md'), '# Fixture\n')
+    git(dir, ['add', '.gitignore', 'package.json', 'README.md'])
+    git(dir, ['commit', '-qm', 'base'])
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const categories: SnapshotFallbackCategory[] = []
+    snapshotFsFault.lstatEioFor = (path) => path.endsWith('/package.json')
+    try {
+      const snapshot = await createReviewSnapshot(
+        dir,
+        change('change-a', changeDir),
+        'run-eio-tree',
+        defaultGit,
+        new AbortController().signal,
+        undefined,
+        (category) => {
+          categories.push(category)
+        },
+      )
+      expect(snapshot).toBeUndefined()
+      expect(categories).toEqual(['tree'])
+    } finally {
+      snapshotFsFault.lstatEioFor = undefined
+    }
+  })
+
+  it('propagates an lstat I/O error while copying frozen artifacts', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    await writeFile(join(changeDir, 'design.md'), '# Design\n')
+    const categories: SnapshotFallbackCategory[] = []
+    snapshotFsFault.lstatEioFor = (path) => path.endsWith('/openspec/changes/change-a/design.md')
+    try {
+      const snapshot = await createReviewSnapshot(
+        dir,
+        change('change-a', changeDir),
+        'run-eio-copy',
+        defaultGit,
+        new AbortController().signal,
+        undefined,
+        (category) => {
+          categories.push(category)
+        },
+      )
+      expect(snapshot).toBeUndefined()
+      expect(categories).toEqual(['artifact-copy'])
+    } finally {
+      snapshotFsFault.lstatEioFor = undefined
+    }
+  })
+
+  it('classifies an unreadable existing HEAD as commit, never a parentless snapshot', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await writeFile(join(dir, 'a.txt'), 'a\n')
+    git(dir, ['add', '.gitignore', 'a.txt'])
+    git(dir, ['commit', '-qm', 'base'])
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const categories = await failedPreparation(async () => ({
+      runGit: (args, cwd, signal, env, stdin) =>
+        args[0] === 'rev-parse' && args[1] === '--verify' && args[2] === 'HEAD'
+          ? Promise.reject(new Error('injected HEAD lookup failure'))
+          : defaultGit(args, cwd, signal, env, stdin),
+    }))
+    expect(categories).toEqual(['commit'])
   })
 })
 
@@ -1740,5 +1876,17 @@ describe('reviewed input signature', () => {
     expect(signatureHash(await reviewedInputs(dir, changeDir, defaultGit))).toBe(
       signatureHash(after),
     )
+  })
+
+  it('detects a transient skip_specs marker created and removed during a live review', async () => {
+    const { dir, changeDir } = await signatureFixture()
+    const before = await reviewedInputs(dir, changeDir, defaultGit)
+    const marker = join(changeDir, '.openspec.yaml')
+    await writeFile(marker, 'schema: spec-driven\nskip_specs: true\n')
+    expect(await readFile(marker, 'utf8')).toContain('skip_specs: true')
+    await rm(marker)
+    const after = await reviewedInputs(dir, changeDir, defaultGit)
+    expect(changedInputPaths(before, after).length).toBeGreaterThan(0)
+    expect(signatureHash(after)).not.toBe(signatureHash(before))
   })
 })

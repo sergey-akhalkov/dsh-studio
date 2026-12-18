@@ -1604,6 +1604,144 @@ describe('shared whole-spec review admission', { timeout: 300_000 }, () => {
   })
 })
 
+describe('review admission digest and transient live inputs', { timeout: 300_000 }, () => {
+  it('reuses a whole-scope live run only at its current digest', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const definition = settlementDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const start = (): Promise<{ text?: string }> =>
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        )
+      const first = await start()
+      const firstId = /run (\S+) started/u.exec(first.text ?? '')?.[1]
+      if (firstId === undefined) throw new Error('the first whole-scope start created no run')
+      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+      const duplicate = await start()
+      expect(duplicate.text).toContain(firstId)
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', 'design.md'),
+        '# Design\n\nChanged during the live review.\n',
+        'utf8',
+      )
+      const changed = await start()
+      const changedId = /run (\S+) started/u.exec(changed.text ?? '')?.[1]
+      expect(changedId).toBeDefined()
+      expect(changedId).not.toBe(firstId)
+      expect(changed.text).not.toContain(firstId)
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      expect(runs.filter((run) => run.definition.id === definition.id)).toHaveLength(2)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  })
+
+  it('discards a live verdict when a skip_specs marker is created, read, and removed', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const markerPath = join(workspace, 'openspec', 'changes', 'auth', '.openspec.yaml')
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n!.dsh/\n', 'utf8')
+    const definition = validateDefinition({
+      v: 1,
+      id: 'fallback-transient-marker-review',
+      name: 'Fallback transient marker review',
+      version: 1,
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'fallback-transient-marker-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the whole change spec',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole', phase: 'spec' },
+          evidence: {
+            kind: 'record',
+            rule: 'fallback-transient-marker-review',
+            change: '{name}',
+            phase: 'spec',
+            scope: 'whole',
+            verdicts: ['PASS', 'ERROR'],
+            digest: 'current',
+            path: '.dsh/workflows/records/fallback-transient-marker-review/{name}/spec.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const run = createRun({
+        definition: definition.id,
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace,
+        context: { name: 'auth' },
+        steps: ['review'],
+        now: 1_000,
+      })
+      await writeRun(workspace, run, auth)
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      await host.waitForActivation(1)
+      await writeFile(markerPath, 'schema: spec-driven\nskip_specs: true\n', 'utf8')
+      expect(await readFile(markerPath, 'utf8')).toContain('skip_specs: true')
+      await rm(markerPath, { force: true })
+      host.releases[0]?.()
+      const recordPath = join(
+        workspace,
+        '.dsh',
+        'workflows',
+        'records',
+        'fallback-transient-marker-review',
+        'auth',
+        'spec.json',
+      )
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === run.id,
+      )
+      const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+      expect(record.verdict).toBe('ERROR')
+      expect(record.failureClass).toBe('reviewed-inputs-changed')
+      expect(
+        await readdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews')).catch(() => []),
+      ).toEqual([])
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  })
+})
+
 const SECTION = { key: '1', title: '1. Section' }
 const SECTION_TASKS = ['First task', 'Second task', 'Third task']
 const SECTION_IDS = SECTION_TASKS.map((text) => taskIdOf(text))
@@ -3883,7 +4021,8 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       await host.signals.waitForRun(
         (event) =>
           event.run.id === runId &&
-          event.run.steps.find((step) => step.id === 'review')?.phases?.verdictAt !== undefined,
+          event.run.steps.find((step) => step.id === 'review')?.phases?.verdictAt !== undefined &&
+          event.run.steps.find((step) => step.id === 'review')?.phases?.settledAt !== undefined,
       )
       const settled = await reviewStep()
       expect(settled?.phases?.verdictAt).toBeTypeOf('number')
@@ -4488,7 +4627,8 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
       await host.signals.waitForRun(
         (event) =>
           event.run.id === runId &&
-          event.run.steps.find((step) => step.id === 'review')?.state === 'done',
+          event.run.steps.find((step) => step.id === 'review')?.state === 'done' &&
+          event.run.steps.find((step) => step.id === 'review')?.phases?.settledAt !== undefined,
       )
       const settled = await readAuthenticatedRun(workspace, runId, auth)
       const settledStep = settled?.steps.find((candidate) => candidate.id === 'review')

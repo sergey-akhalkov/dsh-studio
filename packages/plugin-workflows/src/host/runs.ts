@@ -220,6 +220,29 @@ export function resetReviewActivation(run: WorkflowRun, stepId: string): Workflo
   }
 }
 
+/** Drop the terminal review outcomes that a reopened step no longer proves. */
+export function clearReviewOutcomePhases(
+  phases: ReviewPhases | undefined,
+): ReviewPhases | undefined {
+  if (phases === undefined) return undefined
+  const { verdictAt: _verdict, coverageAt: _coverage, settledAt: _settled, ...rest } = phases
+  return Object.keys(rest).length === 0 ? undefined : rest
+}
+
+/** Clear terminal review outcome phases on one reopened review step. */
+export function resetReviewOutcomePhases(run: WorkflowRun, stepId: string): WorkflowRun {
+  return {
+    ...run,
+    steps: run.steps.map((step) => {
+      if (step.id !== stepId) return step
+      const phases = clearReviewOutcomePhases(step.phases)
+      if (phases === step.phases) return step
+      const { phases: _old, ...bare } = step
+      return phases === undefined ? bare : { ...bare, phases }
+    }),
+  }
+}
+
 /** What satisfied one step. */
 export interface RunEvidence {
   readonly kind: string

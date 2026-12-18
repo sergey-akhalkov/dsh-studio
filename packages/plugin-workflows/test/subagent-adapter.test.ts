@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { classifyFailure } from '../src/host/review-queue.ts'
 import {
   type ReviewRoleEntry,
@@ -11,6 +11,25 @@ import {
   writeReviewRole,
 } from '../src/host/review-roles.ts'
 import { hostSubagentRunner } from '../src/host/subagent-adapter.ts'
+
+const roleReadHook = vi.hoisted(() => ({
+  gate: undefined as Promise<void> | undefined,
+  onRead: undefined as (() => void) | undefined,
+}))
+
+vi.mock('../src/host/review-roles.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/review-roles.ts')>()
+  return {
+    ...actual,
+    readReviewRole: async (
+      ...args: Parameters<typeof actual.readReviewRole>
+    ): ReturnType<typeof actual.readReviewRole> => {
+      roleReadHook.onRead?.()
+      if (roleReadHook.gate !== undefined) await roleReadHook.gate
+      return actual.readReviewRole(...args)
+    },
+  }
+})
 
 interface Captured {
   spec: Record<string, unknown>
@@ -1091,4 +1110,51 @@ describe('durable review roles', () => {
     await teardown
     expect(await second).toMatchObject({ childId: 'child-1', completed: false })
   })
+
+  it.each(['continuation', 'fresh'] as const)(
+    'does not dispatch a %s role start when stopped during the delayed role read',
+    async (kind) => {
+      const fixture = await roleFixture()
+      const fake = roleRuntime()
+      const identity = roleAgent('session-1')
+      if (kind === 'continuation') {
+        const firstRunner = hostSubagentRunner(fake.runtime, identity.agent)
+        const first = firstRunner.run(roleRequest(fixture))
+        await until(() => fake.rounds.length === 1)
+        fake.rounds[0]?.result.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: 'v1' }],
+        })
+        await first
+        await firstRunner.waitForTeardown?.()
+      }
+      let releaseRead!: () => void
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
+      })
+      let readEntered!: () => void
+      const entered = new Promise<void>((resolve) => {
+        readEntered = resolve
+      })
+      roleReadHook.gate = readGate
+      roleReadHook.onRead = () => readEntered()
+      try {
+        const runner = hostSubagentRunner(fake.runtime, identity.agent)
+        const controller = new AbortController()
+        const pending = runner.run(roleRequest(fixture, { prompt: 'round two' }), controller.signal)
+        await entered
+        controller.abort()
+        releaseRead()
+        await expect(pending).rejects.toThrow(/stopped before the reviewer was dispatched/u)
+        await expect(runner.awaitStart?.()).rejects.toThrow(
+          /stopped before the reviewer was dispatched/u,
+        )
+        expect(fake.sent).toHaveLength(0)
+        expect(fake.rounds).toHaveLength(kind === 'continuation' ? 1 : 0)
+      } finally {
+        roleReadHook.gate = undefined
+        roleReadHook.onRead = undefined
+      }
+    },
+  )
 })

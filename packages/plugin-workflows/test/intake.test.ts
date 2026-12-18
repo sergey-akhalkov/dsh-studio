@@ -1944,4 +1944,106 @@ describe('task-review dispatch lifecycle', () => {
     expect(result.run.steps.find((step) => step.id === 'start-review')?.state).toBe('done')
     expect(result.waiting?.stepId).toBe('await-review')
   })
+
+  it('keeps complete-review open while unchecked tasks defer final coverage', async () => {
+    const workspace = await tempWorkspace()
+    const definition = validateDefinition({
+      v: 1,
+      id: 'task-review',
+      name: 'Task review',
+      version: 1,
+      trigger: {
+        kind: 'fs.change',
+        match: { path: 'openspec/changes/{name}/tasks.md' },
+        mode: 'active',
+        dedupe: 'path+content-hash',
+      },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/task-review/{name}/tasks/{taskId}.json',
+          },
+          next: 'complete-review',
+          blockTurnClose: true,
+        },
+        {
+          id: 'complete-review',
+          title: 'Confirm the completion coverage',
+          executor: 'main',
+          prompt: 'Confirm the portable task-review PASS coverage.',
+          evidence: { kind: 'check', source: 'task-review-coverage' },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const taskId = taskIdOf('Task')
+    const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(join(changeDir, 'reviews'), { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n- [ ] 1.2 Later task\n', 'utf8')
+    await writeFile(
+      join(changeDir, 'reviews', `${taskId}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-11-10T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    let run = createRun({
+      definition: definition.id,
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', taskId },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    run = settleStep(run, 'review', 'done', {
+      at: 1_500,
+      evidence: {
+        kind: 'record',
+        path: `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+        digest: 'a'.repeat(64),
+      },
+    })
+    const result = await advanceIntake({
+      run,
+      definition,
+      values: { name: 'auth', taskId },
+      evidenceContext: { workspace, values: { name: 'auth', taskId } },
+      owned: new OwnedCalls(),
+      installedLegacy: new Set(),
+      enabledLegacy: new Set(),
+      now: 2_000,
+    })
+    expect(result.completed).toBe(false)
+    expect(result.run.status).not.toBe('completed')
+    expect(result.run.steps.find((step) => step.id === 'complete-review')?.state).toBe('open')
+    expect(result.waiting?.stepId).toBe('complete-review')
+  })
 })
