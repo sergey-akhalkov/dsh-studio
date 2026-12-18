@@ -320,10 +320,25 @@ the reviewed inputs. Remaining transport attempts MUST NOT establish authorizati
 
 #### Scenario: Native child reports a policy failure
 
-- **WHEN** a native reviewer child stops with the provider diagnostic `Subagent failure (code: CYBER_POLICY)` with or without an HTTP status
-- **THEN** the engine classifies the failure as `permission` with `transient: false`
-- **AND** the local record preserves `CYBER_POLICY`, the actual reviewer identity, the attempt count, and the affected review digest
-- **AND** classification does not require the original provider message or access to private session logs
+- **WHEN** a native reviewer child fails with a confirmed structured `CYBER_POLICY` code in the committed ending of its accepted review turn or a trusted native result diagnostic `Subagent failure (code: CYBER_POLICY)` with or without an HTTP status
+- **THEN** the engine SHALL classify the failure as `permission` with `transient: false`
+- **AND** the local record SHALL preserve `CYBER_POLICY`, the actual reviewer identity, the attempt count, and the affected review digest
+- **AND** classification MUST NOT require the original provider message, access to private session logs, or the presence of `activation.result.diagnostic` when matching structured failure evidence exists
+
+#### Scenario: Initial local reviewer omits the result diagnostic
+
+- **WHEN** an initial local `codex` reviewer on the supported DSH `0.2.2-rc.2` contract consumes its accepted review message and the matching committed child `turn/end` reports a structured `CYBER_POLICY` failure
+- **AND** `activation.result` returns `stopReason: 'error'` without a `diagnostic` property, `maxAttempts` is 3, and `flash` is the configured fallback
+- **THEN** the engine SHALL settle exactly one reviewer activation as `ERROR` with failure class `permission` and `transient: false`
+- **AND** the authoritative record SHALL preserve `CYBER_POLICY` and an attempt count of one
+- **AND** the scheduler MUST NOT schedule a retry, select a fallback reviewer, or activate `flash`
+- **AND** the same outcome SHALL apply when the matching events were committed before `startActivation()` resolved
+
+#### Scenario: Unrelated child failure cannot establish a policy refusal
+
+- **WHEN** a local reviewer activation returns no diagnostic and a committed `CYBER_POLICY` failure belongs to another child, activation, or consuming turn
+- **THEN** the engine MUST NOT attribute that failure to the current review request
+- **AND** the engine SHALL retain the existing failure handling applicable to the current request
 
 #### Scenario: Continued reviewer reports a policy failure
 
@@ -376,8 +391,8 @@ the reviewed inputs. Remaining transport attempts MUST NOT establish authorizati
 
 #### Scenario: Ordinary diagnostic-free stop retains fallback
 
-- **WHEN** an ordinary `codex` review without a current policy refusal stops without a diagnostic with attempts remaining and `flash` configured as fallback
-- **THEN** the failure remains transient `provider-not-started` and the scheduler selects `flash` for the next eligible attempt under the existing backoff rules
+- **WHEN** an ordinary `codex` review without a current policy refusal stops without a result diagnostic or matching structured terminal failure evidence, with attempts remaining and `flash` configured as fallback
+- **THEN** the failure SHALL remain transient `provider-not-started` and the scheduler SHALL select `flash` for the next eligible attempt under the existing backoff rules
 
 #### Scenario: Policy settlement is observable once
 

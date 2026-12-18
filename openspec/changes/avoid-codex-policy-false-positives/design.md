@@ -131,65 +131,108 @@ to DSH core and keeps potentially sensitive provider response bodies private.
 Workflows has two native review execution paths in
 `packages/plugin-workflows/src/host/subagent-adapter.ts`.
 
-| Path | Existing settlement source | Policy evidence |
+| Path | Existing settlement source | Primary failure evidence |
 | --- | --- | --- |
-| New reviewer child | `activation.result` | Native result diagnostic |
-| Continued reviewer child | Accepted `sendMessage()` and `subagent/end` | Matching native turn-ending failure |
+| New local reviewer child | `activation.result` | Committed `turn/end` for the turn consuming `activation.messageId` in `activation.childId` |
+| Continued local reviewer child | Accepted `sendMessage()` and `subagent/end` | Committed `turn/end` for the turn consuming the accepted message in the target child |
 
-For a new child, preserve the existing propagation of `result.diagnostic`
-into the review runner result.
+The supported DSH `0.2.2-rc.2` contract declares an optional
+`SubagentResult.diagnostic`. Its local `captureLocalResult()` implementation
+returns `output`, `stopReason`, and optionally `structured`, without a
+diagnostic. `SubagentRunEndInfo` also omits the structured failure detail.
 
-The installed DSH runtime's `SubagentRunEndInfo` exposes the stop reason and
-last assistant message but does not expose the diagnostic returned by
-`activation.result`. Consequently, `continueRole()` needs an additional
-source of trusted terminal evidence.
+Use the same trusted terminal evidence strategy for both local reviewer
+paths. Preserve their existing settlement mechanisms.
 
-For a native continuation, observe committed `session/event` events for the
-target child during the existing continuation lifetime. Register the observer
-before submitting the message and use the accepted message id returned by
-`sendMessage()` to identify the turn that consumed the review request.
+**Observation and correlation**
 
-Retain only the correlation information and bounded terminal failure facts
-needed for that request.
+Register request-scoped observation before invoking `startActivation()`
+or `sendMessage()`. Use the existing host event infrastructure with the
+scope visibility required to observe the child Agent and its Session.
 
-- Match the target child Session and the accepted review message.
-- Associate consumption of that message with its active turn.
-- Capture the corresponding `turn/end` reason and structured failure code.
-- Pair the result with the applicable child activation and its existing
-  `subagent/end` settlement.
-- Ignore earlier manual follow-ups, other children, unrelated turns, and
-  events belonging to rejected or cancelled requests.
-- Remove observers during settlement, rejection, cancellation, and teardown.
+Correlate the following facts.
 
-The observer must account for events committed before the asynchronous
-message admission resolves. It must not infer ownership solely from the
-latest child error or its timestamp.
+1. For a new local child, bind the request to the `childId` and accepted
+   `messageId` returned by `startActivation()`. Retain the identity of
+   that activation through its existing result promise.
+2. For a continuation, bind the request to the target child and the
+   accepted message id returned by `sendMessage()`.
+3. Observe `agent/inbox/claimed` to associate the accepted message id
+   with its consuming turn in that child.
+4. Observe committed `session/event` events and match `turn/end` by
+   child Session and consuming turn number.
+5. Associate the evidence with the applicable activation lifecycle.
+   Use the native `subagent/start` and `subagent/end` run identities
+   where available to distinguish separate activations of a durable
+   child. The activation receipt itself does not require a `runId`.
+6. Accept terminal failure evidence only for the admitted review request
+   and its corresponding failed execution.
 
-Use the existing host event infrastructure with the scope visibility required
-for child Sessions. The observer retains no prompt, assistant output, command
-output, or private session history.
+Both paths must handle events committed before their asynchronous
+admission resolves. Retain the bounded candidate correlation facts
+needed to match those events after the accepted identities become
+available. Discard candidates that do not belong to that request.
 
-When the matched turn supplies `CYBER_POLICY`, return the same bounded
-failure diagnostic as the new-child path. Keep the existing acceptance,
-interruption, thread preservation, and teardown behavior.
+Ignore unrelated children, other activation epochs, earlier manual
+follow-ups, unrelated turns, rejected admissions, and cancelled requests.
+A child id, timestamp, or most recent failure alone cannot establish
+ownership of a review failure.
 
-When trustworthy correlation is unavailable, preserve the applicable existing
-failure handling. Never manufacture a policy classification from an unrelated
-turn.
+**Failure evidence precedence**
 
-**Rationale.** A reviewer unit normally continues its durable child. Fixing
-only initial activation would leave later review rounds susceptible to
-misclassification and unintended fallback.
+For a matching committed `turn/end` with `reason.kind === 'error'`,
+inspect its structured `reason.error.code`. An explicit `CYBER_POLICY`
+code establishes the policy refusal even when the local activation
+result contains no diagnostic.
+
+Project that confirmed code into the bounded native failure diagnostic
+consumed by the review runner. Preserve an applicable trusted HTTP
+status when available. Return the diagnostic through the existing
+runner error field before `review.ts` evaluates an incomplete child.
+
+When matching structured failure evidence is unavailable, preserve
+the existing trusted `result.diagnostic` propagation if the runtime
+supplies that field for the failed activation. A result diagnostic
+cannot override a confirmed matching structured policy refusal.
+
+When neither source establishes a policy refusal, preserve the
+applicable existing failure classification. In particular, an ordinary
+provider stop without a diagnostic or matching structured failure
+evidence retains its existing `provider-not-started` handling.
+
+The observer retains only correlation identifiers and bounded terminal
+failure facts. It retains no prompt, assistant output, command output,
+or private session history.
+
+Remove evidence observers and discard pending correlation state on
+settlement, admission rejection, cancellation, and teardown. Preserve
+existing activation ownership, interruption, thread preservation,
+notice delivery, and teardown behavior. External provider execution
+retains its existing result-based handling.
+
+**Rationale.** The supported minimum DSH version exposes structured
+failure evidence through committed child turn events even when local
+result capture omits the diagnostic. Observing both execution paths
+preserves the provider classification across initial activation and
+subsequent review rounds. It also prevents a confirmed refusal from
+entering the ordinary diagnostic-free transient retry path.
 
 **Alternatives considered**
 
-- Starting a new child for every round violates reviewer continuity.
-- Taking the most recent error from a durable child can attribute an earlier
-  failure to the current review.
+- Relying exclusively on `activation.result.diagnostic` loses confirmed
+  refusals on DSH `0.2.2-rc.2`.
+- Observing only continued children leaves the initial review vulnerable
+  to unintended retry and fallback.
+- Registering observers after admission resolves can miss a fast failure
+  committed before the activation receipt becomes available.
+- Taking the most recent error from a durable child can attribute an
+  earlier failure to the current review.
 - Parsing assistant text would let untrusted reviewer output influence
   admission and retry policy.
-- Changing the DSH lifecycle event interface would require a separate
-  upstream runtime change.
+- Starting a new child for every round violates reviewer continuity.
+- Changing the DSH lifecycle interface or raising the minimum supported
+  version would introduce an unnecessary runtime dependency.
+
 
 ### 3. Reuse the permanent permission class and preserve a canonical diagnostic
 
@@ -878,9 +921,12 @@ rounds. Only a current `PASS` satisfies the review obligation.
   accepted message, consuming turn, target child, and applicable activation.
   Discard unrelated events and clean up observers on every exit path.
 
-- [A supported runtime exposes less diagnostic information] → Exercise
-  both native execution paths against the supported runtime contracts.
-  Preserve unknown failure handling when trustworthy evidence is absent.
+- [A supported runtime omits the local activation result diagnostic] →
+  Observe committed child turn endings for initial and continued local
+  reviewers before submitting their requests. Correlate the accepted
+  message, consuming turn, child, and activation. Exercise the
+  `0.2.2-rc.2` result shape directly and preserve ordinary failure
+  handling when neither trusted source supplies policy evidence.
 
 - [A later write accidentally clears an unchanged refusal] → Use the
   existing normalized, scoped, and prepared digest calculations with exact
@@ -952,15 +998,50 @@ Verify:
 
 Extend the existing subagent adapter and reviewer thread evidence tests.
 
-Exercise both initial activation and continued child execution, including
-an accepted message whose events arrive before admission resolves.
+Exercise both initial activation and continued child execution using
+the supported DSH event and result contracts.
 
-Cover stale manual follow-ups, unrelated child events, cancellation,
-rejected admission, teardown, and a later successful round on the same
-usable reviewer child.
+For the initial local reviewer regression, reproduce the
+`@deepseek-ai/dsh-subagent` `0.2.2-rc.2` contract.
 
-Assert that only the matching failed review turn supplies policy evidence
-and that no observer survives settlement.
+1. Start a local `spawn` reviewer and return an activation receipt with
+   a child id, accepted message id, and result promise.
+2. Emit the corresponding inbox claim and committed child `turn/end`
+   with `reason.kind === 'error'` and `reason.error.code` equal to
+   `CYBER_POLICY`.
+3. Resolve the activation result with `output` and `stopReason: 'error'`
+   and no `diagnostic` property.
+4. Verify that the runner returns the bounded `CYBER_POLICY` failure
+   diagnostic and preserves the actual child identity.
+5. Exercise the review runner, classifier, and scheduler with
+   `maxAttempts: 3` and the configured `codex` fallback `flash`.
+6. Assert exactly one reviewer activation, one settled attempt, verdict
+   `ERROR`, failure class `permission`, `transient: false`, and the
+   preserved `CYBER_POLICY` diagnostic in the authoritative record.
+7. Assert zero retry timers, zero fallback selections, zero `flash`
+   activations, and no approval.
+
+Repeat the initial activation case with the matching events committed
+before `startActivation()` resolves. Exercise equivalent early-event
+ordering for the continued child before `sendMessage()` resolves.
+
+Verify that a runtime supplying a trusted result diagnostic still
+preserves the classification when matching structured event evidence
+is unavailable.
+
+Add a control using the same diagnostic-free local result without a
+matching structured policy failure. With no current policy refusal,
+verify the existing transient `provider-not-started` classification,
+bounded retry, and configured fallback behavior.
+
+Cover stale manual follow-ups, unrelated child events, distinct
+activation epochs, mismatched message ids, cancellation, rejected
+admission, teardown, and a later successful round on the same usable
+reviewer child.
+
+Assert that only the matching failed review turn supplies structured
+policy evidence and that no evidence observer survives settlement.
+
 
 ### Classification and scheduling
 
