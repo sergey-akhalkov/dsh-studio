@@ -4,6 +4,11 @@ import type { AssignmentAttempt } from './execution/contracts.js';
 import type { AssignmentMetadata, AssignmentSubmission, AssignmentSubmissionAck } from './execution/dispatch.js';
 import type { RuntimeOccupant, RuntimeOccupantRole } from './execution/scheduler.js';
 import { type ReviewSubagentRunner } from './review.js';
+/**
+ * A local provider is continuable under either DSH declaration: the legacy
+ * `prepareContinuable()` method or DSH 0.3's `continuable = true` flag.
+ */
+export declare function isContinuableProvider(provider: unknown): boolean;
 export declare function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): ReviewSubagentRunner;
 /** A managed assignment submission failure with a stable classifier code. */
 export declare class SubagentAssignmentError extends Error {

@@ -10,7 +10,7 @@ import {
   restoreReviewRoleThread,
   writeReviewRole,
 } from '../src/host/review-roles.ts'
-import { hostSubagentRunner } from '../src/host/subagent-adapter.ts'
+import { hostSubagentRunner, isContinuableProvider } from '../src/host/subagent-adapter.ts'
 
 const roleReadHook = vi.hoisted(() => ({
   gate: undefined as Promise<void> | undefined,
@@ -359,6 +359,7 @@ interface RoleRound {
 
 function roleRuntime(
   options: {
+    providerDeclaration?: 'legacy' | 'continuable'
     failSend?: string
     failCode?: string
     holdSend?: boolean
@@ -373,11 +374,14 @@ function roleRuntime(
   const sendRequests: string[] = []
   const interrupts: string[] = []
   const runtime = {
-    getProvider: () => ({
-      name: 'spawn',
-      capabilities: { agentOptions: true },
-      prepareContinuable: async () => undefined,
-    }),
+    getProvider: () =>
+      options.providerDeclaration === 'continuable'
+        ? { name: 'spawn', capabilities: { agentOptions: true }, continuable: true }
+        : {
+            name: 'spawn',
+            capabilities: { agentOptions: true },
+            prepareContinuable: async () => undefined,
+          },
     startActivation: async (spec: Record<string, unknown>) => {
       next += 1
       const childId = `child-${String(next)}`
@@ -533,59 +537,68 @@ function visibleThreads(cwd: string): Promise<{ threads: Array<Record<string, un
 }
 
 describe('durable review roles', () => {
-  it('continues one unit child and its thread across a rebuilt checkout', async () => {
-    const fixture = await roleFixture()
-    const fake = roleRuntime()
-    const identity = roleAgent('session-1')
-    const firstRunner = hostSubagentRunner(fake.runtime, identity.agent)
-    const first = firstRunner.run(roleRequest(fixture))
-    await until(() => fake.rounds.length === 1)
-    expect(fake.rounds[0]?.spec.delivery).toBe('parent')
-    fake.rounds[0]?.result.resolve({
-      stopReason: 'completed',
-      output: [{ type: 'text', text: 'verdict one' }],
-    })
-    expect(await first).toMatchObject({
-      childId: 'child-1',
-      completed: true,
-      text: 'verdict one',
-    })
-    await firstRunner.waitForTeardown?.()
-    expect(fake.disposed()).toBe(1)
-    const stored = await roleStore(fixture.workspace)
-    expect(stored.roles).toHaveLength(1)
-    expect(stored.roles[0]).toMatchObject({
-      unit: 'review:auth:whole:spec',
-      reviewer: 'codex',
-      owner: 'session-1',
-      childId: 'child-1',
-      thread: { threadId: 'thread-1' },
-    })
+  it.each(['legacy', 'continuable'] as const)(
+    'continues one unit child and its thread across a rebuilt checkout (%s declaration)',
+    async (providerDeclaration) => {
+      const fixture = await roleFixture()
+      const fake = roleRuntime({ providerDeclaration })
+      const identity = roleAgent('session-1')
+      const firstRunner = hostSubagentRunner(fake.runtime, identity.agent)
+      const first = firstRunner.run(roleRequest(fixture))
+      await until(() => fake.rounds.length === 1)
+      expect(fake.rounds[0]?.spec.delivery).toBe('parent')
+      fake.rounds[0]?.result.resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'verdict one' }],
+      })
+      expect(await first).toMatchObject({
+        childId: 'child-1',
+        completed: true,
+        text: 'verdict one',
+      })
+      await firstRunner.waitForTeardown?.()
+      expect(fake.disposed()).toBe(1)
+      const stored = await roleStore(fixture.workspace)
+      expect(stored.roles).toHaveLength(1)
+      expect(stored.roles[0]).toMatchObject({
+        unit: 'review:auth:whole:spec',
+        reviewer: 'codex',
+        owner: 'session-1',
+        childId: 'child-1',
+        thread: { threadId: 'thread-1' },
+      })
 
-    // The disposable checkout is removed between rounds and rebuilt.
-    await rm(join(fixture.cwd, '.dsh'), { recursive: true, force: true })
-    // A fresh runner holds no in-memory state: the store is the only seam.
-    const secondRunner = hostSubagentRunner(fake.runtime, identity.agent)
-    const second = secondRunner.run(roleRequest(fixture, { prompt: 'round two' }))
-    await until(() => fake.sent.length === 1)
-    expect(fake.sent[0]).toMatchObject({ target: 'child-1', text: 'round two' })
-    expect((await visibleThreads(fixture.cwd)).threads[0]).toMatchObject({
-      sessionId: 'child-1',
-      threadId: 'thread-1',
-    })
-    identity.end({
-      id: 'child-1',
-      stopReason: 'completed',
-      lastAssistantMessage: [{ type: 'text', text: 'verdict two' }],
-    })
-    // The cached mapping drove the restore, but a native continuation cannot
-    // prove the turn's thread: the result carries no confirmed thread fields.
-    expect(await second).toEqual({
-      childId: 'child-1',
-      completed: true,
-      text: 'verdict two',
-    })
-    expect(fake.rounds).toHaveLength(1)
+      // The disposable checkout is removed between rounds and rebuilt.
+      await rm(join(fixture.cwd, '.dsh'), { recursive: true, force: true })
+      // A fresh runner holds no in-memory state: the store is the only seam.
+      const secondRunner = hostSubagentRunner(fake.runtime, identity.agent)
+      const second = secondRunner.run(roleRequest(fixture, { prompt: 'round two' }))
+      await until(() => fake.sent.length === 1)
+      expect(fake.sent[0]).toMatchObject({ target: 'child-1', text: 'round two' })
+      expect((await visibleThreads(fixture.cwd)).threads[0]).toMatchObject({
+        sessionId: 'child-1',
+        threadId: 'thread-1',
+      })
+      identity.end({
+        id: 'child-1',
+        stopReason: 'completed',
+        lastAssistantMessage: [{ type: 'text', text: 'verdict two' }],
+      })
+      // The cached mapping drove the restore, but a native continuation cannot
+      // prove the turn's thread: the result carries no confirmed thread fields.
+      expect(await second).toEqual({
+        childId: 'child-1',
+        completed: true,
+        text: 'verdict two',
+      })
+      expect(fake.rounds).toHaveLength(1)
+    },
+  )
+
+  it('recognizes both local provider declarations and rejects an external provider', () => {
+    expect(isContinuableProvider({ prepareContinuable: async () => undefined })).toBe(true)
+    expect(isContinuableProvider({ continuable: true })).toBe(true)
+    expect(isContinuableProvider({ name: 'external', start: async () => undefined })).toBe(false)
   })
 
   it('does not overwrite a shared thread map it cannot read', async () => {

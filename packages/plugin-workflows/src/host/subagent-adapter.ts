@@ -38,7 +38,7 @@ import {
  * A review request that names its stable unit runs on a durable review role:
  * the first round starts a native child and persists its identity, and a later
  * round of the same unit/reviewer/owning root continues that same child and its
- * provider thread instead of starting a fresh one. Only an in-process provider
+ * provider thread instead of starting a fresh one. Only a continuable provider
  * continues; an external provider keeps the per-activation path.
  */
 
@@ -82,6 +82,16 @@ function threadMetadataOf(value: unknown): {
   if (typeof record.threadId !== 'string' || record.threadId.trim() === '') return {}
   if (record.threadReuse !== 'resumed' && record.threadReuse !== 'created') return {}
   return { threadId: record.threadId, threadReuse: record.threadReuse }
+}
+
+/**
+ * A local provider is continuable under either DSH declaration: the legacy
+ * `prepareContinuable()` method or DSH 0.3's `continuable = true` flag.
+ */
+export function isContinuableProvider(provider: unknown): boolean {
+  if (provider === null || provider === undefined) return false
+  const candidate = provider as { prepareContinuable?: unknown; continuable?: unknown }
+  return candidate.continuable === true || typeof candidate.prepareContinuable === 'function'
 }
 
 /** The final text of one child settlement, joined for the review verdict. */
@@ -176,12 +186,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     provider: unknown,
   ): { workspace: string; key: ReviewRoleKey; fingerprint: string; cwd: string } | undefined => {
     if (request.role === undefined || request.cwd === undefined) return undefined
-    if (
-      typeof (provider as { prepareContinuable?: unknown } | undefined)?.prepareContinuable !==
-      'function'
-    ) {
-      return undefined
-    }
+    if (!isContinuableProvider(provider)) return undefined
     const key = roleKeyOf(request)
     if (key === undefined) return undefined
     return {
@@ -744,10 +749,7 @@ export async function submitAssignment(
       ? runtime.getProvider(provider)
       : undefined
   const reservedChildId =
-    kind === 'activation' &&
-    providerSpec !== undefined &&
-    typeof (providerSpec as { readonly prepareContinuable?: unknown }).prepareContinuable ===
-      'function'
+    kind === 'activation' && providerSpec !== undefined && isContinuableProvider(providerSpec)
       ? randomUUID()
       : undefined
   const initial: CapturedAssignmentStart = {

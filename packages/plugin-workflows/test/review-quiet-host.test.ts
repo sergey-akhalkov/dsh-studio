@@ -153,7 +153,10 @@ interface RecordedRuntime {
  */
 function recordingRuntime(
   kind: 'external' | 'in-process',
-  options: { readonly failFirstStart?: boolean } = {},
+  options: {
+    readonly failFirstStart?: boolean
+    readonly declaration?: 'legacy' | 'continuable'
+  } = {},
 ): RecordedRuntime {
   const specs: Array<Record<string, unknown>> = []
   const rows: string[] = []
@@ -166,7 +169,9 @@ function recordingRuntime(
           name,
           capabilities: {},
           inheritsParentContext: false,
-          prepareContinuable: () => ({}),
+          ...(options.declaration === 'continuable'
+            ? { continuable: true }
+            : { prepareContinuable: () => ({}) }),
         }
       : { name, capabilities: {}, inheritsParentContext: false }
   const runtime = {
@@ -420,7 +425,7 @@ describe('quiet review delivery through the workflows entry point', () => {
       definitions: [definition],
     })
     const external = recordingRuntime('external', { failFirstStart: true })
-    const inProcess = recordingRuntime('in-process')
+    const inProcess = recordingRuntime('in-process', { declaration: 'continuable' })
     const host = hostHarness(workspace, {
       profileContext: { installAnchor: await manifest('0.2.2-rc.5') },
       runtime: external,

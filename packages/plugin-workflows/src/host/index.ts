@@ -353,6 +353,7 @@ import {
 import {
   hostSubagentRunner as buildSubagentRunner,
   capturedAssignmentIdForChild,
+  isContinuableProvider,
 } from './subagent-adapter.js'
 import {
   checkedTaskIds,
@@ -7565,9 +7566,7 @@ export function apply(
     const profile = optionalService<{ readonly installAnchor?: unknown }>('profileContext')
     return startReviewDisplay({
       requested: requestedReviewDisplay,
-      inProcess:
-        typeof (provider as { prepareContinuable?: unknown } | undefined)?.prepareContinuable ===
-        'function',
+      inProcess: isContinuableProvider(provider),
       ...(profile === undefined ? {} : { profile }),
     }) === 'quiet'
       ? 'caller'

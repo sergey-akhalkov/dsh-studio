@@ -633,7 +633,7 @@ describe('continuous execution manager adapter', () => {
     const runtime = {
       manager: { resident, materializations: new Set<unknown>() },
       config: { maxActiveSubagents: { get: () => 8 } },
-      getProvider: () => ({ name: 'spawn', prepareContinuable: async () => ({}) }),
+      getProvider: () => ({ name: 'spawn', continuable: true }),
       async startActivation(spec: {
         parent: { id: string }
         prompt: Array<{ text?: string }>

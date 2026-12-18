@@ -21,6 +21,16 @@ function threadMetadataOf(value) {
         return {};
     return { threadId: record.threadId, threadReuse: record.threadReuse };
 }
+/**
+ * A local provider is continuable under either DSH declaration: the legacy
+ * `prepareContinuable()` method or DSH 0.3's `continuable = true` flag.
+ */
+export function isContinuableProvider(provider) {
+    if (provider === null || provider === undefined)
+        return false;
+    const candidate = provider;
+    return candidate.continuable === true || typeof candidate.prepareContinuable === 'function';
+}
 /** The final text of one child settlement, joined for the review verdict. */
 function textOf(blocks) {
     return (blocks ?? [])
@@ -90,10 +100,8 @@ export function hostSubagentRunner(runtime, agent) {
     const roleTargetOf = (request, provider) => {
         if (request.role === undefined || request.cwd === undefined)
             return undefined;
-        if (typeof provider?.prepareContinuable !==
-            'function') {
+        if (!isContinuableProvider(provider))
             return undefined;
-        }
         const key = roleKeyOf(request);
         if (key === undefined)
             return undefined;
@@ -574,10 +582,7 @@ export async function submitAssignment(request) {
     const providerSpec = provider !== '' && typeof runtime.getProvider === 'function'
         ? runtime.getProvider(provider)
         : undefined;
-    const reservedChildId = kind === 'activation' &&
-        providerSpec !== undefined &&
-        typeof providerSpec.prepareContinuable ===
-            'function'
+    const reservedChildId = kind === 'activation' && providerSpec !== undefined && isContinuableProvider(providerSpec)
         ? randomUUID()
         : undefined;
     const initial = {
