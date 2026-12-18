@@ -7686,6 +7686,144 @@ describe('unmatched pre-execute fast path', () => {
   })
 })
 
+describe('observational event fast lane', () => {
+  const withTimeout = async <T>(work: Promise<T>, label: string): Promise<T> =>
+    Promise.race([
+      work,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`${label} waited on admission`)), 1_500),
+      ),
+    ])
+
+  it('records an unmatched tool result while the admission lock is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'fast-result', name: 'read', arguments: {} },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await withTimeout(
+        waitFor(async () => {
+          const raw = await readFile(file, 'utf8').catch(() => '')
+          return raw
+            .trim()
+            .split('\n')
+            .some((line) => {
+              try {
+                const entry = JSON.parse(line) as { kind?: unknown; subject?: unknown }
+                return entry.kind === 'tools/result' && entry.subject === 'read'
+              } catch {
+                return false
+              }
+            })
+        }),
+        'unmatched tool result',
+      )
+    } finally {
+      await release()
+    }
+  })
+
+  it('finishes an ordinary pre-step recorder while the admission lock is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      await withTimeout(
+        host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 1,
+            messages: [],
+            signal: new AbortController().signal,
+            modelSelection: { provider: 'p', model: 'm' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+        'ordinary pre-step',
+      )
+    } finally {
+      await release()
+    }
+  })
+
+  it('keeps the serialized path for an active tool.result definition', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = {
+      v: 1,
+      id: 'result-watch',
+      name: 'Result watch',
+      version: 1,
+      trigger: { kind: 'tool.result', match: {}, mode: 'active', dedupe: 'callId' },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    const host = fakeHost(workspace)
+    try {
+      apply(host.ctx as never)
+      const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+      const release = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 2_000,
+        pollMs: 5,
+      })
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      let recorded = false
+      try {
+        await host.emit(
+          'tools/result',
+          { agent: host.agent, callId: 'active-result', name: 'read', arguments: {} },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        recorded = (await readFile(file, 'utf8').catch(() => '')).includes(
+          'definition:result-watch',
+        )
+        expect(recorded).toBe(false)
+      } finally {
+        await release()
+      }
+      await waitFor(async () =>
+        (await readFile(file, 'utf8').catch(() => '')).includes('definition:result-watch'),
+      )
+    } finally {
+      dispose()
+    }
+  })
+})
+
 describe('startup event capture', () => {
   it('evaluates an event received while the definitions are still loading', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY

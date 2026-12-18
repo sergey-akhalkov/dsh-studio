@@ -3687,6 +3687,115 @@ export function apply(ctx, config = {}, observers) {
         activeSession.set(workspace, input.session);
         const entrySessionGeneration = sessionGeneration(input.session);
         await loadDefinitions(workspace);
+        const workspaceDefinitions = definitionsByWorkspace.get(workspace) ?? [];
+        const definitionEvents = definitionEventsOf(input, event, workspace);
+        const activeTriggerKinds = new Set(workspaceDefinitions
+            .filter((definition) => definition.trigger.mode === 'active')
+            .map((definition) => definition.trigger.kind));
+        // Observational fast lane: events that cannot match any active definition
+        // never pay recovery, history verification or workspace admission. They
+        // still evaluate shadow triggers, attribute writes and journal the event.
+        const observational = event.kind !== 'fs.change' &&
+            definitionEvents.every((definitionEvent) => !activeTriggerKinds.has(definitionEvent.kind) &&
+                !workspaceDefinitions.some((definition) => definition.trigger.kind === definitionEvent.kind &&
+                    (definition.trigger.condition !== undefined ||
+                        definition.trigger.applicability !== undefined)));
+        if (observational) {
+            if (stopped())
+                return;
+            const sessionSeen = seen.get(input.session) ?? new Map();
+            seen.set(input.session, sessionSeen);
+            const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at);
+            const definitionRows = [];
+            const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session);
+            for (const definitionEvent of definitionEvents) {
+                const rows = await evaluateDefinitions(workspaceDefinitions, definitionEvent, {
+                    resolveApplicability: (definition) => {
+                        if (definition.trigger.applicability === 'code-write') {
+                            if (rootSessions.get(input.session) !== true)
+                                return false;
+                            const calls = (sessionToolCalls.get(input.session) ?? []).filter((call) => call.turn === undefined || call.turn === input.turn);
+                            return (lastCodeWriteAt(calls, workspace) !== undefined ||
+                                (metrics?.turn === input.turn && metrics?.lastWriteAt !== undefined));
+                        }
+                        if (definition.trigger.applicability !== 'checkpoint-required')
+                            return undefined;
+                        if (rootSessions.get(input.session) !== true)
+                            return false;
+                        const current = input.turn !== undefined && metrics !== undefined && metrics.turn === input.turn
+                            ? metrics
+                            : undefined;
+                        return checkpointRequired({
+                            toolCalls: current?.toolCalls ?? 0,
+                            ...(current?.lastTool === undefined ? {} : { lastTool: current.lastTool }),
+                            ...(current?.lastAskOutcome === undefined
+                                ? {}
+                                : { lastAskOutcome: current.lastAskOutcome }),
+                            written: current?.written ?? 0,
+                            workers: current?.workers ?? 0,
+                            minToolCalls: checkpointApplicability.minToolCalls,
+                            requireWrite: checkpointApplicability.requireWrite,
+                        });
+                    },
+                    isDuplicate: (key) => sessionSeen.has(key),
+                    markKey: (key) => sessionSeen.set(key, input.at),
+                });
+                for (const row of rows) {
+                    definitionRows.push({
+                        id: `definition:${row.definition}`,
+                        matched: row.matched,
+                        reason: row.reason,
+                        ...(row.path === undefined ? {} : { path: row.path }),
+                        ...(row.filter === undefined ? {} : { filter: row.filter }),
+                        ...(row.detail === undefined ? {} : { detail: row.detail }),
+                        ...(row.runId === undefined ? {} : { runId: row.runId }),
+                    });
+                }
+            }
+            const conditionalDefinitions = workspaceDefinitions.filter((definition) => definition.trigger.condition !== undefined);
+            const sessionWrites = sessionToolCalls.get(input.session) ?? [];
+            const pendingChanges = attributedChangeNames(workspace, sessionWrites, input.turn);
+            const sessionKey = `${workspace}\0${input.session}`;
+            const known = involvedChangesBySession.get(sessionKey);
+            const needsInvolvement = conditionalDefinitions.length > 0 || known !== undefined || pendingChanges.length > 0;
+            if (needsInvolvement && (pendingChanges.length > 0 || known === undefined)) {
+                const merged = await mergeInvolvement(workspace, input.session, pendingChanges, [
+                    ...(known ?? []),
+                ]);
+                involvedChangesBySession.set(sessionKey, new Set(merged.changes));
+            }
+            if (pendingChanges.length > 0) {
+                const writes = specWritesBySession.get(sessionKey) ?? {
+                    turn: input.turn,
+                    changes: new Set(),
+                };
+                if (writes.turn !== input.turn) {
+                    writes.turn = input.turn;
+                    writes.changes.clear();
+                }
+                for (const change of pendingChanges)
+                    writes.changes.add(change);
+                specWritesBySession.set(sessionKey, writes);
+            }
+            const evaluations = [...records, ...definitionRows];
+            const { record: bounded } = journal.record({
+                ...input,
+                ...(evaluations.length === 0 ? {} : { triggers: evaluations }),
+            });
+            health.markEvent(bounded.at);
+            sessionEventAt.set(input.session, bounded.at);
+            void journal.append(workspace, bounded).then((result) => {
+                if (result.ok) {
+                    notifyJournalAppended(workspace, bounded, evaluations);
+                    return;
+                }
+                health.setJournalWritable(false);
+                health.recordError(result.error);
+                console.error(`workflows: the session journal could not be written (${result.error})`);
+            });
+            watchChanges(workspace);
+            return;
+        }
         if (!skipRecovery)
             await recoverIfNeeded(workspace);
         // A watcher event must never persist a partial map over the rows a restart
