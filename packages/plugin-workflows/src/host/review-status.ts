@@ -21,11 +21,11 @@ import {
   workspaceFilePresence,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
-import { defaultGit, type GitRunner } from './git.js'
+import { defaultGit, type GitRunner, resolveCommit } from './git.js'
 import type { IntegrationReadiness } from './integration-readiness.js'
 import { SESSION_ID } from './involvement.js'
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
-import { verifyIntegrationCoverage } from './merge-authorization.js'
+import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js'
 import {
   checkedTaskLines,
   portableTaskReview,
@@ -46,6 +46,8 @@ import {
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,
+  scopedCommitTree,
+  scopedReviewTree,
   snapshotFallbackCategoryOf,
 } from './review-snapshot.js'
 import {
@@ -59,6 +61,7 @@ import {
 import {
   numberedTasks,
   resolveTaskSection,
+  reviewOwnedPaths,
   sectionRecordId,
   type TaskSection,
   taskOf,
@@ -643,6 +646,34 @@ async function readSpecState(
 }
 
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+async function cleanTransitionWorktreeCurrent(
+  workspace: string,
+  change: string,
+  record: Record<string, unknown>,
+  runGit: GitRunner,
+): Promise<boolean> {
+  const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
+  if (plan === undefined) return false
+  const scoped = typeof record.scopeDigest === 'string'
+  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
+  if (scoped && (owned === undefined || owned.length === 0)) return false
+  const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
+  if (head === undefined) return false
+  const changeDir = join(workspace, 'openspec', 'changes', change)
+  const signal = AbortSignal.timeout(60_000)
+  const worktree =
+    owned === undefined
+      ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+      : await scopedReviewTree(workspace, changeDir, owned, runGit, signal)
+  const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal)
+  return worktree !== undefined && committed !== undefined && worktree === committed
+}
+
+/**
  * The local integration record when it is a readable whole-scope record of the
  * installed definition. A standard PASS uses the archive gate's shared
  * integration coverage check; FINDINGS and ERROR use the digest the record binds
@@ -696,7 +727,15 @@ async function readIntegrationState(
     const coverage = await verifyIntegrationCoverage({ workspace, change, runGit }).catch(
       () => undefined,
     )
-    current = coverage?.ok === true
+    if (coverage?.ok === true) {
+      const obligation = await conflictObligationStatus({ workspace, change, runGit }).catch(
+        () => undefined,
+      )
+      current =
+        obligation?.covered === true &&
+        (coverage.cleanTransition !== true ||
+          (await cleanTransitionWorktreeCurrent(workspace, change, raw, runGit)))
+    }
   } else {
     if (currentDigest !== undefined) {
       // The gate's two branches: a scoped record binds only the change's owned

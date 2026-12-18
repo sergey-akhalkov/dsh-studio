@@ -26,10 +26,11 @@ settled integration unit exists.
 
 - A settled integration unit on an active change row, gated by the same obligation the archive gate
   enforces.
-- One definition of "current": the same shared integration coverage decision the archive gate
-  applies to a standard `PASS` (scoped or full digest, a verified clean base update, and any
-  outstanding conflict-resolution obligation), so the card cannot disagree with an archive decision;
-  `FINDINGS` and `ERROR` stay judged at the digest the record binds.
+- One definition of "current": the same shared integration coverage decision and conflict-resolution
+  obligation the archive gate applies to a standard `PASS` (scoped or full digest, a verified clean
+  base update with a matching current worktree, and any outstanding conflict-resolution obligation),
+  so the card cannot disagree with an archive decision; `FINDINGS` and `ERROR` stay judged at the
+  digest the record binds.
 - An additive payload that keeps every older client and every row without the unit rendering as
   before.
 
@@ -58,7 +59,9 @@ rule, change, phase, and scope as `readSpecState` validates the whole-spec recor
 the same decision the archive gate and managed merge use: reviewer binding, the scoped worktree
 digest when the record carries `scopeDigest` or the whole reviewed-input tree digest otherwise, a
 verified clean automatic base update through `verifyCleanIntegrationCoverage`, and any outstanding
-`review-required` conflict resolution through the merge state. A `FINDINGS` or `ERROR` record keeps
+`review-required` conflict resolution through the merge state and `conflictObligationStatus`; after a
+confirmed clean base update the current reviewed worktree must still match the resulting branch head,
+so a committed or uncommitted self edit makes the unit outdated. A `FINDINGS` or `ERROR` record keeps
 the separate digest comparison (scoped `scopeDigest` when present, otherwise the full reviewed-input
 tree digest) and the `reviewedRevisionError` committed-input check when it names `reviewedHead`, so a
 current finding never misreads as outdated. Alternative: force the record evidence to verdict `PASS`
@@ -71,10 +74,12 @@ oversized existing record (the unit is omitted, never reported as not run). The 
 the host git runner and the change's `tasks.md`; a failed computation marks the unit not current.
 Repeated list reads are served by `WorkspaceReads`
 (`packages/plugin-openspec/src/host/workspace-reads.ts`): a successful read is retained for the
-current workspace version without a timer, a write advances that version or `fresh=1` bypasses the
-retained value, and identical reads already in flight are joined. Live liveness is polled separately
-every four seconds (`packages/plugin-openspec/src/client/index.tsx:1163-1164`), so the settled
-summary has no TTL of its own.
+current version of the observed OpenSpec artifacts without a timer, a write to those artifacts
+advances that version or `fresh=1` bypasses the retained value, and identical reads already in flight
+are joined; changing a reviewed source file or the merge state alone does not advance that version
+in this change. Live liveness is polled separately every four seconds
+(`packages/plugin-openspec/src/client/index.tsx:1163-1164`), so the settled summary has no TTL of its
+own.
 
 **D3 — Resolve the definition and its ownership in the host wiring.** The summary function receives
 the installed `integration-review` definition's record evidence, or undefined, as an explicit
@@ -120,6 +125,9 @@ different states.
   the installed definition, so custom evidence governs; a missing or foreign definition omits the
   unit.
 - Two labels for one unit (D7) → documented; a follow-up may rename the live label.
+- A retained change-list read can keep an older integration state until the observed OpenSpec
+  artifacts change or `fresh=1` is requested, because the shared list cache does not watch reviewed
+  source files or the merge state; a follow-up may add that invalidation.
 
 ## Measurement
 

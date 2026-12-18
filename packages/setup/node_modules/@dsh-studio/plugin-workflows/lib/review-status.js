@@ -4,15 +4,15 @@ import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, workspaceFilePresence, } from './evidence.js';
 import { isInside } from './fs-change.js';
-import { defaultGit } from './git.js';
+import { defaultGit, resolveCommit } from './git.js';
 import { SESSION_ID } from './involvement.js';
-import { verifyIntegrationCoverage } from './merge-authorization.js';
+import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
-import { reviewInputTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
+import { reviewInputTree, scopedCommitTree, scopedReviewTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
 import { RUN_ID, reviewDurationsView, sameWorkspace, } from './runs.js';
-import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf, } from './tasks.js';
+import { numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionRecordId, taskOf, } from './tasks.js';
 /**
  * The explicit start one due unit names, in the close gate's `reviewUnitText`
  * action format so the panel and the refusal steer agree. `selector` is a
@@ -266,6 +266,30 @@ async function readSpecState(workspace, change, currentDigest) {
     };
 }
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+async function cleanTransitionWorktreeCurrent(workspace, change, record, runGit) {
+    const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
+    if (plan === undefined)
+        return false;
+    const scoped = typeof record.scopeDigest === 'string';
+    const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined;
+    if (scoped && (owned === undefined || owned.length === 0))
+        return false;
+    const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
+    if (head === undefined)
+        return false;
+    const changeDir = join(workspace, 'openspec', 'changes', change);
+    const signal = AbortSignal.timeout(60_000);
+    const worktree = owned === undefined
+        ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+        : await scopedReviewTree(workspace, changeDir, owned, runGit, signal);
+    const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal);
+    return worktree !== undefined && committed !== undefined && worktree === committed;
+}
+/**
  * The local integration record when it is a readable whole-scope record of the
  * installed definition. A standard PASS uses the archive gate's shared
  * integration coverage check; FINDINGS and ERROR use the digest the record binds
@@ -316,7 +340,13 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
         // scoped or full digest, a verified clean base update, and any outstanding
         // review-required conflict resolution.
         const coverage = await verifyIntegrationCoverage({ workspace, change, runGit }).catch(() => undefined);
-        current = coverage?.ok === true;
+        if (coverage?.ok === true) {
+            const obligation = await conflictObligationStatus({ workspace, change, runGit }).catch(() => undefined);
+            current =
+                obligation?.covered === true &&
+                    (coverage.cleanTransition !== true ||
+                        (await cleanTransitionWorktreeCurrent(workspace, change, raw, runGit)));
+        }
     }
     else {
         if (currentDigest !== undefined) {
