@@ -4982,8 +4982,10 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       } as WorkflowRun
       await writeRun(workspace, crashed, auth)
       let recordReadFailed = false
+      const normalizedRecordPath = recordPath.replaceAll('\\', '/').toLowerCase()
+      const recordSuffix = normalizedRecordPath.slice(normalizedRecordPath.indexOf('/.dsh/'))
       fsFaults.failReadFor = (path) => {
-        if (path !== recordPath) return false
+        if (!path.replaceAll('\\', '/').toLowerCase().endsWith(recordSuffix)) return false
         recordReadFailed = true
         return true
       }
