@@ -1451,14 +1451,32 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   // The binding the retained parts and the painted header describe. A part from
   // another workspace or version never replaces the fresh selected artifact.
   const binding = useRef<{ workspace?: string; version?: number }>({})
+  // Last successful task files for this workspace, kept until a fresh tasks
+  // part replaces them so a recoverable save failure never blanks the content.
+  const staleTaskFiles = useRef<
+    | {
+        readonly taskFiles: NonNullable<ChangeDetail['taskFiles']>
+        readonly modified?: string
+      }
+    | undefined
+  >(undefined)
   const started = useRef(false)
   const busy = useRef(false)
   if (state.phase === 'ready') shown.current = state.value
   const publish = (): void => {
     if (base.current === undefined) return
     const merged = mergeChangeParts(base.current, parts.current)
-    shown.current = merged
-    setState({ phase: 'ready', value: merged })
+    const fallback = staleTaskFiles.current
+    const painted =
+      fallback !== undefined && parts.current.taskFiles === undefined
+        ? {
+            ...merged,
+            taskFiles: fallback.taskFiles,
+            ...(fallback.modified === undefined ? {} : { modified: fallback.modified }),
+          }
+        : merged
+    shown.current = painted
+    setState({ phase: 'ready', value: painted })
   }
   const lose = (message: string): void => {
     sequence.current += 1
@@ -1466,6 +1484,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     base.current = undefined
     parts.current = {}
     binding.current = {}
+    staleTaskFiles.current = undefined
     requested.current.clear()
     artifactRequests.current.clear()
     due.current.clear()
@@ -1537,13 +1556,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             deltas: value.value as readonly Delta[],
             ...tagged,
           }
-        else if (part === 'tasks')
+        else if (part === 'tasks') {
+          staleTaskFiles.current = undefined
           parts.current = {
             ...parts.current,
             taskFiles: value.value as readonly TaskFile[],
             ...tagged,
           }
-        else if (part === 'progress')
+        } else if (part === 'progress')
           parts.current = {
             ...parts.current,
             progress: value.value as ChangeCliProgress,
@@ -1726,7 +1746,21 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             previous.version !== next.version)
         // Data retained for another workspace or version is obsolete: the fresh
         // header and its selected artifact replace it until its parts arrive.
-        if (moved) parts.current = {}
+        if (moved) {
+          parts.current = {}
+          staleTaskFiles.current = undefined
+          if (
+            previous.workspace !== undefined &&
+            previous.workspace === next.workspace &&
+            shown.current?.taskFiles !== undefined &&
+            shown.current.taskFiles.length > 0
+          ) {
+            staleTaskFiles.current = {
+              taskFiles: shown.current.taskFiles,
+              ...(shown.current.modified == null ? {} : { modified: shown.current.modified }),
+            }
+          }
+        }
         binding.current = next
         base.current = fast.change
         // Keep the previously merged parts visible while their replacement
@@ -1802,6 +1836,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     base.current = undefined
     parts.current = {}
     binding.current = {}
+    staleTaskFiles.current = undefined
     requested.current.clear()
     artifactRequests.current.clear()
     due.current.clear()

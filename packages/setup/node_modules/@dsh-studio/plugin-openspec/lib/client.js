@@ -2543,14 +2543,21 @@ window.__ModuleLoader__.load({
       const failures = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const servesParts = (0, import_react.useRef)(false);
       const binding = (0, import_react.useRef)({});
+      const staleTaskFiles = (0, import_react.useRef)(void 0);
       const started = (0, import_react.useRef)(false);
       const busy = (0, import_react.useRef)(false);
       if (state.phase === "ready") shown.current = state.value;
       const publish = () => {
         if (base.current === void 0) return;
         const merged = mergeChangeParts(base.current, parts.current);
-        shown.current = merged;
-        setState({ phase: "ready", value: merged });
+        const fallback = staleTaskFiles.current;
+        const painted = fallback !== void 0 && parts.current.taskFiles === void 0 ? {
+          ...merged,
+          taskFiles: fallback.taskFiles,
+          ...fallback.modified === void 0 ? {} : { modified: fallback.modified }
+        } : merged;
+        shown.current = painted;
+        setState({ phase: "ready", value: painted });
       };
       const lose = (message) => {
         sequence.current += 1;
@@ -2558,6 +2565,7 @@ window.__ModuleLoader__.load({
         base.current = void 0;
         parts.current = {};
         binding.current = {};
+        staleTaskFiles.current = void 0;
         requested.current.clear();
         artifactRequests.current.clear();
         due.current.clear();
@@ -2618,13 +2626,14 @@ window.__ModuleLoader__.load({
                 deltas: value.value,
                 ...tagged
               };
-            else if (part === "tasks")
+            else if (part === "tasks") {
+              staleTaskFiles.current = void 0;
               parts.current = {
                 ...parts.current,
                 taskFiles: value.value,
                 ...tagged
               };
-            else if (part === "progress")
+            } else if (part === "progress")
               parts.current = {
                 ...parts.current,
                 progress: value.value,
@@ -2771,7 +2780,16 @@ window.__ModuleLoader__.load({
             const previous = binding.current;
             const next = { workspace: fast.change.workspace, version: fast.change.version };
             const moved = previous.workspace !== void 0 && next.workspace !== void 0 && previous.workspace !== next.workspace || previous.version !== void 0 && next.version !== void 0 && previous.version !== next.version;
-            if (moved) parts.current = {};
+            if (moved) {
+              parts.current = {};
+              staleTaskFiles.current = void 0;
+              if (previous.workspace !== void 0 && previous.workspace === next.workspace && shown.current?.taskFiles !== void 0 && shown.current.taskFiles.length > 0) {
+                staleTaskFiles.current = {
+                  taskFiles: shown.current.taskFiles,
+                  ...shown.current.modified == null ? {} : { modified: shown.current.modified }
+                };
+              }
+            }
             binding.current = next;
             base.current = fast.change;
             requested.current.clear();
@@ -2834,6 +2852,7 @@ window.__ModuleLoader__.load({
         base.current = void 0;
         parts.current = {};
         binding.current = {};
+        staleTaskFiles.current = void 0;
         requested.current.clear();
         artifactRequests.current.clear();
         due.current.clear();
