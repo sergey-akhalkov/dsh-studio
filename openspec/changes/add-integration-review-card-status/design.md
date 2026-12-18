@@ -60,8 +60,9 @@ the same decision the archive gate and managed merge use: reviewer binding, the 
 digest when the record carries `scopeDigest` or the whole reviewed-input tree digest otherwise, a
 verified clean automatic base update through `verifyCleanIntegrationCoverage`, and any outstanding
 `review-required` conflict resolution through the merge state and `conflictObligationStatus`; after a
-confirmed clean base update the current reviewed worktree must still match the resulting branch head,
-so a committed or uncommitted self edit makes the unit outdated. A `FINDINGS` or `ERROR` record keeps
+confirmed clean base update the current change-artifact digest must match the committed digest at the
+resulting branch head and the current reviewed worktree must match that head, so a committed or
+uncommitted self edit or plan edit makes the unit outdated. A `FINDINGS` or `ERROR` record keeps
 the separate digest comparison (scoped `scopeDigest` when present, otherwise the full reviewed-input
 tree digest) and the `reviewedRevisionError` committed-input check when it names `reviewedHead`, so a
 current finding never misreads as outdated. Alternative: force the record evidence to verdict `PASS`

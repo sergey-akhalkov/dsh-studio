@@ -11,6 +11,7 @@ import {
   type Step,
 } from './definitions.js'
 import {
+  committedChangeSpecDigest,
   currentSpecDigest,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
@@ -653,9 +654,11 @@ async function readSpecState(
 async function cleanTransitionWorktreeCurrent(
   workspace: string,
   change: string,
+  currentDigest: string | undefined,
   record: Record<string, unknown>,
   runGit: GitRunner,
 ): Promise<boolean> {
+  if (currentDigest === undefined) return false
   const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
   if (plan === undefined) return false
   const scoped = typeof record.scopeDigest === 'string'
@@ -663,6 +666,10 @@ async function cleanTransitionWorktreeCurrent(
   if (scoped && (owned === undefined || owned.length === 0)) return false
   const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
   if (head === undefined) return false
+  const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(
+    () => undefined,
+  )
+  if (committedDigest === undefined || committedDigest !== currentDigest) return false
   const changeDir = join(workspace, 'openspec', 'changes', change)
   const signal = AbortSignal.timeout(60_000)
   const worktree =
@@ -734,7 +741,7 @@ async function readIntegrationState(
       current =
         obligation?.covered === true &&
         (coverage.cleanTransition !== true ||
-          (await cleanTransitionWorktreeCurrent(workspace, change, raw, runGit)))
+          (await cleanTransitionWorktreeCurrent(workspace, change, currentDigest, raw, runGit)))
     }
   } else {
     if (currentDigest !== undefined) {

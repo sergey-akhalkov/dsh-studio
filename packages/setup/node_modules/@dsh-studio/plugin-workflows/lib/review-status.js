@@ -2,7 +2,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, workspaceFilePresence, } from './evidence.js';
+import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, workspaceFilePresence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, resolveCommit } from './git.js';
 import { SESSION_ID } from './involvement.js';
@@ -270,7 +270,9 @@ async function readSpecState(workspace, change, currentDigest) {
  * worktree still matches the resulting branch head. A committed or uncommitted
  * self edit to the reviewed scope is not part of that automatic merge.
  */
-async function cleanTransitionWorktreeCurrent(workspace, change, record, runGit) {
+async function cleanTransitionWorktreeCurrent(workspace, change, currentDigest, record, runGit) {
+    if (currentDigest === undefined)
+        return false;
     const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
     if (plan === undefined)
         return false;
@@ -280,6 +282,9 @@ async function cleanTransitionWorktreeCurrent(workspace, change, record, runGit)
         return false;
     const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
     if (head === undefined)
+        return false;
+    const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(() => undefined);
+    if (committedDigest === undefined || committedDigest !== currentDigest)
         return false;
     const changeDir = join(workspace, 'openspec', 'changes', change);
     const signal = AbortSignal.timeout(60_000);
@@ -345,7 +350,7 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
             current =
                 obligation?.covered === true &&
                     (coverage.cleanTransition !== true ||
-                        (await cleanTransitionWorktreeCurrent(workspace, change, raw, runGit)));
+                        (await cleanTransitionWorktreeCurrent(workspace, change, currentDigest, raw, runGit)));
         }
     }
     else {

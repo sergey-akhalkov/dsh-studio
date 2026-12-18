@@ -28,8 +28,8 @@ reopened plan or a disabled definition SHALL omit it, and the unit SHALL follow 
 When that record carries a `reviewedHead`, its state SHALL also honor the archive gate's
 committed-revision restriction: the recorded revision MUST be contained in the current branch and no
 owned implementation path may have changed after it except through a verified clean automatic base
-update whose resulting branch head matches the current reviewed worktree, so a matching worktree
-alone SHALL NOT make it current. An outstanding `review-required` merge conflict SHALL keep an
+update whose current change-artifact digest and reviewed worktree match the resulting branch head, so
+a matching worktree alone SHALL NOT make it current. An outstanding `review-required` merge conflict SHALL keep an
 earlier `PASS` outdated until a resolution commit contains the attempted branch and base revisions
 and the record covers that conflict resolution.
 A live review SHALL read as `AI spec review running · N`, `AI task review · <unit>`, or
@@ -79,7 +79,7 @@ SHALL state that the agent archive needs the review. A passed review MUST NOT be
 #### Scenario: Clean base update after the integration PASS
 
 - **WHEN** the base branch advances and a managed base update cleanly merges it into the change branch while changing a reviewed implementation path
-- **THEN** the row keeps `AI integration review passed` with a success dot, while a later self edit to an owned implementation path shows `AI integration review outdated` whether or not that edit is committed
+- **THEN** the row keeps `AI integration review passed` with a success dot, while a later self edit to an owned implementation path or to the change plan shows `AI integration review outdated` whether or not that edit is committed
 
 #### Scenario: Integration not run after the plan completes
 

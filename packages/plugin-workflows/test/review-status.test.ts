@@ -1381,6 +1381,26 @@ describe('integration review summary', () => {
       integration: shippedIntegrationEvidence(),
     })
     expect(clean?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/design.md`, '# Changed design\n')
+    const designEdited = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(designEdited?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/design.md`, '# Design\n')
+    await writeArtifact(
+      workspace,
+      `openspec/changes/${CHANGE}/tasks.md`,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `test/**`)\n\n- [x] 1.1 First task\n',
+    )
+    const ownsEdited = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(ownsEdited?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    await writeArtifact(
+      workspace,
+      `openspec/changes/${CHANGE}/tasks.md`,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 First task\n',
+    )
     await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 3\n')
     const dirty = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1467,34 +1487,71 @@ describe('integration review summary', () => {
   })
 
   it.each([
-    ['FINDINGS', { findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }] }],
-    ['ERROR', { error: 'provider did not start' }],
-  ] as const)('honors reviewedHead committed inputs for %s', async (verdict, extra) => {
+    {
+      verdict: 'FINDINGS' as const,
+      extra: { findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }] },
+      scoped: true,
+    },
+    { verdict: 'ERROR' as const, extra: { error: 'provider did not start' }, scoped: true },
+    {
+      verdict: 'FINDINGS' as const,
+      extra: { findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }] },
+      scoped: false,
+    },
+    { verdict: 'ERROR' as const, extra: { error: 'provider did not start' }, scoped: false },
+  ])(
+    'honors reviewedHead committed inputs for $verdict (scoped: $scoped)',
+    async ({ verdict, extra, scoped }) => {
+      const workspace = await tempWorkspace()
+      const specDigest = await completePlan(workspace)
+      gitRepo(workspace)
+      const reviewedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: workspace,
+        encoding: 'utf8',
+      }).trim()
+      const scopeDigest = await scopedDigestOf(workspace, specDigest)
+      const digestField = scoped
+        ? { scopeDigest }
+        : { digest: await treeDigestOf(workspace, specDigest) }
+      await writeJson(
+        workspace,
+        INTEGRATION_RECORD,
+        integrationValue('a'.repeat(64), { ...digestField, reviewedHead, verdict, ...extra }),
+      )
+      const before = await reviewSummary(workspace, CHANGE, undefined, {
+        integration: shippedIntegrationEvidence(),
+      })
+      expect(before?.integration).toMatchObject({ verdict, current: true })
+      await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 2\n')
+      execFileSync('git', ['add', 'src/engine.ts'], { cwd: workspace, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'edit engine'], { cwd: workspace, stdio: 'ignore' })
+      await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+      const after = await reviewSummary(workspace, CHANGE, undefined, {
+        integration: shippedIntegrationEvidence(),
+      })
+      expect(after?.integration).toMatchObject({ verdict, current: false })
+    },
+  )
+
+  it('marks a PASS outdated when its reviewer binding is not accepted', async () => {
     const workspace = await tempWorkspace()
     const specDigest = await completePlan(workspace)
     gitRepo(workspace)
-    const reviewedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: workspace,
-      encoding: 'utf8',
-    }).trim()
     const scopeDigest = await scopedDigestOf(workspace, specDigest)
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead, verdict, ...extra }),
+      integrationValue('a'.repeat(64), { scopeDigest }),
     )
-    const before = await reviewSummary(workspace, CHANGE, undefined, {
+    await writeJson(workspace, 'openspec/review-approval.json', {
+      version: 1,
+      archiveGate: true,
+      reviewerProvider: ['spawn'],
+    })
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
     })
-    expect(before?.integration).toMatchObject({ verdict, current: true })
-    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 2\n')
-    execFileSync('git', ['add', 'src/engine.ts'], { cwd: workspace, stdio: 'ignore' })
-    execFileSync('git', ['commit', '-m', 'edit engine'], { cwd: workspace, stdio: 'ignore' })
-    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
-    const after = await reviewSummary(workspace, CHANGE, undefined, {
-      integration: shippedIntegrationEvidence(),
-    })
-    expect(after?.integration).toMatchObject({ verdict, current: false })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
   })
 
   it('reports current findings and a current engine error', async () => {
