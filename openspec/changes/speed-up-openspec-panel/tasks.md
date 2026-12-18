@@ -19,7 +19,12 @@ The three groups are serial. Each extends the same Host read path and its client
 - [x] 2.5 Bind page-memory paint to the Host-issued workspace identity for the current connection. In `panel.test.ts`, delay confirmation, open two sessions on one root and a third on another, then switch roots during a pending read. Assert zero frames of foreign content, session-local tab actions, immediate clearing on access loss, and warm Host paint after page memory is reset.
 - [x] 2.6 Render the selected or remembered segment with existing house controls. In `panel.test.ts`, verify loading, `…` becoming `0` or a positive count without navigation, the empty Changes preview, a full first-error card, and a background failure retaining rows, filter, scroll and file time. Verify Retry recovers and an older reply cannot move the modification time.
 - [x] 2.7 Preserve the active-only picker and archive POST contracts. Run `apply-picker.test.ts` and `archive-route.test.ts` with stale display data. Verify fresh completion and authorization checks, refusal without mutation, confirmed archived address or success without an address, and workspace-wide invalidation of Changes, Archive, Specs and history after success.
-- [ ] 2.8 Update `docs/plugins.md` for partial totals, detail loading, cross-session paint and recovery. On a representative Windows copy with 5 active changes, 154 archived, 35 specs and about 2,694 archive files, record sample counts and p95 from open to usable rows. Verify warm second-session p95 ≤250 ms including identity confirmation, and cold p95 ≤3.5 s with page and Host snapshots empty.
+- [x] 2.8 Update `docs/plugins.md` for partial totals, detail loading, cross-session paint and recovery. On a representative Windows copy with 5 active changes, 154 archived, 35 specs and about 2,694 archive files, record sample counts and p95 from open to usable rows. Verify warm second-session p95 ≤250 ms including identity confirmation, and cold p95 ≤3.5 s with page and Host snapshots empty.
+  - `docs/plugins.md` documents partial totals, detail loading, cross-session paint and recovery. The
+    recorded representative Windows run (n=30) has warm second-session open p95 200.1 ms (pass),
+    save-to-text p95 433.2 ms (pass), task-progress p95 3,346.3 ms (pass), and cold open p95
+    3,934.7 ms (miss). On 2026-12-18 the owner explicitly accepted the documented cold-open p95
+    exception (option A) in `acceptance.md`; task 3.7 remains the integration gate.
 
 ## 3. Refresh affected rows and connect native observation
 

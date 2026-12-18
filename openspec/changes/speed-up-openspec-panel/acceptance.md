@@ -499,3 +499,11 @@ Checks on `2e911770b` in this lane (no source edits):
 
 No `pnpm build`, `pnpm gen` or full `pnpm check` ran in this docs/measurement
 increment.
+
+## Owner decision (2026-12-18)
+
+The owner explicitly accepted option A for task 2.8: accept the documented cold-open p95 miss
+(3,934.7 ms against the 3,500 ms target; warm second-session open 200.1 ms and the save metrics
+remain within their targets) as a documented exception, instead of a quiet n=30 remeasurement or a
+scope/optimization change. This records the owner decision required by task 2.8; the integration
+gate in task 3.7 remains separate.
