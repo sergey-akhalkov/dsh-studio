@@ -25,18 +25,18 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| This working contract (with footer)  | 6,893 bytes | ~1.7k tokens        |
-| **Both, active (this page)**         |             | **~2.4k tokens**    |
+| This working contract (with footer)  | 6,300 bytes | ~1.6k tokens        |
+| **Both, active (this page)**         |             | **~2.3k tokens**    |
 
 The setup also ships the [RTK token workflow](rtk.md) routing rule, the [Serena code
 guidance](serena.md) trigger, and the [answer-page](answer-pages.md) trigger, which add about 0.2k,
-0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.95k. The table above
+0.2k, and 0.15k tokens per step; with all active the combined cost is about 2.8k. The table above
 counts only the two contributions this page owns.
 
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
-fails when the registered section (contract plus its footer) exceeds 1,725 estimated tokens (6,900
+fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens (6,300
 UTF-8 bytes), where a token is estimated as one quarter of the byte count. The longest of the three
-policy renderings (operational, reversible, disabled) measures 6,893 bytes, or about 1,723 estimated
+policy renderings (operational, reversible, disabled) measures 6,300 bytes, or 1,575 estimated
 tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
 because it is paid on every step of every session.
 
@@ -134,9 +134,9 @@ keeps surfacing what stands between the agent and done instead of waiting for th
 
 ## Review dispatch
 
-The contract also fixes how due reviews start. One selector-free
+The contract also fixes how due reviews start. Once per due wave, one selector-free
 `workflows(action: "start", all: true)` call starts every review unit due for the calling session in
-its workspace, instead of one awaited start per unit; a deliberately targeted unit or a fresh round
+its workspace; a deliberately targeted unit or a fresh round
 keeps the selector form. A lane's task or section review starts from the session rooted in that
 lane's own worktree before merge, so a merge into the integration checkout cannot change the
 reviewed inputs. The local run record stays in that worktree while the engine-produced

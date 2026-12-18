@@ -91,13 +91,13 @@ const registered = POLICY_CONFIGS.map((config) => ({
 const sectionBytes = Math.max(...registered.map((entry) => entry.bytes))
 const estimatedTokens = sectionBytes / 4
 
-const BUDGET_TOKENS = 1725
+const BUDGET_TOKENS = 1575
 const MINIMUM_BYTES = 3200
 // The documented ceiling is the registered section, footer included.
-const MAX_SECTION_BYTES = 6900
+const MAX_SECTION_BYTES = 6300
 
 describe('always-on contract budget', () => {
-  it('stays inside the 6,900-byte section budget for each actual policy rendering', () => {
+  it('stays inside the 6,300-byte section budget for each actual policy rendering', () => {
     for (const entry of registered) {
       expect(
         entry.bytes,
@@ -118,7 +118,7 @@ describe('always-on contract budget', () => {
     expect(contract).toContain('(Recommended)')
     expect(contract).toContain('plus/minus per option')
     expect(contract).toContain('no marginal')
-    expect(contract).toContain('state/take a sole viable operational option')
+    expect(contract).toContain('sole viable operational option: state/take it')
   })
 
   it('states laser focus in the existing delegation section', () => {
@@ -126,12 +126,12 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'Laser focus. Pick what capacity allows. Finish the same set. Release if authorized.',
+      'Laser focus: pick what capacity allows, finish same set, release if authorized',
     )
     expect(delegation).toContain(
-      'Use all spare capacity on other ready, authorized work until the set needs it.',
+      'use all spare capacity on other ready authorized work until set needs it',
     )
-    expect(delegation).toContain('One agent is the default.')
+    expect(delegation).toContain('One agent default.')
   })
 
   it('names no invocation the Harness does not provide', () => {
@@ -143,12 +143,12 @@ describe('always-on contract budget', () => {
     expect(section).toContain('`job_output(wait: true)`')
     expect(section).toContain('three consecutive rounds')
     expect(section).toContain('user-only')
-    expect(section).toContain('not a menu')
-    expect(section).toContain('Runtime permission is no blocker')
+    expect(section).toContain('not menu')
+    expect(section).toContain('Runtime permission never blocks')
     expect(section).toContain('evidence for every requirement')
     expect(section).toContain('max_goal_rounds')
     expect(section).toContain('independently reviewed')
-    expect(section).toContain('continuation')
+    expect(section).toContain('denial: execute')
     expect(section).toContain('grants.json')
   })
 
@@ -159,23 +159,21 @@ describe('always-on contract budget', () => {
     )
     expect(section).toContain('`pending`')
     expect(section).toContain('Reversible defaults: `(Recommended)`')
-    expect(section).toContain('restore granted resources after use')
+    expect(section).toContain('restore grants after use')
     expect(section).toContain('host confirmation')
     expect(section).toContain('late answer supersedes')
     expect(section).toContain('multi-question ask: no confirmation')
-    expect(section).toContain('independent work continues, dependent work waits')
+    expect(section).toContain('independent work continues, dependent waits')
     expect(section).toContain('`workspace` under either policy')
     expect(section).toContain('`granted` fixture only under `reversible`')
     expect(section).toContain(
-      'scope, product, publication, credential, destructive, physical choice never defaults: `timeout: -1`',
+      'scope/product/publication/credential/destructive/physical choices never default: `timeout: -1`',
     )
     expect(section).toContain(
       'Effective `defaultOnPending`/`assumptionPolicy`: {{goal_default_on_pending}}',
     )
     expect(section).toContain('Never ask whether to continue')
-    expect(section).toContain(
-      'decision questions never end the turn while independent work continues',
-    )
+    expect(section).toContain('decisions never end a turn while independent work continues')
   })
 
   it('states the configuration-over-constants rule', () => {
@@ -183,43 +181,41 @@ describe('always-on contract budget', () => {
       /\s+/g,
       ' ',
     )
-    expect(section).toContain('Give an operational knob')
-    expect(section).toContain('a documented configured default, not a constant')
+    expect(section).toContain('Operational knob: documented configured default')
+    expect(section).toContain('documented configured default, not a constant')
     expect(section).toContain('leave unrelated behavior fixed')
   })
 
   it('states the user-only blocker, means, and scope rules', () => {
     const scope = contract.split('## Scope belongs to the user')[1]?.split('## Delegate')[0] ?? ''
-    expect(scope).toContain('is a means')
+    expect(scope).toContain('a means')
     expect(scope).toContain('test-only activation')
     expect(scope).toContain('production behavior change')
     expect(scope).toContain('Scope decisions')
-    expect(scope).toContain('lifecycle behavior, or acceptance scenario')
+    expect(scope).toContain('lifecycle/acceptance scenario')
     expect(scope).toContain('Pick tests for agreed result')
-    expect(contract).toContain('A named, scoped grant needs no new approval')
-    expect(contract).toContain('a pending question cannot authorize publication')
-    expect(contract).toContain("execute the reviewer's next action")
+    expect(contract).toContain('Named scoped grant: no new approval')
+    expect(contract).toContain('pending question cannot authorize publication')
+    expect(contract).toContain("execute reviewer's next action")
     expect(contract).toContain('Verify tools, commands, inputs first')
-    expect(contract).toContain('tracked files or output')
-    expect(contract).toContain('with an authorized route')
+    expect(contract).toContain('tracked files/output')
+    expect(contract).toContain('with authorized route')
     expect(contract).toContain('escalate with cause and remedy')
-    expect(contract).toContain('not a permission request')
-    expect(contract).toContain('foreign or stale grant')
+    expect(contract).toContain('not permission request')
+    expect(contract).toContain('foreign/stale grants fail')
   })
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
     const normalized = contract.replace(/\s+/gu, ' ')
+    expect(normalized).toContain('Multi-step task: goal before first step')
+    expect(normalized).toContain('`continue` checkpoint adopts one')
+    expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
     expect(normalized).toContain(
-      'A multi-step task runs under a goal created before the first step',
-    )
-    expect(normalized).toContain('A `continue` checkpoint adopts one')
-    expect(normalized).toContain('A `continue` checkpoint adopts one on an eligible root turn')
-    expect(normalized).toContain(
-      'A substantial turn adopts one only with configured tool-call minimum, two written path groups, and open todo',
+      'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
     )
     expect(normalized).toContain('two written path groups')
-    expect(normalized).toContain('a worker start alone is not enough')
-    expect(normalized).toContain('Stopped, done, one-line, single-turn requests adopt nothing')
+    expect(normalized).toContain('worker start alone insufficient')
+    expect(normalized).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
   })
 
   it('names the workflow as the review owner while the tools and records remain', () => {
@@ -227,7 +223,7 @@ describe('always-on contract budget', () => {
       /\s+/g,
       ' ',
     )
-    expect(claims).toContain('the workflow owns the review close')
+    expect(claims).toContain('workflow owns review close')
     expect(claims).toContain('tools and records remain')
   })
 
@@ -238,8 +234,8 @@ describe('always-on contract budget', () => {
     )
     // The reported failure: a fix announced from a log line, with the host it
     // started still holding the port the user's next run needs.
-    expect(claims).toContain('Run what the user runs, observe it')
-    expect(claims).toContain('leave nothing of yours running')
+    expect(claims).toContain('Run what user runs, observe')
+    expect(claims).toContain('leave nothing running')
   })
 
   it('carries the lane plan, bottleneck, remedy, and next action in a checkpoint', () => {
@@ -251,12 +247,12 @@ describe('always-on contract budget', () => {
     expect(section).toContain(
       'lanes, `verified`, `bottleneck` (owner, blocking lanes), remedy, `next`',
     )
-    expect(section).toContain('Execute the remedy before close; the workflow checks it')
+    expect(section).toContain('execute remedy before close (workflow checks)')
     expect(section).toContain(
       'Every independent runnable non-lead lane starts its tagged worker before close',
     )
-    expect(section).toContain('integrate in the main agent')
-    expect(section).toContain('only a verified managed capacity deferral leaves a start pending')
+    expect(section).toContain('integrate in main agent')
+    expect(section).toContain('only verified managed capacity deferral leaves a start pending')
     expect(contract).not.toContain('serialReason')
     expect(contract).not.toContain('speedup')
   })
@@ -266,7 +262,7 @@ describe('always-on contract budget', () => {
       /\s+/g,
       ' ',
     )
-    expect(section).toContain('bottleneck surviving a second checkpoint needs a route change')
+    expect(section).toContain('Bottleneck surviving a second checkpoint: route change')
     expect(section).toContain('new owner, blocking lane, or user decision')
     expect(section).toContain('not a wait')
   })
@@ -275,19 +271,17 @@ describe('always-on contract budget', () => {
     const delegation = (
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
-    expect(delegation).toContain('One agent is the default')
+    expect(delegation).toContain('One agent default')
     expect(delegation).toContain('Multi-file/multi-step tasks')
-    expect(delegation).toContain('lanes, owners, scopes')
-    expect(delegation).toContain('before first edit')
-    expect(delegation).toContain('in the plan')
+    expect(delegation).toContain('lanes/owners/scopes')
+    expect(delegation).toContain('before edit')
+    expect(delegation).toContain('plan lanes/owners/scopes before edit')
     expect(delegation).toContain(
-      'each checkpoint refreshes the whole remaining plan and challenges earlier serial assumptions',
+      'checkpoints refresh remaining plan and challenge serial assumptions',
     )
     expect(delegation).toContain('one tagged worker per other independent lane')
     expect(delegation).toContain('little shared context, compact result')
-    expect(delegation).toContain(
-      'In Team mode, track delegated lane owners/progress on the task board.',
-    )
+    expect(delegation).toContain('Team mode: track delegated lane owners/progress on task board.')
     expect(delegation).toContain('verify in fresh context')
   })
 
@@ -295,20 +289,18 @@ describe('always-on contract budget', () => {
     const delegation = (
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
-    expect(delegation).toContain('at most one runnable lane')
+    expect(delegation).toContain('max one runnable lane')
     expect(delegation).toContain('`lane-tag: <change>#<n>`')
     expect(delegation).toContain('`checkpoint-lane: <checkpointId>/<laneId>`')
     expect(delegation).toContain(
-      'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+      'manual name/description; managed authenticated assignment description/metadata, not DSH child name',
     )
-    expect(delegation).toContain(
-      'Final heading carries `serial` and `resource:` only if serialized',
-    )
-    expect(delegation).toContain('never an owner')
-    expect(delegation).toContain('A `mode: write` lane')
-    expect(delegation).toContain('default including a new file')
+    expect(delegation).toContain('Last heading carries `serial`/`resource:` only if serialized')
+    expect(delegation).toContain('never owner')
+    expect(delegation).toContain('`mode: write` lane')
+    expect(delegation).toContain('default, even new file')
     expect(delegation).toContain('sibling Git worktree root')
-    expect(delegation).toContain('`mode: read` may share lead root')
+    expect(delegation).toContain('`mode: read` shares lead root')
   })
 
   it('explains managed execution, reassessment, restrictions, and unmanaged fallback', () => {
@@ -319,19 +311,17 @@ describe('always-on contract budget', () => {
       'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
     )
     expect(delegation).toContain('early/late standalone lanes, worker reuse, review requests')
-    expect(delegation).toContain('Use Host-confirmed assignments and verified waits')
+    expect(delegation).toContain('Host-confirmed assignments/verified waits')
     expect(delegation).toContain(
-      'check coverage, split new independent work, resolve gaps, decide semantics',
+      'check coverage, split independent work, resolve gaps, decide semantics',
     )
     expect(delegation).toContain('never repeat starts or ask owner to schedule')
-    expect(delegation).toContain(
-      'Lead-only mode keeps permitted assessment and required independent review',
-    )
+    expect(delegation).toContain('Lead-only: permitted assessment, required independent review')
     expect(delegation).toContain(
       'full child ban blocks mandatory child review without self-approval',
     )
     expect(delegation).toContain(
-      'Disabled/unsupported: note it, keep tagged delegation, explicit review',
+      'Disabled/unsupported: note, keep tagged delegation, explicit review',
     )
     expect(contract).not.toContain('## Managed execution')
     expect(contract).not.toContain('## Review dispatch')
@@ -340,20 +330,18 @@ describe('always-on contract budget', () => {
   it('exempts a one-line fix from the plan and worker rule', () => {
     expect(contract).toContain('one-line fix needs none')
     expect(contract).toContain('Do not edit in plan mode')
-    expect(contract).toContain('Stopped, done, one-line, single-turn requests adopt nothing')
+    expect(contract).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
   })
 
   it('forbids heuristic authority and requires a fresh sibling worktree for code changes', () => {
     expect(contract).toContain(
-      'Never use heuristics, keyword lists, substring matching, or guessed intent as authority',
+      'No heuristics, keyword/substring matching, or guessed intent as authority',
     )
-    expect(contract).toContain('under any condition')
+    expect(contract).toContain('scope, permission, routing, or state')
     expect(contract).toContain('require explicit structured input or verified evidence')
-    expect(contract).toContain(
-      'Any code-changing task runs only in its own fresh sibling Git worktree',
-    )
-    expect(contract).toContain('switch into it before the first edit')
-    expect(contract).toContain('never edit code in the main checkout')
+    expect(contract).toContain('Code changes: fresh sibling Git worktree from main')
+    expect(contract).toContain('switch before first edit')
+    expect(contract).toContain('never edit main')
   })
 
   it('checks in at the configured step interval with a bottleneck and its remedy', () => {
@@ -361,7 +349,7 @@ describe('always-on contract budget', () => {
       /\s+/g,
       ' ',
     )
-    expect(section).toContain('At substantial pause/step interval, `work_checkpoint`')
+    expect(section).toContain('At pause/step interval, `work_checkpoint`')
     expect(section).toContain('`bottleneck`')
     expect(section).toContain('owner, blocking lanes')
     expect(section).toContain('remedy')
@@ -382,9 +370,9 @@ describe('always-on contract budget', () => {
       ' ',
     )
     // The dispatch rule joins the existing section; it adds no separate always-on section.
+    expect(claims).toContain('once per due wave')
     expect(claims).toContain('one selector-free `workflows(action: "start", all: true)` call')
-    expect(claims).toContain('per calling session/workspace')
-    expect(claims).toContain('not per unit')
+    expect(claims).toContain('in calling session/workspace')
     expect(claims).toContain(
       'owning session starts each lane task/section review in its worktree before merge',
     )
@@ -397,7 +385,7 @@ describe('always-on contract budget', () => {
       ' ',
     )
     expect(claims).toContain(
-      'Only the lead ticks verified tasks after exclusive working-copy handoff, in the handed-off sibling',
+      'Only lead ticks verified tasks after exclusive working-copy handoff in handed-off sibling',
     )
     expect(claims).toContain('never batch ticks')
   })
@@ -407,7 +395,7 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'manual in name/description; managed in authenticated assignment description/metadata, not DSH child name',
+      'manual name/description; managed authenticated assignment description/metadata, not DSH child name',
     )
   })
 })
