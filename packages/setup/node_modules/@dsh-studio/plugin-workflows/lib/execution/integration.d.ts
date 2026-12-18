@@ -220,6 +220,9 @@ export interface BatchAdministrativeTransition {
     readonly kind: 'approval' | 'task_tick' | 'archive' | 'administrative';
     readonly verified: boolean;
     readonly changedPaths: readonly string[];
+    /** The verified transition is bound to exactly these candidate revisions. */
+    readonly reviewedHead?: string;
+    readonly head?: string;
 }
 /**
  * Confirm that every commit between a verified candidate revision and the
@@ -304,7 +307,10 @@ export declare function integrateRootCandidate(input: {
     };
     readonly dependenciesSatisfied: boolean;
     readonly verificationInputs?: Readonly<Record<string, string>>;
-    readonly verifiedBaseTransition?: boolean;
+    readonly verifiedBaseTransition?: boolean | {
+        readonly from: string;
+        readonly to: string;
+    };
     readonly administrativeTransition?: BatchAdministrativeTransition;
     readonly authorize: (input: RootIntegrationAuthorizeInput) => Promise<{
         readonly ok: boolean;

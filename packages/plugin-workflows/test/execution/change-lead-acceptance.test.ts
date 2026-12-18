@@ -1000,7 +1000,11 @@ describe('Host integration queue and Change Lead write admission', () => {
     const betaCandidate = await prepareArchivedCandidate(
       betaAssigned.assignment.canonicalWorkspace,
       'beta',
-      { 'src/shared.ts': 'export const shared = "beta"\n', 'src/beta.ts': 'beta\n' },
+      {
+        'docs/shared.md': 'beta\n',
+        'src/shared.ts': 'export const shared = "beta"\n',
+        'src/beta.ts': 'beta\n',
+      },
     )
     const gammaCandidate = await prepareArchivedCandidate(
       gammaAssigned.assignment.canonicalWorkspace,
@@ -1061,7 +1065,7 @@ describe('Host integration queue and Change Lead write admission', () => {
         }),
       ).toMatchObject({ ok: true })
     }
-    await write(workspace.repo, 'src/shared.ts', 'export const shared = "main"\n')
+    await write(workspace.repo, 'docs/shared.md', 'main\n')
     const advancedBase = await commit(workspace.repo, 'advance target base')
     const conflict = await manager.integrateQueuedChange(workspace.repo, {
       change: 'beta',
@@ -1097,9 +1101,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const finalHead = git(workspace.repo, 'rev-parse', targetBase)
     expect(finalHead).toBe(integrated.mergedHead)
     expect(await readFile(join(workspace.repo, 'src', 'gamma.ts'), 'utf8')).toContain('gamma = 1')
-    expect(await readFile(join(workspace.repo, 'src', 'shared.ts'), 'utf8')).toContain(
-      'shared = "main"',
-    )
+    expect(await readFile(join(workspace.repo, 'docs', 'shared.md'), 'utf8')).toContain('main')
     expect(git(workspace.repo, 'status', '--porcelain')).toBe('')
     const metrics = {
       peakOccupancy,

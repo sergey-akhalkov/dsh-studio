@@ -16,7 +16,8 @@ export interface LeadReturnObligation {
     readonly workspace: string;
     readonly laneId?: string;
     readonly assignmentId?: string;
-    readonly kind: 'worker_completion' | 'recovery';
+    readonly kind: 'worker_completion' | 'recovery' | 'verification_failure' | 'merge_conflict' | 'authorization_blocked';
+    readonly change?: string;
     readonly state: 'pending' | 'delivering' | 'delivered' | 'blocked';
     readonly attempts: number;
     readonly maxAttempts: number;
@@ -407,7 +408,10 @@ export interface IntegrateQueuedChangeInput {
     readonly batchId?: string;
     readonly targetWorkspace?: string;
     readonly ownerSessionId?: string;
-    readonly verifiedBaseTransition?: boolean;
+    readonly verifiedBaseTransition?: boolean | {
+        readonly from: string;
+        readonly to: string;
+    };
     readonly authorize: (input: RootIntegrationAuthorizeInput) => Promise<{
         readonly ok: boolean;
         readonly reason?: string;

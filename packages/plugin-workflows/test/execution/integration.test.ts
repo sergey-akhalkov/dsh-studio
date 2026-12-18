@@ -1585,4 +1585,53 @@ describe('root integration queue and frozen batches', () => {
     expect(git(target, 'rev-parse', '--verify', 'MERGE_HEAD')).toBe(targetBase)
     expect(git(target, 'rev-parse', 'main')).toBe(targetBase)
   }, 120_000)
+
+  it('binds verified transitions to exact revisions and rejects branch movement during authorization', async () => {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    await write(root, 'src/shared.ts', 'export const shared = 1\n')
+    const base = await commit(root, 'base')
+    const auth = await archivedCandidate(root, container, 'auth', {
+      'src/auth.ts': 'export const auth = 1\n',
+    })
+    const batch = await passedBatchFor(root, base, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    let calls = 0
+    const wrongBinding = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      verifiedBaseTransition: { from: base, to: 'f'.repeat(40) },
+      authorize: async () => {
+        calls += 1
+        return { ok: true }
+      },
+    })
+    expect(wrongBinding).toMatchObject({ ok: false, code: 'BASE_MOVED' })
+    expect(calls).toBe(0)
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+    const moved = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      authorize: async () => {
+        calls += 1
+        await write(auth.worktree, 'src/auth.ts', 'export const auth = 2\n')
+        await commit(auth.worktree, 'move candidate during authorization')
+        return { ok: true }
+      },
+    })
+    expect(moved).toMatchObject({ ok: false, code: 'STALE_HEADS' })
+    expect(calls).toBe(1)
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+  }, 120_000)
 })

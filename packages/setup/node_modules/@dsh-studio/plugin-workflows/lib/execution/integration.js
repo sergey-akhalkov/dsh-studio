@@ -946,6 +946,14 @@ export function validateBatchCoverage(input) {
             reason: 'the post-verification transition is not verified',
         };
     }
+    if ((transition.reviewedHead !== undefined && transition.reviewedHead !== candidate.head) ||
+        (transition.head !== undefined && transition.head !== input.head)) {
+        return {
+            ok: false,
+            code: 'ADMIN_TRANSITION_UNVERIFIED',
+            reason: 'the verified administrative transition is bound to different candidate revisions',
+        };
+    }
     if (transition.changedPaths.length === 0 ||
         transition.changedPaths.some((path) => !allowedAdministrativePath(input.change, transition.kind, path))) {
         return {
@@ -996,6 +1004,17 @@ export async function integrateRootCandidate(input) {
     if (directory.archived === undefined || directory.active !== undefined) {
         return fail('NOT_ARCHIVED', `change "${input.change}" is not an archived candidate ready for root integration`, true, { failedChange: input.change });
     }
+    let boundBaseTransition;
+    if (typeof input.verifiedBaseTransition === 'object') {
+        if (baseHead !== input.verifiedBaseTransition.to ||
+            input.verifiedBaseTransition.from !== input.batch.targetBaseHead) {
+            return fail('BASE_MOVED', 'the verified base transition does not bind the current target base revision; renewed coverage is required', true, { failedChange: input.change });
+        }
+        boundBaseTransition = true;
+    }
+    else {
+        boundBaseTransition = input.verifiedBaseTransition;
+    }
     const coverage = validateBatchCoverage({
         batch: input.batch,
         change: input.change,
@@ -1006,9 +1025,7 @@ export async function integrateRootCandidate(input) {
         ...(input.verificationInputs === undefined
             ? {}
             : { verificationInputs: input.verificationInputs }),
-        ...(input.verifiedBaseTransition === undefined
-            ? {}
-            : { verifiedBaseTransition: input.verifiedBaseTransition }),
+        ...(boundBaseTransition === undefined ? {} : { verifiedBaseTransition: boundBaseTransition }),
         ...(input.administrativeTransition === undefined
             ? {}
             : { administrativeTransition: input.administrativeTransition }),
