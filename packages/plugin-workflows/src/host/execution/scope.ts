@@ -7,6 +7,7 @@ import {
   type AuthorizationSourceKind,
   type AuthorizedOutcome,
   type BottleneckRecord,
+  type ChangeLeadRuntimeCapability,
   type CompletionBoundary,
   type ContinuousExecutionConfig,
   type ContinuousExecutionConfigIssue,
@@ -23,6 +24,7 @@ import {
   resolveContinuousExecutionConfig,
   type ScopeInput,
 } from './contracts.js'
+import type { ChangePortfolioView } from './projection.js'
 import { applyDurableStop } from './stop.js'
 
 /**
@@ -173,6 +175,8 @@ export interface ExecutionBeginInput {
 
 export interface ExecutionStatusInput {
   readonly executionId: string
+  /** Bounded portfolio pagination offset. */
+  readonly offset?: number
 }
 
 export interface ExecutionStopInput {
@@ -193,6 +197,7 @@ export interface ExecutionBeginResult {
   readonly outcomes: readonly AuthorizedOutcome[]
   readonly units: readonly ExecutableUnit[]
   readonly lanes: readonly ExecutionLane[]
+  readonly changeLeadCapability?: ChangeLeadRuntimeCapability
 }
 
 export interface ExecutionCoverage {
@@ -246,6 +251,8 @@ export interface ExecutionStatusResult {
   readonly remedies: readonly string[]
   readonly idleReasons: readonly string[]
   readonly decisionNeeds: readonly string[]
+  readonly changePortfolio?: ChangePortfolioView
+  readonly changeLeadCapability?: ChangeLeadRuntimeCapability
 }
 
 export interface ExecutionStopResult {

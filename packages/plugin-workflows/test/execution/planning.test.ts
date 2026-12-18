@@ -2583,3 +2583,108 @@ describe('assessment triggers, deadlines and suspension', () => {
     expect(repeated.capture?.triggerIds).not.toContain('release-id')
   })
 })
+
+describe('change-lead dependency contract regressions', () => {
+  it('aggregates mixed consumer classification as affected only', () => {
+    const result = reconcileDependentInputs({
+      tracked: [
+        {
+          consumer: 'daily',
+          predecessor: 'backlog',
+          kind: 'implementation',
+          pinnedRevision: 'impl-v1',
+          inputPaths: ['packages/backlog/src'],
+        },
+        {
+          consumer: 'daily',
+          predecessor: 'docs',
+          kind: 'contract',
+          pinnedRevision: 'contract-v1',
+          inputPaths: ['packages/docs'],
+        },
+      ],
+      updates: [
+        {
+          change: 'backlog',
+          previousRevision: 'impl-v1',
+          newRevision: 'impl-v2',
+          changedPaths: ['packages/backlog/src/index.ts'],
+        },
+      ],
+    })
+    expect(result.affected.map((entry) => entry.consumer)).toEqual(['daily'])
+    expect(result.unaffected).toEqual([])
+    expect(result.alreadyReconciled).toEqual([])
+  })
+
+  it('checks separate contract and implementation revisions against pinned inputs with Git ancestry', () => {
+    const report = evaluateChangeDependencies({
+      changes: [
+        { change: 'backlog' },
+        {
+          change: 'daily',
+          dependencies: [
+            {
+              id: 'daily-contract',
+              change: 'daily',
+              predecessor: 'backlog',
+              kind: 'contract',
+              prerequisite: 'contract input',
+              requiredRevision: 'contract-v1',
+            },
+            {
+              id: 'daily-implementation',
+              change: 'daily',
+              predecessor: 'backlog',
+              kind: 'implementation',
+              prerequisite: 'implementation input',
+              requiredRevision: 'impl-v1',
+            },
+          ],
+        },
+      ],
+      world: {
+        facts: [
+          { kind: 'contract_committed', targetId: 'backlog', revision: 'contract-v2' },
+          { kind: 'implementation_ready', targetId: 'backlog', revision: 'impl-v1' },
+        ],
+        commitParents: {
+          'contract-v2': ['contract-v1'],
+          'impl-v1': ['contract-v2'],
+          'child-base': ['impl-v1'],
+        },
+        checkouts: { daily: 'child-base' },
+      },
+    })
+    expect(report.changes.find((entry) => entry.change === 'daily')).toMatchObject({
+      implementationReady: true,
+      completionReady: true,
+    })
+    const mismatched = evaluateChangeDependencies({
+      changes: [
+        { change: 'backlog' },
+        {
+          change: 'daily',
+          dependencies: [
+            {
+              id: 'daily-contract',
+              change: 'daily',
+              predecessor: 'backlog',
+              kind: 'contract',
+              prerequisite: 'contract input',
+              requiredRevision: 'contract-v1',
+            },
+          ],
+        },
+      ],
+      world: {
+        facts: [{ kind: 'contract_committed', targetId: 'backlog', revision: 'contract-v9' }],
+        commitParents: { 'contract-v9': ['contract-v8'] },
+        checkouts: { daily: 'child-base' },
+      },
+    })
+    expect(mismatched.changes.find((entry) => entry.change === 'daily')?.implementationReady).toBe(
+      false,
+    )
+  })
+})

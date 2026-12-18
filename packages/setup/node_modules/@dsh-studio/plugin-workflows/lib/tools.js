@@ -60,6 +60,7 @@ export function parseWorkflowsToolArgs(value) {
         'changes',
         'base',
         'batchId',
+        'offset',
     ]);
     for (const key of Object.keys(args)) {
         if (!allowed.has(key)) {
@@ -196,6 +197,16 @@ export function parseWorkflowsToolArgs(value) {
     if (args.parallel !== undefined && typeof args.parallel !== 'boolean') {
         fail('parallel must be a boolean');
     }
+    let offset;
+    if (args.offset !== undefined) {
+        if (typeof args.offset !== 'number' || !Number.isSafeInteger(args.offset) || args.offset < 0) {
+            fail('offset must be a non-negative safe integer');
+        }
+        offset = args.offset;
+    }
+    if (offset !== undefined && action !== 'execution_status') {
+        fail('offset is available only to execution_status');
+    }
     const parallel = args.parallel;
     // The batch form owns the selection, so a named definition or selector is
     // refused instead of being silently ignored.
@@ -277,6 +288,7 @@ export function parseWorkflowsToolArgs(value) {
         ...(changes === undefined ? {} : { changes }),
         ...(base === undefined ? {} : { base }),
         ...(batchId === undefined ? {} : { batchId }),
+        ...(offset === undefined ? {} : { offset }),
     };
 }
 async function verifiedReferences(evidence, context) {
@@ -698,7 +710,10 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             if (request.executionId === undefined)
                 fail(`${request.action} needs an executionId`);
             if (request.action === 'execution_status') {
-                return serializeExecutionResponse(await execution.status(caller, { executionId: request.executionId }));
+                return serializeExecutionResponse(await execution.status(caller, {
+                    executionId: request.executionId,
+                    ...(request.offset === undefined ? {} : { offset: request.offset }),
+                }));
             }
             return serializeExecutionResponse(await execution.stop(caller, { executionId: request.executionId }));
         }

@@ -49,6 +49,8 @@ export interface WorkflowsToolRequest {
     readonly base?: string;
     /** integration_status, integration_verify and integration_integrate: one recorded batch. */
     readonly batchId?: string;
+    /** execution_status only: bounded portfolio pagination offset. */
+    readonly offset?: number;
 }
 export interface WorkflowsOrchestrationHost {
     enqueueIntegrationBatches(input: {

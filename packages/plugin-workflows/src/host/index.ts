@@ -15978,15 +15978,38 @@ export function apply(
         enqueueIntegrationBatches: async (input) =>
           await executionService.enqueueIntegrationBatches(workspace, {
             targetBaseRef: input.base,
+            ownerSessionId: String(agent.session.id),
             ...(input.changes === undefined ? {} : { changes: input.changes }),
           }),
         integrationQueueStatus: async (input) =>
-          await executionService.integrationQueueStatus(workspace, input),
+          await executionService.integrationQueueStatus(workspace, {
+            ...input,
+            ownerSessionId: String(agent.session.id),
+          }),
         verifyIntegrationBatch: async (input) => {
-          const { live } = await reviewFeedFacts(workspace)
+          const ownerSessionId = String(agent.session.id)
+          const leads = await executionService.listChangeLeads(workspace)
+          const workspaces = new Set<string>([workspace])
+          for (const lead of leads) {
+            if (lead.rootSessionId === ownerSessionId) workspaces.add(lead.canonicalWorkspace)
+          }
+          const queue = await executionService.integrationQueueStatus(workspace, {
+            batchId: input.batchId,
+            ownerSessionId,
+          })
+          if (queue.ok && queue.batch !== undefined) {
+            for (const candidate of queue.batch.candidates) workspaces.add(candidate.workspace)
+          }
+          const liveEntries = new Map<string, ReviewLiveEntry>()
+          for (const ws of workspaces) {
+            const { live } = await reviewFeedFacts(ws)
+            for (const entry of live)
+              liveEntries.set(`${entry.runId}:${String(entry.change)}`, entry)
+          }
           return await executionService.verifyQueuedIntegrationBatch(workspace, {
             batchId: input.batchId,
-            live,
+            ownerSessionId,
+            live: [...liveEntries.values()],
           })
         },
         integrateChange: async (input) => {
@@ -16003,6 +16026,7 @@ export function apply(
           return await executionService.integrateQueuedChange(workspace, {
             change: input.change,
             base: input.base,
+            ownerSessionId: String(agent.session.id),
             ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
             authorize: async (request) => await gate.authorize(request),
           })
@@ -16639,6 +16663,12 @@ export function apply(
                 type: 'string',
                 description:
                   'integration_status, integration_verify, and integration_integrate: one recorded batch identity.',
+              },
+              offset: {
+                type: 'integer',
+                minimum: 0,
+                description:
+                  'execution_status only: bounded change-portfolio pagination offset for discovering remaining entries.',
               },
               evidence: {
                 type: 'object',

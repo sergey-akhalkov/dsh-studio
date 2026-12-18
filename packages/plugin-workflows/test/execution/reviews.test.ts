@@ -13,7 +13,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type Definition, validateDefinition } from '../../src/host/definitions.ts'
-import { currentSpecDigest } from '../../src/host/evidence.ts'
+import {
+  committedChangeSpecDigest,
+  currentSpecDigest,
+  reviewDigest,
+} from '../../src/host/evidence.ts'
 import {
   acceptChangeLeadHandoff,
   applyChangeLeadTick,
@@ -52,10 +56,11 @@ import {
   writePortableApproval,
 } from '../../src/host/review.ts'
 import { retryDelayMs } from '../../src/host/review-queue.ts'
-import { reviewInputTree } from '../../src/host/review-snapshot.ts'
+import { reviewInputTree, scopedCommitTree } from '../../src/host/review-snapshot.ts'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../../src/host/review-status.ts'
 import {
   resolveTaskSection,
+  reviewOwnedPaths,
   sectionRecordId,
   sectionSelector,
   taskIdOf,
@@ -3032,6 +3037,28 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
     expect(ready, JSON.stringify(ready)).toEqual({ ok: true, head: git(root, 'rev-parse', 'HEAD') })
 
     const integrationRecordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const integrationSpecDigest = await committedChangeSpecDigest(
+      root,
+      'auth',
+      reviewedHead,
+      defaultGit,
+    )
+    const reviewedPlan = git(root, 'show', `${reviewedHead}:openspec/changes/auth/tasks.md`)
+    const integrationTree = await scopedCommitTree(
+      root,
+      join(root, 'openspec', 'changes', 'auth'),
+      reviewOwnedPaths(reviewedPlan, {}),
+      reviewedHead,
+      defaultGit,
+    )
+    const integrationDigest =
+      integrationSpecDigest === undefined || integrationTree === undefined
+        ? undefined
+        : reviewDigest({
+            scope: 'whole',
+            specDigest: integrationSpecDigest,
+            tree: integrationTree,
+          })
     await write(
       root,
       integrationRecordPath,
@@ -3040,7 +3067,25 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
-        digest: 'integration-digest',
+        digest: 'stale-integration-digest',
+        verdict: 'PASS',
+        findings: [],
+        reviewedHead,
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    await write(
+      root,
+      integrationRecordPath,
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest: integrationDigest,
+        scopeDigest: integrationDigest,
+        reviewedHead,
         verdict: 'PASS',
         findings: [],
         target: { provider: 'spawn' },
@@ -3057,13 +3102,40 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       reviewedHead,
       archivedHead,
     })
-    expect(archived).toMatchObject({
+    expect(archived, JSON.stringify(archived)).toMatchObject({
       ok: true,
       change: 'auth',
       archivedHead,
       archivedPath: 'openspec/changes/archive/2026-12-17-auth',
       readyForMergeReport: true,
     })
+    // A record naming another reviewed revision is rejected as stale.
+    await write(
+      root,
+      integrationRecordPath,
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest: integrationDigest,
+        scopeDigest: integrationDigest,
+        reviewedHead: 'f'.repeat(40),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    expect(
+      await verifyArchivedChangeLeadCandidate({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+        reviewedHead,
+        archivedHead,
+      }),
+    ).toMatchObject({ ok: false, code: 'STALE_INTEGRATION_PASS' })
     await write(
       root,
       'openspec/changes/archive/2026-12-17-auth/reviews/aaaaaaaaaaaaaaaa.json',

@@ -186,6 +186,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private stateFailure;
     private runScope;
     private runtimeAvailability;
+    private changeLeadCapability;
     /**
      * Advance the durable assessment schedule from the persisted planning
      * primitives. Coverage is never cleared without a validated semantic result.
@@ -253,6 +254,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private queuedLanes;
     private unitsForOutcome;
     private completionObligations;
+    private changeCompletionBlocker;
     private snapshotFor;
     prepareCheckpoint(request: ManagedCheckpointPrepareInput): Promise<ManagedCheckpointHostBinding | undefined>;
     completionRefusal(request: ManagedCompletionGuardInput): Promise<string | undefined>;
@@ -294,6 +296,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     /** Queue status read for Host tools and status surfaces. */
     integrationQueueStatus(workspace: string, input?: {
         readonly batchId?: string;
+        readonly ownerSessionId?: string;
     }): Promise<IntegrationQueueStatusResult>;
     /** Run one gate request for a persisted frozen batch and persist its outcome. */
     verifyQueuedIntegrationBatch(workspace: string, input: VerifyQueuedIntegrationBatchInput): Promise<VerifyQueuedIntegrationBatchResult>;
@@ -312,6 +315,7 @@ export interface UpdateChangeLeadDeliveryInput {
     readonly phase?: ChangeLeadPhase;
     readonly milestone?: DeliveryMilestone;
     readonly baseRevision?: string;
+    readonly contractRevision?: string;
     readonly implementationRevision?: string;
     readonly archivedRevision?: string;
     readonly archivedPath?: string;
@@ -335,6 +339,7 @@ export type UpdateChangeLeadDeliveryResult = {
 export interface EnqueueIntegrationBatchesInput {
     readonly targetBaseRef: string;
     readonly changes?: readonly string[];
+    readonly ownerSessionId?: string;
     readonly now?: number;
 }
 export type EnqueueIntegrationBatchesResult = {
@@ -386,13 +391,14 @@ export type IntegrationQueueStatusResult = {
 };
 export interface VerifyQueuedIntegrationBatchInput {
     readonly batchId: string;
+    readonly ownerSessionId?: string;
     readonly live?: readonly ReviewLiveEntry[];
     readonly runGate?: (request: IntegrationBatchGateRequest) => Promise<IntegrationBatchGateResult>;
     readonly now?: number;
 }
 export type VerifyQueuedIntegrationBatchResult = VerifyIntegrationBatchResult | {
     readonly ok: false;
-    readonly code: 'STATE_UNAVAILABLE' | 'BATCH_NOT_FOUND';
+    readonly code: 'STATE_UNAVAILABLE' | 'BATCH_NOT_FOUND' | 'OWNERSHIP_DENIED';
     readonly reason: string;
 };
 export interface IntegrateQueuedChangeInput {
@@ -400,6 +406,7 @@ export interface IntegrateQueuedChangeInput {
     readonly base: string;
     readonly batchId?: string;
     readonly targetWorkspace?: string;
+    readonly ownerSessionId?: string;
     readonly verifiedBaseTransition?: boolean;
     readonly authorize: (input: RootIntegrationAuthorizeInput) => Promise<{
         readonly ok: boolean;

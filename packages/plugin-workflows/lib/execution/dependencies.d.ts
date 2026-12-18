@@ -3,7 +3,7 @@
  * Prerequisites release at the earliest verified revision: a committed
  * contract can release interface consumers before producer behavior is done.
  */
-import type { ChangeDependency, ChangeDependencyKind } from './contracts.js';
+import type { ChangeDependency, ChangeDependencyKind, ExecutionRegistryState } from './contracts.js';
 export type PrerequisiteKind = 'contract_committed' | 'implementation_ready' | 'review_passed' | 'integrated' | 'change_archived' | 'main_spec_accepted' | 'resource_released' | 'owner_decision_received';
 export interface LanePrerequisite {
     readonly kind: PrerequisiteKind;
@@ -168,3 +168,8 @@ export declare function reconcileDependentInputs(input: {
     readonly tracked: readonly TrackedChangeInput[];
     readonly updates: readonly ParentRevisionObservation[];
 }): ReconcileConsumersResult;
+/**
+ * Completion blockers for every change with explicit dependencies, computed
+ * from the persisted delivery facts and observed checkouts.
+ */
+export declare function changeDependencyBlockers(state: ExecutionRegistryState): Readonly<Record<string, string>>;

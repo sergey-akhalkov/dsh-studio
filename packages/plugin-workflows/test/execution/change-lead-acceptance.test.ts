@@ -70,6 +70,29 @@ describe('Change Lead portfolio projection acceptance', () => {
     })
     const state = {
       ...EMPTY_EXECUTION_REGISTRY,
+      executions: {
+        'exec-root': {
+          executionId: 'exec-root',
+          authorizationId: 'auth-root',
+          rootSessionId: 'root-session',
+          workspaceId: 'workspace',
+          repositoryId: 'repo-test',
+          scopeRevision: 1,
+          state: 'active',
+          completion: 'integrate',
+          parallel: true,
+          writingLimit: 8,
+          maxWriteLanes: 8,
+          assessmentIntervalSeconds: 900,
+          outcomes: [],
+          units: [],
+          lanes: [],
+          assessmentsDue: [],
+          bottleneckIds: [],
+          generation: 1,
+          cancellationGeneration: 0,
+        },
+      } as never,
       changeLeads: Object.fromEntries(leads.map((entry) => [entry.change, entry])),
     }
     const portfolio = projectChangePortfolio(state, {
@@ -998,7 +1021,7 @@ describe('Host integration queue and Change Lead write admission', () => {
           implementationRevision: candidate.archivedHead,
           archivedRevision: candidate.archivedHead,
           archivedPath: candidate.archivedPath,
-          obligations: change === 'beta' ? ['resolve-conflict'] : [],
+          obligations: [],
         }),
       ).toMatchObject({ ok: true })
     }
@@ -1057,8 +1080,13 @@ describe('Host integration queue and Change Lead write admission', () => {
     expect(betaAfterConflict).toMatchObject({
       state: 'active',
       delivery: { milestone: 'ready_for_merge' },
-      obligations: ['resolve-conflict'],
     })
+    expect(betaAfterConflict?.obligations.some((id) => id.startsWith('resolve-conflict:'))).toBe(
+      true,
+    )
+    expect(
+      betaAfterConflict?.delivery.outstanding.some((id) => id.startsWith('resolve-conflict:')),
+    ).toBe(true)
     const integrated = await manager.integrateQueuedChange(workspace.repo, {
       change: 'gamma',
       base: targetBase,
@@ -1086,7 +1114,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       concurrentReviews: 2,
       verificationCount: 2,
       duplicateWrites: 0,
-      unresolvedObligations: ['resolve-conflict'],
+      unresolvedObligations: [expect.stringMatching(/^resolve-conflict:/u)],
       finalTargetRevision: finalHead,
     })
   }, 120_000)

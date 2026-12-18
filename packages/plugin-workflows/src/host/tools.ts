@@ -68,6 +68,8 @@ export interface WorkflowsToolRequest {
   readonly base?: string
   /** integration_status, integration_verify and integration_integrate: one recorded batch. */
   readonly batchId?: string
+  /** execution_status only: bounded portfolio pagination offset. */
+  readonly offset?: number
 }
 
 export interface WorkflowsOrchestrationHost {
@@ -202,6 +204,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     'changes',
     'base',
     'batchId',
+    'offset',
   ])
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) {
@@ -341,6 +344,16 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   if (args.parallel !== undefined && typeof args.parallel !== 'boolean') {
     fail('parallel must be a boolean')
   }
+  let offset: number | undefined
+  if (args.offset !== undefined) {
+    if (typeof args.offset !== 'number' || !Number.isSafeInteger(args.offset) || args.offset < 0) {
+      fail('offset must be a non-negative safe integer')
+    }
+    offset = args.offset
+  }
+  if (offset !== undefined && action !== 'execution_status') {
+    fail('offset is available only to execution_status')
+  }
   const parallel = args.parallel as boolean | undefined
   // The batch form owns the selection, so a named definition or selector is
   // refused instead of being silently ignored.
@@ -427,6 +440,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     ...(changes === undefined ? {} : { changes }),
     ...(base === undefined ? {} : { base }),
     ...(batchId === undefined ? {} : { batchId }),
+    ...(offset === undefined ? {} : { offset }),
   }
 }
 
@@ -931,7 +945,10 @@ export async function executeWorkflowsTool(
       if (request.executionId === undefined) fail(`${request.action} needs an executionId`)
       if (request.action === 'execution_status') {
         return serializeExecutionResponse(
-          await execution.status(caller, { executionId: request.executionId }),
+          await execution.status(caller, {
+            executionId: request.executionId,
+            ...(request.offset === undefined ? {} : { offset: request.offset }),
+          }),
         )
       }
       return serializeExecutionResponse(

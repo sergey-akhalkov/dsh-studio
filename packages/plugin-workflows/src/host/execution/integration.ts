@@ -16,7 +16,12 @@ import {
 } from '../integration-readiness.js'
 import { readLaneHandoff } from '../lane-handoff.js'
 import { laneRootStoreRoot } from '../lane-roots.js'
-import { authorizeMerge, resolveChangeDirectory } from '../merge-authorization.js'
+import {
+  authorizeMerge,
+  resolveChangeDirectory,
+  verifyArchiveTransition,
+  verifyMergeCommit,
+} from '../merge-authorization.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../review-status.js'
 import { numberedTasks } from '../tasks.js'
 import type {
@@ -926,6 +931,8 @@ export async function verifyIntegrationBatch(input: {
   readonly live?: readonly ReviewLiveEntry[]
   readonly runGate: (request: IntegrationBatchGateRequest) => Promise<IntegrationBatchGateResult>
   readonly now: number
+  /** The caller already atomically reserved this batch as verifying. */
+  readonly reserved?: boolean
 }): Promise<VerifyIntegrationBatchResult> {
   const { batch } = input
   if (batch.status === 'passed' && batch.verification !== undefined) {
@@ -943,7 +950,7 @@ export async function verifyIntegrationBatch(input: {
         : { failedChanges: batch.failure.failedChanges }),
     }
   }
-  if (batch.status === 'verifying') {
+  if (batch.status === 'verifying' && input.reserved !== true) {
     return {
       ok: false,
       code: 'VERIFICATION_IN_PROGRESS',
@@ -1040,9 +1047,118 @@ export function batchFailureRecipients(
 }
 
 export interface BatchAdministrativeTransition {
-  readonly kind: 'approval' | 'task_tick' | 'archive'
+  readonly kind: 'approval' | 'task_tick' | 'archive' | 'administrative'
   readonly verified: boolean
   readonly changedPaths: readonly string[]
+}
+
+/**
+ * Confirm that every commit between a verified candidate revision and the
+ * current branch head is a standard administrative transition: review/task
+ * updates on the active change or a verified standard archive moving the
+ * change with synchronized specs. Any other changed path returns undefined so
+ * coverage requires a replacement candidate.
+ */
+export async function verifyAdministrativeTransition(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly head: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<BatchAdministrativeTransition | undefined> {
+  const runGit = input.runGit ?? defaultGit
+  const reviewed = await resolveCommit(input.workspace, input.reviewedHead, runGit, input.signal)
+  const head = await resolveCommit(input.workspace, input.head, runGit, input.signal)
+  if (reviewed === undefined || head === undefined) return undefined
+  if (reviewed === head) return undefined
+  const ancestor = await isAncestor(input.workspace, reviewed, head, runGit, input.signal)
+  if (ancestor !== true) return undefined
+  const diffPaths = async (from: string, to: string): Promise<string[] | undefined> => {
+    try {
+      const raw = await runGit(['diff', '--name-only', from, to], input.workspace, input.signal)
+      return raw
+        .toString('utf8')
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((path) => path !== '')
+    } catch {
+      return undefined
+    }
+  }
+  const allPaths = await diffPaths(reviewed, head)
+  if (allPaths === undefined || allPaths.length === 0) return undefined
+  let commits: string[]
+  try {
+    const raw = await runGit(
+      ['rev-list', '--reverse', '--first-parent', `${reviewed}..${head}`],
+      input.workspace,
+      input.signal,
+    )
+    commits = raw
+      .toString('utf8')
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+  } catch {
+    return undefined
+  }
+  const activePrefix = `openspec/changes/${input.change}/`
+  const isAdminPath = (path: string): boolean =>
+    path === `${activePrefix}tasks.md` ||
+    (path.startsWith(`${activePrefix}reviews/`) && path.endsWith('.json'))
+  let sawArchive = false
+  let sawApproval = false
+  let sawTick = false
+  for (const commit of commits) {
+    let parents: string[]
+    try {
+      const raw = await runGit(
+        ['rev-list', '--parents', '-n', '1', commit],
+        input.workspace,
+        input.signal,
+      )
+      const parts = raw.toString('utf8').trim().split(/\s+/u)
+      parents = parts.slice(1)
+    } catch {
+      return undefined
+    }
+    const parent = parents[0]
+    if (parent === undefined) return undefined
+    const stepPaths = await diffPaths(parent, commit)
+    if (stepPaths === undefined || stepPaths.length === 0) continue
+    if (stepPaths.every(isAdminPath)) {
+      if (stepPaths.some((path) => path.startsWith(`${activePrefix}reviews/`))) sawApproval = true
+      if (stepPaths.some((path) => path === `${activePrefix}tasks.md`)) sawTick = true
+      continue
+    }
+    const looksArchive = stepPaths.some(
+      (path) => path.startsWith('openspec/changes/archive/') || path.startsWith('openspec/specs/'),
+    )
+    const transition = await verifyArchiveTransition({
+      workspace: input.workspace,
+      change: input.change,
+      reviewedHead: parent,
+      archivedHead: commit,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (transition.ok) {
+      sawArchive = true
+      continue
+    }
+    if (looksArchive) {
+      return { kind: 'archive', verified: false, changedPaths: allPaths }
+    }
+    return undefined
+  }
+  if (sawArchive) return { kind: 'archive', verified: true, changedPaths: allPaths }
+  if (sawApproval && sawTick) {
+    return { kind: 'administrative', verified: true, changedPaths: allPaths }
+  }
+  if (sawApproval) return { kind: 'approval', verified: true, changedPaths: allPaths }
+  if (sawTick) return { kind: 'task_tick', verified: true, changedPaths: allPaths }
+  return undefined
 }
 
 export type BatchCoverageResult =
@@ -1074,6 +1190,12 @@ function allowedAdministrativePath(
     return path.startsWith(`openspec/changes/${change}/reviews/`) && path.endsWith('.json')
   }
   if (kind === 'task_tick') return path === `openspec/changes/${change}/tasks.md`
+  if (kind === 'administrative') {
+    return (
+      path === `openspec/changes/${change}/tasks.md` ||
+      (path.startsWith(`openspec/changes/${change}/reviews/`) && path.endsWith('.json'))
+    )
+  }
   const archived = new RegExp(`^openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${change}/`, 'u')
   return (
     path.startsWith(`openspec/changes/${change}/`) ||
@@ -1438,11 +1560,23 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      const expectedTargetRef = `refs/heads/${input.base.replace(/^refs\/heads\//u, '')}`
+      const readTargetSymbolic = async (): Promise<string | undefined> => {
+        try {
+          return (await runGit(['symbolic-ref', '-q', 'HEAD'], input.targetWorkspace, input.signal))
+            .toString('utf8')
+            .trim()
+        } catch (error) {
+          if (input.signal?.aborted === true) throw error
+          return undefined
+        }
+      }
+      const targetSymbolic = await readTargetSymbolic()
       const targetHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal)
-      if (targetHead !== baseHead) {
+      if (targetHead !== baseHead || targetSymbolic !== expectedTargetRef) {
         return fail(
           'TARGET_CHECKOUT_MISMATCH',
-          'the target checkout is not at the authorized base head; no merge was executed',
+          `the target checkout is not on branch "${input.base}" at the authorized base head; no merge was executed`,
           false,
         )
       }
@@ -1472,6 +1606,55 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      const finalSymbolic = await readTargetSymbolic()
+      const finalTargetHead = await resolveCommit(
+        input.targetWorkspace,
+        'HEAD',
+        runGit,
+        input.signal,
+      )
+      if (finalSymbolic !== expectedTargetRef || finalTargetHead !== baseHead) {
+        return fail(
+          'TARGET_CHECKOUT_MISMATCH',
+          'the target checkout branch or head changed during authorization; no merge was executed',
+          false,
+        )
+      }
+      const readMergeHead = async (): Promise<
+        { readonly readable: true; readonly head?: string } | { readonly readable: false }
+      > => {
+        try {
+          const raw = (
+            await runGit(
+              ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+              input.targetWorkspace,
+              input.signal,
+            )
+          )
+            .toString('utf8')
+            .trim()
+          return raw === '' ? { readable: true } : { readable: true, head: raw }
+        } catch (error) {
+          if (input.signal?.aborted === true) throw error
+          const exitCode = (error as { readonly exitCode?: number }).exitCode
+          return exitCode === 1 ? { readable: true } : { readable: false }
+        }
+      }
+      const pendingBefore = await readMergeHead()
+      if (!pendingBefore.readable) {
+        return fail(
+          'UNVERIFIABLE',
+          'the target worktree merge state cannot be read; no merge was executed',
+          false,
+        )
+      }
+      if (pendingBefore.head !== undefined) {
+        return fail(
+          'MERGE_IN_PROGRESS',
+          'the target worktree already has an unfinished merge; the pre-existing merge was left untouched',
+          false,
+        )
+      }
       try {
         await runGit(
           ['merge', '--no-ff', '--no-edit', branchHead],
@@ -1479,7 +1662,14 @@ export async function integrateRootCandidate(input: {
           input.signal,
         )
       } catch {
-        await runGit(['merge', '--abort'], input.targetWorkspace).catch(() => undefined)
+        const pendingAfter = await readMergeHead()
+        // Abort only the merge this attempt started; a pre-existing merge state
+        // must never be destroyed by a failed integration.
+        if (pendingAfter.readable && pendingAfter.head === branchHead) {
+          await runGit(['merge', '--abort'], input.targetWorkspace, input.signal).catch(
+            () => undefined,
+          )
+        }
         return fail(
           'MERGE_CONFLICT',
           `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`,
@@ -1487,10 +1677,12 @@ export async function integrateRootCandidate(input: {
           { failedChange: input.change },
         )
       }
+      const mergedSymbolic = await readTargetSymbolic()
       const mergedHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal)
       if (
         mergedHead === undefined ||
         mergedHead === baseHead ||
+        mergedSymbolic !== expectedTargetRef ||
         (await isAncestor(input.targetWorkspace, branchHead, mergedHead, runGit, input.signal)) !==
           true ||
         (await isAncestor(input.targetWorkspace, baseHead, mergedHead, runGit, input.signal)) !==
@@ -1499,6 +1691,24 @@ export async function integrateRootCandidate(input: {
         return fail(
           'RESULT_UNVERIFIED',
           'the target update could not be verified as containing both the base and the candidate',
+          true,
+          { failedChange: input.change },
+        )
+      }
+      const mergeInvalid = await verifyMergeCommit(
+        {
+          workspace: input.targetWorkspace,
+          previousHead: baseHead,
+          baseHead: branchHead,
+          commit: mergedHead,
+        },
+        runGit,
+        input.signal,
+      )
+      if (mergeInvalid !== undefined) {
+        return fail(
+          'RESULT_UNVERIFIED',
+          `the target update could not be verified as the authorized merge commit: ${mergeInvalid}`,
           true,
           { failedChange: input.change },
         )

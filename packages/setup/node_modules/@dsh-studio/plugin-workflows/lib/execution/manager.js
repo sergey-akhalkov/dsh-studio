@@ -9,9 +9,9 @@ import { startTagsOf } from '../lanes.js';
 import { buildCheckpointCoverage, issueCapacityDeferral, resolveManagedStandaloneLane, } from '../parity.js';
 import { observeSubagentRuntime, SubagentAssignmentError, subagentRuntimeObservable, submitAssignment, } from '../subagent-adapter.js';
 import { assessBottlenecks } from './bottlenecks.js';
-import { EMPTY_EXECUTION_REGISTRY, } from './contracts.js';
-import { reconcileDependentInputs } from './dependencies.js';
-import { freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, } from './integration.js';
+import { EMPTY_EXECUTION_REGISTRY, evaluateChangeLeadCapability, } from './contracts.js';
+import { changeDependencyBlockers, evaluateChangeDependencies, pathsOverlap, reconcileDependentInputs, } from './dependencies.js';
+import { batchFailureRecipients, evaluateLiveReviewExclusion, freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, verifyAdministrativeTransition, } from './integration.js';
 import { captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, } from './planning.js';
 import { projectChangePortfolio, projectExecutionStatus, unavailableExecutionProjection, } from './projection.js';
 import { executionCoordinationPaths } from './registry.js';
@@ -275,9 +275,102 @@ function inputReconciliationObligationIds(predecessor, revision) {
 function isInputReconciliationObligation(id) {
     return id.startsWith('reconcile:') || id.startsWith('reverify:');
 }
+function withLeadObligation(assignment, obligation, now) {
+    return {
+        ...assignment,
+        obligations: [...new Set([...assignment.obligations, obligation])],
+        delivery: {
+            ...assignment.delivery,
+            outstanding: [...new Set([...assignment.delivery.outstanding, obligation])],
+        },
+        updatedAt: now,
+    };
+}
+function isVerificationSensitivePath(path) {
+    const normalized = path.replaceAll('\\', '/');
+    return (normalized === 'pnpm-lock.yaml' ||
+        normalized === 'pnpm-workspace.yaml' ||
+        normalized === 'package.json' ||
+        normalized === 'dsh.json' ||
+        normalized === 'biome.json' ||
+        /(?:^|\/)tsconfig[^/]*\.json$/u.test(normalized) ||
+        normalized.endsWith('.lock.json') ||
+        normalized.startsWith('packages/setup/') ||
+        normalized.startsWith('.github/workflows/') ||
+        normalized.startsWith('scripts/'));
+}
+async function changedPathsBetween(workspace, from, to) {
+    try {
+        const raw = await defaultGit(['diff', '--name-only', from, to], workspace);
+        return raw
+            .toString('utf8')
+            .split(/\r?\n/u)
+            .map((line) => line.trim())
+            .filter((line) => line !== '');
+    }
+    catch {
+        return undefined;
+    }
+}
+function dependencyFactsForLeads(state) {
+    const facts = [];
+    for (const lead of Object.values(state.changeLeads ?? {})) {
+        const delivery = lead.delivery;
+        const contractRevision = parentInputRevisionFor('contract', delivery);
+        if (contractRevision !== undefined) {
+            facts.push({
+                kind: 'contract_committed',
+                targetId: lead.change,
+                revision: contractRevision,
+            });
+        }
+        const implementationRevision = delivery.implementationRevision ?? delivery.mergedRevision;
+        if (implementationRevision !== undefined) {
+            facts.push({
+                kind: 'implementation_ready',
+                targetId: lead.change,
+                revision: implementationRevision,
+            });
+        }
+        if (delivery.archivedRevision !== undefined) {
+            facts.push({
+                kind: 'change_archived',
+                targetId: lead.change,
+                revision: delivery.archivedRevision,
+            });
+            if (delivery.milestone === 'ready_for_merge' ||
+                delivery.milestone === 'merged' ||
+                lead.state === 'delivered') {
+                facts.push({
+                    kind: 'main_spec_accepted',
+                    targetId: lead.change,
+                    revision: delivery.archivedRevision,
+                });
+            }
+        }
+        if (delivery.mergedRevision !== undefined) {
+            facts.push({
+                kind: 'integrated',
+                targetId: lead.change,
+                revision: delivery.mergedRevision,
+            });
+        }
+        if (delivery.verificationRevision !== undefined) {
+            facts.push({
+                kind: 'review_passed',
+                targetId: lead.change,
+                revision: delivery.verificationRevision,
+            });
+        }
+    }
+    return facts;
+}
 function parentInputRevisionFor(kind, delivery) {
     if (kind === 'completion')
         return delivery.archivedRevision ?? delivery.mergedRevision;
+    if (kind === 'contract') {
+        return delivery.contractRevision ?? delivery.implementationRevision ?? delivery.mergedRevision;
+    }
     return delivery.implementationRevision ?? delivery.archivedRevision ?? delivery.mergedRevision;
 }
 function withInputReconciliationObligations(assignment, predecessor, revision, now) {
@@ -316,10 +409,26 @@ function applyParentInputReconciliation(input) {
         affectedConsumers.set(consumer, entries);
     };
     const observations = [];
+    const previousContract = input.previous.contractRevision ??
+        input.previous.implementationRevision ??
+        input.previous.mergedRevision;
+    const updatedContract = input.updated.contractRevision ??
+        input.updated.implementationRevision ??
+        input.updated.mergedRevision;
+    if (updatedContract !== undefined && previousContract !== updatedContract) {
+        observations.push({
+            kinds: ['contract'],
+            update: {
+                change: input.parentChange,
+                previousRevision: previousContract ?? '',
+                newRevision: updatedContract,
+            },
+        });
+    }
     if (input.updated.implementationRevision !== undefined &&
         input.previous.implementationRevision !== input.updated.implementationRevision) {
         observations.push({
-            kinds: ['contract', 'implementation'],
+            kinds: ['implementation'],
             update: {
                 change: input.parentChange,
                 previousRevision: input.previous.implementationRevision ?? '',
@@ -364,10 +473,6 @@ function applyParentInputReconciliation(input) {
             continue;
         const consumer = leads[dependency.change];
         if (consumer === undefined)
-            continue;
-        const obligations = inputReconciliationObligationIds(dependency.predecessor, parentRevision);
-        const completed = new Set(consumer.completedOperations);
-        if (obligations.every((id) => completed.has(id)))
             continue;
         addAffected(dependency.change, dependency.predecessor, parentRevision);
     }
@@ -714,6 +819,56 @@ export class ContinuousExecutionManager {
         }
         return { ok: true, runtime };
     }
+    changeLeadCapability() {
+        if (this.options.runtime === undefined)
+            return undefined;
+        const availability = this.runtimeAvailability();
+        if (!availability.ok) {
+            return evaluateChangeLeadCapability({ runtimeAvailable: false });
+        }
+        const runtime = availability.runtime;
+        const readNumber = (value) => {
+            if (typeof value === 'number' && Number.isSafeInteger(value))
+                return value;
+            if (typeof value === 'object' && value !== null) {
+                const getter = value.get;
+                if (typeof getter === 'function') {
+                    try {
+                        const resolved = getter.call(value);
+                        return typeof resolved === 'number' && Number.isSafeInteger(resolved) ? resolved : null;
+                    }
+                    catch {
+                        return null;
+                    }
+                }
+            }
+            return null;
+        };
+        const config = runtime.config;
+        const manager = runtime.manager;
+        const maxDepth = readNumber(runtime.maxDepth) ?? readNumber(config?.maxDepth) ?? readNumber(manager?.maxDepth);
+        const maxActiveSubagents = readNumber(config?.maxActiveSubagents) ??
+            readNumber(runtime.maxActiveSubagents) ??
+            readNumber(manager?.maxActiveSubagents);
+        const supportsNestedDelegation = maxDepth !== null && maxDepth >= 2;
+        const supportsCancellation = typeof runtime.disposeActivation === 'function' ||
+            typeof runtime.cancel === 'function' ||
+            typeof runtime.abort === 'function' ||
+            (manager !== undefined && typeof manager === 'object');
+        const getProvider = runtime.getProvider;
+        const provider = typeof getProvider === 'function'
+            ? getProvider.call(runtime, 'spawn')
+            : undefined;
+        const supportsSafeContinuation = provider === undefined ? true : provider.continuable !== false;
+        return evaluateChangeLeadCapability({
+            runtimeAvailable: true,
+            ...(maxDepth === null ? {} : { maxDepth }),
+            ...(maxActiveSubagents === null ? {} : { maxActiveSubagents }),
+            supportsNestedDelegation,
+            supportsCancellation,
+            supportsSafeContinuation,
+        });
+    }
     /**
      * Advance the durable assessment schedule from the persisted planning
      * primitives. Coverage is never cleared without a validated semantic result.
@@ -1007,7 +1162,25 @@ export class ContinuousExecutionManager {
                 return result;
             }
             if (result.ok) {
+                const changeLeadCapability = this.changeLeadCapability();
+                const changeNames = [
+                    ...new Set(result.units
+                        .map((unit) => unit.change)
+                        .filter((change) => change !== undefined)),
+                ];
+                if (changeLeadCapability !== undefined && changeLeadCapability.managed) {
+                    for (const change of changeNames) {
+                        await this.assignChangeLead(caller.workspace, {
+                            rootSessionId: caller.sessionId,
+                            rootExecutionId: result.executionId,
+                            change,
+                        });
+                    }
+                }
                 await this.requestReconcile(caller.workspace);
+                if (changeLeadCapability !== undefined) {
+                    return { ...result, changeLeadCapability };
+                }
             }
             return result;
         }
@@ -1029,16 +1202,35 @@ export class ContinuousExecutionManager {
         const result = await inner.status(caller, input);
         if (!result.ok)
             return result;
+        const at = this.now();
+        const stateForPortfolio = loaded.status === 'ok' ? loaded.state : EMPTY_EXECUTION_REGISTRY;
+        const changeLeadCapability = this.changeLeadCapability();
+        const changePortfolio = projectChangePortfolio(stateForPortfolio, {
+            now: at,
+            workspaceId: caller.workspace,
+            authorizedExecutionIds: new Set([result.executionId]),
+            authorizedChanges: [
+                ...new Set(result.units
+                    .map((unit) => unit.change)
+                    .filter((change) => change !== undefined)),
+            ],
+            dependencyBlockers: changeDependencyBlockers(stateForPortfolio),
+            ...(input.offset === undefined ? {} : { offset: input.offset }),
+        });
+        const withPortfolio = {
+            ...result,
+            changePortfolio,
+            ...(changeLeadCapability === undefined ? {} : { changeLeadCapability }),
+        };
         const capability = this.runtimeAvailability();
         if (capability.ok)
-            return result;
+            return withPortfolio;
         if (result.state === 'stopped' ||
             result.state === 'completed' ||
             result.state === 'failed' ||
             result.state === 'stopping') {
-            return result;
+            return withPortfolio;
         }
-        const at = this.now();
         const blocker = {
             id: `capability:runtime:${result.executionId}`,
             cause: capability.reason,
@@ -1054,7 +1246,7 @@ export class ContinuousExecutionManager {
             nextReviewAt: at + result.assessmentIntervalSeconds * 1000,
         };
         return {
-            ...result,
+            ...withPortfolio,
             blockers: [...result.blockers, blocker].slice(-16),
             idleReasons: [...new Set([...result.idleReasons, capability.reason])],
         };
@@ -1248,10 +1440,18 @@ export class ContinuousExecutionManager {
                             continue;
                         if (existing !== undefined)
                             continue;
+                        const lane = summary.lanes.find((entry) => entry.id === attempt.laneId);
+                        const unit = summary.units.find((entry) => entry.id === lane?.unitId);
+                        const change = unit?.change;
+                        const assignment = change === undefined ? undefined : base.changeLeads?.[change];
+                        const responsibleLead = assignment !== undefined &&
+                            (assignment.state === 'active' || assignment.state === 'parked')
+                            ? assignment.leadSessionId
+                            : undefined;
                         obligations[obligationId] = {
                             obligationId,
                             executionId: summary.executionId,
-                            rootSessionId: summary.rootSessionId,
+                            rootSessionId: responsibleLead ?? summary.rootSessionId,
                             workspace,
                             laneId: attempt.laneId,
                             assignmentId: attempt.assignmentId,
@@ -1608,7 +1808,6 @@ export class ContinuousExecutionManager {
     }
     /** Drive one reconciliation pass for a workspace (event or timer path). */
     async reconcileNow(workspace) {
-        await this.reconcileChangeLeadInputs(workspace);
         await this.requestReconcile(workspace);
     }
     /** Persist reconciliation obligations for consumers pinned to a moved parent input. */
@@ -1634,10 +1833,6 @@ export class ContinuousExecutionManager {
                     if (parentRevision === undefined || dependency.requiredRevision === undefined)
                         continue;
                     if (dependency.requiredRevision === parentRevision)
-                        continue;
-                    const obligations = inputReconciliationObligationIds(dependency.predecessor, parentRevision);
-                    const completed = new Set(consumer.completedOperations);
-                    if (obligations.every((id) => completed.has(id)))
                         continue;
                     const next = withInputReconciliationObligations(consumer, dependency.predecessor, parentRevision, now);
                     if (JSON.stringify(next) !== JSON.stringify(consumer)) {
@@ -1949,6 +2144,7 @@ export class ContinuousExecutionManager {
             return;
         for (const workspace of this.knownWorkspaces) {
             try {
+                await this.reconcileChangeLeadInputs(workspace);
                 await this.requestReconcile(workspace);
             }
             catch {
@@ -1959,6 +2155,7 @@ export class ContinuousExecutionManager {
     async requestReconcile(workspace, _event) {
         if (!this.enabled || this.disposed)
             return;
+        await this.reconcileChangeLeadInputs(workspace);
         if (this.options.runtime === undefined)
             return;
         const key = await this.stateFile(workspace);
@@ -1970,6 +2167,7 @@ export class ContinuousExecutionManager {
     async reconcileOnce(workspace) {
         if (this.disposed || !this.enabled)
             return;
+        await this.reconcileChangeLeadInputs(workspace);
         let loaded = await this.readVerified(workspace);
         if (loaded.status !== 'ok')
             return;
@@ -2697,6 +2895,53 @@ export class ContinuousExecutionManager {
         }
         return obligations;
     }
+    changeCompletionBlocker(state, changes) {
+        if (changes.length === 0)
+            return undefined;
+        const dependencies = Object.values(state.changeDependencies ?? {});
+        if (dependencies.length === 0)
+            return undefined;
+        const names = [
+            ...new Set([
+                ...changes,
+                ...dependencies.flatMap((dependency) => [dependency.change, dependency.predecessor]),
+            ]),
+        ];
+        const checkouts = {};
+        for (const execution of Object.values(state.executions)) {
+            for (const lane of execution.lanes) {
+                const unit = execution.units.find((entry) => entry.id === lane.unitId);
+                const change = unit?.change;
+                if (change !== undefined &&
+                    lane.baseRevision !== undefined &&
+                    lane.baseRevision !== '' &&
+                    checkouts[change] === undefined) {
+                    checkouts[change] = lane.baseRevision;
+                }
+            }
+        }
+        for (const lead of Object.values(state.changeLeads ?? {})) {
+            if (checkouts[lead.change] === undefined &&
+                lead.delivery.baseRevision !== undefined &&
+                lead.delivery.baseRevision !== '') {
+                checkouts[lead.change] = lead.delivery.baseRevision;
+            }
+        }
+        const report = evaluateChangeDependencies({
+            changes: names.map((change) => ({
+                change,
+                dependencies: dependencies.filter((dependency) => dependency.change === change),
+            })),
+            world: { facts: dependencyFactsForLeads(state), checkouts },
+        });
+        for (const change of changes) {
+            const readiness = report.changes.find((entry) => entry.change === change);
+            if (readiness !== undefined && !readiness.completionReady) {
+                return `change "${change}" has unmet completion dependency: ${readiness.blockers[0]?.message ?? 'completion prerequisite unsatisfied'}`;
+            }
+        }
+        return undefined;
+    }
     snapshotFor(state, summary, now, request) {
         const live = this.liveLanes(state, summary);
         const schedulerEnvironment = this.runtimeEnvironment(summary.workspaceId, state) ?? {};
@@ -3030,6 +3275,19 @@ export class ContinuousExecutionManager {
                 current: true,
             });
         }
+        const changedUnits = (summary?.units ?? [])
+            .map((unit) => unit.change)
+            .filter((change) => change !== undefined);
+        const missingAssignments = Object.keys(state.changeLeads ?? {}).length === 0
+            ? []
+            : [...new Set(changedUnits)].filter((change) => state.changeLeads?.[change] === undefined);
+        if (missingAssignments.length > 0) {
+            return `managed completion refused: authorized change(s) have no Change Lead assignment: ${missingAssignments.slice(0, 5).join(', ')}${missingAssignments.length > 5 ? ' …' : ''}`;
+        }
+        const completionBlocker = this.changeCompletionBlocker(state, changedUnits);
+        if (completionBlocker !== undefined) {
+            return `managed completion refused: ${completionBlocker}`;
+        }
         const obligated = obligations;
         const authorizationCurrent = authorization !== undefined &&
             (summary === undefined || authorization.generation === summary.generation) &&
@@ -3223,7 +3481,19 @@ export class ContinuousExecutionManager {
                 .map((lane) => lane.id),
             ...(state.changeLeads === undefined
                 ? {}
-                : { changePortfolio: projectChangePortfolio(state, { now: at }) }),
+                : {
+                    changePortfolio: projectChangePortfolio(state, {
+                        now: at,
+                        workspaceId: workspace,
+                        authorizedExecutionIds: new Set([summary.executionId]),
+                        authorizedChanges: [
+                            ...new Set(summary.units
+                                .map((unit) => unit.change)
+                                .filter((change) => change !== undefined)),
+                        ],
+                        dependencyBlockers: changeDependencyBlockers(state),
+                    }),
+                }),
         };
     }
     /** Read one logical Change Lead assignment without mutating registry state. */
@@ -3517,6 +3787,21 @@ export class ContinuousExecutionManager {
                     };
                 }
                 const now = input.now ?? this.now();
+                if (this.options.runtime !== undefined) {
+                    const capability = this.runtimeAvailability();
+                    if (!capability.ok || this.runtimeEnvironment(workspace, state) === undefined) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'CAPABILITY_UNAVAILABLE',
+                                reason: `${capability.ok ? 'the subagent runtime capacity cannot be observed' : capability.reason}; managed lead replacement was not admitted`,
+                                existingAssignment: existing,
+                            },
+                        };
+                    }
+                }
                 const environment = {
                     ...(this.runtimeEnvironment(workspace, state) ?? {}),
                     repositoryWritingLimit: this.options.config.maxWriteLanes,
@@ -3531,6 +3816,7 @@ export class ContinuousExecutionManager {
                         : { confirmedInactiveAssignmentIds: input.confirmedInactiveAssignmentIds }),
                     writing: input.writing ?? false,
                     environment,
+                    requireRuntimeObservation: this.options.runtime !== undefined,
                     now,
                 });
                 if (!replaced.ok) {
@@ -3718,6 +4004,7 @@ export class ContinuousExecutionManager {
                     };
                 }
                 const now = input.now ?? this.now();
+                const appliedDependencies = Object.values(state.changeDependencies ?? {}).filter((dependency) => dependency.change === input.change);
                 const existingPending = [
                     ...new Set([...existing.obligations, ...existing.delivery.outstanding]),
                 ].filter(isInputReconciliationObligation);
@@ -3744,6 +4031,9 @@ export class ContinuousExecutionManager {
                     ...existing.delivery,
                     ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
                     ...(input.baseRevision === undefined ? {} : { baseRevision: input.baseRevision }),
+                    ...(input.contractRevision === undefined
+                        ? {}
+                        : { contractRevision: input.contractRevision }),
                     ...(input.implementationRevision === undefined
                         ? {}
                         : { implementationRevision: input.implementationRevision }),
@@ -3771,6 +4061,58 @@ export class ContinuousExecutionManager {
                             : {}
                         : { outstanding: [...new Set([...input.outstanding, ...remainingPending])] }),
                 };
+                // Closing a re-verification obligation requires covering evidence for
+                // the changed parent input; completed operation ids alone never revive
+                // a stale batch, revision or milestone.
+                for (const dependency of appliedDependencies) {
+                    const parent = state.changeLeads?.[dependency.predecessor];
+                    if (parent === undefined)
+                        continue;
+                    const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery);
+                    if (currentParent === undefined)
+                        continue;
+                    const [, reverifyId] = inputReconciliationObligationIds(dependency.predecessor, currentParent);
+                    if (reverifyId === undefined || !nextCompleted.has(reverifyId))
+                        continue;
+                    const covered = delivery.verificationBatchId !== undefined &&
+                        (dependency.kind === 'completion' || delivery.verificationRevision === currentParent);
+                    if (!covered) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'RECONCILIATION_REQUIRED',
+                                reason: `closing re-verification for ${dependency.predecessor}@${currentParent} requires covering verification evidence for the changed input`,
+                            },
+                        };
+                    }
+                }
+                const nextDependencies = {
+                    ...(state.changeDependencies ?? {}),
+                };
+                let dependenciesChanged = false;
+                for (const dependency of appliedDependencies) {
+                    const parent = state.changeLeads?.[dependency.predecessor];
+                    if (parent === undefined)
+                        continue;
+                    const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery);
+                    if (currentParent === undefined || dependency.requiredRevision === currentParent)
+                        continue;
+                    const [reconcileId, reverifyId] = inputReconciliationObligationIds(dependency.predecessor, currentParent);
+                    if (reconcileId === undefined ||
+                        reverifyId === undefined ||
+                        !nextCompleted.has(reconcileId) ||
+                        !nextCompleted.has(reverifyId)) {
+                        continue;
+                    }
+                    const covered = delivery.verificationBatchId !== undefined &&
+                        (dependency.kind === 'completion' || delivery.verificationRevision === currentParent);
+                    if (!covered)
+                        continue;
+                    nextDependencies[dependency.id] = { ...dependency, requiredRevision: currentParent };
+                    dependenciesChanged = true;
+                }
                 const nextObligations = input.obligations === undefined
                     ? remainingPending.length > 0
                         ? [...new Set([...existing.obligations, ...remainingPending])]
@@ -3800,6 +4142,7 @@ export class ContinuousExecutionManager {
                 return {
                     state: {
                         ...parentState,
+                        ...(dependenciesChanged ? { changeDependencies: nextDependencies } : {}),
                         ...(reconciled.changed ? { changeLeads: reconciled.changeLeads } : {}),
                     },
                     changed: true,
@@ -4021,7 +4364,21 @@ export class ContinuousExecutionManager {
             };
         }
         const requested = input.changes === undefined ? undefined : new Set(input.changes);
+        if (requested !== undefined && input.ownerSessionId !== undefined) {
+            for (const change of requested) {
+                const owned = state.changeLeads?.[change];
+                if (owned !== undefined && owned.rootSessionId !== input.ownerSessionId) {
+                    return {
+                        ok: false,
+                        code: 'OWNERSHIP_DENIED',
+                        reason: `change "${change}" is owned by another root session`,
+                        failedChange: change,
+                    };
+                }
+            }
+        }
         const assignments = Object.values(state.changeLeads ?? {}).filter((assignment) => (requested === undefined || requested.has(assignment.change)) &&
+            (input.ownerSessionId === undefined || assignment.rootSessionId === input.ownerSessionId) &&
             assignment.delivery.milestone === 'prepared_for_verification');
         if (requested !== undefined) {
             for (const change of requested) {
@@ -4156,7 +4513,10 @@ export class ContinuousExecutionManager {
         if (loaded.status === 'unavailable') {
             return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason };
         }
-        const batches = Object.values(loaded.state.integrationBatches ?? {}).sort((left, right) => left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId));
+        const batches = Object.values(loaded.state.integrationBatches ?? {})
+            .filter((batch) => input.ownerSessionId === undefined ||
+            batch.candidates.every((candidate) => loaded.state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId))
+            .sort((left, right) => left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId));
         if (input.batchId === undefined)
             return { ok: true, batches };
         const batch = batches.find((entry) => entry.batchId === input.batchId);
@@ -4171,54 +4531,191 @@ export class ContinuousExecutionManager {
     }
     /** Run one gate request for a persisted frozen batch and persist its outcome. */
     async verifyQueuedIntegrationBatch(workspace, input) {
-        const loaded = await this.readVerified(workspace);
-        if (loaded.status === 'unavailable') {
-            return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason };
-        }
-        const batch = loaded.state.integrationBatches?.[input.batchId];
-        if (batch === undefined) {
-            return {
-                ok: false,
-                code: 'BATCH_NOT_FOUND',
-                reason: `integration batch "${input.batchId}" is not recorded`,
-            };
+        if (this.disposed) {
+            return { ok: false, code: 'STATE_UNAVAILABLE', reason: 'the execution service is disposed' };
         }
         const now = input.now ?? this.now();
+        let step;
+        try {
+            step = await this.mutateLocked(workspace, async (base) => {
+                const state = base;
+                const batch = state.integrationBatches?.[input.batchId];
+                if (batch === undefined) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            final: {
+                                ok: false,
+                                code: 'BATCH_NOT_FOUND',
+                                reason: `integration batch "${input.batchId}" is not recorded`,
+                            },
+                        },
+                    };
+                }
+                if (input.ownerSessionId !== undefined &&
+                    !batch.candidates.every((candidate) => state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId)) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            final: {
+                                ok: false,
+                                code: 'OWNERSHIP_DENIED',
+                                reason: 'the batch belongs to another root session or an unowned assignment',
+                            },
+                        },
+                    };
+                }
+                if (batch.status === 'passed' && batch.verification !== undefined) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: { final: { ok: true, batch, ranGate: false } },
+                    };
+                }
+                if (batch.status === 'failed') {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            final: {
+                                ok: false,
+                                code: 'VERIFICATION_FAILED',
+                                reason: batch.failure?.reason ?? 'the frozen batch verification failed',
+                                batch,
+                                ranGate: false,
+                                ...(batch.failure?.failedChanges === undefined
+                                    ? {}
+                                    : { failedChanges: batch.failure.failedChanges }),
+                            },
+                        },
+                    };
+                }
+                if (batch.status === 'verifying') {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            final: {
+                                ok: false,
+                                code: 'VERIFICATION_IN_PROGRESS',
+                                reason: 'the frozen batch already has a verification request in flight',
+                                batch,
+                                ranGate: false,
+                            },
+                        },
+                    };
+                }
+                const exclusion = evaluateLiveReviewExclusion({
+                    live: input.live ?? [],
+                    operation: 'build',
+                });
+                if (!exclusion.ok) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            final: {
+                                ok: false,
+                                code: exclusion.code,
+                                reason: exclusion.reason,
+                                batch,
+                                ranGate: false,
+                            },
+                        },
+                    };
+                }
+                // Atomic reservation under the registry lock: only one request can
+                // transition frozen to verifying and start the gate.
+                const reserved = {
+                    ...batch,
+                    status: 'verifying',
+                    updatedAt: now,
+                };
+                return {
+                    state: {
+                        ...base,
+                        integrationBatches: {
+                            ...(base.integrationBatches ?? {}),
+                            [reserved.batchId]: reserved,
+                        },
+                    },
+                    changed: true,
+                    result: { reserved },
+                };
+            });
+        }
+        catch (error) {
+            if (error instanceof ManagerStateError) {
+                return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message };
+            }
+            throw error;
+        }
+        if ('final' in step)
+            return step.final;
+        const batch = step.reserved;
         const result = await runIntegrationBatchGate({
             batch,
             ...(input.live === undefined ? {} : { live: input.live }),
             runGate: input.runGate ?? ((request) => runFrozenIntegrationGate(workspace, request)),
             now,
+            reserved: true,
         });
-        if (result.batch !== batch) {
-            try {
-                await this.mutateLocked(workspace, async (base) => {
-                    const existing = base.integrationBatches?.[result.batch.batchId];
-                    if (existing !== undefined &&
-                        existing.status === result.batch.status &&
-                        existing.gateRequests === result.batch.gateRequests &&
-                        existing.updatedAt === result.batch.updatedAt) {
-                        return { state: base, changed: false, result: undefined };
-                    }
+        try {
+            await this.mutateLocked(workspace, async (base) => {
+                const state = base;
+                const existing = state.integrationBatches?.[batch.batchId];
+                if (existing === undefined || existing.status !== 'verifying') {
+                    return { state: base, changed: false, result: undefined };
+                }
+                if (!result.ranGate && result.batch === batch) {
                     return {
                         state: {
                             ...base,
                             integrationBatches: {
-                                ...(base.integrationBatches ?? {}),
-                                [result.batch.batchId]: result.batch,
+                                ...(state.integrationBatches ?? {}),
+                                [batch.batchId]: { ...batch, status: 'frozen', updatedAt: batch.updatedAt },
                             },
                         },
                         changed: true,
                         result: undefined,
                     };
-                });
-            }
-            catch (error) {
-                if (error instanceof ManagerStateError) {
-                    return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message };
                 }
-                throw error;
+                const leads = { ...(state.changeLeads ?? {}) };
+                let leadsChanged = false;
+                if (!result.ok && result.ranGate) {
+                    const obligation = `verify-failed:${result.batch.batchId}:${result.reason.slice(0, 120)}`;
+                    for (const recipient of batchFailureRecipients(result.batch)) {
+                        const current = leads[recipient.change];
+                        if (current === undefined ||
+                            current.state === 'delivered' ||
+                            current.state === 'replaced') {
+                            continue;
+                        }
+                        leads[recipient.change] = withLeadObligation(current, obligation, now);
+                        leadsChanged = true;
+                    }
+                }
+                return {
+                    state: {
+                        ...base,
+                        integrationBatches: {
+                            ...(state.integrationBatches ?? {}),
+                            [result.batch.batchId]: result.batch,
+                        },
+                        ...(leadsChanged ? { changeLeads: leads } : {}),
+                    },
+                    changed: true,
+                    result: undefined,
+                };
+            });
+        }
+        catch (error) {
+            if (error instanceof ManagerStateError) {
+                return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message };
             }
+            throw error;
         }
         return result;
     }
@@ -4250,6 +4747,21 @@ export class ContinuousExecutionManager {
                 failedChange: input.change,
             });
         }
+        if (input.ownerSessionId !== undefined) {
+            if (assignment.rootSessionId !== input.ownerSessionId) {
+                return fail('OWNERSHIP_DENIED', 'the change belongs to another root session', {
+                    failedChange: input.change,
+                });
+            }
+            const ownerExecution = state.executions[assignment.rootExecutionId];
+            const ownerAuthorization = ownerExecution === undefined
+                ? undefined
+                : state.authorizations[ownerExecution.authorizationId];
+            if (ownerAuthorization === undefined ||
+                ownerAuthorization.rootSessionId !== input.ownerSessionId) {
+                return fail('OWNERSHIP_DENIED', 'the owning root execution or authorization is not active for this session', { failedChange: input.change });
+            }
+        }
         if (assignment.state === 'suspended' || assignment.state === 'stopped') {
             return fail('INACTIVE_ASSIGNMENT', `Change Lead assignment is ${assignment.state}`, {
                 failedChange: input.change,
@@ -4269,24 +4781,63 @@ export class ContinuousExecutionManager {
                 ? `no passed verification batch covers change "${input.change}"`
                 : `integration batch "${input.batchId}" is not recorded`, { failedChange: input.change });
         }
-        const dependencies = Object.values(state.changeDependencies ?? {}).filter((dependency) => dependency.change === input.change);
-        const dependenciesSatisfied = dependencies.every((dependency) => {
-            const predecessor = state.changeLeads?.[dependency.predecessor];
-            if (predecessor === undefined)
-                return false;
-            if (dependency.kind === 'completion') {
-                return (predecessor.state === 'delivered' &&
-                    predecessor.delivery.milestone === 'merged' &&
-                    predecessor.delivery.archivedRevision !== undefined &&
-                    (dependency.requiredRevision === undefined ||
-                        predecessor.delivery.archivedRevision === dependency.requiredRevision));
+        const allDependencies = Object.values(state.changeDependencies ?? {});
+        const dependencyChanges = [
+            ...new Set(allDependencies.flatMap((dependency) => [dependency.change, dependency.predecessor])),
+        ].map((change) => ({
+            change,
+            dependencies: allDependencies.filter((dependency) => dependency.change === change),
+        }));
+        const candidate = batch.candidates.find((entry) => entry.change === input.change);
+        const candidateBranchHead = await resolveCommit(assignment.canonicalWorkspace, assignment.branch, defaultGit);
+        let dependenciesSatisfied = true;
+        let dependencyReason;
+        if (allDependencies.length > 0) {
+            const facts = dependencyFactsForLeads(state);
+            const commitParents = {};
+            const addParent = (child, parent) => {
+                commitParents[child] = [...new Set([...(commitParents[child] ?? []), parent])];
+            };
+            for (const dependency of allDependencies) {
+                if (dependency.requiredRevision === undefined)
+                    continue;
+                const parent = state.changeLeads?.[dependency.predecessor];
+                if (parent === undefined)
+                    continue;
+                const actual = parentInputRevisionFor(dependency.kind, parent.delivery);
+                if (actual !== undefined && actual !== dependency.requiredRevision) {
+                    if ((await isAncestor(workspace, dependency.requiredRevision, actual, defaultGit)) === true) {
+                        addParent(actual, dependency.requiredRevision);
+                    }
+                }
+                if (dependency.change === input.change && candidateBranchHead !== undefined) {
+                    if ((await isAncestor(workspace, dependency.requiredRevision, candidateBranchHead, defaultGit)) === true) {
+                        addParent(candidateBranchHead, dependency.requiredRevision);
+                    }
+                }
             }
-            return (predecessor.delivery.implementationRevision !== undefined &&
-                (dependency.requiredRevision === undefined ||
-                    predecessor.delivery.implementationRevision === dependency.requiredRevision));
-        });
+            const checkouts = {};
+            if (candidateBranchHead !== undefined)
+                checkouts[input.change] = candidateBranchHead;
+            const report = evaluateChangeDependencies({
+                changes: dependencyChanges,
+                world: {
+                    facts,
+                    ...(Object.keys(commitParents).length === 0 ? {} : { commitParents }),
+                    checkouts,
+                },
+            });
+            const readiness = report.changes.find((entry) => entry.change === input.change);
+            dependenciesSatisfied = readiness?.completionReady ?? false;
+            dependencyReason = readiness?.blockers[0]?.message;
+        }
         const targetWorkspace = input.targetWorkspace ?? workspace;
         let verifiedBaseTransition = input.verifiedBaseTransition;
+        const verificationInputs = candidate?.verificationInputs;
+        if (!dependenciesSatisfied) {
+            return fail('DEPENDENCY_UNSATISFIED', dependencyReason ??
+                `change "${input.change}" has an unmet change dependency under current facts; the candidate is held without updating the target`, { failedChange: input.change, batchId: batch.batchId });
+        }
         if (verifiedBaseTransition === undefined && batch.status === 'passed') {
             const currentBase = await resolveCommit(targetWorkspace, input.base, defaultGit);
             if (currentBase === undefined) {
@@ -4300,8 +4851,31 @@ export class ContinuousExecutionManager {
                 if (cleanBase !== true) {
                     return fail('BASE_MOVED', 'the target base moved without a clean descendant transition from the tested base; renewed coverage is required', { failedChange: input.change, batchId: batch.batchId });
                 }
+                const changedPaths = await changedPathsBetween(targetWorkspace, batch.targetBaseHead, currentBase);
+                if (changedPaths === undefined) {
+                    return fail('UNVERIFIABLE', 'the target base transition cannot be inspected; renewed coverage is required', { failedChange: input.change, batchId: batch.batchId });
+                }
+                const declaredInputs = Object.keys(candidate?.verificationInputs ?? {});
+                const touchedInputs = changedPaths.filter((path) => declaredInputs.some((declared) => pathsOverlap(path, declared)) ||
+                    isVerificationSensitivePath(path));
+                if (touchedInputs.length > 0) {
+                    return fail('INPUTS_CHANGED', `the target base moved and changed covered verification input(s) ${touchedInputs.slice(0, 5).join(', ')}; renewed coverage is required`, { failedChange: input.change, batchId: batch.batchId });
+                }
                 verifiedBaseTransition = true;
             }
+        }
+        let administrativeTransition;
+        if (batch.status === 'passed' &&
+            candidate !== undefined &&
+            candidateBranchHead !== undefined &&
+            candidateBranchHead !== candidate.head) {
+            administrativeTransition = await verifyAdministrativeTransition({
+                workspace: assignment.canonicalWorkspace,
+                change: input.change,
+                reviewedHead: candidate.head,
+                head: candidateBranchHead,
+                runGit: defaultGit,
+            });
         }
         const result = await integrateRootCandidate({
             workspace: assignment.canonicalWorkspace,
@@ -4311,12 +4885,48 @@ export class ContinuousExecutionManager {
             base: input.base,
             batch,
             ...(verifiedBaseTransition === undefined ? {} : { verifiedBaseTransition }),
+            ...(verificationInputs === undefined ? {} : { verificationInputs }),
+            ...(administrativeTransition === undefined ? {} : { administrativeTransition }),
             dependenciesSatisfied,
             authorize: input.authorize,
             runGit: defaultGit,
         });
-        if (!result.ok)
+        if (!result.ok) {
+            if (result.returnedToLead) {
+                const now = input.now ?? this.now();
+                const currentBaseHead = await resolveCommit(targetWorkspace, input.base, defaultGit);
+                const obligationId = result.code === 'MERGE_CONFLICT' || result.code === 'MERGE_AUTHORIZATION_DENIED'
+                    ? `resolve-conflict:${batch.batchId}:${(candidateBranchHead ?? 'unknown').slice(0, 12)}:${(currentBaseHead ?? 'unknown').slice(0, 12)}:${result.reason.slice(0, 120)}`
+                    : `integration-failed:${batch.batchId}:${result.code}:${result.reason.slice(0, 120)}`;
+                try {
+                    await this.mutateLocked(workspace, async (base) => {
+                        const baseState = base;
+                        const current = baseState.changeLeads?.[input.change];
+                        if (current === undefined ||
+                            current.state === 'delivered' ||
+                            current.state === 'replaced') {
+                            return { state: base, changed: false, result: undefined };
+                        }
+                        return {
+                            state: {
+                                ...base,
+                                changeLeads: {
+                                    ...(baseState.changeLeads ?? {}),
+                                    [input.change]: withLeadObligation(current, obligationId, now),
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    });
+                }
+                catch {
+                    // The returned failure still reaches the lead; the obligation record
+                    // is best-effort only when the state itself is unavailable.
+                }
+            }
             return result;
+        }
         const now = input.now ?? this.now();
         try {
             await this.mutateLocked(workspace, async (base) => {

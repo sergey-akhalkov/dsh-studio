@@ -1,4 +1,5 @@
 import { redactPayload, redactText } from '../redact.js';
+import { changeDependencyBlockers } from './dependencies.js';
 import { computeSchedulingCapacity } from './scheduler.js';
 /**
  * Read-only projection of the continuous execution registry. The projection
@@ -44,26 +45,57 @@ const CHANGE_PORTFOLIO_DEFAULT_LIMIT = 10;
 const CHANGE_PORTFOLIO_MAX_LIMIT = 50;
 /** Bounded portfolio projection over persisted logical Change Lead assignments. */
 export function projectChangePortfolio(state, options) {
-    const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => options.workspaceId === undefined ||
-        assignment.rootSessionId === options.workspaceId ||
-        assignment.repositoryId === options.workspaceId);
+    const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => {
+        if (options.authorizedExecutionIds !== undefined) {
+            return options.authorizedExecutionIds.has(assignment.rootExecutionId);
+        }
+        return (options.workspaceId === undefined ||
+            assignment.rootSessionId === options.workspaceId ||
+            assignment.repositoryId === options.workspaceId);
+    });
+    const authorizedChanges = [...new Set(options.authorizedChanges ?? [])].sort(compareText);
+    const assignedChanges = new Set(allAssignments.map((assignment) => assignment.change));
+    const missingChanges = authorizedChanges.filter((change) => !assignedChanges.has(change));
+    const dependencyBlockers = options.dependencyBlockers ?? changeDependencyBlockers(state);
     const filtered = options.change === undefined
         ? allAssignments
         : allAssignments.filter((assignment) => assignment.change === options.change);
     const sorted = [...filtered].sort((left, right) => compareText(left.change, right.change));
+    const filteredMissing = options.change === undefined
+        ? missingChanges
+        : missingChanges.filter((change) => change === options.change);
     const limit = options.limit !== undefined && Number.isSafeInteger(options.limit) && options.limit > 0
         ? Math.min(options.limit, CHANGE_PORTFOLIO_MAX_LIMIT)
         : CHANGE_PORTFOLIO_DEFAULT_LIMIT;
     const offset = options.offset !== undefined && Number.isSafeInteger(options.offset) && options.offset >= 0
         ? options.offset
         : 0;
-    const entries = sorted
-        .slice(offset, offset + limit)
-        .map((assignment) => {
+    const rows = [
+        ...sorted.map((assignment) => ({ kind: 'assignment', assignment })),
+        ...filteredMissing.map((change) => ({ kind: 'missing', change })),
+    ].sort((left, right) => compareText(left.kind === 'assignment' ? left.assignment.change : left.change, right.kind === 'assignment' ? right.assignment.change : right.change));
+    const entries = rows.slice(offset, offset + limit).map((row) => {
+        if (row.kind === 'missing') {
+            return {
+                change: safeIdentity(row.change) ?? '',
+                phase: 'planned',
+                state: 'blocked',
+                assignmentId: `unassigned:${row.change}`,
+                generation: 0,
+                milestone: 'implementing',
+                preparedForVerification: false,
+                readyForMerge: false,
+                merged: false,
+                nextAction: 'assign an accountable Change Lead',
+                outstandingObligations: ['assignment:missing'],
+                outstandingCount: 1,
+            };
+        }
+        const assignment = row.assignment;
         const outstanding = [
             ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
         ].sort(compareText);
-        const dependency = options.dependencyBlockers?.[assignment.change];
+        const dependency = dependencyBlockers[assignment.change];
         const derivedState = assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
             ? 'delivered'
             : assignment.state === 'parked'
@@ -123,8 +155,8 @@ export function projectChangePortfolio(state, options) {
             outstanding: outstanding.size,
         };
     });
-    const nextOffset = offset + entries.length < sorted.length ? offset + entries.length : undefined;
-    const totalChanges = allAssignments.length;
+    const nextOffset = offset + entries.length < rows.length ? offset + entries.length : undefined;
+    const totalChanges = allAssignments.length + missingChanges.length;
     const delivered = allAssignments.filter((assignment) => assignment.state === 'delivered' && assignment.delivery.milestone === 'merged').length;
     return {
         generatedAt: options.now,
@@ -140,18 +172,19 @@ export function projectChangePortfolio(state, options) {
             waiting: allEntries.filter((entry) => entry.assignment.state === 'parked').length,
             blocked: allEntries.filter((entry) => entry.assignment.state === 'suspended' ||
                 entry.assignment.state === 'stopped' ||
-                entry.assignment.state === 'replaced').length,
-            outstandingObligations: allEntries.reduce((sum, entry) => sum + entry.outstanding, 0),
+                entry.assignment.state === 'replaced').length + missingChanges.length,
+            outstandingObligations: allEntries.reduce((sum, entry) => sum + entry.outstanding, 0) + missingChanges.length,
         },
         complete: totalChanges > 0 &&
+            missingChanges.length === 0 &&
             allAssignments.every((assignment) => assignment.state === 'delivered' &&
                 assignment.delivery.milestone === 'merged' &&
                 assignment.obligations.length === 0 &&
                 assignment.delivery.outstanding.length === 0),
         changes: {
             items: entries,
-            total: sorted.length,
-            truncated: sorted.length > offset + entries.length || offset > 0,
+            total: rows.length,
+            truncated: rows.length > offset + entries.length || offset > 0,
         },
         offset,
         limit,
@@ -1239,6 +1272,17 @@ export function projectExecutionStatus(source, scope) {
         },
         ...(registry.changeLeads === undefined
             ? {}
-            : { changePortfolio: projectChangePortfolio(registry, { now }) }),
+            : {
+                changePortfolio: projectChangePortfolio(registry, {
+                    now,
+                    workspaceId,
+                    authorizedExecutionIds: ownExecutionIds,
+                    authorizedChanges: [
+                        ...new Set(ownSummaries.flatMap((summary) => summary.units
+                            .map((unit) => unit.change)
+                            .filter((change) => change !== undefined))),
+                    ],
+                }),
+            }),
     };
 }

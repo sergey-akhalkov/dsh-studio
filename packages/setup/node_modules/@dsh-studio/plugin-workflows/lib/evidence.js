@@ -437,6 +437,9 @@ export function hashSpecArtifactFiles(files, skipSpecs) {
         if (name === '.openspec.yaml')
             continue;
         let content = files.get(name) ?? '';
+        // Worktree checkouts and committed blobs must hash identically regardless
+        // of platform line-ending conversion.
+        content = content.replaceAll('\r\n', '\n');
         if (name === 'tasks.md')
             content = content.replace(/^(\s*-\s*)\[[xX]\]/gm, '$1[ ]');
         parts.push(name, content);

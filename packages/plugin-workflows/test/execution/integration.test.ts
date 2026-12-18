@@ -15,6 +15,7 @@ import {
   type PreparedChangeRevision,
   validateBatchCoverage,
   validatePinnedBoundaryEvidence,
+  verifyAdministrativeTransition,
   verifyBoundaryEvidence,
   verifyCombinedHandoffs,
   verifyIntegrationBatch,
@@ -1478,5 +1479,110 @@ describe('root integration queue and frozen batches', () => {
       expect(edited.returnedToLead).toBe(true)
     }
     expect(git(root, 'rev-parse', 'main')).toBe(integrated.mergedHead)
+  }, 120_000)
+
+  it('confirms administrative transitions from Git and refuses a wrong target branch or foreign merge state', async () => {
+    const { root } = await repository()
+    await write(root, 'src/shared.ts', 'export const shared = 1\n')
+    await write(
+      root,
+      'openspec/changes/alpha/tasks.md',
+      '# Tasks\n\n## 1. Lane (owns `src/**`)\n\n- [ ] 1.1 Done\n',
+    )
+    const base = await commit(root, 'base')
+    await write(
+      root,
+      'openspec/changes/alpha/tasks.md',
+      '# Tasks\n\n## 1. Lane (owns `src/**`)\n\n- [x] 1.1 Done\n',
+    )
+    const tick = await commit(root, 'tick')
+    expect(
+      await verifyAdministrativeTransition({
+        workspace: root,
+        change: 'alpha',
+        reviewedHead: base,
+        head: tick,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ kind: 'task_tick', verified: true })
+    await write(root, 'openspec/changes/alpha/reviews/aaaaaaaaaaaaaaaa.json', '{"verdict":"PASS"}')
+    const approval = await commit(root, 'approval')
+    expect(
+      await verifyAdministrativeTransition({
+        workspace: root,
+        change: 'alpha',
+        reviewedHead: tick,
+        head: approval,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ kind: 'approval', verified: true })
+    await write(root, 'src/shared.ts', 'export const shared = 2\n')
+    const implementation = await commit(root, 'implementation edit')
+    expect(
+      await verifyAdministrativeTransition({
+        workspace: root,
+        change: 'alpha',
+        reviewedHead: approval,
+        head: implementation,
+        runGit: defaultGit,
+      }),
+    ).toBeUndefined()
+    git(root, 'reset', '--hard', tick)
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/alpha', 'openspec/changes/archive/2026-12-17-alpha')
+    const archive = await commit(root, 'archive alpha')
+    expect(
+      await verifyAdministrativeTransition({
+        workspace: root,
+        change: 'alpha',
+        reviewedHead: tick,
+        head: archive,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ kind: 'archive', verified: true })
+
+    const { root: target, container } = await repository()
+    await write(target, 'README.md', 'base\n')
+    await write(target, 'src/shared.ts', 'export const shared = 1\n')
+    const targetBase = await commit(target, 'base')
+    git(target, 'branch', 'other')
+    git(target, 'checkout', 'other')
+    const auth = await archivedCandidate(target, container, 'auth', {
+      'src/auth.ts': 'export const auth = 1\n',
+    })
+    const batch = await passedBatchFor(target, targetBase, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    let authorizeCalls = 0
+    const wrongBranch = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: target,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      authorize: async () => {
+        authorizeCalls += 1
+        return { ok: true }
+      },
+    })
+    expect(wrongBranch).toMatchObject({ ok: false, code: 'TARGET_CHECKOUT_MISMATCH' })
+    expect(authorizeCalls).toBe(0)
+    git(target, 'checkout', 'main')
+    await writeFile(join(target, '.git', 'MERGE_HEAD'), `${targetBase}\n`, 'utf8')
+    const pendingMerge = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: target,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      authorize: async () => ({ ok: true }),
+    })
+    expect(pendingMerge).toMatchObject({ ok: false, code: 'MERGE_IN_PROGRESS' })
+    expect(git(target, 'rev-parse', '--verify', 'MERGE_HEAD')).toBe(targetBase)
+    expect(git(target, 'rev-parse', 'main')).toBe(targetBase)
   }, 120_000)
 })
