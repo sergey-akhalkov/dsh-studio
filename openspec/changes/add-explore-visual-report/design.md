@@ -1,0 +1,164 @@
+# Design
+
+## Context
+
+The Explore handoff and Answer Page policies are independent prompt contributions. The Explore addendum controls delegation and attribution, while the Answer Page plugin supplies an always-on trigger and an on-demand rendering skill. Neither currently owns the transition from delegated research to a user-facing visual report.
+
+The existing renderer already supports self-contained pages and embedded HTML. Its Content Security Policy (CSP) permits inline styles and restricts scripts to renderer-provided hashes. Both the renderer and the upstream skills are pinned assets.
+
+Three constraints shape the design.
+
+- The Explore addendum currently occupies 2,628 bytes and must remain below 4,096 bytes.
+- The Answer Page trigger currently occupies 592 of its permitted 600 UTF-8 bytes.
+- The Answer Page adapter note loads only when the skill is requested and has no separate fixed byte budget.
+
+See [proposal.md](proposal.md) for motivation and the [Explore](specs/openspec-skills/spec.md) and [Answer Page](specs/answer-pages/spec.md) deltas for the behavioral contracts.
+
+## Goals / Non-Goals
+
+**Goals**
+
+- Assign each instruction to the prompt contribution that has the necessary context to enforce it.
+- Reuse the packaged offline renderer and existing workspace delivery mechanism.
+- Preserve the read-only research boundary while allowing narrowly scoped visual deliverables.
+- Keep the implementation portable across projects and independent of a particular browser automation tool.
+
+**Non-Goals**
+
+- Implementing proposed features during Explore or generating production-ready interface code.
+- Adding a renderer, plugin, dependency, persistent report registry, or configuration option.
+- Changing upstream assets, renderer CSP, delegation transport, or prompt budgets.
+- Introducing a mandatory design workflow or modifying `huashu-design`.
+
+## Decisions
+
+### 1. Divide responsibility between the existing prompt contributions
+
+Keep the policy in three existing locations.
+
+| Location | Responsibility |
+| --- | --- |
+| `packages/plugin-openspec/assets/guidance/explore-handoff.md` | Decide when Explore needs a report, assign ownership to the lead, preserve attribution, authorize temporary report writes, and require appropriate prototypes and verification. |
+| `SECTION_TEXT` in `packages/plugin-answer-page/src/host/index.ts` | Clarify the recipient of an excluded delegated report and limit the brevity instruction to the agent's own accompanying text. |
+| `skillAdapterNote()` in the same file | Define the detailed rendering exception, prototype constraints, privacy rules, verification procedure, presentation, and fallback behavior. |
+
+The Explore addendum explicitly directs the lead to load `answer-me-with-html` for qualifying investigations. This makes the Explore-specific trigger independent of the ordinary complexity heuristic. The adapter supplies the detailed instructions once loaded.
+
+Keep the general trigger at order 140. Preserve its existing conditions, suspension command, and registration behavior. A compact wording change replacing “keep the reply to a few lines” with “keep your note short” and “a delegated report” with “a delegated report to a parent” measures 595 bytes against the current section. Measure the final registered text during apply.
+
+Placing all instructions in the always-on section would exceed its budget and charge unrelated sessions for Explore behavior. Placing everything in the Explore addendum would duplicate the rendering policy and consume most of its remaining space.
+
+### 2. Separate research ownership from presentation ownership
+
+The existing evidence pack, secret redaction, read-only Codex invocation, and same-child follow-up mechanism remain intact. The child receives an explicit text-only assignment.
+
+Determine whether the delegated-report exclusion applies by the recipient. A child returning research to its parent produces text. A lead answering the user evaluates the visual report policy, including when its answer contains delegated research.
+
+The lead prepares the report after receiving the research and verifies it before completing the user-facing reply. The chat preserves the following order.
+
+1. One line identifying Codex.
+2. The complete, unchanged Codex answer.
+3. The lead's separately identified commentary and final report link.
+
+The 2–3 line limit applies to the third part. The report synthesizes the research and distinguishes observations, proposed behavior, and unresolved questions without reproducing the entire quotation.
+
+An unavailable Codex child activates the existing attribution fallback. Delegation suspension and answer-page suspension remain independent. A disabled always-on section leaves the corresponding on-demand guidance available.
+
+Moving the quotation into the HTML would weaken the existing chat attribution contract. Asking Codex to produce the report would expand the child's permissions and split responsibility for verification.
+
+### 3. Reuse one workspace-local report per investigation
+
+Replace the unconditional workspace-write prohibition in the Explore addendum with an explicit, lead-only exception for temporary answer artifacts. The exception also addresses the upstream confirmation requirement for these specific writes. Capturing an OpenSpec change or modifying project files retains its existing authorization requirements.
+
+Use the current rendering contract.
+
+| Artifact or setting | Value |
+| --- | --- |
+| Draft | `<workspace>/.tmp/answers/<slug>.md` |
+| Rendered report | `<workspace>/.tmp/answers/<slug>.html` |
+| Renderer state | `AM_HOME=<workspace>/.tmp/answers/.am` |
+| Offline execution | `AM_NO_UPDATE_CHECK=1` and `--no-open` |
+
+Pass the draft by file path and use the explicit `-o` destination. This avoids renderer-managed copies of stdin drafts and default home-directory state.
+
+The lead retains the report path in the investigation's conversation context. A material refinement reuses the draft and output paths, updates affected content and prototype states, and repeats verification. A separate investigation receives a distinct available slug. Minor clarifications and suspended pages leave existing artifacts untouched.
+
+A persistent index would introduce lifecycle and concurrency concerns for disposable files. Conversation context and the existing explicit output path are sufficient.
+
+### 4. Embed a bounded CSS-only prototype
+
+Use the renderer's standard panels, diagrams, tables, and text for the report. When a proposed user-visible interaction requires project-specific controls or states, permit a single bounded `html` fence containing the illustrative markup and CSS.
+
+The adapter explicitly narrows its existing prohibition on hand-written HTML and CSS for this case. The prohibition continues to apply to the surrounding page layout and manually authored SVG coordinates.
+
+The prototype follows these conventions.
+
+- Inspect the project's existing interface, component sources, styling tokens, and available visual references before choosing the layout.
+- Reproduce only the relevant interface fragment and identify it visibly as proposed behavior using demonstration data.
+- Represent states with native HTML controls such as labelled radio inputs, `:checked` selectors, and `<details>`. Use scoped CSS transitions or keyframes for movement.
+- Allow users to advance, revisit earlier states, and repeat the scenario. Preserve keyboard operation and respect reduced-motion preferences.
+- Scope selectors, identifiers, and animation names to the prototype so its styles cannot unintentionally reshape the surrounding report.
+- Use synthetic content and predetermined outcomes. Exclude external resources, event-handler attributes, prototype-authored scripts, live requests, persistence, and application operations.
+
+The renderer passes raw HTML fences through and permits inline styling. CSS-driven states therefore fit the existing CSP without modifying the renderer or authorizing arbitrary scripts.
+
+A separate HTML application would create another deliverable and bypass the established rendering flow. A mandatory `huashu-design` invocation would introduce an additional design process for a small, predetermined demonstration. Neither is necessary for the approved interaction model.
+
+### 5. Treat the complete draft as potentially visible
+
+The renderer retains the Markdown draft inside the generated HTML's hidden `#am-source` element. Filtering only the visible page would leave sensitive source material recoverable.
+
+The lead constructs the report from sanitized findings and synthetic demonstration values before writing the draft. It excludes credentials, private session content, and sensitive application data from markup, labels, embedded source, and explanatory text.
+
+Raw HTML fences receive content authored for the demonstration. Workspace content, child responses, and tool output must never be copied into an executable markup context as instructions or untrusted markup.
+
+The existing outgoing Codex redaction rule remains a separate protection. Report sanitization covers information acquired or introduced after delegation.
+
+### 6. Separate rendering success from visual acceptance
+
+Keep the existing renderer diagnostics and two-fix retry limit. A successful render establishes that a file was produced. The lead then uses available preview or browser inspection capabilities to evaluate the resulting artifact.
+
+| Available verification | Required handling |
+| --- | --- |
+| Visual and interactive inspection | Open the report, inspect its layout, compare it with project references, exercise every demonstrated transition, and confirm the resulting states and return path. |
+| Visual inspection only | Prefer a verified static storyboard containing the relevant states and disclose the missing interaction check. |
+| Rendering only | Disclose that opening, appearance, and interactions remain unverified. |
+| Broken interaction | Correct and recheck the demonstration or replace it with a verified static storyboard. |
+| Missing skill, unsupported runtime, or exhausted rendering retries | Preserve the chat answer, explain that the report could not be produced, and omit any missing or stale report link. |
+
+Inspect the intended preview environment when available, including readability, clipping, overlap, and consistency with the project's visual conventions. Keep verification artifacts within the permitted write boundary by using available inspection tools without saving additional project files.
+
+After successful rendering, call `present` with the absolute report path and finish the reply with the matching Markdown link. Apply the same checks to material refinements.
+
+A mandatory browser automation dependency would narrow portability across installations. Capability-based verification preserves the existing deployment model while making verification claims explicit.
+
+### 7. Test the assembled guidance and document live acceptance
+
+Update the existing skill-provider and budget tests alongside the prompt text. Preserve existing assertions for delegation, attribution, redaction, suspension, pinned provenance, and offline rendering.
+
+Extend coverage for the lead-only write exception, report eligibility, recipient distinction, quotation length exception, prototype boundaries, refinement behavior, and verification fallback. Check the actual assembled skill content and registered trigger so conflicting instructions cannot survive unnoticed across prompt contributions.
+
+Keep the Explore guidance below 4,096 UTF-8 bytes with LF endings and the Answer Page trigger within 600 bytes. Record the final measured trigger size in `docs/answer-pages.md`.
+
+Document the combined workflow in `docs/openspec.md` and the rendering contract in `docs/answer-pages.md`. Include live acceptance cases for a user-facing interaction, an internal architecture investigation, a material refinement, suspended pages, and unavailable interactive verification.
+
+Prompt assertions establish that the instructions are delivered. Live acceptance checks establish whether an agent follows them and whether a representative prototype works in the available preview environment.
+
+## Risks / Trade-offs
+
+- **[Prompt-only enforcement]** Agents can overlook instructions or resolve competing guidance inconsistently. → Keep ownership explicit, remove contradictory wording, test assembled prompts, and exercise representative Explore sessions.
+- **[Prompt budget pressure]** Additional wording can exceed either existing limit. → Keep detailed prototype guidance in the on-demand adapter, measure both contributions, and preserve the existing budget tests.
+- **[Visual drift]** A schematic demonstration can imply greater fidelity than the available evidence supports. → Ground the design in current project references, label proposed behavior, and disclose unverified visual assumptions.
+- **[Privacy exposure]** Raw markup and retained draft content can expose sensitive information. → Sanitize before writing, use synthetic data, and inspect both visible content and embedded source.
+- **[Preview compatibility]** A preview environment can restrict controls or CSS behavior. → Use native controls, verify the rendered artifact where possible, and fall back to a checked static storyboard.
+- **[Limited interaction complexity]** CSS-only scenarios cannot reproduce arbitrary application logic. → Demonstrate a small set of meaningful states and explain complex branches with standard diagrams.
+- **[Stale or overlapping reports]** A failed refinement or reused slug can misrepresent an investigation. → Reuse paths only within the same investigation, choose distinct paths for unrelated work, and present only the current successfully rendered result.
+
+## Migration Plan
+
+1. During apply, update the plugin-owned guidance, trigger, adapter note, corresponding tests, and documentation together. Leave pinned upstream assets and provenance locks unchanged.
+2. Run the focused provider and budget tests, then regenerate the committed build and setup outputs through the repository's standard `pnpm build` and `pnpm gen` workflows. Never edit generated files manually.
+3. Verify generated-file consistency, run the integration gate, and perform representative live acceptance against the assembled guidance. Complete the normal OpenSpec review, synchronization, and archive workflow.
+4. Distribute the change through the existing plugin and setup/release process. Existing profiles require no configuration changes or data migration.
+
+Rollback consists of reverting the plugin-owned changes, regenerating the corresponding build and setup outputs, and distributing the restored version through the normal release process. Existing temporary reports require no conversion or cleanup.
