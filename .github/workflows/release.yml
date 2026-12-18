@@ -193,7 +193,7 @@ jobs:
 
   publish:
     needs: gate
-    if: needs.gate.outputs.publish == 'true'
+    if: always() && needs.gate.result == 'success' && needs.gate.outputs.publish == 'true'
     runs-on: windows-latest
     environment:
       name: github-pages
