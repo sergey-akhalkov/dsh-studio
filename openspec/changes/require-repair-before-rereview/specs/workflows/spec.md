@@ -1399,7 +1399,10 @@ commit is the commit point; a restart before that commit SHALL restore prior byt
 destinations still owned by that attempt's rollback record, preserve a newer successor approval
 instead of overwriting it, defer restoration of an unreadable destination, remove only files created
 by the attempt that still belong to it, keep the prior blocking record, and block completion,
-readiness, and merge until rollback finishes.
+readiness, and merge until rollback finishes. A missing rollback journal means no pending rollback;
+an unreadable or malformed journal means the pending state is unknown and MUST fail closed:
+withhold affected approvals and block completion, integration readiness, managed merge, and archive
+until the journal can be read and recovery finishes.
 
 #### Scenario: Local and committed records are written
 
@@ -1430,6 +1433,16 @@ readiness, and merge until rollback finishes.
 
 - **WHEN** a portable approval from an unfinished exceptional publication exists while its rollback is pending
 - **THEN** completion coverage, integration readiness, and managed merge treat that approval as unavailable until recovery finishes the rollback
+
+#### Scenario: Unreadable rollback journal fails closed
+
+- **WHEN** a restart cannot read or parse the durable rollback journal after an exceptional publication may have written portable approvals
+- **THEN** the engine does not treat the journal as empty: affected approvals are withheld and completion coverage, integration readiness, managed merge, and archive stay blocked until the journal is readable and recovery completes
+
+#### Scenario: Rollback journal read recovers
+
+- **WHEN** a transient read failure of the rollback journal clears and the journal is read successfully
+- **THEN** recovery proceeds from the durable rollback data, restores owned destinations, and releases the gates only after rollback finishes
 
 #### Scenario: Committed approval is portable
 
@@ -1480,6 +1493,28 @@ its original `taskId` and binding, so an upgrade cannot bypass a current task `F
 
 - **WHEN** a single-task section has no section record yet and an existing current task-scoped `FINDINGS` or terminal `ERROR` matches the task's original binding
 - **THEN** an explicit task start, no-selector start, or automatic section start consults that current task record and activates zero reviewers
+
+### Requirement: The class line never changes an obligation
+
+The class line SHALL NOT approve, settle, or weaken any review obligation. Only a current `PASS`
+ends the unit, the round count stays uncapped, and `maxBlocks` still bounds steering. A current
+`FINDINGS` unit remains unapproved in `needs_repair` and permits a repair handoff close without
+message or `VIOLATION`; a terminal `ERROR` or uncovered unit keeps its applicable refusal.
+
+#### Scenario: A PASS adds no line
+
+- **WHEN** the unit's settled record is a `PASS`
+- **THEN** no class line is rendered and the unit is approved as today
+
+#### Scenario: The line never approves
+
+- **WHEN** a concentrated class is named in the refusal and the model does not reach a `PASS`
+- **THEN** no record is approved; a current `FINDINGS` unit enters `needs_repair` and may close as a repair handoff, while a terminal `ERROR` or uncovered unit keeps its applicable close rule
+
+#### Scenario: Repeated finding class still permits repair handoff
+
+- **WHEN** a single task has a current `FINDINGS` settlement with two `path-boundary` findings, no other obligation is open, and inputs are unchanged
+- **THEN** the next close permits the repair handoff without a refusal message or `VIOLATION`, and the unit remains unapproved
 
 ## ADDED Requirements
 
@@ -1560,6 +1595,25 @@ The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for 
 
 - **WHEN** an override is requested for a unit that already has a matching accepted `PASS` or live review
 - **THEN** the existing approval or live coverage is reused and zero additional reviewers start
+
+### Requirement: Exceptional publication commit guard
+
+Before the first portable approval write of an owner-authorized exceptional unchanged round, the host SHALL verify that the repository's staged-approval commit guard is active: the pre-commit hook is selected and runs the staged audit. If the guard is unavailable or unverifiable, the host MUST refuse the exceptional publication before any portable write, preserve the prior blocking verdict, and report the hook installation remedy.
+
+#### Scenario: Active hook allows exceptional publication
+
+- **WHEN** the pre-commit hook is selected and runs the staged audit, and the owner authorizes an exceptional unchanged round
+- **THEN** the publication transaction may write portable approvals under the durable rollback guard
+
+#### Scenario: Missing hook refuses before any portable write
+
+- **WHEN** a fresh clone has not selected the pre-commit hook and the owner authorizes an exceptional unchanged round with a prior blocking settlement
+- **THEN** the host writes no portable approval, keeps the prior blocking record byte-identical, leaves a diagnostic with the hook installation remedy on the run, and activates no ordinary round
+
+#### Scenario: Unverifiable commit guard fails closed
+
+- **WHEN** the host cannot verify that the selected pre-commit hook runs the staged approval audit
+- **THEN** exceptional publication is refused before the first portable write and the prior blocking verdict remains authoritative
 
 ### Requirement: Preservation during an owner-authorized round
 
@@ -1666,3 +1720,8 @@ Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, dige
 
 - **WHEN** routine repair guidance is shown for an unchanged `FINDINGS` unit
 - **THEN** it requires changed reviewed inputs before ordinary re-review and does not present an owner override as an equivalent substitute for repairing the findings
+
+#### Scenario: OpenSpec panel drafts follow review disposition
+
+- **WHEN** the OpenSpec panel renders a current `FINDINGS` or terminal `ERROR` unit
+- **THEN** it distinguishes P0 repair from P1 deferral and does not offer an ordinary retry command for a terminal unchanged `ERROR`; transport-error retries remain available
