@@ -1,0 +1,92 @@
+# Design
+
+## Context
+
+See `proposal.md` for the motivation. The review engine already stores digest-bound verdict records and can reuse a matching `PASS` or settled non-`PASS` round in the scheduler. The gap is that an explicit `workflows start` is treated as authorization to re-review even when the inputs did not change, while the turn-close gate treats a settled `FINDINGS` unit as still due and can name that same start as a remedy. The close gate also has no non-approval outcome for a reviewed unit that needs repair, so the agent is steered back to review instead of being allowed to repair or hand off the turn.
+
+The approved behavior is a digest guard with one exceptional owner-authorized unchanged round. Engine eligibility stays uncapped; only the existing requirements for approval are preserved.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Make unchanged inputs carrying a current `FINDINGS` or published `ERROR` ineligible for every ordinary review-dispatch path until inputs change or the owner authorizes one exception.
+- Let a `FINDINGS` unit close as a repair handoff without granting approval or hiding its findings.
+- Keep `PASS` as the sole approval and archive/merge boundary while preserving bounded retries for verdict-less transport attempts.
+- Reuse the existing review records, digest calculations, scheduler admission lock, host question service, and review-close gate.
+
+**Non-Goals:**
+
+- No fixed cap on review rounds, no new durable review state store, and no new portable record type.
+- No automatic determination that a changed digest fixed the findings or that P1 observations are accepted.
+- No change to reviewer prompts' severity rubric, reviewer selection, Change Lead ownership, or approval/merge rules.
+- No blanket configuration switch or persistent override token that disables the guard.
+
+## Decisions
+
+### D1. Derive review disposition instead of persisting a new lifecycle
+
+Compute one internal disposition from the authoritative settlement, the unit's current identity and freshness binding, and live coverage:
+
+| Disposition | Meaning | Ordinary dispatch |
+| --- | --- | --- |
+| `approved` | Existing evidence contract accepts the matching `PASS` | Reuse; zero activations |
+| `live` | Authenticated live admission, reviewer, or covering wait owns the unit | Reuse coverage; zero activations |
+| `needs_repair` | Current `FINDINGS` matches the unit and no reviewer is live | Suppress; return stored result |
+| `review_error` | Current published `ERROR` matches the unit | Suppress ordinary unchanged round |
+| `due` | No approval, live coverage, or applicable settled hold covers the unit | Existing admission rules |
+
+The stored verdict remains `PASS`, `FINDINGS`, or `ERROR`; a pending or blocked run without a live executor is not live coverage. The same disposition function is used by start admission, the pre-activation scheduler check, turn close, status, recovery, and readiness so no entry point can bypass another.
+
+**Alternative considered:** Persist a new `needs_repair` run state. Rejected because it creates a second durable lifecycle that can drift from the authoritative verdict record; deriving from evidence keeps cancellation, restart, and cross-session cases correct.
+
+### D2. Apply the guard at admission and immediately before activation
+
+Treat `explicitReview` as selection intent only, not as owner authorization. Before reserving or activating an ordinary round, re-evaluate the current prepared inputs and authoritative record. A matching current `FINDINGS` or published `ERROR` returns the stored result with zero provider activation. A matching `PASS` still reuses the approval. Changed applicable digest, checked-task set, task text, or conflict coverage restores `due`; unrelated writes outside a scoped binding do not.
+
+The same guard applies to model starts, managed explicit starts, batch starts, recovery/adoption, unconsumed explicit retries, and concurrent starts. The final check runs after queued preparation and under the existing admission synchronization, before provider activation, so a record published during admission cannot be overwritten or duplicated. Bounded retries of an unfinished attempt that published no verdict, and discarded-input/stale-record handling, remain unchanged. Historical task `PASS` approvals retain their existing validity.
+
+**Alternative considered:** Change only the gate message or reject only model calls. Rejected because direct, managed, recovery, and concurrent starts would still dispatch unchanged reviews and the guard would be advisory rather than an invariant.
+
+### D3. Separate repair handoff from approval at turn close
+
+Extend the logical review-close input to carry `needsRepair` separately from `uncovered` and `live`. A current `needs_repair` unit releases its own review refusal: if all outstanding review units are live or awaiting repair, allow the close without approval, `VIOLATION`, fresh-start steering, or a claim of live coverage. Preserve findings and open obligations for the next turn.
+
+Do not let the generic missing-portable-approval completion message recreate a review-start refusal for the same current `needs_repair` unit. Uncovered units still refuse with their actionable start; published `ERROR` retains its diagnostic and bounded handling without dispatching an unchanged ordinary round; independent checkpoint, verification, intake, and other obligations still apply. Archive, integration readiness, completion coverage, and managed merge still require their current `PASS` evidence.
+
+**Alternative considered:** Make `FINDINGS` satisfy the review obligation. Rejected because it would weaken approval; `needs_repair` releases only the turn-close steering, not the approval boundary.
+
+### D4. Make unchanged re-review a one-use host-mediated owner exception
+
+Add optional `requestOwnerOverride` to `workflows start`. It is valid only for one explicit review unit and one review definition; reject it on batch starts, other actions, non-review definitions, and ambiguous selectors. When a matching non-`PASS` settlement suppresses the start, the host asks the owner directly through the existing question service, naming the unit, verdict, and unchanged digest. The model cannot supply the answer through tool arguments.
+
+Bind the one-use authorization to host-resolved workspace, change, rule, phase, unit identity, covered task ids, digest, optional scope digest, and the authoritative settlement fingerprint. Revalidate live coverage, stop state, binding, and settlement under the existing admission synchronization before consumption and again before activation. Denial, timeout, unavailable question service, changed binding/settlement, restart loss, or replay activates nothing. A matching `PASS` or live review takes precedence; an override never creates approval or readiness.
+
+**Alternative considered:** Let any `workflows start` be an owner exception. Rejected because the turn-close gate itself suggests starts and agents call the tool routinely; that is the loop being removed. A non-interactive gate cannot provide direct owner consent.
+
+### D5. Keep repair-first guidance consistent across every presentation
+
+Use the existing repair guidance and verdict record facts at initial publication, stored/queued settlement, scheduler reconciliation, recovery, status, turn close, and integration readiness. Include unit, verdict, digest, record path, finding counts, and applicable failure/concentration details. Direct the lead to repair reproduced P0s and retain P1 observations for local deferral; require changed reviewed inputs before ordinary re-review. Never print an ordinary fresh-round command as an equal alternative to repair. Keep the owner exception discoverable only as a separate host-mediated action. Preserve historical P1-only `FINDINGS` as unapproved `needs_repair`, never converting them to `PASS`.
+
+**Alternative considered:** Leave messages unchanged and enforce only in code. Rejected because gate and settlement messages steer the model's next action and were the direct trigger for the repeated rounds.
+
+## Risks / Trade-offs
+
+| Risk | Mitigation |
+| --- | --- |
+| A changed digest does not prove a finding was fixed | Digest only restores eligibility; reviewers still verify and P0 acceptance is unchanged |
+| Owner override could be requested casually | Host confirmation explains cost/no-approval, binds one exact unit and publication, and is one-use |
+| Confirmation becomes stale while queued | Revalidate under admission synchronization and before activation; fail closed on changes |
+| Unrelated writes block valid review | Reuse existing scoped digest and coverage calculations; only the applicable binding matters |
+| Old runs or records lack new fields | Dispositions derive from existing records; no data migration and old verdicts remain authoritative |
+| Cancelling a run erases repair state | Derive `needs_repair` from the published record, not from run liveness; cancellation preserves the settlement |
+| A retryable transport failure is frozen like a published verdict | Keep unfinished-attempt retry classification separate from published `ERROR`; only published verdicts suppress ordinary starts |
+| Mixed live, repair, and uncovered units confuse close | Evaluate each disposition independently; unsafe uncovered or independent obligations still refuse |
+
+## Migration Plan
+
+1. Implement the derived disposition and guard in the existing review scheduler, admission, recovery, and close paths; no persisted state migration is required.
+2. Update tool schema, diagnostics, guidance, and unified host question integration; existing review records and approvals remain readable and valid.
+3. Add regression coverage for unchanged `FINDINGS`/`ERROR`, changed inputs, mixed close, owner confirmation, concurrency, cancellation, and regression of prior `PASS` behavior.
+4. Update operating documentation and run strict OpenSpec validation, targeted tests, and the repository integration gate.
+5. Roll back by downgrading the setup bundle: no new record type, profile switch, or irreversible data format is introduced.
