@@ -2,8 +2,8 @@
 
 ## 1. Contract and rationale
 
-- [ ] 1.1 Add the laser focus and spare-capacity sentences to `packages/plugin-working-principles/assets/working-principles/contract.md`, and the rationale for both principles, avoidable idle time, narrow restrictions and review-capacity guidance to `packages/plugin-working-principles/assets/working-principles/SKILL.md`. Verify: the existing delegation, review, checkpoint and gate phrases remain, and the contract stays within the enforced section budget.
-- [ ] 1.2 Add assertions in `packages/plugin-working-principles/test/budget.test.ts`, `test/prompt.test.ts`, and `test/skill-provider.test.ts` for both contract clauses, the assembled prompt, rationale, avoidable idle time, narrow restrictions, safe return, justified waiting, and preserved review obligation. Verify: `pnpm exec vitest run packages/plugin-working-principles/test` passes.
+- [x] 1.1 Add the laser focus and spare-capacity sentences to `packages/plugin-working-principles/assets/working-principles/contract.md`, and the rationale for both principles, avoidable idle time, narrow restrictions and review-capacity guidance to `packages/plugin-working-principles/assets/working-principles/SKILL.md`. Verify: the existing delegation, review, checkpoint and gate phrases remain, and the contract stays within the enforced section budget.
+- [x] 1.2 Add assertions in `packages/plugin-working-principles/test/budget.test.ts`, `test/prompt.test.ts`, and `test/skill-provider.test.ts` for both contract clauses, the assembled prompt, rationale, avoidable idle time, narrow restrictions, safe return, justified waiting, and preserved review obligation. Verify: `pnpm exec vitest run packages/plugin-working-principles/test` passes.
 
 ## 2. Repository guidance and specification
 
