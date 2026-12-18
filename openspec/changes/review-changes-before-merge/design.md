@@ -419,8 +419,8 @@ completed resolution through an ordinary branch update and push. Never force-pus
 When an archived implementation needs renewed review, reuse the restore path in
 `implementation.ts`. Restore the active change and reverse only the archive's own spec sync,
 preserving intervening base changes and conflict evidence. Require the current implementation
-approval, applicable reviews, a new archive, and approval of its resulting head. Never start a
-normal active-change review against a missing change directory.
+approval, applicable reviews, a new archive, and fresh H1 approval covering that archive. Never
+start a normal active-change review against a missing change directory.
 
 Proposal PRs keep their existing whole-spec approval and receipt path. Release PR ownership
 and the monitor's existing app-authorship restrictions remain unchanged.

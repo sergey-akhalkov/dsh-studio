@@ -2626,7 +2626,11 @@ describe('monitor reconciliation and protection', () => {
       presentedAt: PRESENTED_AT,
       commentId: 1,
     })
-    await writeApproval(current.root, 5, { reviewId: 5, commitSha: BEFORE, approvedAt: APPROVED_AT })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: BEFORE,
+      approvedAt: APPROVED_AT,
+    })
     await writeMonitorRecord(current.root, 5, {
       processedReviews: [5],
       archive: {

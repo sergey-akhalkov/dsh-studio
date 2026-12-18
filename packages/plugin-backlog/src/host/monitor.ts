@@ -4282,10 +4282,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   'pnpm validate:installer',
                 ],
               }
-            : implementation &&
-                (remark !== undefined ||
-                  hadConflictObligation ||
-                  localAhead)
+            : implementation && (remark !== undefined || hadConflictObligation || localAhead)
               ? { change, definition: 'integration-review' }
               : undefined
           return {
