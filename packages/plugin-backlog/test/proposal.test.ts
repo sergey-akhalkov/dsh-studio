@@ -21,6 +21,7 @@ import {
 } from '../src/host/proposal.ts'
 import {
   checkoutLockFile,
+  readIssueBinding,
   readProposalRun,
   readSelection,
   reserveIssueBinding,
@@ -1533,6 +1534,59 @@ describe('proposal pull request', () => {
       (call) => call.args[0] === 'issue' && call.args[1] === 'edit',
     )
     expect(labelsEdit.some((call) => call.args.includes('unrelated'))).toBe(false)
+  })
+
+  it('records the shared change and one coordinating issue session for a multi-issue proposal', async () => {
+    const stub = openRunner({
+      issueLabels: ['approved for work', 'openspec-propose'],
+      postedBody: 'Plan summary\n\nRefs #7\nRefs #8\n',
+    })
+    const directory = await planFixture()
+    await writeFile(
+      join(directory, 'openspec', 'changes', 'add-thing', 'proposal.md'),
+      'Fixes #7\nFixes #8\n',
+      'utf8',
+    )
+    await holdLock(directory, 'run-1')
+    await writeSelection(directory, {
+      runId: 'run-1',
+      candidates: [7, 8],
+      requests: { '7': 'propose', '8': 'propose' },
+    })
+    for (const issue of [7, 8]) {
+      await reserveIssueBinding({
+        root: directory,
+        repository: 'owner/name',
+        issue,
+        checkout: directory,
+        now: () => NOW,
+      })
+      await updateIssueBinding(directory, issue, (binding) => ({
+        ...binding,
+        sessionId: `session-${String(issue)}`,
+        participation: 'label-driven',
+      }))
+    }
+    await openProposal({
+      root: directory,
+      config: configAt(directory),
+      name: 'add-thing',
+      issues: [7, 8],
+      title: 'Proposal: add thing',
+      gh: stub,
+      git: stub,
+      openspec: stub,
+      token: 'installation-token',
+      runId: 'run-1',
+      now: () => NOW,
+      reviews: passReviews(),
+    })
+    for (const issue of [7, 8]) {
+      expect(await readIssueBinding(directory, issue)).toMatchObject({
+        change: 'add-thing',
+        coordinator: 'session-7',
+      })
+    }
   })
 
   it('refuses every GitHub closing keyword in the extra body', async () => {

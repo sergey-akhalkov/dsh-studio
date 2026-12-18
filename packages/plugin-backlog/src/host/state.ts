@@ -968,6 +968,10 @@ export interface ArchiveRecord {
   /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
   readonly branchHead?: string
   readonly archivedAt: string
+  /** The owner's standing H1 review identity retained across the archive cycle. */
+  readonly reviewId?: number | string
+  /** The H1 adoption receipt digest retained across the archive cycle. */
+  readonly digest?: string
   /** Set once owner feedback interrupts the archive cycle; only restoration clears it. */
   readonly interruptedAt?: string
   readonly interruption?: string
