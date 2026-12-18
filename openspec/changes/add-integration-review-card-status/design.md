@@ -26,8 +26,10 @@ settled integration unit exists.
 
 - A settled integration unit on an active change row, gated by the same obligation the archive gate
   enforces.
-- One definition of "current": the same scoped worktree digest the archive gate binds, so the card
-  cannot disagree with an archive decision.
+- One definition of "current": the same shared integration coverage decision the archive gate
+  applies to a standard `PASS` (scoped or full digest, a verified clean base update, and any
+  outstanding conflict-resolution obligation), so the card cannot disagree with an archive decision;
+  `FINDINGS` and `ERROR` stay judged at the digest the record binds.
 - An additive payload that keeps every older client and every row without the unit rendering as
   before.
 
@@ -49,28 +51,30 @@ same fact. Chosen: match `integrationArchiveRefusal` and the due-row rule
 (`packages/plugin-workflows/src/host/index.ts:10111-10127`, `:12052-12060`), so the card never claims an
 obligation the engine does not enforce.
 
-**D2 — Read the record and judge it at the gate's digest, not through the gate's PASS evidence.** The
+**D2 — Read the record explicitly and judge a standard PASS through the gate's shared coverage.** The
 summary reads `.dsh/workflows/records/integration-review/<change>/integration.json`, validates its
-rule, change, phase, and scope as `readSpecState` validates the whole-spec record, and marks it
-current with the archive gate's own two branches: when the record carries a string `scopeDigest`, it
-is current when that value equals `scopedCurrentWorktreeDigest(workspace, change, currentSpecDigest,
-runGit)`; otherwise it is current when `record.digest` equals `reviewDigest({ scope: 'whole',
-specDigest: currentSpecDigest, tree: reviewInputTree(workspace, changeDir, runGit) })`. Alternative: force the record evidence to verdict `PASS`
-and reuse `verifyEvidence` as the archive gate does — rejected because `verifyEvidence` checks the
-verdict before the digest, so a `FINDINGS` or `ERROR` record never reaches currentness and the unit
-would misread a current finding as outdated. Alternative: compare the change-artifact digest, which
-the worktree-bound record does not carry, so the comparison would never match. The computation needs
-the host git runner and the change's `tasks.md`; a failed computation marks the unit not current. The
-same currentness also honors the archive gate's committed-revision restriction: after a matching
-digest, a record carrying `reviewedHead` reuses `reviewedRevisionError`, so the recorded revision
-must be contained in the current branch and no reviewed implementation path may have changed since
-it; a matching worktree alone never makes a named reviewed revision current. Repeated list reads are
-served by `WorkspaceReads` (`packages/plugin-openspec/src/host/workspace-reads.ts`): a successful
-read is retained for the current workspace version without a timer, a write advances that version
-or `fresh=1` bypasses the retained value, and identical reads already in flight are joined. Live
-liveness is polled separately every four seconds
-(`packages/plugin-openspec/src/client/index.tsx:1163-1164`), so the settled summary has no TTL of its
-own.
+rule, change, phase, and scope as `readSpecState` validates the whole-spec record, and for a standard
+`PASS` calls `verifyIntegrationCoverage` (`packages/plugin-workflows/src/host/merge-authorization.ts`),
+the same decision the archive gate and managed merge use: reviewer binding, the scoped worktree
+digest when the record carries `scopeDigest` or the whole reviewed-input tree digest otherwise, a
+verified clean automatic base update through `verifyCleanIntegrationCoverage`, and any outstanding
+`review-required` conflict resolution through the merge state. A `FINDINGS` or `ERROR` record keeps
+the separate digest comparison (scoped `scopeDigest` when present, otherwise the full reviewed-input
+tree digest) and the `reviewedRevisionError` committed-input check when it names `reviewedHead`, so a
+current finding never misreads as outdated. Alternative: force the record evidence to verdict `PASS`
+and reuse `verifyEvidence` for every verdict — rejected because `verifyEvidence` accepts only PASS
+and a `FINDINGS` or `ERROR` record would misread as outdated. Alternative: compare only digests for
+a PASS — rejected because it marks a gate-preserved clean base update outdated and ignores a new
+conflict obligation on an unchanged HEAD. A record read distinguishes a confirmed absent path
+(`workspaceFilePresence` returns `absent`, so the unit reads not run) from an unreadable or
+oversized existing record (the unit is omitted, never reported as not run). The computation needs
+the host git runner and the change's `tasks.md`; a failed computation marks the unit not current.
+Repeated list reads are served by `WorkspaceReads`
+(`packages/plugin-openspec/src/host/workspace-reads.ts`): a successful read is retained for the
+current workspace version without a timer, a write advances that version or `fresh=1` bypasses the
+retained value, and identical reads already in flight are joined. Live liveness is polled separately
+every four seconds (`packages/plugin-openspec/src/client/index.tsx:1163-1164`), so the settled
+summary has no TTL of its own.
 
 **D3 — Resolve the definition and its ownership in the host wiring.** The summary function receives
 the installed `integration-review` definition's record evidence, or undefined, as an explicit

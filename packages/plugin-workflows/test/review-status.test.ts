@@ -11,7 +11,7 @@ import {
   validateDefinition,
   withSource,
 } from '../src/host/definitions.ts'
-import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { runManagedBaseUpdate } from '../src/host/merge-authorization.ts'
@@ -1390,6 +1390,50 @@ describe('integration review summary', () => {
     expect(edited?.integration).toMatchObject({ verdict: 'PASS', current: false })
   })
 
+  it('marks a PASS outdated when a new merge conflict is recorded at the unchanged head and digest', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: head }),
+    )
+    const mergePath = `.dsh/workflows/records/integration-review/${CHANGE}/merge.json`
+    const conflictAt = { baseHead: 'b'.repeat(40), branchHead: head }
+    await writeJson(workspace, mergePath, {
+      version: 1,
+      baseRef: 'base',
+      baseHead: conflictAt.baseHead,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt,
+    })
+    const blocked = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(blocked?.integration).toMatchObject({ verdict: 'PASS', current: false })
+
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), {
+        scopeDigest,
+        reviewedHead: head,
+        resolutionRevision: { head, conflictAt },
+      }),
+    )
+    const covered = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(covered?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+
   it('reports current findings and a current engine error', async () => {
     const workspace = await tempWorkspace()
     const specDigest = await completePlan(workspace)
@@ -1474,6 +1518,18 @@ describe('integration review summary', () => {
     const workspace = await tempWorkspace()
     await completePlan(workspace)
     await writeArtifact(workspace, INTEGRATION_RECORD, '{')
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary).toBeDefined()
+    expect(summary).not.toHaveProperty('integration')
+    expect(summary?.tasks).toMatchObject({ checked: 1 })
+  })
+
+  it('omits the unit instead of claiming not run for an unreadable or oversized record', async () => {
+    const workspace = await tempWorkspace()
+    await completePlan(workspace)
+    await writeArtifact(workspace, INTEGRATION_RECORD, 'x'.repeat(MAX_REVIEW_RECORD_BYTES + 1))
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
     })

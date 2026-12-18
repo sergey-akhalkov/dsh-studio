@@ -6,7 +6,7 @@ The OpenSpec change card shows the settled whole-spec review state (`AI spec rev
 
 ## What Changes
 
-- The workflows review summary of an active change gains an optional `integration` review unit: verdict, currentness, time, findings count, reviewer, and model, read from the integration record and judged current at the scoped worktree digest the archive gate binds.
+- The workflows review summary of an active change gains an optional `integration` review unit: verdict, currentness, time, findings count, reviewer, and model, read from the integration record and judged current by the same integration coverage check the archive gate applies (the scoped worktree digest, a verified clean base update, and any outstanding conflict-resolution obligation).
 - When that record names a `reviewedHead`, the summary applies the archive gate's committed-revision check as well, so a committed implementation edit after the PASS keeps the unit outdated even when the worktree matches.
 - The change card renders that unit after the whole-spec unit: `AI integration review passed`, `AI integration review not run`, `AI integration review outdated`, `AI integration review failed`, or `AI integration review: N findings`, with the same dot grammar and composer-repair clicks; a passed unit is not a button.
 - The unit appears only while the change's task list is non-empty and fully checked and the workspace's `integration-review` definition is installed and owned — the moment the obligation the archive gate enforces exists. A reopened plan or a disabled definition omits it.

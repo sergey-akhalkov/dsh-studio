@@ -4,7 +4,7 @@
 
 - [x] 1.1 Add the optional `integration` unit to `ChangeReviewSummary` and fill it in `reviewSummary` from the integration record, validating its rule, change, phase, and scope as `readSpecState` does, and marking it current with the archive gate's two digest branches (a scoped `scopeDigest` comparison when the record carries one, otherwise the full reviewed-input tree digest); verify `review-status.test.ts` covers a current scoped PASS, a current legacy full-tree PASS, a current FINDINGS, a current ERROR, a stale PASS, a missing record, an incomplete plan, and a missing or unowned definition, and that the existing `spec` and `tasks` units keep their exact shape.
 - [x] 1.2 Wire the service closure in `index.ts` to resolve the installed `integration-review` definition and its resolved ownership and pass its record evidence, or undefined, into the summary; verify a host-wiring test emits the unit for an owned definition and omits it for an absent, foreign, or disabled definition.
-- [x] 1.3 Keep the summary additive and silent on every failed condition: no field when the plan is incomplete, the definition is absent or unowned, or the record read fails; verify the existing summary tests pass unchanged and a malformed record omits only the unit.
+- [x] 1.3 Keep the summary additive and silent on every failed condition: no field when the plan is incomplete, the definition is absent or unowned, or the record read fails; return not run only for a confirmed absent record and omit the unit for an unreadable or oversized record; verify the existing summary tests pass unchanged and malformed, unreadable, or oversized records omit only the unit.
 
 ## 2. Client card — `packages/plugin-openspec/src/client/panel.ts`, `packages/plugin-openspec/src/client/index.tsx`, `packages/plugin-openspec/test/panel.test.ts`, `docs/plugins.md`
 
@@ -25,7 +25,7 @@
 
 ## 4. Follow-up — align `current` with committed inputs
 
-- [x] 4.1 Align the integration summary `current` with the archive gate for a record carrying `reviewedHead`: after the digest matches, apply the same committed-input check by reusing `reviewedRevisionError` from `packages/plugin-workflows/src/host/evidence.ts`; verify `packages/plugin-workflows/test/review-status.test.ts` covers a committed implementation edit followed by a restored worktree, a not-contained or invalid `reviewedHead`, an unchanged reviewed revision, and a record without `reviewedHead`.
+- [x] 4.1 Align the integration summary `current` with the archive gate: for a standard `PASS` reuse `verifyIntegrationCoverage` from `packages/plugin-workflows/src/host/merge-authorization.ts` so reviewer binding, scoped or full digest, a verified clean base update, and an outstanding `review-required` conflict resolution match the gate; keep separate digest-based currentness for `FINDINGS` and `ERROR` and the `reviewedRevisionError` committed-input check for a record carrying `reviewedHead`; verify `packages/plugin-workflows/test/review-status.test.ts` covers a clean base update changing an owned path versus a self edit, a new conflict at unchanged HEAD and digest, a committed implementation edit followed by a restored worktree, a not-contained or invalid `reviewedHead`, an unchanged reviewed revision, and a record without `reviewedHead`.
 - [x] 4.2 After the source changes, run `pnpm build` and `pnpm gen`, commit the regenerated `packages/plugin-workflows/lib/**` and vendored `packages/setup/**` copies, and verify `pnpm gen:check` and `git diff --exit-code` show no drift.
 
 ## Workflow follow-up
