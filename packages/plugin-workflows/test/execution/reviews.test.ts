@@ -3050,6 +3050,7 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       reviewOwnedPaths(reviewedPlan, {}),
       reviewedHead,
       defaultGit,
+      AbortSignal.timeout(60_000),
     )
     const integrationDigest =
       integrationSpecDigest === undefined || integrationTree === undefined
