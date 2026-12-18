@@ -241,8 +241,11 @@ The persisted refusal predicate requires all of the following.
 A bare mention of `CYBER_POLICY` in arbitrary record content does not qualify.
 
 The scheduler's existing transient retry branch remains responsible for
-transport retries and fallback selection. A policy refusal never reaches
-`nextReviewer()` because its result is permanent.
+ordinary transport retries and fallback selection. A policy refusal never
+reaches `nextReviewer()` because its result is permanent. A transient
+failure during host-confirmed policy recovery remains transient for
+diagnostics and follows the single-activation restriction in Decision 7
+before retry scheduling or fallback selection.
 
 **Rationale.** `permission` already expresses the required queue behavior.
 The specific code carries the additional information needed for permanent
@@ -428,7 +431,8 @@ path and preserves the existing record.
 
 A matching `PASS` continues to settle without another reviewer. Existing
 `FINDINGS`, ordinary terminal `ERROR`, and retryable transport behavior
-remain unchanged.
+remain unchanged outside the host-confirmed policy recovery exception
+defined in Decision 7.
 
 **Rationale.** A check limited to the model tool would leave scheduler,
 recovery, batch, and automatic entry points capable of repeating the same
@@ -481,7 +485,8 @@ The command will:
 8. Under the existing admission serialization, verify that the refusal,
    selected inputs, reviewer fingerprint, and originating host context are
    still current. Reject a stale confirmation.
-9. Admit one fresh round through the normal review start path.
+9. Admit one fresh round through the normal review start path with
+   authorization for exactly one reviewer activation attempt.
 
 The confirmation is a host-owned, single-use authorization bound to the
 specific refused record, reviewed-input identity, current reviewer
@@ -492,14 +497,71 @@ A persisted run id, explicit request marker, prior affirmative answer,
 or interrupted review step cannot establish that authorization.
 
 Carry the authorization through initial admission and the final scheduler
-check for that round only. Consume it before reviewer activation. Discard
-it on cancellation, supersession, host disposal, or failed admission.
-A host restart invalidates any remaining authorization, including one
-whose reviewer had not yet activated.
+check for that round only. Consume it immediately before dispatching the
+reviewer activation attempt. A provider rejection, diagnostic-free stop,
+timeout, or other transient failure cannot restore the authorization.
+Discard any unused authorization on cancellation, supersession, host
+disposal, or failed admission. A host restart invalidates any remaining
+authorization, including one whose reviewer had not yet activated.
+
+Retain the association between the active recovery attempt and the
+refused record in the host's execution context after consumption. This
+association identifies the applicable settlement rules and cannot
+authorize another activation.
 
 The authoritative refusal remains effective while an authorized round
 has not published a replacement outcome. Admission of the authorized
 round does not remove or invalidate the refusal record.
+
+**Transient failure during confirmed recovery**
+
+Suppose run A published a `CYBER_POLICY` refusal at digest D and the
+operator confirmed run B against the same reviewed inputs. If B fails
+transiently while A remains current, the refusal takes precedence over
+the ordinary transport retry and fallback rules in Decisions 3 and 6.
+
+Apply this restriction at both retry decisions.
+
+- In `review-queue.ts`, a transient rejection of B's dispatch must leave
+  the retry path before scheduling another start or backoff timer.
+- In `review-scheduler.ts`, a transient attempt result must leave the
+  retry path before calling `nextReviewer()`, changing the reviewer
+  assignment, or calling `scheduleRetry()`.
+
+Preserve B's actual failure class and transient flag in its run
+diagnostics. For example, an accepted `codex` reviewer that stops without
+a diagnostic remains `provider-not-started` with `transient: true`.
+The remaining `maxAttempts` budget grants no additional activation.
+
+Settle B once as unsuccessful through the existing queue lifecycle.
+Preserve ownership checks, cancellation, thread evidence, teardown,
+snapshot cleanup, and protection against late results. Do not send this
+transient outcome through ordinary replacement verdict publication.
+B produces no authoritative review record, approval, or eligible pending
+explicit retry.
+
+A's refusal remains authoritative with its original publishing run
+identity, digest, reviewer evidence, attempt count, failure class, and
+policy diagnostic. Preserve the existing authoritative record in place.
+If an eligible newer outcome has already superseded A, reconciliation
+uses that outcome and must never restore A over it.
+
+A new activation against the unchanged refused inputs requires a new
+host-confirmed authorization against the current refusal. An eligible
+reviewed-input change follows ordinary admission. Neither path renews
+B's consumed authorization.
+
+**Rationale.** The transient classification describes the provider
+failure. The operator confirmation determines whether another activation
+is permitted. Keeping those decisions separate preserves accurate
+diagnostics and prevents an available transport budget from silently
+expanding the operator's authorization.
+
+**Alternative considered.** Allowing ordinary retries within B would
+permit additional reviewer activations and automatic selection of
+`flash` while A remains authoritative. Checking admission only when the
+next attempt starts would already allow fallback selection and retry
+scheduling. Enforce the restriction before either decision.
 
 Consider the following recovery sequence.
 
@@ -836,6 +898,14 @@ rounds. Only a current `PASS` satisfies the review obligation.
   the record, reviewed inputs, reviewer fingerprint, and live coverage after
   the answer. Reject changed evidence and consume authorization once.
 
+- [A transient recovery failure consumes additional attempts or silently
+  selects a fallback reviewer] → Consume the authorization before the
+  first dispatch and enforce its single-activation boundary in both the
+  queue's failed-start path and the scheduler's completed-attempt path.
+  Preserve the transient diagnostic on the recovery run and retain the
+  authoritative refusal without publishing a replacement outcome.
+  A genuine temporary outage may require another operator confirmation.
+
 - [A host restart reactivates an interrupted operator-confirmed round
   against unchanged refused inputs] → Keep authorization bound to the
   originating host lifetime and preserve the authoritative refusal until
@@ -903,8 +973,34 @@ in the local record.
 
 Use negative fixtures for generic `UNKNOWN`, unrelated permission errors,
 untrusted text containing `CYBER_POLICY`, and ordinary transient capacity
-failures. Verify that eligible transient failures still exercise bounded
-retry and the configured fallback.
+failures. Verify that eligible ordinary transient failures still exercise
+bounded retry and the configured fallback.
+
+Add a paired regression using the shipped `codex` reviewer, its `flash`
+fallback, an enabled review queue, and `maxAttempts` set to 3.
+
+1. Publish run A's authoritative `CYBER_POLICY` refusal at digest D.
+2. Obtain a fresh host confirmation and activate run B once against D.
+3. End B's first `codex` activation without a provider diagnostic.
+4. Assert one attempt in B with `provider-not-started` and
+   `transient: true`, one unsuccessful queue settlement, and consumed
+   authorization.
+5. Assert zero fallback selections, zero `flash` activations, zero
+   additional `codex` activations, and zero scheduled retry timers.
+6. Verify that A's authoritative record remains unchanged and that B
+   publishes no replacement record, approval, or eligible pending retry.
+7. Advance retry timers and repeat close, ordinary start, and recovery
+   evaluation. Assert zero additional activations.
+8. Verify in separate cases that a fresh host confirmation or an eligible
+   reviewed-input change permits a new round through normal admission.
+
+Exercise the corresponding queue path with a transient rejection of B's
+initial dispatch. Verify that the consumed authorization cannot schedule
+another start and that A remains authoritative.
+
+Run the diagnostic-free stop control without a current policy refusal.
+Verify that ordinary backoff and fallback selection still dispatch
+`flash` on the next eligible attempt.
 
 ### Admission, settlement, and recovery
 

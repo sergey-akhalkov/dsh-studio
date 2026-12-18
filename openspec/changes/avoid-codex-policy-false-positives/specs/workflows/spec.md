@@ -208,6 +208,12 @@ reject a `PASS` containing a P0, and never convert `FINDINGS` or `ERROR` into ap
 An explicit `CYBER_POLICY` refusal SHALL settle the affected review as a terminal `ERROR` without
 accepting partial reviewer output as a verdict.
 
+When a host-confirmed policy recovery attempt fails transiently while the original refusal
+remains current, the engine SHALL settle the recovery run once with its own failure diagnostics
+and MUST NOT publish a replacement review record or approval. This exception takes precedence
+over the general failure publication rules in `Review executor` and `Asynchronous review runs`.
+The original refusal SHALL remain authoritative.
+
 #### Scenario: Passing review
 
 - **WHEN** the reviewer returns zero P0/P1 findings with the matching digest in the reviewing session
@@ -253,7 +259,7 @@ accepting partial reviewer output as a verdict.
 
 #### Scenario: A failure without a verdict remains retryable
 
-- **WHEN** a start, transport, or discarded-input failure produces no verdict and carries no explicit cybersecurity policy refusal
+- **WHEN** a start, transport, or discarded-input failure produces no verdict, carries no explicit cybersecurity policy refusal, and occurs outside host-confirmed recovery of a current policy refusal
 - **THEN** the engine retains the existing retry behavior
 - **AND** an `ERROR` is terminal when its attempt produced unusable output or established an explicit `CYBER_POLICY` refusal
 
@@ -264,19 +270,42 @@ accepting partial reviewer output as a verdict.
 - **AND** it publishes no `PASS`, committed approval, or synthetic finding
 - **AND** the review obligation remains due
 
+#### Scenario: Transient recovery failure preserves the authoritative refusal
+
+- **WHEN** run A publishes a `CYBER_POLICY` refusal, the operator confirms recovery run B against the same reviewed inputs, and B fails transiently before publishing an authoritative outcome
+- **THEN** B settles once as unsuccessful with its actual transient failure class and attempt count in its run diagnostics
+- **AND** B publishes no replacement `ERROR`, `FINDINGS`, `PASS`, or committed approval
+- **AND** A's refusal record retains its publishing run identity, digest, reviewer identity, attempt count, `permission` failure class, and `CYBER_POLICY` diagnostic
+- **AND** the review unit remains due and unapproved under A's refusal
+
 ### Requirement: Review failure classification and retry
 
 The queue SHALL classify a failed start or run as transient (`child-limit`, `provider-not-started`,
 `timeout`) or permanent (`invalid-output`, `config`, `permission`, `reviewed-inputs-changed`).
-An unclassified failure SHALL retain its existing `unknown` classification. Transient classes SHALL
-retry up to `maxAttempts` (default 3) with bounded exponential backoff and jitter, and a queued run
-SHALL re-check its prepared inputs and re-prepare once before starting when they changed. A permanent
-class MUST NOT retry. An explicit `CYBER_POLICY` failure SHALL be classified as permanent
-`permission` and SHALL retain its distinct failure code through settlement and recovery.
+An unclassified failure SHALL retain its existing `unknown` classification. Outside host-confirmed
+recovery of a current policy refusal, transient classes SHALL retry up to `maxAttempts` (default 3)
+with bounded exponential backoff and jitter. A queued run SHALL re-check its prepared inputs and
+re-prepare once before starting when they changed. A permanent class MUST NOT retry. An explicit
+`CYBER_POLICY` failure SHALL be classified as permanent `permission` and SHALL retain its distinct
+failure code through settlement and recovery.
+
+One host-confirmed policy recovery authorization SHALL permit exactly one reviewer activation
+attempt against the confirmed inputs and reviewer configuration. The engine SHALL consume the
+authorization immediately before dispatch, including when the provider rejects the start.
+
+While the original refusal remains current, a transient failure of that attempt SHALL retain
+its actual transient classification but MUST NOT schedule a retry, select a fallback reviewer,
+or authorize another activation. This restriction takes precedence over ordinary transient
+retry rules for failed starts and completed attempts, including `Review queue admission`,
+`Parallel review admission`, and `Owned task-review gate`.
+
+The failed recovery SHALL preserve the authoritative refusal under the review verdict contract.
+Another activation SHALL require a fresh host-confirmed authorization or an eligible change to
+the reviewed inputs. Remaining transport attempts MUST NOT establish authorization.
 
 #### Scenario: Child limit retries
 
-- **WHEN** a start fails with the active-child-limit error
+- **WHEN** a start outside host-confirmed policy recovery fails with the active-child-limit error
 - **THEN** the run waits with backoff, retries, and records the attempt and class
 
 #### Scenario: Queued inputs are re-checked
@@ -325,9 +354,30 @@ class MUST NOT retry. An explicit `CYBER_POLICY` failure SHALL be classified as 
 
 #### Scenario: Transient fallback remains available
 
-- **WHEN** a reviewer encounters an eligible transient failure with attempts remaining and a configured fallback reviewer
+- **WHEN** a reviewer outside host-confirmed policy recovery encounters an eligible transient failure with attempts remaining and a configured fallback reviewer
 - **THEN** the scheduler retains its existing bounded retry and fallback behavior
 - **AND** the resulting record identifies the reviewer that actually executed the settled attempt
+
+#### Scenario: Confirmed recovery stops without a diagnostic
+
+- **WHEN** run A publishes a `CYBER_POLICY` refusal at digest D, the operator confirms run B at D, and B's first `codex` activation stops without a diagnostic with `maxAttempts` set to 3 and `flash` configured as fallback
+- **THEN** B records one attempt classified as `provider-not-started` with `transient: true`
+- **AND** the authorization is consumed and the scheduler selects no fallback reviewer
+- **AND** no retry timer is armed, no second `codex` activation occurs, and `flash` receives zero activations
+- **AND** A remains authoritative and B produces no replacement review record or eligible pending retry
+- **AND** repeated close, start, and recovery evaluation permit no further activation until a new host-confirmed authorization or an eligible reviewed-input change
+
+#### Scenario: Confirmed recovery start is rejected transiently
+
+- **WHEN** a host-confirmed recovery consumes its authorization and the provider rejects the activation attempt with a transient start failure while the original refusal remains current
+- **THEN** the queue retains the actual failure classification and settles the unsuccessful recovery once
+- **AND** it schedules no retry, selects no fallback reviewer, and preserves the original refusal
+- **AND** the rejected start does not restore the consumed authorization
+
+#### Scenario: Ordinary diagnostic-free stop retains fallback
+
+- **WHEN** an ordinary `codex` review without a current policy refusal stops without a diagnostic with attempts remaining and `flash` configured as fallback
+- **THEN** the failure remains transient `provider-not-started` and the scheduler selects `flash` for the next eligible attempt under the existing backoff rules
 
 #### Scenario: Policy settlement is observable once
 
