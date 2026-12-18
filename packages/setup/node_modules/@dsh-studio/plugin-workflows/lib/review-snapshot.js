@@ -3,13 +3,26 @@ import { existsSync } from 'node:fs';
 import { appendFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { specDigest } from './evidence.js';
-import { repositoryRoot, repositoryRootStrict } from './git.js';
+import { GitError, repositoryRoot, repositoryRootStrict } from './git.js';
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
  * review input set, its lease, and the stale-snapshot sweep.
  */
 export const SNAPSHOT_DIR = '.dsh/workflows/snapshots';
 export const SCRATCH_DIR = '.dsh/workflows/scratch';
+function isMissingPathError(error) {
+    const code = error?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+}
+function throwIfAborted(signal, error) {
+    if (!signal.aborted)
+        return;
+    if (signal.reason !== undefined)
+        throw signal.reason;
+    if (error !== undefined)
+        throw error;
+    throw new Error('the review snapshot preparation was aborted');
+}
 const SNAPSHOT_LEASE_MS = 5 * 60_000;
 const SNAPSHOT_REFRESH_MS = 30_000;
 const SNAPSHOT_SWEEP_MS = 10 * 60_000;
@@ -674,9 +687,12 @@ async function writeInputTree(root, relChange, runGit, signal, scratch, ownedPat
         try {
             await lstat(resolve(root, path));
         }
-        catch {
-            // A tracked path deleted from the worktree is what a live review sees.
-            continue;
+        catch (error) {
+            // A tracked path deleted from the worktree is what a live review sees;
+            // any other read failure leaves the input set incomplete.
+            if (isMissingPathError(error))
+                continue;
+            throw error;
         }
         paths.push(path);
     }
@@ -793,7 +809,8 @@ async function ensureScratchIgnored(root, cwd, runGit, signal) {
             await runGit(['check-ignore', '-q', '--no-index', '.dsh'], cwd, signal);
             return true;
         }
-        catch {
+        catch (error) {
+            throwIfAborted(signal, error);
             return false;
         }
     };
@@ -816,7 +833,8 @@ async function ensureScratchIgnored(root, cwd, runGit, signal) {
             await appendFile(file, `${separator}.dsh/\n`, 'utf8');
         }
     }
-    catch {
+    catch (error) {
+        throwIfAborted(signal, error);
         return false;
     }
     return ignored();
@@ -836,7 +854,9 @@ async function changeCopyFilter(changeDir, source) {
     try {
         return !(await lstat(source)).isSymbolicLink();
     }
-    catch {
+    catch (error) {
+        if (!isMissingPathError(error))
+            throw error;
         return false;
     }
 }
@@ -891,7 +911,8 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             return unavailable('unmerged-index');
         }
     }
-    catch {
+    catch (error) {
+        throwIfAborted(signal, error);
         return unavailable('unmerged-index');
     }
     const worktree = resolve(cwd, SNAPSHOT_DIR, name);
@@ -927,8 +948,17 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
                     .toString('utf8')
                     .trim();
             }
-            catch {
-                parent = undefined;
+            catch (error) {
+                // Only a proven unborn HEAD has no parent; every other read error is
+                // the commit stage failing, never a parentless snapshot.
+                if (error instanceof GitError &&
+                    error.exitCode === 128 &&
+                    /Needed a single revision|unknown revision|bad revision|ambiguous argument 'HEAD'/u.test(error.message)) {
+                    parent = undefined;
+                }
+                else {
+                    throw error;
+                }
             }
             const commit = (await runGit([
                 '-c',
@@ -976,10 +1006,12 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
                 threadSequence,
             };
         }
-        catch {
+        catch (error) {
             // The category was decided before this cleanup: a failed removal cannot
             // replace the decisive stage.
             await discardSnapshotUnlocked(cwd, name, key, runGit).catch(() => undefined);
+            if (signal.aborted)
+                throw signal.reason ?? error;
             return unavailable(stage);
         }
     });
@@ -1000,9 +1032,21 @@ async function inputStat(path) {
         return '[missing]';
     }
 }
+async function inputDirectoryStat(path) {
+    try {
+        const info = await stat(path, { bigint: true });
+        return `dir:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    }
+    catch {
+        return undefined;
+    }
+}
 async function inputSignature(root, excludes = new Set()) {
     const entries = new Map();
     async function walk(directory, prefix) {
+        const directorySignature = await inputDirectoryStat(directory);
+        if (directorySignature !== undefined)
+            entries.set(directory, directorySignature);
         let dirents;
         try {
             dirents = await readdir(directory, { withFileTypes: true });
@@ -1045,6 +1089,26 @@ async function gitInputSignature(root, runGit, signal) {
         if (path === '' || ignoredForDigest(path))
             continue;
         entries.set(resolve(root, path), await inputStat(resolve(root, path)));
+    }
+    // A file created and removed between two checks leaves file entries intact;
+    // the containing directory's own mutation still reveals the transient input.
+    const directories = new Set([root]);
+    for (const absolute of [...entries.keys()]) {
+        let parent = dirname(absolute);
+        for (;;) {
+            directories.add(parent);
+            if (parent === root)
+                break;
+            const next = dirname(parent);
+            if (next === parent)
+                break;
+            parent = next;
+        }
+    }
+    for (const directory of directories) {
+        const directorySignature = await inputDirectoryStat(directory);
+        if (directorySignature !== undefined)
+            entries.set(directory, directorySignature);
     }
     return { root, entries };
 }
@@ -1089,7 +1153,8 @@ export function changedInputPaths(signature, current) {
     return [...changed].sort();
 }
 function toRelative(root, path) {
-    return relative(root, path).split(sep).join('/');
+    const rel = relative(root, path).split(sep).join('/');
+    return rel === '' ? '.' : rel;
 }
 /** Stable hash of the source input set a queued review re-checks before start. */
 export function signatureHash(signature) {

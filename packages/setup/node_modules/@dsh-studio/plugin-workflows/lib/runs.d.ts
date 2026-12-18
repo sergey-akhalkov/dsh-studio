@@ -71,6 +71,10 @@ export declare function reviewDurationsView(phases: ReviewPhases | undefined, co
 export declare function resetReviewAttemptPhases(run: WorkflowRun, stepId: string): WorkflowRun;
 /** Drop a superseded attempt's confirmed activation, keeping its preparation. */
 export declare function resetReviewActivation(run: WorkflowRun, stepId: string): WorkflowRun;
+/** Drop the terminal review outcomes that a reopened step no longer proves. */
+export declare function clearReviewOutcomePhases(phases: ReviewPhases | undefined): ReviewPhases | undefined;
+/** Clear terminal review outcome phases on one reopened review step. */
+export declare function resetReviewOutcomePhases(run: WorkflowRun, stepId: string): WorkflowRun;
 /** What satisfied one step. */
 export interface RunEvidence {
     readonly kind: string;

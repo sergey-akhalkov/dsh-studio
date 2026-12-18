@@ -44,14 +44,14 @@ import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
-import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
+import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, passContractOf, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
-import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
+import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
@@ -2126,6 +2126,7 @@ export function apply(ctx, config = {}, observers) {
      * status. No PASS is synthesized and no record is written.
      */
     const coverageStepOf = (definition) => definition.steps.find((step) => step.id === 'complete-review' &&
+        step.executor === 'main' &&
         step.evidence?.kind === 'check' &&
         step.evidence.source === 'task-review-coverage');
     /** Automatic completion runs only an effectively owned completion step. */
@@ -2137,6 +2138,26 @@ export function apply(ctx, config = {}, observers) {
         const resolved = resolveOwnership(definition, legacy.installed, legacy.enabled);
         const ownership = resolved.steps.find((entry) => entry.id === step.id)?.ownership ?? resolved.ownership;
         return ownership === 'own';
+    };
+    /**
+     * A settled review step with recorded evidence must still satisfy its PASS
+     * contract at that same record before automatic completion relies on it.
+     */
+    const reviewPassEvidenceCurrent = async (workspace, run, reviewStep) => {
+        const stored = run.steps.find((step) => step.id === reviewStep.id);
+        if (stored?.state !== 'done' || stored.evidence?.kind !== 'record')
+            return true;
+        const contract = passContractOf(reviewStep.evidence ?? { kind: 'declaration' });
+        if (contract === undefined)
+            return true;
+        const check = await verifyEvidence(contract, {
+            workspace,
+            values: run.context,
+            runGit: defaultGit,
+        });
+        return (check.ok &&
+            (stored.evidence.path === undefined || check.evidence.path === stored.evidence.path) &&
+            (stored.evidence.digest === undefined || check.evidence.digest === stored.evidence.digest));
     };
     /** Record the observed coverage boundary; settlement is stamped after the write. */
     const stampReviewCoverage = (run, definition, at) => {
@@ -2482,6 +2503,43 @@ export function apply(ctx, config = {}, observers) {
         // keep its pending step and interrupted status.
         if (pendingIndex !== -1 && pendingIndex < reviewIndex)
             return undefined;
+        if (!(await reviewPassEvidenceCurrent(workspace, run, reviewStep)))
+            return undefined;
+        const recordedCoverage = (() => {
+            const coverageStep = coverageStepOf(definition);
+            if (coverageStep === undefined || coverageStep.evidence === undefined)
+                return undefined;
+            const review = run.steps.find((entry) => entry.id === reviewStep.id);
+            const coverage = run.steps.find((entry) => entry.id === coverageStep.id);
+            if (review?.state !== 'done' ||
+                coverage?.state !== 'done' ||
+                review.phases?.coverageAt === undefined ||
+                review.phases.settledAt !== undefined) {
+                return undefined;
+            }
+            return coverageStep;
+        })();
+        if (recordedCoverage !== undefined) {
+            // The coverage write was persisted but the settlement write was interrupted:
+            // revalidate both current evidence sets before the shared finalizer commits.
+            const change = typeof run.context.name === 'string' ? run.context.name : undefined;
+            if (change === undefined ||
+                !reviewedUnitCurrent(workspace, change, run.context) ||
+                !completionOwnedByEngine(definition)) {
+                return undefined;
+            }
+            const check = await verifyEvidence(recordedCoverage.evidence ?? { kind: 'declaration' }, {
+                workspace,
+                values: run.context,
+                runGit: defaultGit,
+            });
+            if (!check.ok ||
+                check.evidence.kind !== 'check' ||
+                check.evidence.callId !== 'task-review-coverage') {
+                return undefined;
+            }
+            return { ...run };
+        }
         const remaining = await settleRemaining(run);
         return remaining === run ? undefined : remaining;
     };
@@ -2491,7 +2549,7 @@ export function apply(ctx, config = {}, observers) {
      * reclaim re-verifies the pending steps on each close, session-independently
      * and under the run's lock; it writes only a settlement, never a record.
      */
-    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs) => {
+    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs, stopped) => {
         const settledById = new Map();
         const candidates = runs.filter((run) => {
             // Another session's run is never advanced by this close; the exception is
@@ -2514,13 +2572,15 @@ export function apply(ctx, config = {}, observers) {
                 return false;
             if (disposalFenced.has(run.id) || endedRunIds.has(run.id))
                 return false;
+            if (stopped())
+                return false;
             return !endedSessionIds.has(run.session);
         });
         for (const candidate of candidates) {
             try {
                 const generation = runGeneration(candidate.id);
                 await withRunLock(workspace, candidate.id, async () => {
-                    if (pluginDisposed || runGeneration(candidate.id) !== generation)
+                    if (pluginDisposed || stopped() || runGeneration(candidate.id) !== generation)
                         return;
                     const current = await readAuthenticatedRun(workspace, candidate.id, auth);
                     if (current === undefined ||
@@ -2533,6 +2593,7 @@ export function apply(ctx, config = {}, observers) {
                         disposalFenced.has(current.id) ||
                         endedSessionIds.has(current.session) ||
                         pluginDisposed ||
+                        stopped() ||
                         runGeneration(candidate.id) !== generation) {
                         return;
                     }
@@ -2541,10 +2602,13 @@ export function apply(ctx, config = {}, observers) {
                     const settled = await reconcileRecoveredRun(workspace, current);
                     if (settled === undefined || settled === current)
                         return;
+                    if (stopped())
+                        return;
                     if (endedRunIds.has(current.id) ||
                         disposalFenced.has(current.id) ||
                         endedSessionIds.has(current.session) ||
                         pluginDisposed ||
+                        stopped() ||
                         runGeneration(candidate.id) !== generation) {
                         return;
                     }
@@ -2557,6 +2621,7 @@ export function apply(ctx, config = {}, observers) {
                                 disposalFenced.has(current.id) ||
                                 endedSessionIds.has(current.session) ||
                                 pluginDisposed ||
+                                stopped() ||
                                 runGeneration(candidate.id) !== generation ||
                                 reviewScheduler.publicationsBusy(workspace) ||
                                 reviewScheduler.hasPendingRollback(workspace),
@@ -2575,6 +2640,7 @@ export function apply(ctx, config = {}, observers) {
                         disposalFenced.has(current.id) ||
                         endedSessionIds.has(current.session) ||
                         pluginDisposed ||
+                        stopped() ||
                         runGeneration(candidate.id) !== generation).catch(() => false);
                     if (!published)
                         return;
@@ -2662,86 +2728,142 @@ export function apply(ctx, config = {}, observers) {
         const auth = storedAuth;
         if (auth === undefined || pluginDisposed)
             return;
-        // Wait for an in-flight publication/rollback transaction to finish before
-        // reading approvals: temporary approvals must never satisfy coverage.
-        await reviewScheduler.whenPublicationsSettled(workspace);
-        if (pluginDisposed || reviewScheduler.hasPendingRollback(workspace))
-            return;
-        // An archived change cannot advance or be recreated by a completion check.
-        const activeAtRequest = await activeChangeNames(workspace).catch(() => undefined);
-        if (activeAtRequest === undefined || !activeAtRequest.has(change))
-            return;
-        let runs;
-        try {
-            const listing = await listAuthenticatedRunsReporting(workspace, auth);
-            if (!listing.complete)
+        for (let pass = 0; pass < 8; pass += 1) {
+            // Wait for an in-flight publication/rollback transaction to finish before
+            // reading approvals: temporary approvals must never satisfy coverage.
+            await reviewScheduler.whenPublicationsSettled(workspace);
+            if (pluginDisposed || reviewScheduler.hasPendingRollback(workspace))
                 return;
-            runs = listing.runs;
-        }
-        catch {
-            return;
-        }
-        const definitions = await definitionsFor(workspace).catch(() => []);
-        for (const run of runs) {
-            if (run.context.name !== change)
-                continue;
-            if (run.status !== 'running' && run.status !== 'blocked' && run.status !== 'interrupted') {
-                continue;
+            // An archived change cannot advance or be recreated by a completion check.
+            const activeAtRequest = await activeChangeNames(workspace).catch(() => undefined);
+            if (activeAtRequest === undefined || !activeAtRequest.has(change))
+                return;
+            let runs;
+            try {
+                const listing = await stableRuns(workspace, auth);
+                if (!listing.stable)
+                    return;
+                runs = listing.runs;
             }
-            const definition = definitions.find((entry) => entry.id === run.definition.id);
-            if (definition === undefined)
-                continue;
-            const reviewStep = definition.steps.find((step) => step.executor === 'review');
-            if (reviewStep === undefined)
-                continue;
-            const pending = pendingStep(run);
-            const coverage = coverageStepOf(definition);
-            if (coverage === undefined)
-                continue;
-            if (pending !== coverage.id && pending !== reviewStep.id)
-                continue;
-            await withRunLock(workspace, run.id, async () => {
-                const generation = runGeneration(run.id);
-                const current = await readAuthenticatedRun(workspace, run.id, auth);
-                if (current === undefined)
-                    return;
-                const sessionGenerationAtStart = sessionGeneration(current.session);
-                if (current.status !== 'running' &&
-                    current.status !== 'blocked' &&
-                    current.status !== 'interrupted') {
-                    return;
+            catch {
+                return;
+            }
+            const definitions = await definitionsFor(workspace).catch(() => []);
+            let retryForPublication = false;
+            for (const run of runs) {
+                if (run.context.name !== change)
+                    continue;
+                if (run.status !== 'running' && run.status !== 'blocked' && run.status !== 'interrupted') {
+                    continue;
                 }
-                const sessionStopped = () => {
-                    const turn = turns.get(current.session) ?? recoveredTurns.get(current.session);
-                    return turn !== undefined && turnCancelled(current.session, turn);
-                };
-                const fenced = () => pluginDisposed ||
-                    runGeneration(run.id) !== generation ||
-                    sessionGeneration(current.session) !== sessionGenerationAtStart ||
-                    endedRunIds.has(current.id) ||
-                    disposalFenced.has(current.id) ||
-                    endedSessionIds.has(current.session) ||
-                    sessionStopped() ||
-                    reviewScheduler.publicationsBusy(workspace) ||
-                    reviewScheduler.hasPendingRollback(workspace);
-                const checkActive = async () => {
-                    const names = await activeChangeNames(workspace).catch(() => undefined);
-                    return names !== undefined && names.has(change);
-                };
-                if (fenced())
-                    return;
-                if (!(await checkActive()) || fenced())
-                    return;
-                const settled = await reconcileRecoveredRun(workspace, current);
-                const base = settled ?? current;
-                if (fenced())
-                    return;
-                await finalizeCoverageSettlement(workspace, base, definition, auth, {
-                    expectedUpdatedAt: current.updatedAt,
-                    guard: fenced,
-                    checkActive,
-                });
-            }).catch(() => undefined);
+                const definition = definitions.find((entry) => entry.id === run.definition.id);
+                if (definition === undefined)
+                    continue;
+                const reviewStep = definition.steps.find((step) => step.executor === 'review');
+                if (reviewStep === undefined)
+                    continue;
+                const coverage = coverageStepOf(definition);
+                if (coverage === undefined)
+                    continue;
+                const reviewStored = run.steps.find((step) => step.id === reviewStep.id);
+                const coverageStored = run.steps.find((step) => step.id === coverage.id);
+                if ((reviewStarting.has(run.id) || reviewScheduler.liveRunById(run.id) !== undefined) &&
+                    (reviewStored?.state === 'open' || reviewStored?.state === 'blocked')) {
+                    continue;
+                }
+                const pending = pendingStep(run);
+                const coverageRecordedPendingSettlement = coverageStored?.state === 'done' &&
+                    reviewStored?.phases?.coverageAt !== undefined &&
+                    reviewStored?.phases?.settledAt === undefined;
+                if (pending !== coverage.id &&
+                    pending !== reviewStep.id &&
+                    !coverageRecordedPendingSettlement) {
+                    continue;
+                }
+                let retryThis = false;
+                await withRunLock(workspace, run.id, async () => {
+                    const generation = runGeneration(run.id);
+                    const current = await readAuthenticatedRun(workspace, run.id, auth);
+                    if (current === undefined)
+                        return;
+                    const currentReview = current.steps.find((step) => step.id === reviewStep.id);
+                    const currentCoverage = current.steps.find((step) => step.id === coverage.id);
+                    const currentPending = pendingStep(current);
+                    const currentCoverageRecorded = currentCoverage?.state === 'done' &&
+                        currentReview?.phases?.coverageAt !== undefined &&
+                        currentReview?.phases?.settledAt === undefined;
+                    if (currentPending !== coverage.id &&
+                        currentPending !== reviewStep.id &&
+                        !currentCoverageRecorded) {
+                        return;
+                    }
+                    if ((reviewStarting.has(current.id) ||
+                        reviewScheduler.liveRunById(current.id) !== undefined) &&
+                        (currentReview?.state === 'open' || currentReview?.state === 'blocked')) {
+                        return;
+                    }
+                    const sessionGenerationAtStart = sessionGeneration(current.session);
+                    if (current.status !== 'running' &&
+                        current.status !== 'blocked' &&
+                        current.status !== 'interrupted') {
+                        return;
+                    }
+                    const sessionStopped = () => {
+                        const turn = turns.get(current.session) ?? recoveredTurns.get(current.session);
+                        return turn !== undefined && turnCancelled(current.session, turn);
+                    };
+                    const otherFence = () => pluginDisposed ||
+                        runGeneration(run.id) !== generation ||
+                        sessionGeneration(current.session) !== sessionGenerationAtStart ||
+                        endedRunIds.has(current.id) ||
+                        disposalFenced.has(current.id) ||
+                        endedSessionIds.has(current.session) ||
+                        sessionStopped() ||
+                        reviewScheduler.hasPendingRollback(workspace);
+                    let publicationSeen = false;
+                    const fenced = () => {
+                        if (!pluginDisposed && reviewScheduler.publicationsBusy(workspace)) {
+                            publicationSeen = true;
+                        }
+                        return otherFence() || reviewScheduler.publicationsBusy(workspace);
+                    };
+                    const checkActive = async () => {
+                        const names = await activeChangeNames(workspace).catch(() => undefined);
+                        return names !== undefined && names.has(change);
+                    };
+                    if (otherFence())
+                        return;
+                    if (!(await checkActive()) || otherFence())
+                        return;
+                    if (reviewScheduler.publicationsBusy(workspace)) {
+                        retryThis = true;
+                        return;
+                    }
+                    if (!(await reviewPassEvidenceCurrent(workspace, current, reviewStep)))
+                        return;
+                    const settled = await reconcileRecoveredRun(workspace, current);
+                    const base = settled ?? current;
+                    if (otherFence())
+                        return;
+                    if (reviewScheduler.publicationsBusy(workspace)) {
+                        retryThis = true;
+                        return;
+                    }
+                    await finalizeCoverageSettlement(workspace, base, definition, auth, {
+                        expectedUpdatedAt: current.updatedAt,
+                        guard: fenced,
+                        checkActive,
+                    });
+                    if (publicationSeen && !otherFence())
+                        retryThis = true;
+                }).catch(() => undefined);
+                if (retryThis) {
+                    retryForPublication = true;
+                    break;
+                }
+            }
+            if (!retryForPublication)
+                return;
         }
     };
     /** Mark unfinished runs from a previous process interrupted, never completed. */
@@ -2807,6 +2929,41 @@ export function apply(ctx, config = {}, observers) {
                                 return names !== undefined && names.has(change);
                             },
                         }).catch(() => undefined);
+                    }
+                }
+                if (!pluginDisposed) {
+                    // An interrupted task review can owe only its coverage completion.
+                    // Include it in the existing completion check on load, under the same
+                    // evidence, active-change, and lifecycle guards as any other advance.
+                    const definitions = await definitionsFor(workspace).catch(() => []);
+                    const completable = new Set();
+                    const loaded = await listAuthenticatedRuns(workspace, auth).catch(() => []);
+                    for (const run of loaded) {
+                        if (run.status !== 'interrupted')
+                            continue;
+                        const change = typeof run.context.name === 'string' ? run.context.name : undefined;
+                        if (change === undefined)
+                            continue;
+                        const definition = definitions.find((entry) => entry.id === run.definition.id);
+                        if (definition === undefined)
+                            continue;
+                        const coverageStep = coverageStepOf(definition);
+                        const reviewStep = definition.steps.find((entry) => entry.executor === 'review');
+                        if (coverageStep === undefined || reviewStep === undefined)
+                            continue;
+                        const review = run.steps.find((entry) => entry.id === reviewStep.id);
+                        const coverage = run.steps.find((entry) => entry.id === coverageStep.id);
+                        if (review?.state !== 'done' || coverage === undefined)
+                            continue;
+                        const pendingCoverage = coverage.state === 'open' || coverage.state === 'blocked';
+                        const recordedCoverage = coverage.state === 'done' &&
+                            review.phases?.coverageAt !== undefined &&
+                            review.phases.settledAt === undefined;
+                        if (pendingCoverage || recordedCoverage)
+                            completable.add(change);
+                    }
+                    for (const change of completable) {
+                        await advanceEligibleCompletion(workspace, change).catch(() => undefined);
                     }
                 }
                 if (!pluginDisposed) {
@@ -3398,11 +3555,11 @@ export function apply(ctx, config = {}, observers) {
         else
             notifyJournalAppended(workspace, bounded, rows);
     };
-    const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false) => {
+    const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
         // the caller's signal before a trigger may create or persist a run.
         const stopped = () => cancelled?.() === true;
-        const eventRequestedAt = journal.time();
+        const eventRequestedAt = requestedAt ?? journal.time();
         const explicitTargets = new Map();
         const health = healthFor(workspace);
         activeSession.set(workspace, input.session);
@@ -4339,7 +4496,9 @@ export function apply(ctx, config = {}, observers) {
         })
             .catch(() => undefined);
     };
-    const record = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false) => {
+    const record = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt) => {
+        // The originating event's arrival precedes any wait behind an earlier event.
+        const arrivalAt = requestedAt ?? journal.time();
         batchClaims.begin(workspace, event.batch);
         // Observed to queued: the wait behind earlier events of the same session.
         const trace = phaseTrace(input.session);
@@ -4362,7 +4521,7 @@ export function apply(ctx, config = {}, observers) {
             try {
                 if (cancelled?.() === true)
                     return;
-                await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery);
+                await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery, arrivalAt);
             }
             catch (error) {
                 publishListenerError(workspace, error);
@@ -4407,6 +4566,7 @@ export function apply(ctx, config = {}, observers) {
             onChange: async (event) => {
                 if (pluginDisposed)
                     return;
+                const eventRequestedAt = journal.time();
                 // A live review must see any file mutation, including one restored
                 // before settle; the per-workspace epoch is its cheap proof.
                 // An approval is a review output, not a reviewed input; it must not
@@ -4463,7 +4623,7 @@ export function apply(ctx, config = {}, observers) {
                 // has no cancellation key to recheck, so leave its review start due
                 // until an owner event supplies one. An idle session has no stop to
                 // miss, so an external edit keeps its ordinary auto-start.
-                liveTurn === undefined && turn === undefined && ownerWasRunning);
+                liveTurn === undefined && turn === undefined && ownerWasRunning, false, eventRequestedAt);
             },
             onError: (error) => {
                 if (pluginDisposed)
@@ -4501,6 +4661,7 @@ export function apply(ctx, config = {}, observers) {
         });
     };
     listen(() => ctx.on('agent/pre-step', async (payload, next) => {
+        const eventRequestedAt = journal.time();
         let workspace;
         let trace;
         let beforeOperation;
@@ -4677,7 +4838,7 @@ export function apply(ctx, config = {}, observers) {
                     summary,
                     bytes: Buffer.byteLength(summary, 'utf8'),
                     truncated: false,
-                }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true));
+                }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true, false, false, eventRequestedAt));
                 if (payload.signal?.aborted === true) {
                     if (executionService.enabled) {
                         await executionService
@@ -4998,6 +5159,7 @@ export function apply(ctx, config = {}, observers) {
         return delegate();
     }));
     listen(() => ctx.on('agent/turn-stopping', async (payload) => {
+        const eventRequestedAt = journal.time();
         let workspace;
         try {
             const session = payload.agent.session;
@@ -5034,7 +5196,7 @@ export function apply(ctx, config = {}, observers) {
                 summary,
                 bytes: Buffer.byteLength(summary, 'utf8'),
                 truncated: false,
-            }, { kind: 'agent.turn-stop', subject: 'stop-attempt' }, () => payload.signal?.aborted === true);
+            }, { kind: 'agent.turn-stop', subject: 'stop-attempt' }, () => payload.signal?.aborted === true, false, false, eventRequestedAt);
         }
         catch (error) {
             // An observer never fails a turn, but its failure stays visible.
@@ -6548,13 +6710,10 @@ export function apply(ctx, config = {}, observers) {
                 if (!reviewStepIds.has(step.id))
                     return step;
                 const stored = storedSteps.get(step.id);
-                // A settlement write built from a run snapshot without the selection
-                // keeps the durable one; a step whose own preparation selected a mode
-                // is the newer fact, and its absent cause clears a replaced attempt's.
-                const reviewMode = step.reviewMode ?? stored?.reviewMode;
-                const fallbackReason = step.reviewMode !== undefined
-                    ? step.fallbackReason
-                    : (step.fallbackReason ?? stored?.fallbackReason);
+                // The selected input mode has one writer: persistReviewMode. Lifecycle
+                // writes keep the signed selection (a resume clears it before preparation).
+                const reviewMode = resuming === true ? undefined : stored?.reviewMode;
+                const fallbackReason = resuming === true ? undefined : stored?.fallbackReason;
                 const retryKnown = stored?.attempts !== undefined || live.attempts !== undefined;
                 const incoming = step.attempts;
                 const base = Math.max(stored?.attempts ?? 0, live.attempts ?? 0);
@@ -6575,7 +6734,7 @@ export function apply(ctx, config = {}, observers) {
                 // A lifecycle snapshot may predate a boundary another writer already
                 // stamped; the stored event times win and only a newer attempt's own
                 // preparation/activation replaces them.
-                const phases = mergeReviewPhases(stored?.phases, step.phases);
+                const phases = mergeReviewPhases(step.state === 'open' ? clearReviewOutcomePhases(stored?.phases) : stored?.phases, step.state === 'open' ? clearReviewOutcomePhases(step.phases) : step.phases);
                 const selectionChanged = reviewMode !== step.reviewMode ||
                     fallbackReason !== step.fallbackReason ||
                     JSON.stringify(phases) !== JSON.stringify(step.phases);
@@ -6622,25 +6781,27 @@ export function apply(ctx, config = {}, observers) {
         if (auth === undefined)
             return;
         try {
-            const stored = await readAuthenticatedRun(workspace, runId, auth);
-            if (stored === undefined)
-                return;
-            const entry = stored.steps.find((step) => step.id === stepId);
-            if (entry === undefined ||
-                (entry.reviewMode === reviewMode && entry.fallbackReason === fallbackReason)) {
-                return;
-            }
-            const { fallbackReason: _previous, ...rest } = entry;
-            const step = {
-                ...rest,
-                reviewMode,
-                ...(fallbackReason === undefined ? {} : { fallbackReason }),
-            };
-            const stamped = {
-                ...stored,
-                steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
-            };
-            await persistRun(workspace, stamped, auth, runGeneration(runId), undefined, stored.updatedAt);
+            await withRunLock(workspace, runId, async () => {
+                const stored = await readAuthenticatedRun(workspace, runId, auth);
+                if (stored === undefined)
+                    return;
+                const entry = stored.steps.find((step) => step.id === stepId);
+                if (entry === undefined ||
+                    (entry.reviewMode === reviewMode && entry.fallbackReason === fallbackReason)) {
+                    return;
+                }
+                const { fallbackReason: _previous, ...rest } = entry;
+                const step = {
+                    ...rest,
+                    reviewMode,
+                    ...(fallbackReason === undefined ? {} : { fallbackReason }),
+                };
+                const stamped = {
+                    ...stored,
+                    steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
+                };
+                await writeCommit(workspace, stamped, auth);
+            });
         }
         catch {
             // The selection is a diagnostic; a failed write never fails the review.
@@ -6651,7 +6812,7 @@ export function apply(ctx, config = {}, observers) {
      * repeated observation keeps its established event time; a replacement
      * preparation first drops the previous attempt's own facts.
      */
-    const persistReviewPhases = async (workspace, runId, stepId, phases, replaceAttempt = false) => {
+    const persistReviewPhases = async (workspace, runId, stepId, phases, replaceAttempt = false, replaceActivation = false) => {
         const auth = storedAuth;
         if (auth === undefined)
             return;
@@ -6660,7 +6821,12 @@ export function apply(ctx, config = {}, observers) {
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
                     return;
-                const stamped = stampReviewPhase(replaceAttempt ? resetReviewAttemptPhases(stored, stepId) : stored, stepId, phases);
+                const base = replaceAttempt
+                    ? resetReviewAttemptPhases(stored, stepId)
+                    : replaceActivation
+                        ? resetReviewActivation(stored, stepId)
+                        : stored;
+                const stamped = stampReviewPhase(base, stepId, phases);
                 const before = stored.steps.find((step) => step.id === stepId)?.phases;
                 const after = stamped.steps.find((step) => step.id === stepId)?.phases;
                 if (JSON.stringify(before) === JSON.stringify(after))
@@ -6938,7 +7104,7 @@ export function apply(ctx, config = {}, observers) {
                 // Attempt facts are diagnostics; a failed write never fails a review.
             }
         },
-        persistReviewPhases: (targetWorkspace, runId, stepId, phases) => persistReviewPhases(targetWorkspace, runId, stepId, phases),
+        persistReviewPhases: (targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation) => persistReviewPhases(targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation),
         resetReviewActivation: (targetWorkspace, runId, stepId) => forgetReviewActivation(targetWorkspace, runId, stepId),
     });
     ctx.effect(() => () => {
@@ -6977,6 +7143,8 @@ export function apply(ctx, config = {}, observers) {
     };
     /** A persisted reservation owned by another process must not be dispatched twice. */
     const reviewStepReserved = (run, definition) => {
+        if (run.status !== 'running' && run.status !== 'blocked')
+            return false;
         const step = definition?.steps.find((entry) => entry.executor === 'review');
         const stored = step === undefined ? undefined : run.steps.find((entry) => entry.id === step.id);
         return ((stored?.state === 'open' || stored?.state === 'blocked') &&
@@ -7134,7 +7302,7 @@ export function apply(ctx, config = {}, observers) {
                 reviewStarting.set(started.run.id, started.run);
                 try {
                     const legacy = legacySignalState();
-                    await advanceRun(workspace, started.run, definition, agent, auth, legacy.installed, legacy.enabled, turn, undefined, undefined, undefined, () => signal?.aborted === true);
+                    await advanceRun(workspace, started.run, definition, agent, auth, legacy.installed, legacy.enabled, turn, undefined, undefined, signal, () => signal?.aborted === true);
                 }
                 finally {
                     reviewStarting.delete(started.run.id);
@@ -8412,7 +8580,7 @@ export function apply(ctx, config = {}, observers) {
                     // input set is ready before the reviewer is admitted.
                     await persistReviewPhases(workspace, reviewRun.id, step.id, {
                         snapshotPreparedAt: journal.time(),
-                    });
+                    }, true);
                     // A queued entry re-checks the live source set when a slot frees; one
                     // re-preparation replaces the identity atomically before the start.
                     const reprepare = async (alreadyReprepared) => {
@@ -8483,6 +8651,8 @@ export function apply(ctx, config = {}, observers) {
                         timeoutMs: reviewTimeoutMs(),
                         session: sessionId,
                         now: journal.time(),
+                        ...(stop === undefined ? {} : { signal: stop }),
+                        cancelled: aborted,
                     };
                     if (!reviewQueue.enabled) {
                         // Release A runs native reviews only through the engine queue; a
@@ -9170,6 +9340,33 @@ export function apply(ctx, config = {}, observers) {
             ...(enforceConflict ? { enforceConflict: true } : {}),
             ...(conflictAt === undefined ? {} : { conflictAt }),
         });
+        const publishReconciled = async (reconciled, expectedUpdatedAt) => {
+            const coverageStep = coverageStepOf(input.definition);
+            const reviewStep = input.definition.steps.find((entry) => entry.executor === 'review');
+            const review = reconciled.steps.find((entry) => entry.id === reviewStep?.id);
+            const coverage = coverageStep === undefined
+                ? undefined
+                : reconciled.steps.find((entry) => entry.id === coverageStep.id);
+            if (coverageStep !== undefined && review?.state === 'done' && coverage?.state === 'done') {
+                const finalized = await finalizeCoverageSettlement(input.workspace, reconciled, input.definition, input.auth, {
+                    expectedUpdatedAt,
+                    guard: () => pluginDisposed ||
+                        stoppedNow() ||
+                        endedRunIds.has(reconciled.id) ||
+                        disposalFenced.has(reconciled.id),
+                    checkActive: async () => {
+                        const names = await activeChangeNames(input.workspace).catch(() => undefined);
+                        return names !== undefined && names.has(change);
+                    },
+                }).catch(() => undefined);
+                if (finalized !== undefined)
+                    return finalized;
+                if (stoppedNow() || pluginDisposed)
+                    return undefined;
+            }
+            const published = await writeCommit(input.workspace, reconciled, input.auth, stoppedNow).catch(() => false);
+            return published ? reconciled : undefined;
+        };
         /** No candidate under admission: a live run created while we waited is the winner. */
         const createReviewed = async (context, ids) => {
             const coverage = await liveReviewCoverage({
@@ -9229,10 +9426,12 @@ export function apply(ctx, config = {}, observers) {
                             decision = { kind: 'stopped' };
                             return;
                         }
-                        const published = await writeCommit(input.workspace, reconciled, input.auth, stoppedNow).catch(() => false);
-                        if (!published)
+                        const published = await publishReconciled(reconciled, current.updatedAt);
+                        if (published === undefined)
                             return;
-                        decision = { kind: 'live', run: reconciled };
+                        const blocking = published.steps.find((entry) => entry.id === step.id)?.state === 'blocked';
+                        if (!(input.explicit && blocking))
+                            decision = { kind: 'live', run: published };
                     }).catch(() => undefined);
                     if (decision !== undefined)
                         return decision;
@@ -9319,11 +9518,14 @@ export function apply(ctx, config = {}, observers) {
                         decision = { kind: 'stopped' };
                         return;
                     }
-                    const published = await writeCommit(input.workspace, reconciled, input.auth, stoppedNow).catch(() => false);
-                    if (!published)
+                    const published = await publishReconciled(reconciled, current.updatedAt);
+                    if (published === undefined)
                         return;
-                    decision = { kind: 'live', run: reconciled };
-                    return;
+                    const blocking = published.steps.find((entry) => entry.id === step.id)?.state === 'blocked';
+                    if (!(input.explicit && blocking)) {
+                        decision = { kind: 'live', run: published };
+                        return;
+                    }
                 }
             }
             // The authenticated read goes through the same predicate as discovery:
@@ -11009,7 +11211,7 @@ export function apply(ctx, config = {}, observers) {
             const sessionId = String(payload.agent.session.id);
             // A recovered task review whose coverage became complete after startup
             // still owes its completion; the close reclaims it across sessions.
-            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs);
+            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped);
             for (const [id, settled] of reclaimed) {
                 const index = runs.findIndex((entry) => entry.id === id);
                 if (index !== -1)
@@ -13202,9 +13404,12 @@ export function apply(ctx, config = {}, observers) {
                         return false;
                     }
                 };
+                let revisionVerified = false;
                 for (let attempt = 0; attempt < 64; attempt += 1) {
-                    if (await revisionIsCurrent())
+                    if (await revisionIsCurrent()) {
+                        revisionVerified = true;
                         break;
+                    }
                     await release();
                     if (cancelled())
                         throw stoppedReview();
@@ -13219,9 +13424,29 @@ export function apply(ctx, config = {}, observers) {
                         throw stoppedReview();
                     }
                 }
-                if (!(await revisionIsCurrent())) {
-                    await release();
-                    throw new Error('the run history changed while it was being verified, so no review was started; retry the start');
+                if (!revisionVerified) {
+                    // D3: the store kept moving across refreshes, so read it once
+                    // authoritatively while the shared hold is held.
+                    if (cancelled()) {
+                        await release();
+                        throw stoppedReview();
+                    }
+                    const listing = await listAuthenticatedRunsReporting(workspace, auth, {
+                        stopped: cancelled,
+                    }).catch(() => undefined);
+                    if (cancelled()) {
+                        await release();
+                        throw stoppedReview();
+                    }
+                    if (listing === undefined || !listing.complete) {
+                        await release();
+                        throw incompleteHistory();
+                    }
+                    preparedHistory = {
+                        runs: [...listing.runs],
+                        complete: true,
+                        ...(listing.revision === undefined ? {} : { revision: listing.revision }),
+                    };
                 }
                 try {
                     if (reviewStep === undefined) {
@@ -13260,45 +13485,22 @@ export function apply(ctx, config = {}, observers) {
                         if (preparedHistory === undefined)
                             throw incompleteHistory();
                         const history = preparedHistory.runs;
-                        const live = history.filter((candidate) => {
-                            if (candidate.definition.id !== definition.id ||
-                                candidate.context.name !== context.name) {
-                                return false;
-                            }
-                            // A review admitted while the queue waits is blocked, not running,
-                            // and still holds live coverage. A run whose review step already
-                            // settled, or whose executor is gone, is only waiting for
-                            // completion coverage, so a retry must not reuse that stale handle.
-                            const step = candidate.steps.find((entry) => entry.id === reviewStep.id);
-                            if (step === undefined || (step.state !== 'open' && step.state !== 'blocked')) {
-                                return false;
-                            }
-                            if (reviewLive(candidate) ||
-                                reviewStarting.has(candidate.id) ||
-                                reviewStepReserved(candidate, definition)) {
-                                return true;
-                            }
-                            const candidateKey = reviewKeyOfContext(reviewStep, candidate.context);
-                            return (candidateKey !== undefined &&
-                                // Only the owning session may claim a resumed run that has no
-                                // active reviewer: another session's agent must not dispatch it.
-                                candidate.session === sessionId &&
-                                resumedReviewUnits.get(`${workspace}\u0000${candidate.definition.id}\u0000${candidateKey}`) === candidate.id);
-                        });
-                        const covered = (candidate) => idsOf(candidate.context);
-                        const wantedSet = new Set(wanted);
-                        const complete = live.find((candidate) => {
-                            if (wanted.length === 0)
-                                return true;
-                            const ids = new Set(covered(candidate));
-                            // A section start is reused only at its exact checked set (distinct
-                            // ids, so repeated task text cannot inflate the count); a task start
-                            // stays contained in a live section run.
-                            if (context.section !== undefined) {
-                                return ids.size === wantedSet.size && [...wantedSet].every((id) => ids.has(id));
-                            }
-                            return wanted.every((id) => ids.has(id));
-                        });
+                        const reviewKey = reviewKeyOfContext(reviewStep, context);
+                        const coverage = reviewKey === undefined
+                            ? {}
+                            : await liveReviewCoverage({
+                                workspace,
+                                auth,
+                                definition,
+                                step: reviewStep,
+                                change: String(context.name),
+                                reviewKey,
+                                ids: wanted,
+                                section: context.section !== undefined,
+                                session: sessionId,
+                                runs: history,
+                            });
+                        const complete = coverage.complete;
                         if (complete !== undefined) {
                             run = complete;
                             reused = true;
@@ -13314,10 +13516,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                         }
                         else {
-                            const partial = live.find((candidate) => {
-                                const ids = covered(candidate);
-                                return (wanted.length === 0 || ids.length === 0 || wanted.some((id) => ids.includes(id)));
-                            });
+                            const partial = coverage.partial;
                             if (partial !== undefined) {
                                 throw new Error(overlapRefusal(partial, context.section !== undefined));
                             }
@@ -13384,7 +13583,7 @@ export function apply(ctx, config = {}, observers) {
                     // the reviewer before the tool returns, so the gate waits on a live
                     // review instead of a run that only starts when the turn closes.
                     const legacyState = legacySignalState();
-                    const current = await advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, undefined, cancelled);
+                    const current = await advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled);
                     return { run: current, firstStep: definition.steps[0]?.id ?? 'end', reused };
                 }
                 finally {
@@ -13573,6 +13772,7 @@ export function apply(ctx, config = {}, observers) {
                 ],
             },
             execute: async (args, exec) => {
+                const requestedAt = journal.time();
                 const agent = exec.agent;
                 if (agent === undefined)
                     throw new Error('workflows: the tool needs a live session');
@@ -13597,7 +13797,7 @@ export function apply(ctx, config = {}, observers) {
                     throw new Error('workflows: the host key is unavailable');
                 const definitions = await definitionsFor(workspace);
                 return {
-                    text: await executeWorkflowsTool(args, toolHostFor(agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, exec.signal)),
+                    text: await executeWorkflowsTool(args, toolHostFor(agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, exec.signal), requestedAt),
                 };
             },
         }));

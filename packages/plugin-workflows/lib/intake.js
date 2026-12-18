@@ -7,7 +7,7 @@ import { conflictObligationStatus } from './merge-authorization.js';
 import { issueCompletionReceipt } from './receipts.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, errorContractOf, isTerminalReviewError, passContractOf, reviewFreshRoundCommand, } from './review.js';
 import { readUnitReviewRecord } from './review-restart.js';
-import { MAX_TOOL_STEP_ATTEMPTS, setRunStatus, settleStep, writeRun, } from './runs.js';
+import { MAX_TOOL_STEP_ATTEMPTS, resetReviewOutcomePhases, setRunStatus, settleStep, writeRun, } from './runs.js';
 import { checkedTaskIdsOf, reviewedUnitCurrent } from './tasks.js';
 /**
  * Whether a failed review step already carries the unchanged terminal ERROR it
@@ -242,7 +242,9 @@ export async function advanceIntake(input) {
                     waiting: waitingFor(pending.step, input.evidenceContext),
                 };
             }
-            run = settleStep(run, pending.step.id, 'open', { at });
+            run = settleStep(resetReviewOutcomePhases(run, pending.step.id), pending.step.id, 'open', {
+                at,
+            });
         }
         else if (pending.state === 'failed' ||
             pending.state === 'cancelled' ||
@@ -294,6 +296,13 @@ export async function advanceIntake(input) {
             const check = await verifyEvidence(step.evidence ?? { kind: 'declaration' }, input.evidenceContext);
             if (!check.ok)
                 return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) };
+            if (step.evidence?.kind === 'check' &&
+                step.evidence.source === 'task-review-coverage' &&
+                !(check.evidence.kind === 'check' && check.evidence.callId === 'task-review-coverage')) {
+                // Unchecked tasks remain: defer final coverage, keep the step open, and
+                // let the intermediate close proceed without completing the run.
+                return { run, completed: false, waiting: waitingFor(step, input.evidenceContext) };
+            }
             run = settleStep(run, step.id, 'done', { at, evidence: check.evidence });
             continue;
         }

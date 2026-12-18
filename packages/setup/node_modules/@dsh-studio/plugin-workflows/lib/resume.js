@@ -71,6 +71,20 @@ function reopenedForResume(run) {
         steps: run.steps.map((step) => step.state === 'failed' ? { id: step.id, state: 'open', attempts: 0 } : step),
     };
 }
+/** The resumed attempt has not selected an input mode yet. */
+function clearedReviewSelection(run, stepId) {
+    return {
+        ...run,
+        steps: run.steps.map((step) => {
+            if (step.id !== stepId ||
+                (step.reviewMode === undefined && step.fallbackReason === undefined)) {
+                return step;
+            }
+            const { reviewMode: _mode, fallbackReason: _reason, ...rest } = step;
+            return rest;
+        }),
+    };
+}
 /** The step resume would retry, including a failed step reopened for the retry. */
 export function resumableStep(run) {
     return pendingStep(reopenedForResume(run));
@@ -97,7 +111,7 @@ export async function resumeRun(workspace, runId, auth, now = Date.now(), sessio
     if (stepId === undefined) {
         throw new Error(`run "${runId}" has no pending step; cancel it instead of resuming`);
     }
-    let resumed = settleStep(reopened, stepId, 'open', { at: now });
+    let resumed = settleStep(clearedReviewSelection(reopened, stepId), stepId, 'open', { at: now });
     resumed = setRunStatus(resumed, 'running', now);
     // The host writes the resumed run inside its per-run lifecycle lock; only a
     // direct caller persists here.
