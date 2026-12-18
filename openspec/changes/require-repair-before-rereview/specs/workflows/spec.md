@@ -143,10 +143,12 @@ the repair handoff close without approval. A matching `FINDINGS` or terminal `ER
 ordinary review start and MUST NOT be bypassed by an explicit `workflows start` unless the relevant
 inputs changed or the owner authorizes one exceptional unchanged round. A `FINDINGS` or `ERROR`
 record that does not match the unit's current reviewed inputs leaves the unit due for review.
-Every start selector — explicit task id, explicit section, or no-selector next-task choice — SHALL
-resolve to its actual current lane unit before disposition lookup; an explicit task id or no-selector
-start for a single checked task in a resolvable section MUST consult that section unit's authoritative
-record and MUST NOT bypass a current section `FINDINGS` by reading only a per-task path.
+Every start selector SHALL resolve to its review unit under `Explicit task review selection` before
+disposition lookup: an explicit task id for the sole checked task of a resolvable section resolves to
+that section unit, while an explicit task id in a multi-task section with no current section
+settlement remains that task's task-scoped unit. A current section `FINDINGS`, terminal `ERROR`, or
+accepted `PASS` MUST be consulted for any selector naming a task in that section and MUST NOT be
+bypassed by reading only a per-task path.
 Digest-based suppression SHALL apply only to settled verdicts: an exhausted transport attempt that
 delivered no verdict remains eligible for a fresh round at the same digest when automatic starts are
 enabled, unless a prior blocking settlement is preserved by an owner-authorized exceptional round.
@@ -296,6 +298,16 @@ that task's settlement.
 
 - **WHEN** a resolvable section has one checked task and a current section `FINDINGS`, and an ordinary start names that task or omits selectors
 - **THEN** the start resolves to the section lane unit, returns the stored section `FINDINGS`, and activates zero reviewers
+
+#### Scenario: Two explicit task selections without a section verdict
+
+- **WHEN** a section has two checked tasks, no current section settlement exists, and an ordinary start explicitly names one task, then another start explicitly names the other
+- **THEN** each explicit task selection remains its own task-scoped unit, activates at most one reviewer for its task, and covers only that task; existing partial-overlap rules apply to a later section start
+
+#### Scenario: Section FINDINGS blocks a task selector
+
+- **WHEN** a section with two checked tasks carries current section `FINDINGS` and an ordinary start names either task
+- **THEN** the selector consults the section unit's authoritative record, returns stored `FINDINGS`, and activates zero reviewers
 
 ### Requirement: Restart reconciliation
 
@@ -1372,7 +1384,11 @@ round with a prior blocking settlement the failed publication SHALL roll back ev
 keep the prior local record byte-identical and authoritative while the applicable binding still
 matches, leave the failure diagnostic on the run, and publish no new `PASS`. The committed approval
 MUST keep its unchanged field set and stay portable: no session id, run id, machine path, or error
-text.
+text. Before the first portable approval write of an exceptional round, the publication transaction
+MUST persist durable rollback data for every file it may create or replace. The new local verdict
+commit is the commit point; a restart before that commit SHALL restore the prior portable approvals,
+remove only files created by the attempt, preserve the prior blocking record, and block completion,
+readiness, and merge until rollback finishes.
 
 #### Scenario: Local and committed records are written
 
@@ -1384,10 +1400,57 @@ text.
 - **WHEN** the committed approval cannot be written
 - **THEN** outside a preserved exceptional settlement the local record becomes `ERROR`, no `PASS` exists, and the run names the failed path; in an owner-authorized exceptional round with a prior blocking settlement the prior record stays byte-identical and authoritative, partial approvals are rolled back, and the diagnostic stays on the run
 
+#### Scenario: Restart before local verdict rolls back portable approvals
+
+- **WHEN** the host restarts after the last portable approval write of an owner-authorized exceptional round and before its new local verdict record is committed
+- **THEN** recovery restores every prior portable approval, removes only files created by that attempt, keeps the prior `FINDINGS` or terminal `ERROR` record byte-identical and authoritative, keeps the failure diagnostic on the run, and completion coverage still refuses
+
+#### Scenario: Pending exceptional publication blocks completion
+
+- **WHEN** a portable approval from an unfinished exceptional publication exists while its rollback is pending
+- **THEN** completion coverage, integration readiness, and managed merge treat that approval as unavailable until recovery finishes the rollback
+
 #### Scenario: Committed approval is portable
 
 - **WHEN** a fresh clone runs the approval audit for a change with committed approvals and no `.dsh` state
 - **THEN** every approval is readable and the audit result is unchanged
+
+### Requirement: Explicit task review selection
+
+A task-scoped review call SHALL accept an explicit task id; when present, the engine MUST review that
+checked task after validating that it is checked and matches the review definition, instead of
+selecting the next checked task. Parallel runs for different tasks MUST NOT collapse onto one task.
+When the task id is absent, next-checked-task selection applies. A gate-suggested review MUST name the
+explicit task id of the session's checked task. An explicit task id for the sole checked task of a
+resolvable section resolves to that section unit; in a multi-task section with no current section
+settlement it remains a task-scoped unit covering only the named task. Any selector naming a task in
+a section with a current section settlement MUST consult that section unit's settlement before
+dispatch and MUST NOT bypass a current section `FINDINGS` or terminal `ERROR`.
+
+#### Scenario: Explicit task
+
+- **WHEN** a review names a checked task in a multi-task section with no current section settlement
+- **THEN** that task is reviewed as its own task-scoped unit covering only that task even when another task is next, while existing partial-overlap rules apply to a section start
+
+#### Scenario: Parallel task reviews
+
+- **WHEN** two task-review runs name different checked tasks in a multi-task section at the same time with no current section settlement
+- **THEN** both tasks are reviewed independently while neither run covers the other task
+
+#### Scenario: Unknown or unchecked task
+
+- **WHEN** the named task is missing or unchecked
+- **THEN** the call is rejected before a reviewer starts and names the allowed checked tasks
+
+#### Scenario: Sole checked task uses its section unit
+
+- **WHEN** a resolvable section has one checked task and an explicit start names that task
+- **THEN** the start resolves to the section lane unit and consults the section's authoritative record before dispatch
+
+#### Scenario: Section verdict blocks a task selector
+
+- **WHEN** a section has two checked tasks with current section `FINDINGS` and an explicit start names one of them
+- **THEN** the selector returns the section's stored `FINDINGS` and activates zero reviewers unless inputs change or the owner authorizes an exception
 
 ## ADDED Requirements
 
