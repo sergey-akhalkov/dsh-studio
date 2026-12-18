@@ -144,6 +144,33 @@ If no routine rows remain, the report carries the same agenda without opening a 
 A changed comparison requires fresh research. Successful completion uses the same check even without a PR.
 Owner approval and green command checks cannot substitute for a decision.
 
+### D11. Checkout boundary, one lease, and compare-and-set report
+
+Every `backlog_dependency` action verifies that the working root matches the automation checkout recorded by
+the `backlog_admin` bootstrap before it takes a lease, mints a token, or writes. One lease covers the batch:
+`check` keeps it, `prepare` keeps it until completion or an explicit terminal refusal, and `open` releases
+it only when the batch is consumed or refused. A competing run is refused while the lease is live; an
+expired lease is reconciled and its handoff journaled before a new owner writes. The report records the
+owning `(job, runId)` pair and the acquisition attempt that wrote it, and every action derives its report
+writes under its live attempt, including `open` taking over a prepared batch.
+
+The report write holds the lease's state lock while it re-reads the exact lease attempt and performs a
+compare-and-set on the stored report. An expired attempt therefore cannot write after a takeover acquired
+the lease, and a newer owner's report is never lost to an in-flight earlier write. The shared journal records
+the batch confirmed, expired, and consumed facts; `open` journals an expired handoff before its first write.
+
+### D12. Re-check continuity and publication guards
+
+A re-check reconciles the previous report against the fetched tree instead of reconstructing state from row
+shapes. An applied procedure survives while its recorded literals and file digests remain in the working
+tree; its assessment survives only while it still binds the fetched SHA, row, current value, and target; a
+deferred retirement survives while its inventory row exists; and gate, machine-action, and owner-action
+records survive only under the same revision with intact applied procedures. Drift invalidates the affected
+procedure and evidence and blocks `prepare` and `open` until the tree is restored or checked again. A fresh
+assessment cannot re-decide an already applied row. `open` refuses a row recorded as both applied and
+deferred, a failed or missing gate result, and stale or missing evidence. An already-open dependency pull
+request is found by the `automation/dependencies/` branch prefix, never by the configurable label.
+
 ## Risks / Trade-offs
 
 - One incompatible dependency blocks the aggregated batch → the run stops and names the row; isolating a
