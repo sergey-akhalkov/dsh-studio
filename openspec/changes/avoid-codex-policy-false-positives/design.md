@@ -395,10 +395,31 @@ Recheck the authoritative record at the scheduler's final activation boundary
 in `storedVerdictFor()` using the prepared inputs. This protects the interval
 between initial selection, snapshot preparation, and reviewer dispatch.
 
-A matching policy refusal takes precedence over an ordinary unconsumed
-explicit request. An explicit request rejected for this reason does not
-become pending work. Previously recorded model requests cannot repeatedly
-reactivate the refused unit after recovery.
+A matching policy refusal takes precedence over every unconsumed explicit
+request against unchanged reviewed inputs unless the pending activation
+has a valid host-confirmed authorization bound to that admission.
+
+Evaluate this restriction before deciding whether an interrupted review
+is resumable, eligible for load-time adoption, or eligible for a fresh
+replacement round. Apply it before preserving an explicit request during
+coverage rebinding and before the ordinary explicit-request exception
+to stored verdict settlement.
+
+An explicit request rejected for this reason creates no pending work.
+When recovery encounters an existing unconsumed request without a valid
+authorization, retire its dispatch eligibility through the existing
+explicit-request consumption mechanism. Do not preserve or reconstruct
+that request during subsequent recovery, coverage rebinding, or turn-close
+evaluation.
+
+The interrupted run may retain its historical execution information.
+It cannot provide live review coverage, authorize another activation,
+or replace the authoritative refusal. Recovery must not synthesize a
+verdict for an interrupted round that published no outcome.
+
+Ordinary interrupted reviews and eligible explicit retries against
+`FINDINGS` or other terminal errors retain their existing recovery rules.
+A matching `PASS` continues to settle without another reviewer.
 
 Reuse the existing admission serialization, live-review deduplication,
 publication checks, and cancellation binding. A refusal discovered after
@@ -464,13 +485,48 @@ The command will:
 
 The confirmation is a host-owned, single-use authorization bound to the
 specific refused record, reviewed-input identity, current reviewer
-configuration, and new admission. It is not a model-provided boolean or
-a reusable value in ordinary workflow context.
+configuration, originating host lifetime, and new admission.
 
-Carry the authorization through the initial admission and final scheduler
+Keep the authorization in the active host's execution context only.
+A persisted run id, explicit request marker, prior affirmative answer,
+or interrupted review step cannot establish that authorization.
+
+Carry the authorization through initial admission and the final scheduler
 check for that round only. Consume it before reviewer activation. Discard
 it on cancellation, supersession, host disposal, or failed admission.
-A host restart cannot replay it.
+A host restart invalidates any remaining authorization, including one
+whose reviewer had not yet activated.
+
+The authoritative refusal remains effective while an authorized round
+has not published a replacement outcome. Admission of the authorized
+round does not remove or invalidate the refusal record.
+
+Consider the following recovery sequence.
+
+1. Run A publishes a terminal `CYBER_POLICY` refusal at digest D.
+2. The operator confirms one fresh round B at digest D through
+   `/workflows retry-policy <runId>` using A's publishing run id.
+3. The host restarts after B is admitted and before B publishes an
+   authoritative outcome.
+4. Recovery reads the authoritative record and establishes that A's
+   refusal still covers the current reviewed inputs.
+5. B's authorization is unavailable in the new host lifetime. Recovery
+   excludes B from resume and adoption, retires any pending explicit
+   retry eligibility, and starts no replacement round.
+6. Subsequent close, trigger, resume, adoption, and ordinary explicit
+   start evaluation produce zero additional reviewer activations for
+   those unchanged refused inputs, including with `reviewAutostart`
+   enabled.
+
+The unit remains due and unapproved. A subsequent eligible reviewed-input
+change or a new operator confirmation can authorize another fresh round
+under the normal admission rules. Neither action revives B's expired
+authorization.
+
+If B published its authoritative outcome before the restart, recovery
+uses that outcome even when the run file was not updated. The existing
+record-before-run-file reconciliation rules determine the resulting
+state. Recovery does not restore A's superseded refusal or replay B.
 
 An operator-authorized round does not waive normal approval, snapshot,
 reviewer continuity, cancellation, or evidence checks. It does not authorize
@@ -780,6 +836,14 @@ rounds. Only a current `PASS` satisfies the review obligation.
   the record, reviewed inputs, reviewer fingerprint, and live coverage after
   the answer. Reject changed evidence and consume authorization once.
 
+- [A host restart reactivates an interrupted operator-confirmed round
+  against unchanged refused inputs] → Keep authorization bound to the
+  originating host lifetime and preserve the authoritative refusal until
+  a replacement outcome is published. Evaluate refusal admission before
+  interrupted-run recovery, adoption, explicit retry preservation, and
+  replacement dispatch. Retire unauthorized pending requests and verify
+  zero additional reviewer activations after restart.
+
 - [An operator cannot recover an unchanged review because the publishing
   run is unavailable] → Fail closed for that override and report the missing
   authenticated evidence. Preserve ordinary admission for revised inputs.
@@ -868,6 +932,34 @@ failure and then issue the ordinary explicit starts that previously created
 additional review rounds. The provider activation count must remain one
 for the unchanged refused inputs.
 
+Add a separate restart regression for an interrupted operator-confirmed
+round.
+
+1. Publish run A's terminal `CYBER_POLICY` refusal against a fixed
+   reviewed digest and coverage.
+2. Authorize and admit one fresh round B against those same inputs.
+3. Restart the host before B publishes an authoritative outcome.
+4. Exercise recovery, the first eligible adoption event, repeated turn
+   closes, automatic triggers, ordinary explicit starts, and resume
+   selection against the unchanged unit.
+5. Assert zero additional provider activations after restart, preservation
+   of A's refusal, absence of an eligible pending explicit retry, and no
+   synthetic outcome or approval for B.
+
+Run the regression with `reviewAutostart` enabled and disabled. Cover
+both interruption before B's first activation and interruption after
+activation but before publication. Measure the activation count relative
+to the restart so that an already executed authorized activation is
+distinguished from an unauthorized replay.
+
+Repeat recovery to verify that the restriction is durable. Verify
+separately that an eligible input change or a new host-confirmed
+authorization permits a fresh round without reviving B.
+
+Include control cases for a matching `PASS`, an ordinary interrupted
+explicit retry against `FINDINGS` or `invalid-output`, and a published
+outcome from B whose run file was not updated before the restart.
+
 ### Operator-confirmed recovery
 
 Extend the existing user-command and host question tests.
@@ -882,7 +974,13 @@ Verify:
   invalidates a pending confirmation.
 - One confirmed authorization admits at most one fresh round.
 - Concurrent requests cannot reuse confirmation.
-- A restart cannot replay authorization.
+- A restart before publication invalidates the authorized admission,
+  preserves the previous current refusal, and leaves no eligible
+  unconsumed explicit retry.
+- Recovery after that restart produces zero additional activations
+  against unchanged refused inputs until a new authorization is granted.
+- A replacement outcome published before restart remains authoritative
+  even when its publishing run file was not updated.
 - A further policy refusal immediately restores the restriction.
 - A successful authorized review still requires a valid digest-bound verdict.
 

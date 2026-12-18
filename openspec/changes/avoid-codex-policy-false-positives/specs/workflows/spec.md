@@ -338,15 +338,24 @@ class MUST NOT retry. An explicit `CYBER_POLICY` failure SHALL be classified as 
 ### Requirement: Review round restart eligibility
 
 A fresh review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs
-from the settled verdict's digest, the unit's covered checked-task set or task text changed, or a
-`workflows start` explicitly requests that unit. An explicit request against a current
-`CYBER_POLICY` refusal SHALL additionally satisfy the policy refusal admission requirement.
+from the settled verdict's digest, the unit's covered checked-task set or task text changed, a
+`workflows start` explicitly requests that unit, or a fresh host-confirmed policy recovery
+authorizes that round. Every start SHALL satisfy the policy refusal admission requirement.
 A historical task or section `PASS` MUST NOT become due because a later write changed the worktree.
+
 An attempt that ended without a verdict — interrupted by a host restart, cancelled, or a failed
-start — MUST NOT count as a settled round. The next start for that unit SHALL resume the interrupted
-verdict-less run when it is resumable. Otherwise the next close starts one fresh round and supersedes
-the predecessor. A published round is never resumed as verdict-less, even when the crash left the
-run file unstamped.
+start — MUST NOT count as a settled round. Subject to policy refusal admission, the next start
+for that unit SHALL resume the interrupted verdict-less run when it is resumable. Otherwise the
+next eligible close starts one fresh round and supersedes the predecessor. A published round
+is never resumed as verdict-less, even when the crash left the run file unstamped.
+
+A current `CYBER_POLICY` refusal without a valid host-confirmed authorization for the pending
+activation SHALL take precedence over verdict-less recovery, interrupted-run resume, load-time
+adoption, unconsumed explicit retry, and automatic fresh-round eligibility. An interrupted
+operator-confirmed round whose authorization expired on host restart MUST NOT be resumed or
+replaced by another activation against the unchanged refused inputs. Its pending explicit
+request MUST NOT remain eligible for dispatch. The existing refusal SHALL remain authoritative
+until an eligible subsequent review publishes a replacement outcome.
 
 When `reviewAutostart` is false, eligibility still follows the digest and coverage above, but the
 engine starts no round automatically. The due unit is reported with its explicit start command
@@ -376,13 +385,14 @@ when eligible and with its policy recovery conditions when a current refusal pre
 
 #### Scenario: Verdict-less attempt is not settled
 
-- **WHEN** a review run was interrupted, cancelled, or failed to start before any verdict and `reviewAutostart` is true
-- **THEN** its unit stays eligible and the next start resumes it when resumable, otherwise the next close starts one fresh round and supersedes the predecessor
+- **WHEN** a review run was interrupted, cancelled, or failed to start before any verdict and no current policy refusal prevents admission
+- **THEN** its unit stays eligible and the next start resumes it when resumable
+- **AND** when `reviewAutostart` is true and the run is not resumable, the next eligible close starts one fresh round and supersedes the predecessor
 - **AND** when `reviewAutostart` is false the unit stays due and the close names its explicit start
 
 #### Scenario: Verdict-less run resumes in place
 
-- **WHEN** the next start targets the unit of a resumable interrupted verdict-less run
+- **WHEN** the next start targets the unit of a resumable interrupted verdict-less run and policy refusal admission permits that activation
 - **THEN** the run continues at its pending review step with the same id
 - **AND** it uses the prior thread when a valid entry exists and the provider accepts it, otherwise a fresh thread
 
@@ -404,6 +414,82 @@ when eligible and with its policy recovery conditions when a current refusal pre
 - **WHEN** an explicit fresh task or section review is requested after the affected implementation inputs have changed since the policy refusal
 - **THEN** admission compares the newly prepared review inputs and covered tasks with the refused inputs
 - **AND** a materially changed review may proceed under the existing explicit-start rules without invalidating unrelated historical approvals
+
+#### Scenario: Host restart interrupts a confirmed round before publication
+
+- **WHEN** run A publishes a `CYBER_POLICY` refusal, the operator confirms one fresh round B against the same reviewed inputs, and the host restarts before B publishes an authoritative outcome
+- **THEN** B's single-use authorization is unavailable after restart and B is ineligible for resume, adoption, or redispatch
+- **AND** recovery preserves A's authoritative refusal without synthesizing a verdict for B or retaining an eligible pending explicit retry
+- **AND** the first eligible event, subsequent turn closes, automatic triggers, and ordinary explicit starts produce zero additional reviewer activations against those unchanged inputs regardless of `reviewAutostart`
+- **AND** the unit remains due and unapproved with the existing policy recovery guidance
+- **AND** only an eligible reviewed-input change or a new host-confirmed authorization can admit another round
+
+#### Scenario: Confirmed round published before host restart
+
+- **WHEN** run B publishes an authoritative outcome replacing run A's policy refusal before the host restarts, including when B's run file has not yet been updated
+- **THEN** recovery reconciles B's published outcome under the existing record and settlement rules
+- **AND** recovery neither restores the superseded refusal from A nor replays B's authorization
+
+### Requirement: Unconsumed explicit review retry
+
+An interrupted run with an eligible unconsumed explicit review request SHALL be resumed for its
+unit even when an older settled record occupies the unit path. The automatic close and trigger
+SHALL consult it before suppressing the unit on the older verdict. A resume SHALL preserve that
+eligible unconsumed request when it rebinds coverage. A close with only the older verdict starts
+nothing.
+
+A current `CYBER_POLICY` refusal SHALL take precedence over an unconsumed explicit request
+against unchanged reviewed inputs. Without a valid host-confirmed authorization for that
+activation, the request MUST NOT remain eligible, be preserved as pending during recovery or
+coverage rebinding, or cause a reviewer activation. A host restart MUST NOT reconstruct the
+authorization from an interrupted run or its explicit request markers.
+
+#### Scenario: Explicit retry is resumed once
+
+- **WHEN** an older settled record occupies the unit path and an interrupted run with an eligible unconsumed explicit review request matches the unit
+- **THEN** the first close resumes that run exactly once and starts no second run
+
+#### Scenario: Automatic resume preserves the explicit request
+
+- **WHEN** the close resumes an interrupted unconsumed explicit round against an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal and rebinds its coverage without an explicit flag in the start selection
+- **THEN** the provider activates once for that run and the following close does not repeat it
+
+#### Scenario: A policy refusal prevents recovery of an explicit request
+
+- **WHEN** an interrupted run carries an unconsumed explicit request and the authoritative record contains a current `CYBER_POLICY` refusal for the unchanged reviewed inputs without a valid host-confirmed authorization
+- **THEN** recovery excludes the request from resumable and pending explicit work
+- **AND** coverage rebinding, automatic close, and trigger evaluation preserve the existing refusal with zero provider activations
+- **AND** repeated recovery cannot restore the excluded request as an eligible retry
+
+### Requirement: Matching PASS settles explicit retry
+
+An unconsumed explicit retry SHALL settle from a matching PASS at the unit's digest and coverage
+without activating a reviewer. An older `FINDINGS` or terminal `ERROR` SHALL resume an eligible
+explicit retry with one activation, subject to policy refusal admission. A current `CYBER_POLICY`
+refusal against unchanged reviewed inputs MUST NOT activate an explicit retry without a valid
+host-confirmed authorization bound to that activation.
+
+#### Scenario: Matching pass uses no reviewer
+
+- **WHEN** an unconsumed explicit retry finds a matching PASS at the unit's digest and coverage
+- **THEN** the unit settles from that PASS with zero provider activations
+
+#### Scenario: Non-pass retry activates once
+
+- **WHEN** an eligible unconsumed explicit retry finds an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal
+- **THEN** the resumed run activates the provider once and publishes its verdict
+
+#### Scenario: Older verdict alone starts nothing
+
+- **WHEN** only the older settled verdict exists for the unit
+- **THEN** the close starts no reviewer and the unit waits for a changed digest or an eligible explicit fresh round
+
+#### Scenario: Current policy refusal prevents explicit retry activation
+
+- **WHEN** an unconsumed explicit retry encounters a current `CYBER_POLICY` refusal against unchanged reviewed inputs and lacks a valid authorization for that activation
+- **THEN** the engine preserves the refusal and the unit remains due and unapproved
+- **AND** the retry produces zero provider activations and leaves no eligible pending explicit request
+- **AND** an expired, consumed, or previously recorded operator confirmation cannot satisfy the admission requirement
 
 ### Requirement: Settled verdict surfacing
 
