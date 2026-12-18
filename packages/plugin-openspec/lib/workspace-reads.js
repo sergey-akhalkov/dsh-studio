@@ -120,6 +120,10 @@ export class WorkspaceReads {
     preview(workspace, name, run, retry = run) {
         const state = this.state(workspace);
         const version = state.version;
+        const retained = state.retained.get(name);
+        if (retained !== undefined && retained.version === version) {
+            return Promise.resolve({ version, value: retained.value });
+        }
         const running = state.previewRunning.get(name) ?? state.running.get(name);
         if (running !== undefined && running.version === version) {
             return running.promise;
