@@ -143,23 +143,23 @@ state of the owner's live Desktop profile and performed no live installation.
 ## Final integration gate (2026-12-18)
 
 On branch `finish-notifications-release` based on `main` at
-`265f5bef1dd9505af145422b2ba2b1623f5c4f0c` (`chore(release): 7.3.0`), `pnpm release:prepare
---version 7.4.0` ran the repository's `pnpm validate` at the configured worker pool
-(`VITEST_MAX_WORKERS` unset) and exited `0`. Only version manifests, the lockfile, and the
-generated setup manifests differ from `265f5bef1` in that prepared tree; the plugin sources and
-built bundles are unchanged.
+`a48439e6315dfead1a7e75bd89614943f3abb075` (`chore(release): 7.5.0`), the prepared 7.6.0 tree ran
+the repository's `pnpm validate` at the configured worker pool (`VITEST_MAX_WORKERS` unset) and
+exited `0`. Only version manifests, the lockfile, and the generated setup manifests differ from
+`a48439e63` in that prepared tree; the plugin sources and built bundles are unchanged.
 
 - `pnpm typecheck`: exit 0, no diagnostics.
-- `pnpm lint`: `Checked 1032 files in 4s. No fixes applied.` (warnings and infos only).
+- `pnpm lint`: `Checked 1032 files in 14s. No fixes applied.` (warnings and infos only).
 - `pnpm build`: 29 workspace packages, 10 client bundles.
-- `pnpm test`: 395 test files passed (395); 8664 tests passed, 17 skipped (8681); 0 failed;
-  duration 1133.17 s. All eight `packages/plugin-notifications/test` suites passed.
+- `pnpm test`: 395 test files passed (395); 8672 tests passed, 17 skipped (8689); 0 failed;
+  duration 991.33 s. All eight `packages/plugin-notifications/test` suites passed.
 - `pnpm gen:check`: `1068 generated files match (29 plugin(s))`.
 - `pnpm validate:repo`: `2569 file(s) scanned, 29 plugin package(s), AGENTS.md 15996 bytes
   (budget 16000), no problems`.
 - `pnpm exec openspec validate remove-in-app-notification-channel --strict`: exit 0,
-  `Change 'remove-in-app-notification-channel' is valid`, run after task 5.1 was ticked at
-  commit `2fce53654`.
+  `Change 'remove-in-app-notification-channel' is valid`, run before archive on the final
+  pre-archive tree (artifact digest
+  `ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`).
 
 An earlier full `pnpm check` attempt on `265f5bef1` at the same worker pool was interrupted by a
 Host restart after 93 minutes. In it typecheck, lint, and build passed and seven cases in five
@@ -209,16 +209,17 @@ modifying the live Desktop profile and forbids installing into or reloading it.
 
 ### Tasks 5.1–5.2 — pinned integration gate
 
-Task 5.1 was completed on 2026-12-18 by the `pnpm release:prepare --version 7.4.0` gate above:
-`pnpm validate` ran `pnpm check` (typecheck, lint, build, all 395 test files) plus `gen:check` and
-`validate:repo` with `VITEST_MAX_WORKERS` unset and no live review running, all exit 0.
+Task 5.1 was completed on 2026-12-18 by the final `pnpm validate` gate above: it ran `pnpm check`
+(typecheck, lint, build, all 395 test files) plus `gen:check` and `validate:repo` with
+`VITEST_MAX_WORKERS` unset and no live review running, all exit 0.
 
 Task 5.2 was verified and ticked on the branch revision `2e911770b` on 2026-12-16:
 `pnpm gen:check`, `pnpm validate:repo`, and
 `pnpm exec openspec validate remove-in-app-notification-channel --strict` all exited `0` (results in
 the table above). All three were re-verified on the final integration tree on 2026-12-18:
-`gen:check` and `validate:repo` in the release gate above, and strict OpenSpec validation at
-`2fce53654` with exit 0.
+`gen:check` and `validate:repo` in the release gate above, and strict OpenSpec validation before
+archive on artifact digest `ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`
+with exit 0.
 
 ## Review, sync, and archive remainder
 

@@ -1771,12 +1771,14 @@ archived tasks record 19/22 checked: the owner-visible Windows Desktop toast che
 their live record (4.4) stay open as owner follow-ups because the agent session may not install
 into or reload the live Desktop profile; the 4.1 profile-copy `pnpm dogfood` check passed on a
 synthetic Desktop-equivalent profile in its lane, and the release tree also passed `pnpm dogfood`
-against a copy of the actual `desktop` profile (with the known retired-row warning). Gate evidence on the prepared 7.4.0 tree (base
-`265f5bef1`): `pnpm validate` from `pnpm release:prepare --version 7.4.0` exited 0 with
-typecheck, lint, build (29 packages, 10 client bundles), 395 test files / 8664 tests passed (17
-skipped), `gen:check` (1068 files), and `validate:repo` (2569 files); strict OpenSpec validation
-passed at `2fce53654`; 19/19 portable task-review PASS records and a current whole-spec PASS
-(`ca288a70…`, re-reviewed in the release worktree) were committed with the archive. The unrelated
+against a copy of the actual `desktop` profile (with the known retired-row warning). Gate evidence
+on the prepared 7.6.0 tree (base `a48439e63`): `pnpm validate` exited 0 with typecheck, lint,
+build (29 packages, 10 client bundles), 395 test files / 8672 tests passed (17 skipped),
+`gen:check` (1068 files), and `validate:repo` (2569 files); strict OpenSpec validation passed
+before archive on artifact digest
+`ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`; 19/19 portable task-review
+PASS records and a current whole-spec PASS (`ca288a70…`, re-reviewed in the release worktree)
+were committed with the archive. The unrelated
 `packages/plugin-workflows/test/review-host.test.ts` lifecycle flake observed during the gate is
-filed as issue #74. The 7.4.0 release commit (`chore(release): 7.4.0`) bumps all packages
+filed as issue #74. The 7.6.0 release commit (`chore(release): 7.6.0`) bumps all packages
 together.
