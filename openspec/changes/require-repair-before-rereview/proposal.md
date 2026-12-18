@@ -25,10 +25,12 @@ None.
 ### Modified Capabilities
 
 - `workflows`: review disposition and unchanged-input suppression, owner-authorized unchanged re-review, repair-handoff turn close, and consistent repair-first review guidance.
+- `review-approval`: failed exceptional publication rolls back partial approvals and preserves the prior blocking local record instead of replacing it with `ERROR`.
 
 ## Impact
 
 - `@dsh-studio/plugin-workflows`: review scheduler and pre-activation guard, host admission and recovery paths, the task-review close gate, review persistence/read reconciliation, model tool start schema, direct owner confirmation, status/gate diagnostics, and related tests.
+- `@dsh-studio/plugin-workflows`: approval publication rollback and managed-merge refusal diagnostics share the same review disposition rules.
 - `docs/workflows.md` and any normative review-gate documentation describing fresh-round remedies or turn-close handling.
 - No new dependency, persistent state store, approval record type, or review verdict is introduced.
 - `add-change-lead-orchestration` and Change Lead ownership remain outside this change.

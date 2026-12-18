@@ -148,7 +148,10 @@ disposition lookup: an explicit task id for the sole checked task of a resolvabl
 that section unit, while an explicit task id in a multi-task section with no current section
 settlement remains that task's task-scoped unit. A current section `FINDINGS`, terminal `ERROR`, or
 accepted `PASS` MUST be consulted for any selector naming a task in that section and MUST NOT be
-bypassed by reading only a per-task path.
+bypassed by reading only a per-task path. When a single-task section has no authoritative section
+record yet, the disposition lookup MUST also consult an existing current task-scoped record for that
+task using its original `taskId` and digest binding; a current task `FINDINGS` or terminal `ERROR`
+remains suppressing until replaced.
 Digest-based suppression SHALL apply only to settled verdicts: an exhausted transport attempt that
 delivered no verdict remains eligible for a fresh round at the same digest when automatic starts are
 enabled, unless a prior blocking settlement is preserved by an owner-authorized exceptional round.
@@ -308,6 +311,11 @@ that task's settlement.
 
 - **WHEN** a section with two checked tasks carries current section `FINDINGS` and an ordinary start names either task
 - **THEN** the selector consults the section unit's authoritative record, returns stored `FINDINGS`, and activates zero reviewers
+
+#### Scenario: Legacy single-task verdict blocks section resolution
+
+- **WHEN** a single-task section has no section record yet, but an existing current task-scoped `FINDINGS` or terminal `ERROR` record for that task matches its original binding, and an explicit task, no-selector, or automatic start resolves to the section
+- **THEN** the start consults that task record, returns the stored blocking disposition, and activates zero reviewers
 
 ### Requirement: Restart reconciliation
 
@@ -1425,7 +1433,10 @@ explicit task id of the session's checked task. An explicit task id for the sole
 resolvable section resolves to that section unit; in a multi-task section with no current section
 settlement it remains a task-scoped unit covering only the named task. Any selector naming a task in
 a section with a current section settlement MUST consult that section unit's settlement before
-dispatch and MUST NOT bypass a current section `FINDINGS` or terminal `ERROR`.
+dispatch and MUST NOT bypass a current section `FINDINGS` or terminal `ERROR`. If a single-task
+section has no section record yet, resolution MUST consult an existing current task-scoped record at
+its original `taskId` and binding, so an upgrade cannot bypass a current task `FINDINGS` or terminal
+`ERROR`.
 
 #### Scenario: Explicit task
 
@@ -1451,6 +1462,11 @@ dispatch and MUST NOT bypass a current section `FINDINGS` or terminal `ERROR`.
 
 - **WHEN** a section has two checked tasks with current section `FINDINGS` and an explicit start names one of them
 - **THEN** the selector returns the section's stored `FINDINGS` and activates zero reviewers unless inputs change or the owner authorizes an exception
+
+#### Scenario: Legacy task verdict survives section resolution
+
+- **WHEN** a single-task section has no section record yet and an existing current task-scoped `FINDINGS` or terminal `ERROR` matches the task's original binding
+- **THEN** an explicit task start, no-selector start, or automatic section start consults that current task record and activates zero reviewers
 
 ## ADDED Requirements
 
