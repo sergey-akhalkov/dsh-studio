@@ -143,6 +143,10 @@ the repair handoff close without approval. A matching `FINDINGS` or terminal `ER
 ordinary review start and MUST NOT be bypassed by an explicit `workflows start` unless the relevant
 inputs changed or the owner authorizes one exceptional unchanged round. A `FINDINGS` or `ERROR`
 record that does not match the unit's current reviewed inputs leaves the unit due for review.
+Every start selector — explicit task id, explicit section, or no-selector next-task choice — SHALL
+resolve to its actual current lane unit before disposition lookup; an explicit task id or no-selector
+start for a single checked task in a resolvable section MUST consult that section unit's authoritative
+record and MUST NOT bypass a current section `FINDINGS` by reading only a per-task path.
 Digest-based suppression SHALL apply only to settled verdicts: an exhausted transport attempt that
 delivered no verdict remains eligible for a fresh round at the same digest when automatic starts are
 enabled, unless a prior blocking settlement is preserved by an owner-authorized exceptional round.
@@ -287,6 +291,11 @@ that task's settlement.
 
 - **WHEN** no legacy task-review rule exists
 - **THEN** the review executor, its queue, and its records still work
+
+#### Scenario: Equivalent selectors consult the same unit settlement
+
+- **WHEN** a resolvable section has one checked task and a current section `FINDINGS`, and an ordinary start names that task or omits selectors
+- **THEN** the start resolves to the section lane unit, returns the stored section `FINDINGS`, and activates zero reviewers
 
 ### Requirement: Restart reconciliation
 
@@ -923,8 +932,13 @@ more review.
 
 #### Scenario: Malformed verdict
 
-- **WHEN** the reviewer returns no single matching verdict, an invalid severity, or prose only
+- **WHEN** the reviewer returns no single matching verdict, an invalid severity, or prose only outside a preserved exceptional settlement
 - **THEN** an `ERROR` record is written, no `PASS` exists, and the run names the failure and the next action
+
+#### Scenario: Malformed verdict in an exceptional round preserves prior findings
+
+- **WHEN** an owner-authorized exceptional unchanged round returns malformed output or invalid JSON while the unit has a current `FINDINGS` record
+- **THEN** the prior `FINDINGS` record stays unchanged, the `invalid-output` diagnostic stays on the run, no replacement `ERROR` record is published, and the next ordinary start activates zero reviewers
 
 #### Scenario: Matching verdict is reused
 
