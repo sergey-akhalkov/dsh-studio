@@ -59,9 +59,6 @@ jobs:
   # publishes when the setup version in that commit has no tag yet.
   validate:
     needs: versions
-    # A hotfix release commit may carry [skip-validate] when the owner has
-    # already verified the checkout; gate publication still runs below.
-    if: ${{ github.event_name != 'workflow_dispatch' && !contains(github.event.head_commit.message, '[skip-validate]') }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -146,7 +143,7 @@ jobs:
   # dispatch resumes only a verified recovery stage for the original release SHA.
   gate:
     needs: validate
-    if: always() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != ''))
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -193,7 +190,7 @@ jobs:
 
   publish:
     needs: gate
-    if: always() && needs.gate.result == 'success' && needs.gate.outputs.publish == 'true'
+    if: needs.gate.outputs.publish == 'true'
     runs-on: windows-latest
     environment:
       name: github-pages
