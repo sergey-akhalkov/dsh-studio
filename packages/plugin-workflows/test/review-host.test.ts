@@ -4190,6 +4190,121 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
     }
   }, 300_000)
 
+  it.each(['session-disposal', 'revision-change'] as const)(
+    'does not stamp settledAt when the terminal persist is rejected by %s',
+    async (mode) => {
+      process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+      const workspace = await ownedWorkspace()
+      const definition = reviewDefinition()
+      const unregister = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [definition],
+      })
+      const host = delayedReviewHost(workspace, 'PASS')
+      try {
+        apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+        const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+        const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+          | {
+              execute: (
+                args: Record<string, unknown>,
+                context: { agent: unknown; signal?: AbortSignal },
+              ) => Promise<{ text?: string }>
+            }
+          | undefined
+        const started = await tool?.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        )
+        const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+        if (runId === undefined) throw new Error('the start named no run')
+        await host.waitForActivation(1)
+        expect(
+          await waitUntilBounded(async () => {
+            const stored = await readAuthenticatedRun(workspace, runId, auth)
+            return (
+              stored?.steps.find((step) => step.id === 'review')?.phases?.activationAt !== undefined
+            )
+          }),
+        ).toBe(true)
+        const before = await readAuthenticatedRun(workspace, runId, auth)
+        if (before === undefined) throw new Error('the started run is missing')
+        let releaseWrite: (() => void) | undefined
+        const writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve
+        })
+        let releaseRead: (() => void) | undefined
+        const readGate = new Promise<void>((resolve) => {
+          releaseRead = resolve
+        })
+        let releaseSecondRead: (() => void) | undefined
+        const secondReadGate = new Promise<void>((resolve) => {
+          releaseSecondRead = resolve
+        })
+        let secondPausedResolve: (() => void) | undefined
+        const secondPaused = new Promise<void>((resolve) => {
+          secondPausedResolve = resolve
+        })
+        if (mode === 'session-disposal') {
+          fsFaults.pauseWrite = writeGate
+          fsFaults.pauseWriteFor = (path) => path.includes(runId) && path.endsWith('.tmp')
+          fsFaults.onWritePaused = () => undefined
+        } else {
+          let runReads = 0
+          fsFaults.pauseRead = readGate
+          fsFaults.pauseReadFor = (path) => path.endsWith(`/runs/${runId}.json`)
+          fsFaults.onReadPaused = () => {
+            runReads += 1
+            if (runReads === 1) {
+              // Let the wrapper's expected-revision read finish, then pause the
+              // guarded persist's own read so the stored revision can move.
+              fsFaults.pauseRead = secondReadGate
+              fsFaults.onReadPaused = () => secondPausedResolve?.()
+              releaseRead?.()
+            }
+          }
+        }
+        host.releases[0]?.()
+        if (mode === 'session-disposal') {
+          expect(await waitUntilBounded(() => fsFaults.pauseWrite === undefined, 10_000)).toBe(true)
+          await host.emit('agent/disposed', { agent: host.agent })
+          releaseWrite?.()
+        } else {
+          await secondPaused
+          const changedAt = before.updatedAt + 1_000
+          await writeRun(workspace, { ...before, updatedAt: changedAt }, auth)
+          releaseSecondRead?.()
+        }
+        expect(
+          await waitUntilBounded(
+            () => host.signals.reviews.values().some((status) => status.run.id === runId),
+            10_000,
+          ),
+        ).toBe(true)
+        const stored = await readAuthenticatedRun(workspace, runId, auth)
+        const review = stored?.steps.find((step) => step.id === 'review')
+        expect(review?.phases?.settledAt).toBeUndefined()
+        if (mode === 'session-disposal') {
+          expect(stored?.status).toBe('interrupted')
+          expect(review?.state).not.toBe('done')
+        } else {
+          expect(stored?.updatedAt).toBe(before.updatedAt + 1_000)
+          expect(stored?.status).not.toBe('completed')
+        }
+      } finally {
+        fsFaults.pauseWrite = undefined
+        fsFaults.pauseWriteFor = undefined
+        fsFaults.onWritePaused = undefined
+        fsFaults.pauseRead = undefined
+        fsFaults.pauseReadFor = undefined
+        fsFaults.onReadPaused = undefined
+        for (const release of host.releases) release()
+        unregister()
+      }
+    },
+    300_000,
+  )
+
   it('settles a pending completion step from the published approval without a model turn', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()

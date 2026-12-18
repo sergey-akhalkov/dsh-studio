@@ -2290,6 +2290,7 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
                     ? {}
                     : { agentOptions: input.reviewer.agentOptions }),
                 ...(role === undefined ? {} : { role }),
+                ...(input.cancelled === undefined ? {} : { cancelled: input.cancelled }),
             }, controller.signal),
             stopped,
         ]);

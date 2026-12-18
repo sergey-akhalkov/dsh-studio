@@ -170,6 +170,8 @@ export interface ReviewSchedulerHost {
     phases: ReviewPhases,
     replaceAttempt?: boolean,
     replaceActivation?: boolean,
+    /** Confirm the durable run carries the terminal step before stamping settlement. */
+    confirm?: (stored: WorkflowRun) => boolean,
   ) => Promise<void>
   /** Clear a superseded attempt's activation before its replacement starts. */
   resetReviewActivation?: (workspace: string, runId: string, stepId: string) => Promise<void>
@@ -2166,19 +2168,46 @@ export class ReviewScheduler {
     if (confirmedPublication && !retryableError) {
       publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: confirmedAt })
     }
-    const persisted = await this.host.persistRun(entry.workspace, publishedRun).then(
-      () => true,
-      () => false,
+    const saved = await this.host.persistRun(entry.workspace, publishedRun).then(
+      (run) => run,
+      () => undefined,
     )
+    const persisted = saved !== undefined
     if (persisted && confirmedPublication) {
       const attemptPhases: { activationAt?: number; settledAt?: number } = {
         ...(entry.activationAt === undefined ? {} : { activationAt: entry.activationAt }),
       }
-      if (!retryableError && !hasCoverageObligation(entry.request.definition)) {
+      const expected = publishedRun.steps.find((step) => step.id === stepId)
+      const terminalPersisted = (stored: WorkflowRun): boolean => {
+        const step = stored.steps.find((candidate) => candidate.id === stepId)
+        return (
+          step !== undefined &&
+          expected !== undefined &&
+          step.state !== 'open' &&
+          step.state === expected.state &&
+          step.settlement?.verdict === expected.settlement?.verdict &&
+          step.evidence?.path === expected.evidence?.path &&
+          step.evidence?.digest === expected.evidence?.digest
+        )
+      }
+      const stampsSettlement =
+        !retryableError &&
+        !hasCoverageObligation(entry.request.definition) &&
+        saved !== undefined &&
+        terminalPersisted(saved)
+      if (stampsSettlement) {
         attemptPhases.settledAt = Date.now()
       }
       await this.host
-        .persistReviewPhases?.(entry.workspace, entry.run.id, stepId, attemptPhases, false, true)
+        .persistReviewPhases?.(
+          entry.workspace,
+          entry.run.id,
+          stepId,
+          attemptPhases,
+          false,
+          true,
+          stampsSettlement ? terminalPersisted : undefined,
+        )
         .catch(() => undefined)
     }
     if (!this.disposed && !this.fenced.has(entry.run.id))

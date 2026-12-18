@@ -1157,4 +1157,53 @@ describe('durable review roles', () => {
       }
     },
   )
+
+  it.each(['continuation', 'fresh'] as const)(
+    'does not dispatch a %s role start when cancelled flips during the delayed role read without an aborted signal',
+    async (kind) => {
+      const fixture = await roleFixture()
+      const fake = roleRuntime()
+      const identity = roleAgent('session-1')
+      if (kind === 'continuation') {
+        const firstRunner = hostSubagentRunner(fake.runtime, identity.agent)
+        const first = firstRunner.run(roleRequest(fixture))
+        await until(() => fake.rounds.length === 1)
+        fake.rounds[0]?.result.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: 'v1' }],
+        })
+        await first
+        await firstRunner.waitForTeardown?.()
+      }
+      let releaseRead!: () => void
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
+      })
+      let readEntered!: () => void
+      const entered = new Promise<void>((resolve) => {
+        readEntered = resolve
+      })
+      roleReadHook.gate = readGate
+      roleReadHook.onRead = () => readEntered()
+      let cancelled = false
+      try {
+        const runner = hostSubagentRunner(fake.runtime, identity.agent)
+        const pending = runner.run(
+          roleRequest(fixture, { prompt: 'round two', cancelled: () => cancelled }),
+        )
+        await entered
+        cancelled = true
+        releaseRead()
+        await expect(pending).rejects.toThrow(/stopped before the reviewer was dispatched/u)
+        await expect(runner.awaitStart?.()).rejects.toThrow(
+          /stopped before the reviewer was dispatched/u,
+        )
+        expect(fake.sent).toHaveLength(0)
+        expect(fake.rounds).toHaveLength(kind === 'continuation' ? 1 : 0)
+      } finally {
+        roleReadHook.gate = undefined
+        roleReadHook.onRead = undefined
+      }
+    },
+  )
 })

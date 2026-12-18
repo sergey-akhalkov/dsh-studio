@@ -5175,7 +5175,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 // The owner's first live event after a load adopts each stranded
                 // host-ended review once; another session's event never consumes it.
-                await adoptInterruptedReviews(activeWorkspace, sessionId, payload.agent, payload.turn, payload.signal);
+                await adoptInterruptedReviews(activeWorkspace, sessionId, payload.agent, payload.turn, eventRequestedAt, payload.signal);
             }
         }
         catch (error) {
@@ -5263,6 +5263,7 @@ export function apply(ctx, config = {}, observers) {
         return undefined;
     };
     listen(() => ctx.on('tools/result', (exec, result) => {
+        const eventRequestedAt = journal.time();
         let workspace;
         try {
             const agent = exec.agent;
@@ -5607,7 +5608,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 if (ownerTurn === undefined || turnCancelled(sessionKey, ownerTurn))
                     return;
-                await adoptInterruptedReviews(workspace, sessionKey, agent, ownerTurn, exec.signal);
+                await adoptInterruptedReviews(workspace, sessionKey, agent, ownerTurn, eventRequestedAt, exec.signal);
             })().catch((error) => publishListenerError(workspace, error));
         }
         catch (error) {
@@ -6842,7 +6843,7 @@ export function apply(ctx, config = {}, observers) {
      * repeated observation keeps its established event time; a replacement
      * preparation first drops the previous attempt's own facts.
      */
-    const persistReviewPhases = async (workspace, runId, stepId, phases, replaceAttempt = false, replaceActivation = false) => {
+    const persistReviewPhases = async (workspace, runId, stepId, phases, replaceAttempt = false, replaceActivation = false, confirm) => {
         const auth = storedAuth;
         if (auth === undefined)
             return;
@@ -6850,6 +6851,8 @@ export function apply(ctx, config = {}, observers) {
             await withRunLock(workspace, runId, async () => {
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
+                    return;
+                if (confirm !== undefined && !confirm(stored))
                     return;
                 const base = replaceAttempt
                     ? resetReviewAttemptPhases(stored, stepId)
@@ -7134,7 +7137,7 @@ export function apply(ctx, config = {}, observers) {
                 // Attempt facts are diagnostics; a failed write never fails a review.
             }
         },
-        persistReviewPhases: (targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation) => persistReviewPhases(targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation),
+        persistReviewPhases: (targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation, confirm) => persistReviewPhases(targetWorkspace, runId, stepId, phases, replaceAttempt, replaceActivation, confirm),
         resetReviewActivation: (targetWorkspace, runId, stepId) => forgetReviewActivation(targetWorkspace, runId, stepId),
     });
     ctx.effect(() => () => {
@@ -7192,11 +7195,10 @@ export function apply(ctx, config = {}, observers) {
      * lock and advanced here, so it never waits for another explicit start; a
      * moved selection ends the attempt without creating a fresh run.
      */
-    const adoptInterruptedReviews = async (workspace, sessionId, agent, turn, signal) => {
+    const adoptInterruptedReviews = async (workspace, sessionId, agent, turn, requestedAt, signal) => {
         const aborted = () => signal?.aborted === true;
         if (aborted())
             return;
-        const requestedAt = journal.time();
         const scanKey = `${workspace}\u0000${sessionId}`;
         if (adoptionScannedSessions.has(scanKey))
             return;
@@ -9241,8 +9243,8 @@ export function apply(ctx, config = {}, observers) {
                     ...(phases?.requestedAt === undefined ? { requestedAt } : {}),
                     ...(phases?.admittedAt === undefined ? { admittedAt } : {}),
                 });
-                const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false);
-                return published ? stamped : current;
+                await writeCommit(input.workspace, stamped, input.auth).catch(() => false);
+                return stamped;
             };
             return alreadyLocked ? stamp() : withRunLock(input.workspace, run.id, stamp);
         };
@@ -12526,7 +12528,7 @@ export function apply(ctx, config = {}, observers) {
             // The owner's first live event after a reload may be this close: adopt a
             // stranded host-ended review here, after ordinary same-unit starts had
             // their precedence in the dispatch above.
-            await adoptInterruptedReviews(workspace, sessionId, payload.agent, payload.turn, stopSignal);
+            await adoptInterruptedReviews(workspace, sessionId, payload.agent, payload.turn, turnRequestedAt, stopSignal);
             // Advance every run first: an owned tool step (the review start) must
             // dispatch for every newly checked task before one close is refused.
             const advanced = new Map();

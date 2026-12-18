@@ -62,6 +62,23 @@ Each review step SHALL retain a bounded optional `phases` object containing only
 - **WHEN** a review start is initiated by a file event, tool admission, trace, or turn close
 - **THEN** `requestedAt` is captured when the originating event enters the Host, before preparation, waiting for admission, or resume work
 
+#### Scenario: Automatic adoption keeps the originating event time
+
+- **WHEN** the owner's first live pre-step, tool-result, or turn-close event resumes a stranded review through automatic adoption after a journal read or queue wait
+- **THEN** `requestedAt` comes from that originating event's Host-entry time, not from when adoption later begins, and any phases already recorded on the run keep their established timestamps
+- **AND** a failed separate reservation write does not drop the newly admitted phase from the run state later persisted by the advance
+
+#### Scenario: Cancellation during role preparation dispatches no child
+
+- **WHEN** the originating cancellation predicate becomes true while a role review reads its stored role or thread context, even without an aborted `AbortSignal`
+- **THEN** no continuation or fresh role activation is dispatched, startup rejects with the stopped-before-dispatch error, and no `activationAt` is recorded
+
+#### Scenario: Settlement requires a durable terminal verdict
+
+- **WHEN** the terminal review persist returns a stale, revision-rejected, disposed, or interrupted state instead of saving the terminal step and verdict
+- **THEN** `settledAt` is not stamped, because the run read under the lock does not confirm the persisted terminal step and verdict
+- **AND** a normal terminal persist is confirmed under that lock before `settledAt` is written
+
 ### Requirement: Review phase durations in status
 
 `workflows status` SHALL report measured review-cycle durations from the recorded phase boundaries for starting, live, and settled reviews. An interval whose endpoints are missing, invalid, or out of order MUST be reported as unknown. Status MUST read authenticated state without initiating or retrying recovery. The existing run identity, next step, liveness, attempts, and failure information MUST remain available.
@@ -361,6 +378,16 @@ Before reviewer activation, the review step SHALL record `reviewMode` as `snapsh
 
 - **WHEN** snapshot preparation falls back because input-tree construction, commit construction, or detached checkout construction fails
 - **THEN** it reports exactly one corresponding category of `tree`, `commit`, or `worktree`
+
+#### Scenario: Unborn HEAD must be proven before a root snapshot
+
+- **WHEN** `rev-parse HEAD` fails with an exit-128 Git error
+- **THEN** a parentless snapshot commit is built only if `HEAD` is a symbolic ref to a branch confirmed absent, and otherwise the failure is classified as `commit` even when a commit exists
+
+#### Scenario: Snapshot cancellation is not a fallback
+
+- **WHEN** cancellation arrives during the mandatory thread-context read or the frozen-artifact copy
+- **THEN** snapshot preparation rejects with the aborted signal instead of calling `onUnavailable` or returning a success, and any partial checkout is cleaned up
 
 #### Scenario: Frozen artifact preparation fails
 

@@ -1288,6 +1288,119 @@ describe('review scheduler cancellation and phase boundaries', () => {
     scheduler.dispose()
   })
 
+  it.each(['session-disposal', 'revision-change'] as const)(
+    'does not stamp settledAt when persistRun returns the %s state without saving the terminal verdict',
+    async (mode) => {
+      const { root, digest } = await reviewWorkspace()
+      const def = definition()
+      const stale = runFor(def)
+      let stored = stale
+      const phaseWrites: ReviewPhases[] = []
+      const statuses: ReviewSettlementStatus[] = []
+      const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+        persistRun: async (_workspace, run) => {
+          if (run.steps[0]?.state === 'done') {
+            stored =
+              mode === 'session-disposal'
+                ? {
+                    ...stale,
+                    status: 'interrupted',
+                    updatedAt: run.updatedAt + 1,
+                    reason: 'the session ended while this run was unfinished',
+                  }
+                : { ...stale, updatedAt: run.updatedAt + 1 }
+            return stored
+          }
+          stored = run
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        persistReviewPhases: async (
+          _workspace,
+          _runId,
+          stepId,
+          phases,
+          _replaceAttempt,
+          _replaceActivation,
+          confirm,
+        ) => {
+          if (confirm !== undefined && !confirm(stored)) return
+          phaseWrites.push(phases)
+          stored = stampReviewPhase(stored, stepId, phases)
+        },
+        onSettled: (status) => statuses.push(status),
+      })
+      const request = requestFor(root, digest)
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+      expect(stored.steps[0]?.state).not.toBe('done')
+      expect(stored.steps[0]?.phases?.settledAt).toBeUndefined()
+      expect(phaseWrites.some((phases) => phases.settledAt !== undefined)).toBe(false)
+      scheduler.dispose()
+    },
+  )
+
+  it('confirms the durable terminal verdict under lock before stamping settledAt', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const stale = runFor(def)
+    let stored = stale
+    const phaseWrites: ReviewPhases[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    let confirmSeen = false
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        if (run.steps[0]?.state === 'done') {
+          // The terminal write returned its state, but a concurrent writer
+          // replaced the durable run before the phases write took the lock.
+          stored = { ...stale, updatedAt: run.updatedAt + 1 }
+          return run
+        }
+        stored = run
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      persistReviewPhases: async (
+        _workspace,
+        _runId,
+        stepId,
+        phases,
+        _replaceAttempt,
+        _replaceActivation,
+        confirm,
+      ) => {
+        if (confirm !== undefined) {
+          confirmSeen = true
+          if (!confirm(stored)) return
+        }
+        phaseWrites.push(phases)
+        stored = stampReviewPhase(stored, stepId, phases)
+      },
+      onSettled: (status) => statuses.push(status),
+    })
+    const request = requestFor(root, digest)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(await waitBounded(() => statuses.length === 1)).toBe(true)
+    expect(confirmSeen).toBe(true)
+    expect(stored.steps[0]?.phases?.settledAt).toBeUndefined()
+    expect(phaseWrites.some((phases) => phases.settledAt !== undefined)).toBe(false)
+    scheduler.dispose()
+  })
+
   it('keeps the current attempt activation or absence when clearing the old activation fails', async () => {
     const scenario = async (confirmSecond: boolean): Promise<ReviewPhases | undefined> => {
       const { root, digest } = await reviewWorkspace()
