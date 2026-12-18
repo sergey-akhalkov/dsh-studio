@@ -25,7 +25,13 @@ function legacyEntryPath(workspace: string, child: string): string {
 
 /** A settled record located by child handle across every session in the store. */
 export type RetiredRootOwner =
-  | { readonly status: 'record'; readonly session: string; readonly root: string }
+  | {
+      readonly status: 'record'
+      readonly session: string
+      readonly root: string
+      readonly change?: string
+      readonly lane?: string
+    }
   | { readonly status: 'missing'; readonly root?: undefined }
   | { readonly status: 'unreadable' }
   | { readonly status: 'ambiguous' }
@@ -45,6 +51,8 @@ export async function retiredRootOfChild(
   }
   let owner: string | undefined
   let root: string | undefined
+  let change: string | undefined
+  let lane: string | undefined
   for (const name of names) {
     if (!name.endsWith('.json')) continue
     let parsed: unknown
@@ -55,7 +63,13 @@ export async function retiredRootOfChild(
       return { status: 'unreadable' }
     }
     if (typeof parsed !== 'object' || parsed === null) return { status: 'unreadable' }
-    const record = parsed as { child?: unknown; root?: unknown; session?: unknown }
+    const record = parsed as {
+      child?: unknown
+      root?: unknown
+      session?: unknown
+      change?: unknown
+      lane?: unknown
+    }
     if (record.child !== child) continue
     if (typeof record.root !== 'string' || record.root === '') return { status: 'unreadable' }
     if (typeof record.session !== 'string' || record.session === '') {
@@ -64,15 +78,36 @@ export async function retiredRootOfChild(
     if (owner !== undefined && (owner !== record.session || root !== record.root)) {
       return { status: 'ambiguous' }
     }
+    const recordedChange = typeof record.change === 'string' ? record.change : undefined
+    const recordedLane = typeof record.lane === 'string' ? record.lane : undefined
+    if (
+      (change !== undefined && change !== recordedChange) ||
+      (lane !== undefined && lane !== recordedLane)
+    ) {
+      return { status: 'ambiguous' }
+    }
     owner = record.session
     root = record.root
+    change = recordedChange
+    lane = recordedLane
   }
   return owner === undefined || root === undefined
     ? { status: 'missing' }
-    : { status: 'record', session: owner, root }
+    : {
+        status: 'record',
+        session: owner,
+        root,
+        ...(change === undefined ? {} : { change }),
+        ...(lane === undefined ? {} : { lane }),
+      }
 }
 export type RetiredRootLookup =
-  | { readonly status: 'root'; readonly root: string }
+  | {
+      readonly status: 'root'
+      readonly root: string
+      readonly change?: string
+      readonly lane?: string
+    }
   | { readonly status: 'missing' }
   | { readonly status: 'unreadable' }
 
@@ -105,15 +140,24 @@ export async function retiredRootOf(
       root,
       child: stored,
       session: owner,
+      change,
+      lane,
     } = parsed as {
       root?: unknown
       child?: unknown
       session?: unknown
+      change?: unknown
+      lane?: unknown
     }
     if (stored !== child || owner !== session || typeof root !== 'string' || root === '') {
       return { status: 'unreadable' }
     }
-    return { status: 'root', root }
+    return {
+      status: 'root',
+      root,
+      ...(typeof change === 'string' ? { change } : {}),
+      ...(typeof lane === 'string' ? { lane } : {}),
+    }
   } catch {
     return { status: 'unreadable' }
   }
@@ -125,12 +169,23 @@ export async function rememberRetiredRoot(
   child: string,
   root: string,
   session: string,
+  link: { readonly change?: string; readonly lane?: string } = {},
 ): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const path = entryPath(workspace, child, session)
       await mkdir(join(workspace, DIR), { recursive: true })
-      await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8')
+      await writeFile(
+        path,
+        `${JSON.stringify({
+          child,
+          root,
+          session,
+          ...(link.change === undefined ? {} : { change: link.change }),
+          ...(link.lane === undefined ? {} : { lane: link.lane }),
+        })}\n`,
+        'utf8',
+      )
       return true
     } catch {
       // Retry a transient write failure; the reservation stays until it lands.

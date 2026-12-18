@@ -7,8 +7,8 @@ import { CHANGE_NAME } from './command-parse.js';
 import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
-import { defaultGit, repositoryRoot, worktreeDigest } from './git.js';
-import { reconcileConflictObligation } from './merge-authorization.js';
+import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
+import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { classifyFailure } from './review-queue.js';
@@ -1710,8 +1710,27 @@ export async function readSettledReviewRound(input) {
                 ? await input.scopeDigests()
                 : input.scopeDigests;
         const scoped = typeof record.scopeDigest === 'string' && scopeDigests.includes(record.scopeDigest);
-        if (!digests.includes(record.digest) && !scoped)
+        let coveredByClean = false;
+        if (record.verdict === 'PASS' &&
+            spec.phase === 'integration' &&
+            typeof record.reviewedHead === 'string') {
+            const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(() => undefined);
+            if (head !== undefined && head !== record.reviewedHead) {
+                const clean = await verifyCleanIntegrationCoverage({
+                    workspace: input.workspace,
+                    change: input.change,
+                    record: record,
+                    branchHead: head,
+                    runGit: defaultGit,
+                });
+                if (!clean.ok)
+                    return undefined;
+                coveredByClean = true;
+            }
+        }
+        if (!coveredByClean && !digests.includes(record.digest) && !scoped) {
             return undefined;
+        }
     }
     return {
         record,
@@ -1747,15 +1766,38 @@ export async function settleStoredReviewRound(input) {
     if (settled.verdict === 'PASS') {
         const declared = step.evidence ?? { kind: 'declaration' };
         const check = await verifyEvidence(passContractOf(declared) ?? declared, context);
-        const accepted = check.ok &&
+        let accepted = check.ok &&
             check.evidence.path === settled.recordPath &&
             check.evidence.digest === settled.digest;
+        let acceptedEvidence = check.ok ? check.evidence : undefined;
+        let cleanDetail;
+        if (!accepted &&
+            step.review?.phase === 'integration' &&
+            typeof settled.record.reviewedHead === 'string') {
+            const clean = await verifyCleanIntegrationCoverage({
+                workspace: context.workspace,
+                change: settled.record.change,
+                record: settled.record,
+                runGit: context.runGit ?? defaultGit,
+            });
+            if (clean.ok) {
+                accepted = true;
+                acceptedEvidence = {
+                    kind: 'record',
+                    path: settled.recordPath,
+                    digest: settled.digest,
+                };
+            }
+            else {
+                cleanDetail = clean.detail;
+            }
+        }
         if (accepted) {
             if (existing?.state === 'done' && carries && sameSettlement(existing, signature))
                 return run;
             return withFrozenReviewEvidence(settleStep(run, step.id, 'done', {
                 at: input.now,
-                evidence: check.evidence,
+                evidence: acceptedEvidence,
                 settlement: signature,
             }), step.id, settled.record);
         }
@@ -1783,7 +1825,9 @@ export async function settleStoredReviewRound(input) {
         }
         if (existing?.state === 'blocked' && carries && sameSettlement(existing, signature))
             return run;
-        const detail = check.ok ? 'the verified evidence is not this record' : check.failure.detail;
+        const detail = check.ok
+            ? 'the verified evidence is not this record'
+            : (cleanDetail ?? check.failure.detail);
         // No verifiable replacement is readable: leave the candidate unsettled
         // rather than claiming a PASS the step contract refused.
         return withFrozenReviewEvidence(settleStep(run, step.id, 'blocked', {

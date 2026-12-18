@@ -10,11 +10,13 @@ import {
   conflictObligationStatus,
   mergeResolutionError,
   mergeStatePath,
+  mergeStateStatusOf,
   readMergeState,
   reconcileConflictObligation,
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
+  verifyIntegrationCoverage,
   verifyMergeCommit,
   writeMergeState,
 } from '../src/host/merge-authorization.ts'
@@ -151,6 +153,19 @@ async function approvedChange(): Promise<{ root: string; head: string }> {
 }
 
 describe('merge state', () => {
+  it('reports corrupt or unreadable merge state as review-required with a bounded remedy', () => {
+    const corrupt = mergeStateStatusOf({ ok: false, reason: 'x'.repeat(2_000) })
+    expect(corrupt).toMatchObject({
+      state: 'review-required',
+      remedy: 'repair the workspace merge state and retry',
+    })
+    expect(corrupt.detail?.length ?? 0).toBeLessThan(600)
+    expect(mergeStateStatusOf(undefined)).toMatchObject({
+      state: 'review-required',
+      remedy: 'repair the workspace merge state and retry',
+    })
+  })
+
   it('treats a missing record as the valid initial state and round-trips a write', async () => {
     const root = await repository()
     const initial = await readMergeState(root, 'auth')
@@ -1050,6 +1065,13 @@ describe('managed merge authorization', () => {
     })
     expect(updated).toMatchObject({ ok: true, transition: 'updated' })
     if (!updated.ok) throw new Error(updated.reason)
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
     const cleanAuthorized = await authorizeMerge({
       workspace: root,
       change: 'auth',
@@ -1070,6 +1092,13 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('unreviewed change') })
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
     expect(head).toBeTruthy()
   })
 

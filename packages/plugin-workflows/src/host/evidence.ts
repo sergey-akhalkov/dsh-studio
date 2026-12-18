@@ -1108,6 +1108,51 @@ async function recordCheck(
       )
     }
   }
+  // An explicit recovery start may reuse an integration PASS only when it
+  // carries the revision binding the managed merge requires; a historical
+  // worktree-only PASS must dispatch a fresh review instead.
+  if (
+    context.values.explicitReview === true &&
+    record.verdict === 'PASS' &&
+    record.rule === 'integration-review' &&
+    record.phase === 'integration' &&
+    record.scope === 'whole'
+  ) {
+    const changeText =
+      change?.text ?? (typeof record.change === 'string' ? record.change : undefined)
+    if (
+      changeText === undefined ||
+      typeof record.reviewedHead !== 'string' ||
+      !COMMIT_ID.test(record.reviewedHead)
+    ) {
+      return mismatch(
+        'an explicit integration review cannot reuse a PASS without its reviewed revision binding; dispatch a new review',
+        path.text,
+        item,
+      )
+    }
+    if (context.runGit === undefined) {
+      return mismatch(
+        'the reviewed revision of an explicit integration PASS cannot be verified without the host git runner; dispatch a new review',
+        path.text,
+        item,
+      )
+    }
+    const digestError = await reviewedDigestError({
+      workspace: context.workspace,
+      change: changeText,
+      reviewedHead: record.reviewedHead,
+      record,
+      runGit: context.runGit,
+    })
+    if (digestError !== undefined) {
+      return mismatch(
+        `an explicit integration review cannot reuse a PASS whose revision binding fails: ${digestError}; dispatch a new review`,
+        path.text,
+        item,
+      )
+    }
+  }
   // An explicit review start reopens an earlier ERROR so a retry can dispatch a
   // new reviewer; an automatic close may still reuse the ERROR as evidence.
   if (

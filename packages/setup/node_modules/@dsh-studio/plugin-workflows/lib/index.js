@@ -34,8 +34,8 @@ import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTa
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
-import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { authorizeMerge, conflictObligationStatus, readMergeState, runManagedBaseUpdate, } from './merge-authorization.js';
+import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
@@ -51,7 +51,7 @@ import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recor
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
-import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
+import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
@@ -770,7 +770,9 @@ export function startingReviewUnitIdOf(entries, workspace, definition, step, cha
     const rule = reviewIdentityOf(definition, step);
     const phase = reviewPhase(step.review?.scope ?? 'whole', step.review?.phase);
     for (const entry of entries) {
-        if (entry.id === exclude || entry.workspaceKey !== workspace || entry.context.name !== change) {
+        if (entry.id === exclude ||
+            !sameWorkspace(entry.workspaceKey, workspace) ||
+            entry.context.name !== change) {
             continue;
         }
         const entryDefinition = definitions.find((candidate) => candidate.id === entry.definition.id);
@@ -864,6 +866,17 @@ function reviewConflictOfRun(run) {
     return typeof record.baseHead === 'string' && typeof record.branchHead === 'string'
         ? { baseHead: record.baseHead, branchHead: record.branchHead }
         : undefined;
+}
+/** Bind the current resolution identity into every new integration start. */
+async function withResolutionConflict(workspace, definition, context) {
+    const reviewStep = definition.steps.find((step) => step.executor === 'review');
+    if (reviewStep?.review?.phase !== 'integration')
+        return context;
+    const name = context.name;
+    if (typeof name !== 'string' || !CHANGE_NAME.test(name))
+        return context;
+    const conflictAt = await currentConflictAt(workspace, name).catch(() => undefined);
+    return conflictAt === undefined ? context : { ...context, resolutionConflict: { ...conflictAt } };
 }
 /**
  * The reviewed-inputs digest a whole-scope unit binds now, with the same rule the
@@ -1213,6 +1226,26 @@ function notifyObserver(notify) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+/** A workspace-keyed in-memory map that folds drive case and slash spelling. */
+class WorkspaceKeyedMap {
+    entries = new Map();
+    get(workspace) {
+        return this.entries.get(workspaceStoreKey(workspace));
+    }
+    set(workspace, value) {
+        this.entries.set(workspaceStoreKey(workspace), value);
+        return this;
+    }
+    delete(workspace) {
+        return this.entries.delete(workspaceStoreKey(workspace));
+    }
+    [Symbol.iterator]() {
+        return this.entries.entries();
+    }
+    values() {
+        return this.entries.values();
+    }
+}
 /**
  * Reject a raw value the resolved schema would silently normalize or accept
  * while `apply` rejects it: an explicit null defaulted away, a non-finite
@@ -1488,14 +1521,23 @@ export function apply(ctx, config = {}, observers) {
             integrationStatus: async (workspace, change) => {
                 const readiness = await integrationReadinessOf(workspace, change);
                 const merge = await readMergeState(workspace, change).catch(() => undefined);
-                const state = merge?.ok === true && merge.state?.state !== 'review-required'
-                    ? 'ready'
-                    : 'review-required';
-                const conflictAt = merge?.ok === true && merge.state?.state === 'review-required'
-                    ? merge.state.conflictAt
-                    : undefined;
+                const conversion = mergeStateStatusOf(merge);
+                const state = conversion.state;
+                const conflictAt = conversion.conflictAt;
+                const mergeDetail = conversion.detail;
+                const mergeRemedy = conversion.remedy;
+                const effectiveReadiness = mergeDetail === undefined
+                    ? readiness
+                    : {
+                        ...readiness,
+                        ready: false,
+                        detail: readiness.detail === '' ? mergeDetail : `${readiness.detail}; ${mergeDetail}`,
+                        remedy: readiness.remedy === ''
+                            ? (mergeRemedy ?? 'repair the workspace merge state and retry')
+                            : readiness.remedy,
+                    };
                 return {
-                    readiness,
+                    readiness: effectiveReadiness,
                     state,
                     ...(conflictAt === undefined ? {} : { conflictAt }),
                 };
@@ -1596,14 +1638,14 @@ export function apply(ctx, config = {}, observers) {
     const healths = new Map();
     let pluginDisposed = false;
     /** The session most recently observed in each workspace. */
-    const activeSession = new Map();
+    const activeSession = new WorkspaceKeyedMap();
     /**
      * The due review units each workspace's last close/event evaluation reported:
      * a unit with no live or waiting run. The feed serves them only until a
      * settlement or a run covers the unit, and a close replaces its task lanes
      * before re-evaluating them.
      */
-    const dueReviewsByWorkspace = new Map();
+    const dueReviewsByWorkspace = new WorkspaceKeyedMap();
     /**
      * One automatic review start per unit per watcher batch: two distinct paths of
      * one debounced scan select the unit once, while a later batch may start it
@@ -1832,7 +1874,7 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     /** Approved definitions per workspace, loaded once on first observation. */
-    const definitionsByWorkspace = new Map();
+    const definitionsByWorkspace = new WorkspaceKeyedMap();
     let storedAuth;
     let authPromise;
     /** Load the host key once; a failure is reported and leaves runs unsigned. */
@@ -1884,11 +1926,11 @@ export function apply(ctx, config = {}, observers) {
         return { installed, enabled };
     };
     /** Load the installed registry set plus the approved local overrides. */
-    const definitionLoads = new Map();
+    const definitionLoads = new WorkspaceKeyedMap();
     /** The registry revision each cached workspace load was built from. */
-    const definitionLoadRevisions = new Map();
+    const definitionLoadRevisions = new WorkspaceKeyedMap();
     /** The load sequence per workspace; a superseded load may not publish. */
-    const definitionLoadIds = new Map();
+    const definitionLoadIds = new WorkspaceKeyedMap();
     const loadDefinitions = (workspace) => {
         const revision = definitionsRegistry.revision;
         const existing = definitionLoads.get(workspace);
@@ -1966,7 +2008,7 @@ export function apply(ctx, config = {}, observers) {
         return [...(definitionsByWorkspace.get(workspace) ?? [])];
     };
     /** Start one run for an active trigger; persistence happens before success. */
-    const startDefinitionRun = (workspace, definition, event, blocked = false, extraContext = {}, cancelled) => {
+    const startDefinitionRun = async (workspace, definition, event, blocked = false, extraContext = {}, cancelled) => {
         const auth = storedAuth;
         if (auth === undefined) {
             void ensureAuth();
@@ -1996,10 +2038,10 @@ export function apply(ctx, config = {}, observers) {
             const session = event.session ?? '';
             const entryGeneration = sessionGeneration(session);
             const reviewStep = definition.steps.find((step) => step.executor === 'review');
-            const runContext = {
+            const runContext = await withResolutionConflict(workspace, definition, {
                 ...(event.name === undefined ? {} : { name: event.name }),
                 ...extraContext,
-            };
+            });
             const capturedReviewKey = reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, runContext);
             const run = createRun({
                 definition: { id: definition.id, name: definition.name, version: definition.version },
@@ -2038,7 +2080,7 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     /** The prompt's active runs per workspace, refreshed after every transition. */
-    const promptRunsByWorkspace = new Map();
+    const promptRunsByWorkspace = new WorkspaceKeyedMap();
     const sessionWorkspaces = new Map();
     let promptWorkspace;
     const refreshPromptRuns = async (workspace) => {
@@ -2294,6 +2336,15 @@ export function apply(ctx, config = {}, observers) {
                 const stored = run.steps.find((entry) => entry.id === reviewStep.id);
                 const verdict = record.verdict;
                 const digest = typeof record.digest === 'string' ? record.digest : undefined;
+                if (verdict === 'PASS' &&
+                    reviewStep.review?.phase === 'integration' &&
+                    reviewStep.review?.scope !== 'task') {
+                    await reconcileConflictObligation({
+                        workspace,
+                        change,
+                        runGit: defaultGit,
+                    }).catch(() => undefined);
+                }
                 // A record published by an older build omits `runId`; it proves the
                 // unit's round only through the step contract (an accepted PASS). A
                 // record naming a different run never settles this one. A gated flow's
@@ -2395,10 +2446,27 @@ export function apply(ctx, config = {}, observers) {
                         runGit: defaultGit,
                         records: new Map([[recordPath, record]]),
                     });
-                    if (check.ok && check.evidence.path === recordPath && check.evidence.digest === digest) {
+                    let accepted = check.ok && check.evidence.path === recordPath && check.evidence.digest === digest;
+                    const acceptedEvidence = check.ok && check.evidence.path === recordPath && check.evidence.digest === digest
+                        ? check.evidence
+                        : evidence;
+                    let cleanDetail;
+                    if (!accepted &&
+                        reviewStep.review?.phase === 'integration' &&
+                        reviewStep.review?.scope !== 'task') {
+                        const clean = await verifyCleanIntegrationCoverage({
+                            workspace,
+                            change,
+                            record,
+                            runGit: defaultGit,
+                        });
+                        accepted = clean.ok;
+                        cleanDetail = clean.detail;
+                    }
+                    if (accepted) {
                         const reviewedRun = setRunStatus(settleStep(run, reviewStep.id, 'done', {
                             at: journal.time(),
-                            evidence: check.evidence,
+                            evidence: acceptedEvidence,
                         }), 'running', journal.time());
                         // A gated flow settles only its owned review here; subsequent
                         // steps belong to normal advancement. A final required review that
@@ -2426,7 +2494,9 @@ export function apply(ctx, config = {}, observers) {
                             ? stampReviewSettlement(reviewed, definition, reviewedAt)
                             : stampReviewSettlement(setRunStatus(reviewed, 'completed', reviewedAt), definition, reviewedAt);
                     }
-                    const reason = `the stored PASS at ${recordPath} does not satisfy the step: ${check.ok ? 'the verified evidence is not this record' : check.failure.detail}`;
+                    const reason = `the stored PASS at ${recordPath} does not satisfy the step: ${check.ok
+                        ? 'the verified evidence is not this record'
+                        : (cleanDetail ?? check.failure.detail)}`;
                     if (!namesRun)
                         return undefined;
                     return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
@@ -3110,6 +3180,8 @@ export function apply(ctx, config = {}, observers) {
             session,
             ...(pending.store === undefined ? {} : { store: pending.store }),
             ...(pending.root === undefined ? {} : { root: pending.root }),
+            ...(pending.change === '' ? {} : { change: pending.change }),
+            lane: pending.planTag ?? pending.laneKey,
         });
         laneAssignmentsFor(session, pending.change).set(pending.planTag ?? pending.laneKey, {
             laneKey: pending.laneKey,
@@ -3910,7 +3982,7 @@ export function apply(ctx, config = {}, observers) {
                                 : key;
                             const reviewStepOf = (entry) => entry.steps.find((step) => step.executor === 'review');
                             const createRunFor = async (context, cancelled) => {
-                                const outcome = startDefinitionRun(workspace, definition, matched, limited(), context, cancelled);
+                                const outcome = await startDefinitionRun(workspace, definition, matched, limited(), context, cancelled);
                                 if (!outcome.ok || outcome.runId === undefined) {
                                     throw new Error(outcome.reason ?? 'the run was not started');
                                 }
@@ -5738,9 +5810,14 @@ export function apply(ctx, config = {}, observers) {
                             session: resumed.session,
                             ...(resumed.store === undefined ? {} : { store: resumed.store }),
                             root: resumed.root,
+                            ...(resumed.change === undefined ? {} : { change: resumed.change }),
+                            ...(resumed.lane === undefined ? {} : { lane: resumed.lane }),
                         });
                         const resumedWorkspace = workspaceFor(services, agent.session);
                         if (resumedWorkspace !== undefined) {
+                            if (resumed.change !== undefined && resumed.lane !== undefined) {
+                                void recordLaneDispatch(resumedWorkspace, resumed.change, resumed.lane, handle).catch(() => undefined);
+                            }
                             void (async () => {
                                 await forgetRetiredRoot(await laneRootStoreRoot(resumedWorkspace), handle, String(agent.session.id));
                             })().catch(() => undefined);
@@ -5820,40 +5897,61 @@ export function apply(ctx, config = {}, observers) {
                     const reserved = laneRootChildren.get(laneChildKey(session, handle));
                     if (reserved !== undefined)
                         laneRootChildren.delete(laneChildKey(session, handle));
-                    if (workspace !== undefined) {
-                        for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
-                            for (const assignment of lanes.values()) {
-                                if (assignment.handle !== handle || assignment.mode !== 'write')
-                                    continue;
-                                const root = assignment.root ?? reserved?.root;
-                                if (root === undefined)
-                                    continue;
-                                const lane = assignment.planTag ?? assignment.laneKey;
-                                void (async () => {
-                                    try {
-                                        const head = (await defaultGit(['rev-parse', 'HEAD'], root))
-                                            .toString('utf8')
-                                            .trim();
-                                        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                                            await recordLaneDelivery(workspace, change, lane, head, assignment.handle);
-                                        }
-                                    }
-                                    catch {
-                                        // A lane whose head cannot be read stays unresolved in the handoff.
-                                    }
-                                })();
-                            }
+                    const exitingLanes = [];
+                    for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
+                        for (const assignment of lanes.values()) {
+                            if (assignment.handle !== handle || assignment.mode !== 'write')
+                                continue;
+                            exitingLanes.push({
+                                change,
+                                lane: assignment.planTag ?? assignment.laneKey,
+                                ...(assignment.root === undefined ? {} : { root: assignment.root }),
+                                assignment: assignment.handle,
+                            });
                         }
                     }
                     if (workspace !== undefined) {
                         // A host reload empties the in-memory map: recover the root and the
-                        // reservation from the durable store so exit still releases it.
+                        // reservation from the durable store so exit still delivers and releases it.
                         void (async () => {
+                            const ownerSession = String(agent.session.id);
+                            const durable = await laneRootReservationOfChild(workspace, handle, ownerSession).catch(() => undefined);
+                            const deliver = async (change, lane, root, assignment) => {
+                                if (root === undefined)
+                                    return;
+                                try {
+                                    const head = (await defaultGit(['rev-parse', 'HEAD'], root))
+                                        .toString('utf8')
+                                        .trim();
+                                    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                                        await recordLaneDelivery(workspace, change, lane, head, assignment);
+                                    }
+                                }
+                                catch {
+                                    // A lane whose head cannot be read stays unresolved in the handoff.
+                                }
+                            };
+                            if (exitingLanes.length > 0) {
+                                await Promise.all(exitingLanes.map((entry) => deliver(entry.change, entry.lane, entry.root ?? reserved?.root ?? durable?.root, entry.assignment)));
+                            }
+                            else {
+                                const fallbackChange = reserved?.change ?? durable?.change;
+                                const fallbackLane = reserved?.lane ?? durable?.lane;
+                                if (fallbackChange !== undefined && fallbackLane !== undefined) {
+                                    await deliver(fallbackChange, fallbackLane, reserved?.root ?? durable?.root, handle);
+                                }
+                            }
                             const durableRoot = reserved?.root ??
-                                (await laneRootOfChild(workspace, handle, String(agent.session.id)));
+                                durable?.root ??
+                                (await laneRootOfChild(workspace, handle, ownerSession));
                             let saved = durableRoot === undefined;
                             if (durableRoot !== undefined) {
-                                saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, durableRoot, String(agent.session.id));
+                                const linkChange = exitingLanes[0]?.change ?? reserved?.change ?? durable?.change;
+                                const linkLane = exitingLanes[0]?.lane ?? reserved?.lane ?? durable?.lane;
+                                saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, durableRoot, ownerSession, {
+                                    ...(linkChange === undefined ? {} : { change: linkChange }),
+                                    ...(linkLane === undefined ? {} : { lane: linkLane }),
+                                });
                             }
                             // Release once, by the exiting run's call id. A child-scoped
                             // release could remove the reservation a resume just reacquired.
@@ -6258,7 +6356,7 @@ export function apply(ctx, config = {}, observers) {
                 const ref = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length);
                 if (path !== undefined && ref !== undefined) {
                     entries.push({
-                        path: path.trim(),
+                        path: resolve(path.trim()),
                         branch: ref.replace(/^refs\/heads\//u, '').trim(),
                     });
                 }
@@ -6325,7 +6423,7 @@ export function apply(ctx, config = {}, observers) {
         }
         const candidateChanges = new Set(changes);
         for (const entry of await worktreeEntries(workspace)) {
-            if (entry.path === workspace)
+            if (sameWorkspace(entry.path, workspace))
                 continue;
             const named = branchChangeName(entry.branch);
             if (named === undefined || named === 'main' || named === 'master')
@@ -6925,7 +7023,7 @@ export function apply(ctx, config = {}, observers) {
         bumpRunGeneration(runId);
         return resumed;
     };
-    const settledReviewsByWorkspace = new Map();
+    const settledReviewsByWorkspace = new WorkspaceKeyedMap();
     /**
      * The durable record scan is cached briefly; a 4s poll must not re-read the
      * tail each time, and a discarded run is hidden from the cache and from a scan
@@ -7564,7 +7662,7 @@ export function apply(ctx, config = {}, observers) {
         for (const run of promptRunsByWorkspace.get(workspace) ?? [])
             runs.set(run.id, run);
         for (const [id, run] of reviewStarting) {
-            if (run.workspaceKey === workspace)
+            if (sameWorkspace(run.workspaceKey, workspace))
                 runs.set(id, run);
         }
         const definitions = definitionsByWorkspace.get(workspace) ?? [];
@@ -8616,6 +8714,21 @@ export function apply(ctx, config = {}, observers) {
                     // A queued entry re-checks the live source set when a slot frees; one
                     // re-preparation replaces the identity atomically before the start.
                     const reprepare = async (alreadyReprepared) => {
+                        const assertIntegrationCurrent = async (prepared) => {
+                            if (spec.phase !== 'integration')
+                                return;
+                            const readiness = await integrationReadinessOf(workspace, change);
+                            if (!readiness.ready) {
+                                throw new InputMutationError(`integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`);
+                            }
+                            const currentConflict = await currentConflictAt(workspace, change).catch(() => undefined);
+                            const expectedConflict = prepared.resolutionRevision?.conflictAt ?? reviewConflictOfRun(reviewRun);
+                            if (expectedConflict?.baseHead !== currentConflict?.baseHead ||
+                                expectedConflict?.branchHead !== currentConflict?.branchHead) {
+                                throw new InputMutationError(`integration review for "${change}" covers another conflict resolution; start a fresh integration review`);
+                            }
+                        };
+                        await assertIntegrationCurrent(current.prepared);
                         const next = await reviewedInputs(workspace, changeDir, defaultGit);
                         const nextHash = signatureHash(next);
                         if (nextHash === capturedHash)
@@ -8644,6 +8757,7 @@ export function apply(ctx, config = {}, observers) {
                         captured = next;
                         capturedHash = nextHash;
                         current = await prepareInputs(next);
+                        await assertIntegrationCurrent(current.prepared);
                         // A replacement attempt publishes its own mode and cause; a safe
                         // snapshot clears the replaced attempt's live-fallback diagnostic.
                         const replacedMode = selectedModeOf(current.prepared);
@@ -8881,15 +8995,7 @@ export function apply(ctx, config = {}, observers) {
         reserveStart(workspace);
         try {
             const reviewStep = definition.steps.find((step) => step.executor === 'review');
-            let startContext = context;
-            if (reviewStep?.review?.phase === 'integration' &&
-                typeof context.name === 'string' &&
-                CHANGE_NAME.test(context.name)) {
-                const conflictAt = await currentConflictAt(workspace, context.name).catch(() => undefined);
-                if (conflictAt !== undefined) {
-                    startContext = { ...context, resolutionConflict: { ...conflictAt } };
-                }
-            }
+            const startContext = await withResolutionConflict(workspace, definition, context);
             const capturedReviewKey = reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, startContext);
             const run = createRun({
                 definition: { id: definition.id, name: definition.name, version: definition.version },
@@ -9292,6 +9398,42 @@ export function apply(ctx, config = {}, observers) {
                 (verdict === 'ERROR' && record.failureClass === 'invalid-output');
             if (!settled)
                 return false;
+            if (reviewStep.review.phase === 'integration') {
+                const merge = await readMergeState(input.workspace, name).catch(() => undefined);
+                if (merge === undefined || !merge.ok)
+                    return false;
+                if (merge.state?.state === 'review-required') {
+                    const conflict = merge.state.conflictAt;
+                    const resolution = isRecord(record.resolutionRevision)
+                        ? record.resolutionRevision
+                        : undefined;
+                    const identity = resolution !== undefined && isRecord(resolution.conflictAt)
+                        ? resolution.conflictAt
+                        : undefined;
+                    if (conflict === undefined ||
+                        identity === undefined ||
+                        identity.baseHead !== conflict.baseHead ||
+                        identity.branchHead !== conflict.branchHead ||
+                        typeof resolution?.head !== 'string' ||
+                        record.reviewedHead !== resolution.head) {
+                        return false;
+                    }
+                }
+                if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
+                    const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(() => undefined);
+                    if (head !== undefined && head !== record.reviewedHead) {
+                        const clean = await verifyCleanIntegrationCoverage({
+                            workspace: input.workspace,
+                            change: name,
+                            record,
+                            branchHead: head,
+                            runGit: defaultGit,
+                            ...(input.signal === undefined ? {} : { signal: input.signal }),
+                        }).catch(() => ({ ok: false }));
+                        return clean.ok;
+                    }
+                }
+            }
             // The record must cover exactly this unit: stale section coverage is a
             // different unit and stays due.
             if (reviewStep.review.scope === 'task') {
@@ -9971,10 +10113,28 @@ export function apply(ctx, config = {}, observers) {
         if (tasks.length === 0 || tasks.some((task) => !task.checked))
             return undefined;
         const { verdict: _verdict, verdicts: _verdicts, ...rest } = step.evidence;
-        const check = await verifyEvidence({ ...rest, verdict: 'PASS' }, { workspace, values: { name: change }, runGit: defaultGit });
-        if (!check.ok) {
-            const state = check.failure.reason === 'missing-file' ? 'missing' : 'stale or invalid';
-            return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${check.failure.detail.slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`;
+        let coverageOk = false;
+        let coverageDetail;
+        let coverageFailureReason;
+        if (rest.rule === 'integration-review') {
+            const coverage = await verifyIntegrationCoverage({
+                workspace,
+                change,
+                runGit: defaultGit,
+            });
+            coverageOk = coverage.ok;
+            coverageDetail = coverage.detail;
+            coverageFailureReason = coverage.detail?.includes('is missing') ? 'missing-file' : undefined;
+        }
+        else {
+            const check = await verifyEvidence({ ...rest, verdict: 'PASS' }, { workspace, values: { name: change }, runGit: defaultGit });
+            coverageOk = check.ok;
+            coverageDetail = check.ok ? undefined : check.failure.detail;
+            coverageFailureReason = check.ok ? undefined : check.failure.reason;
+        }
+        if (!coverageOk) {
+            const state = coverageFailureReason === 'missing-file' ? 'missing' : 'stale or invalid';
+            return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${(coverageDetail ?? 'the evidence is not current').slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`;
         }
         const merge = await readMergeState(workspace, change);
         if (!merge.ok) {
@@ -10913,6 +11073,8 @@ export function apply(ctx, config = {}, observers) {
                 }
                 let root;
                 let unreadable = false;
+                let resumedChange;
+                let resumedLane;
                 // The durable record is the authority: this session's own record first, then
                 // the sender's active reservation, and only then another session's record
                 // for the same handle (ambiguous or unreadable records refuse the resume).
@@ -10922,6 +11084,8 @@ export function apply(ctx, config = {}, observers) {
                     const own = await retiredRootOf(storeRoot, target, guardSession);
                     if (own.status === 'root') {
                         root = own.root;
+                        resumedChange = own.change;
+                        resumedLane = own.lane;
                     }
                     else if (own.status === 'unreadable') {
                         unreadable = true;
@@ -10934,6 +11098,8 @@ export function apply(ctx, config = {}, observers) {
                         if (lookup.status === 'record') {
                             root = lookup.root;
                             guardSession = lookup.session;
+                            resumedChange = lookup.change;
+                            resumedLane = lookup.lane;
                         }
                         else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
                             unreadable = true;
@@ -10969,7 +11135,14 @@ export function apply(ctx, config = {}, observers) {
                         const callId = String(exec.callId);
                         const sessionId = guardSession;
                         try {
-                            const reserved = await reserveLaneRootWhenFree(resumeWorkspace, { root, callId, laneKey: name, session: sessionId }, { store: root });
+                            const reserved = await reserveLaneRootWhenFree(resumeWorkspace, {
+                                root,
+                                callId,
+                                laneKey: resumedLane ?? name,
+                                session: sessionId,
+                                ...(resumedChange === undefined ? {} : { change: resumedChange }),
+                                ...(resumedLane === undefined ? {} : { lane: resumedLane }),
+                            }, { store: root });
                             if (!reserved.ok) {
                                 return {
                                     kind: 'deny',
@@ -10982,7 +11155,12 @@ export function apply(ctx, config = {}, observers) {
                                 requestedBy: senderSession,
                                 root,
                                 ...(reserved.store === undefined ? {} : { store: reserved.store }),
+                                ...(resumedChange === undefined ? {} : { change: resumedChange }),
+                                ...(resumedLane === undefined ? {} : { lane: resumedLane }),
                             });
+                            if (resumedChange !== undefined && resumedLane !== undefined) {
+                                await recordLaneDispatch(resumeWorkspace, resumedChange, resumedLane, callId).catch(() => undefined);
+                            }
                         }
                         catch {
                             return {
@@ -11061,6 +11239,8 @@ export function apply(ctx, config = {}, observers) {
                     callId,
                     laneKey: target.laneKey,
                     session,
+                    ...(target.change === '' ? {} : { change: target.change }),
+                    lane: target.planTag ?? target.laneKey,
                 }, { store: checked.root });
             }
             catch (error) {
@@ -12192,7 +12372,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                         };
                         const createRunFor = (definition) => async (context, cancelled) => {
-                            const outcome = startDefinitionRun(workspace, definition, event, false, context, cancelled);
+                            const outcome = await startDefinitionRun(workspace, definition, event, false, context, cancelled);
                             if (!outcome.ok || outcome.runId === undefined) {
                                 throw new Error(outcome.reason ?? 'the review run was not started');
                             }
@@ -13328,10 +13508,10 @@ export function apply(ctx, config = {}, observers) {
                 if (change === undefined || !CHANGE_NAME.test(change))
                     return undefined;
                 const merge = await readMergeState(workspace, change).catch(() => undefined);
-                if (merge?.ok === true && merge.state?.state === 'review-required') {
-                    return 'review-required';
-                }
-                return 'ready';
+                const conversion = mergeStateStatusOf(merge);
+                return conversion.detail === undefined
+                    ? conversion.state
+                    : `${conversion.state} (${conversion.detail}; ${conversion.remedy ?? 'repair the workspace merge state and retry'})`;
             },
             dueReviewStarts: async () => {
                 const sessionId = String(agent.session.id);
@@ -14089,7 +14269,7 @@ export function apply(ctx, config = {}, observers) {
                                     if (statusService === undefined)
                                         break;
                                     const status = await statusService.integrationStatus(workspace, name);
-                                    integrationLines.push(`- ${name}: ${status.state}${status.readiness.ready ? '' : ` (${status.readiness.state}: ${status.readiness.detail})`}`);
+                                    integrationLines.push(`- ${name}: ${status.state}${status.readiness.ready ? '' : ` (${status.readiness.state}: ${status.readiness.detail}; ${status.readiness.remedy})`}`);
                                 }
                             }
                             return [

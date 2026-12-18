@@ -234,6 +234,8 @@ async function readReservations(workspace) {
             session: record.session,
             status: record.status,
             ...(typeof record.child === 'string' ? { child: record.child } : {}),
+            ...(typeof record.change === 'string' ? { change: record.change } : {}),
+            ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
             at,
             updatedAt,
         });
@@ -421,6 +423,17 @@ export async function laneRootStoreRoot(workspace) {
         found = reservations.find((entry) => entry.child === child &&
             entry.status === 'live' &&
             (session === undefined || entry.session === session))?.root;
+    });
+    return found;
+}
+/** The durable reservation a live child holds, including its lane link. */
+export async function laneRootReservationOfChild(workspace, child, session) {
+    let found;
+    await transaction(workspace, async (reservations) => {
+        const match = reservations.find((entry) => entry.child === child &&
+            entry.status === 'live' &&
+            (session === undefined || entry.session === session));
+        found = match === undefined ? undefined : { ...match };
     });
     return found;
 }
