@@ -232,6 +232,82 @@ main checkout and index MUST stay untouched.
 - **WHEN** the job runs
 - **THEN** the owner's main checkout working tree and index are unchanged
 
+### Requirement: Automation checkout boundary and single-owner run
+
+Every `backlog_dependency` action SHALL verify that the working root is the automation checkout recorded by
+the `backlog_admin` bootstrap before taking a lease, minting a token, or writing any file. The owner's main
+checkout and index MUST stay untouched. One dependency lease SHALL cover the `check`, `prepare`, and `open`
+actions of a batch. A competing run SHALL be refused while that lease is live, and an expired lease SHALL be
+reconciled and its handoff journaled before a new owner writes. The report SHALL record the owning job and
+run id plus the acquisition attempt that wrote it. Every report write MUST hold the lease ownership check
+and a compare-and-set on the stored report in the same exclusive state operation, so a stale attempt never
+writes after a takeover and a newer owner's report is never lost.
+
+#### Scenario: A non-automation root is refused before writing
+
+- **WHEN** `check`, `prepare`, or `open` runs in a root without the recorded automation checkout binding
+- **THEN** the action is refused before taking a lease, minting a token, or writing a file
+
+#### Scenario: A competing run cannot take over a live batch
+
+- **WHEN** another run invokes an action while a run holds the live dependency lease
+- **THEN** the other run is refused and the report and working tree are unchanged
+
+#### Scenario: Takeover waits for an in-flight report write
+
+- **WHEN** an attempt's lease expires while its report write is in progress
+- **THEN** a new acquisition waits for that write to finish, and the next report write carries the new owner
+  and attempt after the journaled handoff
+
+#### Scenario: A newer owner's report is never lost
+
+- **WHEN** a newer attempt acquired the lease and stored its report before an earlier write could commit
+- **THEN** the earlier write is refused and the stored report remains the new attempt's record
+
+#### Scenario: Open binds a handed-off prepared batch
+
+- **WHEN** a new run takes over an expired prepared batch and runs `open`
+- **THEN** its report writes carry the new owner and attempt, and the previous owner's batch is journaled
+  expired before the new owner's first write
+
+### Requirement: Re-check continuity
+
+A repeated `check` SHALL reconcile the previous report against the fetched tree rather than discard its
+state. An applied procedure SHALL survive only while its recorded literals and file digests remain in the
+working tree; its assessment SHALL survive only while it still binds the fetched SHA, row, current value,
+and target; a deferred retirement SHALL survive while its inventory row exists; and gate, machine-action,
+and owner-action records SHALL survive only under the same revision with intact applied procedures. Tree or
+pin drift MUST invalidate the affected procedure and evidence and block `prepare` and `open` until
+reconciled. A fresh assessment MUST NOT re-decide an already applied row. `open` MUST refuse a row recorded
+as both applied and deferred, a failed or missing gate result, and stale or missing evidence.
+
+#### Scenario: A failed prepare survives a re-check
+
+- **WHEN** a `prepare` applies a row and then fails a gate, and the next `check` sees the applied pin
+- **THEN** the applied procedure, assessment, and failed gate remain recorded and `open` refuses until the
+  batch passes again
+
+#### Scenario: A deferred retirement survives a re-check
+
+- **WHEN** a row was deferred for its migration and a later `check` sees the same batch
+- **THEN** the deferred record and evidence remain, and a `no-overlap` assessment does not apply that row
+
+#### Scenario: Pin drift invalidates evidence without moving HEAD
+
+- **WHEN** an applied pin changes in the working tree while the fetched SHA stays the same
+- **THEN** the affected procedure and assessment are invalidated and both `prepare` and `open` refuse
+
+#### Scenario: Re-deciding an applied row is refused
+
+- **WHEN** a prepared row is re-assessed with a different decision such as `retire`
+- **THEN** `prepare` refuses, the applied update stays recorded, and no row appears as both applied and
+  deferred
+
+#### Scenario: An open pull request is found after a label change
+
+- **WHEN** an open pull request targets an `automation/dependencies/` branch and `labels.dependencies` changed
+- **THEN** `open` reports the existing pull request instead of opening another
+
 ### Requirement: Preflight and label
 
 When the job is enabled the preflight SHALL require the configured `labels.dependencies` label, a readable

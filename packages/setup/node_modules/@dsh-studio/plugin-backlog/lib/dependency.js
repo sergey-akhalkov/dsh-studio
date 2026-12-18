@@ -7,7 +7,7 @@ import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
-import { acquireLease, appendJournalEntry, compareAndSwapJsonFile, readIdentity, readJournal, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, } from './state.js';
+import { acquireLease, appendJournalEntry, compareAndSwapJsonFile, leaseFile, readIdentity, readJournal, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, withStateLock, } from './state.js';
 /**
  * The dependency update job: one Host-owned procedure per inventory row, the
  * upstream-replacement assessment gate, and the per-run report under
@@ -619,21 +619,25 @@ function leaseLost(action) {
 }
 /** Write one owned report through compare-and-set on the stored report. */
 async function ownedReportWrite(root, seams, ownership, action, expected, report) {
-    let current = expected;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-        if (!(await stillOwns(root, seams, ownership)))
-            return leaseLost(action);
-        const swapped = await compareAndSwapJsonFile(dependencyReportFile(root), current, report);
-        if (swapped)
-            return undefined;
-        // A legitimate live owner retries against the current report on conflict;
-        // it never blind-writes over the document that changed underneath it.
-        if (!(await stillOwns(root, seams, ownership)))
-            return leaseLost(action);
-        const reread = await readReport(root);
-        current = reread === undefined ? undefined : reread;
-    }
-    return leaseLost(action);
+    // Hold the lease's own state lock around the ownership check and the report
+    // CAS: an expired attempt can never write after a takeover acquired the lease.
+    return withStateLock(leaseFile(root, JOB), async () => {
+        let current = expected;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            if (!(await stillOwns(root, seams, ownership)))
+                return leaseLost(action);
+            const swapped = await compareAndSwapJsonFile(dependencyReportFile(root), current, report);
+            if (swapped)
+                return undefined;
+            // A live owner retries against the current report on conflict; it never
+            // blind-writes over the document that changed underneath it.
+            if (!(await stillOwns(root, seams, ownership)))
+                return leaseLost(action);
+            const reread = await readReport(root);
+            current = reread === undefined ? undefined : reread;
+        }
+        return leaseLost(action);
+    });
 }
 /** Read the inventory from the target checkout's `dependencies.yml`. */
 async function readInventory(root) {
@@ -2357,7 +2361,11 @@ async function openAction(seams, root, ownership, targetSha, signal) {
     if (routine.length === 0) {
         if (!(await stillOwns(root, seams, ownership)))
             return leaseLost('open');
-        await journalBatch(root, await handedOff(root, report, ownership), 'consumed', ownership.attempt);
+        const ownedReport = await handedOff(root, report, ownership);
+        const ownedLost = await ownedReportWrite(root, seams, ownership, 'open', report, ownedReport);
+        if (ownedLost !== undefined)
+            return ownedLost;
+        await journalBatch(root, ownedReport, 'consumed', ownership.attempt);
         return {
             result: success('open', {
                 sha: report.sha,
@@ -2390,6 +2398,18 @@ async function openAction(seams, root, ownership, targetSha, signal) {
             };
         }
     }
+    // A new owner taking over the prepared batch is journaled before its first
+    // report write, and every write below carries the live owner pair and attempt.
+    if (reportOwner(report).runId !== ownership.runId) {
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost('open');
+        await journalBatch(root, report, 'expired');
+    }
+    const bound = {
+        ...report,
+        owner: { job: ownership.job, runId: ownership.runId },
+        attempt: ownership.attempt,
+    };
     // The publication gate runs in one fixed order; the first non-zero result
     // stops the run, persists its evidence, leaves edits uncommitted, and opens nothing.
     const gates = [...report.gates];
@@ -2400,7 +2420,7 @@ async function openAction(seams, root, ownership, targetSha, signal) {
         gates.push(gate);
         if (gate.exitCode !== 0) {
             const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
-                ...report,
+                ...bound,
                 gates,
             });
             if (failedLost !== undefined)
@@ -2443,7 +2463,7 @@ async function openAction(seams, root, ownership, targetSha, signal) {
         gates.push(gate);
         if (gate.exitCode !== 0) {
             const failedLost = await ownedReportWrite(root, seams, ownership, 'open', report, {
-                ...report,
+                ...bound,
                 gates,
                 machineActions,
             });
@@ -2457,7 +2477,7 @@ async function openAction(seams, root, ownership, targetSha, signal) {
     }
     if (!(await stillOwns(root, seams, ownership)))
         return leaseLost('open');
-    const persisted = { ...report, gates, machineActions };
+    const persisted = { ...bound, gates, machineActions };
     const persistedLost = await ownedReportWrite(root, seams, ownership, 'open', report, persisted);
     if (persistedLost !== undefined)
         return persistedLost;
