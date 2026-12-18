@@ -4,9 +4,9 @@ import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
 import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, } from './evidence.js';
 import { isInside } from './fs-change.js';
-import { defaultGit } from './git.js';
+import { defaultGit, resolveCommit } from './git.js';
 import { SESSION_ID } from './involvement.js';
-import { readMergeState } from './merge-authorization.js';
+import { readMergeState, verifyCleanIntegrationCoverage } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
@@ -342,9 +342,27 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
         if (!matches)
             current = false;
     }
+    let cleanTransition = false;
+    if (raw.verdict === 'PASS' && typeof raw.reviewedHead === 'string') {
+        const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
+        if (head !== undefined && head !== raw.reviewedHead) {
+            const clean = await verifyCleanIntegrationCoverage({
+                workspace,
+                change,
+                record: raw,
+                branchHead: head,
+                runGit,
+            }).catch(() => ({ ok: false }));
+            current = clean.ok;
+            cleanTransition = clean.ok;
+        }
+    }
     // A record that names its reviewed revision must be backed by the branch's
     // committed inputs, as the archive gate verifies, not only by a matching worktree.
-    if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+    if (current &&
+        !cleanTransition &&
+        evidence.digest === 'current-worktree' &&
+        raw.reviewedHead !== undefined) {
         const reviewed = await reviewedRevisionError({
             workspace,
             change,

@@ -234,6 +234,8 @@ async function readReservations(workspace) {
             session: record.session,
             status: record.status,
             ...(typeof record.child === 'string' ? { child: record.child } : {}),
+            ...(typeof record.change === 'string' ? { change: record.change } : {}),
+            ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
             at,
             updatedAt,
         });

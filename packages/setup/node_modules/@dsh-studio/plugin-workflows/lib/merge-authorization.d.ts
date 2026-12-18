@@ -204,6 +204,53 @@ export type MergeAuthorization = {
     readonly ok: false;
     readonly reason: string;
 };
+export interface IntegrationCoverageResult {
+    readonly ok: boolean;
+    readonly cleanTransition: boolean;
+    readonly detail?: string;
+    readonly record?: Record<string, unknown>;
+}
+/** One conversion rule for every merge-state status surface. */
+export declare function mergeStateStatusOf(merge: MergeStateRead | undefined): {
+    readonly state: MergeStateStatus;
+    readonly conflictAt?: MergeConflictIdentity;
+    readonly detail?: string;
+    readonly remedy?: string;
+};
+/**
+ * Verify that an integration PASS still covers the current branch through
+ * commits that are only exact automatic base merges. The reviewed commit and
+ * its plan stay the evidence; a clean base update may legitimately change owned
+ * paths, while any self implementation edit or plan edit refuses coverage.
+ */
+export declare function verifyCleanIntegrationCoverage(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly record: Readonly<Record<string, unknown>>;
+    readonly branchHead?: string;
+    readonly baseHead?: string;
+    readonly baseRef?: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly ok: boolean;
+    readonly detail?: string;
+}>;
+/**
+ * Read the standard integration record and decide whether its PASS covers the
+ * current branch either at the live worktree or across a verified clean base
+ * update. This is the shared coverage check for archive, status, and start
+ * suppression, matching managed merge authorization.
+ */
+export declare function verifyIntegrationCoverage(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly branchHead?: string;
+    readonly baseHead?: string;
+    readonly baseRef?: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<IntegrationCoverageResult>;
 /**
  * The fail-closed decision an agent or automation obtains immediately before a
  * managed change merge. It re-reads the branch and base, the authoritative

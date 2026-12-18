@@ -27,6 +27,9 @@ export interface LaneRootReservation {
   readonly callId: string
   readonly laneKey: string
   readonly session: string
+  /** The change and delivery lane this write reservation belongs to. */
+  readonly change?: string
+  readonly lane?: string
   readonly status: 'pending' | 'live'
   readonly child?: string
   readonly at: number
@@ -254,6 +257,8 @@ async function readReservations(workspace: string): Promise<LaneRootReservation[
       session: record.session,
       status: record.status,
       ...(typeof record.child === 'string' ? { child: record.child } : {}),
+      ...(typeof record.change === 'string' ? { change: record.change } : {}),
+      ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
       at,
       updatedAt,
     })
@@ -377,6 +382,8 @@ export async function reserveLaneRoot(
     readonly callId: string
     readonly laneKey: string
     readonly session: string
+    readonly change?: string
+    readonly lane?: string
   },
   options: {
     readonly ownerWriter?: (path: string, text: string) => Promise<void>
@@ -486,6 +493,8 @@ export async function reserveLaneRootWhenFree(
     readonly callId: string
     readonly laneKey: string
     readonly session: string
+    readonly change?: string
+    readonly lane?: string
   },
   options: { readonly store?: string } = {},
 ): Promise<Awaited<ReturnType<typeof reserveLaneRoot>>> {
@@ -517,6 +526,25 @@ export async function laneRootStoreRoot(workspace: string): Promise<string> {
         entry.status === 'live' &&
         (session === undefined || entry.session === session),
     )?.root
+  })
+  return found
+}
+
+/** The durable reservation a live child holds, including its lane link. */
+export async function laneRootReservationOfChild(
+  workspace: string,
+  child: string,
+  session?: string,
+): Promise<LaneRootReservation | undefined> {
+  let found: LaneRootReservation | undefined
+  await transaction(workspace, async (reservations) => {
+    const match = reservations.find(
+      (entry) =>
+        entry.child === child &&
+        entry.status === 'live' &&
+        (session === undefined || entry.session === session),
+    )
+    found = match === undefined ? undefined : { ...match }
   })
   return found
 }

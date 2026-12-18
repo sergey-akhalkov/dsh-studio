@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { apply } from '../src/host/index.ts'
 import {
+  laneRootReservationOfChild,
   linkedWorktreeRoot,
   markLaneRootLive,
   releaseLaneRoot,
@@ -379,6 +380,31 @@ describe('the shared lane conformance fixture', () => {
     // state instead of borrowing the first session's child.
     expect(second).toMatchObject({ status: 'pending', root: rootB })
     expect(second?.child).toBeUndefined()
+  })
+
+  it('keeps the writer change and lane link on the durable live reservation', async () => {
+    const { repo } = await worktreeFixture()
+    const root = join(repo, '..', 'linked-lane-link')
+    expect(
+      (
+        await reserveLaneRoot(repo, {
+          root,
+          callId: 'linked-call',
+          laneKey: 'demo#1',
+          session: 'session-link',
+          change: 'demo',
+          lane: 'demo#1',
+        })
+      ).ok,
+    ).toBe(true)
+    await markLaneRootLive(repo, 'linked-call', 'child-link', 'session-link')
+    expect(await laneRootReservationOfChild(repo, 'child-link', 'session-link')).toMatchObject({
+      root,
+      change: 'demo',
+      lane: 'demo#1',
+      status: 'live',
+      child: 'child-link',
+    })
   })
 
   it('retires a migrated legacy store so a release is not re-imported', async () => {

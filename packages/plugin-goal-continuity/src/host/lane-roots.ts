@@ -27,6 +27,8 @@ export interface LaneRootReservation {
   readonly callId: string
   readonly laneKey: string
   readonly session: string
+  readonly change?: string
+  readonly lane?: string
   readonly status: 'pending' | 'live'
   readonly child?: string
   readonly at: number
@@ -254,6 +256,8 @@ async function readReservations(workspace: string): Promise<LaneRootReservation[
       session: record.session,
       status: record.status,
       ...(typeof record.child === 'string' ? { child: record.child } : {}),
+      ...(typeof record.change === 'string' ? { change: record.change } : {}),
+      ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
       at,
       updatedAt,
     })
@@ -372,6 +376,8 @@ export async function reserveLaneRoot(
     readonly callId: string
     readonly laneKey: string
     readonly session: string
+    readonly change?: string
+    readonly lane?: string
   },
   options: {
     readonly ownerWriter?: (path: string, text: string) => Promise<void>
@@ -479,6 +485,8 @@ export async function reserveLaneRootWhenFree(
     readonly callId: string
     readonly laneKey: string
     readonly session: string
+    readonly change?: string
+    readonly lane?: string
   },
   options: { readonly store?: string } = {},
 ): Promise<Awaited<ReturnType<typeof reserveLaneRoot>>> {

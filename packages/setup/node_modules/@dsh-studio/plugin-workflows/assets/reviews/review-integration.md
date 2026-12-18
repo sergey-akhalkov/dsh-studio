@@ -43,6 +43,13 @@ host clear the recorded `review-required` obligation, and only while that confli
 resolved revision, and reviewed inputs remain current; a crash, restart, stale verdict, or newer
 conflict never clears it.
 
+Recovery uses the run tools with explicit identifiers:
+`workflows(action: "start", definitionId: "integration-review", change: "<change>")` starts a
+fresh round once readiness is restored and never reuses a historical `PASS` without a valid
+`reviewedHead` binding; `workflows(action: "status", runId: "<runId>")` reads that run; and
+`workflows(action: "resume", runId: "<runId>")` resumes a specific interrupted or blocked run
+only while readiness and conflict coverage still hold. Status and resume require the run id.
+
 ## Review posture
 
 You decide this review. Do not ask the user, propose a plan, or wait for confirmation: the run is

@@ -8,9 +8,9 @@ import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, con
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
-import { setRunStatus, settleStep, stampReviewPhase, } from './runs.js';
+import { sameWorkspace, setRunStatus, settleStep, stampReviewPhase, workspaceStoreKey, } from './runs.js';
 function liveIdentity(input) {
-    return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`;
+    return `${workspaceStoreKey(input.workspace)}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`;
 }
 function queueIdentity(input) {
     const scope = input.taskId ?? input.phase ?? 'whole';
@@ -842,7 +842,7 @@ export class ReviewScheduler {
         // prefix: an exact caller must bind the complete identity.
         if (input.digest !== undefined || input.reviewer !== undefined)
             return undefined;
-        const prefix = `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000`;
+        const prefix = `${workspaceStoreKey(input.workspace)}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000`;
         for (const [key, run] of this.liveRuns) {
             if (key.startsWith(prefix))
                 return run;
@@ -861,7 +861,7 @@ export class ReviewScheduler {
         // ownership of the unit path deliberately ignores the rule.
         for (const [key, run] of this.liveRuns) {
             const parts = key.split('\u0000');
-            if (parts[0] !== input.workspace)
+            if (!sameWorkspace(parts[0] ?? '', input.workspace))
                 continue;
             if (parts[2] !== input.change)
                 continue;
@@ -886,7 +886,7 @@ export class ReviewScheduler {
             return undefined;
         let foreign;
         for (const entry of this.admitted.values()) {
-            if (entry.workspace !== workspace || entry.change !== change)
+            if (!sameWorkspace(entry.workspace, workspace) || entry.change !== change)
                 continue;
             const covered = coverageOf(entry.request);
             if (covered.length === 0)
@@ -916,7 +916,7 @@ export class ReviewScheduler {
         for (const other of this.admitted.values()) {
             if (other === entry)
                 continue;
-            if (other.workspace !== entry.workspace || other.change !== entry.change)
+            if (!sameWorkspace(other.workspace, entry.workspace) || other.change !== entry.change)
                 continue;
             if ((other.request.prepared.section !== undefined) === entrySection)
                 continue;

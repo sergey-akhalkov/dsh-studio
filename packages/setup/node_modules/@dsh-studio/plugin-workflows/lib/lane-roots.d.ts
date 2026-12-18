@@ -16,6 +16,9 @@ export interface LaneRootReservation {
     readonly callId: string;
     readonly laneKey: string;
     readonly session: string;
+    /** The change and delivery lane this write reservation belongs to. */
+    readonly change?: string;
+    readonly lane?: string;
     readonly status: 'pending' | 'live';
     readonly child?: string;
     readonly at: number;
@@ -42,6 +45,8 @@ export declare function reserveLaneRoot(workspace: string, input: {
     readonly callId: string;
     readonly laneKey: string;
     readonly session: string;
+    readonly change?: string;
+    readonly lane?: string;
 }, options?: {
     readonly ownerWriter?: (path: string, text: string) => Promise<void>;
     readonly store?: string;
@@ -60,6 +65,8 @@ export declare function reserveLaneRootWhenFree(workspace: string, request: {
     readonly callId: string;
     readonly laneKey: string;
     readonly session: string;
+    readonly change?: string;
+    readonly lane?: string;
 }, options?: {
     readonly store?: string;
 }): Promise<Awaited<ReturnType<typeof reserveLaneRoot>>>;
@@ -67,6 +74,8 @@ export declare function reserveLaneRootWhenFree(workspace: string, request: {
 export declare function laneRootStoreRoot(workspace: string): Promise<string>;
 /** The verified root a child holds in the durable store, if any. */
 /** The verified linked-worktree root a live child holds, if any. */ export declare function laneRootOfChild(workspace: string, child: string, session?: string): Promise<string | undefined>;
+/** The durable reservation a live child holds, including its lane link. */
+export declare function laneRootReservationOfChild(workspace: string, child: string, session?: string): Promise<LaneRootReservation | undefined>;
 /** All durable root reservations in this repository's shared store. */
 export declare function laneRootReservations(workspace: string): Promise<readonly LaneRootReservation[]>;
 export type WorktreeCheck = {

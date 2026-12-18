@@ -49,10 +49,12 @@ import {
 } from './review-snapshot.js'
 import {
   type ReviewPhases,
+  sameWorkspace,
   setRunStatus,
   settleStep,
   stampReviewPhase,
   type WorkflowRun,
+  workspaceStoreKey,
 } from './runs.js'
 
 /**
@@ -220,7 +222,7 @@ function liveIdentity(input: {
   reviewer?: string
   conflict?: string
 }): string {
-  return `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`
+  return `${workspaceStoreKey(input.workspace)}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000${input.phase ?? ''}\u0000${input.digest ?? ''}\u0000${input.reviewer ?? ''}\u0000${input.conflict ?? ''}`
 }
 
 function queueIdentity(input: {
@@ -1190,7 +1192,7 @@ export class ReviewScheduler {
     // Only a precheck that supplied no digest/reviewer may match the task
     // prefix: an exact caller must bind the complete identity.
     if (input.digest !== undefined || input.reviewer !== undefined) return undefined
-    const prefix = `${input.workspace}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000`
+    const prefix = `${workspaceStoreKey(input.workspace)}\u0000${input.rule}\u0000${input.change}\u0000${input.taskId ?? ''}\u0000`
     for (const [key, run] of this.liveRuns) {
       if (key.startsWith(prefix)) return run
     }
@@ -1215,7 +1217,7 @@ export class ReviewScheduler {
     // ownership of the unit path deliberately ignores the rule.
     for (const [key, run] of this.liveRuns) {
       const parts = key.split('\u0000')
-      if (parts[0] !== input.workspace) continue
+      if (!sameWorkspace(parts[0] ?? '', input.workspace)) continue
       if (parts[2] !== input.change) continue
       if (parts[3] !== (input.taskId ?? '')) continue
       if (parts[4] !== (input.phase ?? '')) continue
@@ -1241,7 +1243,7 @@ export class ReviewScheduler {
     if (taskIds.length === 0) return undefined
     let foreign: WorkflowRun | undefined
     for (const entry of this.admitted.values()) {
-      if (entry.workspace !== workspace || entry.change !== change) continue
+      if (!sameWorkspace(entry.workspace, workspace) || entry.change !== change) continue
       const covered = coverageOf(entry.request)
       if (covered.length === 0) continue
       if (covered.length === taskIds.length && covered.every((id) => taskIds.includes(id))) {
@@ -1266,7 +1268,8 @@ export class ReviewScheduler {
     const entrySection = entry.request.prepared.section !== undefined
     for (const other of this.admitted.values()) {
       if (other === entry) continue
-      if (other.workspace !== entry.workspace || other.change !== entry.change) continue
+      if (!sameWorkspace(other.workspace, entry.workspace) || other.change !== entry.change)
+        continue
       if ((other.request.prepared.section !== undefined) === entrySection) continue
       if (coverageOf(other.request).some((id) => covered.includes(id))) return other
     }
