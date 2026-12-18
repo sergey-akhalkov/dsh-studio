@@ -30,6 +30,8 @@ export declare class WorkspaceReads {
     versionOf(workspace: string): number;
     /** The retained version of one named read; absent when nothing is retained. */
     retainedVersion(workspace: string, name: string): number | undefined;
+    /** The identity of the current workspace state; replaced when the state is evicted. */
+    stateToken(workspace: string): object;
     /** One retained current value, for a route that only needs a known total. */
     retained<T>(workspace: string, name: string): VersionedRead<T> | undefined;
     /**

@@ -1848,6 +1848,8 @@ export type BindingNotice =
       readonly name: string
       /** A settled review invalidated the row's cached review facts. */
       readonly fresh?: boolean
+      /** Only the session that settled the review refreshes its own list. */
+      readonly sessionOnly?: boolean
     }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
@@ -1872,6 +1874,7 @@ export function notifyRowChanged(
   workspace: string | undefined,
   name: string,
   fresh = false,
+  sessionOnly = false,
 ): void {
   notifyBinding({
     kind: 'row',
@@ -1879,6 +1882,7 @@ export function notifyRowChanged(
     ...(workspace === undefined ? {} : { workspace }),
     name,
     ...(fresh ? { fresh: true } : {}),
+    ...(sessionOnly ? { sessionOnly: true } : {}),
   })
 }
 
@@ -2648,6 +2652,38 @@ export async function requestActiveRow(
     decodeActiveRow,
     false,
   )
+}
+
+/**
+ * Patch the remembered Changes list with one confirmed active row. Used when a
+ * detail refreshes a settled review with no active list subscriber to own it,
+ * so reopening the list paints the updated row without another read.
+ */
+export function rememberActiveRow(
+  sessionId: string,
+  name: string,
+  row: ChangeRow | null,
+  workspace?: string,
+  version?: number,
+): void {
+  const confirmed = workspace ?? workspaceOf(sessionId)
+  if (confirmed === undefined) return
+  const key = readKey(confirmed, 'changes', '', false)
+  const current = lastReads.get(key) as ChangeListResponse | undefined
+  if (current === undefined) return
+  const changes =
+    row === null
+      ? current.changes.filter((entry) => entry.name !== name)
+      : current.changes.some((entry) => entry.name === name)
+        ? current.changes.map((entry) => (entry.name === name ? row : entry))
+        : [...current.changes, row]
+  lastReads.set(key, {
+    ...current,
+    changes,
+    counts: { ...current.counts, active: changes.length },
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
+  })
 }
 
 /** Read the workspace's capability inventory and the binding it confirmed. */

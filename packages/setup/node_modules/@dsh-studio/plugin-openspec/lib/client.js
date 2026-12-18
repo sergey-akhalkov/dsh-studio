@@ -1058,13 +1058,14 @@ window.__ModuleLoader__.load({
     function notifyBinding(notice) {
       for (const listener of [...bindingListeners]) listener(notice);
     }
-    function notifyRowChanged(sessionId, workspace, name, fresh = false) {
+    function notifyRowChanged(sessionId, workspace, name, fresh = false, sessionOnly = false) {
       notifyBinding({
         kind: "row",
         sessionId,
         ...workspace === void 0 ? {} : { workspace },
         name,
-        ...fresh ? { fresh: true } : {}
+        ...fresh ? { fresh: true } : {},
+        ...sessionOnly ? { sessionOnly: true } : {}
       });
     }
     var sessionHolds = /* @__PURE__ */ new Map();
@@ -1526,6 +1527,21 @@ window.__ModuleLoader__.load({
         decodeActiveRow,
         false
       );
+    }
+    function rememberActiveRow(sessionId, name, row, workspace, version) {
+      const confirmed = workspace ?? workspaceOf(sessionId);
+      if (confirmed === void 0) return;
+      const key = readKey(confirmed, "changes", "", false);
+      const current = lastReads.get(key);
+      if (current === void 0) return;
+      const changes = row === null ? current.changes.filter((entry) => entry.name !== name) : current.changes.some((entry) => entry.name === name) ? current.changes.map((entry) => entry.name === name ? row : entry) : [...current.changes, row];
+      lastReads.set(key, {
+        ...current,
+        changes,
+        counts: { ...current.counts, active: changes.length },
+        ...workspace === void 0 ? {} : { workspace },
+        ...version === void 0 ? {} : { version }
+      });
     }
     async function requestCapabilities(sessionId, fresh = false) {
       return request(
@@ -2226,7 +2242,7 @@ window.__ModuleLoader__.load({
           current.live = status === "live";
           if (status !== "live" || version === void 0) {
             forgetObservedVersion(props.address);
-            settled.current(props.address, status === "live", false);
+            settled.current(props.address, status === "live" || status === "failed", false);
             return;
           }
           const continuity = rememberObservedVersion(props.address, version);
@@ -2262,6 +2278,7 @@ window.__ModuleLoader__.load({
       let observable = false;
       let unproven = false;
       let closed = true;
+      const unconfirmed = /* @__PURE__ */ new Set();
       return {
         add(addresses) {
           let added = false;
@@ -2276,13 +2293,25 @@ window.__ModuleLoader__.load({
         settle(address, live, continuous) {
           if (closed || !pending.delete(address)) return;
           if (live) observable = true;
-          if (!continuous) unproven = true;
+          if (!continuous) {
+            unproven = true;
+            unconfirmed.add(address);
+          } else {
+            unconfirmed.delete(address);
+          }
           if (pending.size > 0) return;
           const fire = observable && unproven;
           observable = false;
           unproven = false;
           closed = true;
           if (fire) reconcile();
+        },
+        confirmed() {
+          unconfirmed.clear();
+        },
+        discard() {
+          for (const address of unconfirmed) forgetObservedVersion(address);
+          unconfirmed.clear();
         },
         clear() {
           known.clear();
@@ -2300,6 +2329,7 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(
         () => () => {
           disposed.current = true;
+          batch.current?.discard();
           batch.current?.clear();
         },
         []
@@ -2313,6 +2343,9 @@ window.__ModuleLoader__.load({
         },
         change() {
           if (!disposed.current) reconcile();
+        },
+        confirmed() {
+          batch.current?.confirmed();
         }
       };
     }
@@ -2359,6 +2392,14 @@ window.__ModuleLoader__.load({
       for (const subscriber of hub.subscribers) if (subscriber.active()) return true;
       return false;
     }
+    function hasMountedListSubscriber() {
+      for (const hub of liveReviewHubs.values()) {
+        for (const subscriber of hub.subscribers) {
+          if (subscriber.role === "list") return true;
+        }
+      }
+      return false;
+    }
     function syncLiveReviewHub(hub, sessionId) {
       if (hub.stopped) return;
       if (!hubIsActive(hub)) {
@@ -2398,7 +2439,14 @@ window.__ModuleLoader__.load({
         if (done.length > 0) {
           const active = [...hub.subscribers].filter((subscriber) => subscriber.active());
           const lists = active.filter((subscriber) => subscriber.role === "list");
-          for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done);
+          if (lists.length > 0) {
+            for (const subscriber of lists) subscriber.settled(done);
+          } else {
+            const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === "list");
+            for (const subscriber of mountedLists.length > 0 ? mountedLists : active) {
+              subscriber.settled(done);
+            }
+          }
         }
       } catch {
       } finally {
@@ -2821,7 +2869,12 @@ window.__ModuleLoader__.load({
         },
         []
       );
+      const observation = useObservation(() => {
+        batch.current.membership = true;
+        notify();
+      });
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const pending = batch.current;
         batch.current = { names: /* @__PURE__ */ new Set(), membership: false, versions: /* @__PURE__ */ new Map() };
         const fresh = observationFreshness(
@@ -2834,10 +2887,6 @@ window.__ModuleLoader__.load({
           return;
         }
         for (const name of pending.names) latest.current.refreshRow(name, fresh);
-      });
-      const observation = useObservation(() => {
-        batch.current.membership = true;
-        notify();
       });
       const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows);
       const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows);
@@ -2873,14 +2922,15 @@ window.__ModuleLoader__.load({
         },
         []
       );
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address2, [version, previous]]) => [address2, version, previous]
         );
         dirty.current.clear();
         props.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const address = fileAddress(props.sessionId, props.path);
       observation.add([address]);
       return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -3237,7 +3287,7 @@ window.__ModuleLoader__.load({
             return;
           }
           if (notice.kind === "row") {
-            const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
+            const mine = notice.sessionOnly === true ? notice.sessionId === sessionId : notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
             if (mine) refreshRow(notice.name, notice.fresh === true ? "verify" : false);
             return;
           }
@@ -3412,16 +3462,15 @@ window.__ModuleLoader__.load({
         },
         []
       );
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address, [version, previous]]) => [address, version, previous]
         );
         dirty.current.clear();
-        read.reload(
-          entries.some(([, version]) => version === void 0) || entries.length === 0 ? "verify" : observationFreshness(entries)
-        );
+        read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const changeWorkspace = workspaceOf(sessionId);
       const listSnapshot = changeWorkspace === void 0 ? void 0 : lastReadForWorkspace(changeWorkspace, "changes");
       const enginePresent = read.state.phase === "ready" && read.state.value.reviewAvailable === true || listSnapshot?.reviewAvailable === true || listSnapshot?.changes.some((row) => row.archived !== true && row.review !== void 0) === true;
@@ -3430,7 +3479,22 @@ window.__ModuleLoader__.load({
         const names = [...settledNames.current];
         settledNames.current.clear();
         for (const settledName of names) {
-          notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true);
+          if (hasMountedListSubscriber()) {
+            notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true);
+            continue;
+          }
+          void requestActiveRow(sessionId, settledName, "verify").then(
+            (response) => {
+              rememberActiveRow(
+                sessionId,
+                settledName,
+                response.row,
+                response.workspace,
+                response.version
+              );
+            },
+            () => void 0
+          );
         }
       });
       useLiveReviews(
@@ -3572,14 +3636,15 @@ window.__ModuleLoader__.load({
       );
       const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
       const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address2, [version, previous]]) => [address2, version, previous]
         );
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const labels = useMarkdownLabels(t);
       observation.add(address === void 0 ? [] : [address]);
       const useResource = props.useResource ?? noResource;

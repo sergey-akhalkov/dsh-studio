@@ -1685,7 +1685,8 @@ text was 433.2 ms against 1 s; task save to CLI-confirmed progress was 3,346.3 m
 with both the Changes root tab and a change detail open. Cold open from a fresh Host and fresh page
 context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 of 30 samples above
 3.5 s); the dominant cost is the required cold `openspec list --json` Windows process startup. The
-cold target remains an open acceptance exception, not a claimed pass.
+owner accepted the documented cold-open p95 exception on 2026-12-18 while the 3.5 s target remains
+recorded as missed, not a claimed pass.
 
 ## OpenSpec workflow contribution
 

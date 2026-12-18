@@ -4627,6 +4627,164 @@ describe('section1 fresh findings', () => {
     expect(children).toHaveLength(3)
   })
 
+  it('joins a save-and-delete batch into one CLI read and refuses last-confirmed membership', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\nSaved known text.\n',
+      tasks: '- [x] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const warm = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    await (await warm).json()
+
+    // One batch saved two files and deleted a known delta. The absent part must
+    // not authorize a preview from last-confirmed membership; the detail and
+    // the list must still share one post-write CLI read through the same token.
+    const token = encodeURIComponent('aabbccddeeff0011@v2\n1122334455667788@absent:v1')
+    const detail = harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1&version=0&observe=${token}`,
+    )
+    expect(children).toHaveLength(2)
+    const list = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token}`,
+    )
+    expect(children).toHaveLength(2)
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    const refused = await detail
+    expect(refused.status).toBe(400)
+    await expect(refused.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
+    })
+    expect((await (await list).json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    expect(children).toHaveLength(2)
+  })
+
+  it('does not reuse an older active confirmation after a newer all-changes list excludes the name', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\nSaved known text.\n',
+      tasks: '- [x] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const warm = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    await (await warm).json()
+
+    // A fresh all-changes list confirms no active change exists. That negative
+    // confirmation is newer than the active-only list above.
+    const archive = harness.request(CHANGES_ROUTE, '?session=s1&archive=1&fresh=1')
+    expect(children).toHaveLength(3)
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    complete(children[2] as FakeChild, 0, specsOutput(cwd, []))
+    expect((await archive).status).toBe(200)
+
+    // A save preview must not read files on the strength of the older active
+    // confirmation; it asks the current active list and gets refused.
+    const token = encodeURIComponent('aabbccddeeff0011@v2')
+    const preview = harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s2&name=add-auth&fast=1&artifact=proposal&fresh=1&version=0&observe=${token}`,
+    )
+    expect(children).toHaveLength(4)
+    complete(children[3] as FakeChild, 0, listOutput(cwd, []))
+    const refused = await preview
+    expect(refused.status).toBe(400)
+    await expect(refused.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
+    })
+  })
+
+  it('re-runs a delayed save preview after its workspace state was evicted', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Proposal\n', tasks: '- [x] one\n' })
+    const others = Array.from({ length: 32 }, () => workspace())
+    const sessions = new Map<string, string>([['s1', cwd]])
+    for (const [index, directory] of others.entries())
+      sessions.set(`s${String(index + 2)}`, directory)
+    const harness = routeHarness(sessions)
+    const children = spawnQueue()
+    const warm = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    await (await warm).json()
+
+    // A save preview is held waiting for the active list at version 1.
+    const token = encodeURIComponent('aabbccddeeff0011@v2')
+    const preview = harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s1&name=add-auth&part=progress&fresh=1&version=0&observe=${token}`,
+    )
+    expect(children).toHaveLength(2)
+    // Touch 32 other workspaces to evict this workspace state (the LRU limit).
+    for (const [index, directory] of others.entries()) {
+      const request = harness.request(CHANGES_ROUTE, `?session=s${String(index + 2)}&active=1`)
+      expect(children).toHaveLength(3 + index)
+      complete(children[2 + index] as FakeChild, 0, listOutput(directory, []))
+      expect((await request).status).toBe(200)
+    }
+    // The new state confirms an empty active list at numeric version 1 again.
+    const empty = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(children).toHaveLength(35)
+    complete(children[34] as FakeChild, 0, listOutput(cwd, []))
+    expect(((await (await empty).json()) as { changes: unknown[] }).changes).toEqual([])
+
+    // The old preview completes with the pre-eviction row. It must notice the
+    // state instance changed and re-confirm instead of returning stale data.
+    complete(
+      children[1] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    for (let tick = 0; tick < 10; tick += 1) await Promise.resolve()
+    expect(children).toHaveLength(36)
+    complete(children[35] as FakeChild, 0, listOutput(cwd, []))
+    const refused = await preview
+    expect(refused.status).toBe(400)
+    await expect(refused.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+      code: 'absent',
+    })
+  })
+
   it('advances for a new file version in a batch token and ignores a later duplicate of it', async () => {
     const cwd = workspace()
     writeChange(cwd, 'add-auth', {

@@ -439,6 +439,20 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
     });
 }
 /**
+ * Whether one opaque observation batch reports a vanished file. A save batch
+ * may reuse last-confirmed membership only while every observed file is still
+ * present; a disappearance must be confirmed against the current family list.
+ */
+function observationHasAbsence(token) {
+    return token.split('\n').some((part) => {
+        const at = part.lastIndexOf('@');
+        if (at < 0)
+            return false;
+        const observed = part.slice(at + 1);
+        return observed === 'absent' || observed.startsWith('absent:');
+    });
+}
+/**
  * Whether a request forces the source check at the workspace's current version.
  * A fresh request without a displayed version, or displaying the current one,
  * reconciles once; a request displaying an older version joins current work.
@@ -462,16 +476,19 @@ async function previewRead(reads, workspace, request, keep, run) {
         if (observe !== null && reads.applyObservation(workspace, observe)) {
             reads.invalidate(workspace, keep);
         }
+        const state = reads.stateToken(workspace);
         const version = reads.versionOf(workspace);
         try {
             const value = await run();
-            if (reads.versionOf(workspace) !== version)
+            if (reads.stateToken(workspace) !== state || reads.versionOf(workspace) !== version) {
                 return attempt();
+            }
             return { version, value };
         }
         catch (error) {
-            if (reads.versionOf(workspace) !== version)
+            if (reads.stateToken(workspace) !== state || reads.versionOf(workspace) !== version) {
                 return attempt();
+            }
             throw error;
         }
     };
@@ -711,11 +728,13 @@ function registerRoutes(ctx) {
                 }
                 const archived = params.get('archived') === '1';
                 const family = archived ? 'archived' : 'active';
+                const observe = params.get('observe');
+                const vanished = observe !== null && observationHasAbsence(observe);
                 // Only a confirmed save refresh may read known text against the last
                 // confirmed membership while its replacement CLI list is still running.
                 // Manual Refresh, Retry, visibility returns and part reads must check
                 // the current family membership before any file access.
-                const saveUpdate = params.get('fresh') === '1' && params.get('observe') !== null;
+                const saveUpdate = params.get('fresh') === '1' && observe !== null;
                 const requestedArtifact = params.get('artifact');
                 const artifact = requestedArtifact === 'auto' || requestedArtifact === null
                     ? undefined
@@ -737,7 +756,7 @@ function registerRoutes(ctx) {
                     return active === undefined ? undefined : { changes: [...active], archived: [] };
                 };
                 const rowsFor = async (fresh, allowKnown) => {
-                    if (allowKnown) {
+                    if (allowKnown && !vanished) {
                         const known = confirmedRows();
                         const family = known === undefined ? undefined : archived ? known.archived : known.changes;
                         if (known !== undefined && family?.some((row) => row.name === name) === true) {

@@ -3,14 +3,14 @@
   "change": "speed-up-openspec-panel",
   "scope": "task",
   "taskId": "9ea5e71d640cbf73",
-  "digest": "616c723c20ddd6bc077cd8dd911f3341b5b7ac07d300f61781283addb709eaac",
-  "worktreeDigest": "87237b65adfd116b30f0d8c04d079b38dea7890eacbbfb24a3c90ff883d4f1e3",
+  "digest": "1d158b1e88f858aa22096b056560700b224165fb0e8f7299fbd6c0b4b77a0fdf",
+  "worktreeDigest": "6f1b9d8e31960b8de1d3463b8e3ea33d630f51e4e1676ff62f88bc8dcdca1939",
   "verdict": "PASS",
   "findings": [],
   "target": {
     "provider": "spawn",
-    "model": "gpt-6.3-astra",
-    "reasoningEffort": "xhigh"
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
   },
-  "time": "2026-12-18T05:23:42.940Z"
+  "time": "2026-12-18T16:59:27.328Z"
 }

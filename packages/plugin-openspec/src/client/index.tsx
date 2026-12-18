@@ -110,6 +110,7 @@ import {
   type RootSegment,
   readSegment,
   relativeLabel,
+  rememberActiveRow,
   rememberObservedVersion,
   repairDraft,
   requestActiveRow,
@@ -1031,7 +1032,7 @@ export function FileWatch(props: {
       current.live = status === 'live'
       if (status !== 'live' || version === undefined) {
         forgetObservedVersion(props.address)
-        settled.current(props.address, status === 'live', false)
+        settled.current(props.address, status === 'live' || status === 'failed', false)
         return
       }
       const continuity = rememberObservedVersion(props.address, version)
@@ -1068,6 +1069,8 @@ export function FileWatch(props: {
 interface ObservationBatch {
   add(addresses: readonly string[]): void
   settle(address: string, observable: boolean, continuous: boolean): void
+  confirmed(): void
+  discard(): void
   clear(): void
 }
 
@@ -1084,6 +1087,7 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
   let observable = false
   let unproven = false
   let closed = true
+  const unconfirmed = new Set<string>()
   return {
     add(addresses) {
       let added = false
@@ -1098,7 +1102,12 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
     settle(address, live, continuous) {
       if (closed || !pending.delete(address)) return
       if (live) observable = true
-      if (!continuous) unproven = true
+      if (!continuous) {
+        unproven = true
+        unconfirmed.add(address)
+      } else {
+        unconfirmed.delete(address)
+      }
       if (pending.size > 0) return
       // One check when subscriptions became ready without proven continuity;
       // later changes report through the debounced reload, not this batch.
@@ -1107,6 +1116,13 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       unproven = false
       closed = true
       if (fire) reconcile()
+    },
+    confirmed() {
+      unconfirmed.clear()
+    },
+    discard() {
+      for (const address of unconfirmed) forgetObservedVersion(address)
+      unconfirmed.clear()
     },
     clear() {
       known.clear()
@@ -1123,6 +1139,7 @@ function useObservation(reconcile: () => void): {
   add(addresses: readonly string[]): void
   settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
+  confirmed(): void
 } {
   const batch = useRef<ObservationBatch | undefined>(undefined)
   if (batch.current === undefined) batch.current = createObservationBatch(reconcile)
@@ -1130,6 +1147,7 @@ function useObservation(reconcile: () => void): {
   useEffect(
     () => () => {
       disposed.current = true
+      batch.current?.discard()
       batch.current?.clear()
     },
     [],
@@ -1143,6 +1161,9 @@ function useObservation(reconcile: () => void): {
     },
     change() {
       if (!disposed.current) reconcile()
+    },
+    confirmed() {
+      batch.current?.confirmed()
     },
   }
 }
@@ -1213,6 +1234,16 @@ function hubIsActive(hub: LiveReviewHub): boolean {
   return false
 }
 
+/** Whether any mounted list in this page owns a settled-review row refresh. */
+function hasMountedListSubscriber(): boolean {
+  for (const hub of liveReviewHubs.values()) {
+    for (const subscriber of hub.subscribers) {
+      if (subscriber.role === 'list') return true
+    }
+  }
+  return false
+}
+
 function syncLiveReviewHub(hub: LiveReviewHub, sessionId: string): void {
   if (hub.stopped) return
   if (!hubIsActive(hub)) {
@@ -1259,7 +1290,17 @@ async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<v
       const lists = active.filter((subscriber) => subscriber.role === 'list')
       // A visible list owns the one debounced row refresh; an open detail only
       // takes over when no visible list is polling.
-      for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done)
+      if (lists.length > 0) {
+        for (const subscriber of lists) subscriber.settled(done)
+      } else {
+        // A hidden mounted list still learns about a review that settled while
+        // another change's visible detail kept the poll alive; only when no
+        // list is mounted does the visible detail take over the row refresh.
+        const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === 'list')
+        for (const subscriber of mountedLists.length > 0 ? mountedLists : active) {
+          subscriber.settled(done)
+        }
+      }
     }
   } catch {
     // A failed read keeps the last state; the next tick retries.
@@ -1827,7 +1868,13 @@ export function ChangeListObservation(props: {
     },
     [],
   )
+  const observation = useObservation(() => {
+    // Subscriptions became ready without proven continuity: reconcile membership.
+    batch.current.membership = true
+    notify()
+  })
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const pending = batch.current
     batch.current = { names: new Set(), membership: false, versions: new Map() }
     const fresh = observationFreshness(
@@ -1840,11 +1887,6 @@ export function ChangeListObservation(props: {
       return
     }
     for (const name of pending.names) latest.current.refreshRow(name, fresh)
-  })
-  const observation = useObservation(() => {
-    // Subscriptions became ready without proven continuity: reconcile membership.
-    batch.current.membership = true
-    notify()
   })
   const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows)
   const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
@@ -1889,14 +1931,15 @@ export function DirectoryObservation(props: {
     },
     [],
   )
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
     props.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const address = fileAddress(props.sessionId, props.path)
   observation.add([address])
   return (
@@ -2381,9 +2424,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
         }
         if (notice.kind === 'row') {
           const mine =
-            notice.workspace === undefined
+            notice.sessionOnly === true
               ? notice.sessionId === sessionId
-              : notice.workspace === workspaceOf(sessionId)
+              : notice.workspace === undefined
+                ? notice.sessionId === sessionId
+                : notice.workspace === workspaceOf(sessionId)
           if (mine) refreshRow(notice.name, notice.fresh === true ? 'verify' : false)
           return
         }
@@ -2600,20 +2645,17 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     },
     [],
   )
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
-    // A vanished observed file may mean another session archived this change:
-    // recheck family membership from the source instead of trusting the token.
-    read.reload(
-      entries.some(([, version]) => version === undefined) || entries.length === 0
-        ? 'verify'
-        : observationFreshness(entries),
-    )
+    // A disappeared file stays in the batch token, so the detail and list join
+    // one post-write read; the Host refuses last-confirmed membership for it.
+    read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const changeWorkspace = workspaceOf(sessionId)
   const listSnapshot =
     changeWorkspace === undefined
@@ -2628,7 +2670,25 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     const names = [...settledNames.current]
     settledNames.current.clear()
     for (const settledName of names) {
-      notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true)
+      if (hasMountedListSubscriber()) {
+        // The visible list owns the one forced row read for this session.
+        notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true)
+        continue
+      }
+      // With no active list, the detail refreshes the row itself and patches
+      // the remembered list so reopening Changes paints the new verdict.
+      void requestActiveRow(sessionId, settledName, 'verify').then(
+        (response) => {
+          rememberActiveRow(
+            sessionId,
+            settledName,
+            response.row,
+            response.workspace,
+            response.version,
+          )
+        },
+        () => undefined,
+      )
     }
   })
   useLiveReviews(
@@ -2835,14 +2895,15 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
       workspaceOf(sessionId) === undefined ||
       read.state.value.workspace === workspaceOf(sessionId))
   const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : undefined
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const labels = useMarkdownLabels(t)
   observation.add(address === undefined ? [] : [address])
   const useResource = props.useResource ?? noResource

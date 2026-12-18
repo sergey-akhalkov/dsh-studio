@@ -76,6 +76,11 @@ export class WorkspaceReads {
     return this.state(workspace).retained.get(name)?.version
   }
 
+  /** The identity of the current workspace state; replaced when the state is evicted. */
+  stateToken(workspace: string): object {
+    return this.state(workspace)
+  }
+
   /** One retained current value, for a route that only needs a known total. */
   retained<T>(workspace: string, name: string): VersionedRead<T> | undefined {
     const state = this.state(workspace)
@@ -132,7 +137,15 @@ export class WorkspaceReads {
         ) {
           state.running.delete(name)
           state.retained.set(name, { version, value })
-          if (LAST_CONFIRMED_READS.has(name)) state.lastSuccess.set(name, value)
+          if (LAST_CONFIRMED_READS.has(name)) {
+            state.lastSuccess.set(name, value)
+            if (name === 'rows') {
+              // One confirmed all-changes list is also the newest confirmed active
+              // selection; an older active-only confirmation must not outrank it.
+              const active = (value as { readonly changes?: unknown } | null)?.changes
+              if (Array.isArray(active)) state.lastSuccess.set('activeRows', [...active])
+            }
+          }
           trimRetained(state)
         }
         // A write advanced the version while this read ran, so the value
