@@ -641,6 +641,42 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     expect(removed.some((file) => file.endsWith('newest.jsonl'))).toBe(false)
   })
 
+  it('does not list and stat every retained event file on every append', async () => {
+    const workspace = await tempWorkspace()
+    const directory = eventsDirectory(workspace)
+    await mkdir(directory, { recursive: true })
+    for (let index = 0; index < 20; index += 1) {
+      await writeFile(join(directory, `retained-${String(index)}.jsonl`), '{"v":1}\n', 'utf8')
+    }
+    let listCalls = 0
+    const journal = new Journal({
+      maxWorkspaceBytes: 10 * 1024 * 1024,
+      listFiles: async (path) => {
+        listCalls += 1
+        const names = await readdir(path)
+        return Promise.all(
+          names.map(async (name) => {
+            const info = await stat(join(path, name))
+            return { name, size: info.size, mtimeMs: info.mtimeMs }
+          }),
+        )
+      },
+    })
+    for (let index = 0; index < 5; index += 1) {
+      const { record } = journal.record({
+        at: index,
+        session: 'session-1',
+        kind: 'tools/pre-execute',
+        subject: 'read',
+        summary: 'unmatched',
+        bytes: 9,
+        truncated: false,
+      })
+      expect((await journal.append(workspace, record)).ok).toBe(true)
+    }
+    expect(listCalls).toBeLessThanOrEqual(1)
+  })
+
   it('rotates a full session file and keeps its newest records readable', async () => {
     const workspace = await tempWorkspace()
     const journal = new Journal({ maxSessionBytes: 260 })

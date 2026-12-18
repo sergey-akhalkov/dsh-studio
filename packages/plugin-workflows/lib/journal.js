@@ -52,15 +52,6 @@ async function listJournalFiles(directory) {
         return [];
     }
 }
-async function statJournalFile(file) {
-    try {
-        const info = await stat(file);
-        return { size: info.size, mtimeMs: info.mtimeMs };
-    }
-    catch {
-        return undefined;
-    }
-}
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -169,10 +160,10 @@ export class Journal {
     readText;
     truncateFile;
     listFiles;
-    statFile;
     renameFile;
     removeFile;
     queues = new Map();
+    maintenance = new Map();
     /** Session files whose last append left a torn line that must be repaired. */
     repairNeeded = new Set();
     /** Session files whose trailing boundary this instance has already validated. */
@@ -187,7 +178,6 @@ export class Journal {
         this.readText = options.readText ?? ((file) => readFile(file, 'utf8'));
         this.truncateFile = options.truncateFile ?? ((file, size) => truncate(file, size));
         this.listFiles = options.listFiles ?? listJournalFiles;
-        this.statFile = options.statFile ?? statJournalFile;
         this.renameFile = options.renameFile ?? ((from, to) => rename(from, to));
         this.removeFile = options.removeFile ?? ((file) => unlink(file));
     }
@@ -246,9 +236,28 @@ export class Journal {
                 throw error;
             }
             // Rotation only after the record is durable, so a failed append can
-            // never remove a readable record.
-            await this.rotateIfNeeded(file).catch(() => undefined);
-            await this.prune(directory);
+            // never remove a readable record. Maintenance uses in-memory size
+            // estimates; a full list/stat scan runs on the first append, when the
+            // workspace cap is reached, and periodically for retention.
+            let state = this.maintenance.get(directory);
+            const first = state === undefined;
+            if (state === undefined) {
+                state = { sizes: new Map(), lastAt: 0 };
+                this.maintenance.set(directory, state);
+            }
+            if (first) {
+                await this.prune(directory, state);
+            }
+            else {
+                state.sizes.set(file, (state.sizes.get(file) ?? 0) + Buffer.byteLength(line, 'utf8'));
+            }
+            await this.rotateIfNeeded(file, state).catch(() => undefined);
+            const total = [...state.sizes.values()].reduce((sum, size) => sum + size, 0);
+            if (!first &&
+                (total > this.maxWorkspaceBytes ||
+                    this.now() - state.lastAt >= Math.min(this.retentionMs, 60_000))) {
+                await this.prune(directory, state);
+            }
         });
         const settled = write.catch(() => undefined);
         this.queues.set(directory, settled);
@@ -283,17 +292,20 @@ export class Journal {
         const keep = boundary === -1 ? '' : raw.slice(0, boundary + 1);
         await this.truncateFile(file, Buffer.byteLength(keep, 'utf8'));
     }
-    /** Rotate the current file to `.1` once it exceeds its per-session cap. */
-    async rotateIfNeeded(file) {
-        const current = await this.statFile(file);
-        if (current === undefined || current.size <= this.maxSessionBytes)
+    /** Rotate the current file to `.1` once its estimated size exceeds the per-session cap. */
+    async rotateIfNeeded(file, state) {
+        const size = state.sizes.get(file) ?? 0;
+        if (size <= this.maxSessionBytes)
             return;
         const rotated = `${file}.1`;
         await this.removeFile(rotated).catch(() => undefined);
         await this.renameFile(file, rotated);
+        state.sizes.delete(rotated);
+        state.sizes.set(rotated, size);
+        state.sizes.set(file, 0);
     }
     /** Drop expired files, then the oldest files until the workspace cap holds. */
-    async prune(directory) {
+    async prune(directory, state) {
         try {
             for (;;) {
                 const files = (await this.listFiles(directory)).filter((file) => isJournalFile(file.name));
@@ -325,8 +337,13 @@ export class Journal {
                         // Continue with the next-oldest file.
                     }
                 }
-                if (!removed)
+                if (!removed) {
+                    state.sizes.clear();
+                    for (const file of files)
+                        state.sizes.set(join(directory, file.name), file.size);
+                    state.lastAt = this.now();
                     return;
+                }
             }
         }
         catch {

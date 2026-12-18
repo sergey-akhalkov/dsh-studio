@@ -147,10 +147,10 @@ export declare class Journal {
     private readonly readText;
     private readonly truncateFile;
     private readonly listFiles;
-    private readonly statFile;
     private readonly renameFile;
     private readonly removeFile;
     private readonly queues;
+    private readonly maintenance;
     /** Session files whose last append left a torn line that must be repaired. */
     private readonly repairNeeded;
     /** Session files whose trailing boundary this instance has already validated. */
@@ -165,7 +165,7 @@ export declare class Journal {
     append(workspace: string, record: JournalRecord): Promise<AppendResult>;
     /** Drop only the torn suffix so every committed record stays readable. */
     private repairTail;
-    /** Rotate the current file to `.1` once it exceeds its per-session cap. */
+    /** Rotate the current file to `.1` once its estimated size exceeds the per-session cap. */
     private rotateIfNeeded;
     /** Drop expired files, then the oldest files until the workspace cap holds. */
     private prune;

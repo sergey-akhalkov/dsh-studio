@@ -7854,6 +7854,9 @@ export function apply(
     workspace: string,
     command: string,
   ): Promise<ManagedMergeDecision> => {
+    // Parse before touching Git: ordinary shell commands must not spawn git.
+    const shape = parseMergeCommand(command, { base: 'main' })
+    if (shape === undefined || shape.kind === 'merge-control') return { kind: 'ignore' }
     let current: string | undefined
     try {
       const branch = (await defaultGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspace))
@@ -12398,13 +12401,6 @@ export function apply(
           }
         }
         let auth = storedAuth
-        if (auth === undefined) {
-          try {
-            auth = await ensureAuth()
-          } catch {
-            auth = undefined
-          }
-        }
         const command = shellCommandOf(exec)
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
         if (exec.name === 'work_checkpoint') {
@@ -12437,15 +12433,9 @@ export function apply(
             reviewStartPending = REVIEW_START_DEFERRED_REASON
           }
         }
-        // Startup recovery must finish before the dedupe seed and admission: a
-        // crashed predecessor still reads `running` until recovery interrupts it,
-        // and a matching command with a new trigger identity would create a
-        // second run that the restart cleanup then supersedes.
-        if (!statusRead) await recoverIfNeeded(workspace)
-        const trace = phaseTrace(sessionId)
-        const seed = (): Promise<void> =>
-          seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined)
-        await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
+        // Startup recovery and identity seeding stay in the background for
+        // ordinary calls: only an event that can act or a command gate may wait.
+        if (!statusRead) void recoverIfNeeded(workspace)
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
           subject: exec.name,
@@ -12456,468 +12446,24 @@ export function apply(
           ...(entryTurn === undefined ? {} : { turn: entryTurn }),
           ...(command === undefined ? {} : { command }),
         }
-        // Prepare outside the shared hold: only an event that can start or resume
-        // work needs the verified history, and that read happens before admission
-        // so a slow one never blocks an independent admission. The in-process
-        // snapshot keeps the common case free; its probe re-checks the store.
-        // The completeness flag travels with the runs: a partial listing must
-        // never stand in for an empty history at the intake decision.
-        const prepareHistory = async (): Promise<{
-          readonly runs: WorkflowRun[]
-          readonly complete: boolean
-          readonly revision?: string
-        }> => {
-          if (auth === undefined) return { runs: [], complete: true }
-          const snapshot = await stableRunsCached(workspace, auth, cancelled)
-          return {
-            runs: [...snapshot.runs],
-            complete: snapshot.stable && snapshot.revision !== undefined,
-            ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
-          }
-        }
-        let preparedHistory: Awaited<ReturnType<typeof prepareHistory>> | undefined
-        let preparedRevision: string | undefined
-        const couldAct = definitions.some(
-          (definition) =>
-            evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched,
-        )
-        if (couldAct) {
-          const revisionBefore = runStoreRevision(workspace)
-          preparedHistory =
-            trace === undefined
-              ? await prepareHistory()
-              : await trace.measure('history-verification', prepareHistory)
-          const revisionAfter = runStoreRevision(workspace)
-          // A read that crossed a store write cannot prove one revision.
-          preparedRevision = preparedHistory.revision
-          if (revisionBefore !== revisionAfter) preparedHistory = undefined
-        }
-        if (cancelled()) {
-          // The turn stopped during preparation: no run is started for it, and
-          // the gate stays closed so the stopped call runs no guarded work.
-          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-        }
-        if (couldAct && preparedHistory?.complete !== true) {
-          return {
-            kind: 'deny',
-            reason:
-              'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
-          }
-        }
-        const firstWait = trace?.begin('shared-wait')
-        let releaseAdmission = await acquireAdmission(workspace, {
-          session: sessionId,
-          ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-        })
-        if (firstWait !== undefined) trace?.end(firstWait)
-        const revisionIsCurrent = async (): Promise<boolean> => {
-          if (preparedRevision === undefined) return true
-          try {
-            const proof = await readRunStoreProof(workspace, cancelled)
-            return proof.complete && proof.revision === preparedRevision
-          } catch {
-            return false
-          }
-        }
-        // A prepared listing authorizes a reservation only at the revision it was
-        // read at: when another admission wrote meanwhile, release access and
-        // refresh outside the hold before checking coverage again.
-        for (
-          let attempt = 0;
-          attempt < 64 && couldAct && preparedHistory !== undefined;
-          attempt += 1
-        ) {
-          if (await revisionIsCurrent()) break
-          await releaseAdmission()
-          if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-          const revisionBefore = runStoreRevision(workspace)
-          const nextHistory =
-            trace === undefined
-              ? await prepareHistory()
-              : await trace.measure('history-verification', prepareHistory)
-          const revisionAfter = runStoreRevision(workspace)
-          preparedHistory = revisionBefore === revisionAfter ? nextHistory : undefined
-          preparedRevision = preparedHistory?.revision
-          if (!preparedHistory?.complete) {
-            return {
-              kind: 'deny',
-              reason:
-                'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
-            }
-          }
-          const refreshedWait = trace?.begin('shared-wait')
-          releaseAdmission = await acquireAdmission(workspace, {
-            session: sessionId,
-            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-          })
-          if (refreshedWait !== undefined) trace?.end(refreshedWait)
-          if (cancelled()) {
-            await releaseAdmission()
-            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-          }
-        }
-        if (couldAct && preparedHistory !== undefined && !(await revisionIsCurrent())) {
-          await releaseAdmission()
-          return {
-            kind: 'deny',
-            reason:
-              'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
-          }
-        }
-        if (cancelled()) {
-          await releaseAdmission()
-          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-        }
-        const sharedHold = trace?.begin('shared-hold')
-        try {
-          // The prepared history carries its completeness; nothing re-reads the
-          // store while the shared hold is held.
-          type KnownHistory = { readonly runs: WorkflowRun[]; readonly complete: boolean }
-          let knownRunsCache: KnownHistory | undefined = preparedHistory
-          const knownRuns = async (): Promise<KnownHistory> => {
-            if (knownRunsCache !== undefined) return knownRunsCache
-            const loaded: KnownHistory =
-              auth === undefined ? { runs: [], complete: true } : { runs: [], complete: false }
-            knownRunsCache = loaded
-            return loaded
-          }
-          const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
-          seen.set(sessionId, sessionSeen)
-          const currentMetrics = turnMetrics.get(sessionId)
-          const triggerRows: TriggerEvaluationRecord[] = []
-          let startedThisEvent = 0
-          let concurrentIntakeReason: string | undefined
-          let capacityReason: string | undefined
-          let keyUnavailableReason: string | undefined
-          let historyIncompleteReason: string | undefined
-          let intakeDecision: Awaited<ReturnType<typeof evaluateIntakeGate>> | undefined
-          for (const definition of definitions) {
-            const applicability =
-              definition.trigger.applicability === 'checkpoint-required'
-                ? checkpointRequired({
-                    toolCalls: currentMetrics?.toolCalls ?? 0,
-                    ...(currentMetrics?.lastTool === undefined
-                      ? {}
-                      : { lastTool: currentMetrics.lastTool }),
-                    ...(currentMetrics?.lastAskOutcome === undefined
-                      ? {}
-                      : { lastAskOutcome: currentMetrics.lastAskOutcome }),
-                    written: currentMetrics?.written ?? 0,
-                    workers: currentMetrics?.workers ?? 0,
-                  })
-                : undefined
-            const evaluation = evaluateDefinitionTrigger(definition, observed, {
-              ...(applicability === undefined ? {} : { applicability }),
-              isDuplicate: (key) => sessionSeen.has(key),
-            })
-            const row: TriggerEvaluationRecord = {
+        const previews = definitions.map((definition) => ({
+          definition,
+          evaluation: evaluateDefinitionTrigger(definition, observed, {
+            isDuplicate: () => false,
+          }),
+        }))
+        const couldAct = previews.some(({ evaluation }) => evaluation.matched)
+        if (!couldAct) {
+          const triggerRows: TriggerEvaluationRecord[] = previews.map(
+            ({ definition, evaluation }) => ({
               id: `definition:${definition.id}`,
               matched: evaluation.matched,
               reason: evaluation.reason,
               ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
               ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
               ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
-            }
-            const capture = evaluation.capture
-            const createsIntake = definition.settings.gate === 'intake' && capture !== undefined
-            if (!evaluation.matched && evaluation.reason !== 'dedupe') {
-              triggerRows.push(row)
-              continue
-            }
-            if (definition.trigger.mode === 'shadow') {
-              if (!evaluation.matched) {
-                // A duplicate shadow event keeps the dedupe reason instead of
-                // being reported as a fresh would-fire.
-                triggerRows.push(row)
-                continue
-              }
-              const key = obligationDedupeKey(
-                definition.id,
-                definition.trigger,
-                observed,
-                evaluation.capture,
-              )
-              if (key !== undefined) sessionSeen.set(key, journal.time())
-              triggerRows.push({ ...row, reason: 'would-fire' })
-              continue
-            }
-            const repeats = definition.trigger.repeat === true
-            const dedupeKey = obligationDedupeKey(
-              definition.id,
-              definition.trigger,
-              observed,
-              evaluation.capture,
-            )
-            // A concurrent call that already reserved the key must not start a
-            // second run or invoke the intake gate again, unless the trigger
-            // repeats on every matching event.
-            if (!repeats && dedupeKey !== undefined && inFlightTriggers.has(dedupeKey)) {
-              triggerRows.push({
-                ...row,
-                matched: true,
-                reason: 'run-suppressed',
-                detail: 'a matching event is already being evaluated',
-              })
-              if (createsIntake) {
-                concurrentIntakeReason = `an intake evaluation for "${capture}" is already in progress; no second run was created`
-              }
-              continue
-            }
-            const reserve = !repeats && evaluation.matched && dedupeKey !== undefined
-            if (reserve) inFlightTriggers.add(dedupeKey)
-            try {
-              // An intake call is authorized only after the active trigger
-              // matched (or deduped to an existing intake); a shadow or filtered
-              // trigger never creates a run and must not invoke the intake gate.
-              if (createsIntake && (evaluation.matched || evaluation.reason === 'dedupe')) {
-                if (auth === undefined) {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail: 'the host key is unavailable; no run was created',
-                  })
-                  keyUnavailableReason = `workflows: the host key is unavailable, so the intake run for "${capture}" was not created; the call was refused`
-                  continue
-                }
-                // An unreadable record cannot stand in for an absent run: the
-                // gate would start a second intake over a resumable one it could
-                // not see. Defer the admission instead of deciding on partial
-                // history; the next call retries the read.
-                const history = await knownRuns()
-                if (!history.complete) {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail:
-                      'the run history could not be read completely; no intake run was created',
-                  })
-                  historyIncompleteReason = `workflows: the run history could not be read completely, so the intake run for "${capture}" was not created; retry the call`
-                  continue
-                }
-                let decision: Awaited<ReturnType<typeof evaluateIntakeGate>>
-                try {
-                  decision = await evaluateIntakeGate({
-                    name: capture,
-                    session: sessionId,
-                    workspace,
-                    callId: String(exec.callId),
-                    definition,
-                    runs: history.runs,
-                    receipts: await listReceipts(workspace, auth),
-                    ownedCallIds: new Set(ownedCalls.list()),
-                    changeExists: await changeDirectoryExists(workspace, capture),
-                    startRun: async (entry, name) => {
-                      if (
-                        atRunLimit(workspace, (await knownRuns()).runs) ||
-                        liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns
-                      ) {
-                        throw new Error('workflows-run-limit')
-                      }
-                      const run = await startRunForUnlocked(
-                        workspace,
-                        sessionId,
-                        auth,
-                        entry,
-                        { name },
-                        dedupeKey,
-                        cancelled,
-                        history,
-                      )
-                      startedThisEvent += 1
-                      return { runId: run.id }
-                    },
-                    resumeRun: async (runId) => {
-                      const entryGeneration = sessionGenerationAtEntry
-                      let refusal: string | undefined
-                      const committed = await withRunLock(workspace, runId, async () => {
-                        try {
-                          const prior = await readAuthenticatedRun(workspace, runId, auth)
-                          if (prior !== undefined) {
-                            const denied = await integrationResumeRefusal(workspace, prior)
-                            if (denied !== undefined) {
-                              refusal = denied
-                              return undefined
-                            }
-                          }
-                          const result = await resumeRun(
-                            workspace,
-                            runId,
-                            auth,
-                            Date.now(),
-                            sessionId,
-                            false,
-                          )
-                          return await commitResume(
-                            workspace,
-                            result,
-                            prior,
-                            sessionId,
-                            auth,
-                            entryGeneration,
-                          )
-                        } catch {
-                          return undefined
-                        }
-                      })
-                      if (committed === undefined) {
-                        throw new Error(refusal ?? 'the run could not be resumed; retry')
-                      }
-                      return { stepId: committed.stepId }
-                    },
-                  })
-                } catch (error) {
-                  if (error instanceof Error && error.message === 'workflows-run-limit') {
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      detail: 'the run limit is reached; no intake run was created',
-                    })
-                    capacityReason = `workflows: the run limit (${String(maxRuns)}) is reached, so the intake run for "${capture}" was not created; the call was refused`
-                    continue
-                  }
-                  throw error
-                }
-                // A later gated definition may not overwrite an earlier denial:
-                // every matching gate must authorize the command independently.
-                if (
-                  intakeDecision === undefined ||
-                  (intakeDecision.kind === 'allow' && decision.kind === 'deny')
-                ) {
-                  intakeDecision = decision
-                }
-                if (decision.kind === 'deny' && decision.action === 'started') {
-                  if (dedupeKey !== undefined) sessionSeen.set(dedupeKey, journal.time())
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-created',
-                    ...(decision.runId === undefined ? {} : { runId: decision.runId }),
-                    detail: decision.reason,
-                  })
-                } else if (decision.kind === 'deny') {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    ...(decision.runId === undefined ? {} : { runId: decision.runId }),
-                    detail: decision.reason,
-                  })
-                } else {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail: decision.reason,
-                  })
-                }
-                continue
-              }
-              if (!evaluation.matched) {
-                triggerRows.push(row)
-                continue
-              }
-              // A non-intake active definition starts its own observational run.
-              if (auth === undefined) {
-                triggerRows.push({
-                  ...row,
-                  matched: true,
-                  reason: 'run-suppressed',
-                  detail: 'the host key is unavailable; no run was created',
-                })
-                continue
-              }
-              if (
-                definition.settings.gate !== 'review' &&
-                (atRunLimit(workspace, (await knownRuns()).runs) ||
-                  liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns)
-              ) {
-                triggerRows.push({
-                  ...row,
-                  matched: true,
-                  reason: 'run-suppressed',
-                  detail: 'the run limit is reached; no run was created',
-                })
-                continue
-              }
-              try {
-                const context = capture === undefined ? {} : { name: capture }
-                const started = await startOrResumeReview({
-                  workspace,
-                  sessionId,
-                  auth,
-                  definition,
-                  step: definition.steps.find((step) => step.executor === 'review'),
-                  activationStep: definition.steps[0],
-                  context,
-                  explicit: false,
-                  requestedAt: eventRequestedAt,
-                  cancelled,
-                  runs: (await knownRuns()).runs,
-                  historyComplete: (await knownRuns()).complete,
-                  ...(reviewStartPending !== undefined &&
-                  definition.steps.some((step) => step.executor === 'review')
-                    ? { deferred: reviewStartPending }
-                    : {}),
-                  dedupeKey,
-                  create: async (selection, createCancelled) =>
-                    startRunForUnlocked(
-                      workspace,
-                      sessionId,
-                      auth,
-                      definition,
-                      selection,
-                      dedupeKey,
-                      createCancelled ?? cancelled,
-                      await knownRuns(),
-                    ),
-                })
-                if (started.kind === 'started' || started.kind === 'live') {
-                  if (started.kind === 'started' && !started.resumed) startedThisEvent += 1
-                  if (!repeats && dedupeKey !== undefined) {
-                    sessionSeen.set(dedupeKey, journal.time())
-                  }
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-created',
-                    runId: started.run.id,
-                  })
-                } else {
-                  if (started.kind === 'failed' && reserve && dedupeKey !== undefined) {
-                    sessionSeen.delete(dedupeKey)
-                  }
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail:
-                      started.kind === 'stopped'
-                        ? 'the turn was stopped'
-                        : started.kind === 'skipped'
-                          ? 'no eligible review unit for this change'
-                          : started.kind === 'overflow'
-                            ? 'the section is over the context limit; review its tasks individually'
-                            : started.reason,
-                  })
-                }
-              } catch (error) {
-                if (reserve && dedupeKey !== undefined) sessionSeen.delete(dedupeKey)
-                triggerRows.push({
-                  ...row,
-                  matched: true,
-                  reason: 'run-suppressed',
-                  detail: boundedError(error),
-                })
-              }
-            } finally {
-              if (reserve && dedupeKey !== undefined) inFlightTriggers.delete(dedupeKey)
-            }
-          }
+            }),
+          )
           await recordEngineEvaluation(
             workspace,
             sessionId,
@@ -12927,24 +12473,508 @@ export function apply(
             `pre-execute ${exec.name}`,
             triggerRows,
           )
-          if (intakeDecision?.kind === 'deny') {
-            return { kind: 'deny', reason: intakeDecision.reason }
+        } else {
+          if (auth === undefined) {
+            try {
+              auth = await ensureAuth()
+            } catch {
+              auth = undefined
+            }
           }
-          if (historyIncompleteReason !== undefined) {
-            return { kind: 'deny', reason: historyIncompleteReason }
+          const activeAuth = auth
+          // Startup recovery must finish before the dedupe seed and admission: a
+          // crashed predecessor still reads `running` until recovery interrupts it,
+          // and a matching command with a new trigger identity would create a
+          // second run that the restart cleanup then supersedes.
+          if (!statusRead) await recoverIfNeeded(workspace)
+          const trace = phaseTrace(sessionId)
+          const seed = (): Promise<void> =>
+            seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined)
+          await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
+          // Prepare outside the shared hold: only an event that can start or resume
+          // work needs the verified history, and that read happens before admission
+          // so a slow one never blocks an independent admission. The in-process
+          // snapshot keeps the common case free; its probe re-checks the store.
+          // The completeness flag travels with the runs: a partial listing must
+          // never stand in for an empty history at the intake decision.
+          const prepareHistory = async (): Promise<{
+            readonly runs: WorkflowRun[]
+            readonly complete: boolean
+            readonly revision?: string
+          }> => {
+            if (activeAuth === undefined) return { runs: [], complete: true }
+            const snapshot = await stableRunsCached(workspace, activeAuth, cancelled)
+            return {
+              runs: [...snapshot.runs],
+              complete: snapshot.stable && snapshot.revision !== undefined,
+              ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+            }
           }
-          if (concurrentIntakeReason !== undefined) {
-            return { kind: 'deny', reason: concurrentIntakeReason }
+          let preparedHistory: Awaited<ReturnType<typeof prepareHistory>> | undefined
+          let preparedRevision: string | undefined
+          {
+            const revisionBefore = runStoreRevision(workspace)
+            preparedHistory =
+              trace === undefined
+                ? await prepareHistory()
+                : await trace.measure('history-verification', prepareHistory)
+            const revisionAfter = runStoreRevision(workspace)
+            // A read that crossed a store write cannot prove one revision.
+            preparedRevision = preparedHistory.revision
+            if (revisionBefore !== revisionAfter) preparedHistory = undefined
           }
-          if (keyUnavailableReason !== undefined) {
-            return { kind: 'deny', reason: keyUnavailableReason }
+          if (cancelled()) {
+            // The turn stopped during preparation: no run is started for it, and
+            // the gate stays closed so the stopped call runs no guarded work.
+            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
           }
-          if (capacityReason !== undefined) {
-            return { kind: 'deny', reason: capacityReason }
+          if (preparedHistory?.complete !== true) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+            }
           }
-        } finally {
-          if (sharedHold !== undefined) trace?.end(sharedHold)
-          await releaseAdmission()
+          const firstWait = trace?.begin('shared-wait')
+          let releaseAdmission = await acquireAdmission(workspace, {
+            session: sessionId,
+            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+          })
+          if (firstWait !== undefined) trace?.end(firstWait)
+          const revisionIsCurrent = async (): Promise<boolean> => {
+            if (preparedRevision === undefined) return true
+            try {
+              const proof = await readRunStoreProof(workspace, cancelled)
+              return proof.complete && proof.revision === preparedRevision
+            } catch {
+              return false
+            }
+          }
+          // A prepared listing authorizes a reservation only at the revision it was
+          // read at: when another admission wrote meanwhile, release access and
+          // refresh outside the hold before checking coverage again.
+          for (let attempt = 0; attempt < 64 && preparedHistory !== undefined; attempt += 1) {
+            if (await revisionIsCurrent()) break
+            await releaseAdmission()
+            if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+            const revisionBefore = runStoreRevision(workspace)
+            const nextHistory =
+              trace === undefined
+                ? await prepareHistory()
+                : await trace.measure('history-verification', prepareHistory)
+            const revisionAfter = runStoreRevision(workspace)
+            preparedHistory = revisionBefore === revisionAfter ? nextHistory : undefined
+            preparedRevision = preparedHistory?.revision
+            if (!preparedHistory?.complete) {
+              return {
+                kind: 'deny',
+                reason:
+                  'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+              }
+            }
+            const refreshedWait = trace?.begin('shared-wait')
+            releaseAdmission = await acquireAdmission(workspace, {
+              session: sessionId,
+              ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            })
+            if (refreshedWait !== undefined) trace?.end(refreshedWait)
+            if (cancelled()) {
+              await releaseAdmission()
+              return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+            }
+          }
+          if (preparedHistory !== undefined && !(await revisionIsCurrent())) {
+            await releaseAdmission()
+            return {
+              kind: 'deny',
+              reason:
+                'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
+            }
+          }
+          if (cancelled()) {
+            await releaseAdmission()
+            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+          }
+          const sharedHold = trace?.begin('shared-hold')
+          try {
+            // The prepared history carries its completeness; nothing re-reads the
+            // store while the shared hold is held.
+            type KnownHistory = { readonly runs: WorkflowRun[]; readonly complete: boolean }
+            let knownRunsCache: KnownHistory | undefined = preparedHistory
+            const knownRuns = async (): Promise<KnownHistory> => {
+              if (knownRunsCache !== undefined) return knownRunsCache
+              const loaded: KnownHistory =
+                activeAuth === undefined
+                  ? { runs: [], complete: true }
+                  : { runs: [], complete: false }
+              knownRunsCache = loaded
+              return loaded
+            }
+            const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
+            seen.set(sessionId, sessionSeen)
+            const currentMetrics = turnMetrics.get(sessionId)
+            const triggerRows: TriggerEvaluationRecord[] = []
+            let startedThisEvent = 0
+            let concurrentIntakeReason: string | undefined
+            let capacityReason: string | undefined
+            let keyUnavailableReason: string | undefined
+            let historyIncompleteReason: string | undefined
+            let intakeDecision: Awaited<ReturnType<typeof evaluateIntakeGate>> | undefined
+            for (const definition of definitions) {
+              const applicability =
+                definition.trigger.applicability === 'checkpoint-required'
+                  ? checkpointRequired({
+                      toolCalls: currentMetrics?.toolCalls ?? 0,
+                      ...(currentMetrics?.lastTool === undefined
+                        ? {}
+                        : { lastTool: currentMetrics.lastTool }),
+                      ...(currentMetrics?.lastAskOutcome === undefined
+                        ? {}
+                        : { lastAskOutcome: currentMetrics.lastAskOutcome }),
+                      written: currentMetrics?.written ?? 0,
+                      workers: currentMetrics?.workers ?? 0,
+                    })
+                  : undefined
+              const evaluation = evaluateDefinitionTrigger(definition, observed, {
+                ...(applicability === undefined ? {} : { applicability }),
+                isDuplicate: (key) => sessionSeen.has(key),
+              })
+              const row: TriggerEvaluationRecord = {
+                id: `definition:${definition.id}`,
+                matched: evaluation.matched,
+                reason: evaluation.reason,
+                ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
+                ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
+                ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
+              }
+              const capture = evaluation.capture
+              const createsIntake = definition.settings.gate === 'intake' && capture !== undefined
+              if (!evaluation.matched && evaluation.reason !== 'dedupe') {
+                triggerRows.push(row)
+                continue
+              }
+              if (definition.trigger.mode === 'shadow') {
+                if (!evaluation.matched) {
+                  // A duplicate shadow event keeps the dedupe reason instead of
+                  // being reported as a fresh would-fire.
+                  triggerRows.push(row)
+                  continue
+                }
+                const key = obligationDedupeKey(
+                  definition.id,
+                  definition.trigger,
+                  observed,
+                  evaluation.capture,
+                )
+                if (key !== undefined) sessionSeen.set(key, journal.time())
+                triggerRows.push({ ...row, reason: 'would-fire' })
+                continue
+              }
+              const repeats = definition.trigger.repeat === true
+              const dedupeKey = obligationDedupeKey(
+                definition.id,
+                definition.trigger,
+                observed,
+                evaluation.capture,
+              )
+              // A concurrent call that already reserved the key must not start a
+              // second run or invoke the intake gate again, unless the trigger
+              // repeats on every matching event.
+              if (!repeats && dedupeKey !== undefined && inFlightTriggers.has(dedupeKey)) {
+                triggerRows.push({
+                  ...row,
+                  matched: true,
+                  reason: 'run-suppressed',
+                  detail: 'a matching event is already being evaluated',
+                })
+                if (createsIntake) {
+                  concurrentIntakeReason = `an intake evaluation for "${capture}" is already in progress; no second run was created`
+                }
+                continue
+              }
+              const reserve = !repeats && evaluation.matched && dedupeKey !== undefined
+              if (reserve) inFlightTriggers.add(dedupeKey)
+              try {
+                // An intake call is authorized only after the active trigger
+                // matched (or deduped to an existing intake); a shadow or filtered
+                // trigger never creates a run and must not invoke the intake gate.
+                if (createsIntake && (evaluation.matched || evaluation.reason === 'dedupe')) {
+                  if (activeAuth === undefined) {
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      detail: 'the host key is unavailable; no run was created',
+                    })
+                    keyUnavailableReason = `workflows: the host key is unavailable, so the intake run for "${capture}" was not created; the call was refused`
+                    continue
+                  }
+                  // An unreadable record cannot stand in for an absent run: the
+                  // gate would start a second intake over a resumable one it could
+                  // not see. Defer the admission instead of deciding on partial
+                  // history; the next call retries the read.
+                  const history = await knownRuns()
+                  if (!history.complete) {
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      detail:
+                        'the run history could not be read completely; no intake run was created',
+                    })
+                    historyIncompleteReason = `workflows: the run history could not be read completely, so the intake run for "${capture}" was not created; retry the call`
+                    continue
+                  }
+                  let decision: Awaited<ReturnType<typeof evaluateIntakeGate>>
+                  try {
+                    decision = await evaluateIntakeGate({
+                      name: capture,
+                      session: sessionId,
+                      workspace,
+                      callId: String(exec.callId),
+                      definition,
+                      runs: history.runs,
+                      receipts: await listReceipts(workspace, activeAuth),
+                      ownedCallIds: new Set(ownedCalls.list()),
+                      changeExists: await changeDirectoryExists(workspace, capture),
+                      startRun: async (entry, name) => {
+                        if (
+                          atRunLimit(workspace, (await knownRuns()).runs) ||
+                          liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns
+                        ) {
+                          throw new Error('workflows-run-limit')
+                        }
+                        const run = await startRunForUnlocked(
+                          workspace,
+                          sessionId,
+                          activeAuth,
+                          entry,
+                          { name },
+                          dedupeKey,
+                          cancelled,
+                          history,
+                        )
+                        startedThisEvent += 1
+                        return { runId: run.id }
+                      },
+                      resumeRun: async (runId) => {
+                        const entryGeneration = sessionGenerationAtEntry
+                        let refusal: string | undefined
+                        const committed = await withRunLock(workspace, runId, async () => {
+                          try {
+                            const prior = await readAuthenticatedRun(workspace, runId, activeAuth)
+                            if (prior !== undefined) {
+                              const denied = await integrationResumeRefusal(workspace, prior)
+                              if (denied !== undefined) {
+                                refusal = denied
+                                return undefined
+                              }
+                            }
+                            const result = await resumeRun(
+                              workspace,
+                              runId,
+                              activeAuth,
+                              Date.now(),
+                              sessionId,
+                              false,
+                            )
+                            return await commitResume(
+                              workspace,
+                              result,
+                              prior,
+                              sessionId,
+                              activeAuth,
+                              entryGeneration,
+                            )
+                          } catch {
+                            return undefined
+                          }
+                        })
+                        if (committed === undefined) {
+                          throw new Error(refusal ?? 'the run could not be resumed; retry')
+                        }
+                        return { stepId: committed.stepId }
+                      },
+                    })
+                  } catch (error) {
+                    if (error instanceof Error && error.message === 'workflows-run-limit') {
+                      triggerRows.push({
+                        ...row,
+                        matched: true,
+                        reason: 'run-suppressed',
+                        detail: 'the run limit is reached; no intake run was created',
+                      })
+                      capacityReason = `workflows: the run limit (${String(maxRuns)}) is reached, so the intake run for "${capture}" was not created; the call was refused`
+                      continue
+                    }
+                    throw error
+                  }
+                  // A later gated definition may not overwrite an earlier denial:
+                  // every matching gate must authorize the command independently.
+                  if (
+                    intakeDecision === undefined ||
+                    (intakeDecision.kind === 'allow' && decision.kind === 'deny')
+                  ) {
+                    intakeDecision = decision
+                  }
+                  if (decision.kind === 'deny' && decision.action === 'started') {
+                    if (dedupeKey !== undefined) sessionSeen.set(dedupeKey, journal.time())
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-created',
+                      ...(decision.runId === undefined ? {} : { runId: decision.runId }),
+                      detail: decision.reason,
+                    })
+                  } else if (decision.kind === 'deny') {
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      ...(decision.runId === undefined ? {} : { runId: decision.runId }),
+                      detail: decision.reason,
+                    })
+                  } else {
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      detail: decision.reason,
+                    })
+                  }
+                  continue
+                }
+                if (!evaluation.matched) {
+                  triggerRows.push(row)
+                  continue
+                }
+                // A non-intake active definition starts its own observational run.
+                if (activeAuth === undefined) {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail: 'the host key is unavailable; no run was created',
+                  })
+                  continue
+                }
+                if (
+                  definition.settings.gate !== 'review' &&
+                  (atRunLimit(workspace, (await knownRuns()).runs) ||
+                    liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns)
+                ) {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail: 'the run limit is reached; no run was created',
+                  })
+                  continue
+                }
+                try {
+                  const context = capture === undefined ? {} : { name: capture }
+                  const started = await startOrResumeReview({
+                    workspace,
+                    sessionId,
+                    auth: activeAuth,
+                    definition,
+                    step: definition.steps.find((step) => step.executor === 'review'),
+                    activationStep: definition.steps[0],
+                    context,
+                    explicit: false,
+                    requestedAt: eventRequestedAt,
+                    cancelled,
+                    runs: (await knownRuns()).runs,
+                    historyComplete: (await knownRuns()).complete,
+                    ...(reviewStartPending !== undefined &&
+                    definition.steps.some((step) => step.executor === 'review')
+                      ? { deferred: reviewStartPending }
+                      : {}),
+                    dedupeKey,
+                    create: async (selection, createCancelled) =>
+                      startRunForUnlocked(
+                        workspace,
+                        sessionId,
+                        activeAuth,
+                        definition,
+                        selection,
+                        dedupeKey,
+                        createCancelled ?? cancelled,
+                        await knownRuns(),
+                      ),
+                  })
+                  if (started.kind === 'started' || started.kind === 'live') {
+                    if (started.kind === 'started' && !started.resumed) startedThisEvent += 1
+                    if (!repeats && dedupeKey !== undefined) {
+                      sessionSeen.set(dedupeKey, journal.time())
+                    }
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-created',
+                      runId: started.run.id,
+                    })
+                  } else {
+                    if (started.kind === 'failed' && reserve && dedupeKey !== undefined) {
+                      sessionSeen.delete(dedupeKey)
+                    }
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      detail:
+                        started.kind === 'stopped'
+                          ? 'the turn was stopped'
+                          : started.kind === 'skipped'
+                            ? 'no eligible review unit for this change'
+                            : started.kind === 'overflow'
+                              ? 'the section is over the context limit; review its tasks individually'
+                              : started.reason,
+                    })
+                  }
+                } catch (error) {
+                  if (reserve && dedupeKey !== undefined) sessionSeen.delete(dedupeKey)
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail: boundedError(error),
+                  })
+                }
+              } finally {
+                if (reserve && dedupeKey !== undefined) inFlightTriggers.delete(dedupeKey)
+              }
+            }
+            await recordEngineEvaluation(
+              workspace,
+              sessionId,
+              turns.get(sessionId),
+              'tools/pre-execute',
+              exec.name,
+              `pre-execute ${exec.name}`,
+              triggerRows,
+            )
+            if (intakeDecision?.kind === 'deny') {
+              return { kind: 'deny', reason: intakeDecision.reason }
+            }
+            if (historyIncompleteReason !== undefined) {
+              return { kind: 'deny', reason: historyIncompleteReason }
+            }
+            if (concurrentIntakeReason !== undefined) {
+              return { kind: 'deny', reason: concurrentIntakeReason }
+            }
+            if (keyUnavailableReason !== undefined) {
+              return { kind: 'deny', reason: keyUnavailableReason }
+            }
+            if (capacityReason !== undefined) {
+              return { kind: 'deny', reason: capacityReason }
+            }
+          } finally {
+            if (sharedHold !== undefined) trace?.end(sharedHold)
+            await releaseAdmission()
+          }
         }
         let pendingManagedMerge: ManagedMergeDecision | undefined
         if (command !== undefined) {
@@ -13027,8 +13057,17 @@ export function apply(
                 reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
               }
             }
+            if (!statusRead) await recoverIfNeeded(workspace)
+            let archiveAuth = auth
+            if (archiveAuth === undefined) {
+              try {
+                archiveAuth = await ensureAuth()
+              } catch {
+                archiveAuth = undefined
+              }
+            }
             const decision = await decideArchiveAuthorization(workspace, archive.change, {
-              ...(auth === undefined ? {} : { auth }),
+              ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
               definitions,
             })
             if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
