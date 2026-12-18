@@ -1145,18 +1145,36 @@ export async function startDirectImplementation(input: DirectImplementationInput
   )
   const branchTip = existingBranch.stdout.trim()
   const expectedRevision = existingBranch.exitCode === 0 && COMMIT.test(branchTip) ? branchTip : sha
-  const switched =
-    existingBranch.exitCode === 0
-      ? await input.git.run('git', ['switch', branch], options)
-      : await input.git.run('git', ['switch', '-c', branch, sha], options)
-  if (switched.exitCode !== 0) {
+  let workspace: string
+  try {
+    workspace = await ensureImplementationWorktree({
+      root: input.root,
+      change: input.change,
+      git: input.git,
+      guard: async (action) => {
+        const refused = await checkoutRefusal({
+          root: input.root,
+          runId,
+          git: input.git,
+          job: PUBLICATION_JOB,
+          action,
+          ...(input.clock === undefined ? {} : { clock: input.clock }),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        if (refused !== undefined) fail(refused)
+      },
+      ...(expectedRevision === sha ? { branchBase: sha } : {}),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+  } catch (error) {
     return {
       ok: false,
-      reason: `the direct implementation branch ${branch} could not be prepared: ${firstLine(switched.stderr)}`,
+      reason: error instanceof Error ? error.message : String(error),
     }
   }
   const afterSwitch = await checkoutRefusal({
     root: input.root,
+    checkout: workspace,
     runId,
     git: input.git,
     job: PUBLICATION_JOB,
@@ -1167,7 +1185,7 @@ export async function startDirectImplementation(input: DirectImplementationInput
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (afterSwitch !== undefined) return { ok: false, reason: afterSwitch }
-  const changeDirectory = join(input.root, 'openspec', 'changes', input.change)
+  const changeDirectory = join(workspace, 'openspec', 'changes', input.change)
   await mkdir(changeDirectory, { recursive: true })
   const metadataFile = join(changeDirectory, '.openspec.yaml')
   const metadataExists = await access(metadataFile).then(
@@ -1322,7 +1340,14 @@ export async function resolveChangeWorkspace(input: {
     )
   }
   const match = matches[0]
-  if (match !== undefined) return match.path
+  if (match !== undefined) {
+    if (samePath(match.path, input.root)) {
+      fail(
+        `the shared automation checkout is not a dedicated implementation worktree for ${branch}`,
+      )
+    }
+    return match.path
+  }
   fail(
     `no dedicated implementation worktree for ${branch} was found; dispatch the change to create it or repair the git worktree mapping`,
   )
@@ -1333,6 +1358,8 @@ async function ensureImplementationWorktree(input: {
   readonly change: string
   readonly git: CommandRunner
   readonly guard: (action: string) => Promise<void>
+  /** The base commit when the dedicated branch does not exist yet. */
+  readonly branchBase?: string
   readonly signal?: AbortSignal
 }): Promise<string> {
   const signal = input.signal === undefined ? {} : { signal: input.signal }
@@ -1353,8 +1380,18 @@ async function ensureImplementationWorktree(input: {
     )
   }
   const existing = matches[0]
-  if (existing !== undefined) return existing.path
+  if (existing !== undefined) {
+    if (samePath(existing.path, input.root)) {
+      fail(
+        `the shared automation checkout is not a dedicated implementation worktree for ${branch}`,
+      )
+    }
+    return existing.path
+  }
   const path = implementationWorktreePath(input.root, input.change)
+  if (samePath(path, input.root)) {
+    fail(`the implementation worktree path must be separate from the automation checkout`)
+  }
   const pathExists = await access(path).then(
     () => true,
     () => false,
@@ -1364,11 +1401,24 @@ async function ensureImplementationWorktree(input: {
       `the implementation worktree path ${path} exists without branch ${branch}; local work is preserved and the dispatch stops`,
     )
   }
+  const existingBranch = await input.git
+    .run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
+      cwd: input.root,
+      ...signal,
+    })
+    .catch(() => undefined)
+  const hasBranch = existingBranch !== undefined && existingBranch.exitCode === 0
   await input.guard('implementation worktree creation')
-  const added = await input.git.run('git', ['worktree', 'add', path, branch], {
-    cwd: input.root,
-    ...signal,
-  })
+  const added =
+    !hasBranch && input.branchBase !== undefined
+      ? await input.git.run('git', ['worktree', 'add', '-b', branch, path, input.branchBase], {
+          cwd: input.root,
+          ...signal,
+        })
+      : await input.git.run('git', ['worktree', 'add', path, branch], {
+          cwd: input.root,
+          ...signal,
+        })
   if (added.exitCode !== 0) {
     fail(`the implementation worktree could not be created: ${firstLine(added.stderr)}`)
   }
@@ -1758,12 +1808,16 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
   })
   if (isDirect) preparedRevision = baseRevision
   if (isDirect) {
+    const workspaceOptions = {
+      cwd: workspace,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }
     const authorizedIssues = Array.isArray(directData?.['issues'])
       ? directData['issues'].filter(
           (value): value is number => typeof value === 'number' && Number.isSafeInteger(value),
         )
       : []
-    const head = await input.git.run('git', ['rev-parse', 'HEAD'], options)
+    const head = await input.git.run('git', ['rev-parse', 'HEAD'], workspaceOptions)
     if (head.exitCode !== 0 || head.stdout.trim() !== baseRevision) {
       fail(
         `the direct implementation checkout is not at the prepared branch commit ${baseRevision}; commit the plan on ${branch} before dispatch`,
@@ -1772,7 +1826,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     const dirty = await input.git.run(
       'git',
       ['status', '--porcelain', '--', `openspec/changes/${input.change}`],
-      options,
+      workspaceOptions,
     )
     if (dirty.exitCode !== 0 || dirty.stdout.trim() !== '') {
       fail(
@@ -1790,7 +1844,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         '--',
         `openspec/changes/${input.change}`,
       ],
-      options,
+      workspaceOptions,
     )
     if (listed.exitCode !== 0) {
       fail(`the direct plan of "${input.change}" could not be listed at ${baseRevision}`)
@@ -1799,7 +1853,11 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     const files = new Map<string, string>()
     for (const path of listed.stdout.split('\0').filter((entry) => entry !== '')) {
       if (!path.startsWith(prefix)) continue
-      const shown = await input.git.run('git', ['show', `${baseRevision}:${path}`], options)
+      const shown = await input.git.run(
+        'git',
+        ['show', `${baseRevision}:${path}`],
+        workspaceOptions,
+      )
       if (shown.exitCode !== 0) {
         fail(`the direct plan file ${path} could not be read at ${baseRevision}`)
       }
@@ -1826,7 +1884,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
         'the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
       )
     }
-    const summaries = await input.reviews.summaries(input.root, [input.change])
+    const summaries = await input.reviews.summaries(workspace, [input.change])
     const summary = summaries[input.change]
     const spec = isRecord(summary) ? summary.spec : undefined
     if (!isRecord(spec) || spec.current !== true || spec.verdict !== 'PASS') {
@@ -1840,7 +1898,11 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       )
     }
     const validation = commandInvocation('openspec', ['validate', input.change, '--strict'])
-    const validated = await input.openspec.run(validation.command, validation.args, options)
+    const validated = await input.openspec.run(
+      validation.command,
+      validation.args,
+      workspaceOptions,
+    )
     if (validated.exitCode !== 0) {
       fail(
         `openspec validate ${input.change} --strict failed on the direct plan: ${firstLine(validated.stdout || validated.stderr)}`,
@@ -3863,7 +3925,7 @@ async function requireLock(input: ArchiveIo, checkout?: string): Promise<void> {
 }
 
 /** The preparation record that ties an H2 commit to this pull request's H1. */
-interface ArchivePreparation {
+export interface ArchivePreparation {
   readonly change: string
   readonly pullRequest: number
   readonly h1: string
@@ -3874,6 +3936,14 @@ interface ArchivePreparation {
 
 function archivePreparationFile(root: string, pullRequest: number): string {
   return join(stateDirectory(root), 'archives', `${String(pullRequest)}.json`)
+}
+
+/** The saved archive preparation binding for one pull request, when readable. */
+export async function readArchivePreparation(
+  root: string,
+  pullRequest: number,
+): Promise<ArchivePreparation | undefined> {
+  return await readStateJson<ArchivePreparation>(archivePreparationFile(root, pullRequest))
 }
 
 /** Recursively list files relative to one directory. */
@@ -4053,6 +4123,82 @@ function specSynchronizationMatches(
   // generated by OpenSpec, while every requirement must still match the delta.
   if (base === undefined) return true
   return specOutsideRequirements(base) === specOutsideRequirements(actual)
+}
+
+/** The added and removed lines of one spec diff, without hunk positions or context. */
+async function specDiffLines(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly from: string
+  readonly to: string
+  readonly path: string
+  readonly cached?: boolean
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const args =
+    input.cached === true
+      ? ['diff', '--cached', '--no-color', '--unified=0', '--', input.path]
+      : ['diff', input.from, input.to, '--no-color', '--unified=0', '--', input.path]
+  const result = await input.git.run('git', args, {
+    cwd: input.workspace,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (result.exitCode !== 0) return undefined
+  return result.stdout
+    .split(/\r?\n/u)
+    .filter(
+      (line) =>
+        (line.startsWith('+') && !line.startsWith('+++')) ||
+        (line.startsWith('-') && !line.startsWith('---')),
+    )
+    .join('\n')
+}
+
+/**
+ * Whether the parent-to-restored spec diff is exactly the reverse of the
+ * archive's H1 -> H2 transition. Independent edits inside the same requirement
+ * stay outside both diffs and are preserved.
+ */
+async function reverseSpecTransitionMatches(input: {
+  readonly git: CommandRunner
+  readonly workspace: string
+  readonly h1: string
+  readonly h2: string
+  readonly path: string
+  readonly parent: string
+  readonly restored: string
+  readonly cached?: boolean
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  const expected = await specDiffLines({
+    git: input.git,
+    workspace: input.workspace,
+    from: input.h2,
+    to: input.h1,
+    path: input.path,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (expected === undefined) return false
+  const actual =
+    input.cached === true
+      ? await specDiffLines({
+          git: input.git,
+          workspace: input.workspace,
+          from: input.parent,
+          to: input.restored,
+          path: input.path,
+          cached: true,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      : await specDiffLines({
+          git: input.git,
+          workspace: input.workspace,
+          from: input.parent,
+          to: input.restored,
+          path: input.path,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+  return actual !== undefined && actual === expected
 }
 
 interface ArchiveDelta {
@@ -4576,18 +4722,17 @@ async function verifyRestorationCommit(input: {
       }
       continue
     }
-    const parent = await gitFileAt({
+    const reversed = await reverseSpecTransitionMatches({
       git: input.git,
       workspace: input.workspace,
-      revision: `${input.head}^`,
+      h1: input.h1,
+      h2: input.h2,
       path: specPath,
+      parent: `${input.head}^`,
+      restored: input.head,
       ...signal,
     })
-    if (
-      current === undefined ||
-      parent === undefined ||
-      !specSynchronizationMatches(current, entry.delta, parent)
-    ) {
+    if (current === undefined || !reversed) {
       return {
         ok: false,
         reason: `the restored main spec ${specPath} at ${input.head} does not reverse only the verified archive synchronization; the archive record is preserved`,
@@ -5253,9 +5398,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
   if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
     return { ok: false, reason: `the checkout is not on ${branch}; archive nothing` }
   }
-  const preparation = await readStateJson<ArchivePreparation>(
-    archivePreparationFile(input.root, input.pullRequest),
-  )
+  const preparation = await readArchivePreparation(input.root, input.pullRequest)
   if (
     preparation === undefined ||
     preparation.change !== input.change ||
@@ -5771,14 +5914,6 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
     { cwd: workspace },
   )
   if (moved.exitCode !== 0) return { ok: false, reason: firstLine(moved.stderr) }
-  const specsBeforeRestore = new Map<string, string | undefined>()
-  for (const entry of deltas) {
-    const specPath = `openspec/specs/${entry.capability}/spec.md`
-    specsBeforeRestore.set(
-      specPath,
-      await readFile(join(workspace, specPath), 'utf8').catch(() => undefined),
-    )
-  }
   if (diff.stdout.trim() !== '') {
     const patch = join(
       input.root,
@@ -5822,7 +5957,6 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       ...signal,
     })
     const currentSpec = await readFile(join(workspace, specPath), 'utf8').catch(() => undefined)
-    const beforeSpec = specsBeforeRestore.get(specPath)
     if (base === undefined) {
       if (currentSpec !== undefined) {
         return {
@@ -5832,11 +5966,18 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       }
       continue
     }
-    if (
-      currentSpec === undefined ||
-      beforeSpec === undefined ||
-      !specSynchronizationMatches(currentSpec, entry.delta, beforeSpec)
-    ) {
+    const reversed = await reverseSpecTransitionMatches({
+      git: input.git,
+      workspace,
+      h1: archive.h1,
+      h2: archive.h2,
+      path: specPath,
+      parent: baseHead,
+      restored: 'index',
+      cached: true,
+      ...signal,
+    })
+    if (currentSpec === undefined || !reversed) {
       return {
         ok: false,
         reason: `the restored main spec ${specPath} does not reverse only the verified archive synchronization; the archive record is preserved`,

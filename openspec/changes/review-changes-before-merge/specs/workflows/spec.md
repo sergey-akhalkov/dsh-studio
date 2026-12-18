@@ -473,7 +473,7 @@ The engine SHALL authorize an agent or automated change merge immediately before
 
 ### Requirement: Backlog implementation merge policy
 
-Backlog automation SHALL use the same integration readiness, conflict obligations, and final merge authorization as agent-managed implementation changes. It MUST preserve the owner's distinct implementation and archive-head approvals, receipt checks, green checks, and ordinary push policy. A clean base update alone MUST NOT request another integration round.
+Backlog automation SHALL use the same integration readiness, conflict obligations, and final merge authorization as agent-managed implementation changes. It MUST preserve the owner's standing H1 approval across the verified archive-only successor without requesting a separate archive-head approval, together with receipt checks, green checks, and the ordinary push policy. A clean base update alone MUST NOT request another integration round.
 
 #### Scenario: Approved implementation becomes ready
 
@@ -502,7 +502,7 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 
 #### Scenario: Final merge checks the current pair
 
-- **WHEN** H2 or its recorded successor has the owner's approval and green checks
+- **WHEN** the verified archive-only successor H2 stands under the owner's H1 approval and its green checks
 - **THEN** the monitor obtains merge authorization for the live implementation and base heads immediately before issuing the merge
 - **AND** a denial or unavailable authorization service prevents the merge
 
@@ -510,3 +510,49 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 
 - **WHEN** the monitor processes a proposal pull request without an implementation
 - **THEN** its existing proposal approval, whole-spec evidence, receipt, and green-check requirements remain in effect without an implementation integration review
+
+#### Scenario: Distinct archive heads are verified
+
+- **WHEN** the archive record has identical H1 and H2, or an unverified legacy record has no confirmed original H1 approval
+- **THEN** the archive merge is refused without calling `gh pr merge`
+- **AND** a distinct verified H2 merges under the standing H1 approval without requesting a second owner approval
+
+#### Scenario: Direct apply uses a dedicated worktree
+
+- **WHEN** a direct `openspec-apply` plan is prepared and a second change is later selected after a review-time lock release
+- **THEN** the plan lives in its dedicated implementation worktree, the shared root is never accepted as that worktree, and selection of the second change leaves the first worktree intact
+
+#### Scenario: Missing worktree isolates one change
+
+- **WHEN** one open implementation pull request belongs to a foreign account or its owned change has no dedicated worktree
+- **THEN** the foreign PR is ignored before workspace resolution, the owned missing-worktree change returns a refusal decision, and the remaining pull requests still produce decisions
+
+#### Scenario: Archive commit outlives the active directory
+
+- **WHEN** the active change directory has already moved during `openspec archive` and a saved preparation binding matches the request
+- **THEN** `commit-archive` completes using the saved H1, receipt, owner, and archive-transition checks without requiring active-change integration readiness
+
+#### Scenario: Archived head change restores the active change
+
+- **WHEN** a clean base update or local implementation commit moves an archived head
+- **THEN** `branchHead` is not recorded, the revision is never classified as a clean successor, and the next decision restores the active change
+
+#### Scenario: Conflict precedes checks and remarks
+
+- **WHEN** an implementation head conflicts with its base while its presentation is stale, checks are empty, or an owner remark is outstanding
+- **THEN** the monitor handles the conflict before waiting for checks or updating for the remark, preserves the remark, and escalates at most once
+
+#### Scenario: Completed local resolution schedules publication
+
+- **WHEN** the recorded conflict obligation has a confirmed completed local resolution that is not published yet
+- **THEN** the scheduler returns `update`, the ordinary push publishes it without force, and a fresh integration review is still required
+
+#### Scenario: Restoration preserves an independent sibling scenario
+
+- **WHEN** the archived change modified one scenario of a requirement while the base independently edited another scenario in that same requirement
+- **THEN** restoration reverses only the exact H1–H2 spec transition, preserves the independent scenario edit before commit and on resume, and records the restored head
+
+#### Scenario: Proposal update stays independent of the merge gate
+
+- **WHEN** a proposal pull request conflicts with its base and the implementation merge gate service is unavailable
+- **THEN** the monitor updates the proposal through its ordinary base merge without requiring the implementation merge gate service

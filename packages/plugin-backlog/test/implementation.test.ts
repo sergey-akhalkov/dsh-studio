@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -98,6 +98,10 @@ async function tempRoot(): Promise<string> {
 
 function ok(stdout = ''): CommandResult {
   return { exitCode: 0, stdout, stderr: '' }
+}
+
+function changeWorkspacePath(root: string, change = 'auth'): string {
+  return join(dirname(root), `${basename(root)}-change-${change}`)
 }
 
 function failed(stderr = 'stub failure'): CommandResult {
@@ -899,6 +903,7 @@ describe('eligible-change selection', () => {
 
   it('direct entry reads the complete issue discussion and prepares the dated plan branch and metadata', async () => {
     const root = await tempRoot()
+    const workspace = join(dirname(root), `${basename(root)}-change-direct-plan`)
     await acquireRunLock(root, 'run-1')
     await bindCheckout(root)
     await writeIdentity(root, {
@@ -975,18 +980,29 @@ describe('eligible-change selection', () => {
       'second page exploration report',
     ])
     expect(
-      gitCalls.some((args) => args[0] === 'switch' && args.includes('automation/impl/direct-plan')),
+      gitCalls.some(
+        (args) =>
+          args[0] === 'worktree' &&
+          args.includes('automation/impl/direct-plan') &&
+          args.includes(workspace),
+      ),
     ).toBe(true)
+    expect(gitCalls.some((args) => args[0] === 'switch')).toBe(false)
     expect(
-      await readFile(join(root, 'openspec', 'changes', 'direct-plan', '.openspec.yaml'), 'utf8'),
+      await readFile(
+        join(workspace, 'openspec', 'changes', 'direct-plan', '.openspec.yaml'),
+        'utf8',
+      ),
     ).toBe('schema: spec-driven\ncreated: 2026-12-12\n')
     expect(
-      await readFile(join(root, 'openspec', 'changes', 'direct-plan', 'proposal.md'), 'utf8'),
+      await readFile(join(workspace, 'openspec', 'changes', 'direct-plan', 'proposal.md'), 'utf8'),
     ).toContain('Fixes #7')
+    await expect(access(join(root, 'openspec', 'changes', 'direct-plan'))).rejects.toThrow()
   })
 
   it('direct entry recovers existing work without overwriting the plan, metadata, or fabricating earlier stages', async () => {
     const root = await tempRoot()
+    const workspace = join(dirname(root), `${basename(root)}-change-existing-direct`)
     await acquireRunLock(root, 'run-1')
     await bindCheckout(root)
     await writeIdentity(root, {
@@ -994,7 +1010,7 @@ describe('eligible-change selection', () => {
       ownerLogin: 'owner',
       monitorLogin: 'dsh-agent[bot]',
     })
-    const changeDirectory = join(root, 'openspec', 'changes', 'existing-direct')
+    const changeDirectory = join(workspace, 'openspec', 'changes', 'existing-direct')
     await mkdir(changeDirectory, { recursive: true })
     await writeFile(join(changeDirectory, 'proposal.md'), '# Existing plan\nFixes #7\n', 'utf8')
     await writeFile(
@@ -1014,6 +1030,11 @@ describe('eligible-change selection', () => {
       if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
       if (args[0] === 'ls-tree') return ok('')
       if (args[0] === 'switch') return ok()
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return ok(
+          `worktree ${root}\nbranch refs/heads/main\n\nworktree ${workspace}\nbranch refs/heads/automation/impl/existing-direct\n\n`,
+        )
+      }
       return ok()
     })
     const gh = new Stub((command, args) => {
@@ -1049,7 +1070,7 @@ describe('eligible-change selection', () => {
     })
     expect(result).toMatchObject({ ok: true, branch: 'automation/impl/existing-direct' })
     const switches = gitCalls.filter((args) => args[0] === 'switch')
-    expect(switches).toEqual([['switch', 'automation/impl/existing-direct']])
+    expect(switches).toEqual([])
     expect(await readFile(join(changeDirectory, 'proposal.md'), 'utf8')).toBe(
       '# Existing plan\nFixes #7\n',
     )
@@ -1060,6 +1081,162 @@ describe('eligible-change selection', () => {
     expect((journal?.entries ?? []).map((entry) => `${entry.kind}:${entry.phase}`)).toEqual([
       'reservation:confirmed',
     ])
+  })
+
+  it('prepares direct plans in dedicated worktrees across a lock release and unbroken root selection', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await bindCheckout(root)
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const calls: string[][] = []
+    const worktrees = new Map<string, string>([[root, 'main']])
+    const branches = new Map<string, string>()
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        calls.push([...args])
+        if (command === 'openspec') return ok()
+        if (command !== 'git') return ok('[]')
+        const cwd = options?.cwd ?? root
+        const branch = worktrees.get(cwd) ?? 'main'
+        if (args[0] === 'fetch') return ok()
+        if (args[0] === 'remote' && args[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return ok(
+            [...worktrees.entries()]
+              .map(([path, name]) =>
+                name === 'HEAD'
+                  ? `worktree ${path}\ndetached\n\n`
+                  : `worktree ${path}\nbranch refs/heads/${name}\n\n`,
+              )
+              .join(''),
+          )
+        }
+        if (args[0] === 'worktree' && args[1] === 'add') {
+          if (args[2] === '-b') {
+            const name = args[3] ?? ''
+            const path = args[4] ?? ''
+            worktrees.set(path, name)
+            branches.set(name, args[5] ?? SHA)
+            return ok()
+          }
+          const path = args[2] ?? ''
+          const name = args[3] ?? ''
+          worktrees.set(path, name)
+          return ok()
+        }
+        if (args[0] === 'rev-parse') {
+          if (args[1] === '--verify') {
+            const ref = (args[args.length - 1] ?? '').replace(/^refs\/heads\//u, '')
+            return branches.has(ref) ? ok(`${branches.get(ref) ?? SHA}\n`) : failed()
+          }
+          if (args[1] === '--abbrev-ref') return ok(`${branch}\n`)
+          if (args[1] === 'HEAD') {
+            return ok(`${branch === 'HEAD' ? SHA : (branches.get(branch) ?? SHA)}\n`)
+          }
+          if (args[1] === 'origin/main') return ok(`${SHA}\n`)
+          return ok(`${SHA}\n`)
+        }
+        if (args[0] === 'switch') {
+          if (args.includes('--detach')) worktrees.set(cwd, 'HEAD')
+          return ok()
+        }
+        if (args[0] === 'ls-tree' || args[0] === 'status') return ok('')
+        if (args[0] === 'merge-base') return ok()
+        return ok()
+      },
+    }
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return ok('[]')
+      if (args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'api') {
+        if (args.join(' ').includes('/timeline')) {
+          const issue = /issues\/(\d+)\/timeline/u.exec(args.join(' '))?.[1] ?? '7'
+          return ok(
+            JSON.stringify([
+              [
+                {
+                  id: 500 + Number(issue),
+                  event: 'labeled',
+                  label: { name: 'openspec-apply' },
+                  actor: { login: 'owner' },
+                  created_at: '2026-12-12T00:00:00Z',
+                },
+              ],
+            ]),
+          )
+        }
+        if (args.join(' ').includes('/comments')) return ok(JSON.stringify([[]]))
+        return ok('[]')
+      }
+      return ok('[]')
+    })
+    const first = await startDirectImplementation({
+      root,
+      config: configAt(root),
+      git: runner,
+      gh,
+      token: 'token',
+      runId: 'run-1',
+      change: 'first',
+      issues: [7],
+      now: () => NOW,
+      clock: CLOCK,
+    })
+    expect(first).toMatchObject({ ok: true, branch: 'automation/impl/first' })
+    const firstWorkspace = changeWorkspacePath(root, 'first')
+    expect(worktrees.get(root)).toBe('main')
+    expect(worktrees.get(firstWorkspace)).toBe('automation/impl/first')
+    expect(
+      await readFile(join(firstWorkspace, 'openspec', 'changes', 'first', 'proposal.md'), 'utf8'),
+    ).toContain('Fixes #7')
+    const lock = await readCheckoutLock(root)
+    await releaseCheckoutLock(root, 'run-1', 'implementation', lock?.attempt ?? '')
+    await acquireRunLock(root, 'run-1')
+    const selection = await selectEligibleChanges({
+      root,
+      config: configAt(root),
+      git: runner,
+      gh,
+      openspec: runner,
+      token: 'token',
+      receipts: receiptApi(),
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(selection.candidates).toEqual([])
+    expect(worktrees.get(root)).toBe('HEAD')
+    const second = await startDirectImplementation({
+      root,
+      config: configAt(root),
+      git: runner,
+      gh,
+      token: 'token',
+      runId: 'run-1',
+      change: 'second',
+      issues: [8],
+      now: () => NOW,
+      clock: CLOCK,
+    })
+    expect(second).toMatchObject({ ok: true, branch: 'automation/impl/second' })
+    const secondWorkspace = changeWorkspacePath(root, 'second')
+    expect(worktrees.get(secondWorkspace)).toBe('automation/impl/second')
+    expect(
+      await readFile(join(secondWorkspace, 'openspec', 'changes', 'second', 'proposal.md'), 'utf8'),
+    ).toContain('Fixes #8')
+    expect(
+      await readFile(join(firstWorkspace, 'openspec', 'changes', 'first', 'proposal.md'), 'utf8'),
+    ).toContain('Fixes #7')
+    await expect(access(join(root, 'openspec', 'changes', 'first'))).rejects.toThrow()
+    expect(
+      calls.filter((args) => args[0] === 'switch').every((args) => args.includes('--detach')),
+    ).toBe(true)
   })
 })
 
@@ -1787,6 +1964,17 @@ async function dispatchedWorkspace(tasks: string): Promise<string> {
     clock: CLOCK,
   })
   await seedAssignmentRuns(root)
+  const workspace = changeWorkspacePath(root)
+  await mkdir(workspace, { recursive: true })
+  await cp(
+    join(root, 'openspec', 'changes', 'auth'),
+    join(workspace, 'openspec', 'changes', 'auth'),
+    {
+      recursive: true,
+      force: true,
+    },
+  )
+  await cp(join(root, 'package.json'), join(workspace, 'package.json'), { force: true })
   await writeIdentity(root, {
     appLogin: 'dsh-agent[bot]',
     ownerLogin: 'owner',
@@ -1799,6 +1987,11 @@ async function dispatchedWorkspace(tasks: string): Promise<string> {
 async function implementationWorkspace(): Promise<string> {
   const root = await dispatchedWorkspace('- [ ] 1.1 Task\n')
   await writeFile(join(root, 'openspec', 'changes', 'auth', 'tasks.md'), '- [x] 1.1 Task\n', 'utf8')
+  await writeFile(
+    join(changeWorkspacePath(root), 'openspec', 'changes', 'auth', 'tasks.md'),
+    '- [x] 1.1 Task\n',
+    'utf8',
+  )
   return root
 }
 
@@ -1807,7 +2000,9 @@ function pullRequestStub(
 ): Stub {
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-      return ok(`worktree ${latestTempRoot}\nbranch refs/heads/automation/impl/auth\n\n`)
+      return ok(
+        `worktree ${changeWorkspacePath(latestTempRoot)}\nbranch refs/heads/automation/impl/auth\n\n`,
+      )
     }
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
       return ok('automation/impl/auth\n')
@@ -1924,7 +2119,7 @@ describe('implementation pull request', () => {
 
   it('publishes one pull request for grouped issues with exact Refs and the change-applying label', async () => {
     const root = await implementationWorkspace()
-    const changeDirectory = join(root, 'openspec', 'changes', 'auth')
+    const changeDirectory = join(changeWorkspacePath(root), 'openspec', 'changes', 'auth')
     await writeFile(join(changeDirectory, 'proposal.md'), 'Fixes #7\nFixes #8\n', 'utf8')
     const gh = pullRequestStub({ body: 'Refs #7\nRefs #8' })
     const opened = await openImplementationPullRequest({
@@ -2020,7 +2215,7 @@ describe('implementation pull request', () => {
     const root = await implementationWorkspace()
     const passing = taskReviewApi({ checked: 1, passed: 1, missing: [] })
     await writeFile(
-      join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
+      join(changeWorkspacePath(root), 'openspec', 'changes', 'auth', 'tasks.md'),
       '- [ ] 1.1 Task\n',
       'utf8',
     )
@@ -2042,9 +2237,10 @@ describe('implementation pull request', () => {
     ).rejects.toThrow('unchecked tasks')
 
     const archived = await implementationWorkspace()
-    await mkdir(join(archived, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
-      recursive: true,
-    })
+    await mkdir(
+      join(changeWorkspacePath(archived), 'openspec', 'changes', 'archive', '2026-01-01-auth'),
+      { recursive: true },
+    )
     const archivedStub = pullRequestStub()
     await expect(
       openImplementationPullRequest({
@@ -2084,7 +2280,11 @@ describe('implementation pull request', () => {
     }
 
     const versioned = await implementationWorkspace()
-    await writeFile(join(versioned, 'package.json'), '{"version":"6.2.0"}\n', 'utf8')
+    await writeFile(
+      join(changeWorkspacePath(versioned), 'package.json'),
+      '{"version":"6.2.0"}\n',
+      'utf8',
+    )
     const versionStub = pullRequestStub()
     await expect(
       openImplementationPullRequest({
@@ -2224,7 +2424,7 @@ describe('implementation pull request', () => {
     // 1.2 was dispatched; the reviewed set no longer contains it.
     const root = await dispatchedWorkspace('- [ ] 1.1 One\n- [ ] 1.2 Two\n')
     await writeFile(
-      join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
+      join(changeWorkspacePath(root), 'openspec', 'changes', 'auth', 'tasks.md'),
       '- [x] 1.1 One\n',
       'utf8',
     )
@@ -2331,9 +2531,11 @@ describe('archive path', () => {
       readonly onApply?: () => void
       readonly onCommit?: () => void
       readonly liveOverride?: () => Record<string, unknown>
+      readonly diff?: (args: readonly string[]) => CommandResult | undefined
     } = {},
   ): Promise<{
     root: string
+    workspace: string
     git: Stub
     gh: Stub
     receipts: AutomationReceiptApi
@@ -2347,6 +2549,7 @@ describe('archive path', () => {
     }
   }> {
     const root = await tempRoot()
+    const workspace = changeWorkspacePath(root)
     const changeFiles = options.changeFiles ?? { 'proposal.md': 'Fixes #7\n' }
     const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
     await acquireRunLock(root, 'run-1')
@@ -2380,7 +2583,7 @@ describe('archive path', () => {
     let pushAttempts = 0
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(`worktree ${workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -2451,6 +2654,8 @@ describe('archive path', () => {
         return ok()
       }
       if (command === 'git' && args[0] === 'diff') {
+        const custom = options.diff?.(args)
+        if (custom !== undefined) return custom
         if (args.includes('--name-status')) {
           const entries = Object.keys(changeFiles).map(
             (relative) => `R100\topenspec/changes/auth/${relative}\t${archiveBase}/${relative}`,
@@ -2522,8 +2727,8 @@ describe('archive path', () => {
         return ok(`${state.remoteHead}\trefs/heads/automation/impl/auth\n`)
       }
       if (command === 'git' && args[0] === 'mv') {
-        const from = join(root, args[1] ?? '')
-        const to = join(root, args[2] ?? '')
+        const from = join(workspace, args[1] ?? '')
+        const to = join(workspace, args[2] ?? '')
         mkdirSync(dirname(to), { recursive: true })
         renameSync(from, to)
         return ok()
@@ -2556,11 +2761,11 @@ describe('archive path', () => {
       return ok()
     })
     state.phase = 'prepare'
-    return { root, git, gh, receipts: receiptApi(), state }
+    return { root, workspace, git, gh, receipts: receiptApi(), state }
   }
 
   it('keeps the archive commit as one push under the standing H1 approval', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     const prepared = await prepareArchive({
       root,
       change: 'auth',
@@ -2579,11 +2784,11 @@ describe('archive path', () => {
       command: 'openspec archive auth --yes',
     })
     // The archive command moved the change and synced the specs.
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2621,7 +2826,7 @@ describe('archive path', () => {
   })
 
   it('refuses the archive commit without a confirmed H1 review', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     expect(
       await prepareArchive({
         root,
@@ -2637,11 +2842,11 @@ describe('archive path', () => {
       }),
     ).toMatchObject({ ok: true, h1: H1 })
     await rm(join(root, '.dsh', 'backlog', 'approvals'), { recursive: true, force: true })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2666,7 +2871,7 @@ describe('archive path', () => {
   })
 
   it('refuses the archive when the GitHub head already moved past the approved H1', async () => {
-    const { root, git, gh, receipts } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts } = await archivedWorkspace()
     const moved = new Stub((command, args) =>
       command === 'gh' && args[0] === 'pr' && args[1] === 'view'
         ? ok(
@@ -2708,11 +2913,11 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true, h1: H1 })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2809,7 +3014,7 @@ describe('archive path', () => {
   })
 
   it('refuses both archive stages through the public tool after the H1 review is dismissed', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     const approved = state.reviews
     state.reviews = [
       {
@@ -2849,11 +3054,11 @@ describe('archive path', () => {
         submittedAt: '2026-01-01T01:00:00.000Z',
       },
     ]
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2869,7 +3074,9 @@ describe('archive path', () => {
   })
 
   it('refuses to push the archive commit when the H1 review is dismissed during local commit creation', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({ revokeOnCommit: true })
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
+      revokeOnCommit: true,
+    })
     const prepared = await prepareArchive({
       root,
       change: 'auth',
@@ -2883,11 +3090,11 @@ describe('archive path', () => {
       clock: CLOCK,
     })
     expect(prepared).toMatchObject({ ok: true, h1: H1 })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2912,15 +3119,15 @@ describe('archive path', () => {
   })
 
   it('restores the change on a late remark and records the new head', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     state.phase = 'unarchive'
     const monitor = await readMonitorRecord(root, 5)
     expect(monitor).toBeUndefined()
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -2968,7 +3175,7 @@ describe('archive path', () => {
   })
 
   it('publishes H2 only through a confirmed preparation and a current integration PASS', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     let integration = false
     let checks = 0
     const reviews: ReviewStatusApi = {
@@ -2981,11 +3188,11 @@ describe('archive path', () => {
     const tool = implementationTool(root, { git, gh, openspec: git }, reviews, receipts)
     // The standard shell command already moved the change; a direct commit must
     // still refuse because no archive-preparation confirmed this PR and H1.
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3037,7 +3244,7 @@ describe('archive path', () => {
   })
 
   it('refuses both archive stages when the review service is unavailable', async () => {
-    const { root, git, gh, receipts } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts } = await archivedWorkspace()
     const tool = buildImplementationTool({
       resolveRoot: () => root,
       gh,
@@ -3057,11 +3264,11 @@ describe('archive path', () => {
     ).rejects.toThrow('review status service is unavailable')
     // The standard archive command already moved the change; the commit stage
     // still publishes nothing without the integration check.
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3094,12 +3301,12 @@ describe('archive path', () => {
   })
 
   it('never restores another pull request archive record', async () => {
-    const { root, gh, receipts } = await archivedWorkspace()
+    const { root, workspace, gh, receipts } = await archivedWorkspace()
     const { writeMonitorRecord } = await import('../src/host/state.ts')
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-02-beta'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-02-beta'), {
       recursive: true,
     })
     const record = (change: string, pullRequest: number) => ({
@@ -3113,7 +3320,9 @@ describe('archive path', () => {
     await writeMonitorRecord(root, 6, { archive: record('beta', 6) })
     const beta = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/beta\n\n`)
+        return ok(
+          `worktree ${changeWorkspacePath(root, 'beta')}\nbranch refs/heads/automation/impl/beta\n\n`,
+        )
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/beta\n')
@@ -3267,18 +3476,18 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true })
-    await mkdir(join(first.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(first.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(first.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(first.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
     let committed = false
     const extraEdit = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${first.root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(`worktree ${first.workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -3332,18 +3541,18 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true })
-    await mkdir(join(second.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(second.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(second.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(second.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
     let secondCommitted = false
     const twoParents = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${second.root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(`worktree ${second.workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -3412,7 +3621,7 @@ describe('archive path', () => {
     const changeFiles = { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta }
     const archiveBase = 'openspec/changes/archive/2026-01-01-auth'
     const scenario = async (after: string) => {
-      const { root, git, gh, receipts, state } = await archivedWorkspace({
+      const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
         changeFiles,
         mainSpecBefore: before,
         mainSpecAfter: after,
@@ -3431,11 +3640,15 @@ describe('archive path', () => {
         EXEC,
       )
       expect(prepared).toMatchObject({ ok: true })
-      await mkdir(join(root, archiveBase, 'specs', 'core'), { recursive: true })
-      await writeFile(join(root, archiveBase, 'proposal.md'), changeFiles['proposal.md'], 'utf8')
-      await writeFile(join(root, archiveBase, 'specs', 'core', 'spec.md'), delta, 'utf8')
-      await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
-      await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), after, 'utf8')
+      await mkdir(join(workspace, archiveBase, 'specs', 'core'), { recursive: true })
+      await writeFile(
+        join(workspace, archiveBase, 'proposal.md'),
+        changeFiles['proposal.md'],
+        'utf8',
+      )
+      await writeFile(join(workspace, archiveBase, 'specs', 'core', 'spec.md'), delta, 'utf8')
+      await mkdir(join(workspace, 'openspec', 'specs', 'core'), { recursive: true })
+      await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), after, 'utf8')
       state.phase = 'commit'
       const result = (await tool.execute(
         { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
@@ -3454,7 +3667,7 @@ describe('archive path', () => {
 
   it('refuses to publish the archive after the base branch changes from main to develop', async () => {
     let baseRefName = 'main'
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       liveOverride: () => ({ baseRefName }),
     })
     const input = {
@@ -3470,11 +3683,11 @@ describe('archive path', () => {
       clock: CLOCK,
     }
     expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3490,7 +3703,7 @@ describe('archive path', () => {
 
   it('refuses the archive push when a substantive APPROVED review arrives after the local archive commit', async () => {
     let pushReview: (() => void) | undefined
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       onCommit: () => pushReview?.(),
     })
     const input = {
@@ -3506,11 +3719,11 @@ describe('archive path', () => {
       clock: CLOCK,
     }
     expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3533,9 +3746,9 @@ describe('archive path', () => {
   })
 
   it('refuses restoration with conflicting archive differences and resumes after restart', async () => {
-    const { root, gh, receipts } = await archivedWorkspace()
+    const { root, workspace, gh, receipts } = await archivedWorkspace()
     const { writeMonitorRecord } = await import('../src/host/state.ts')
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeMonitorRecord(root, 5, {
@@ -3549,7 +3762,7 @@ describe('archive path', () => {
     })
     const conflict = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(`worktree ${workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -3614,7 +3827,7 @@ describe('archive path', () => {
   })
 
   it('recovers an uncertain archive push without creating a second archive commit', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       pushFailures: 1,
       cleanAfterCommit: true,
     })
@@ -3631,11 +3844,11 @@ describe('archive path', () => {
       clock: CLOCK,
     })
     expect(prepared).toMatchObject({ ok: true, h1: H1 })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3692,11 +3905,11 @@ describe('archive path', () => {
       now: NOW,
       clock: CLOCK,
     })
-    await mkdir(join(remote.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(remote.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(remote.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(remote.workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3739,7 +3952,7 @@ describe('archive path', () => {
   })
 
   it('resumes a committed restoration after restart without creating another commit', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       pushFailures: 1,
       cleanAfterCommit: true,
     })
@@ -3753,11 +3966,11 @@ describe('archive path', () => {
         archivedAt: new Date(NOW).toISOString(),
       },
     })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3794,7 +4007,7 @@ describe('archive path', () => {
   })
 
   it('rejects an unrelated prepared main-spec change under the H1 approval', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       extraStatusLine: ' M openspec/specs/session-retro/spec.md\n',
     })
     expect(
@@ -3811,11 +4024,11 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3841,7 +4054,7 @@ describe('archive path', () => {
   })
 
   it('refuses to publish an arbitrary child archive commit without a recorded intent', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace()
     expect(
       await prepareArchive({
         root,
@@ -3856,11 +4069,11 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3885,7 +4098,7 @@ describe('archive path', () => {
   })
 
   it('does not confirm the archive publication when the remote branch is another commit', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       remoteHeadAfterPush: H3,
     })
     expect(
@@ -3902,11 +4115,11 @@ describe('archive path', () => {
         clock: CLOCK,
       }),
     ).toMatchObject({ ok: true })
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
@@ -3934,7 +4147,9 @@ describe('archive path', () => {
   })
 
   it('preserves the archive record when resuming a restoration without recorded intent', async () => {
-    const { root, git, gh, receipts, state } = await archivedWorkspace({ cleanAfterCommit: true })
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
+      cleanAfterCommit: true,
+    })
     const { writeMonitorRecord } = await import('../src/host/state.ts')
     await writeMonitorRecord(root, 5, {
       archive: {
@@ -3945,8 +4160,12 @@ describe('archive path', () => {
         archivedAt: new Date(NOW).toISOString(),
       },
     })
-    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
     state.committed = true
     state.phase = 'commit'
     const restored = await unarchiveChange({
@@ -3976,25 +4195,25 @@ describe('archive path', () => {
       '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
     const restoredSpec =
       '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n'
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
       mainSpecBefore: before,
       mainSpecAfter: after,
       onApply: () => {
-        writeFileSync(join(root, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
+        writeFileSync(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
       },
     })
     const { writeMonitorRecord } = await import('../src/host/state.ts')
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
-    await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
+    await mkdir(join(workspace, 'openspec', 'specs', 'core'), { recursive: true })
+    await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
     await writeMonitorRecord(root, 5, {
       archive: {
         change: 'auth',
@@ -4018,7 +4237,7 @@ describe('archive path', () => {
       clock: CLOCK,
     })
     expect(restored).toMatchObject({ ok: true, head: H3 })
-    expect(await readFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
+    expect(await readFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
       restoredSpec,
     )
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
@@ -4033,29 +4252,29 @@ describe('archive path', () => {
       '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n'
     const restoredSpec =
       '# Core\n\n## Purpose\nEdited independently on the base branch.\n\n## Requirements\n'
-    const { root, git, gh, receipts, state } = await archivedWorkspace({
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
       changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
       mainSpecBefore: before,
       mainSpecAfter: after,
       restoredSpec,
       parentSpec: baseEdited,
       onApply: () => {
-        writeFileSync(join(root, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
+        writeFileSync(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
       },
       pushFailures: 1,
       cleanAfterCommit: true,
     })
     const { writeMonitorRecord } = await import('../src/host/state.ts')
-    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
       recursive: true,
     })
     await writeFile(
-      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
       'Fixes #7\n',
       'utf8',
     )
-    await mkdir(join(root, 'openspec', 'specs', 'core'), { recursive: true })
-    await writeFile(join(root, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
+    await mkdir(join(workspace, 'openspec', 'specs', 'core'), { recursive: true })
+    await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
     await writeMonitorRecord(root, 5, {
       archive: {
         change: 'auth',
@@ -4092,6 +4311,93 @@ describe('archive path', () => {
       clock: CLOCK,
     })
     expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('restores one requirement while keeping an independently edited sibling scenario', async () => {
+    const header = '# Core\n\n## Purpose\n\nLogin.\n\n## Requirements\n'
+    const scenarios = (first: string, second: string): string =>
+      `\n### Requirement: Login\n\nThe system SHALL log in.\n\n#### Scenario: first\n\n- **WHEN** credentials are valid\n- **THEN** the result is ${first}\n\n#### Scenario: second\n\n- **WHEN** credentials are valid\n- **THEN** the result is ${second}\n`
+    const beforeSpec = `${header}${scenarios('A', 'B')}`
+    const afterSpec = `${header}${scenarios('A2', 'B')}`
+    const parentSpec = `${header}${scenarios('A2', 'B2')}`
+    const restoredSpec = `${header}${scenarios('A', 'B2')}`
+    const delta = `## MODIFIED Requirements${scenarios('A2', 'B')}`
+    const reverseDiff =
+      'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -10,1 +10,1 @@\n-- **THEN** the result is A2\n+- **THEN** the result is A\n'
+    const { root, workspace, git, gh, receipts, state } = await archivedWorkspace({
+      changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
+      mainSpecBefore: beforeSpec,
+      mainSpecAfter: afterSpec,
+      restoredSpec,
+      parentSpec,
+      onApply: () => {
+        writeFileSync(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
+      },
+      pushFailures: 1,
+      cleanAfterCommit: true,
+      diff: (args) => {
+        if (args.includes('--name-status')) return undefined
+        if (
+          (args[1] === H2 && args[2] === H1) ||
+          args[1] === '--cached' ||
+          (args[1] === `${H3}^` && args[2] === H3)
+        ) {
+          return ok(reverseDiff)
+        }
+        return undefined
+      },
+    })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    await mkdir(join(workspace, 'openspec', 'specs', 'core'), { recursive: true })
+    await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), parentSpec, 'utf8')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    state.phase = 'unarchive'
+    const first = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(first).toMatchObject({ ok: false })
+    const resumed = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect(await readFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
+      restoredSpec,
+    )
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
   })
 })
@@ -5692,7 +5998,9 @@ describe('checkout binding and safe points', () => {
     await holdRunLock(root, 'run-2', manualClock())
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(
+          `worktree ${changeWorkspacePath(root)}\nbranch refs/heads/automation/impl/auth\n\n`,
+        )
       }
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
@@ -5767,7 +6075,9 @@ describe('checkout binding and safe points', () => {
     await holdRunLock(expiring, 'run-1', clock, 5_000)
     const slow = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${expiring}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(
+          `worktree ${changeWorkspacePath(expiring)}\nbranch refs/heads/automation/impl/auth\n\n`,
+        )
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -5805,7 +6115,9 @@ describe('checkout binding and safe points', () => {
     let head = H2
     const drift = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-        return ok(`worktree ${moved}\nbranch refs/heads/automation/impl/auth\n\n`)
+        return ok(
+          `worktree ${changeWorkspacePath(moved)}\nbranch refs/heads/automation/impl/auth\n\n`,
+        )
       }
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -5883,7 +6195,9 @@ function publishableStub(
   const counter = options.counter ?? { pushes: 0, creates: 0 }
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'worktree' && args[1] === 'list') {
-      return ok(`worktree ${latestTempRoot}\nbranch refs/heads/automation/impl/auth\n\n`)
+      return ok(
+        `worktree ${changeWorkspacePath(latestTempRoot)}\nbranch refs/heads/automation/impl/auth\n\n`,
+      )
     }
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
       return ok('automation/impl/auth\n')
@@ -6412,6 +6726,14 @@ describe('change worktree and lane handoff', () => {
         : ok(),
     )
     await expect(resolveChangeWorkspace({ root, change: 'auth', git })).resolves.toBe(changePath)
+    const shared = new Stub((_command, args) =>
+      args[0] === 'worktree' && args[1] === 'list'
+        ? ok(`worktree ${root}\nbranch refs/heads/automation/impl/auth\n\n`)
+        : ok(),
+    )
+    await expect(resolveChangeWorkspace({ root, change: 'auth', git: shared })).rejects.toThrow(
+      /shared automation checkout/u,
+    )
     await expect(resolveChangeWorkspace({ root, change: 'other', git })).rejects.toThrow(
       /no dedicated implementation worktree/u,
     )
