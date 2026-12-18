@@ -975,13 +975,16 @@ more review.
 
 ### Requirement: Section run identity
 
-The section run identity SHALL include the definition, change, section key, the sorted checked task ids
-and texts, the frozen change-artifact digest, and the snapshot content tree; unchanged content MUST
-reuse a `FINDINGS` record for an ordinary request. Checking or unchecking a task, changing a covered
-task's text, or changing the reviewed snapshot content MUST change the digest. For an unresolved
-section or task without a current accepted `PASS`, including one settled on `FINDINGS`, the changed
-digest restores review eligibility; a historical accepted `PASS` retains its existing validity and is
-not made due by a later source write.
+The section run identity SHALL include the definition, change, section key, the sorted checked task
+ids and texts, the frozen change-artifact digest, and the full snapshot content tree as evidence.
+Freshness for eligibility SHALL use the applicable scoped binding (`scopeDigest`) when the recorded
+review has one, and otherwise the full reviewed digest. Unchanged applicable content MUST reuse a
+`FINDINGS` record for an ordinary request. Checking or unchecking a task, changing a covered task's
+text, or changing a file inside the section's owned scope changes the applicable binding. For an
+unresolved section without a current accepted `PASS`, including one settled on `FINDINGS`, that
+change restores review eligibility. A change to an unrelated file outside the owned scope changes
+the full snapshot digest but not the applicable binding and MUST NOT make the section due. A
+historical accepted `PASS` retains its existing validity and is not made due by a later source write.
 
 #### Scenario: Unchanged section reuses FINDINGS
 
@@ -1000,13 +1003,18 @@ not made due by a later source write.
 
 #### Scenario: Source change after FINDINGS opens review
 
-- **WHEN** a section with `FINDINGS` has a reviewed source file changed with unchanged covered task ids and texts
-- **THEN** the snapshot digest changes and the section becomes eligible for a new review
+- **WHEN** a section with `FINDINGS` has a reviewed source file inside its owned scope changed with unchanged covered task ids and texts
+- **THEN** the applicable scoped binding and full snapshot digest change and the section becomes eligible for a new review
 
 #### Scenario: Source change after PASS stays historical
 
 - **WHEN** a section with matching accepted portable approvals has a reviewed source file changed with unchanged covered task ids and texts
 - **THEN** the snapshot digest changes but the historical `PASS` stays accepted and does not by itself make the section dispatch-due; the optional integration review covers the current worktree
+
+#### Scenario: Unrelated file change leaves unit suppressed
+
+- **WHEN** a section with current `FINDINGS` has an unrelated file outside its owned scope changed so the full snapshot digest changes while its applicable `scopeDigest` stays the same
+- **THEN** the full digest remains evidence of the reviewed snapshot, the applicable binding still matches, the section stays suppressed, and zero ordinary reviewers start
 
 ### Requirement: Owned completion coverage
 
@@ -1160,8 +1168,8 @@ reviewed-input change SHALL discard a verdict only on the live fallback.
 
 #### Scenario: Disabled queue fails loud
 
-- **WHEN** the row sets `reviewQueue.enabled` to false
-- **THEN** the review step publishes one `config` `ERROR` explaining that reviews run only through the queue, starts no reviewer, and discards any prepared snapshot
+- **WHEN** the row sets `reviewQueue.enabled` to false and no prior blocking settlement is preserved by an owner-authorized exceptional round
+- **THEN** the review step publishes one `config` `ERROR` explaining that reviews run only through the queue, starts no reviewer, and discards any prepared snapshot; when a preserved blocking settlement exists, the prior record stays authoritative and the config diagnostic stays on the run
 
 ### Requirement: Asynchronous review runs
 
@@ -1278,6 +1286,74 @@ keep its id, pending step, unit key, and selection.
 
 - **WHEN** the resumed run prepares its snapshot and the thread entry is absent or unusable, or the provider rejects the resume
 - **THEN** the provider starts a fresh thread, the run id is still the resumed run, and no prior conversation is claimed
+
+### Requirement: Reviewed change-artifact inputs
+
+A whole-scope review whose digest includes the change-artifact digest MUST freeze the reviewed
+change's artifacts in its snapshot, regardless of Git ignore rules, excluding the `reviews/` approval
+directory. The live-worktree fallback MUST track the change artifacts including `.openspec.yaml`, so
+the effective `skip_specs` declaration is a reviewed input: a marker change or an edit-read-restore
+during the run MUST discard the verdict as `reviewed-inputs-changed` instead of publishing a `PASS`.
+A task-scoped review MUST freeze the change directory in its snapshot and compute the digest from that
+copy; the live fallback tracks the union including `.openspec.yaml`. In an owner-authorized
+exceptional unchanged round with a prior blocking settlement, a discarded input change keeps the
+prior blocking record authoritative and reports `reviewed-inputs-changed` on the run instead of
+replacing that record.
+
+#### Scenario: Change artifact changes during a whole-spec review
+
+- **WHEN** a change artifact is edited while a whole-spec review runs
+- **THEN** the frozen review publishes, no input-change `ERROR` is written, and the record is stale against the edited artifacts
+
+#### Scenario: Task approval does not invalidate the spec review
+
+- **WHEN** a portable `reviews/<taskId>.json` record is written while a whole-spec review runs
+- **THEN** the review publishes, because the approval directory is excluded from the reviewed inputs
+
+#### Scenario: Fallback tracks the union
+
+- **WHEN** the snapshot was unavailable and a change artifact is edited while the fallback task review runs
+- **THEN** no `PASS` is published, because the fallback tracks the union of the Git-visible worktree and the change artifacts
+
+#### Scenario: Marker changes during a live fallback spec review
+
+- **WHEN** the snapshot was unavailable and `.openspec.yaml` changes its `skip_specs` declaration while a whole-spec fallback review runs outside a preserved exceptional settlement
+- **THEN** no `PASS` is published, the record is an `ERROR` with failure class `reviewed-inputs-changed`, and the error names `.openspec.yaml`; when a prior blocking settlement is preserved by an owner-authorized exceptional round, that prior record stays authoritative and the diagnostic stays on the run
+
+#### Scenario: Marker change-and-restore during a live fallback spec review
+
+- **WHEN** the marker is changed and restored before a live fallback review settles
+- **THEN** the changed `.openspec.yaml` stat still discards the verdict and no `PASS` is published; in an owner-authorized exceptional round with a prior blocking settlement, the prior record remains authoritative and the diagnostic stays on the run
+
+### Requirement: Review queue configuration and off switch
+
+The review queue SHALL be configured by `reviewQueue` with `enabled` (default true), `maxAttempts`
+(default 3), `baseDelayMs`, and `maxDelayMs`. The retired `concurrency`, `maxQueued`, and
+`waitTimeoutMs` fields SHALL be accepted but MUST have no effect. Invalid values MUST fail plugin load
+with the field. The engine runs reviews only through the queue, so `enabled: false` SHALL fail the
+review step with a `config` `ERROR` and start no reviewer, except that an owner-authorized exceptional
+round preserving a prior blocking settlement keeps that record authoritative and puts the config
+diagnostic on the run.
+
+#### Scenario: Defaults apply
+
+- **WHEN** the row omits `reviewQueue`
+- **THEN** the queue is enabled with the documented retry defaults
+
+#### Scenario: Retired limits are ignored
+
+- **WHEN** the row still sets `concurrency`, `maxQueued`, or `waitTimeoutMs`
+- **THEN** the plugin loads and those values have no effect on admission or waiting
+
+#### Scenario: Invalid configuration
+
+- **WHEN** `maxAttempts` is zero or negative
+- **THEN** plugin load fails with the field name and the accepted range
+
+#### Scenario: Off switch fails loud
+
+- **WHEN** `reviewQueue.enabled` is false and no prior blocking settlement is preserved by an owner-authorized exceptional round
+- **THEN** the review step publishes one `config` `ERROR`, starts no reviewer, and discards any prepared snapshot; when a preserved blocking settlement exists, the prior record stays authoritative and the config diagnostic stays on the run
 
 ## ADDED Requirements
 
