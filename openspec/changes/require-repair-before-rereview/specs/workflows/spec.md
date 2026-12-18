@@ -620,8 +620,9 @@ MUST NOT refuse a start, and the start SHALL create a fresh run.
 A review verdict SHALL settle its unit at the digest it reviewed: the publishing run records the
 verdict on its review step, and no ordinary start may activate another reviewer for that unit while
 its reviewed digest, covered checked-task set, and any required integration conflict resolution
-revision still match the verdict's. A matching digest `PASS` MUST NOT be re-reviewed. One exceptional
-unchanged round requires direct owner authorization. A settled verdict is not liveness.
+revision still match the verdict's. A matching digest `PASS` accepted by the current evidence
+contract, including portable approvals for every covered task, MUST NOT be re-reviewed. One
+exceptional unchanged round requires direct owner authorization. A settled verdict is not liveness.
 
 #### Scenario: A lane verdict is historical
 
@@ -635,7 +636,7 @@ unchanged round requires direct owner authorization. A settled verdict is not li
 
 #### Scenario: Matching PASS is not re-reviewed
 
-- **WHEN** the unit's current digest, coverage, and any required conflict revision carry a `PASS` record that the step's contract accepts
+- **WHEN** the unit's current digest, coverage, and any required conflict revision carry a `PASS` record that the step's contract accepts, including portable approvals for every covered task
 - **THEN** the step settles from that record and no reviewer starts
 
 #### Scenario: Section PASS reuses its covered approvals
@@ -1394,8 +1395,10 @@ matches, leave the failure diagnostic on the run, and publish no new `PASS`. The
 MUST keep its unchanged field set and stay portable: no session id, run id, machine path, or error
 text. Before the first portable approval write of an exceptional round, the publication transaction
 MUST persist durable rollback data for every file it may create or replace. The new local verdict
-commit is the commit point; a restart before that commit SHALL restore the prior portable approvals,
-remove only files created by the attempt, preserve the prior blocking record, and block completion,
+commit is the commit point; a restart before that commit SHALL restore prior bytes only for
+destinations still owned by that attempt's rollback record, preserve a newer successor approval
+instead of overwriting it, defer restoration of an unreadable destination, remove only files created
+by the attempt that still belong to it, keep the prior blocking record, and block completion,
 readiness, and merge until rollback finishes.
 
 #### Scenario: Local and committed records are written
@@ -1411,7 +1414,17 @@ readiness, and merge until rollback finishes.
 #### Scenario: Restart before local verdict rolls back portable approvals
 
 - **WHEN** the host restarts after the last portable approval write of an owner-authorized exceptional round and before its new local verdict record is committed
-- **THEN** recovery restores every prior portable approval, removes only files created by that attempt, keeps the prior `FINDINGS` or terminal `ERROR` record byte-identical and authoritative, keeps the failure diagnostic on the run, and completion coverage still refuses
+- **THEN** recovery restores prior bytes only for destinations still owned by that attempt, preserves any newer successor approval, removes only files created by that attempt that still belong to it, keeps the prior `FINDINGS` or terminal `ERROR` record byte-identical and authoritative, keeps the failure diagnostic on the run, and completion coverage still refuses
+
+#### Scenario: Successor approval survives exceptional rollback
+
+- **WHEN** an exceptional publication replaced an earlier approval, crashed before its local verdict commit, and a later run has since written a successor approval at the same path
+- **THEN** recovery preserves the successor approval byte-identically, does not restore the attempt's old bytes over it, and blocks completion/readiness/merge until the rollback state is resolved
+
+#### Scenario: Unreadable destination defers rollback
+
+- **WHEN** a portable approval destination that an unfinished exceptional publication created or replaced is unreadable during recovery
+- **THEN** recovery defers restoration instead of dropping or overwriting evidence and keeps completion, integration readiness, and managed merge blocked
 
 #### Scenario: Pending exceptional publication blocks completion
 
