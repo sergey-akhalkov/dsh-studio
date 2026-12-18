@@ -238,6 +238,75 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** Validate and bind the workflows review-status service contract. */
+export function reviewStatusService(service: unknown): ReviewStatusApi | undefined {
+  if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
+  const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
+  return {
+    summaries,
+    ...(typeof service.integrationPass === 'function'
+      ? {
+          integrationPass: service.integrationPass.bind(service) as NonNullable<
+            ReviewStatusApi['integrationPass']
+          >,
+        }
+      : {}),
+    ...(typeof service.integrationStatus === 'function'
+      ? {
+          integrationStatus: service.integrationStatus.bind(service) as NonNullable<
+            ReviewStatusApi['integrationStatus']
+          >,
+        }
+      : {}),
+    ...(typeof service.sectionVerdicts === 'function'
+      ? {
+          sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<
+            ReviewStatusApi['sectionVerdicts']
+          >,
+        }
+      : {}),
+    ...(typeof service.assignmentStatus === 'function'
+      ? {
+          assignmentStatus: service.assignmentStatus.bind(service) as NonNullable<
+            ReviewStatusApi['assignmentStatus']
+          >,
+        }
+      : {}),
+  }
+}
+
+/** Validate and bind the workflows automation-receipt service contract. */
+export function automationReceiptService(service: unknown): AutomationReceiptApi | undefined {
+  if (
+    !isRecord(service) ||
+    typeof service.verify !== 'function' ||
+    typeof service.planDigest !== 'function' ||
+    typeof service.issue !== 'function'
+  ) {
+    return undefined
+  }
+  return {
+    verify: service.verify.bind(service) as AutomationReceiptApi['verify'],
+    planDigest: service.planDigest.bind(service) as AutomationReceiptApi['planDigest'],
+    issue: service.issue.bind(service) as AutomationReceiptApi['issue'],
+  }
+}
+
+/** Validate and bind the workflows merge-gate service contract. */
+export function mergeGateService(service: unknown): MergeGateApi | undefined {
+  if (
+    !isRecord(service) ||
+    typeof service.authorize !== 'function' ||
+    typeof service.baseUpdate !== 'function'
+  ) {
+    return undefined
+  }
+  return {
+    authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
+    baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
+  }
+}
+
 /**
  * The opening (first non-context) user message of the calling session only.
  * A later message never grants scheduled-job access.
@@ -352,60 +421,14 @@ export function apply(ctx: Context): void {
   /** The workflows services are optional; the job stops with a remedy when absent. */
   const reviews = (): ReviewStatusApi | undefined => {
     try {
-      const service = ctx.get('workflowsReviewStatus') as unknown
-      if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
-      const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
-      return {
-        summaries,
-        ...(typeof service.integrationPass === 'function'
-          ? {
-              integrationPass: service.integrationPass.bind(service) as NonNullable<
-                ReviewStatusApi['integrationPass']
-              >,
-            }
-          : {}),
-        ...(typeof service.integrationStatus === 'function'
-          ? {
-              integrationStatus: service.integrationStatus.bind(service) as NonNullable<
-                ReviewStatusApi['integrationStatus']
-              >,
-            }
-          : {}),
-        ...(typeof service.sectionVerdicts === 'function'
-          ? {
-              sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<
-                ReviewStatusApi['sectionVerdicts']
-              >,
-            }
-          : {}),
-        ...(typeof service.assignmentStatus === 'function'
-          ? {
-              assignmentStatus: service.assignmentStatus.bind(service) as NonNullable<
-                ReviewStatusApi['assignmentStatus']
-              >,
-            }
-          : {}),
-      }
+      return reviewStatusService(ctx.get('workflowsReviewStatus'))
     } catch {
       return undefined
     }
   }
   const receipts = (): AutomationReceiptApi | undefined => {
     try {
-      const service = ctx.get('workflowsAutomationReceipt') as unknown
-      if (
-        !isRecord(service) ||
-        typeof service.verify !== 'function' ||
-        typeof service.planDigest !== 'function' ||
-        typeof service.issue !== 'function'
-      ) {
-        return undefined
-      }
-      return {
-        verify: service.verify.bind(service) as AutomationReceiptApi['verify'],
-        planDigest: service.planDigest.bind(service) as AutomationReceiptApi['planDigest'],
-        issue: service.issue.bind(service) as AutomationReceiptApi['issue'],
-      }
+      return automationReceiptService(ctx.get('workflowsAutomationReceipt'))
     } catch {
       return undefined
     }
@@ -424,18 +447,7 @@ export function apply(ctx: Context): void {
   }
   const mergeGate = (): MergeGateApi | undefined => {
     try {
-      const service = ctx.get('workflowsMergeGate') as unknown
-      if (
-        !isRecord(service) ||
-        typeof service.authorize !== 'function' ||
-        typeof service.baseUpdate !== 'function'
-      ) {
-        return undefined
-      }
-      return {
-        authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
-        baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
-      }
+      return mergeGateService(ctx.get('workflowsMergeGate'))
     } catch {
       return undefined
     }

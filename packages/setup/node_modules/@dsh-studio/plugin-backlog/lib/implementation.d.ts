@@ -474,6 +474,17 @@ export interface ArchiveIo {
     }[];
     readonly signal?: AbortSignal;
 }
+/** The preparation record that ties an H2 commit to this pull request's H1. */
+export interface ArchivePreparation {
+    readonly change: string;
+    readonly pullRequest: number;
+    readonly h1: string;
+    readonly reviewId: number | string;
+    readonly digest: string;
+    readonly preparedAt: string;
+}
+/** The saved archive preparation binding for one pull request, when readable. */
+export declare function readArchivePreparation(root: string, pullRequest: number): Promise<ArchivePreparation | undefined>;
 /** Verify one committed archive H2 relative to H1 using its Git tree. */
 export declare function verifyArchiveCommit(input: {
     readonly git: CommandRunner;

@@ -156,6 +156,61 @@ function workspaceOf(exec) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+/** Validate and bind the workflows review-status service contract. */
+export function reviewStatusService(service) {
+    if (!isRecord(service) || typeof service.summaries !== 'function')
+        return undefined;
+    const summaries = service.summaries.bind(service);
+    return {
+        summaries,
+        ...(typeof service.integrationPass === 'function'
+            ? {
+                integrationPass: service.integrationPass.bind(service),
+            }
+            : {}),
+        ...(typeof service.integrationStatus === 'function'
+            ? {
+                integrationStatus: service.integrationStatus.bind(service),
+            }
+            : {}),
+        ...(typeof service.sectionVerdicts === 'function'
+            ? {
+                sectionVerdicts: service.sectionVerdicts.bind(service),
+            }
+            : {}),
+        ...(typeof service.assignmentStatus === 'function'
+            ? {
+                assignmentStatus: service.assignmentStatus.bind(service),
+            }
+            : {}),
+    };
+}
+/** Validate and bind the workflows automation-receipt service contract. */
+export function automationReceiptService(service) {
+    if (!isRecord(service) ||
+        typeof service.verify !== 'function' ||
+        typeof service.planDigest !== 'function' ||
+        typeof service.issue !== 'function') {
+        return undefined;
+    }
+    return {
+        verify: service.verify.bind(service),
+        planDigest: service.planDigest.bind(service),
+        issue: service.issue.bind(service),
+    };
+}
+/** Validate and bind the workflows merge-gate service contract. */
+export function mergeGateService(service) {
+    if (!isRecord(service) ||
+        typeof service.authorize !== 'function' ||
+        typeof service.baseUpdate !== 'function') {
+        return undefined;
+    }
+    return {
+        authorize: service.authorize.bind(service),
+        baseUpdate: service.baseUpdate.bind(service),
+    };
+}
 /**
  * The opening (first non-context) user message of the calling session only.
  * A later message never grants scheduled-job access.
@@ -257,33 +312,7 @@ export function apply(ctx) {
     /** The workflows services are optional; the job stops with a remedy when absent. */
     const reviews = () => {
         try {
-            const service = ctx.get('workflowsReviewStatus');
-            if (!isRecord(service) || typeof service.summaries !== 'function')
-                return undefined;
-            const summaries = service.summaries.bind(service);
-            return {
-                summaries,
-                ...(typeof service.integrationPass === 'function'
-                    ? {
-                        integrationPass: service.integrationPass.bind(service),
-                    }
-                    : {}),
-                ...(typeof service.integrationStatus === 'function'
-                    ? {
-                        integrationStatus: service.integrationStatus.bind(service),
-                    }
-                    : {}),
-                ...(typeof service.sectionVerdicts === 'function'
-                    ? {
-                        sectionVerdicts: service.sectionVerdicts.bind(service),
-                    }
-                    : {}),
-                ...(typeof service.assignmentStatus === 'function'
-                    ? {
-                        assignmentStatus: service.assignmentStatus.bind(service),
-                    }
-                    : {}),
-            };
+            return reviewStatusService(ctx.get('workflowsReviewStatus'));
         }
         catch {
             return undefined;
@@ -291,18 +320,7 @@ export function apply(ctx) {
     };
     const receipts = () => {
         try {
-            const service = ctx.get('workflowsAutomationReceipt');
-            if (!isRecord(service) ||
-                typeof service.verify !== 'function' ||
-                typeof service.planDigest !== 'function' ||
-                typeof service.issue !== 'function') {
-                return undefined;
-            }
-            return {
-                verify: service.verify.bind(service),
-                planDigest: service.planDigest.bind(service),
-                issue: service.issue.bind(service),
-            };
+            return automationReceiptService(ctx.get('workflowsAutomationReceipt'));
         }
         catch {
             return undefined;
@@ -322,16 +340,7 @@ export function apply(ctx) {
     };
     const mergeGate = () => {
         try {
-            const service = ctx.get('workflowsMergeGate');
-            if (!isRecord(service) ||
-                typeof service.authorize !== 'function' ||
-                typeof service.baseUpdate !== 'function') {
-                return undefined;
-            }
-            return {
-                authorize: service.authorize.bind(service),
-                baseUpdate: service.baseUpdate.bind(service),
-            };
+            return mergeGateService(ctx.get('workflowsMergeGate'));
         }
         catch {
             return undefined;

@@ -510,3 +510,53 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 
 - **WHEN** the monitor processes a proposal pull request without an implementation
 - **THEN** its existing proposal approval, whole-spec evidence, receipt, and green-check requirements remain in effect without an implementation integration review
+
+#### Scenario: Distinct archive approvals are verified
+
+- **WHEN** the archive record has identical H1 and H2, or an unverified legacy record has no confirmed original H1 approval
+- **THEN** the archive merge is refused without calling `gh pr merge`, even when H2 has its own owner approval
+
+#### Scenario: Direct apply uses a dedicated worktree
+
+- **WHEN** a direct `openspec-apply` plan is prepared and a second change is later selected after a review-time lock release
+- **THEN** the plan lives in its dedicated implementation worktree, the shared root is never accepted as that worktree, and selection of the second change leaves the first worktree intact
+
+#### Scenario: Missing worktree isolates one change
+
+- **WHEN** one open implementation pull request belongs to a foreign account or its owned change has no dedicated worktree
+- **THEN** the foreign PR is ignored before workspace resolution, the owned missing-worktree change returns a refusal decision, and the remaining pull requests still produce decisions
+
+#### Scenario: Archive commit outlives the active directory
+
+- **WHEN** the active change directory has already moved during `openspec archive` and a saved preparation binding matches the request
+- **THEN** `commit-archive` completes using the saved H1, receipt, owner, and archive-transition checks without requiring active-change integration readiness
+
+#### Scenario: Clean archive successor survives a retry push
+
+- **WHEN** a verified clean base update of an archived head fails to push and the retry is a no-op push of that same local successor
+- **THEN** the monitor records the verified `branchHead` and requests no new integration round
+
+#### Scenario: Local implementation commit on an archived head
+
+- **WHEN** a local implementation commit exists on top of the archived head before a base update is published
+- **THEN** the update is classified as an implementation change, `branchHead` is not recorded, and the next decision restores the active change
+
+#### Scenario: Conflict precedes checks and remarks
+
+- **WHEN** an implementation head conflicts with its base while its presentation is stale, checks are empty, or an owner remark is outstanding
+- **THEN** the monitor handles the conflict before waiting for checks or updating for the remark, preserves the remark, and escalates at most once
+
+#### Scenario: Completed local resolution schedules publication
+
+- **WHEN** the recorded conflict obligation has a confirmed completed local resolution that is not published yet
+- **THEN** the scheduler returns `update`, the ordinary push publishes it without force, and a fresh integration review is still required
+
+#### Scenario: Restoration preserves an independent sibling scenario
+
+- **WHEN** the archived change modified one scenario of a requirement while the base independently edited another scenario in that same requirement
+- **THEN** restoration reverses only the exact H1–H2 spec transition, preserves the independent scenario edit before commit and on resume, and records the restored head
+
+#### Scenario: Proposal update stays independent of the merge gate
+
+- **WHEN** a proposal pull request conflicts with its base and the implementation merge gate service is unavailable
+- **THEN** the monitor updates the proposal through its ordinary base merge without requiring the implementation merge gate service

@@ -267,6 +267,11 @@ export interface MonitorRecord {
     readonly completedIssueTransitions?: readonly number[];
     /** The archive commit state of an implementation pull request. */
     readonly archive?: ArchiveRecord;
+    /** A verified clean base-merged archive successor awaiting push confirmation. */
+    readonly pendingArchiveHead?: {
+        readonly from: string;
+        readonly head: string;
+    };
     /** When the merge itself was confirmed; issue label transitions settle separately. */
     readonly mergeConfirmedAt?: string;
     readonly mergeSha?: string;

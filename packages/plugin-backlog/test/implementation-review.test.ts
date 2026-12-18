@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { loadShippedDefinitions } from '../../plugin-workflows/src/host/definitions.ts'
@@ -615,6 +615,11 @@ describe('direct openspec-apply entry regressions', () => {
       if (args[0] === 'rev-parse' && args[1] === '--verify') return failed()
       if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
       if (args[0] === 'ls-tree') return ok('')
+      if (args[0] === 'worktree' && args[1] === 'add') {
+        const flag = args.indexOf('-b')
+        if (flag >= 0) branch = args[flag + 1] ?? branch
+        return ok()
+      }
       if (args[0] === 'switch') {
         if (args[1] === '-c') branch = args[2] ?? branch
         return ok()
@@ -764,6 +769,7 @@ describe('direct openspec-apply entry regressions', () => {
 
   it('carries a direct authorization through claim, dispatch, and pull-request publication', async () => {
     const root = await tempRoot()
+    const workspace = join(dirname(root), `${basename(root)}-change-direct`)
     await acquireRunLock(root, 'run-1')
     const change = 'direct'
     const plan = completeFiles('Fixes #7\n', '## 1. One\n\n- [ ] 1.1 Task\n')
@@ -842,7 +848,21 @@ describe('direct openspec-apply entry regressions', () => {
       if (args[0] === 'merge-base') return ok()
       if (args[0] === 'worktree' && args[1] === 'list') {
         const worktreeBranch = state.branch.startsWith('automation/impl/') ? state.branch : 'main'
-        return ok(`worktree ${root}\nbranch refs/heads/${worktreeBranch}\n\n`)
+        return ok(
+          `worktree ${root}\nbranch refs/heads/main\n\n${
+            worktreeBranch === 'main'
+              ? ''
+              : `worktree ${workspace}\nbranch refs/heads/${worktreeBranch}\n\n`
+          }`,
+        )
+      }
+      if (args[0] === 'worktree' && args[1] === 'add') {
+        const flag = args.indexOf('-b')
+        if (flag >= 0 && args.includes(workspace)) {
+          state.branch = args[flag + 1] ?? state.branch
+          state.branchExists = true
+        }
+        return ok()
       }
       if (args[0] === 'worktree') return ok()
       if (args[0] === 'push') return ok()
@@ -888,7 +908,7 @@ describe('direct openspec-apply entry regressions', () => {
     )) as { ok: boolean; reason?: string }
     expect(started).toMatchObject({ ok: true })
     // The session prepares the full plan and commits it on the implementation branch.
-    await writePlanFiles(root, change, plan)
+    await writePlanFiles(workspace, change, plan)
     diskFiles = { ...plan }
     state.revision = H2
     const claims = claimHarness(root)
@@ -922,17 +942,17 @@ describe('direct openspec-apply entry regressions', () => {
       'reviews/1.json': '{"verdict":"PASS"}\n',
     }
     await writeFile(
-      join(root, 'openspec', 'changes', change, 'tasks.md'),
+      join(workspace, 'openspec', 'changes', change, 'tasks.md'),
       diskFiles['tasks.md'] ?? '',
       'utf8',
     )
-    await mkdir(join(root, 'openspec', 'changes', change, 'reviews'), { recursive: true })
+    await mkdir(join(workspace, 'openspec', 'changes', change, 'reviews'), { recursive: true })
     await writeFile(
-      join(root, 'openspec', 'changes', change, 'reviews', '1.json'),
+      join(workspace, 'openspec', 'changes', change, 'reviews', '1.json'),
       diskFiles['reviews/1.json'] ?? '',
       'utf8',
     )
-    await writeFile(join(root, 'package.json'), '{"version":"1.0.0"}\n', 'utf8')
+    await writeFile(join(workspace, 'package.json'), '{"version":"1.0.0"}\n', 'utf8')
     const opened = (await tool.execute(
       { action: 'open', change, title: 'Direct implementation', runId: 'run-1' },
       EXEC,
