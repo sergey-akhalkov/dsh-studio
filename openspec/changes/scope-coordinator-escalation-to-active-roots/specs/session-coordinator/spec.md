@@ -1,3 +1,22 @@
+## ADDED Requirements
+
+### Requirement: Notice receipt includes queued agent input
+
+The plugin SHALL treat an outcome notice as already accepted when its stable notice ID is present in the Session log or in an accessible recipient inbox queue (`inbox.nextStep` or `inbox.nextTurn`). It MUST record delivery completion without sending the notice again. This check MUST cover interrupted marker writes before queued input moves into Session history, including periodic evaluation and adoption.
+
+#### Scenario: Marker write fails after a running participant is queued
+
+- **GIVEN** an outcome notice has been injected into a running participant's `inbox.nextStep` or `inbox.nextTurn` with its stable notice ID, and the delivery marker was not persisted
+- **WHEN** periodic evaluation or agent adoption retries delivery before the queue drains
+- **THEN** the plugin finds the notice in the queue, records `deliveredAt`, and does not call `inject` or `followup` again
+- **AND** the queue contains exactly one entry for that notice and the Session transcript remains unchanged until the agent consumes it.
+
+#### Scenario: Queue drains between retries
+
+- **GIVEN** the queued notice ID was present when the marker write failed
+- **WHEN** a later retry checks receipt after the message moved into Session history
+- **THEN** the Session-log check finds the same stable ID, completes the marker, and does not resend or wake the participant.
+
 ## MODIFIED Requirements
 
 ### Requirement: Root-only escalation within one Host
@@ -103,7 +122,7 @@ The plugin SHALL try to create an ordinary root Session on the first eligible es
 
 ### Requirement: Board-based handover
 
-A successor SHALL be a fresh, pinned root Session titled `Coordinator · <workspace> · #N` with the next coordinator number. While authorized, it SHALL receive the durable board without the predecessor's transcript. Every live board read, including system context and handover, MUST require the recipient to be the workspace's current manager with a live agent in that workspace on the same Host. The plugin MUST keep retired chats readable without automatically archiving them.
+A successor SHALL be a fresh, pinned root Session titled `Coordinator · <workspace> · #N` with the next coordinator number. While authorized, it SHALL receive the durable board without the predecessor's transcript. Every live board read, including system context, handover, and tool results exposing board or decision data, MUST require the recipient to be the workspace's current manager with a live agent in that workspace on the same Host. The plugin MUST keep retired chats readable without automatically archiving them.
 
 #### Scenario: A successor takes over with an outstanding claim
 
@@ -134,6 +153,14 @@ A successor SHALL be a fresh, pinned root Session titled `Coordinator · <worksp
 
 - **WHEN** a scope callback or handover cannot resolve the current manager's live agent in the board's Host or verify its workspace
 - **THEN** the plugin withholds the live board and sends no handover or wake-up.
+
+#### Scenario: A moved coordinator asks for a decision result
+
+- **GIVEN** a coordinator has moved to another workspace and a prior topic has a saved decision or timed-out result awaiting completion
+- **WHEN** that Session calls the coordinator tool with action `decide` and a topic ID from the original workspace
+- **THEN** the plugin returns a refusal containing no topic ID, topic state, holder, outcome, or other decision details, and changes no board state
+- **AND** the authorized current coordinator or periodic recovery can still complete the saved close and deliver the outcome under the existing rules
+- **AND** the moved Session's transcript remains readable without receiving the saved result.
 
 ### Requirement: Autonomous decisions and bounded authority
 
@@ -257,7 +284,7 @@ The plugin SHALL persist manager records, topics, messages and decisions, and cl
 
 #### Scenario: Receipt predates the delivery marker
 
-- **WHEN** a retry finds evidence that the recipient already received the outcome but `deliveredAt` is absent
+- **WHEN** a retry finds evidence in the Session log or an accessible inbox queue that the recipient already received the outcome but `deliveredAt` is absent
 - **THEN** the plugin records completion without sending the notice again or waking the recipient.
 
 ### Requirement: User observation without a user-question dependency

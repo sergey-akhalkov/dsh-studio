@@ -136,10 +136,10 @@ Preserve the existing delivery safeguards.
 - Require a closed topic and a recipient in the topic's workspace and Host.
 - Retain `MAX_NOTICE_ROOTS = 20` as the immediate-delivery budget. Remaining deliveries stay eligible for retry.
 - Retain the stable notice identity `coordinator-outcome:<topicId>:<sessionId>`.
-- Set `deliveredAt` only after successful acceptance or evidence that the Session previously accepted the same notice.
+- Set `deliveredAt` only after successful acceptance or evidence in the Session log or accessible inbox queues that the Session already accepted the same notice.
 - Preserve existing send failure handling so failed deliveries remain retryable without preventing delivery to other recipients.
 
-The existing Session-log check remains authoritative when an accepted notice's completion marker failed to persist. A retry can repair the marker without sending another notice, including when the recipient has since become idle.
+Receipt evidence spans the Session log and the recipient agent's accessible inbox queues. `#noticeConsumed()` (or the shared receipt check) MUST search `deriveMessages()` and both `inbox.nextStep` and `inbox.nextTurn` for the stable notice ID. An `inject` accepted into a running agent's queue may sit there until the next step before appearing in history. When a marker write fails after that acceptance, retries, periodic `evaluate()`, and `adopt()` MUST find the queued ID, record `deliveredAt`, and call neither `inject` nor `followup` again. Once the queue drains, the Session-log check completes the marker with the same stable ID. Preserve recipient locks, workspace/Host checks, stable notice identity, and the existing receipt-before-marker recovery. The host adapter must inspect the queues when exposed by the installed agent contract.
 
 Removing idle participants during settlement would discard outcomes owed to roots that participated when the topic opened. A separate deferred-notice queue would duplicate the board's delivery records and introduce another recovery mechanism. Reusing the existing records preserves both durability and recovery semantics.
 
@@ -157,9 +157,9 @@ Keep the bounded coordination message content, the existing `coordinator` notice
 
 The existing `TopicRecord` and `DeliveryRecord` fields fully describe the delivery obligation. No persisted activity snapshot, wake permission flag, or schema version change is necessary.
 
-### 6. Gate every dynamic board read by current authority and live workspace membership
+### 6. Gate every agent-facing board read by current authority and live workspace membership
 
-Use a single synchronous gate in the coordinator lifecycle for every rendering of live board data intended for an agent. The gate takes the original workspace and the intended recipient's Session ID. Bind that identity when installing the scope through `#scopeFor()` for creation, resumption, recovery and adoption.
+Use a single synchronous gate in the coordinator lifecycle for every read of live board or decision data intended for an agent, including rendered system context, handover, and tool results such as `decide`. The gate takes the original workspace and the intended recipient's Session ID. Bind that identity when installing the scope through `#scopeFor()` for creation, resumption, recovery and adoption.
 
 On each invocation, perform the following checks before calling `board.render(workspace)`.
 
@@ -171,18 +171,19 @@ Only after all checks pass may the gate render the board. Return the existing fu
 
 If authority, liveness or membership cannot be established, return no live board content. A failed directory lookup, a missing agent, an old manager record or a workspace mismatch must all withhold the board. Do not cache an authorization result or a rendered board in the scope.
 
-Apply this gate at both existing rendering sites.
+Apply this gate at every existing agent-facing board-data site.
 
 - In `lifecycle.ts`, replace the unconditional `boardText: () => this.#deps.board.render(workspace)` closure with a callback bound to the workspace and recipient Session ID that invokes the gate on every read. `coordinatorPromptText()` in `scope.ts` continues to assemble context dynamically through `options.boardText()`. Preserve the scoped `ask_user_question` guard.
 - In `#succeed()`, obtain handover content through the same gate for the successor immediately before dispatch. If the gate denies access, omit the handover entirely, including the wake-up. Never construct or send a handover containing an unauthorized rendering.
+- In `decide()`, before resolving or returning any topic identifier, topic state, saved decision, holder, outcome text, or error that reveals existence or state, verify current-manager authority plus live Host and workspace membership for the caller. This includes `#outcomeText(saved)` and interrupted-close repair paths. On failure return a generic refusal with no topic or decision details, mutate nothing, and do not disclose existence or state. Internal recovery (`evaluate()`, `#finishClose`, saved-decision completion) remains permitted to repair and close the board; an authorized current successor can read and publish.
 
-Audit all coordinator Host calls to `board.render()` so system context, handover and any other agent-facing scope callback share this gate. The board's internal persistence, recovery and settlement operations continue to use their existing record access.
+Audit all coordinator Host calls to `board.render()` and all agent-facing result paths such as `decide()` and `#outcomeText()` so system context, handover, decision results, and any other agent-facing data share this gate. The board's internal persistence, recovery and settlement operations continue to use their existing record access.
 
 A moved agent loses access as soon as its live workspace differs, even while the manager record is still current. Retirement or replacement independently removes authority, including if the old agent stays in or returns to the original workspace. The successor gains access when it is the current manager and its live agent belongs to that workspace on this Host.
 
 The gate changes future live context assembly only. Keep the predecessor's accepted messages and user-authored chat constraints intact and readable through ordinary chat and history. Do not delete, rewrite, automatically archive or copy its transcript. A denied read produces no notice, follow-up turn or other wake-up.
 
-Verify the boundary by retaining both scopes across a manager move and replacement. After opening a distinct question under the successor, the successor's `boardText()` must include the new topic ID and question. The old manager's `boardText()` must contain neither, and its recorded chat messages must remain unchanged.
+Verify the boundary by retaining both scopes across a manager move and replacement. After opening a distinct question under the successor, the successor's `boardText()` must include the new topic ID and question. The old manager's `boardText()` must contain neither, and its recorded chat messages must remain unchanged. Also reproduce an expired topic with `failPutOnce('messages')` interrupting close after a timeout is saved: a moved coordinator calling public `decide` with the known topic ID receives a generic refusal without topic or decision details and mutates nothing, while internal recovery or the authorized successor can still finish the saved close.
 
 ## Supported envelope and severity
 
@@ -195,6 +196,8 @@ Both coordinator moves are in scope. A running manager may already be outside th
 Acceptance covers successful succession and failed succession with the newly opened topic settled as `unavailable`. Prior topics complete from saved decisions first, close as `timeout` at or past their deadlines, and otherwise close as `unavailable` on the manager move. This includes a move after deadline expiry and before the next periodic evaluation.
 
 A live in-workspace coordinator can reject its attempted question delivery. Acceptance covers both rejected idle `followup` and rejected running `inject`, a single `failure` fallback for the newly opened topic, an unavailable result without a coordinator ID, and no peer opening notices.
+
+Tool results that expose board or decision data follow the same authority checks as system context and handover. Acceptance also covers queued inbox receipt recovery for a notice injected before history ingestion, including marker repair without a duplicate send.
 
 Activity, current-manager authority and workspace membership are observed at the relevant selection, dispatch, delivery attempt or dynamic context assembly. The design makes no guarantee of continuous activity between observations, immediate delivery upon resumption, or coordination across Hosts.
 
@@ -212,11 +215,11 @@ The relevant threats are ordinary workspace transitions acting on retained Sessi
 
 ### Disclosure and state-loss criteria
 
-A reproduced disclosure occurs when the plugin supplies a workspace's new question or live board data to an unauthorized Session through an injected message, a follow-up, a handover or dynamically assembled system context. A moved manager reading a new question through an existing `boardText()` callback qualifies even if it receives zero new notices. A retired manager reading the successor's board in the original workspace also bypasses the authority boundary.
+A reproduced disclosure occurs when the plugin supplies a workspace's new question, live board data, or saved decision details to an unauthorized Session through an injected message, a follow-up, a handover, dynamically assembled system context, or a tool result such as `decide`. A moved manager reading a new question through an existing `boardText()` callback qualifies even if it receives zero new notices. A retired manager reading the successor's board in the original workspace or receiving a saved decision through `decide` also bypasses the authority boundary.
 
 An authorized predecessor's earlier transcript remains readable. Retaining those previously accepted messages is intentional. The plugin must withhold subsequent live board data without deleting or rewriting history.
 
-State loss or corruption includes losing a published topic or its claim during succession, replacing a saved decision, recording incompatible or duplicate outcomes for one topic, discarding a pending delivery without acceptance or receipt evidence, or deleting a predecessor's chat history. A skipped transient opening notice and an intact pending outcome for an idle peer are intended behavior.
+State loss or corruption includes losing a published topic or its claim during succession, replacing a saved decision, recording incompatible or duplicate outcomes for one topic, discarding a pending delivery without acceptance or receipt evidence, duplicating a notice already accepted into an inbox queue before its marker was written, or deleting a predecessor's chat history. A skipped transient opening notice and an intact pending outcome for an idle peer are intended behavior.
 
 Starting an unauthorized turn, including waking an idle peer or sending an unauthorized handover during a workspace transition, violates the delivery policy. Assess the reproduced impact under the review rubric. A demonstrated bypass of the workspace or current-manager disclosure boundary is a P0.
 
@@ -233,20 +236,21 @@ Each review unit receives the initial review and at most one repair and re-revie
 - [A running manager moved before reuse] → Check the live or resumed agent before reuse, finish saved decisions, apply `timeout` to overdue undecided topics and `unavailable` to the remaining prior topics, retire the manager and seek a successor in the original workspace.
 - [A selected manager moves during publication] → Recheck immediately before the question send. Withhold both send methods from the moved manager and preserve the current topic for an eligible successor or its own `unavailable` fallback.
 - [A persistent coordinator scope outlives its authority] → Gate every dynamic board read by current manager identity and live Host and workspace membership. Withhold live board data while preserving the Session's previous transcript.
+- [A moved coordinator calls `decide` for a saved result] → Apply the same authority gate before returning any topic or decision text. Return a generic refusal with no topic or decision details and keep internal recovery available.
 - [A successor moves before handover] → Use the same board gate immediately before handover. Skip unauthorized rendering and delivery without waking the recipient.
 - [A manager moves after a prior deadline but before evaluation] → Apply the existing serialized close precedence independently to each prior topic. Exclude the newly opened, undispatched topic from the prior-topic sweep.
 - [An eligible coordinator rejects the question] → Check `deliverNotice()` before reporting success or sending opening notices. Settle the recorded topic through the existing `failure` fallback and report unavailability with its topic ID.
 - [A selected peer becomes idle before receiving its opening notice] → Recheck status at dispatch, skip the transient notice, and retain the participant's eventual outcome obligation.
 - [A selected peer moves to another workspace while running] → Recheck workspace membership before dispatching its opening notice. Skip the notice and retain the original participant list.
 - [A non-asker remains idle indefinitely] → Keep its outcome durably pending until an eligible retry succeeds. Indefinite deferral is the intended cost of preventing unsolicited turns.
-- [A pending delivery is retried concurrently or after an interrupted completion write] → Preserve recipient locking, stable notice identities, Session-log checks, and completion markers.
+- [A pending delivery is retried concurrently or after an interrupted completion write] → Preserve recipient locking, stable notice identities, Session-log and inbox-queue receipt checks, and completion markers. Search `inbox.nextStep` and `inbox.nextTurn` before resending.
 - [Historical topics contain participants selected under the previous policy] → Preserve their participant lists and derive wake permission from the stored asker and current recipient status on every attempt.
 - [Existing tests assume idle roots qualify as peers] → Explicitly create running peers for successful escalation scenarios and retain idle fixtures for exclusion, permitted wake-ups, and deferred delivery. Use the existing harness's paused writes to exercise activity transitions during publication.
 
 ## Migration Plan
 
-1. Update the `session-coordinator` delta requirements and coordinator Host behavior together. Replace the idle-peer follow-up expectation in `tools.test.ts` and cover the revised policy across durability, fallback, isolation, scope, handover, and recovery tests.
-2. Verify the coordinator suite with explicit activity states, including coordinator moves before reuse and during publication, dynamic board access before and after retirement, saved decisions and deadline precedence, rejected question delivery, repeated retries while idle and successful delivery after resumption. Regenerate and validate the shipped plugin and setup bundle through the existing repository workflow.
+1. Update the `session-coordinator` delta requirements and coordinator Host behavior together. Replace the idle-peer follow-up expectation in `tools.test.ts` and cover the revised policy across durability, fallback, isolation, scope, handover, decision-result authority, inbox-queue receipt recovery, and recovery tests.
+2. Verify the coordinator suite with explicit activity states, including coordinator moves before reuse and during publication, dynamic board access and `decide` results before and after retirement, saved decisions and deadline precedence, rejected question delivery, queued receipt repair without duplicate sends, repeated retries while idle and successful delivery after resumption. Regenerate and validate the shipped plugin and setup bundle through the existing repository workflow.
 3. Deploy through the normal setup release. No stored data migration is required. Existing topics retain their participants, future delivery attempts use the stored asker and current agent status, and every dynamic board read checks the recipient's current authority and workspace membership.
 
 **Rollback** — Restore the coordinator plugin behavior from the previous release through the normal version downgrade. The board schema and delivery records remain compatible. The previous release restores its broader peer selection and idle follow-up behavior, including for outstanding deliveries. It also reintroduces the risks of disclosing a question to a moved or retired coordinator through notices or dynamic context and reporting successful routing after rejected question delivery.
