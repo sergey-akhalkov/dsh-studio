@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-openspec-panel",
+  "scope": "task",
+  "taskId": "dd76c24de01e4136",
+  "digest": "876f4b3f0259445c004f5a02549f0fe54062b9820cd4512f163c74459de34579",
+  "worktreeDigest": "d565d94adf66282be43302ad717b31aeabfbc1f00e60834fbef380864226e3ed",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-18T17:36:17.750Z"
+}
