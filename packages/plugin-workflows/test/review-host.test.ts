@@ -4413,6 +4413,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       const accepted = await readAuthenticatedRun(workspace, runId, auth)
       const review = accepted?.steps.find((step) => step.id === 'review')
       if (review?.evidence?.kind !== 'record') throw new Error('the local record is missing')
+      if (typeof review.evidence.path !== 'string') throw new Error('the local record path is missing')
       const recordPath = join(workspace, review.evidence.path)
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
       await writeFile(
@@ -4832,9 +4833,13 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
         (event) => event.run.id === runId && event.run.status === 'completed',
       )
       const generated = await readAuthenticatedRun(workspace, runId, auth)
+      if (generated === undefined) throw new Error('the generation run is missing')
       const generatedReview = generated?.steps.find((step) => step.id === 'review')
       if (generatedReview?.evidence?.kind !== 'record') {
         throw new Error('the generation record is missing')
+      }
+      if (typeof generatedReview.evidence.path !== 'string') {
+        throw new Error('the generation record path is missing')
       }
       const recordPath = join(workspace, generatedReview.evidence.path).replaceAll('\\', '/')
       // The record was published, but the crash left the signed run unsettled.

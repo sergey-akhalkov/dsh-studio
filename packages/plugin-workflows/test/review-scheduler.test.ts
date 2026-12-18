@@ -14,6 +14,7 @@ import {
   type ReviewRecord,
   type ReviewRunInput,
   type ReviewRunResult,
+  type ReviewSubagentRunner,
   readSettledReviewRound,
   resolveReviewers,
   reviewDigest,
@@ -1132,7 +1133,7 @@ describe('review scheduler cancellation and phase boundaries', () => {
         },
         onSettled: (status) => statuses.push(status),
       })
-      const runner: SubagentRunner = {
+      const runner: ReviewSubagentRunner = {
         run: async () => {
           calls += 1
           return { childId: 'child-1', completed: true, text: fencedPASS(digest) }
@@ -1321,7 +1322,7 @@ describe('review scheduler cancellation and phase boundaries', () => {
           throw new Error('EBUSY')
         },
       })
-      const runner: SubagentRunner = {
+      const runner: ReviewSubagentRunner = {
         run: async () => {
           calls += 1
           if (calls === 1) {
@@ -1393,7 +1394,7 @@ describe('review scheduler cancellation and phase boundaries', () => {
       ...host,
       onSettled: (status) => statuses.push(status),
     })
-    const errorRunner: SubagentRunner = {
+      const errorRunner: ReviewSubagentRunner = {
       run: async () => ({
         childId: 'child-1',
         completed: false,
