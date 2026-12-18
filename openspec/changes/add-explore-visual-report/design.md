@@ -38,15 +38,28 @@ Keep the policy in three existing locations.
 
 | Location | Responsibility |
 | --- | --- |
-| `packages/plugin-openspec/assets/guidance/explore-handoff.md` | Decide when Explore needs a report, assign ownership to the lead, preserve attribution, authorize temporary report writes, require appropriate prototypes and verification, and handle an unavailable answer-page skill. |
-| `SECTION_TEXT` in `packages/plugin-answer-page/src/host/index.ts` | Clarify the recipient of an excluded delegated report and limit the brevity instruction to the agent's own accompanying text. |
-| `skillAdapterNote()` in the same file | Define the detailed rendering exception, prototype constraints, privacy rules, verification procedure, presentation, and rendering failure handling. |
+| `packages/plugin-openspec/assets/guidance/explore-handoff.md` | Decide when Explore needs a report, assign ownership to the lead, preserve attribution, authorize temporary report writes, require appropriate prototypes and verification, and handle an unavailable or incompatible answer-page skill. |
+| `SECTION_TEXT` in `packages/plugin-answer-page/src/host/index.ts` | Defer to the loaded Explore skill's text-only rules, clarify the recipient of an excluded delegated report, and limit the brevity instruction to the agent's own accompanying text. |
+| `skillAdapterNote()` in the same file | Respect Explore eligibility and define the detailed rendering exception, prototype constraints, privacy rules, verification procedure, presentation, and rendering failure handling. |
 
-The Explore addendum explicitly directs the lead to load `answer-me-with-html` for qualifying investigations. This makes the Explore-specific trigger independent of the ordinary complexity heuristic. The adapter supplies the detailed instructions once loaded.
+Evaluate Explore's text-only exceptions before applying the ordinary complexity heuristic. A minor clarification remains text-only even when it explains a flow or repeats a sequence of state transitions. The general trigger and loaded adapter both defer to this decision. For eligible substantive investigations, the Explore addendum explicitly directs the lead to load `answer-me-with-html` regardless of the ordinary complexity threshold.
 
-The Explore addendum owns the fallback when `answer-me-with-html` is unavailable because a disabled or missing Answer Page plugin cannot supply its adapter note. In that case, the lead preserves the chat answer, states that no report was produced, and omits any missing or stale report link and presentation card, including a previous report from the same investigation.
+Preserve the existing precedence of project and user skills over packaged skills. Before writing any report artifact, the lead checks that the resolved skill supplies a compatible adapter policy covering offline rendering, workspace-confined writes, and the bounded prototype exception. A same-name local upstream skill can lack these instructions even when the Answer Page plugin is enabled. The lead respects the resolved skill and does not bypass it by invoking the packaged renderer directly.
 
-Keep the general trigger at order 140. Preserve its existing conditions, suspension command, and registration behavior. A compact wording change replacing “keep the reply to a few lines” with “keep your note short” and “a delegated report” with “a delegated report to a parent” measures 595 bytes against the current section. Measure the final registered text during apply.
+The Explore addendum owns the fallback when the skill or compatible adapter policy is unavailable because the packaged adapter may never load. The lead preserves the chat answer, states that no report was produced, and omits any missing or stale report link and presentation card, including a previous report from the same investigation.
+
+Keep the general trigger at order 140. Preserve its ordinary complexity conditions, suspension command, and registration behavior. The following candidate for `SECTION_TEXT` measures 582 UTF-8 bytes with LF separators and no trailing newline.
+
+```text
+The loaded Explore skill's text-only rules override this trigger. Otherwise, before composing the reply,
+for a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings,
+or state machine, load the answer-me-with-html skill and render one page even when the user did not ask.
+Call `present` and keep your note short with the page link. Text only for small talk, a one-line fact,
+a code-change reply that is only a diff, a delegated report to a parent, or a request for plain text.
+"stop answer pages" suspends this for the rest of the session.
+```
+
+Measure the final registered text during apply and update the phrase assertions alongside any wording changes. Preserve the 600-byte limit.
 
 Placing all instructions in the always-on section would exceed its budget and charge unrelated sessions for Explore behavior. Placing everything in the Explore addendum would duplicate the rendering policy and consume most of its remaining space.
 
@@ -126,7 +139,7 @@ Keep the existing renderer diagnostics and two-fix retry limit. A successful ren
 | Visual inspection only | Prefer a verified static storyboard containing the relevant states and disclose the missing interaction check. |
 | Rendering only | Disclose that opening, appearance, and interactions remain unverified. |
 | Broken interaction | Correct and recheck the demonstration or replace it with a verified static storyboard. |
-| Missing skill, unsupported runtime, or exhausted rendering retries | Preserve the chat answer, explain that the report could not be produced, and omit any missing or stale report link. |
+| Missing skill, incompatible adapter policy, unsupported runtime, or exhausted rendering retries | Preserve the chat answer, explain that the report could not be produced, and omit any missing or stale report link or card. |
 
 Inspect the intended preview environment when available, including readability, clipping, overlap, and consistency with the project's visual conventions. Keep verification artifacts within the permitted write boundary by using available inspection tools without saving additional project files.
 
@@ -138,11 +151,11 @@ A mandatory browser automation dependency would narrow portability across instal
 
 Update the existing skill-provider and budget tests alongside the prompt text. Preserve existing assertions for delegation, attribution, redaction, suspension, pinned provenance, and offline rendering.
 
-Extend coverage for the lead-only write exception, report eligibility, recipient distinction, quotation length exception, prototype boundaries, refinement behavior, and verification fallback. Load the Explore skill without registering Answer Page and assert that its own addendum requires preserving the chat answer, reporting that no report was produced, and withholding missing or stale links. Check the actual assembled skill content and registered trigger so conflicting instructions cannot survive unnoticed across prompt contributions.
+Extend coverage for the lead-only write exception, report eligibility, recipient distinction, quotation length exception, prototype boundaries, refinement behavior, and verification fallback. Load the Explore skill without registering Answer Page and assert that its own addendum covers both a missing skill and a same-name local override without compatible adapter instructions. Verify that the registered trigger and loaded policies explicitly preserve Explore's text-only exceptions when an ordinary complexity trigger also matches.
 
 Keep the Explore guidance below 4,096 UTF-8 bytes with LF endings and the Answer Page trigger within 600 bytes. Record the final measured trigger size in `docs/answer-pages.md`.
 
-Document the combined workflow in `docs/openspec.md` and the rendering contract in `docs/answer-pages.md`. Include live acceptance cases for a user-facing interaction, an internal architecture investigation, a material refinement, suspended pages, a disabled Answer Page plugin, and unavailable interactive verification.
+Document the combined workflow in `docs/openspec.md` and the rendering contract in `docs/answer-pages.md`. Include live acceptance cases for a user-facing interaction, an internal architecture investigation, a material refinement, a minor clarification matching a flow trigger, suspended pages, a disabled Answer Page plugin, an incompatible local override, and unavailable interactive verification.
 
 Prompt assertions establish that the instructions are delivered. Live acceptance checks establish whether an agent follows them and whether a representative prototype works in the available preview environment.
 
@@ -150,6 +163,7 @@ Prompt assertions establish that the instructions are delivered. Live acceptance
 
 - **[Prompt-only enforcement]** Agents can overlook instructions or resolve competing guidance inconsistently. → Keep ownership explicit, remove contradictory wording, test assembled prompts, and exercise representative Explore sessions.
 - **[Prompt budget pressure]** Additional wording can exceed either existing limit. → Keep detailed prototype guidance in the on-demand adapter, measure both contributions, and preserve the existing budget tests.
+- **[Local skill overrides]** A same-name skill can omit the packaged offline rendering policy. → Preserve local precedence, check the resolved instructions before writing, and use the Explore text fallback when compatibility is absent.
 - **[Visual drift]** A schematic demonstration can imply greater fidelity than the available evidence supports. → Ground the design in current project references, label proposed behavior, and disclose unverified visual assumptions.
 - **[Privacy exposure]** Raw markup and retained draft content can expose sensitive information. → Sanitize before writing, use synthetic data, and inspect both visible content and embedded source.
 - **[Preview compatibility]** A preview environment can restrict controls or CSS behavior. → Use native controls, verify the rendered artifact where possible, and fall back to a checked static storyboard.

@@ -4,11 +4,11 @@
 
 ### Requirement: Lead-owned Explore visual report
 
-The Explore addendum SHALL direct the lead agent to produce one self-contained HTML report with `answer-me-with-html` by default for each substantive investigation. The report SHALL summarize the findings and distinguish observed behavior, proposed behavior, and unresolved questions. Pure fact lookups, minor clarifications, explicit plain-text requests, and suspended answer pages MUST remain text-only.
+The Explore addendum SHALL direct the lead to produce one self-contained HTML report with `answer-me-with-html` by default for each substantive investigation. The report SHALL summarize findings and distinguish observed behavior, proposals, and open questions. Pure fact lookups, minor clarifications that leave the proposal unchanged, explicit plain-text requests, and suspended pages MUST stay text-only. These exceptions SHALL override automatic page triggers.
 
 #### Scenario: Substantive investigation receives a visual report
 
-- **GIVEN** answer pages are available and have not been suspended
+- **GIVEN** a compatible answer-page skill is available and answer pages have not been suspended
 - **WHEN** the user asks how a proposed change could work without explicitly requesting HTML
 - **THEN** the lead agent produces one HTML report summarizing the investigation in the user's language
 - **AND** the report distinguishes established facts from the lead agent's interpretation and proposed design
@@ -24,6 +24,13 @@ The Explore addendum SHALL direct the lead agent to produce one self-contained H
 - **WHEN** the user requests a single verifiable fact or a minor clarification that leaves the proposal unchanged
 - **THEN** the lead agent answers in text without creating or updating a report
 
+#### Scenario: A minor clarification matches an automatic page trigger
+
+- **GIVEN** an Explore investigation already has a report and the automatic answer-page trigger is active
+- **WHEN** the user asks the lead agent to repeat the previously proposed sequence of state transitions without changing the proposal
+- **THEN** the lead agent answers in text even though the explanation matches the ordinary flow or state-machine trigger
+- **AND** it neither creates a report nor updates the existing report
+
 #### Scenario: The user requests plain text
 
 - **WHEN** the user explicitly requests a plain-text answer to a substantive Explore question
@@ -35,19 +42,38 @@ The Explore addendum SHALL direct the lead agent to produce one self-contained H
 - **WHEN** the user continues a substantive Explore investigation
 - **THEN** the lead agent provides the chat answer without automatically creating or updating a report
 
+### Requirement: Explore report availability and fallback
+
+The Explore addendum SHALL preserve project and user skill precedence and require a compatible offline adapter policy before any report write. If `answer-me-with-html` is missing, its resolved instructions lack that policy, or rendering fails after permitted retries, the lead MUST preserve the chat answer, state that no report was produced, and omit missing or stale report links and presentation cards.
+
 #### Scenario: A report cannot be produced
 
 - **WHEN** the answer-page skill is unavailable or rendering fails after the permitted retries
 - **THEN** the lead agent preserves the chat answer and states that no report was produced
 - **AND** it does not present a missing or stale report as the result of the investigation
 
+#### Scenario: A local skill overrides the packaged adapter
+
+- **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the packaged skill
+- **AND** the resolved skill lacks a compatible policy for offline rendering, workspace-confined writes, and bounded Explore prototypes
+- **WHEN** a substantive Explore investigation qualifies for a report
+- **THEN** the lead agent respects the local skill's precedence and performs no report writes or rendering
+- **AND** it preserves the chat answer, states that no report was produced, and presents no report link or card
+
+#### Scenario: A previous report exists when the adapter becomes unavailable
+
+- **GIVEN** an Explore investigation already has a report
+- **WHEN** a material refinement requires an update and the resolved answer-page skill lacks a compatible offline adapter policy
+- **THEN** the lead agent leaves the existing report unchanged and provides the updated answer in chat
+- **AND** it states that no report was produced for the refinement and does not present the previous report as current
+
 ### Requirement: Material refinements update the existing Explore report
 
-When a substantive follow-up changes the proposal, the lead agent SHALL update the existing report at the same workspace path and repeat the applicable verification checks. It MUST preserve the existing delegation and answer-page suspension rules.
+When a substantive follow-up changes the proposal and remains eligible for a report, the lead agent SHALL update the existing report at the same workspace path and repeat the applicable verification checks. It MUST preserve the existing delegation, answer-page suspension, and report availability rules.
 
 #### Scenario: A new constraint changes the proposal
 
-- **GIVEN** an Explore investigation already has a report and delegation remains active
+- **GIVEN** an Explore investigation already has a report, a compatible answer-page skill is available, and delegation and answer pages remain active
 - **WHEN** the user supplies a constraint that changes the proposed interaction
 - **THEN** the lead agent continues the discussion with the same Codex child
 - **AND** it updates the report and its affected prototype states at the existing path
@@ -56,7 +82,7 @@ When a substantive follow-up changes the proposal, the lead agent SHALL update t
 #### Scenario: A separate investigation starts
 
 - **GIVEN** a report exists for an earlier investigation
-- **WHEN** the user starts a different substantive investigation
+- **WHEN** the user starts a different substantive investigation that qualifies for a report
 - **THEN** the lead agent creates a separate report without overwriting the earlier investigation
 
 ### Requirement: Explore report writes are confined to temporary answer artifacts
@@ -65,7 +91,7 @@ The Explore addendum SHALL permit the lead agent to write only the report draft,
 
 #### Scenario: The lead agent prepares a report
 
-- **WHEN** a substantive Explore answer qualifies for a visual report
+- **WHEN** a substantive Explore answer qualifies for a visual report and a compatible offline adapter policy is available
 - **THEN** the lead agent can create the temporary report artifacts without requesting separate permission to capture a change
 - **AND** all report-related writes remain under the workspace `.tmp/answers/` directory
 
