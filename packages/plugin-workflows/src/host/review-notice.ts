@@ -323,6 +323,7 @@ export function deliverReviewNotice(agent: Agent, notice: ReviewNotice, childId:
           }
         | undefined
       const status = controller?.status?.(agent.id)
+      if (status?.state === 'PAUSED' || status?.state === 'COMPLETED') return false
       if (
         status?.state !== undefined &&
         status.state !== 'absent' &&

@@ -342,6 +342,7 @@ export interface ContinuousExecutionManagerOptions {
   ) => Promise<boolean> | boolean
   readonly goalController?: (sessionId: string) =>
     | {
+        suppress?: boolean
         notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
       }
     | undefined
@@ -2533,6 +2534,9 @@ export class ContinuousExecutionManager implements ExecutionService {
           }
           try {
             const controller = this.options.goalController?.(liveRecipient)
+            if (controller?.suppress === true) {
+              return { state: base, changed: false, result: undefined }
+            }
             if (typeof controller?.notify === 'function') {
               await controller.notify(liveRecipient, {
                 kind: 'worker-event',

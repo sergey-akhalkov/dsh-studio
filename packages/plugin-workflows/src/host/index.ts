@@ -2169,14 +2169,10 @@ export function apply(
           notify?: (id: string, event: Record<string, unknown>) => Promise<void>
         }>('goalController')
         const status = controller?.status?.(sessionId)
-        if (
-          status?.state === undefined ||
-          status.state === 'absent' ||
-          status.state === 'COMPLETED' ||
-          status.state === 'PAUSED'
-        ) {
+        if (status?.state === undefined || status.state === 'absent') {
           return undefined
         }
+        if (status.state === 'COMPLETED' || status.state === 'PAUSED') return { suppress: true }
         return controller?.notify === undefined
           ? undefined
           : { notify: controller.notify.bind(controller) }
@@ -2347,6 +2343,9 @@ export function apply(
           return 'goal completion refused: the session workspace is unavailable; the goal stays active.'
         }
         const sessionId = String(input.agent.session.id)
+        if (typeof awaitObservations === 'function') {
+          await awaitObservations(workspace, sessionId)
+        }
         const definitions = await definitionsFor(workspace)
         const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
         let goalEpoch: string | undefined

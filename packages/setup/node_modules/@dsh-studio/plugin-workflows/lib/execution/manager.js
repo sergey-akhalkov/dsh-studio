@@ -1972,6 +1972,9 @@ export class ContinuousExecutionManager {
                     };
                     try {
                         const controller = this.options.goalController?.(liveRecipient);
+                        if (controller?.suppress === true) {
+                            return { state: base, changed: false, result: undefined };
+                        }
                         if (typeof controller?.notify === 'function') {
                             await controller.notify(liveRecipient, {
                                 kind: 'worker-event',

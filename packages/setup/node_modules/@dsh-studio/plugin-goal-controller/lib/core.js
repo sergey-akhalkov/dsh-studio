@@ -437,7 +437,6 @@ function applyCompletedOutcome(record, goal, now, evidence) {
         retryCount: 0,
         lastFailureSignature: undefined,
         repeatedFailureCount: 0,
-        uncertainEffects: undefined,
         progress,
         nextAction: record.verification !== undefined
             ? 'Verify the completion proposal against the accepted criteria for the current revision.'
@@ -452,7 +451,7 @@ function applyCompletedOutcome(record, goal, now, evidence) {
 function reconcileGoalState(previous, goal, event, options) {
     const now = options.now;
     if (previous === undefined || previous.goalId !== goal.id) {
-        let record = createRecord(previous?.sessionId ?? options.sessionId ?? '', goal, now, options.explicitRoundLimit ?? previous?.explicitRoundLimit);
+        let record = createRecord(previous?.sessionId ?? options.sessionId ?? '', goal, now, options.explicitRoundLimit);
         if (goal.phase === 'paused') {
             record = withDefined(record, {
                 state: 'PAUSED',
@@ -826,6 +825,9 @@ function claimAttempt(record, goal, now, options) {
         return { record, start: false };
     if (goal.phase !== 'active')
         return { record, start: false };
+    if (record.explicitRoundLimit !== undefined && goal.roundsStarted >= record.explicitRoundLimit) {
+        return { record, start: false, reason: 'explicit owner round limit reached' };
+    }
     if (goal.roundsStarted >= goal.maxGoalRounds)
         return { record, start: false };
     const nextId = options.nextId ?? (() => `attempt-${now}-${record.retryCount}`);
@@ -1189,8 +1191,9 @@ export function decide(input) {
         }
     }
     if (event.kind === 'dependency-cleared') {
-        const resolved = (event.blockerResolved ?? options.blockerResolved ?? false) === true &&
-            (event.evidence?.length ?? 0) > 0;
+        const resolved = options.blockerResolved !== undefined
+            ? options.blockerResolved === true
+            : event.blockerResolved === true && (event.evidence?.length ?? 0) > 0;
         if (record.state !== 'WAITING_USER' || record.blocker === undefined) {
             return {
                 record,
@@ -1296,7 +1299,7 @@ export function decide(input) {
     }
     if (event.kind === 'owner-message' || event.kind === 'owner-input') {
         if (record.state === 'WAITING_USER') {
-            const resolved = event.blockerResolved ?? options.blockerResolved ?? false;
+            const resolved = options.blockerResolved ?? event.blockerResolved ?? false;
             if (resolved) {
                 record = withDefined(record, {
                     state: 'READY',
@@ -1645,7 +1648,30 @@ export function decide(input) {
     }
     // Explicit waiting/paused/completed states do not admit model rounds.
     if (record.state === 'WAITING_USER') {
-        if (event.kind === 'dependency-cleared' ||
+        if (options.blockerResolved === true && record.blocker !== undefined) {
+            record = withDefined(record, {
+                state: 'READY',
+                blocker: undefined,
+                nextDueAt: now,
+                nextAction: 'Dependency resolution observed; continue eligible work automatically.',
+                lastDecision: {
+                    at: now,
+                    code: 'dependency-cleared',
+                    reason: 'independent blocker resolver observed resolution',
+                },
+            });
+            changed = true;
+            if (goal.phase === 'blocked') {
+                return {
+                    record,
+                    changed: true,
+                    startAttempt: false,
+                    goalAction: { kind: 'resume' },
+                    reason: 'blocker resolution observed; resume blocked goal',
+                };
+            }
+        }
+        else if (event.kind === 'dependency-cleared' ||
             (event.kind === 'owner-resume' && (event.blockerResolved ?? options.blockerResolved) === true)) {
             // handled above; defensive
         }

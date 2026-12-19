@@ -503,39 +503,6 @@ const SAFE_REPLAY_TOOLS = new Set([
   'work_checkpoint',
 ])
 
-function stableArgs(value: unknown): string {
-  let parsed: unknown = value
-  if (typeof value === 'string') {
-    try {
-      parsed = JSON.parse(value)
-    } catch {
-      return value.trim()
-    }
-  }
-  const seen = new Set<unknown>()
-  const walk = (input: unknown): unknown => {
-    if (input === null || typeof input !== 'object') return input
-    if (seen.has(input)) return '[circular]'
-    seen.add(input)
-    if (Array.isArray(input)) return input.map(walk)
-    const record = input as Record<string, unknown>
-    return Object.fromEntries(
-      Object.keys(record)
-        .sort()
-        .map((key) => [key, walk(record[key])]),
-    )
-  }
-  try {
-    return JSON.stringify(walk(parsed))
-  } catch {
-    return String(value)
-  }
-}
-
-function toolFingerprint(name: string, args: unknown): string {
-  return `${name}|${stableArgs(args)}`
-}
-
 /** Successful non-idempotent tool calls from one admitted attempt. */
 function inspectUncertainEffects(
   agent: Agent,
@@ -544,7 +511,7 @@ function inspectUncertainEffects(
 ): string[] {
   const events = knownEvents ?? trySessionEvents(agent)
   if (events === undefined) return []
-  const calls = new Map<string, { name: string; args: string }>()
+  const calls = new Map<string, string>()
   const outcome = new Map<string, 'ok' | 'failed' | 'interrupted'>()
   for (let index = Math.max(0, goalMessageIndex); index < events.length; index += 1) {
     const event = events[index]
@@ -556,7 +523,7 @@ function inspectUncertainEffects(
         arguments?: unknown
       }
       if (typeof data.callId !== 'string' || typeof data.name !== 'string') continue
-      calls.set(data.callId, { name: data.name, args: stableArgs(data.arguments) })
+      calls.set(data.callId, data.name)
     } else if (event.type === 'tool/result') {
       const message = event.data.message as unknown as {
         toolCallId?: unknown
@@ -575,12 +542,12 @@ function inspectUncertainEffects(
     }
   }
   const effects: string[] = []
-  for (const [callId, call] of calls) {
+  for (const [callId, name] of calls) {
     // A call whose result never reached the journal may already have executed;
     // treat only a recorded failure as safe to ignore.
     if (outcome.get(callId) === 'failed') continue
-    if (SAFE_REPLAY_TOOLS.has(call.name)) continue
-    effects.push(`${call.name}|${call.args}`)
+    if (SAFE_REPLAY_TOOLS.has(name)) continue
+    effects.push(name)
   }
   return effects
 }
@@ -603,15 +570,20 @@ export function detectExplicitRoundLimit(events: readonly SessionEvent[]): numbe
     call.ok = ok
     if (!ok) return
     const value = call.args?.max_goal_rounds
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) return
+    const limit =
+      typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
     if (call.name === 'update_goal' && call.args?.action === 'edit') {
-      if (currentGoalId === undefined || call.args?.goal_id === currentGoalId) explicit = value
+      if (
+        limit !== undefined &&
+        (currentGoalId === undefined || call.args?.goal_id === currentGoalId)
+      )
+        explicit = limit
     } else if (
       call.name === 'create_goal' &&
       callId === lastCreateCallId &&
       currentGoalId !== undefined
     ) {
-      explicit = value
+      explicit = limit
     }
   }
   for (const event of events) {
@@ -638,7 +610,7 @@ export function detectExplicitRoundLimit(events: readonly SessionEvent[]): numbe
     } else if (event.type === 'goal/change') {
       const data = event.data as unknown as {
         operation?: string
-        goal?: { id?: string; phase?: string }
+        goal?: { id?: string; phase?: string; maxGoalRounds?: number }
       }
       if (data.operation === 'create') {
         currentGoalId = data.goal?.id
@@ -650,7 +622,11 @@ export function detectExplicitRoundLimit(events: readonly SessionEvent[]): numbe
           Number.isSafeInteger(value) &&
           value > 0
             ? value
-            : undefined
+            : typeof data.goal?.maxGoalRounds === 'number' &&
+                Number.isSafeInteger(data.goal.maxGoalRounds) &&
+                data.goal.maxGoalRounds > 0
+              ? data.goal.maxGoalRounds
+              : undefined
       } else if (data.operation === 'clear' || data.operation === 'complete') {
         currentGoalId = undefined
         explicit = undefined
@@ -1140,7 +1116,14 @@ export class GoalControllerRuntime {
     if (state.disposed || this.host.agents.get(agent.id) !== agent) return
     const now = this.now()
     await this.ensureRecord(state)
-    const goal = this.readGoal(agent)
+    let goal: GoalView | undefined
+    try {
+      goal = this.host.goals.get(agent)
+    } catch (error) {
+      this.host.logger?.warn?.(`goal-controller: goal service read failed: ${String(error)}`)
+      this.scheduleTimer(state, now + this.config.reconcileIntervalMs)
+      return
+    }
     const previousRecord = state.record
     const events = sessionEvents(agent)
     const explicitRoundLimit = detectExplicitRoundLimit(events)
@@ -1167,7 +1150,10 @@ export class GoalControllerRuntime {
       (event.kind === 'owner-resume' ||
         event.kind === 'owner-message' ||
         event.kind === 'owner-input' ||
-        event.kind === 'dependency-cleared') &&
+        event.kind === 'dependency-cleared' ||
+        event.kind === 'timer' ||
+        event.kind === 'reconcile' ||
+        event.kind === 'startup') &&
       previousRecord?.blocker !== undefined &&
       this.deps.resolveBlocker !== undefined
     ) {
@@ -1177,7 +1163,12 @@ export class GoalControllerRuntime {
           blocker: previousRecord.blocker,
           event,
         })
-        blockerResolved = resolution === true || resolution === 'resolved'
+        blockerResolved =
+          resolution === true || resolution === 'resolved'
+            ? true
+            : resolution === false || resolution === 'unresolved'
+              ? false
+              : undefined
       } catch {
         blockerResolved = false
       }
@@ -1280,8 +1271,11 @@ export class GoalControllerRuntime {
     }
     const cancelCause =
       decision.cancelAttempt === true && record.state === 'PAUSED' ? 'user' : 'technical'
+    const replacedAttempt =
+      previousAttempt !== undefined && record.attempt?.id !== previousAttempt.id
     if (
       decision.cancelAttempt === true ||
+      replacedAttempt ||
       (previousAttempt !== undefined && record.attempt === undefined)
     ) {
       if (previousAttempt !== undefined) this.removeInboxMessage(agent, previousAttempt.messageId)
@@ -1448,20 +1442,36 @@ export class GoalControllerRuntime {
   ): Promise<{ record: ExecutionRecord; goal?: GoalView } | undefined> {
     const state = this.states.get(agent.id)
     if (state === undefined) return undefined
-    state.applyingGoalMutation += 1
+    const mutate = (operation: () => GoalView): GoalView => {
+      state.applyingGoalMutation += 1
+      try {
+        return operation()
+      } finally {
+        state.applyingGoalMutation -= 1
+      }
+    }
+    const failedRecord = (reason: string): ExecutionRecord => ({
+      ...record,
+      state: 'READY',
+      nextDueAt: this.now(),
+      nextAction: `Completion projection deferred: ${reason}`,
+      lastDecision: { at: this.now(), code: 'completion-deferred', reason },
+    })
     try {
       let updated: GoalView | undefined
       if (action.kind === 'pause') {
         if (goal.phase === 'active') {
-          updated = this.host.goals.pause(agent, goalRef(goal))
+          updated = mutate(() => this.host.goals.pause(agent, goalRef(goal)))
           if (agent.status === 'running') this.cancelAgent(agent, 'user')
         }
       } else if (action.kind === 'block') {
         if (goal.phase === 'active') {
-          updated = this.host.goals.block(agent, goalRef(goal), {
-            code: action.code,
-            message: action.message,
-          })
+          updated = mutate(() =>
+            this.host.goals.block(agent, goalRef(goal), {
+              code: action.code,
+              message: action.message,
+            }),
+          )
         }
       } else if (action.kind === 'complete') {
         if (goal.phase !== 'complete') {
@@ -1483,17 +1493,27 @@ export class GoalControllerRuntime {
               }
             }
           }
-          updated = this.host.goals.complete(agent, goalRef(goal))
+          const latest = this.readGoal(agent)
+          if (latest === undefined || latest.id !== goal.id || latest.revision !== goal.revision) {
+            this.enqueue(state, { event: { kind: 'reconcile' } })
+            return {
+              record: failedRecord('the goal changed while completion was being verified'),
+              ...(latest === undefined ? {} : { goal: latest }),
+            }
+          }
+          updated = mutate(() => this.host.goals.complete(agent, goalRef(goal)))
         }
       } else if (action.kind === 'resume') {
         if (goal.phase === 'blocked' || goal.phase === 'paused') {
-          updated = this.host.goals.resume(agent, goalRef(goal))
+          updated = mutate(() => this.host.goals.resume(agent, goalRef(goal)))
         }
       } else if (action.kind === 'edit-cap') {
         if (goal.roundsStarted >= goal.maxGoalRounds || action.maxGoalRounds > goal.maxGoalRounds) {
-          updated = this.host.goals.edit(agent, goalRef(goal), {
-            maxGoalRounds: action.maxGoalRounds,
-          })
+          updated = mutate(() =>
+            this.host.goals.edit(agent, goalRef(goal), {
+              maxGoalRounds: action.maxGoalRounds,
+            }),
+          )
         }
       }
       if (updated === undefined) return { record }
@@ -1539,9 +1559,7 @@ export class GoalControllerRuntime {
         `goal-controller: goal action ${action.kind} failed: ${String(error)}`,
       )
       // Stale revision or rejected transition: re-evaluate from authoritative goal state.
-      return { record }
-    } finally {
-      state.applyingGoalMutation -= 1
+      return { record: action.kind === 'complete' ? failedRecord(String(error)) : record }
     }
   }
 
@@ -1663,6 +1681,14 @@ export class GoalControllerRuntime {
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
     const agent = payload.agent
+    const pausedState = this.states.get(agent.id)
+    if (pausedState?.record?.state === 'PAUSED') {
+      const synthetic = payload.messages.find((message) => {
+        const kind = (message.source as unknown as { kind?: unknown } | undefined)?.kind
+        return typeof kind === 'string' && kind !== 'user'
+      })
+      if (synthetic !== undefined) return { kind: 'reject' }
+    }
     const submitted = payload.messages.find((message) => {
       const source = message.source as unknown as { kind?: string }
       return source.kind === 'goal'
@@ -1760,13 +1786,10 @@ export class GoalControllerRuntime {
     if (guardState !== undefined) {
       await this.ensureRecord(guardState)
       const uncertain = guardState.record?.uncertainEffects
-      if (uncertain !== undefined && uncertain.length > 0 && !SAFE_REPLAY_TOOLS.has(exec.name)) {
-        const fingerprint = toolFingerprint(exec.name, exec.arguments)
-        if (uncertain.includes(fingerprint)) {
-          return {
-            kind: 'deny',
-            reason: `Goal Controller: this ${exec.name} call may repeat an uncertain external effect from an interrupted attempt. Inspect actual artifacts and results first, then use a different safe action instead of blindly repeating it.`,
-          }
+      if (uncertain?.includes(exec.name) === true && !SAFE_REPLAY_TOOLS.has(exec.name)) {
+        return {
+          kind: 'deny',
+          reason: `Goal Controller: this ${exec.name} call may repeat an uncertain external effect from an interrupted attempt. Inspect actual artifacts and results first, then use a different safe action instead of blindly repeating it.`,
         }
       }
     }
@@ -1836,6 +1859,15 @@ export class GoalControllerRuntime {
     if (args?.outcome !== 'done') return
     const goal = this.readGoal(exec.agent)
     if (goal === undefined || goal.phase !== 'active') return
+    const attempt = state.record?.attempt
+    if (
+      attempt === undefined ||
+      attempt.status !== 'admitted' ||
+      attempt.goalId !== goal.id ||
+      attempt.revision !== goal.revision
+    ) {
+      return
+    }
     const verified = Array.isArray(args.verified)
       ? args.verified.filter((value): value is string => typeof value === 'string')
       : []
@@ -1905,16 +1937,15 @@ export class GoalControllerRuntime {
       const turn = event.data.turn
       state.turnHasGoalRound = false
       if (classified.outcome === 'aborted-user') {
+        const goal = this.readGoal(state.agent)
         if (
-          state.record !== undefined &&
-          state.record.state !== 'PAUSED' &&
-          state.record.state !== 'COMPLETED'
+          goal !== undefined &&
+          goal.phase !== 'complete' &&
+          state.record?.state !== 'PAUSED' &&
+          state.record?.state !== 'COMPLETED'
         ) {
-          const goal = this.readGoal(state.agent)
-          if (goal !== undefined && goal.phase === 'active') {
-            this.enqueue(state, { event: { kind: 'owner-stop' } })
-            return
-          }
+          this.enqueue(state, { event: { kind: 'owner-stop' } })
+          return
         }
       }
       if (
@@ -2094,7 +2125,12 @@ export class GoalControllerRuntime {
         if (!unfinished) continue
         try {
           const resolved = await controller.resolveAgent(item.sessionId)
-          if (resolved.agent !== undefined) {
+          if (resolved.error !== undefined || resolved.agent === undefined) {
+            failed = true
+            this.host.logger?.warn?.(
+              `goal-controller: cold discovery could not restore session "${item.sessionId}": ${String(resolved.error ?? 'no agent')}`,
+            )
+          } else {
             await this.attach(resolved.agent)
             resumed += 1
           }
@@ -2296,7 +2332,13 @@ export function apply(ctx: Context, config?: Config): void {
       const checker = ctx.get('goalControllerBlockerVerifier') as
         | { verify?: (value: unknown) => Promise<BlockerCheck> | BlockerCheck }
         | undefined
-      if (checker?.verify === undefined) return { ok: true }
+      if (checker?.verify === undefined) {
+        return {
+          ok: false,
+          reason:
+            'no independent blocker verifier is available; continue diagnosis and authorized work instead of waiting for the owner',
+        }
+      }
       return checker.verify(input)
     },
     completionGuard: (input) => {
@@ -2305,7 +2347,13 @@ export function apply(ctx: Context, config?: Config): void {
             check?: (value: unknown) => Promise<string | undefined> | string | undefined
           }
         | undefined
-      return guard?.check?.(input)
+      if (guard?.check === undefined) {
+        if (ctx.get('workflowsDefinitions') !== undefined) {
+          return 'goal completion refused: the Workflows completion guard is unavailable; the goal stays active.'
+        }
+        return undefined
+      }
+      return guard.check(input)
     },
     externalVerifier: () =>
       ctx.get('goalControllerVerifier') as unknown as

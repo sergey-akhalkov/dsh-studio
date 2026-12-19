@@ -236,6 +236,8 @@ export function deliverReviewNotice(agent, notice, childId) {
         if (agent.status === 'idle') {
             const controller = ctx.get?.('goalController');
             const status = controller?.status?.(agent.id);
+            if (status?.state === 'PAUSED' || status?.state === 'COMPLETED')
+                return false;
             if (status?.state !== undefined &&
                 status.state !== 'absent' &&
                 status.state !== 'COMPLETED' &&

@@ -141,7 +141,7 @@ describe('always-on contract budget', () => {
   it('states the goal-controller execution policy in the existing section', () => {
     const section = contract.split('## Recover instead of repeating')[1] ?? ''
     expect(section).toContain('`job_output(wait: true)`')
-    expect(section).toContain('three consecutive rounds')
+    expect(section).toContain('one checkable user-only obstacle')
     expect(section).toContain('user-only')
     expect(section).toContain('not menu')
     expect(section).toContain('Runtime permission never blocks')

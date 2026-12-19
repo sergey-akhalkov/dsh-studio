@@ -31,6 +31,41 @@ function roundsEnv(name) {
 }
 
 export function apply(ctx) {
+  const workspace = process.env.GC_WORKSPACE
+  ctx.provide('goalControllerBlockerVerifier', {
+    verify: async (input) => {
+      const proposal = input?.proposal ?? {}
+      const ok =
+        proposal.category === 'mfa' &&
+        typeof proposal.action === 'string' &&
+        proposal.action.includes('MFA') &&
+        typeof proposal.ownerOnlyReason === 'string' &&
+        proposal.ownerOnlyReason.length >= 12 &&
+        Array.isArray(proposal.alternativesChecked) &&
+        proposal.alternativesChecked.length > 0 &&
+        Array.isArray(proposal.dependentWork) &&
+        proposal.dependentWork.length > 0 &&
+        Array.isArray(proposal.evidence) &&
+        proposal.evidence.length > 0 &&
+        proposal.independentWorkRemaining === false
+      return ok
+        ? { ok: true }
+        : { ok: false, reason: 'the proposal does not prove an owner-only dependency' }
+    },
+  })
+  ctx.provide('goalControllerBlockerResolver', {
+    resolve: async () => {
+      if (workspace === undefined) return 'unresolved'
+      const marker = join(workspace, '.local-owner-mfa-approval.json')
+      if (!existsSync(marker)) return 'unresolved'
+      try {
+        const approval = JSON.parse(readFileSync(marker, 'utf8'))
+        return approval?.approvedBy === 'local-owner' ? 'resolved' : 'unresolved'
+      } catch {
+        return 'unresolved'
+      }
+    },
+  })
   const verifier = process.env.GC_VERIFIER
   let verifierCalled = false
   if (verifier === 'outage_then_ok') {
@@ -83,7 +118,6 @@ export function apply(ctx) {
   }, 30)
 
   async function run() {
-    const workspace = process.env.GC_WORKSPACE
     const stateFile = process.env.GC_STATE_FILE
     let sessionId = process.env.GC_SESSION_ID
     let fresh = false
