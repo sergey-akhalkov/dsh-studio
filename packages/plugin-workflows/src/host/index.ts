@@ -8480,7 +8480,13 @@ export function apply(
     if (!runReplaceable(current, run)) return current
     // Once a run is completed, a losing advance resuming after the winner
     // committed never republishes it or mutates its terminal diagnostics.
-    if (current.status === 'completed') return current
+    // The one explicit transition is verification reopening for a later write.
+    if (
+      current.status === 'completed' &&
+      !(run.definition.id === 'verify' && run.status === 'running')
+    ) {
+      return current
+    }
     // A resume replaced this snapshot's lifecycle; its stale advance must not
     // touch the resumed state.
     if (generation !== undefined && generation !== runGeneration(run.id)) return current
