@@ -19551,6 +19551,122 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(added.some((instruction) => instruction.includes('review:auth:section:2'))).toBe(false)
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
+
+  it('refuses an exceptional round until the canonical commit guard is selected', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(changeDir, 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
+    }
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const findings =
+          activations.length === 1
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime, userQuestions: true })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const started = await runStart(host, {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+    })
+    expect(started).toContain('started')
+    await waitFor(async () => {
+      const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return record.verdict === 'FINDINGS'
+    }, 30_000)
+    const blockedBytes = await readFile(recordPath, 'utf8')
+    const override = {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+      requestOwnerOverride: true,
+    }
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // A comment-only hook is not an executable guard either.
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(
+      join(dir, '.githooks', 'pre-commit'),
+      '#!/bin/sh\n# exec pnpm reviews:check --staged\n',
+      'utf8',
+    )
+    git('config', 'core.hooksPath', '.githooks')
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // The canonical tracked guard is selected and verifiable: one exceptional
+    // owner-authorized round now starts.
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    const authorized = await runStart(host, override)
+    expect(authorized).toContain('started')
+    await waitFor(() => activations.length >= 2, 30_000)
+    expect(activations).toHaveLength(2)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
 })
 
 describe('agent archive integration review requirement', () => {
