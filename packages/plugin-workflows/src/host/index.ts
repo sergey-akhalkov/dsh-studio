@@ -7144,6 +7144,9 @@ export function apply(
         const session = agent.session
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
+        if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
+          invalidateWorktreeDigest(workspace)
+        }
         if (!ownedCalls.has(String(exec.callId))) bumpExternalActivity(String(session.id))
         const resultBaseline = implementationBaseline.get(String(session.id))
         if (resultBaseline?.pending !== undefined) resultBaseline.tainted = true
