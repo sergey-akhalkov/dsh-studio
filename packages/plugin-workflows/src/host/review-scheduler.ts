@@ -1696,7 +1696,7 @@ export class ReviewScheduler {
               : undefined
           const fresh =
             candidateScope !== undefined
-              ? request.prepared.scopeDigest === candidateScope
+              ? request.prepared.scopeDigest === candidateScope || candidate.digest === taskDigest
               : candidate.digest === taskDigest
           if (fresh) {
             effective = candidate

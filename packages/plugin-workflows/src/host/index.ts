@@ -9969,14 +9969,30 @@ export function apply(
         // for one explicit unit and the exact blocking settlement it was asked
         // about. Consume it here only after revalidating that full binding.
         let ownerOverrideConsumed = false
-        if (storedRound !== undefined && storedRound.verdict !== 'PASS') {
+        let overrideSettlement = storedRound
+        if (
+          overrideSettlement === undefined &&
+          sectionValue !== undefined &&
+          sectionValue.covered.length === 1 &&
+          sectionValue.covered[0] !== undefined
+        ) {
+          const legacy = await readSettledReviewRound({
+            workspace,
+            definition: reviewDefinition,
+            step,
+            change,
+            recordId: sectionValue.covered[0].id,
+          }).catch(() => undefined)
+          if (legacy !== undefined && legacy.verdict !== 'PASS') overrideSettlement = legacy
+        }
+        if (overrideSettlement !== undefined && overrideSettlement.verdict !== 'PASS') {
           const grantId =
             typeof reviewRun.context.ownerOverrideGrant === 'string'
               ? reviewRun.context.ownerOverrideGrant
               : undefined
           const grant = grantId === undefined ? undefined : ownerOverrideGrants.get(grantId)
           if (grantId !== undefined && grant !== undefined) {
-            const covered = storedRound.covered
+            const covered = overrideSettlement.covered
             const matches =
               sameWorkspace(grant.workspace, workspace) &&
               grant.session === reviewRun.session &&
@@ -9984,9 +10000,9 @@ export function apply(
               grant.rule === reviewIdentityOf(reviewDefinition, step) &&
               grant.phase === reviewPhase(spec.scope, spec.phase) &&
               grant.change === change &&
-              grant.recordPath === storedRound.recordPath &&
-              grant.digest === storedRound.digest &&
-              grant.verdict === storedRound.verdict &&
+              grant.recordPath === overrideSettlement.recordPath &&
+              grant.digest === overrideSettlement.digest &&
+              grant.verdict === overrideSettlement.verdict &&
               grant.taskIds.length === covered.length &&
               grant.taskIds.every((id) => covered.includes(id)) &&
               (grant.taskId === undefined || grant.taskId === recordId)
@@ -16755,23 +16771,40 @@ export function apply(
                 : [taskIdValue]
             let blocking: SettledReviewRound | undefined
             try {
-              blocking =
-                reviewStep.review?.scope === 'task'
-                  ? await readSettledReviewRound({
-                      workspace,
-                      definition,
-                      step: reviewStep,
-                      change: changeName,
-                      ...(taskIdValue === undefined ? {} : { recordId: taskIdValue }),
-                      ...(context.section === undefined ? {} : { covered }),
-                    })
-                  : await settledWholeScopeOf(
-                      workspace,
-                      definition,
-                      reviewStep,
-                      changeName,
-                      reviewTimeoutMs(),
-                    )
+              if (reviewStep.review?.scope === 'task') {
+                blocking = await readSettledReviewRound({
+                  workspace,
+                  definition,
+                  step: reviewStep,
+                  change: changeName,
+                  ...(taskIdValue === undefined ? {} : { recordId: taskIdValue }),
+                  ...(context.section === undefined ? {} : { covered }),
+                })
+                // An upgraded single-task section may still carry its legacy
+                // task-scoped verdict as the authoritative settlement.
+                if (
+                  blocking === undefined &&
+                  context.section !== undefined &&
+                  covered.length === 1 &&
+                  covered[0] !== undefined
+                ) {
+                  blocking = await readSettledReviewRound({
+                    workspace,
+                    definition,
+                    step: reviewStep,
+                    change: changeName,
+                    recordId: covered[0],
+                  })
+                }
+              } else {
+                blocking = await settledWholeScopeOf(
+                  workspace,
+                  definition,
+                  reviewStep,
+                  changeName,
+                  reviewTimeoutMs(),
+                )
+              }
             } catch {
               blocking = undefined
             }
