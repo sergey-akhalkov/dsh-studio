@@ -16611,14 +16611,18 @@ export function apply(
       if (configured === '' || isAbsolute(configured)) return false
       const hooksDir = resolve(workspace, configured)
       if (!isInside(resolve(workspace), hooksDir)) return false
+      const expectedDir = resolve(workspace, '.githooks')
+      if (hooksDir !== expectedDir) return false
       const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8')
+      const expected = await readFile(join(expectedDir, 'pre-commit'), 'utf8')
+      if (hook.replaceAll('\r\n', '\n') !== expected.replaceAll('\r\n', '\n')) return false
       const executable = hook
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter((line) => line !== '' && !line.startsWith('#'))
-      return executable.some((line) =>
-        /^(?:exec\s+)?pnpm\s+reviews:check\s+--staged(?:\s|$)/u.test(line),
-      )
+      // The canonical guard must end in the blocking exec of the audit, so
+      // an unreachable line or a suppressed audit result is never accepted.
+      return executable.at(-1) === 'exec pnpm reviews:check --staged'
     } catch {
       return false
     }
@@ -16758,6 +16762,26 @@ export function apply(
           (row.sessions ?? [row.session]).includes(sessionId),
         )
         const starts: DueReviewStart[] = []
+        const taskDefinition = definitions.find((entry) => entry.id === 'task-review')
+        const taskStep = taskDefinition?.steps.find((entry) => entry.executor === 'review')
+        const currentUnitsByChange = new Map<string, readonly ReviewUnit[] | undefined>()
+        const currentUnitsOf = async (
+          change: string,
+        ): Promise<readonly ReviewUnit[] | undefined> => {
+          if (!currentUnitsByChange.has(change)) {
+            currentUnitsByChange.set(
+              change,
+              taskDefinition === undefined || taskStep === undefined
+                ? undefined
+                : await reviewUnits(
+                    workspace,
+                    change,
+                    taskUnitSettlementOf(workspace, taskDefinition, taskStep),
+                  ).catch(() => undefined),
+            )
+          }
+          return currentUnitsByChange.get(change)
+        }
         for (const row of rows) {
           let selector: { readonly task?: string; readonly section?: string } | undefined = {}
           if (row.unit === 'tasks') {
@@ -16771,7 +16795,44 @@ export function apply(
           }
           const label = row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit
           const live = uncoveredDueReviews([row], feed.live, []).length === 0
-          const settledEntry = feed.settled.find((entry) => settledReviewCovers(entry, row))
+          let settledEntry = feed.settled.find((entry) => settledReviewCovers(entry, row))
+          if (
+            settledEntry !== undefined &&
+            !live &&
+            row.unit === 'tasks' &&
+            (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR')
+          ) {
+            // Task due rows carry coverage, not the current digest: verify the
+            // blocking settlement against the live binding before suppressing.
+            const taskId = row.unitKey?.startsWith('task:')
+              ? row.unitKey.slice('task:'.length)
+              : undefined
+            const sectionHash = row.unitKey?.startsWith('section:')
+              ? row.unitKey.slice('section:'.length)
+              : undefined
+            const units = await currentUnitsOf(row.change)
+            const currentUnit = units?.find((entry) => {
+              if (sectionHash !== undefined) {
+                return (
+                  entry.section !== undefined && sectionRecordId(entry.section.key) === sectionHash
+                )
+              }
+              if (taskId === undefined) return false
+              return entry.section === undefined
+                ? entry.missing.some((task) => task.id === taskId)
+                : entry.covered.length === 1 && entry.covered[0]?.id === taskId
+            })
+            const currentSettled = currentUnit?.settled
+            const matchesCurrent =
+              currentSettled !== undefined &&
+              ((settledEntry.verdict === 'FINDINGS' && currentSettled.verdict === 'FINDINGS') ||
+                (settledEntry.verdict === 'ERROR' &&
+                  currentSettled.verdict === 'ERROR' &&
+                  currentSettled.failureClass === settledEntry.failureClass))
+            if (!matchesCurrent) {
+              settledEntry = undefined
+            }
+          }
           // A live review is reported as live. A current PASS is not due; a
           // current blocking verdict is reported with its stored disposition
           // instead of being silently skipped or started.

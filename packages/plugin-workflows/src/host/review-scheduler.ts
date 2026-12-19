@@ -1718,6 +1718,7 @@ export class ReviewScheduler {
     }).catch(() => undefined)
     let effective = settled
     let bindingDigest = digest
+    let bindingScope: string | undefined
     // A single-task section upgraded from a task-scoped record keeps that
     // record authoritative at its original binding until a section verdict
     // replaces it: a current task FINDINGS or terminal ERROR still suppresses.
@@ -1744,18 +1745,20 @@ export class ReviewScheduler {
             typeof candidate.record.scopeDigest === 'string'
               ? candidate.record.scopeDigest
               : undefined
+          const legacyScope =
+            candidateScope === undefined
+              ? undefined
+              : await this.host.legacyTaskScopeDigest?.(request, only.id).catch(() => undefined)
           const fresh =
             candidateScope !== undefined
               ? request.prepared.scopeDigest === candidateScope ||
                 candidate.digest === taskDigest ||
-                (await this.host
-                  .legacyTaskScopeDigest?.(request, only.id)
-                  .then((scope) => scope !== undefined && scope === candidateScope)
-                  .catch(() => false))
+                (legacyScope !== undefined && legacyScope === candidateScope)
               : candidate.digest === taskDigest
           if (fresh) {
             effective = candidate
             bindingDigest = taskDigest
+            bindingScope = legacyScope
           }
         }
       }
@@ -1769,7 +1772,9 @@ export class ReviewScheduler {
     // Any other verdict suppresses only while its applicable binding matches:
     // scopeDigest when recorded, otherwise the prepared reviewed digest.
     const matched =
-      (recordScope !== undefined && request.prepared.scopeDigest === recordScope) ||
+      (recordScope !== undefined &&
+        (request.prepared.scopeDigest === recordScope ||
+          (bindingScope !== undefined && bindingScope === recordScope))) ||
       effective.digest === bindingDigest
         ? effective
         : undefined
