@@ -220,7 +220,7 @@ export function apply(ctx) {
               ctx.goals.edit(
                 agent,
                 { id: goal.id, revision: goal.revision },
-                { objective: 'Edited acceptance objective' },
+                { objective: 'Edited acceptance objective with goal-artifact.txt' },
               )
               log('OBJECTIVE_EDITED')
             }

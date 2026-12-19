@@ -742,20 +742,23 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       check(
         checks,
         'new wake used edited objective at new revision',
-        /MOCK WAKE round=2 rev=2 objective=Edited acceptance objective/.test(outcome.log),
+        /MOCK WAKE round=2 rev=2 objective=Edited acceptance objective with goal-artifact\.txt/.test(
+          outcome.log,
+        ),
       )
       check(
         checks,
         'completion verified against edited criteria',
         record?.state === 'COMPLETED' &&
-          record?.objective === 'Edited acceptance objective' &&
+          record?.objective === 'Edited acceptance objective with goal-artifact.txt' &&
           Array.isArray(record?.criteria) &&
-          (record?.criteria as string[] | undefined)?.[0] === 'Edited acceptance objective',
+          (record?.criteria as string[] | undefined)?.[0] ===
+            'Edited acceptance objective with goal-artifact.txt',
       )
       check(
         checks,
         'artifact reflects edited objective',
-        artifact.includes('Edited acceptance objective'),
+        artifact.includes('Edited acceptance objective with goal-artifact.txt'),
       )
       check(
         checks,
