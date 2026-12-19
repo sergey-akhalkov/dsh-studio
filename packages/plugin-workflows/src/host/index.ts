@@ -14096,6 +14096,13 @@ export function apply(
           backgroundTask(workspace, 'definitions', async () => {
             await loadDefinitions(workspace)
           })
+          // Any tool can be a configured tool.pre-execute trigger, so a cold
+          // catalog must not silently skip rule evaluation. Fail closed and
+          // prepare the catalog in the background; the caller retries immediately.
+          return {
+            kind: 'deny',
+            reason: 'workflows state is being prepared; retry the call',
+          }
         }
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
