@@ -8478,15 +8478,6 @@ export function apply(
     // A completed-soft run is terminal without its review: a late reviewer
     // publication must never restore its open step or drop the violation.
     if (!runReplaceable(current, run)) return current
-    // Once a run is completed, a losing advance resuming after the winner
-    // committed never republishes it or mutates its terminal diagnostics.
-    // The one explicit transition is verification reopening for a later write.
-    if (
-      current.status === 'completed' &&
-      !(run.definition.id === 'verify' && run.status === 'running')
-    ) {
-      return current
-    }
     // A resume replaced this snapshot's lifecycle; its stale advance must not
     // touch the resumed state.
     if (generation !== undefined && generation !== runGeneration(run.id)) return current
@@ -8999,6 +8990,7 @@ export function apply(
       try {
         const stored = await readAuthenticatedRun(targetWorkspace, runId, auth)
         if (stored === undefined) return
+        if (stored.status === 'completed') return
         const step = stored.steps.find((entry) => entry.id === stepId)
         if (
           step === undefined ||
