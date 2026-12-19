@@ -176,6 +176,14 @@ Execution mechanisms:
 
 Independent implementation lanes: snapshot performance (index/snapshot engine, git/review-snapshot integration), run acceleration (critical-path/dependency scheduler, preventive preparation, reviewer efficiency), performance acceptance (benchmark/metrics/SLO regression harness). Host integration and shared contracts remain one owner to avoid conflicts in the large central module.
 
+## Stage 1 API probe evidence
+
+Read-only probe of the installed `@deepseek-ai/dsh-session`, `dsh-agent` and `dsh-tools` declarations in the plugin dependency fixture (`packages/plugin-workflows/node_modules/@deepseek-ai`):
+
+- `dsh-session/lib/types/index.d.ts:230-232` marks `Session.snapshotEvents()` as deprecated for new synchronous event reads; `SessionStore` exposes seeded create/restore (`index.d.ts:402-455`) but no plugin-facing durable replay cursor. Durable inbox splices are projected in `dsh-agent/lib/types/types.d.ts:44-50,97`. Therefore the runtime keeps its own durable inbox/journal/outbox and uses DSH session snapshots only through the existing bounded host seam for reconciliation; when a persisted-but-unapplied or unconfirmed scope remains after restart, protected authority stays unavailable until proven. This is the fallback selected by D2/D9.
+- `dsh-agent/lib/types/runtime-types.d.ts:164-228` exposes `Agent.inbox`, cancellation, and asynchronous `steer(message)` delivery, which the host action dispatcher uses outside handlers. It exposes no API to defer an arbitrary protected tool call for background re-verification/commit before dispatch. Therefore the two-phase guarded executor applies where the host can carry the protected operation safely; otherwise the immediate prepared-retry refusal in D5 is the verified fallback, never a cached blind allow.
+- DSH session-event replay is an existing host seam, not a new durable cursor for plugin-private events; startup workspace/due reconciliation and unresolved-scope fail-closed behavior cover engine-only events. Exact runtime storage remains `.dsh/workflows/runtime` additive files.
+
 ## Risks / Trade-offs
 
 - **Asynchronous start changes contract:** mutation results become submitted/accepted; clients/UI must render request/phase and distinguish submission from durable admission and activation. Mitigation: idempotent request ids, explicit status, cancellation all phases, adapting every caller/test/docs.
