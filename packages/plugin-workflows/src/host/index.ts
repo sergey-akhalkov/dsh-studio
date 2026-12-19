@@ -2672,12 +2672,20 @@ export function apply(
   const definitionLoads = new WorkspaceKeyedMap<{ revision: number; promise: Promise<void> }>()
   /** The registry revision each cached workspace load was built from. */
   const definitionLoadRevisions = new WorkspaceKeyedMap<number>()
+  /** A failed load is not a ready empty catalog; protected commands stay closed. */
+  const definitionLoadFailed = new WorkspaceKeyedMap<boolean>()
   /** The load sequence per workspace; a superseded load may not publish. */
   const definitionLoadIds = new WorkspaceKeyedMap<number>()
   const loadDefinitions = (workspace: string): Promise<void> => {
     const revision = definitionsRegistry.revision
     const existing = definitionLoads.get(workspace)
-    if (existing !== undefined && existing.revision === revision) return existing.promise
+    if (
+      existing !== undefined &&
+      existing.revision === revision &&
+      definitionLoadFailed.get(workspace) !== true
+    ) {
+      return existing.promise
+    }
     if (pluginDisposed) return Promise.resolve()
     const loadId = (definitionLoadIds.get(workspace) ?? 0) + 1
     definitionLoadIds.set(workspace, loadId)
@@ -2694,6 +2702,7 @@ export function apply(
       }
       definitionsByWorkspace.set(workspace, definitions)
       definitionLoadRevisions.set(workspace, revision)
+      definitionLoadFailed.set(workspace, false)
     }
     const promise = (async () => {
       try {
@@ -2751,6 +2760,7 @@ export function apply(
       } catch (error) {
         if (!pluginDisposed) {
           publish([])
+          definitionLoadFailed.set(workspace, true)
           console.error(
             `workflows: the definitions could not be loaded (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
           )
@@ -2769,6 +2779,37 @@ export function apply(
       if (definitionLoadRevisions.get(workspace) === definitionsRegistry.revision) break
     }
     return [...(definitionsByWorkspace.get(workspace) ?? [])]
+  }
+  /**
+   * Ready definitions for a latency-bounded handler: synchronous when loaded,
+   * otherwise one short wait for the in-flight load. Undefined means the
+   * catalog is not proven ready, so a protected command must fail closed now.
+   */
+  const definitionsForBounded = async (
+    workspace: string,
+    budgetMs = 200,
+  ): Promise<Definition[] | undefined> => {
+    const loaded = definitionsByWorkspace.get(workspace)
+    if (
+      loaded !== undefined &&
+      definitionLoadRevisions.get(workspace) === definitionsRegistry.revision &&
+      definitionLoadFailed.get(workspace) !== true
+    ) {
+      return [...loaded]
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const raced = await Promise.race([
+        definitionsFor(workspace).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), budgetMs)
+        }),
+      ])
+      if (raced === undefined || definitionLoadFailed.get(workspace) === true) return undefined
+      return raced
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
   /** Start one run for an active trigger; persistence happens before success. */
   const startDefinitionRun = async (
@@ -4075,8 +4116,25 @@ export function apply(
   /** The turn-start implementation fingerprint, so a shell-only code edit still counts. */
   const implementationBaseline = new Map<
     string,
-    { readonly turn: number; readonly fingerprint?: string }
+    {
+      readonly turn: number
+      readonly fingerprint?: string
+      readonly pending?: Promise<string | undefined>
+      tainted?: boolean
+    }
   >()
+  /** Read a turn-start Git fingerprint without ever waiting for Git. */
+  const baselineFingerprintOf = (
+    session: string,
+    turn: number,
+  ): { readonly fingerprint?: string; readonly uncertain: boolean } => {
+    const entry = implementationBaseline.get(session)
+    if (entry === undefined || entry.turn !== turn) return { uncertain: false }
+    return {
+      uncertain: entry.tainted === true,
+      ...(entry.fingerprint === undefined ? {} : { fingerprint: entry.fingerprint }),
+    }
+  }
   /** Session-scoped live lane assignments per change; an exit removes its entry. */
   const laneAssignments = new Map<string, Map<string, Map<string, LaneAssignment>>>()
   /** Reservation ownership by child handle, independent of the lane assignment. */
@@ -6269,33 +6327,47 @@ export function apply(
           }
           // A new root turn starts against the implementation state it inherited:
           // comparing it at the close catches a shell edit no write was observed for.
+          // The Git walk runs in the background; the model never waits for it.
           if (
             previousTurn !== payload.turn ||
             implementationBaseline.get(sessionId)?.turn !== payload.turn
           ) {
             if (origin === 'root') {
-              let fingerprint: string | undefined
-              try {
-                // The turn's own stop cancels the repository walk instead of
-                // holding the step open for it.
-                fingerprint = await trace.measure('fingerprint', () =>
-                  implementationFingerprint(activeWorkspace, defaultGit, payload.signal),
-                )
-              } catch (error) {
-                if (payload.signal?.aborted === true) {
-                  if (executionService.enabled) {
-                    await executionService
-                      .stopSession(activeWorkspace, sessionId, 'owner_stop')
-                      .catch(() => undefined)
-                  }
-                  return delegate()
-                }
-                throw error
-              }
+              const pending = Promise.resolve().then(() =>
+                implementationFingerprint(activeWorkspace, defaultGit, payload.signal),
+              )
               implementationBaseline.set(sessionId, {
                 turn: payload.turn,
-                ...(fingerprint === undefined ? {} : { fingerprint }),
+                pending,
+                tainted: false,
               })
+              void pending.then(
+                (fingerprint) => {
+                  const current = implementationBaseline.get(sessionId)
+                  if (current?.pending !== pending) return
+                  const tainted = fingerprint === undefined || current.tainted === true
+                  implementationBaseline.set(sessionId, {
+                    turn: payload.turn,
+                    ...(tainted ? { tainted: true } : {}),
+                    ...(fingerprint === undefined ? {} : { fingerprint }),
+                  })
+                },
+                (error: unknown) => {
+                  const current = implementationBaseline.get(sessionId)
+                  if (current?.pending === pending) {
+                    implementationBaseline.set(sessionId, { turn: payload.turn, tainted: true })
+                  }
+                  if (payload.signal?.aborted === true) {
+                    if (executionService.enabled) {
+                      void executionService
+                        .stopSession(activeWorkspace, sessionId, 'owner_stop')
+                        .catch(() => undefined)
+                    }
+                  } else {
+                    publishListenerError(activeWorkspace, error)
+                  }
+                },
+              )
             } else {
               implementationBaseline.delete(sessionId)
             }
@@ -6337,7 +6409,11 @@ export function apply(
             trace.begin('intent')
             const intentAborted = (): boolean => payload.signal?.aborted === true
             const classification = classifyIntent(text)
-            const definitions = await definitionsFor(activeWorkspace)
+            const definitions = await definitionsForBounded(activeWorkspace)
+            if (definitions === undefined) {
+              trace.end('intent')
+              return delegate()
+            }
             if (intentAborted()) {
               trace.end('intent')
               return delegate()
@@ -6599,15 +6675,12 @@ export function apply(
               if (tickedChanges.length > 0) {
                 laneEarlyTurns.set(sessionId, payload.turn)
                 const calls = sessionToolCalls.get(sessionId) ?? []
-                const baseline = implementationBaseline.get(sessionId)
-                const baselineFingerprint =
-                  baseline !== undefined && baseline.turn === payload.turn
-                    ? baseline.fingerprint
-                    : undefined
+                const baseline = baselineFingerprintOf(sessionId, payload.turn)
+                const baselineFingerprint = baseline.fingerprint
                 let currentFingerprint: string | undefined
                 try {
                   currentFingerprint =
-                    baselineFingerprint === undefined
+                    baseline.uncertain || baselineFingerprint === undefined
                       ? undefined
                       : await implementationFingerprint(activeWorkspace, defaultGit, signal)
                 } catch (error) {
@@ -6617,7 +6690,8 @@ export function apply(
                 }
                 if (signal.aborted) return delegate()
                 const implementationChanged =
-                  currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint
+                  baseline.uncertain ||
+                  (currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint)
                 const codeChanged =
                   implementationChanged ||
                   codeChangedThisTurn(calls, activeWorkspace, payload.turn) ||
@@ -6666,14 +6740,15 @@ export function apply(
           }
           // The owner's first live event after a load adopts each stranded
           // host-ended review once; another session's event never consumes it.
-          await adoptInterruptedReviews(
+          // Adoption and recovery never hold the model step behind store I/O.
+          void adoptInterruptedReviews(
             activeWorkspace,
             sessionId,
             payload.agent,
             payload.turn,
             eventRequestedAt,
             payload.signal,
-          )
+          ).catch((error: unknown) => publishListenerError(activeWorkspace, error))
         }
       } catch (error) {
         // A phase cut off by a throw is measured work, not an unfinished step:
@@ -6787,6 +6862,8 @@ export function apply(
         const session = agent.session
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
+        const resultBaseline = implementationBaseline.get(String(session.id))
+        if (resultBaseline?.pending !== undefined) resultBaseline.tainted = true
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
         // A failed tagged start assigns nothing and releases the pending or
         // already-bound reservation; a successful one is bound on its scoped
@@ -12575,6 +12652,14 @@ export function apply(
         }
         const workspace = workspaceFor(services, agent.session)
         if (workspace === undefined) return await next()
+        const preExecuteBaseline = implementationBaseline.get(sessionId)
+        const preExecuteTurn = entryTurn ?? turns.get(sessionId)
+        if (
+          preExecuteBaseline?.pending !== undefined &&
+          preExecuteBaseline.turn === preExecuteTurn
+        ) {
+          preExecuteBaseline.tainted = true
+        }
         if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
           const sequence = pendingCallSeq.get(String(exec.callId))
           if (sequence !== undefined && isRecord(exec.arguments)) {
@@ -12602,7 +12687,15 @@ export function apply(
             `checkpoint:${String(exec.callId)}`,
           )
         }
-        const definitions = await definitionsFor(workspace)
+        // Loaded definitions are synchronous; an in-flight cold load gets one
+        // millisecond-scale wait, otherwise the protected command fails closed.
+        const definitions = await definitionsForBounded(workspace)
+        if (definitions === undefined) {
+          return {
+            kind: 'deny' as const,
+            reason: 'workflows definitions are still loading; retry the call',
+          }
+        }
         // A signal-less call after a reload cannot see its turn's stop unless
         // the journal names the open turn; with none and the owner executing,
         // the review start is left pending for the next owner event.
@@ -13566,8 +13659,6 @@ export function apply(
         const workspace = workspaceFor(services, agent.session)
         if (workspace === undefined) return await next()
         const sessionId = String(agent.session.id)
-        const assignment = await executionService.resolveChangeLeadBySession(workspace, sessionId)
-        if (assignment === undefined) return await next()
         const writePaths = new Set<string>()
         const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments })
         if (intent !== undefined) {
@@ -13590,13 +13681,15 @@ export function apply(
           name: exec.name,
           arguments: exec.arguments,
         })
+        for (const path of shell.paths) writePaths.add(path)
+        if (writePaths.size === 0 && !shell.escaped) return await next()
+        const assignment = await executionService.resolveChangeLeadBySession(workspace, sessionId)
+        if (assignment === undefined) return await next()
         if (shell.escaped) {
           return managedMergeFailure(
             'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
           )
         }
-        for (const path of shell.paths) writePaths.add(path)
-        if (writePaths.size === 0) return await next()
         const fold = (value: string): string => {
           const normalized = normalize(resolve(value)).replaceAll('\\', '/').replace(/\/+$/u, '')
           return process.platform === 'win32' ? normalized.toLowerCase() : normalized
@@ -13945,15 +14038,15 @@ export function apply(
     if (texts.length > 0) return texts.join('\n')
     // A shell edit leaves no write observation; compare the implementation state
     // the turn started from with the state at this close.
-    const baseline = implementationBaseline.get(session)
-    const baselineFingerprint =
-      baseline !== undefined && baseline.turn === turn ? baseline.fingerprint : undefined
+    const baseline = baselineFingerprintOf(session, turn)
+    const baselineFingerprint = baseline.fingerprint
     const currentFingerprint =
-      baselineFingerprint === undefined
+      baseline.uncertain || baselineFingerprint === undefined
         ? undefined
         : await implementationFingerprint(workspace, defaultGit)
     const implementationChanged =
-      currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint
+      baseline.uncertain ||
+      (currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint)
     const codeChanged =
       implementationChanged ||
       codeChangedThisTurn(calls, workspace, turn) ||
@@ -15584,14 +15677,14 @@ export function apply(
         // The owner's first live event after a reload may be this close: adopt a
         // stranded host-ended review here, after ordinary same-unit starts had
         // their precedence in the dispatch above.
-        await adoptInterruptedReviews(
+        void adoptInterruptedReviews(
           workspace,
           sessionId,
           payload.agent,
           payload.turn,
           turnRequestedAt,
           stopSignal,
-        )
+        ).catch((error: unknown) => publishListenerError(workspace, error))
         // Advance every run first: an owned tool step (the review start) must
         // dispatch for every newly checked task before one close is refused.
         const advanced = new Map<string, WorkflowRun>()

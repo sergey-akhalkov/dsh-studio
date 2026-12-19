@@ -1415,7 +1415,6 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     for (const phase of [
       'queue-wait',
       'intent',
-      'fingerprint',
       'recorder',
       'listener:agent/pre-step:before',
       'listener:agent/pre-step:after',

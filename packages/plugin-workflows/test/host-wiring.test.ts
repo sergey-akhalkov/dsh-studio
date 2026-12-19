@@ -7945,6 +7945,64 @@ describe('observational event fast lane', () => {
     }
   })
 
+  it('returns pre-step while background adoption is still waiting on the run store', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await runs.writeRun(
+      workspace,
+      runs.createRun({
+        definition: 'existing',
+        trigger: 'turn.stopping',
+        session: 'session-other',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-existing',
+        now: 1_700_000_000_000,
+      }),
+      auth,
+    )
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let paused = false
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.pauseReadFor = (path) => path.includes('/.dsh/workflows/runs/')
+    runStoreFaults.onReadPaused = () => {
+      paused = true
+    }
+    try {
+      await withTimeout(
+        host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 1,
+            messages: [],
+            signal: new AbortController().signal,
+            modelSelection: { provider: 'p', model: 'm' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+        'pre-step background adoption',
+      )
+      await waitFor(async () => paused)
+    } finally {
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      releaseRead()
+    }
+  })
+
   it('keeps two sessions advancing through the full tool lifecycle while admission is held', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -18648,6 +18706,11 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     try {
       await ownerPreStep(host)
       expect(stub.prompts).toHaveLength(0)
+      await waitFor(
+        async () =>
+          (await seeded.runs.readAuthenticatedRun(dir, seeded.id, seeded.auth as never))?.status ===
+          'cancelled',
+      )
       const stored = await seeded.runs.readAuthenticatedRun(dir, seeded.id, seeded.auth as never)
       expect(stored?.status).toBe('cancelled')
       expect(stored?.reason ?? '').toContain('archived')
