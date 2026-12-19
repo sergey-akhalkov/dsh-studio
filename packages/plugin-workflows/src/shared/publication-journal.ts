@@ -1,0 +1,157 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+/**
+ * Durable pending exceptional-publication rollback data. An entry names the
+ * portable approvals one unfinished publication may create or replace; until
+ * the new local verdict commits or rollback completes, those approvals are not
+ * accepted evidence. A missing file means no pending publication; an unreadable
+ * or malformed file fails closed.
+ */
+export const PENDING_PUBLICATION_FILE = '.dsh/workflows/pending-publications.json'
+export const PENDING_PUBLICATION_VERSION = 1
+
+export interface PendingPublicationPath {
+  /** Workspace-relative portable approval path. */
+  readonly path: string
+  /** Original bytes when the attempt replaced an existing approval. */
+  readonly prior?: string
+}
+
+export interface PendingPublication {
+  readonly change: string
+  readonly runId: string
+  readonly paths: readonly PendingPublicationPath[]
+}
+
+export type PendingPublicationsRead =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ok'; readonly publications: readonly PendingPublication[] }
+  | { readonly kind: 'malformed'; readonly error: string }
+
+const CHANGE_SEGMENT = /^openspec\/changes\/([A-Za-z0-9._-]+)\/reviews\/[0-9a-f]{16}\.json$/u
+
+/** The change name one portable approval path belongs to, active or archived. */
+export function portableApprovalChangeOf(path: string): string | undefined {
+  const normalized = path.replaceAll('\\', '/')
+  const archived = /^openspec\/changes\/archive\/[^/]+\/reviews\/[0-9a-f]{16}\.json$/u.test(normalized)
+  if (archived) {
+    const directory = normalized.split('/')[3] ?? ''
+    return directory.replace(/^\d{4}-\d{2}-\d{2}-/, '')
+  }
+  return CHANGE_SEGMENT.exec(normalized)?.[1]
+}
+
+/** Parse the durable publication journal text; any shape fault is malformed. */
+export function parsePendingPublications(raw: string): PendingPublicationsRead {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    return {
+      kind: 'malformed',
+      error: `pending publication journal is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { kind: 'malformed', error: 'pending publication journal must be an object' }
+  }
+  const file = parsed as Record<string, unknown>
+  if (file.v !== PENDING_PUBLICATION_VERSION || !Array.isArray(file.publications)) {
+    return {
+      kind: 'malformed',
+      error: `pending publication journal needs v ${String(PENDING_PUBLICATION_VERSION)} and a publications array`,
+    }
+  }
+  const publications: PendingPublication[] = []
+  for (const candidate of file.publications) {
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+      return { kind: 'malformed', error: 'pending publication entry must be an object' }
+    }
+    const entry = candidate as Record<string, unknown>
+    if (
+      typeof entry.change !== 'string' ||
+      entry.change === '' ||
+      typeof entry.runId !== 'string' ||
+      entry.runId === '' ||
+      !Array.isArray(entry.paths)
+    ) {
+      return { kind: 'malformed', error: 'pending publication entry needs change, runId, and paths' }
+    }
+    const paths: PendingPublicationPath[] = []
+    for (const rawPath of entry.paths) {
+      if (typeof rawPath !== 'object' || rawPath === null || Array.isArray(rawPath)) {
+        return { kind: 'malformed', error: 'pending publication path must be an object' }
+      }
+      const pathEntry = rawPath as Record<string, unknown>
+      if (typeof pathEntry.path !== 'string' || portableApprovalChangeOf(pathEntry.path) === undefined) {
+        return { kind: 'malformed', error: 'pending publication path is not a portable approval path' }
+      }
+      if (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string') {
+        return { kind: 'malformed', error: 'pending publication prior bytes must be a string' }
+      }
+      paths.push({
+        path: pathEntry.path.replaceAll('\\', '/'),
+        ...(pathEntry.prior === undefined ? {} : { prior: pathEntry.prior }),
+      })
+    }
+    publications.push({ change: entry.change, runId: entry.runId, paths })
+  }
+  return { kind: 'ok', publications }
+}
+
+/** Read the pending publication journal of a workspace root. */
+export function readPendingPublications(workspace: string): PendingPublicationsRead {
+  let raw: string
+  try {
+    raw = readFileSync(join(workspace, PENDING_PUBLICATION_FILE), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'none' }
+    return {
+      kind: 'malformed',
+      error: `pending publication journal is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  return parsePendingPublications(raw)
+}
+
+/** The portable approval paths a pending publication withholds for one change. */
+export function pendingApprovalPathsOf(
+  read: PendingPublicationsRead,
+  change: string,
+): ReadonlySet<string> {
+  const paths = new Set<string>()
+  if (read.kind !== 'ok') return paths
+  for (const publication of read.publications) {
+    if (publication.change !== change) continue
+    for (const entry of publication.paths) paths.add(entry.path)
+  }
+  return paths
+}
+
+/**
+ * Whether a staged approval path is covered by a pending publication of its
+ * change. An archived staged path maps to the undated change name, because the
+ * pending journal was written before the archive move.
+ */
+export function stagedApprovalPending(
+  read: PendingPublicationsRead,
+  stagedPath: string,
+): boolean {
+  if (read.kind !== 'ok') return false
+  const normalized = stagedPath.replaceAll('\\', '/')
+  const change = portableApprovalChangeOf(normalized)
+  if (change === undefined) return false
+  const taskFile = normalized.slice(normalized.lastIndexOf('/') + 1)
+  for (const publication of read.publications) {
+    if (publication.change !== change) continue
+    for (const entry of publication.paths) {
+      if (entry.path === normalized) return true
+      if (entry.path.slice(entry.path.lastIndexOf('/') + 1) === taskFile) {
+        const entryChange = portableApprovalChangeOf(entry.path)
+        if (entryChange === change) return true
+      }
+    }
+  }
+  return false
+}

@@ -249,7 +249,6 @@ import {
   resolveReviewQueue,
   resolveReviewTimeoutSource,
   reviewDigest,
-  reviewFreshRoundCommand,
   reviewPhase,
   reviewUnitDigests,
   reviewUnitKey,
@@ -1300,25 +1299,21 @@ export function startingReviewUnitIdOf(
   return undefined
 }
 
-/** The refusal of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, remedies. */
+/** The diagnostic of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, next action. */
 function settledWholeScopeText(
   definition: Definition,
   change: string,
   settled: SettledReviewRound,
 ): string {
-  const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
-  const remedy =
-    settled.verdict === 'FINDINGS'
-      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-      : `fix the findings so the reviewed digest moves, or ${freshRound}`
+  void change
   if (settled.verdict === 'FINDINGS') {
-    return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
+    return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}`
   }
   if (settled.verdict === 'ERROR') {
     const failureClass = settled.record.failureClass
     const detail =
       settled.record.error === undefined ? '' : `: ${settled.record.error.slice(0, 160)}`
-    return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
+    return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`
   }
   return `the ${definition.id} review is settled on PASS at digest ${settled.digest} (record ${settled.recordPath})`
 }
@@ -1329,14 +1324,15 @@ function settledWholeScopeSuppression(
   change: string,
   settled: SettledReviewRound,
 ): string {
+  void change
   // `digest: <hash>` keeps the journal's credential-shape scanner from reading
   // the verdict line as an HTTP Digest credential and redacting the whole row;
   // "digest <word>" would match it, so the remedy does not repeat that shape.
   const remedy =
     settled.verdict === 'FINDINGS'
       ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
-      : 'fix the findings and re-review'
-  return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
+      : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
+  return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}`
 }
 
 /**
@@ -1578,6 +1574,7 @@ function taskUnitSettlementOf(
       verdict: settled.verdict,
       digest: settled.digest,
       recordPath: settled.recordPath,
+      findings: settled.record.findings.length,
       ...(settled.record.failureClass === undefined
         ? {}
         : { failureClass: settled.record.failureClass }),
@@ -1646,12 +1643,20 @@ async function reviewCloseStatus(
       }
       if (verdict !== undefined && verdict !== 'PASS') {
         if (siblingLiveRunId !== undefined) return successorLive()
-        // A settled round surfaces with its verdict, digest, record, and the two
-        // remedies instead of promising a restart the settlement will not start.
+        // A settled round surfaces with its verdict, digest, record, and the next
+        // action instead of promising an ordinary restart the settlement will not start.
         // A current PASS at the unit's path settles it even when this run's
         // recorded evidence named another record.
         const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
         if (settled?.verdict === 'PASS') return undefined
+        if (settled?.verdict === 'FINDINGS') {
+          return {
+            uncovered: [],
+            live: [],
+            needsRepair: [settledWholeScopeText(definition, change, settled)],
+            ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+          }
+        }
         return {
           uncovered: [
             settled === undefined
@@ -1665,10 +1670,18 @@ async function reviewCloseStatus(
     }
     if (state === 'blocked') {
       // A whole-scope FINDINGS settles the step blocked; its own verdict keeps
-      // the close refused with the record and the explicit fresh-round remedy.
+      // the close refused unless a live successor covers it.
       const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
       if (settled !== undefined && settled.verdict !== 'PASS') {
         if (siblingLiveRunId !== undefined) return successorLive()
+        if (settled.verdict === 'FINDINGS') {
+          return {
+            uncovered: [],
+            live: [],
+            needsRepair: [settledWholeScopeText(definition, change, settled)],
+            ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+          }
+        }
         return {
           uncovered: [settledWholeScopeText(definition, change, settled)],
           live: [],
@@ -1680,6 +1693,14 @@ async function reviewCloseStatus(
       if (siblingLiveRunId !== undefined) return successorLive()
       const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
       if (settled !== undefined && settled.verdict !== 'PASS') {
+        if (settled.verdict === 'FINDINGS') {
+          return {
+            uncovered: [],
+            live: [],
+            needsRepair: [settledWholeScopeText(definition, change, settled)],
+            ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+          }
+        }
         return {
           uncovered: [settledWholeScopeText(definition, change, settled)],
           live: [],
@@ -1743,6 +1764,7 @@ async function reviewCloseStatus(
   const rule = reviewerBinding(workspace)?.taskRule
   const live: string[] = []
   const uncovered: string[] = []
+  const needsRepair: string[] = []
   for (const unit of units) {
     // A section whose advertised command would exceed the explicit-start bound
     // expands into per-task units, each carrying its own settlement, so the
@@ -1769,9 +1791,12 @@ async function reviewCloseStatus(
         for (const entry of covering) if (!live.includes(entry.id)) live.push(entry.id)
         continue
       }
-      uncovered.push(
-        reviewUnitText(change, entryUnit, { ...(rule === undefined ? {} : { rule }), openRuns }),
-      )
+      const text = reviewUnitText(change, entryUnit, {
+        ...(rule === undefined ? {} : { rule }),
+        openRuns,
+      })
+      if (entryUnit.settled?.verdict === 'FINDINGS') needsRepair.push(text)
+      else uncovered.push(text)
     }
   }
   // A failed attempt leaves the unit due; its class and attempt count stay
@@ -1783,7 +1808,12 @@ async function reviewCloseStatus(
       ? `The last review attempt on run "${run.id}" failed: ${failed.reason.slice(0, 300)}`
       : undefined
   const causes = [failure, dispatchFailure].filter((text): text is string => text !== undefined)
-  return { uncovered, live, ...(causes.length === 0 ? {} : { failure: causes.join(' ') }) }
+  return {
+    uncovered,
+    live,
+    ...(needsRepair.length === 0 ? {} : { needsRepair }),
+    ...(causes.length === 0 ? {} : { failure: causes.join(' ') }),
+  }
 }
 
 /** Whether a definition is a review gate; those starts are exempt from `maxRuns`. */
@@ -3211,19 +3241,10 @@ export function apply(
             verdict === 'PASS'
               ? stored.reason
               : (() => {
-                  const freshRound = reviewFreshRoundCommand({
-                    definition,
-                    run,
-                    change,
-                    ...(typeof run.context.section === 'string' && run.context.section !== ''
-                      ? { section: run.context.section }
-                      : {}),
-                    ...(recordId === undefined ? {} : { taskId: recordId }),
-                  })
                   const remedy =
                     verdict === 'FINDINGS'
-                      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-                      : `fix the findings so the reviewed digest moves, or ${freshRound}`
+                      ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+                      : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
                   const classSummary = concentratedClassSuffix(recordFindings)
                   const detail =
                     verdict === 'ERROR' && typeof record.error === 'string'
@@ -3250,19 +3271,6 @@ export function apply(
           return setRunStatus(settled, 'blocked', journal.time(), reason)
         }
         const evidence = { kind: 'record', path: recordPath, digest: digest ?? '' }
-        // The fresh-round remedy names the recovered unit, so following it
-        // retries this section or task instead of the first unapproved unit. A
-        // gated flow's shared whole-spec review retries through the built-in
-        // model-startable definition, never the flow that refuses a model start.
-        const retryDefinition = retryReviewDefinitionId(definition)
-        const selector =
-          definition.settings.gate !== 'review'
-            ? ''
-            : typeof run.context.section === 'string' && run.context.section !== ''
-              ? `, section: ${JSON.stringify(sectionSelector(run.context.section))}`
-              : recordId === undefined
-                ? ''
-                : `, task: ${JSON.stringify(recordId)}`
         if (verdict === 'PASS' && digest !== undefined) {
           const declared = reviewStep.evidence ?? { kind: 'declaration' as const }
           const check = await verifyEvidence(declared, {
@@ -3360,7 +3368,7 @@ export function apply(
             ? (record.findings as Array<{ class?: unknown }>)
             : []
           const findings = recordFindings.length
-          const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
+          const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
           return setRunStatus(
             settleStep(run, reviewStep.id, 'blocked', {
               at: journal.time(),
@@ -3384,7 +3392,7 @@ export function apply(
             ? (record.findings as Array<{ class?: unknown }>)
             : []
           const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : ''
-          const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
+          const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`
           return setRunStatus(
             settleStep(run, reviewStep.id, 'blocked', {
               at: journal.time(),
@@ -9831,18 +9839,13 @@ export function apply(
             : { covered: sectionValue.covered.map((entry) => entry.id) }),
         })
         if (storedRound !== undefined) {
-          // An explicit start bypasses the settlement only until its own round
-          // publishes a verdict; once its step carries a record at the unit
-          // path, the normal settlement applies to every later advance — even
-          // when another round later replaced the shared record. The consumed
-          // marker leaves the covered-approval validation active.
-          const stored = reviewRun.steps.find((entry) => entry.id === step.id)
-          const published =
-            stored?.evidence?.kind === 'record' && stored.evidence.path === storedRound.recordPath
-          const explicitPending =
-            reviewRun.context.explicitReview === true &&
-            reviewRun.context.explicitReviewConsumed !== true
-          if (!explicitPending || published) {
+          // An explicit start is selection intent, not authorization: a matching
+          // blocking settlement suppresses it until inputs or coverage move.
+          // A task or section verdict's freshness is decided by the scheduler
+          // against its prepared digest/scopeDigest, so non-PASS task verdicts
+          // are handed there; PASS reuse and whole-scope verdicts settle here.
+          const taskScope = spec.scope === 'task'
+          if (!taskScope || storedRound.verdict === 'PASS') {
             const settledRun = await settleStoredReviewRound({
               run: reviewRun,
               definition: reviewDefinition,
@@ -9851,8 +9854,15 @@ export function apply(
               settled: storedRound,
               now: journal.time(),
             })
-            forgetResumedUnit()
-            return consumeReviewRequest(settledRun)
+            // A local PASS whose portable approval is missing or nonmatching is
+            // not a settlement: leave the unit eligible for an ordinary round.
+            const refusedPass =
+              storedRound.verdict === 'PASS' &&
+              settledRun.steps.find((entry) => entry.id === step.id)?.state !== 'done'
+            if (!refusedPass) {
+              forgetResumedUnit()
+              return consumeReviewRequest(settledRun)
+            }
           }
         } else if (sectionValue !== undefined) {
           // An older section run retires when a newer round covers its checked

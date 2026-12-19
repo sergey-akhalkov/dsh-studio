@@ -1654,8 +1654,10 @@ describe('the review unit steer', () => {
     expect(text).toContain(
       'record .dsh/workflows/records/task-review/change-a/tasks/0123456789abcdef.json',
     )
-    expect(text).toContain('start a fresh round')
-    expect(text).toContain('fix reproduced P0 blockers and defer P1 observations')
+    expect(text).not.toContain('start a fresh round')
+    expect(text).toContain(
+      'repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change',
+    )
     expect(text.length).toBeLessThanOrEqual(900)
   })
 
@@ -1678,8 +1680,8 @@ describe('the review unit steer', () => {
     expect(text).toContain(
       'record .dsh/workflows/records/task-review/change-a/tasks/0123456789abcdef.json',
     )
-    // A heading of any length narrows to its record id in the action.
-    expect(text).toContain(`section: "id:${sectionRecordId(long)}"`)
+    // A settled FINDINGS carries no ordinary fresh-round action.
+    expect(text).not.toContain('workflows(action: "start"')
     expect(text).not.toContain(JSON.stringify(long))
     expect(text.length).toBeLessThanOrEqual(5000)
   })
@@ -1699,7 +1701,9 @@ describe('the review unit steer', () => {
     const text = reviewUnitText('change-a', unit)
     expect(text).toContain('settled on ERROR (invalid-output)')
     expect(text).toContain('digest dddddddddddd…')
-    expect(text).toContain('start a fresh round')
+    expect(text).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
   })
 
   it('names a concentrated class with both next actions in a task and a section refusal', () => {
@@ -1763,7 +1767,7 @@ describe('the review unit steer', () => {
       },
     }
     expect(reviewUnitSummary('change-a', unit)).toBe(
-      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and defer P1 observations in local review records, then start a fresh round explicitly`,
+      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change`,
     )
   })
 
@@ -1858,7 +1862,7 @@ describe('the review unit steer', () => {
     )
     expect(text).toContain('settled on FINDINGS')
     expect(text).toContain(`record ${recordPath}`)
-    expect(text).toContain(`task: "${taskId}"`)
+    expect(text).not.toContain('workflows(action: "start"')
     expect(text).not.toContain('section: "id:')
   })
 

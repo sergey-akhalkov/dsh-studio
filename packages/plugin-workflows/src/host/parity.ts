@@ -869,6 +869,8 @@ export interface ReviewUnitSettlement {
   readonly verdict: 'FINDINGS' | 'ERROR'
   readonly digest: string
   readonly recordPath: string
+  /** P0/P1 finding count recorded by the settled verdict. */
+  readonly findings?: number
   /** The terminal ERROR's failure class, when the verdict is `ERROR`. */
   readonly failureClass?: string
   /** The settled record's repeated finding classes, when any class repeats. */

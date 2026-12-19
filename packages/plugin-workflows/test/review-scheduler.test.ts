@@ -2498,7 +2498,7 @@ describe('review scheduler retries and publication', () => {
     )
     expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
-      'fix reproduced P0 blockers and defer P1 observations in local review records',
+        'repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')

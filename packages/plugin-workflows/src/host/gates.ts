@@ -101,6 +101,8 @@ export interface ReviewCloseInput {
   readonly uncovered: readonly string[]
   /** The live review run ids that cover a due unit. */
   readonly live: readonly string[]
+  /** Current FINDINGS units awaiting repair; they release the close without approval. */
+  readonly needsRepair?: readonly string[]
   /** A failed dispatch the refusal must name, when the host attempted one. */
   readonly failure?: string
 }
@@ -259,7 +261,9 @@ function evaluateReviewClose(
   input: TurnCloseInput,
   review: ReviewCloseInput,
   ownedText: string | undefined,
+  completionOnly: boolean,
 ): TurnCloseOutcome {
+  const needsRepair = review.needsRepair ?? []
   if (review.uncovered.length > 0) {
     const failure = review.failure === undefined ? '' : ` ${review.failure}`
     const owned = ownedText === undefined ? '' : ` ${ownedText}`
@@ -272,6 +276,15 @@ function evaluateReviewClose(
     return reviewRefusal(input, 'review', text)
   }
   if (review.live.length === 0) {
+    if (needsRepair.length > 0 && (ownedText === undefined || completionOnly)) {
+      // Repair handoff: the blocking findings stay visible and unapproved, but
+      // they release the turn instead of steering a fresh review.
+      return {
+        kind: 'allow',
+        run: input.run,
+        reason: 'repair handoff: current FINDINGS await repair; no approval is granted and no reviewer starts until reviewed inputs change or the owner authorizes an exception',
+      }
+    }
     if (ownedText !== undefined) {
       // A host-owned completion gap with no due unit to point at is still
       // refused, never released by a budget.
@@ -320,7 +333,12 @@ export function evaluateTurnClose(input: TurnCloseInput): TurnCloseOutcome {
       input.enabledLegacy,
     )
     if (ownedReview && input.review !== undefined) {
-      return evaluateReviewClose(input, input.review, ownedText)
+      return evaluateReviewClose(
+        input,
+        input.review,
+        ownedText,
+        input.checkpointIssue === undefined && input.completion?.ok === false,
+      )
     }
     // Once the run reached its review obligation the refusal budget no longer
     // exists; a pipeline's earlier main steps keep it until then.

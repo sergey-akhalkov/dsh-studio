@@ -25,7 +25,6 @@ import {
   readReviewRecordFingerprint,
   readSettledReviewRound,
   recordReviewFailure,
-  reviewFreshRoundCommand,
   type SettledReviewRound,
   sectionReviewDigest,
   settleStoredReviewRound,
@@ -1399,10 +1398,9 @@ export class ReviewScheduler {
       entry.request = { ...entry.request, baseline: entry.baseline }
     }
     if (this.disposed || !this.queue.owns(entry.file.id)) return
-    // A settled verdict on the digest this attempt would review is final: a
-    // queued or supervisor retry must not start another reviewer on unchanged
-    // inputs. An unconsumed explicit request stays the owner's fresh round, so a
-    // rejected stored PASS leaves it to dispatch instead of consuming it.
+    // A settled verdict that binds this attempt's inputs is final: a queued,
+    // supervisor, or explicit retry must not start another reviewer while it
+    // matches. A rejected stored PASS is not a settlement, so it dispatches.
     const stored = await this.storedVerdictFor(entry)
     if (stored !== undefined && (await this.settleStoredVerdict(entry, stored))) return
     // The stored-verdict read may have awaited; disposal or a successor can
@@ -1559,31 +1557,26 @@ export class ReviewScheduler {
           }),
     }).catch(() => undefined)
     if (settled === undefined) return undefined
+    // An accepted PASS is historical coverage even after a later source write:
+    // the evidence contract validates its portable approvals, not a new digest.
+    if (settled.verdict === 'PASS') return settled
     const recordScope =
       typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
-    const matched =
-      recordScope !== undefined
-        ? request.prepared.scopeDigest === recordScope
-          ? settled
-          : undefined
-        : settled.digest === digest
-          ? settled
-          : undefined
-    if (matched === undefined) return undefined
-    // An unconsumed explicit request is the owner's deliberate fresh round: a
-    // stored FINDINGS or terminal ERROR must not silently replace it. A matching
-    // PASS published meanwhile still settles the explicit retry.
-    const explicitPending =
-      request.run.context.explicitReview === true &&
-      request.run.context.explicitReviewConsumed !== true
-    if (explicitPending && matched.verdict !== 'PASS') return undefined
-    return matched
+    // Any other verdict suppresses only while its applicable binding matches:
+    // scopeDigest when recorded, otherwise the prepared reviewed digest.
+    return recordScope !== undefined
+      ? request.prepared.scopeDigest === recordScope
+        ? settled
+        : undefined
+      : settled.digest === digest
+        ? settled
+        : undefined
   }
 
   /**
    * Settle the queued attempt from the stored record without a new reviewer.
-   * Returns false when an unconsumed explicit request's PASS was rejected by
-   * the step contract: no round published, so the caller dispatches.
+   * Returns false when a stored PASS was rejected by the step contract with no
+   * replacement verdict: no round is settled, so the caller dispatches.
    */
   private async settleStoredVerdict(
     entry: ScheduledEntry,
@@ -1601,14 +1594,11 @@ export class ReviewScheduler {
         settled,
         now,
       })
-      const accepted =
-        settledRun.steps.find((step) => step.id === entry.request.step.id)?.state === 'done'
-      const explicitPending =
-        entry.request.run.context.explicitReview === true &&
-        entry.request.run.context.explicitReviewConsumed !== true
-      // Only an accepted PASS consumes the explicit request; a rejected one has
-      // published no round, so the owner's fresh round still dispatches.
-      if (!accepted && explicitPending) return false
+      const settledStep = settledRun.steps.find((step) => step.id === entry.request.step.id)
+      const accepted = settledStep?.state === 'done'
+      // A local PASS whose portable approval is missing or nonmatching is not a
+      // settlement: leave the unit eligible for an ordinary round.
+      if (!accepted && settledStep?.settlement === undefined) return false
       const run = accepted ? consumeReviewRequest(settledRun) : settledRun
       const persisted = await this.host.persistRun(entry.workspace, run).then(
         () => true,
@@ -1678,21 +1668,10 @@ export class ReviewScheduler {
     // so the next close reuses the persisted settlement instead of dispatching
     // another reviewer at the unchanged digest.
     const findings = settled.record.findings.length
-    const freshRound = reviewFreshRoundCommand({
-      definition: entry.request.definition,
-      run: entry.run,
-      change: entry.change,
-      ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
-      ...(entry.taskId === undefined
-        ? settled.record.taskId === undefined
-          ? {}
-          : { taskId: settled.record.taskId }
-        : { taskId: entry.taskId }),
-    })
     const remedy =
       settled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-        : `fix the findings so the reviewed digest moves, or ${freshRound}`
+        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+        : 'address the failure; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
     const detail =
       settled.verdict === 'ERROR' && typeof settled.record.error === 'string'
         ? `: ${settled.record.error.slice(0, 160)}`

@@ -2271,7 +2271,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       const steers = host.steers.join('\n')
       expect(steers).toContain('settled on FINDINGS')
-      expect(steers).toContain('start a fresh round')
+      expect(steers).not.toContain('start a fresh round')
       expect(steers).toContain('concentrated classes: state-persistence (2)')
       expect(await stepState()).toBe('blocked')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
@@ -3295,9 +3295,7 @@ describe('due review feed', { timeout: 300_000 }, () => {
       // A reviewer starts for the fresh unit, and the matching FINDINGS record
       // stays authoritative (never replaced by this close).
       expect(host.digests.length).toBeGreaterThanOrEqual(1)
-      expect(
-        host.steers.some((text) => text.includes(firstId) && text.includes('start a fresh round')),
-      ).toBe(true)
+      expect(host.steers.every((text) => !text.includes('start a fresh round'))).toBe(true)
       host.releases[0]?.()
       const stored = JSON.parse(await readFile(recordPath, 'utf8')) as { verdict: string }
       expect(stored.verdict).toBe('FINDINGS')

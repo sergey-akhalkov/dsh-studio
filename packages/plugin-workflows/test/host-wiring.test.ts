@@ -6477,7 +6477,7 @@ describe('turn-close lane dispatch', () => {
         (row) =>
           row.reason === 'run-suppressed' &&
           String(row.detail).includes('settled on FINDINGS') &&
-          String(row.detail).includes('start a fresh round'),
+          String(row.detail).includes('re-review after the reviewed inputs change'),
       ),
     ).toBe(true)
     const runs = await import('../src/host/runs.ts')
@@ -6634,14 +6634,8 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('due review unit(s)')
-    expect(steered(host)).toContain('settled on FINDINGS')
-    expect(steered(host)).toContain('start a fresh round')
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    expect(steered(host)).not.toContain('missing-test (1)')
+    expect(steered(host)).not.toContain('due review unit(s)')
+    expect(steered(host)).not.toContain('start a fresh round')
     expect(await taskRuns(workspace)).toHaveLength(1)
     // An unrelated later write does not reopen the lane verdict.
     await writeFile(join(workspace, 'README.md'), 'an unrelated write\n', 'utf8')
@@ -6774,7 +6768,9 @@ describe('turn-close lane dispatch', () => {
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const text = steered(host)
     expect(text).toContain('settled on ERROR (invalid-output)')
-    expect(text).toContain('start a fresh round')
+    expect(text).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 
