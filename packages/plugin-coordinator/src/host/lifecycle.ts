@@ -341,16 +341,18 @@ export class Coordinator {
   /** Deliver this Session's durable pending outcomes once, oldest first. */
   async #deliverPending(agent: HostAgentLike): Promise<void> {
     const sessionId = agent.session.id
+    const live = this.#deps.agents.get(sessionId)
+    if (live === undefined || live.session.id !== sessionId) return
     let workspace: string
     try {
-      workspace = this.#deps.workingDirectory.get(agent.session)
+      workspace = this.#deps.workingDirectory.get(live.session)
     } catch {
       return
     }
     for (const record of this.#deps.board.pendingDeliveries(sessionId)) {
       if (record.workspace !== workspace) continue
       try {
-        await this.#deliverOne(record.topicId, sessionId, agent)
+        await this.#deliverOne(record.topicId, sessionId)
       } catch (error) {
         this.#log(
           `coordinator: the outcome of ${record.topicId} could not be delivered to ${sessionId} (${error instanceof Error ? error.message : String(error)})`,
@@ -390,14 +392,20 @@ export class Coordinator {
    * was accepted but its marker was not persisted completes the marker from the
    * Session log instead of resending.
    */
-  async #deliverOne(topicId: string, sessionId: string, agent?: HostAgentLike): Promise<boolean> {
+  async #deliverOne(topicId: string, sessionId: string): Promise<boolean> {
     return this.#withLock(`delivery:${deliveryKey(topicId, sessionId)}`, async () => {
       const record = this.#deps.board.delivery(topicId, sessionId)
       if (record === undefined || record.deliveredAt !== undefined) return false
       const topic = this.#deps.board.topic(topicId)
       if (topic === undefined || topic.status !== 'closed') return false
-      const recipient = agent ?? this.#deps.agents.get(sessionId)
-      if (recipient === undefined || !this.#inWorkspace(recipient, topic.workspace)) return false
+      const recipient = this.#deps.agents.get(sessionId)
+      if (
+        recipient === undefined ||
+        recipient.session.id !== sessionId ||
+        !this.#inWorkspace(recipient, topic.workspace)
+      ) {
+        return false
+      }
       const consumed = this.#noticeConsumed(recipient, deliveryNoticeId(topicId, sessionId))
       if (!consumed && !(await this.#sendOutcome(topic, recipient))) return false
       await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() })
@@ -781,9 +789,16 @@ export class Coordinator {
             return this.#unavailableOutcome(topic)
           }
           for (const peer of peers) {
-            if (!this.#inWorkspace(peer, topic.workspace)) continue
+            const recipient = this.#deps.agents.get(peer.session.id)
+            if (
+              recipient === undefined ||
+              recipient.session.id !== peer.session.id ||
+              !this.#inWorkspace(recipient, topic.workspace)
+            ) {
+              continue
+            }
             await deliverNotice(
-              peer,
+              recipient,
               `Coordination topic ${topic.id} opened for ${resource ?? 'the workspace'}: ${bound(question, 800)}\nThe coordinator records the outcome; this notice is not an approval for any action.`,
               `Coordination topic ${topic.id}`,
               undefined,

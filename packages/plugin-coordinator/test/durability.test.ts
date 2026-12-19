@@ -681,4 +681,47 @@ describe('durable outcome delivery', () => {
     await restarted.coordinator.evaluate()
     expect(resumed.injections).toHaveLength(1)
   })
+
+  it('resolves the live recipient by Session ID under the delivery lock after agent replacement', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'First question', 'parser')
+    const second = await harness.escalate(a, 'Second question', 'build')
+    const manager = harness.agents.get(first.coordinator ?? '')
+    if (manager === undefined) throw new Error('the coordinator agent is not live')
+    b.drainInbox()
+    b.injections.length = 0
+    b.followups.length = 0
+    b.status = 'idle'
+
+    const topic1 = first.topicId ?? ''
+    const topic2 = second.topicId ?? ''
+    await harness.decide(manager, topic1, { outcome: 'first settled' })
+    await harness.decide(manager, topic2, { outcome: 'second settled' })
+    expect(harness.board.delivery(topic1, 'root-b')?.deliveredAt).toBeUndefined()
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeUndefined()
+
+    b.status = 'running'
+    const gate = harness.storage.pausePutOnce('deliveries')
+    const adoption = harness.coordinator.adopt(b)
+    await gate.reached
+    const replacement = new FakeAgent('root-b', 'idle')
+    harness.agents.add(replacement)
+    gate.release()
+    await adoption
+
+    expect(b.injections).toHaveLength(1)
+    expect(replacement.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topic1, 'root-b')?.deliveredAt).toBeDefined()
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeUndefined()
+
+    replacement.status = 'running'
+    await harness.coordinator.evaluate()
+    expect(replacement.injections).toHaveLength(1)
+    expect(replacement.followups).toHaveLength(0)
+    expect(textOf(replacement.injections[0])).toContain('second settled')
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeDefined()
+    expect(b.injections).toHaveLength(1)
+  })
 })

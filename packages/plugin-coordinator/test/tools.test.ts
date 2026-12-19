@@ -343,4 +343,25 @@ describe('coordinator tool and notices', () => {
     expect(harness.board.topic(second.topicId ?? '')?.participants).not.toContain(managerId)
     expect(retired.notices()).toHaveLength(0)
   })
+
+  it('injects an opening notice into the current live peer after its agent instance is replaced', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const gate = harness.storage.pausePutOnce('topics')
+    const pending = harness.escalate(a, 'Who builds the parser?', 'parser')
+    await gate.reached
+    b.status = 'idle'
+    const replacement = new FakeAgent('root-b', 'running')
+    harness.agents.add(replacement)
+    await harness.coordinator.adopt(replacement)
+    gate.release()
+    const outcome = await pending
+    expect(outcome.kind).toBe('escalated')
+    expect(harness.board.topic(outcome.topicId ?? '')?.participants).toEqual(['root-a', 'root-b'])
+    expect(b.injections).toHaveLength(0)
+    expect(b.followups).toHaveLength(0)
+    expect(replacement.injections).toHaveLength(1)
+    expect(texts(replacement.injections)[0]).toContain('opened for parser')
+  })
 })
