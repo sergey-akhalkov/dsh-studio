@@ -59,7 +59,7 @@ export class RuntimeCoordinator {
   readonly journal: RuntimeJournal
   readonly leases: LeaseManager
   readonly areaDir: string
-  private started = false
+  private startPromise: Promise<void> | undefined
   private disposed = false
   private drainChain: Promise<void> = Promise.resolve()
   private drainScheduled = false
@@ -97,17 +97,19 @@ export class RuntimeCoordinator {
     this.leases = new LeaseManager(join(options.areaDir, 'leases'), options.ownerId, options.lease)
   }
 
-  async start(): Promise<void> {
-    if (this.started) return
-    this.started = true
-    await this.journal.open()
-    const checkpoint = await this.journal.loadCheckpoint()
-    if (checkpoint !== undefined) {
-      for (const eventId of this.unresolvedEvents) {
-        this.projections.poisonEvent(this.workspaceId, eventId)
+  start(): Promise<void> {
+    if (this.startPromise !== undefined) return this.startPromise
+    this.startPromise = (async () => {
+      await this.journal.open()
+      const checkpoint = await this.journal.loadCheckpoint()
+      if (checkpoint !== undefined) {
+        for (const eventId of this.unresolvedEvents) {
+          this.projections.poisonEvent(this.workspaceId, eventId)
+        }
       }
-    }
-    await this.reconcilePersisted()
+      await this.reconcilePersisted()
+    })()
+    return this.startPromise
   }
 
   /** Reconcile durable journal records that have no applied watermark yet. */
@@ -176,7 +178,7 @@ export class RuntimeCoordinator {
   /** Persist queued events in order, then apply/emit deltas. Safe to call in tests. */
   async drainIntake(): Promise<number> {
     if (this.disposed) return 0
-    if (!this.started) await this.start()
+    await this.start()
     let count = 0
     for (const entry of this.intake.pendingForPersistence()) {
       const event = entry.event
