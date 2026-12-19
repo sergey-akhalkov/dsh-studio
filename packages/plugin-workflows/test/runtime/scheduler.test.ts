@@ -938,4 +938,82 @@ describe('RuntimeScheduler', () => {
     expect(visited).toEqual([1])
     expect(() => new RuntimeScheduler({ maxHeavy: 0 })).toThrow(RangeError)
   })
+
+  it('serves slow-Git review backlog without letting snapshot work starve a gate decision', async () => {
+    const scheduler = new RuntimeScheduler({ maxHeavy: 1 })
+    const blocker = deferred()
+    const started: string[] = []
+    const blockerJob = accepted(
+      scheduler.submit({
+        id: 'slow-git-blocker',
+        priority: PRIORITY.snapshotOrDigest,
+        workspaceId: 'repo',
+        run: async () => {
+          await blocker.promise
+        },
+      }),
+    )
+    const snapshots = Array.from({ length: 5 }, (_, index) =>
+      accepted(
+        scheduler.submit({
+          id: `review-snapshot-${String(index)}`,
+          priority: PRIORITY.snapshotOrDigest,
+          workspaceId: 'repo',
+          resources: ['fullGitWalk:repo'],
+          run: async () => {
+            started.push(`snapshot-${String(index)}`)
+            await flush()
+          },
+        }),
+      ),
+    )
+    const gate = accepted(
+      scheduler.submit({
+        id: 'gate-decision',
+        priority: PRIORITY.gateOrCancel,
+        workspaceId: 'repo',
+        run: async () => {
+          started.push('gate')
+        },
+      }),
+    )
+    blocker.resolve()
+    await Promise.all([
+      blockerJob.promise,
+      ...snapshots.map((entry) => entry.promise),
+      gate.promise,
+    ])
+    expect(started[0]).toBe('gate')
+    expect(started.filter((name) => name.startsWith('snapshot-'))).toHaveLength(5)
+  })
+
+  it('keeps queues and active slots bounded across a simulated multi-hour workload', async () => {
+    let now = 0
+    const scheduler = new RuntimeScheduler({ now: () => now, maxQueueItems: 8, maxHeavy: 2 })
+    let completed = 0
+    for (let minute = 0; minute < 120; minute += 1) {
+      now += 60_000
+      for (let item = 0; item < 5; item += 1) {
+        const job = accepted(
+          scheduler.submit({
+            id: `hour-${String(minute)}-${String(item)}`,
+            priority: PRIORITY.admissionOrPublish,
+            workspaceId: `ws-${String(item % 3)}`,
+            sizeBytes: 128,
+            run: async () => {
+              completed += 1
+            },
+          }),
+        )
+        await job.promise
+      }
+      const stats = scheduler.stats()
+      expect(stats.queued).toBe(0)
+      expect(stats.active).toBe(0)
+      expect(stats.queuedBytes).toBe(0)
+    }
+    expect(completed).toBe(600)
+    expect(scheduler.stats().dispatched).toBe(600)
+    await scheduler.dispose()
+  })
 })
