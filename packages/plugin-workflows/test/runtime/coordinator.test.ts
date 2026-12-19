@@ -1,0 +1,71 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { RuntimeCoordinator } from '../../src/host/runtime/coordinator.ts'
+
+const dirs: string[] = []
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
+})
+
+describe('RuntimeCoordinator', () => {
+  it('submits compact events synchronously and persists/applies them in the background', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const seen: string[] = []
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 7),
+      onEvent: (event) => {
+        seen.push(event.eventId)
+      },
+    })
+    const result = coordinator.submitObservation(
+      'tool/requested',
+      { tool: 'read' },
+      { sessionId: 's1' },
+    )
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.receipt.status).toBe('submitted')
+      expect(result.receipt.durable).toBe(false)
+    }
+    await coordinator.flush()
+    expect(seen).toHaveLength(1)
+    expect(coordinator.metrics().persistedEvents).toBe(1)
+    expect(coordinator.intake.pendingForPersistence()).toHaveLength(0)
+    await coordinator.dispose()
+  })
+
+  it('keeps deliveries idempotent by event id across retries', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 8),
+    })
+    const first = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+    const retry = coordinator.submit({
+      eventId: first.receipt.eventId,
+      workspaceId: 'ws',
+      sessionId: 's1',
+      kind: 'owner/milestone',
+      payload: { kind: 'recovery' },
+    })
+    expect(retry.ok).toBe(true)
+    await coordinator.flush()
+    expect(coordinator.metrics().persistedEvents).toBe(1)
+    await coordinator.dispose()
+  })
+})

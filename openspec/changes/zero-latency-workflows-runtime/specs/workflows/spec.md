@@ -148,3 +148,71 @@ The runtime SHALL preserve existing workflow rules asynchronously: verify reopen
 #### Scenario: Worker unavailable during protected action
 - **WHEN** the worker is stopped or behind while an archive, merge, or goal completion is attempted
 - **THEN** the action is denied immediately with a retryable reason and no PASS, authorization, or protected mutation is fabricated from stale state
+
+### Requirement: Engine execution latency budgets
+Workflows engine phases SHALL meet measured budgets including queue, retries and re-preparation: admission p95 at most 100 ms; warm inputs p95 at most 50 ms and incremental snapshot p95 at most 500 ms; cold snapshot p95 at most 5 s and p99 at most 10 s; activation p95 at most 500 ms; evidence→gate p95 at most 50 ms; gate→next step p95 at most 100 ms; warm engine overhead p95 at most 1.5 s and p99 at most 4 s.
+
+#### Scenario: Warm review starts within engine budget
+- **WHEN** a review trigger fires with a current worktree index and reusable snapshot
+- **THEN** admission, input preparation, activation, evidence publication and gate readiness stay within their phase budgets and the measured warm overhead stays within 1.5 s p95
+
+#### Scenario: Cold incident-shaped preparation
+- **WHEN** no snapshot cache exists for a workspace with 5,901 dirty/untracked files and 62.8 MB of inputs
+- **THEN** full snapshot preparation completes within 5 s p95 and 10 s p99 in the reference benchmark, while a one-file snapshot with a large dirty worktree does not repeat full scans
+
+### Requirement: End-to-end workflow execution latency
+On a fixed benchmark workload with the selected model, workflows SHALL meet trigger-to-actionable-result budgets including provider queue and recovery: task review p95 45 s/p99 90 s; lane/section/spec 90/180 s; integration 180/360 s; verify (no external tests) 15/30 s; retro 45/90 s; intent→action 300 ms/1 s; due→admission 250 ms/1 s; retry after release 500 ms/2 s; recovery 2/5 s. Provider time remains user-visible and is reported separately.
+
+#### Scenario: Full task-review budget
+- **WHEN** an agent completes a task and the runtime prepares, activates and publishes a task review through actionable gate result on the fixed benchmark workload
+- **THEN** the measured trigger-to-actionable-result interval meets the 45 s p95/90 s p99 budget across the run sample
+
+#### Scenario: Slow provider is visible
+- **WHEN** provider queueing or generation time pushes a run past its SLO
+- **THEN** the report attributes the excess to provider time while still counting the full user-visible trigger-to-actionable-result interval and any Workflows retry/recovery time
+
+### Requirement: Critical-path minimization
+Independent preparation operations SHALL execute concurrently as a dependency graph; sequential waiting is permitted only for real data dependencies. All due review lanes SHALL start simultaneously under existing admission rules, shared disk work SHALL be deduplicated, and work blocking close, integration or the next actionable step SHALL receive priority and automatic boosts when a dependent item waits.
+
+#### Scenario: Independent preparation overlaps
+- **WHEN** a review requires history/recovery, Git/digest, evidence/context lookup and context preparation
+- **THEN** independent steps run in parallel and the reviewer is activated as soon as all real dependencies are ready
+
+#### Scenario: Integration review waits on a lane
+- **WHEN** an integration review cannot proceed until a specific task/lane review completes
+- **THEN** that blocking task/lane review receives priority over non-blocking background work
+
+### Requirement: Incremental input preparation
+Input preparation SHALL use one incremental per-worktree index/digest and content-addressed snapshots. Only changed or new entries are rehashed; tracked unchanged inputs use Git identity; watcher signals invalidate but never prove unchanged; canonical digest and mandatory inputs remain complete. Full reconciliation SHALL run only in the background and never per review or handler.
+
+#### Scenario: One changed file
+- **WHEN** a review runs after one file changed in a large clean/dirty workspace
+- **THEN** only that file's content is rehashed and the shared index produces the canonical digest without a full worktree read
+
+### Requirement: Shared computation and deduplication
+Identical digest, history, verification, snapshot and context computations SHALL be single-flight and reusable by all eligible consumers. Multiple reviews of one change SHALL share a base snapshot/preparation when scopes align, while each review retains its own mandatory-input and freshness verification. Duplicate triggers and obsolete preparations SHALL be suppressed or cancelled.
+
+#### Scenario: Five simultaneous reviews
+- **WHEN** five eligible reviews of one change start together
+- **THEN** shared preparation runs once, each review validates its own inputs/freshness, and no competing copies of identical work run
+
+### Requirement: Predictive preparation without early authorization
+The runtime MAY prewarm worktree indexes, digests, context and review inputs before a trigger fires, for example as a task approaches completion. Predictive work SHALL NOT grant PASS, authorization, admission or mark evidence current; every consumer SHALL verify captured generation, freshness and mandatory inputs before publish/activation, and obsolete prewarm SHALL be discarded.
+
+#### Scenario: Prewarm becomes stale
+- **WHEN** the agent edits more files after review inputs were prewarmed
+- **THEN** the stale prewarm is discarded or recomputed, no PASS or authorization is issued, and the real trigger verifies fresh inputs
+
+### Requirement: Reviewer execution efficiency
+Reviewer execution SHALL minimize model work without weakening quality: provide minimal sufficient diff/context/evidence, reuse prepared context, use provider prompt caching where supported, measure model queue/TTFT/tokens/tool calls, and batch or suppress duplicate review triggers with one review per existing section. A faster model or shorter context SHALL be adopted only after demonstrating equivalent P0/PASS review quality.
+
+#### Scenario: Faster model candidate
+- **WHEN** a faster model or reduced context is proposed
+- **THEN** it is enabled only after the fixed review-quality suite demonstrates equivalent P0/PASS/repair/re-review outcomes, with latency/tokens reported alongside
+
+### Requirement: End-to-end performance regression gate
+An isolated reproducible benchmark SHALL replay the incident-shaped workload (5,901 files/62.8 MB, one-file snapshot with large dirty tree, 2,149/10,000 runs, held locks, multiple sessions/processes, cold/warm snapshots, retries/recovery) and fail acceptance on any SLO regression, missing/duplicate trigger, partial snapshot, lost evidence or weakened review. Release validation MUST NOT skip it.
+
+#### Scenario: Performance regression blocks release
+- **WHEN** a candidate increases warm inputs, activation, evidence-to-gate or trigger-to-actionable-result beyond its budget on the benchmark
+- **THEN** the regression gate fails, reports phase distributions, trigger-to-actionable-result, SDLC blocked time, cache/single-flight hits and retry/recovery time, and blocks the release until fixed

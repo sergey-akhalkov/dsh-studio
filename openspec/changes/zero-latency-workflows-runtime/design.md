@@ -15,12 +15,13 @@ The repository stores signed runs as JSON, signed `runs.verified.json` snapshots
 - Eliminate repeated full scans and repeated snapshot/digest work through single-flight, incremental indexes, content-addressed caches and review-input reuse.
 - Make owner-intake observations durable and retryable across turns/restarts with per-event poisoning, plus durable journal/replay semantics for all mandatory events.
 - Provide explicit submitted → accepted → preparing → ready/running/cancelled/failed status so immediate acceptance is never confused with durable admission or reviewer activation.
+- Make actual workflow runs fast: meet trigger-to-actionable-result and SDLC blocked-time SLOs through incremental preparation, conservative predictive prewarm, parallel dependency graph, critical-path priority, shared computation, review batching and efficient reviewer context, without weakening any review/gate rule.
 - Keep existing JSON/HMAC runs, snapshots, PASS/review semantics and workflow rules compatible; use `node:worker_threads`/existing standard libraries only.
 
 **Non-Goals:**
 - Replacing the JSON/HMAC store with a database, adding a daemon/network service or adding a runtime dependency.
 - Reimplementing DSH's agent loop or requiring DSH source changes; integration hooks are isolated and verified as stage-1 tasks with documented fallbacks.
-- Making model inference, reviewer execution or the user's requested command itself faster; only Workflows' own added latency is bounded.
+- Weakening review quality, skipping triggers/evidence, or changing PASS/P0/repair/re-review semantics to gain speed; provider/model inherent latency remains visible and is measured separately, while reviewer context/queue/tool work is in scope for efficiency.
 - Enforcing workflow rules through Workflows' own live gates while developing Workflows; testing uses an isolated profile with the live plugin off.
 
 ## Decisions
@@ -159,6 +160,21 @@ Migration stages with shadow mode (no duplicate reviewers/evidence/authority dur
 3. Ownership by whole scope: read-only handlers/gates consume prepared projections; move verify/retro/review/due/close decisions; move review preparation (index/digest/snapshot/reviewer activation); benchmark incident scenarios.
 4. Protected execution/durability: two-phase protected executor, leases/epochs/fencing/multi-process frontiers, owner-intake durable retry, mutation submitted/accepted results and UI/callers adaptation.
 5. Zero-latency cutover and cleanup: remove legacy synchronous/await paths and feature flag, run full acceptance matrix/load/fault/multi-process/crash tests, update docs/specs, release with live Workflows off independently reviewed. Rollback by feature flag to previous handler path; runtime journal unfinished obligations must be reconciled as above before downgrade.
+
+### D12. Low-latency execution engine (equal completion criterion with zero-latency handlers)
+
+Backgrounding removes harm to DSH but does not improve SDLC speed if a run still takes 9–10 minutes. Measure `trigger-to-actionable-result` (obligation arises → actionable gate/next-step result, including queue, retries, recovery and re-preparation) and `SDLC blocked time` (when the main agent cannot proceed because of Workflows). Targets on the reference benchmark: admission p95≤100 ms; cache-hit inputs p95≤50 ms; incremental snapshot p95≤500 ms; cold incident-shaped snapshot p95≤5 s/p99≤10 s; activation p95≤500 ms; evidence→gate p95≤50 ms; gate→next step p95≤100 ms; warm engine overhead p95≤1.5 s/p99≤4 s. Full-run targets: task review p95 45 s/p99 90 s; lane/section/spec review 90/180 s; integration 180/360 s; verify without external tests 15/30 s; retro 45/90 s; intent→action 300 ms/1 s; due→admission 250 ms/1 s; retry after resource release 500 ms/2 s; active-run recovery 2/5 s. Provider queue/TTFT/tokens are reported separately but remain in user-visible time. Fixed benchmark + chosen model define the measurement; a faster model is adopted only after equivalent P0/PASS/repair/re-review quality is proven.
+
+Execution mechanisms:
+
+- **Incremental Git/snapshot engine:** one per-worktree index/digest; rehash only changed/new inputs; Git identity for unchanged tracked inputs; immutable content-addressed snapshots with manifests; shared base/preparation across reviews with per-review freshness; copy only differences and freeze mandatory inputs; never repeated full `git status`/dirty walks per review.
+- **Dependency-graph parallelism:** run independent history/recovery, Git/digest, evidence lookup and context preparation concurrently; sequential only for real dependencies; all due lanes start simultaneously under existing rules; deduplicate shared disk work.
+- **Conservative predictive preparation:** as the agent edits and approaches task completion, prewarm index/digest/context/review inputs so confirmation near task tick is fast. Prewarm never grants PASS/authorization/admission or marks evidence current; consumer verifies captured generation/inputs; obsolete prewarm is cancelled/discarded; prewarm uses low/bounded priority unless promoted.
+- **Critical-path priority:** dependency-aware priority (P1/P2) boosts work blocking close/integration/next step; integration review prepares as final lanes finish; stale preparation is cancelled; duplicate triggers/reviews suppressed (one review per existing section, compatible preparation shared).
+- **Reviewer efficiency:** provide minimal sufficient diff/context/evidence, reuse prepared context and provider prompt caching, measure model queue/TTFT/token/tool-call counts, batch compatible reviews; preserve all review rules and verify quality before any model change.
+- **Regression gate:** isolated reproducible incident-shaped benchmark (5,901 files/62.8 MB + one-file/large dirty tree, 2,149/10,000 runs, held locks, multi-session/process, cold/warm snapshots, retry/recovery) records phase distributions, SLOs, SDLC blocked time, cache/single-flight hits and retry/recovery; any SLO regression, missing/duplicate trigger, partial snapshot, lost evidence or weakened review blocks release; release validation cannot skip it.
+
+Independent implementation lanes: snapshot performance (index/snapshot engine, git/review-snapshot integration), run acceleration (critical-path/dependency scheduler, preventive preparation, reviewer efficiency), performance acceptance (benchmark/metrics/SLO regression harness). Host integration and shared contracts remain one owner to avoid conflicts in the large central module.
 
 ## Risks / Trade-offs
 
