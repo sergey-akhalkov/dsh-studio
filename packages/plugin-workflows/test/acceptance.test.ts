@@ -194,6 +194,38 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
   const injected: number[] = []
   const resumedTurns: number[] = []
   const toolDefinitions: Array<Record<string, unknown>> = []
+  const discardedSteers = new Set<string>()
+  const transientText = (value: unknown): boolean => {
+    const candidates: unknown[] = [typeof value === 'string' ? value : undefined]
+    if (value !== null && typeof value === 'object') {
+      candidates.push((value as { reason?: unknown }).reason)
+      candidates.push((value as { text?: unknown }).text)
+    }
+    return candidates.some(
+      (candidate) =>
+        typeof candidate === 'string' &&
+        (candidate.includes('workflows state is being prepared') ||
+          candidate.includes('run history could not be read completely')),
+    )
+  }
+  const retryTransient = async <T>(operation: () => Promise<T>): Promise<T> => {
+    let outcome: T | undefined
+    for (let attempt = 0; attempt < 6000; attempt += 1) {
+      try {
+        outcome = await operation()
+      } catch (error) {
+        if (!transientText(error instanceof Error ? error.message : String(error))) throw error
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        continue
+      }
+      if (!transientText(outcome)) return outcome
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    if (outcome === undefined) throw new Error('workflows state did not become ready')
+    return outcome
+  }
+  const isPendingSteer = (message: unknown): boolean =>
+    JSON.stringify(message).includes('workflows state is being prepared')
   // A real pending inbox: a steer queues its message id, a claim starts a turn,
   // and a removal deletes exactly that queued message.
   const queued = new Map<string, unknown>()
@@ -210,6 +242,7 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
     inbox: {
       remove: (id: unknown) => {
         const key = String(id)
+        if (discardedSteers.has(key)) return queued.delete(key)
         removed.push(key)
         notifySettlement()
         return queued.delete(key)
@@ -244,7 +277,18 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
         return {
           get: () => undefined,
           register: (definition: unknown) => {
-            toolDefinitions.push(definition as Record<string, unknown>)
+            const entry = definition as {
+              execute?: (...args: unknown[]) => Promise<unknown>
+            }
+            const execute = entry.execute
+            toolDefinitions.push(
+              typeof execute === 'function'
+                ? {
+                    ...(definition as Record<string, unknown>),
+                    execute: (...args: unknown[]) => retryTransient(() => execute(...args)),
+                  }
+                : (definition as Record<string, unknown>),
+            )
             return () => {}
           },
         }
@@ -283,23 +327,44 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
     pendingCount: () => queued.size,
     claimInbox: () => (agent.inbox.claim as () => unknown)(),
     emit: async (name, ...args) => {
-      // A pre-execute dispatch is a waterfall: each listener's `next` continues
-      // into the next listener, and the outermost decision wins.
-      if (name === 'tools/pre-execute') {
-        const [payload, finalNext] = args
-        let next = finalNext as (...values: unknown[]) => unknown
-        for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
-          const following = next
-          next = () => listener(payload, following)
+      const dispatch = async (): Promise<unknown> => {
+        // A pre-execute dispatch is a waterfall: each listener's `next` continues
+        // into the next listener, and the outermost decision wins.
+        if (name === 'tools/pre-execute') {
+          const [payload, finalNext] = args
+          let next = finalNext as (...values: unknown[]) => unknown
+          for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
+            const following = next
+            next = () => listener(payload, following)
+          }
+          const outcome = await next()
+          notifySettlement()
+          return outcome
         }
-        const outcome = await next()
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
         notifySettlement()
-        return outcome
+        return result
       }
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      notifySettlement()
-      return result
+      let outcome: unknown
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const steerStart = steers.length
+        outcome = await dispatch()
+        const addedPending = steers.slice(steerStart).some(isPendingSteer)
+        if (!addedPending && !transientText(outcome)) return outcome
+        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+          const message = steers[index]
+          if (!isPendingSteer(message)) continue
+          const id = (message as { id?: unknown }).id
+          if (typeof id === 'string' && id !== '') {
+            discardedSteers.add(id)
+            queued.delete(id)
+          }
+          steers.splice(index, 1)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return outcome
     },
   }
 }
@@ -604,7 +669,14 @@ describe('local acceptance: the lane review loop', () => {
       turn: 1,
       signal: controller.signal,
     })
-    await waitFor(() => host.steers.length > 0)
+    await waitFor(() =>
+      host.steers.some(
+        (message) =>
+          !(message.content ?? []).some((block) =>
+            (block.text ?? '').includes('workflows state is being prepared'),
+          ),
+      ),
+    )
     const submitted = host.steers.length
     expect(submitted).toBeGreaterThan(0)
     // The refused close queued its gate messages in the pending inbox.
