@@ -8478,6 +8478,9 @@ export function apply(
     // A completed-soft run is terminal without its review: a late reviewer
     // publication must never restore its open step or drop the violation.
     if (!runReplaceable(current, run)) return current
+    // Once a run is completed, a losing advance resuming after the winner
+    // committed never republishes it or mutates its terminal diagnostics.
+    if (current.status === 'completed') return current
     // A resume replaced this snapshot's lifecycle; its stale advance must not
     // touch the resumed state.
     if (generation !== undefined && generation !== runGeneration(run.id)) return current
@@ -8629,6 +8632,9 @@ export function apply(
       await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
+        // A completed run is terminal: a losing advance resuming after the
+        // winner committed never republishes diagnostics onto its state.
+        if (stored.status === 'completed') return
         const entry = stored.steps.find((step) => step.id === stepId)
         if (
           entry === undefined ||
@@ -8672,6 +8678,7 @@ export function apply(
       await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
+        if (stored.status === 'completed') return
         if (confirm !== undefined && !confirm(stored)) return
         const base = replaceAttempt
           ? resetReviewAttemptPhases(stored, stepId)
@@ -8700,6 +8707,7 @@ export function apply(
       await withRunLock(workspace, runId, async () => {
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
+        if (stored.status === 'completed') return
         const next = resetReviewActivation(stored, stepId)
         if (next === stored) return
         await writeCommit(workspace, next, auth).catch(() => false)
@@ -10907,6 +10915,23 @@ export function apply(
           }
           if (aborted()) {
             await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined)
+            return undefined
+          }
+          // A winning writer may have settled this run while the input was
+          // prepared or the approval read waited: never enqueue a reviewer for
+          // a run that is no longer live.
+          const latest = await readAuthenticatedRun(workspace, reviewRun.id, auth).catch(
+            () => undefined,
+          )
+          if (
+            latest === undefined ||
+            latest.status === 'completed' ||
+            latest.status === 'cancelled' ||
+            latest.status === 'interrupted'
+          ) {
+            if (current.prepared.reviewCwd !== undefined) {
+              await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined)
+            }
             return undefined
           }
           const admission = await reviewScheduler.enqueue({
