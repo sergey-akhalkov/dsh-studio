@@ -104,4 +104,39 @@ describe('RuntimeCoordinator', () => {
     expect(coordinator.metrics().failedEvents).toBeGreaterThanOrEqual(1)
     await coordinator.dispose()
   })
+
+  it('retries a failed background apply and clears its poison only after success', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    let calls = 0
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 10),
+      onEvent: () => {
+        calls += 1
+        if (calls === 1) throw new Error('temporary apply failure')
+      },
+    })
+    const submitted = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+    const isPoisoned = (): boolean => {
+      const workspace = coordinator
+        .metrics()
+        .projection.workspaces.find((entry) => entry.workspaceId === 'ws')
+      return (workspace?.poisonedEventIds ?? []).includes(submitted.receipt.eventId)
+    }
+    for (let attempt = 0; attempt < 100 && (calls < 2 || isPoisoned()); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect(calls).toBe(2)
+    expect(isPoisoned()).toBe(false)
+    await coordinator.dispose()
+  })
 })

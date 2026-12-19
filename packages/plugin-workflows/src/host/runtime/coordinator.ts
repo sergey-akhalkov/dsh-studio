@@ -68,6 +68,7 @@ export class RuntimeCoordinator {
   private persistedEvents = 0
   private failedEvents = 0
   private unresolvedEvents = new Set<string>()
+  private pendingApply = new Map<string, { event: WorkflowEvent; area: string; queuedAt: number }>()
   private readonly onEvent?: CoordinatorOptions['onEvent']
   private readonly startedAt: number
 
@@ -185,7 +186,13 @@ export class RuntimeCoordinator {
     this.retryAttempt += 1
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined
-      if (!this.disposed) this.scheduleDrain()
+      if (this.disposed) return
+      const pending = [...this.pendingApply.values()]
+      this.pendingApply.clear()
+      for (const entry of pending) {
+        void this.applyPersisted(entry.event, entry.area, entry.queuedAt)
+      }
+      this.scheduleDrain()
     }, delay)
     this.retryTimer.unref?.()
   }
@@ -244,16 +251,18 @@ export class RuntimeCoordinator {
     queuedAt: number,
   ): Promise<void> {
     try {
+      await this.onEvent?.(event, queuedAt)
       await this.journal.advanceWatermark(area, 'applied', event.sequence)
       this.intake.markApplied(area, event.sequence)
-      await this.onEvent?.(event, queuedAt)
       await this.journal.advanceWatermark(area, 'settled', event.sequence)
       this.intake.markSettled(area, event.sequence)
       this.unresolvedEvents.delete(event.eventId)
       this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
+      this.pendingApply.delete(event.eventId)
     } catch {
       this.failedEvents += 1
       this.unresolvedEvents.add(event.eventId)
+      this.pendingApply.set(event.eventId, { event, area, queuedAt })
       this.projections.poisonEvent(this.workspaceId, event.eventId)
       this.scheduleRetry()
     }
