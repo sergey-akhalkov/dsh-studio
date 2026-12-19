@@ -4128,16 +4128,29 @@ export function apply(
   /** Owner-event writes still behind a contended execution lock, per session. */
   const pendingOwnerEvents = new Map<string, Set<Promise<unknown>>>()
   /** A write that failed under timeout poisons protected actions until retried. */
-  const poisonedOwnerEvents = new Set<string>()
-  const trackOwnerEvent = (workspace: string, session: string, work: Promise<unknown>): void => {
+  const poisonedOwnerEvents = new Map<string, Set<string>>()
+  const trackOwnerEvent = (
+    workspace: string,
+    session: string,
+    eventId: string,
+    work: Promise<unknown>,
+  ): void => {
     const key = observationKey(workspace, session)
     const pending = pendingOwnerEvents.get(key) ?? new Set<Promise<unknown>>()
     pending.add(work)
     pendingOwnerEvents.set(key, pending)
     const clear = (result: unknown): void => {
       const retryable = isRecord(result) && result.status === 'ignored' && result.retryable === true
-      if (retryable) poisonedOwnerEvents.add(key)
-      else if (isRecord(result)) poisonedOwnerEvents.delete(key)
+      const poisoned = poisonedOwnerEvents.get(key) ?? new Set<string>()
+      if (retryable) {
+        poisoned.add(eventId)
+        poisonedOwnerEvents.set(key, poisoned)
+      } else if (isRecord(result)) {
+        poisoned.delete(eventId)
+        if (poisoned.size === 0 && poisonedOwnerEvents.get(key) === poisoned) {
+          poisonedOwnerEvents.delete(key)
+        }
+      }
       pending.delete(work)
       if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
         pendingOwnerEvents.delete(key)
@@ -4145,7 +4158,7 @@ export function apply(
     void work.then(clear, () => clear(undefined))
   }
   const ownerEventsPending = (workspace: string, session: string): boolean =>
-    poisonedOwnerEvents.has(observationKey(workspace, session)) ||
+    (poisonedOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0 ||
     (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
@@ -6286,12 +6299,15 @@ export function apply(
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
           if (origin === 'root' && executionService.enabled) {
+            const observationDeadline = Date.now() + 150
+            const observe = (work: Promise<unknown>): Promise<void> =>
+              awaitBriefly(work, Math.max(0, observationDeadline - Date.now()))
             try {
               executionService.registerWorkspace(activeWorkspace)
               const recoveryKey = `${activeWorkspace}\u0000${sessionId}`
               if (!executionRecoveryChecked.has(recoveryKey)) {
                 executionRecoveryChecked.add(recoveryKey)
-                await awaitBriefly(
+                await observe(
                   executionService
                     .recordRecovery(activeWorkspace, sessionId)
                     .catch(() => undefined),
@@ -6356,15 +6372,15 @@ export function apply(
                       reason: 'the owner event write failed',
                       retryable: true,
                     }))
-                  trackOwnerEvent(activeWorkspace, sessionId, ownerWrite)
-                  await awaitBriefly(ownerWrite)
+                  trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite)
+                  await ownerWrite
                 }
                 if (
                   latestGoalChange !== undefined &&
                   executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange
                 ) {
                   executionGoalMilestoneSeen.set(sessionId, latestGoalChange)
-                  await awaitBriefly(
+                  await observe(
                     executionService
                       .recordSessionMilestone(
                         activeWorkspace,

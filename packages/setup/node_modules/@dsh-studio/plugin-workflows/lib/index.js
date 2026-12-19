@@ -3198,25 +3198,32 @@ export function apply(ctx, config = {}, observers) {
     /** Owner-event writes still behind a contended execution lock, per session. */
     const pendingOwnerEvents = new Map();
     /** A write that failed under timeout poisons protected actions until retried. */
-    const poisonedOwnerEvents = new Set();
-    const trackOwnerEvent = (workspace, session, work) => {
+    const poisonedOwnerEvents = new Map();
+    const trackOwnerEvent = (workspace, session, eventId, work) => {
         const key = observationKey(workspace, session);
         const pending = pendingOwnerEvents.get(key) ?? new Set();
         pending.add(work);
         pendingOwnerEvents.set(key, pending);
         const clear = (result) => {
             const retryable = isRecord(result) && result.status === 'ignored' && result.retryable === true;
-            if (retryable)
-                poisonedOwnerEvents.add(key);
-            else if (isRecord(result))
-                poisonedOwnerEvents.delete(key);
+            const poisoned = poisonedOwnerEvents.get(key) ?? new Set();
+            if (retryable) {
+                poisoned.add(eventId);
+                poisonedOwnerEvents.set(key, poisoned);
+            }
+            else if (isRecord(result)) {
+                poisoned.delete(eventId);
+                if (poisoned.size === 0 && poisonedOwnerEvents.get(key) === poisoned) {
+                    poisonedOwnerEvents.delete(key);
+                }
+            }
             pending.delete(work);
             if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
                 pendingOwnerEvents.delete(key);
         };
         void work.then(clear, () => clear(undefined));
     };
-    const ownerEventsPending = (workspace, session) => poisonedOwnerEvents.has(observationKey(workspace, session)) ||
+    const ownerEventsPending = (workspace, session) => (poisonedOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0 ||
         (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0;
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
@@ -5043,12 +5050,14 @@ export function apply(ctx, config = {}, observers) {
                 metricsFor(sessionId, payload.turn);
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
                 if (origin === 'root' && executionService.enabled) {
+                    const observationDeadline = Date.now() + 150;
+                    const observe = (work) => awaitBriefly(work, Math.max(0, observationDeadline - Date.now()));
                     try {
                         executionService.registerWorkspace(activeWorkspace);
                         const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
                         if (!executionRecoveryChecked.has(recoveryKey)) {
                             executionRecoveryChecked.add(recoveryKey);
-                            await awaitBriefly(executionService
+                            await observe(executionService
                                 .recordRecovery(activeWorkspace, sessionId)
                                 .catch(() => undefined));
                         }
@@ -5113,13 +5122,13 @@ export function apply(ctx, config = {}, observers) {
                                     reason: 'the owner event write failed',
                                     retryable: true,
                                 }));
-                                trackOwnerEvent(activeWorkspace, sessionId, ownerWrite);
-                                await awaitBriefly(ownerWrite);
+                                trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite);
+                                await ownerWrite;
                             }
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
                                 executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
-                                await awaitBriefly(executionService
+                                await observe(executionService
                                     .recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`)
                                     .catch(() => undefined));
                             }

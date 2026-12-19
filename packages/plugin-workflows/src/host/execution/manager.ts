@@ -1236,7 +1236,10 @@ function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
   return next
 }
 
-async function acquireDirectoryLock(lock: string): Promise<() => Promise<void>> {
+async function acquireDirectoryLock(
+  lock: string,
+  timeoutMs = LOCK_TIMEOUT_MS,
+): Promise<() => Promise<void>> {
   await mkdir(dirname(lock), { recursive: true, mode: 0o700 })
   const token = `${String(process.pid)}-${randomUUID()}`
   const staged = `${lock}.${token}.tmp`
@@ -1254,7 +1257,7 @@ async function acquireDirectoryLock(lock: string): Promise<() => Promise<void>> 
       // A lock already released or reclaimed by another owner is left alone.
     }
   }
-  const deadline = Date.now() + LOCK_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
   for (;;) {
     try {
       await rename(staged, lock)
@@ -1458,11 +1461,12 @@ export class ContinuousExecutionManager implements ExecutionService {
       readonly changed: boolean
       readonly result: T
     }>,
+    lockTimeoutMs = LOCK_TIMEOUT_MS,
   ): Promise<T> {
     const file = await this.stateFile(workspace)
     this.knownWorkspaces.add(workspace)
     return serialize(file, async () => {
-      const release = await acquireDirectoryLock(`${file}.lock`)
+      const release = await acquireDirectoryLock(`${file}.lock`, lockTimeoutMs)
       try {
         const auth = await this.signer()
         if (auth === undefined) {
@@ -1524,42 +1528,47 @@ export class ContinuousExecutionManager implements ExecutionService {
       readonly persist?: (state: ExecutionRegistryState) => void
       readonly afterPersist?: (state: ExecutionRegistryState, result: T) => ExecutionRegistryState
     } = {},
+    lockTimeoutMs = LOCK_TIMEOUT_MS,
   ): Promise<T> {
     const captured: {
       state?: ExecutionRegistryState
       admit?: ExecutionSummary
       stop?: ExecutionStopResult
     } = {}
-    const result = await this.mutateLocked(workspace, async (base) => {
-      const inner = createInMemoryExecutionService({
-        config: this.options.config,
-        resolver: this.options.resolver,
-        ...(this.options.now === undefined ? {} : { now: this.options.now }),
-        state: base,
-        hooks: {
-          persist: async (state) => {
-            captured.state = cloneState(state)
-            sideEffects.persist?.(state)
+    const result = await this.mutateLocked(
+      workspace,
+      async (base) => {
+        const inner = createInMemoryExecutionService({
+          config: this.options.config,
+          resolver: this.options.resolver,
+          ...(this.options.now === undefined ? {} : { now: this.options.now }),
+          state: base,
+          hooks: {
+            persist: async (state) => {
+              captured.state = cloneState(state)
+              sideEffects.persist?.(state)
+            },
+            admit: async (summary) => {
+              captured.admit = summary
+            },
+            onStop: async (stopResult) => {
+              captured.stop = stopResult
+            },
           },
-          admit: async (summary) => {
-            captured.admit = summary
-          },
-          onStop: async (stopResult) => {
-            captured.stop = stopResult
-          },
-        },
-      })
-      const value = await operation(inner)
-      const finalState =
-        captured.state === undefined || sideEffects.afterPersist === undefined
-          ? (captured.state ?? base)
-          : sideEffects.afterPersist(captured.state, value)
-      return {
-        state: finalState,
-        changed: captured.state !== undefined,
-        result: value,
-      }
-    })
+        })
+        const value = await operation(inner)
+        const finalState =
+          captured.state === undefined || sideEffects.afterPersist === undefined
+            ? (captured.state ?? base)
+            : sideEffects.afterPersist(captured.state, value)
+        return {
+          state: finalState,
+          changed: captured.state !== undefined,
+          result: value,
+        }
+      },
+      lockTimeoutMs,
+    )
     if (captured.state !== undefined) {
       if (captured.admit !== undefined) {
         sideEffects.admit?.(captured.admit)
@@ -1938,6 +1947,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               ? this.assessMilestones(event.workspaceId, state, [value.executionId], this.now())
               : state,
         },
+        150,
       )
       if (result.status === 'authorized' && result.created) {
         await this.requestReconcile(event.workspaceId)
