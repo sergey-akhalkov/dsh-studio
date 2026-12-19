@@ -2136,14 +2136,16 @@ export class ReviewScheduler {
       // never satisfies the archive gate.
       const failedPublication =
         result.recordPath === undefined || result.record?.verdict === 'ERROR'
-      if (failedPublication && (result.approvalPaths?.length ?? 0) > 0) {
-        await this.discardFencedRecord(
-          entry,
-          result.approvalPaths,
-          result.approvalTime,
-          result.record?.verdict === 'ERROR',
-          result.approvalRestores ?? [],
-        )
+      if (failedPublication) {
+        if ((result.approvalPaths?.length ?? 0) > 0) {
+          await this.discardFencedRecord(
+            entry,
+            result.approvalPaths,
+            result.approvalTime,
+            result.record?.verdict === 'ERROR',
+            result.approvalRestores ?? [],
+          )
+        }
         if (journaled) {
           await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
             () => undefined,
@@ -2152,6 +2154,7 @@ export class ReviewScheduler {
         }
       }
       if (
+        !failedPublication &&
         journaled &&
         result.record !== undefined &&
         result.recordPath !== undefined &&
