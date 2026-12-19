@@ -1845,11 +1845,18 @@ async function reviewCloseStatus(
     failed?.state === 'failed' && failed.reason !== undefined
       ? `The last review attempt on run "${run.id}" failed: ${failed.reason.slice(0, 300)}`
       : undefined
-  const causes = [failure, dispatchFailure].filter((text): text is string => text !== undefined)
+  // A repair handoff stays allowed after a failed exceptional attempt: its
+  // retained diagnostic is informational and never recreates a due obligation.
+  const handoff = needsRepair.length > 0 && uncovered.length === 0 && live.length === 0
+  const diagnostic = handoff ? failure : undefined
+  const causes = [handoff ? undefined : failure, dispatchFailure].filter(
+    (text): text is string => text !== undefined,
+  )
   return {
     uncovered,
     live,
     ...(needsRepair.length === 0 ? {} : { needsRepair }),
+    ...(diagnostic === undefined ? {} : { diagnostic }),
     ...(causes.length === 0 ? {} : { failure: causes.join(' ') }),
   }
 }
@@ -8802,6 +8809,30 @@ export function apply(
   }
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
+    legacyTaskScopeDigest: async (request, taskId) => {
+      const ws = request.context.workspace
+      if (typeof ws !== 'string' || ws === '') return undefined
+      const plan = await readTasksPlan(ws, request.change).catch(() => undefined)
+      if (plan === undefined) return undefined
+      const owned = reviewOwnedPaths(plan, { taskId })
+      if (owned.length === 0) return undefined
+      const scopeTree = await scopedReviewTree(
+        ws,
+        join(ws, 'openspec', 'changes', request.change),
+        owned,
+        defaultGit,
+        AbortSignal.timeout(reviewTimeoutMs()),
+      ).catch(() => undefined)
+      if (scopeTree === undefined) return undefined
+      return preparedReviewDigest(
+        {
+          specDigest: request.prepared.specDigest,
+          tree: scopeTree,
+          artifactDigest: request.prepared.artifactDigest ?? request.prepared.specDigest,
+        },
+        request.step,
+      )
+    },
     releaseOwnerOverride: (runId) => {
       ownerOverrideRuns.delete(runId)
     },
@@ -9978,17 +10009,28 @@ export function apply(
         // about. Consume it here only after revalidating that full binding.
         const storedRoundIsCurrent = async (settled: SettledReviewRound): Promise<boolean> => {
           if (settled.verdict === 'PASS' || spec.scope !== 'task') return true
+          const soleCovered =
+            sectionValue !== undefined && sectionValue.covered.length === 1
+              ? sectionValue.covered[0]
+              : undefined
+          const legacyTaskId =
+            soleCovered !== undefined && soleCovered.id === settled.record.taskId
+              ? soleCovered.id
+              : undefined
+          const effectiveSection = legacyTaskId === undefined ? sectionValue : undefined
           const recordScope =
             typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
           if (recordScope !== undefined) {
             const plan = await readTasksPlan(workspace, change)
             const owned = reviewOwnedPaths(
               plan,
-              sectionValue !== undefined
-                ? { sectionKey: sectionValue.key }
-                : task !== undefined
-                  ? { taskId: task.id }
-                  : {},
+              legacyTaskId !== undefined
+                ? { taskId: legacyTaskId }
+                : sectionValue !== undefined
+                  ? { sectionKey: sectionValue.key }
+                  : task !== undefined
+                    ? { taskId: task.id }
+                    : {},
             )
             const scopeTree = await scopedReviewTree(
               workspace,
@@ -10003,7 +10045,7 @@ export function apply(
                 specDigest,
                 tree: scopeTree,
                 artifactDigest: specDigest,
-                ...(sectionValue === undefined ? {} : { section: sectionValue }),
+                ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
               },
               step,
             )
@@ -10022,7 +10064,7 @@ export function apply(
           ).catch(() => undefined)
           const digests = reviewUnitDigests({
             step,
-            ...(sectionValue === undefined ? {} : { section: sectionValue }),
+            ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
             specDigest,
             ...(tree === undefined ? {} : { tree }),
             ...(live === undefined ? {} : { live }),
@@ -15440,8 +15482,20 @@ export function apply(
                 for (const unit of units) {
                   if (stopped()) return
                   // A unit its own stored verdict settles starts no reviewer; the
-                  // close surface names it instead.
-                  if (unit.settled !== undefined) continue
+                  // close surface names it instead. A blocking settlement keeps a
+                  // retained row so batch starts can report its stored disposition.
+                  if (unit.settled !== undefined) {
+                    const blocking =
+                      unit.settled.verdict === 'FINDINGS' ||
+                      (unit.settled.verdict === 'ERROR' &&
+                        unit.settled.failureClass === 'invalid-output')
+                    if (blocking) {
+                      dueRows.push(
+                        ...dueRowsOf(change, unit, sectionUnitIdentity(change, unit) !== undefined),
+                      )
+                    }
+                    continue
+                  }
                   if (unit.covered.some((task) => startedCovered.has(task.id))) continue
                   // A normal section identity dispatches one run over every checked
                   // task, so it is covered only by a single run naming all of them —
@@ -16558,7 +16612,13 @@ export function apply(
       const hooksDir = resolve(workspace, configured)
       if (!isInside(resolve(workspace), hooksDir)) return false
       const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8')
-      return hook.includes('reviews:check --staged')
+      const executable = hook
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '' && !line.startsWith('#'))
+      return executable.some((line) =>
+        /^(?:exec\s+)?pnpm\s+reviews:check\s+--staged(?:\s|$)/u.test(line),
+      )
     } catch {
       return false
     }

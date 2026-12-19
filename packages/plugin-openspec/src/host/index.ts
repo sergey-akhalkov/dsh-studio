@@ -463,13 +463,42 @@ function pendingRollbackRefusal(workspace: string, change: string): string | und
     ) {
       return 'pending exceptional-publication rollback data is malformed'
     }
-    const pending = (parsed as { publications: unknown[] }).publications.some(
-      (entry) =>
-        typeof entry === 'object' &&
-        entry !== null &&
-        !Array.isArray(entry) &&
-        (entry as { change?: unknown }).change === change,
-    )
+    const publications = (parsed as { publications: unknown[] }).publications
+    let pending = false
+    for (const candidate of publications) {
+      if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+        return 'pending exceptional-publication rollback data is malformed'
+      }
+      const entry = candidate as Record<string, unknown>
+      if (
+        typeof entry.change !== 'string' ||
+        entry.change === '' ||
+        typeof entry.runId !== 'string' ||
+        entry.runId === '' ||
+        !Array.isArray(entry.paths) ||
+        (entry.recordPath !== undefined && typeof entry.recordPath !== 'string') ||
+        (entry.approvalTime !== undefined && typeof entry.approvalTime !== 'string')
+      ) {
+        return 'pending exceptional-publication rollback data is malformed'
+      }
+      for (const rawPath of entry.paths) {
+        if (typeof rawPath !== 'object' || rawPath === null || Array.isArray(rawPath)) {
+          return 'pending exceptional-publication rollback data is malformed'
+        }
+        const pathEntry = rawPath as Record<string, unknown>
+        if (
+          typeof pathEntry.path !== 'string' ||
+          !/^openspec\/changes\/[A-Za-z0-9._-]+\/reviews\/[0-9a-f]{16}\.json$/u.test(
+            pathEntry.path.replaceAll('\\', '/'),
+          ) ||
+          pathEntry.path.replaceAll('\\', '/').split('/').includes('..') ||
+          (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string')
+        ) {
+          return 'pending exceptional-publication rollback data is malformed'
+        }
+      }
+      if (entry.change === change) pending = true
+    }
     return pending
       ? `an exceptional publication rollback is pending for change "${change}"`
       : undefined
@@ -1423,12 +1452,6 @@ function registerRoutes(ctx: Context): void {
             ),
           })
         }
-        const pendingRefusal = pendingRollbackRefusal(workspace, name)
-        if (pendingRefusal !== undefined) {
-          return jsonResponse(409, {
-            error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
-          })
-        }
         const gate = archiveGateOf(ctx)
         if (gate !== undefined) {
           let decision: Awaited<ReturnType<ArchiveGateService['authorizeAndCheck']>>
@@ -1438,6 +1461,15 @@ function registerRoutes(ctx: Context): void {
             return errorResponse(error, 'The archive gate could not be evaluated.')
           }
           if (!decision.ok) return jsonResponse(409, { error: boundedReason(decision.reason) })
+        }
+        // The engine gate above may have completed pending rollback recovery.
+        // Any remaining pending/malformed journal data, or the same guard when
+        // the engine service is absent, refuses the move here.
+        const pendingRefusal = pendingRollbackRefusal(workspace, name)
+        if (pendingRefusal !== undefined) {
+          return jsonResponse(409, {
+            error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
+          })
         }
         // The archive family before the CLI call distinguishes the newly added
         // row from a pre-existing archive with the same base name.

@@ -312,12 +312,19 @@ export async function replacePendingPublications(
 export async function completePendingPublicationPath(
   workspace: string,
   path: string,
+  identity?: { readonly change: string; readonly runId: string },
 ): Promise<void> {
   await withPendingPublicationJournalLock(workspace, async () => {
     const current = readPendingPublications(workspace)
     if (current.kind !== 'ok') return
     let changed = false
     const publications = current.publications.flatMap((publication) => {
+      if (
+        identity !== undefined &&
+        (publication.change !== identity.change || publication.runId !== identity.runId)
+      ) {
+        return [publication]
+      }
       if (!publication.paths.some((entry) => entry.path === path)) return [publication]
       changed = true
       const paths = publication.paths.filter((entry) => entry.path !== path)

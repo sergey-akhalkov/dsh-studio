@@ -204,6 +204,8 @@ export interface ReviewSchedulerHost {
   ) => boolean
   /** Drop a consumed authorization when its attempt ends without a new verdict. */
   releaseOwnerOverride?: (runId: string) => void
+  /** Current scope digest of one legacy task-scoped record, when it has one. */
+  legacyTaskScopeDigest?: (request: ReviewRunInput, taskId: string) => Promise<string | undefined>
 }
 
 /** One settled review's bounded facts, for the read-only review panel. */
@@ -370,6 +372,9 @@ interface PendingRestore {
   remove?: boolean
   /** The run that must still own the file when the deletion retries. */
   runId?: string
+  /** The unfinished exceptional publication this rollback belongs to. */
+  readonly publicationChange?: string
+  readonly publicationRunId?: string
 }
 
 /** The persisted form of one held rollback. */
@@ -381,6 +386,8 @@ interface PendingRestoreEntry {
   readonly staged?: string
   readonly remove?: boolean
   readonly attempts: number
+  readonly publicationChange?: string
+  readonly publicationRunId?: string
 }
 
 /** One rollback's identity: the workspace and the approval path it restores. */
@@ -652,6 +659,7 @@ export class ReviewScheduler {
     approvalTime: string | undefined,
     remove = false,
     runId?: string,
+    publication?: { readonly change: string; readonly runId: string },
   ): void {
     if (this.disposed) return
     const key = restoreKey(workspace, restore.path)
@@ -665,6 +673,9 @@ export class ReviewScheduler {
       ...(remove ? {} : { staged: stagedRestoreName(restore.path, approvalTime) }),
       ...(remove ? { remove: true } : {}),
       ...(remove && runId !== undefined ? { runId } : {}),
+      ...(publication === undefined
+        ? {}
+        : { publicationChange: publication.change, publicationRunId: publication.runId }),
       ...(pending?.timer === undefined ? {} : { timer: pending.timer }),
     })
     this.persistPendingRestores(workspace)
@@ -801,7 +812,12 @@ export class ReviewScheduler {
       })
     } finally {
       if (!this.disposed && !this.pendingRestores.has(key)) {
-        await completePendingPublicationPath(held.workspace, held.path).catch(() => undefined)
+        if (held.publicationChange !== undefined && held.publicationRunId !== undefined) {
+          await completePendingPublicationPath(held.workspace, held.path, {
+            change: held.publicationChange,
+            runId: held.publicationRunId,
+          }).catch(() => undefined)
+        }
       }
     }
   }
@@ -849,6 +865,12 @@ export class ReviewScheduler {
         ...(pending.staged === undefined ? {} : { staged: pending.staged }),
         ...(pending.remove === true ? { remove: true } : {}),
         attempts: pending.attempts ?? 0,
+        ...(pending.publicationChange === undefined
+          ? {}
+          : { publicationChange: pending.publicationChange }),
+        ...(pending.publicationRunId === undefined
+          ? {}
+          : { publicationRunId: pending.publicationRunId }),
       })
       if (entries.length >= MAX_PENDING_RESTORES) break
     }
@@ -956,6 +978,12 @@ export class ReviewScheduler {
         approvalTime,
         ...(staged === undefined ? {} : { staged }),
         ...(entry.remove === true ? { remove: true } : {}),
+        ...(typeof entry.publicationChange === 'string' && entry.publicationChange !== ''
+          ? { publicationChange: entry.publicationChange }
+          : {}),
+        ...(typeof entry.publicationRunId === 'string' && entry.publicationRunId !== ''
+          ? { publicationRunId: entry.publicationRunId }
+          : {}),
         attempts:
           typeof entry.attempts === 'number' &&
           Number.isFinite(entry.attempts) &&
@@ -1085,6 +1113,7 @@ export class ReviewScheduler {
             // A portable approval carries no runId; requiring one would drop its
             // retry. Durable records do, and that is what gates a successor.
             requireRunId ? entry.run.id : undefined,
+            { change: entry.change, runId: entry.run.id },
           )
         }
         return
@@ -1122,6 +1151,8 @@ export class ReviewScheduler {
             { path: relative, content: '' },
             approvedAt,
             true,
+            undefined,
+            { change: entry.change, runId: entry.run.id },
           )
         })
       })
@@ -1154,7 +1185,10 @@ export class ReviewScheduler {
           // Still unreadable: hold the rollback and its staged copy; a retry
           // under this same lock restores them once the destination is readable.
           if (current === undefined) {
-            this.holdPendingRestore(entry.workspace, restore, approvalTime)
+            this.holdPendingRestore(entry.workspace, restore, approvalTime, false, undefined, {
+              change: entry.change,
+              runId: entry.run.id,
+            })
             continue
           }
         } else {
@@ -1184,6 +1218,8 @@ export class ReviewScheduler {
               { path: restore.path, content: '' },
               approvalTime,
               true,
+              undefined,
+              { change: entry.change, runId: entry.run.id },
             )
           }
         }
@@ -1227,7 +1263,10 @@ export class ReviewScheduler {
       if (!restored.has(restore.path)) {
         // A readable but write-locked destination must not drop the prior bytes:
         // keep the staged copy and retry the restore under the approval lock.
-        this.holdPendingRestore(entry.workspace, restore, approvalTime)
+        this.holdPendingRestore(entry.workspace, restore, approvalTime, false, undefined, {
+          change: entry.change,
+          runId: entry.run.id,
+        })
       }
     }
     for (const relative of approvalPaths) {
@@ -1707,7 +1746,12 @@ export class ReviewScheduler {
               : undefined
           const fresh =
             candidateScope !== undefined
-              ? request.prepared.scopeDigest === candidateScope || candidate.digest === taskDigest
+              ? request.prepared.scopeDigest === candidateScope ||
+                candidate.digest === taskDigest ||
+                (await this.host
+                  .legacyTaskScopeDigest?.(request, only.id)
+                  .then((scope) => scope !== undefined && scope === candidateScope)
+                  .catch(() => false))
               : candidate.digest === taskDigest
           if (fresh) {
             effective = candidate
@@ -2013,7 +2057,9 @@ export class ReviewScheduler {
     )
     for (const path of journalPaths) {
       if (pendingPaths.has(path)) continue
-      await completePendingPublicationPath(workspace, path).catch(() => undefined)
+      await completePendingPublicationPath(workspace, path, { change, runId }).catch(
+        () => undefined,
+      )
     }
   }
 
