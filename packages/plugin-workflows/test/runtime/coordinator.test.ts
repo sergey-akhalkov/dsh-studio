@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RuntimeCoordinator } from '../../src/host/runtime/coordinator.ts'
+import { RuntimeJournal } from '../../src/host/runtime/journal.ts'
 
 const dirs: string[] = []
 afterEach(async () => {
@@ -138,5 +139,56 @@ describe('RuntimeCoordinator', () => {
     expect(calls).toBe(2)
     expect(isPoisoned()).toBe(false)
     await coordinator.dispose()
+  })
+
+  it('replays a persisted-but-unapplied event after a worker restart exactly once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const areaDir = join(dir, 'runtime')
+    const key = Buffer.alloc(32, 11)
+    const journal = new RuntimeJournal(areaDir, key)
+    await journal.open()
+    const appended = await journal.append({
+      v: 1,
+      eventId: 'evt-before-crash',
+      producerId: 'host-crash',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: 'ws',
+      sessionId: 's1',
+      kind: 'owner/milestone',
+      observedAt: 10,
+      payload: { kind: 'recovery' },
+    })
+    expect(appended.status).toBe('accepted')
+    const seen: string[] = []
+    const coordinator = new RuntimeCoordinator({
+      areaDir,
+      workspaceId: 'ws',
+      ownerId: 'host-crash',
+      hmacKey: key,
+      onEvent: (event) => {
+        seen.push(event.eventId)
+      },
+    })
+    await coordinator.start()
+    await coordinator.scheduler.drain()
+    expect(seen).toEqual(['evt-before-crash'])
+    await coordinator.dispose()
+
+    const secondSeen: string[] = []
+    const restarted = new RuntimeCoordinator({
+      areaDir,
+      workspaceId: 'ws',
+      ownerId: 'host-crash',
+      hmacKey: key,
+      onEvent: (event) => {
+        secondSeen.push(event.eventId)
+      },
+    })
+    await restarted.start()
+    await restarted.scheduler.drain()
+    expect(secondSeen).toEqual([])
+    await restarted.dispose()
   })
 })
