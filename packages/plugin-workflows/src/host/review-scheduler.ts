@@ -17,6 +17,7 @@ import {
   preparedReviewDigest,
   portableApprovalPath,
   publishReviewOutcome,
+  reviewRecordPathOf,
   type ResolvedReviewer,
   type ReviewAttemptHandle,
   type ReviewAttemptOutcome,
@@ -2081,6 +2082,50 @@ export class ReviewScheduler {
       }
     }
     const finalOutcome = teardownConfirmed ? outcome : withUnconfirmedTeardown(outcome)
+    const exceptionalRound =
+      typeof entry.request.run.context.ownerOverrideGrant === 'string'
+    // Capture the prior authoritative local record before an exceptional round
+    // can touch it; a failed attempt without a new verdict must leave it
+    // byte-identical and authoritative instead of replacing it with ERROR.
+    let priorRecordRelative: string | undefined
+    let priorRecordBytes: string | undefined
+    if (exceptionalRound) {
+      try {
+        priorRecordRelative = reviewRecordPathOf(entry.request)
+        priorRecordBytes = await readFile(
+          join(entry.workspace, priorRecordRelative),
+          'utf8',
+        ).catch(() => undefined)
+      } catch {
+        priorRecordRelative = undefined
+        priorRecordBytes = undefined
+      }
+      if (finalOutcome.result.kind === 'failure') {
+        const now = Date.now()
+        const failure = finalOutcome.result
+        const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failure.failureClass}: ${failure.error}); the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+        const failedRun = setRunStatus(
+          settleStep(entry.run, entry.request.step.id, 'failed', {
+            at: now,
+            reason,
+            failureClass: failure.failureClass,
+          }),
+          'failed',
+          now,
+          reason,
+        )
+        await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined)
+        this.lastSettled.set(entry.run.id, {
+          state: 'failed',
+          ...(priorRecordRelative === undefined ? {} : { recordPath: priorRecordRelative }),
+          settledAt: new Date(now).toISOString(),
+          findings: 0,
+          classes: [],
+        })
+        await this.queue.complete(entry, 'failed')
+        return
+      }
+    }
     // An owner-authorized exceptional unchanged round persists durable rollback
     // data for every portable approval it may create or replace before its
     // first portable write. Failure to persist it writes no approval at all and
@@ -2151,6 +2196,31 @@ export class ReviewScheduler {
             () => undefined,
           )
           journaled = false
+        }
+        if (
+          exceptionalRound &&
+          priorRecordRelative !== undefined &&
+          priorRecordBytes !== undefined
+        ) {
+          // The failed publication may have written an ERROR record over the
+          // prior blocking settlement: restore the prior bytes exactly.
+          const target = join(entry.workspace, priorRecordRelative)
+          const temporary = `${target}.preserve`
+          await writeFile(temporary, priorRecordBytes, 'utf8')
+            .then(() => rename(temporary, target))
+            .catch(async () => {
+              await unlink(temporary).catch(() => undefined)
+            })
+          const prior = await readFile(target, 'utf8').catch(() => undefined)
+          if (prior === priorRecordBytes) {
+            this.lastSettled.set(entry.run.id, {
+              state: 'failed',
+              recordPath: priorRecordRelative,
+              settledAt: new Date().toISOString(),
+              findings: 0,
+              classes: [],
+            })
+          }
         }
       }
       if (
