@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { type CommandRunner, defaultCommandRunner } from './command.js'
 import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
+import { readIdentity } from './state.js'
 
 /**
  * The daily release window and version decision.
@@ -422,6 +423,9 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  const storedIdentity = input.appLogin === undefined ? await readIdentity(input.root) : undefined
+  const appLogin = (input.appLogin ?? storedIdentity?.appLogin ?? '').trim()
+  const appAccountId = input.appAccountId ?? storedIdentity?.appAccountId
   const tokenOptions =
     input.token === undefined ? options : { ...options, env: appTokenEnv(input.token) }
   const fetched = await input.git.run(
@@ -702,7 +706,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     ) {
       return false
     }
-    const appLogin = input.appLogin?.trim() ?? ''
     if (entry.authorLogin === undefined || appLogin === '') return false
     return isAppAccount(
       {
@@ -711,7 +714,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       },
       {
         login: appLogin,
-        ...(input.appAccountId === undefined ? {} : { id: input.appAccountId }),
+        ...(appAccountId === undefined ? {} : { id: appAccountId }),
       },
     )
   }
