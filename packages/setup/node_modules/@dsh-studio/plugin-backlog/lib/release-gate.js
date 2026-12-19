@@ -9,7 +9,7 @@ import { releaseEvidence, releaseNotesPath, renderReleaseNotes, validateReleaseN
 import { initialReleaseState, occurrenceOf, updateReleaseState, writeReleaseReport, } from './release-state.js';
 import { statusRelease } from './release-status.js';
 import { prepareReleaseTree } from './release-tree.js';
-import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './state.js';
+import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * The complete local release gate and isolated preparation.
  *
@@ -274,6 +274,14 @@ export async function prepareRelease(input) {
         };
     }
     const stopHeartbeat = holdCheckoutLock(input.root, runId, 'release', acquired.lock.attempt, 10 * 60_000, undefined, input.signal);
+    const checkoutOwnership = () => verifyCheckoutLock({
+        root: input.root,
+        runId,
+        job: 'release',
+        attempt: acquired.lock.attempt,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
     let previous;
     let attemptState;
     let treeStarted = false;
@@ -475,6 +483,24 @@ export async function prepareRelease(input) {
         notesPath = releaseNotesPath(version);
         notesExisted = existsSync(join(input.root, ...notesPath.split('/')));
         plannedHead = plan.head;
+        const ownershipBeforePrepare = await checkoutOwnership();
+        if (!ownershipBeforePrepare.owned) {
+            const reason = `the checkout lock was lost before preparation (${ownershipBeforePrepare.reason}); no checkout change was made`;
+            const next = buildState(previous, {
+                ...base,
+                phase: 'failed',
+                lastErrorStage: 'checkout-lock',
+                lastError: reason,
+            });
+            await updateReleaseState(input.root, () => next);
+            await writeReleaseReport(input.root, runId, {
+                action: 'prepare',
+                phase: 'failed',
+                stage: 'checkout-lock',
+                reason,
+            });
+            return { ok: false, phase: 'failed', reason, plan, state: next };
+        }
         const planned = buildState(previous, {
             ...base,
             phase: 'planned',
@@ -519,14 +545,16 @@ export async function prepareRelease(input) {
         });
         treeStarted = true;
         if (!prepared.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
+            if ((await checkoutOwnership()).owned) {
+                await cleanupPreparedTree({
+                    root: input.root,
+                    git: input.git,
+                    head: plan.head,
+                    notesPath,
+                    notesExisted,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                });
+            }
             treeStarted = false;
             const next = buildState(planned, {
                 ...base,
@@ -559,14 +587,16 @@ export async function prepareRelease(input) {
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!gate.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
+            if ((await checkoutOwnership()).owned) {
+                await cleanupPreparedTree({
+                    root: input.root,
+                    git: input.git,
+                    head: plan.head,
+                    notesPath,
+                    notesExisted,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                });
+            }
             treeStarted = false;
             const stage = gate.failedStage ?? 'gate';
             const next = buildState(planned, {
@@ -593,6 +623,24 @@ export async function prepareRelease(input) {
                 state: next,
             };
         }
+        const ownershipBeforeCommit = await checkoutOwnership();
+        if (!ownershipBeforeCommit.owned) {
+            const reason = `the checkout lock was lost before the release commit (${ownershipBeforeCommit.reason}); no release commit was created and the prepared checkout requires reconciliation`;
+            const next = buildState(planned, {
+                ...base,
+                phase: 'failed',
+                lastErrorStage: 'checkout-lock',
+                lastError: reason,
+            });
+            await updateReleaseState(input.root, () => next);
+            await writeReleaseReport(input.root, runId, {
+                action: 'prepare',
+                phase: 'failed',
+                stage: 'checkout-lock',
+                reason,
+            });
+            return { ok: false, phase: 'failed', reason, plan, gate, state: next };
+        }
         const committed = await stageAndCommitRelease({
             root: input.root,
             git: input.git,
@@ -603,14 +651,16 @@ export async function prepareRelease(input) {
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!committed.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
+            if ((await checkoutOwnership()).owned) {
+                await cleanupPreparedTree({
+                    root: input.root,
+                    git: input.git,
+                    head: plan.head,
+                    notesPath,
+                    notesExisted,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                });
+            }
             treeStarted = false;
             const next = buildState(planned, {
                 ...base,
@@ -671,7 +721,11 @@ export async function prepareRelease(input) {
         };
     }
     catch (error) {
-        if (treeStarted && plannedHead !== '') {
+        if (treeStarted &&
+            plannedHead !== '' &&
+            (await checkoutOwnership()
+                .then((ownership) => ownership.owned)
+                .catch(() => false))) {
             await cleanupPreparedTree({
                 root: input.root,
                 git: input.git,
