@@ -10044,6 +10044,23 @@ export function apply(
             )
           }
         }
+        // An exceptional owner-authorized round that fails without a new
+        // verdict preserves the prior blocking record: the diagnostic stays on
+        // the run and no replacement ERROR record is published.
+        const preserveExceptionalFailure = (error: string, failureClass: string) => {
+          if (typeof reviewRun.context.ownerOverrideGrant !== 'string') return undefined
+          const at = journal.time()
+          const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+          return {
+            run: setRunStatus(
+              settleStep(reviewRun, step.id, 'failed', { at, reason, failureClass }),
+              'failed',
+              at,
+              reason,
+            ),
+            error,
+          }
+        }
         const failurePrepared = async (): Promise<ReviewRunInput['prepared']> => {
           const liveTree =
             spec.scope === 'task' || bindsWorktree
@@ -10095,7 +10112,8 @@ export function apply(
           if (aborted()) return undefined
           const prepared = await failurePrepared()
           if (aborted()) return undefined
-          const failure = await recordReviewFailure({
+          const exceptionalFailure = preserveExceptionalFailure(resolved.error, 'config')
+          const failure = exceptionalFailure ?? await recordReviewFailure({
             run: reviewRun,
             definition: reviewDefinition,
             step,
@@ -10123,7 +10141,9 @@ export function apply(
           if (aborted()) return undefined
           const prepared = await failurePrepared()
           if (aborted()) return undefined
-          const failure = await recordReviewFailure({
+          const unavailable = `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`
+          const exceptionalFailure = preserveExceptionalFailure(unavailable, 'provider-not-started')
+          const failure = exceptionalFailure ?? await recordReviewFailure({
             run: reviewRun,
             definition: reviewDefinition,
             step,
@@ -10133,7 +10153,7 @@ export function apply(
             ...(task === undefined ? {} : { task }),
             prepared,
             session: sessionId,
-            error: `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`,
+            error: unavailable,
             failureClass: 'provider-not-started',
             now: journal.time(),
             cancelled: aborted,
@@ -10874,13 +10894,16 @@ export function apply(
             // Release A runs native reviews only through the engine queue; a
             // disabled queue fails loud instead of starting an unmanaged child.
             if (aborted()) return undefined
-            const failure = await recordReviewFailure({
-              ...request,
-              error:
-                'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run',
-              failureClass: 'config',
-              cancelled: aborted,
-            }).catch(() => undefined)
+            const queueDisabled =
+              'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run'
+            const failure =
+              preserveExceptionalFailure(queueDisabled, 'config') ??
+              (await recordReviewFailure({
+                ...request,
+                error: queueDisabled,
+                failureClass: 'config',
+                cancelled: aborted,
+              }).catch(() => undefined))
             if (failure !== undefined) retainTerminalReview(workspace, failure, step.id)
             if (current.prepared.reviewCwd !== undefined) {
               await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined)
