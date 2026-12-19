@@ -5060,8 +5060,7 @@ export function apply(ctx, config = {}, observers) {
                     }
                 }
                 const summary = `step ${String(payload.step)}`;
-                void trace
-                    .measure('recorder', () => record(activeWorkspace, {
+                const recorder = trace.measure('recorder', () => record(activeWorkspace, {
                     at: journal.time(),
                     session: String(session.id),
                     turn: payload.turn,
@@ -5071,8 +5070,8 @@ export function apply(ctx, config = {}, observers) {
                     summary,
                     bytes: Buffer.byteLength(summary, 'utf8'),
                     truncated: false,
-                }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true, false, false, eventRequestedAt))
-                    .catch((error) => publishListenerError(activeWorkspace, error));
+                }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true, false, false, eventRequestedAt));
+                void recorder.catch((error) => publishListenerError(activeWorkspace, error));
                 if (payload.signal?.aborted === true) {
                     if (executionService.enabled) {
                         await executionService
@@ -5094,6 +5093,13 @@ export function apply(ctx, config = {}, observers) {
                     }
                     const intentDefinitions = definitions.filter((definition) => definition.trigger.kind === 'intent');
                     if (classification !== undefined && intentDefinitions.length > 0) {
+                        // Intent admission stays serialized behind the pre-step recording:
+                        // its history recheck must see a rival run admitted in that gap.
+                        await recorder.catch(() => undefined);
+                        if (intentAborted()) {
+                            trace.end('intent');
+                            return delegate();
+                        }
                         await recoverIfNeeded(activeWorkspace);
                         if (intentAborted()) {
                             trace.end('intent');

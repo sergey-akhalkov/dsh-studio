@@ -1567,6 +1567,38 @@ describe('step phase timing', { timeout: 300_000 }, () => {
   it('lets a stopped queued turn leave while its predecessor is blocked and keeps surviving order', async () => {
     const workspace = await tempWorkspace()
     const host = createHost(workspace)
+    // Block the session record queue behind a serialized tool result so the
+    // stopped pre-step is skipped while the surviving steps keep their order.
+    const unregister = definitionsRegistry.register({
+      source: '@test/journal',
+      definitions: [
+        {
+          v: 1,
+          id: 'journal-start-watch',
+          name: 'Journal start watch',
+          version: 1,
+          trigger: { kind: 'tool.result', match: {}, mode: 'active', dedupe: 'callId' },
+          settings: {
+            allowModelStart: false,
+            risk: 'low',
+            gateOwnership: 'own',
+            maxBlocks: 3,
+            allowIntent: false,
+          },
+          steps: [
+            {
+              id: 'observe',
+              title: 'Observe',
+              executor: 'main',
+              prompt: 'Observe.',
+              evidence: { kind: 'file', path: 'out.md' },
+              next: 'end',
+            },
+          ],
+        },
+      ],
+      triggers: [],
+    })
     apply(host.ctx as never)
     const journal = new Journal()
     // Hold the cross-process admission lock so the first recorded event waits.
@@ -1585,6 +1617,12 @@ describe('step phase timing', { timeout: 300_000 }, () => {
         async () => ({ kind: 'continue' }),
       ) as Promise<unknown>
     try {
+      host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'journal-blocker', name: 'read', arguments: {} },
+        { isError: false, content: [] },
+      )
+      await new Promise((resolve) => setTimeout(resolve, 50))
       const first = emitStep(1, new AbortController().signal)
       await new Promise((resolve) => setTimeout(resolve, 120))
       const stopController = new AbortController()
@@ -1611,6 +1649,7 @@ describe('step phase timing', { timeout: 300_000 }, () => {
       expect(records.map((record) => record.step)).toEqual([1, 3])
     } finally {
       await held().catch(() => undefined)
+      unregister()
     }
   })
 })

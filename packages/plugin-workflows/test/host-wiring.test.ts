@@ -8491,6 +8491,10 @@ describe('intent production path', () => {
     let pending: Promise<unknown> | undefined
     let rivalId = ''
     try {
+      // Queue the rival admission before the pre-step: the intent path must
+      // recheck history after the rival commits and releases the lock.
+      const rivalAcquired = acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      await new Promise((resolve) => setTimeout(resolve, 50))
       pending = host.emit(
         'agent/pre-step',
         {
@@ -8508,10 +8512,9 @@ describe('intent production path', () => {
         },
         async () => ({ kind: 'continue' }),
       )
-      // Let the pre-step record queue behind the held lock, then queue a second
-      // holder behind it so the intent handler waits for admission after preparing.
+      // Let the intent handler prepare while the rival holds its place in the
+      // admission queue, then release the first holder.
       await new Promise((resolve) => setTimeout(resolve, 300))
-      const rivalAcquired = acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
       await first()
       secondRelease = await rivalAcquired
       await new Promise((resolve) => setTimeout(resolve, 400))
