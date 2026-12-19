@@ -393,6 +393,9 @@
       enabled: true
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
+    sessionReview:
+      enabled: true
+      activeIntervalMinutes: 30
 - id: dsh-studio-worktrees
   config:
     staleDays: 7
