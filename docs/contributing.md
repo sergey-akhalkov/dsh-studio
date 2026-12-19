@@ -130,6 +130,36 @@ The pinned integration pass on that loaded host took 829.9 s (test phase 794.05 
 6125 cases at the configured pool; an earlier pass on a 284-file tree took 1026.5 s, and
 `routes.test.ts` remains the slowest file at 883.7 s under pool contention.
 
+### Workflows execution SLO gate
+
+Zero-latency handler work and low-latency workflow execution are separate acceptance criteria. The
+execution benchmark tracks `trigger-to-actionable-result` (obligation observed through actionable
+gate result, including queueing, retries, recovery and re-preparation) and `SDLC blocked time`, with
+provider queue/TTFT/tokens reported separately but included in user-visible time. The budgets and
+stale/`PENDING`/`DENY` policy live in [workflows.md](workflows.md); the typed phase metrics,
+`evaluateSlo`, baseline regression comparison and incident fixtures (5,901 files/62.8 MB and the
+one-file snapshot with a large dirty tree, 2,149/10,000 runs, cold/warm, retries/recovery) live in
+`packages/plugin-workflows/src/host/runtime/execution-metrics.ts` and
+`packages/plugin-workflows/test/runtime/performance-harness.ts`.
+
+Run the focused gate (it also runs inside the normal `pnpm test`/`pnpm check` release validation):
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts \
+  packages/plugin-workflows/test/runtime/run-acceleration.test.ts \
+  packages/plugin-workflows/test/runtime/snapshot-performance.test.ts
+```
+
+Execution acceleration is conservative: incremental worktree indexes/digests and content-addressed
+snapshots are verified against the captured generation; predictive prewarm never grants PASS,
+authorization or admission; critical-path priority favors work blocking close/integration/next step;
+review batching keeps one review per existing section; and reviewer context is minimal-sufficient
+with mandatory inputs fail-closed. A faster model or reduced context is admitted only when the fixed
+review-quality suite (P0/PASS/repair/re-review/false-positive/false-negative) proves equivalent
+outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, missing/duplicate
+trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
+markers to the gate.
+
 ### Cached Git fixtures in the dominant suites
 
 `routes` (82 cases, 81 before the new isolation case), `pane` (12), `acceptance` (8), `overview` (13), `diff` (16), and `review-host`
