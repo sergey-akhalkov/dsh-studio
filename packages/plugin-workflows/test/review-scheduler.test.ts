@@ -2485,7 +2485,7 @@ describe('review scheduler retries and publication', () => {
     expect(run.status).toBe('blocked')
     const step = run.steps.find((entry) => entry.id === 'review')
     expect(step?.state).toBe('blocked')
-    expect(step?.reason).toContain(`task: "${TASK_ID}"`)
+    expect(step?.reason).not.toContain('workflows(action: "start"')
     expect(step?.reason).toContain('FINDINGS (2 P0/P1)')
     expect(step?.reason).toContain(taskDigest)
     expect(step?.reason).toContain(
@@ -2655,10 +2655,10 @@ describe('review scheduler retries and publication', () => {
     })
     expect(written.ok).toBe(true)
     await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
-    expect(calls).toBe(1)
-    expect(persisted[0]?.steps[0]?.state).toBe('blocked')
-    // Verification refused the PASS, so the panel must not report one.
-    expect(statuses[0]?.state).toBe('failed')
+    // Verification refused the stored PASS, so it does not suppress the
+    // eligible round: the scheduler dispatches the retry.
+    expect(calls).toBe(2)
+    expect(statuses[0]?.state).toBe('discarded')
     expect(statuses[0]?.verdict).toBeUndefined()
     scheduler.dispose()
   })

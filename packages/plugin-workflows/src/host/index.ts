@@ -1492,7 +1492,7 @@ function taskUnitSettlementOf(
     const recordId =
       unit.section === undefined ? unit.missing[0]?.id : sectionRecordId(unit.section.key)
     if (recordId === undefined) return undefined
-    const settled = await readSettledReviewRound({
+    let settled = await readSettledReviewRound({
       workspace,
       definition,
       step,
@@ -1500,6 +1500,26 @@ function taskUnitSettlementOf(
       recordId,
       ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
     })
+    // A single-task section upgraded from a task-scoped record keeps that
+    // record authoritative at its original binding until a section verdict
+    // replaces it, so the close still sees a current FINDINGS or terminal ERROR.
+    let legacyTaskId: string | undefined
+    if (settled === undefined && unit.section !== undefined && unit.covered.length === 1) {
+      const only = unit.covered[0]
+      if (only !== undefined) {
+        const candidate = await readSettledReviewRound({
+          workspace,
+          definition,
+          step,
+          change,
+          recordId: only.id,
+        }).catch(() => undefined)
+        if (candidate !== undefined && candidate.verdict !== 'PASS') {
+          settled = candidate
+          legacyTaskId = only.id
+        }
+      }
+    }
     if (settled === undefined || settled.verdict === 'PASS') return undefined
     const inputs = await currentInputsOf(change)
     if (inputs === undefined) return undefined
@@ -1507,7 +1527,7 @@ function taskUnitSettlementOf(
     try {
       const sectionKey = unit.section?.key
       section =
-        sectionKey === undefined
+        sectionKey === undefined || legacyTaskId !== undefined
           ? undefined
           : resolveSectionReview(
               inputs.plan,
@@ -1527,7 +1547,9 @@ function taskUnitSettlementOf(
     if (recordScope !== undefined) {
       const owned = reviewOwnedPaths(
         inputs.plan,
-        unit.section === undefined
+        legacyTaskId !== undefined
+          ? { taskId: legacyTaskId }
+          : unit.section === undefined
           ? { taskId: unit.missing[0]?.id }
           : { sectionKey: unit.section.key },
       )

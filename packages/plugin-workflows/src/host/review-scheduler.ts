@@ -1565,21 +1565,57 @@ export class ReviewScheduler {
               : { scopeDigests: [request.prepared.scopeDigest] }),
           }),
     }).catch(() => undefined)
-    if (settled === undefined) return undefined
+    let effective = settled
+    let bindingDigest = digest
+    // A single-task section upgraded from a task-scoped record keeps that
+    // record authoritative at its original binding until a section verdict
+    // replaces it: a current task FINDINGS or terminal ERROR still suppresses.
+    if (
+      effective === undefined &&
+      request.prepared.section !== undefined &&
+      request.prepared.section.covered.length === 1
+    ) {
+      const only = request.prepared.section.covered[0]
+      if (only !== undefined) {
+        const candidate = await readSettledReviewRound({
+          workspace: entry.workspace,
+          definition: request.definition,
+          step: request.step,
+          change: entry.change,
+          recordId: only.id,
+        }).catch(() => undefined)
+        if (candidate !== undefined && candidate.verdict !== 'PASS') {
+          const taskDigest = preparedReviewDigest({ ...request.prepared, section: undefined }, request.step)
+          const candidateScope =
+            typeof candidate.record.scopeDigest === 'string'
+              ? candidate.record.scopeDigest
+              : undefined
+          const fresh =
+            candidateScope !== undefined
+              ? request.prepared.scopeDigest === candidateScope
+              : candidate.digest === taskDigest
+          if (fresh) {
+            effective = candidate
+            bindingDigest = taskDigest
+          }
+        }
+      }
+    }
+    if (effective === undefined) return undefined
     // An accepted PASS is historical coverage even after a later source write:
     // the evidence contract validates its portable approvals, not a new digest.
-    if (settled.verdict === 'PASS') return settled
+    if (effective.verdict === 'PASS') return effective
     const recordScope =
-      typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
+      typeof effective.record.scopeDigest === 'string' ? effective.record.scopeDigest : undefined
     // Any other verdict suppresses only while its applicable binding matches:
     // scopeDigest when recorded, otherwise the prepared reviewed digest.
     const matched =
       recordScope !== undefined
       ? request.prepared.scopeDigest === recordScope
-        ? settled
+        ? effective
         : undefined
-      : settled.digest === digest
-        ? settled
+      : effective.digest === bindingDigest
+        ? effective
         : undefined
     if (matched === undefined) return undefined
     // A direct owner confirmation authorizes one exceptional unchanged round;
