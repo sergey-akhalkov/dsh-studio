@@ -2798,10 +2798,7 @@ export function apply(
    * otherwise one short wait for the in-flight load. Undefined means the
    * catalog is not proven ready, so a protected command must fail closed now.
    */
-  const definitionsForBounded = async (
-    workspace: string,
-    budgetMs = 200,
-  ): Promise<Definition[] | undefined> => {
+  const definitionsForBounded = async (workspace: string): Promise<Definition[] | undefined> => {
     const loaded = definitionsByWorkspace.get(workspace)
     if (
       loaded !== undefined &&
@@ -2810,19 +2807,10 @@ export function apply(
     ) {
       return [...loaded]
     }
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const raced = await Promise.race([
-        definitionsFor(workspace).catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), budgetMs)
-        }),
-      ])
-      if (raced === undefined || definitionLoadFailed.get(workspace) === true) return undefined
-      return raced
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-    }
+    // Never make a handler wait for disk: start the cold load off-path and
+    // fail closed until the prepared catalog is ready.
+    void loadDefinitions(workspace).catch(() => undefined)
+    return undefined
   }
   /** Start one run for an active trigger; persistence happens before success. */
   const startDefinitionRun = async (
@@ -4120,6 +4108,8 @@ export function apply(
       await Promise.allSettled([...pending])
     }
   }
+  const observationsPending = (workspace: string, session: string): boolean =>
+    (pendingObservations.get(observationKey(workspace, session))?.size ?? 0) > 0
   /**
    * Give an observation write one millisecond-scale window on the handler path;
    * if its file lock is busy, the write keeps going in the background and the
@@ -12756,14 +12746,12 @@ export function apply(
         if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
           const sequence = pendingCallSeq.get(String(exec.callId))
           if (sequence !== undefined && isRecord(exec.arguments)) {
-            await awaitBriefly(
-              executionService
-                .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
-                  kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
-                  arguments: exec.arguments,
-                })
-                .catch((error: unknown) => publishListenerError(workspace, error)),
-            )
+            void executionService
+              .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+                kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                arguments: exec.arguments,
+              })
+              .catch((error: unknown) => publishListenerError(workspace, error))
           }
         }
         let auth = storedAuth
@@ -13460,7 +13448,13 @@ export function apply(
                   'workflows is still saving the preceding owner event; retry the archive after it settles',
               }
             }
-            await awaitObservations(workspace, sessionId)
+            if (observationsPending(workspace, sessionId)) {
+              return {
+                kind: 'deny',
+                reason:
+                  'workflows is still applying the preceding tool observation; retry the call',
+              }
+            }
             let archiveAuth = auth
             if (archiveAuth === undefined) {
               try {
@@ -13503,7 +13497,13 @@ export function apply(
                   'workflows is still saving the preceding owner event; retry the merge after it settles',
               }
             }
-            await awaitObservations(workspace, sessionId)
+            if (observationsPending(workspace, sessionId)) {
+              return {
+                kind: 'deny',
+                reason:
+                  'workflows is still applying the preceding tool observation; retry the call',
+              }
+            }
           }
           const managedMerge = await managedMergeDecision(workspace, command)
           if (managedMerge.kind === 'deny') {
