@@ -162,3 +162,23 @@ durable owner control, cold-session recovery, and zero manual continuation for a
 
 DSH integration remains unverified until the spike passes. A stopped Host cannot execute work,
 and persistent external impossibility or model limitations can prevent successful completion.
+
+## Risk posture
+
+Deployment is a setup-wide plugin composition change on user machines; rollback is a version
+downgrade that restores the previous driver and supervisor without rewriting session history or
+owner data. Trust boundaries are: the owner controls goals, limits, pauses, Stop, and resume; the
+model supplies proposals and work but never grants itself authority; the Goal Controller records
+attempts and decisions; Goal Service, session journal, and workspace artifacts are authoritative
+recovery evidence; external verifiers and Workflows records are trusted only for the revision and
+scope they prove.
+
+Evidence that cannot be mechanically tied to an accepted criterion is not proof of completion.
+Uncertain external effects block blind repetition, not independent work, and missing auxiliary
+records never grant permission to repeat an irreversible action. Confirmed owner Stops and pauses
+outrank worker, timer, verification, and dependency-resolution events. Any transition that could
+destroy owner decisions or session history is refused until reconciled from the journal.
+
+Budget: P0 findings block activation, archival, and release. P1 observations are recorded locally
+and may be deferred to the archived change's issues without editing reviewed inputs; they do not
+waive a reproduced P0.
