@@ -14,6 +14,15 @@
     "source": "unavailable"
   },
   "procedure": "pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only",
+  "workflowsExecutionSlo": {
+    "gate": "pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts",
+    "metricsSource": "packages/plugin-workflows/src/host/runtime/execution-metrics.ts",
+    "primaryMetrics": ["trigger-to-actionable-result", "sdlc-blocked-time"],
+    "engineWarmOverheadP95Ms": 1500,
+    "engineWarmOverheadP99Ms": 4000,
+    "handlerOwnWorkMaxMs": 10,
+    "turnStoppingOwnWorkMaxMs": 15
+  },
   "fixtures": {
     "small": {
       "runs": 12
