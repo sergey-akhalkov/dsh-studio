@@ -793,6 +793,9 @@ async function computeWorktreeDigest(
     if (indexDigest === undefined || excludeDigest === undefined) {
       throw new Error('git state unreadable')
     }
+    // A synthetic Git seam or incomplete repository without a real index/exclude
+    // file cannot prove cache freshness: compute the canonical digest fresh.
+    if (indexDigest === 'missing' || excludeDigest === 'missing') cacheable = false
     throwIfAbortedSignal(signal)
 
     const trackedRaw = (await runGit(['ls-files', '-z', '--cached'], root, signal)).toString('utf8')
@@ -1030,6 +1033,8 @@ async function computeWorktreeDigest(
     cacheable &&
     indexDigest !== undefined &&
     excludeDigest !== undefined &&
+    indexDigest !== 'missing' &&
+    excludeDigest !== 'missing' &&
     indexPath !== '' &&
     excludePath !== ''
   ) {
