@@ -179,6 +179,15 @@ export interface ReviewSchedulerHost {
   onSettled?: (status: ReviewSettlementStatus) => void
   /** Every terminal record this scheduler writes, before queue settlement bookkeeping. */
   onRecordedReview?: (workspace: string, result: ReviewRunResult, stepId?: string) => void
+  /**
+   * Whether this admitted run still carries the host-revalidated one-use owner
+   * authorization for the exact settled verdict it would otherwise suppress.
+   */
+  ownerOverrideApplies?: (
+    runId: string,
+    request: ReviewRunInput,
+    settled: SettledReviewRound,
+  ) => boolean
 }
 
 /** One settled review's bounded facts, for the read-only review panel. */
@@ -1564,13 +1573,22 @@ export class ReviewScheduler {
       typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
     // Any other verdict suppresses only while its applicable binding matches:
     // scopeDigest when recorded, otherwise the prepared reviewed digest.
-    return recordScope !== undefined
+    const matched =
+      recordScope !== undefined
       ? request.prepared.scopeDigest === recordScope
         ? settled
         : undefined
       : settled.digest === digest
         ? settled
         : undefined
+    if (matched === undefined) return undefined
+    // A direct owner confirmation authorizes one exceptional unchanged round;
+    // the host revalidates it against the exact settled verdict here, under the
+    // scheduler's admission synchronization and immediately before activation.
+    if (this.host.ownerOverrideApplies?.(request.run.id, request, matched) === true) {
+      return undefined
+    }
+    return matched
   }
 
   /**

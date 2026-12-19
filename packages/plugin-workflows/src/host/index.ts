@@ -8730,6 +8730,35 @@ export function apply(
   }
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
+    ownerOverrideApplies: (runId, request, settled) => {
+      const grant = ownerOverrideRuns.get(runId)
+      if (grant === undefined) return false
+      const covered = settled.covered
+      const recordScope =
+        typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
+      const currentDigest = preparedReviewDigest(request.prepared, request.step)
+      const bound =
+        recordScope !== undefined
+          ? request.prepared.scopeDigest === recordScope
+          : settled.digest === currentDigest
+      return (
+        bound &&
+        sameWorkspace(grant.workspace, request.context.workspace) &&
+        grant.session === request.session &&
+        grant.definitionId === request.definition.id &&
+        grant.rule === reviewIdentityOf(request.definition, request.step) &&
+        grant.phase ===
+          reviewPhase(request.step.review?.scope ?? 'whole', request.step.review?.phase) &&
+        grant.change === request.change &&
+        grant.recordPath === settled.recordPath &&
+        grant.digest === settled.digest &&
+        grant.verdict === settled.verdict &&
+        grant.taskIds.length === covered.length &&
+        grant.taskIds.every((id) => covered.includes(id)) &&
+        (grant.taskId === undefined ||
+          grant.taskId === (request.prepared.section?.recordId ?? request.task?.id))
+      )
+    },
     // The live reference object, not a snapshot: its getters must survive so a
     // settings edit changes the next retry decision.
     readTimeoutMs: reviewTimeoutMs,
@@ -8766,6 +8795,15 @@ export function apply(
       notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)))
     },
     onRecordedReview: (targetWorkspace, result, stepId) => {
+      const recorded = result.record
+      if (
+        recorded !== undefined &&
+        (recorded.verdict === 'PASS' ||
+          recorded.verdict === 'FINDINGS' ||
+          (recorded.verdict === 'ERROR' && isTerminalReviewError(recorded.failureClass)))
+      ) {
+        ownerOverrideRuns.delete(result.run.id)
+      }
       retainTerminalReview(targetWorkspace, result, stepId)
       if (
         executionService.enabled &&
@@ -8914,6 +8952,26 @@ export function apply(
    * A per-process hint; after a restart the run is interrupted and matched again.
    */
   const resumedReviewUnits = new Map<string, string>()
+  /**
+   * One-use owner authorizations for exceptional unchanged review rounds,
+   * bound by the host to one workspace/session/unit and exact settled verdict.
+   */
+  interface OwnerOverrideGrant {
+    readonly workspace: string
+    readonly session: string
+    readonly definitionId: string
+    readonly rule: string
+    readonly phase: string
+    readonly change: string
+    readonly taskId?: string
+    readonly taskIds: readonly string[]
+    readonly recordPath: string
+    readonly digest: string
+    readonly verdict: string
+  }
+  const ownerOverrideGrants = new Map<string, OwnerOverrideGrant>()
+  /** Authorizations consumed at admission, revalidated before activation. */
+  const ownerOverrideRuns = new Map<string, OwnerOverrideGrant>()
   /** Runs this host resumed; a resumed run performs no fresh-round restart cleanup. */
   const resumedRunIds = new Set<string>()
   /** Owner sessions whose one load-time adoption pass already ran. */
@@ -9838,6 +9896,38 @@ export function apply(
             ? {}
             : { covered: sectionValue.covered.map((entry) => entry.id) }),
         })
+        // A direct owner confirmation authorizes exactly one exceptional round
+        // for one explicit unit and the exact blocking settlement it was asked
+        // about. Consume it here only after revalidating that full binding.
+        let ownerOverrideConsumed = false
+        if (storedRound !== undefined && storedRound.verdict !== 'PASS') {
+          const grantId =
+            typeof reviewRun.context.ownerOverrideGrant === 'string'
+              ? reviewRun.context.ownerOverrideGrant
+              : undefined
+          const grant = grantId === undefined ? undefined : ownerOverrideGrants.get(grantId)
+          if (grantId !== undefined && grant !== undefined) {
+            const covered = storedRound.covered
+            const matches =
+              sameWorkspace(grant.workspace, workspace) &&
+              grant.session === reviewRun.session &&
+              grant.definitionId === reviewDefinition.id &&
+              grant.rule === reviewIdentityOf(reviewDefinition, step) &&
+              grant.phase === reviewPhase(spec.scope, spec.phase) &&
+              grant.change === change &&
+              grant.recordPath === storedRound.recordPath &&
+              grant.digest === storedRound.digest &&
+              grant.verdict === storedRound.verdict &&
+              grant.taskIds.length === covered.length &&
+              grant.taskIds.every((id) => covered.includes(id)) &&
+              (grant.taskId === undefined || grant.taskId === recordId)
+            if (matches) {
+              ownerOverrideGrants.delete(grantId)
+              ownerOverrideRuns.set(reviewRun.id, grant)
+              ownerOverrideConsumed = true
+            }
+          }
+        }
         if (storedRound !== undefined) {
           // An explicit start is selection intent, not authorization: a matching
           // blocking settlement suppresses it until inputs or coverage move.
@@ -9845,7 +9935,7 @@ export function apply(
           // against its prepared digest/scopeDigest, so non-PASS task verdicts
           // are handed there; PASS reuse and whole-scope verdicts settle here.
           const taskScope = spec.scope === 'task'
-          if (!taskScope || storedRound.verdict === 'PASS') {
+          if ((!taskScope || storedRound.verdict === 'PASS') && !ownerOverrideConsumed) {
             const settledRun = await settleStoredReviewRound({
               run: reviewRun,
               definition: reviewDefinition,
@@ -16407,7 +16497,7 @@ export function apply(
             : `1\u0000${unit.change}\u0000${unit.unit}`
         return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)))
       },
-      startRun: async (definition, at, selection) => {
+      startRun: async (definition, at, selection, requestOwnerOverride) => {
         const sessionId = String(agent.session.id)
         const reviewStep = definition.steps.find((step) => step.executor === 'review')
         // A signal-less model start may outlive its turn's in-memory binding
@@ -16469,6 +16559,93 @@ export function apply(
           context = {
             ...(await reviewStartContext(workspace, definition, selection)),
             explicitReview: true,
+          }
+          if (requestOwnerOverride === true) {
+            if (reviewStep.review?.scope === 'task') {
+              if (selection.task === undefined && selection.section === undefined) {
+                throw new Error(
+                  'workflows: requestOwnerOverride needs one explicit task or section selector for a task-scoped review',
+                )
+              }
+            } else if (selection.task !== undefined || selection.section !== undefined) {
+              throw new Error(
+                `workflows: definition "${definition.id}" reviews the whole scope; omit task and section`,
+              )
+            }
+            const changeName = String(context.name)
+            const taskIdValue =
+              typeof context.taskId === 'string' ? context.taskId : undefined
+            const covered = Array.isArray(context.taskIds)
+              ? context.taskIds.filter((entry): entry is string => typeof entry === 'string')
+              : taskIdValue === undefined
+                ? []
+                : [taskIdValue]
+            let blocking: SettledReviewRound | undefined
+            try {
+              blocking =
+                reviewStep.review?.scope === 'task'
+                  ? await readSettledReviewRound({
+                      workspace,
+                      definition,
+                      step: reviewStep,
+                      change: changeName,
+                      ...(taskIdValue === undefined ? {} : { recordId: taskIdValue }),
+                      ...(context.section === undefined ? {} : { covered }),
+                    })
+                  : await settledWholeScopeOf(
+                      workspace,
+                      definition,
+                      reviewStep,
+                      changeName,
+                      reviewTimeoutMs(),
+                    )
+            } catch {
+              blocking = undefined
+            }
+            if (blocking !== undefined && blocking.verdict !== 'PASS') {
+              if (questions === undefined) {
+                throw new Error(
+                  'workflows: the owner question service is unavailable, so no exceptional unchanged review round was authorized; nothing started',
+                )
+              }
+              const unit =
+                typeof context.section === 'string'
+                  ? `section "${context.section}"`
+                  : taskIdValue === undefined
+                    ? 'the whole reviewed scope'
+                    : `task "${taskIdValue}"`
+              const asked = await questions.ask({
+                question: `Start one exceptional unchanged review round for ${unit} of change "${changeName}"? It is settled on ${blocking.verdict} at digest ${blocking.digest} (record ${blocking.recordPath}). This starts one reviewer without approval, is valid for one attempt, and ordinary unchanged rounds remain suppressed.`,
+                accepted: ['yes'],
+                timeoutAction: 'block',
+              })
+              const authorized =
+                asked.timedOut !== true &&
+                (asked.answer ?? '').trim().toLowerCase() === 'yes'
+              if (!authorized || cancelled()) {
+                throw new Error(
+                  'workflows: the owner did not authorize the exceptional unchanged review round; nothing started',
+                )
+              }
+              const grantId = randomUUID()
+              ownerOverrideGrants.set(grantId, {
+                workspace,
+                session: sessionId,
+                definitionId: definition.id,
+                rule: reviewIdentityOf(definition, reviewStep),
+                phase: reviewPhase(
+                  reviewStep.review?.scope ?? 'whole',
+                  reviewStep.review?.phase,
+                ),
+                change: changeName,
+                ...(taskIdValue === undefined ? {} : { taskId: taskIdValue }),
+                taskIds: covered,
+                recordPath: blocking.recordPath,
+                digest: blocking.digest,
+                verdict: blocking.verdict,
+              })
+              context = { ...context, ownerOverrideGrant: grantId }
+            }
           }
           // The selection helper bounds the request before the explicit flag:
           // check the complete signed context that will be created, including
@@ -16892,6 +17069,11 @@ export function apply(
                 type: 'string',
                 description:
                   'A task-scoped review start only: the tasks.md level-2 heading number (1, 1.x) or its normalized title; mutually exclusive with task.',
+              },
+              requestOwnerOverride: {
+                type: 'boolean',
+                description:
+                  'The start action only, for one explicit review unit: ask the owner directly for one exceptional unchanged round when a current FINDINGS or terminal ERROR settlement would suppress the start.',
               },
               status: {
                 type: 'string',

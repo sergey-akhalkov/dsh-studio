@@ -52,6 +52,11 @@ export interface WorkflowsToolRequest {
   readonly task?: string
   /** A task-scoped review start's section selector (the tasks.md level-2 key). */
   readonly section?: string
+  /**
+   * Review start only: ask the owner directly for one exceptional unchanged
+   * round when a current FINDINGS or terminal ERROR settlement would suppress it.
+   */
+  readonly requestOwnerOverride?: boolean
   readonly status?: ProgressStatus
   readonly reason?: string
   /** execution_begin only: the scope proposed for reconciliation with owner intake. */
@@ -144,6 +149,7 @@ export interface WorkflowsToolHost {
       readonly task?: string
       readonly section?: string
     },
+    requestOwnerOverride?: boolean,
   ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }>
   resumeRun(
     runId: string,
@@ -195,6 +201,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     'evidence',
     'task',
     'section',
+    'requestOwnerOverride',
     'status',
     'reason',
     'scope',
@@ -283,6 +290,16 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   }
   const all = args.all
   if (all !== undefined && typeof all !== 'boolean') fail('all must be a boolean')
+  const requestOwnerOverride = args.requestOwnerOverride
+  if (requestOwnerOverride !== undefined && typeof requestOwnerOverride !== 'boolean') {
+    fail('requestOwnerOverride must be a boolean')
+  }
+  if (requestOwnerOverride === true) {
+    if (action !== 'start') fail('requestOwnerOverride is available only to the start action')
+    if (all === true) fail('requestOwnerOverride is not available to batch starts')
+    if (definitionId === undefined) fail('requestOwnerOverride needs a review definitionId')
+    if (change === undefined) fail('requestOwnerOverride needs the change it reviews')
+  }
   let scope: ScopeInput | undefined
   if (args.scope !== undefined) {
     const raw = objectArgs(args.scope)
@@ -431,6 +448,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     ...(evidence === undefined ? {} : { evidence }),
     ...(task === undefined ? {} : { task }),
     ...(section === undefined ? {} : { section }),
+    ...(requestOwnerOverride === undefined ? {} : { requestOwnerOverride }),
     ...(status === undefined ? {} : { status }),
     ...(reason === undefined ? {} : { reason }),
     ...(scope === undefined ? {} : { scope }),
@@ -690,6 +708,21 @@ export async function executeWorkflowsTool(
           `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
         )
       }
+      if (request.requestOwnerOverride === true) {
+        const reviewStep = definition.steps.find((step) => step.executor === 'review')
+        if (reviewStep === undefined) {
+          fail(`requestOwnerOverride is available only to a review start, not "${definition.id}"`)
+        }
+        const taskScoped = reviewStep.review?.scope === 'task'
+        if (taskScoped && request.task === undefined && request.section === undefined) {
+          fail(
+            'requestOwnerOverride needs one explicit task or section selector for a task-scoped review',
+          )
+        }
+        if (!taskScoped && (request.task !== undefined || request.section !== undefined)) {
+          fail(`definition "${definition.id}" reviews the whole scope; omit task and section`)
+        }
+      }
       const maxRuns = host.maxRuns ?? 20
       // A review start is bounded by the plan, not by the run history, so it
       // reads no store listing for the generic limit.
@@ -710,7 +743,12 @@ export async function executeWorkflowsTool(
               ...(request.task === undefined ? {} : { task: request.task }),
               ...(request.section === undefined ? {} : { section: request.section }),
             }
-      const started = await host.startRun(definition, at, selection)
+      const started = await host.startRun(
+        definition,
+        at,
+        selection,
+        request.requestOwnerOverride === true,
+      )
       return `run ${started.run.id} started at step "${started.firstStep}"`
     }
     case 'resume': {
