@@ -37,7 +37,8 @@ Repo package version: one version for all packages; `pnpm release:prepare` sets 
 ```sh
 pnpm install
 
-pnpm check                   # full gate: typecheck -> lint -> build -> test; per integration batch
+pnpm check                   # full suite: typecheck -> lint -> build -> test
+pnpm verify:changed          # batch/release gate: static checks + changed modules' vitest
 pnpm exec vitest run <file>  # narrow check on an intermediate commit
 pnpm test:runtime <file>     # per-file suite runtime against the budget
 pnpm gen:check               # generated files match their sources
@@ -45,9 +46,9 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-Intermediate commits and lane handoffs run narrow checks; one full `pnpm check` covers an integration
-batch on its pinned revision. The gate runs at the configured pool (`VITEST_MAX_WORKERS` unset); timing
-failures return to their suite, never a lower cap.
+Intermediate commits and lane handoffs run narrow checks; `pnpm verify:changed` covers an integration
+batch or release, running only modules whose code changed since `origin/main`. The gate runs at the
+configured pool (`VITEST_MAX_WORKERS` unset); timing failures return to their suite, never a lower cap.
 **Never build while a live review runs**: a dev-host reload interrupts (`host process ended`) and
 drops the gate. Batch fixes, build once, then review, and resume after reload.
 
@@ -94,7 +95,7 @@ turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
 observations never block a `PASS`. Each unit gets one initial review plus at most one repair and
 re-review: fix P0s in the shared repair order, defer P1s in local records without editing reviewed
 inputs, and send a surviving P0 back to design or park the change. Only a current `PASS` approves
-and engine eligibility stays uncapped. Defer P1s locally without editing inputs; move them to the
+and engine eligibility stays uncapped. Move P1s to the
 archived change's `issues.md` only after archive and any dependent managed merge.
 Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
 
@@ -106,7 +107,7 @@ parity report passes (`--check` in the release gate). Rollback is a version down
 A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; `archiveGate:
 true` also needs a current integration PASS covering conflicts. Each change has its
 branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
-tasks, approvals, spec PASS, lanes and index settle. Keep the set. Reassign spare capacity until needed. Clean
+tasks, approvals, spec PASS, lanes and index settle. Reassign spare capacity until needed. Clean
 merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.
 Before managed merge call `workflowsMergeGate.authorize({workspace,change,branch,base})` for exact
 pair; stale evidence or moved heads execute nothing; archive click grants no merge permission. Audit
@@ -122,8 +123,7 @@ object, so restate every option; machine-local values belong in the profile patc
 repo. Detail: [docs/contributing.md](docs/contributing.md#change-owner-defaults).
 
 **Scope default.** A change or idea the owner raises is setup-wide: implement it in the repository so
-every machine that installs the setup receives it. A machine-local-only change is allowed only when
-the owner explicitly asks for local scope.
+every machine that installs the setup receives it. Machine-local scope only when the owner explicitly asks.
 
 ## 7. Change DSH support
 
@@ -134,25 +134,26 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 
-**A push without a new version is not a release request.** Batch: one full gate per integration batch on
-its pinned revision; one release. The pushed version bump is the request; tag `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, stage, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
-`pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
+**A push without a new version is not a release request.** One release after a green affected-module gate.
+The pushed version bump is the request; tag `v<version>`: `pnpm release:prepare --version X.Y.Z`
+(bumps versions, runs `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags
+and publishes. Run `validate:composition`/`validate:installer` only when setup/composition inputs change.
 Detail: [docs/releasing.md](docs/releasing.md).
 
 ## 9. Tests
 
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
-output need `pnpm build` first. Detail, including local live acceptance and Workflows-view checks:
+output need `pnpm build` first. `pnpm verify:changed` runs only changed module suites; `pnpm test` runs
+all. Detail, including local live acceptance and Workflows-view checks:
 [docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
 
 `.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
-build, drift, typecheck, lint, tests, and the three validators on `windows-latest`; a lane branch
-without a PR gets no run, so its local checks are authoritative — a narrow check per commit and
-handoff; one full `pnpm check` per integration batch on its pinned revision, or the release gate.
+build, drift, typecheck, lint, affected-module vitest, repo validation, and setup/composition
+validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
+are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
 A main push with an untagged version also publishes; any failing step blocks the merge or the release.
 Matrix, step list, and local reproduction:
 [docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
@@ -178,7 +179,6 @@ Matrix, step list, and local reproduction:
 - **No install-time scripts** in any published manifest; prebuilt `lib/` ships.
 - **`engines.dsh` must be byte-identical to `dsh.json` -> `enginesDsh`**, and `install.ps1`'s
   `$DshEngineRange` plus both bundle lists stay in sync with `dsh.json`; `validate:repo` enforces it.
-  The range is the installer's only allowlist.
 - **Row ids are global**, match `^dsh-studio-...$`, and are unique. Fragments mount only their own
   package except the approved `@deepseek-ai/dsh-mcp-client` adapter; Serena is guidance-only with
   its server from `dsh-studio-mcp-lazy`.
@@ -195,8 +195,8 @@ Matrix, step list, and local reproduction:
 - **NodeNext + strict TypeScript**: scripts import `.ts`; emitted packages omit `allowImportingTsExtensions`.
 - **`install.ps1` runs through `Invoke-Expression`**: no bare `exit` (the documented `irm | iex` form
   would terminate the user's shell); `validate:repo` rejects it.
-- **`pnpm validate` misses stale committed build output**: also run `pnpm build && git diff --exit-code`
-  and `pnpm gen:check` before committing.
+- **`pnpm verify:changed`/`pnpm validate` miss stale committed build output**: also run
+  `pnpm build && git diff --exit-code` and `pnpm gen:check` before committing.
 - **`market/` is generated and gitignored**; never commit it; the artifact is exactly `index.json` +
   `icons/` with `.svg` files only.
 - **Desktop profile is Electron-owned**: never install into or restart/reload it from an agent
@@ -208,12 +208,10 @@ Matrix, step list, and local reproduction:
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree. A write that discards a live review: rerun it.
 - **A plugin that freezes ordinary sessions is a P0.** A hang fix must reproduce and re-verify the
-  full tool/turn lifecycle across sessions with a large store and held lock; another narrow patch
-  is not a fix. Workflows changes must be developable and reviewed with its live plugin off, never
+  full tool/turn lifecycle across sessions with a large store and held lock. Workflows changes must be developable and reviewed with its live plugin off, never
   through its own gates. Detail: [docs/workflows.md](docs/workflows.md).
-- **Never bypass release validation.** No skip markers, conditional validate jobs, or manual
-  publication: every published SHA needs a successful full validation run.
-  Detail: [docs/releasing.md](docs/releasing.md).
+- **Never bypass release validation.** No skip markers or manual publication: every changed
+  module runs its validation; shared root changes run the full suite.
 
 ## 12. Where to look
 

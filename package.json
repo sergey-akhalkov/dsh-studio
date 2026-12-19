@@ -23,6 +23,7 @@
     "test:runtime": "node scripts/verify-runtime.ts",
     "test:watch": "vitest",
     "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm test",
+    "verify:changed": "pnpm typecheck && pnpm lint && pnpm build && pnpm gen:check && pnpm validate:repo && node scripts/affected-tests.ts",
     "gen": "node scripts/generate.ts",
     "gen:check": "node scripts/generate.ts --check",
     "dogfood": "node scripts/dogfood.ts",

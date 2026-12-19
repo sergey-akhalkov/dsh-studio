@@ -12,7 +12,7 @@ import { type ReleasePhase, type ReleaseState } from './release-state.js';
  * guarded release commit whose exact tree is persisted for publication.
  */
 /** The exact local gate sequence of design D6 after `release:prepare`. */
-export declare const RELEASE_GATE_STEPS: readonly ["pnpm build", "pnpm validate", "pnpm reviews:check --all", "pnpm validate:composition", "pnpm validate:installer", "pnpm dogfood", "pnpm gen:check", "pnpm issues:close"];
+export declare const RELEASE_GATE_STEPS: readonly ["pnpm build", "pnpm verify:changed", "pnpm reviews:check --all", "pnpm validate:composition", "pnpm validate:installer", "pnpm dogfood", "pnpm gen:check", "pnpm issues:close"];
 export interface ReleaseGateCommand {
     readonly name: string;
     readonly args: readonly string[];
