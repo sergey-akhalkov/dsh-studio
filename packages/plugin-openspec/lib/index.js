@@ -255,7 +255,7 @@ function errorResponse(error, fallback) {
 /** The 400 for an item the CLI did not report, otherwise the readable 500. */
 function readErrorResponse(error, fallback) {
     if (error instanceof UnreportedItemError) {
-        return jsonResponse(400, { error: error.message });
+        return jsonResponse(400, { error: error.message, code: 'absent' });
     }
     return errorResponse(error, fallback);
 }
@@ -439,6 +439,20 @@ function routeRead(reads, workspace, request, name, run, keep = []) {
     });
 }
 /**
+ * Whether one opaque observation batch reports a vanished file. A save batch
+ * may reuse last-confirmed membership only while every observed file is still
+ * present; a disappearance must be confirmed against the current family list.
+ */
+function observationHasAbsence(token) {
+    return token.split('\n').some((part) => {
+        const at = part.lastIndexOf('@');
+        if (at < 0)
+            return false;
+        const observed = part.slice(at + 1);
+        return observed === 'absent' || observed.startsWith('absent:');
+    });
+}
+/**
  * Whether a request forces the source check at the workspace's current version.
  * A fresh request without a displayed version, or displaying the current one,
  * reconciles once; a request displaying an older version joins current work.
@@ -456,26 +470,29 @@ function forcedReadReconciles(reads, workspace, request) {
  * membership before the replacement CLI read settles; caching it would let a
  * later ordinary request bypass the negative membership confirmation.
  */
-async function previewRead(reads, workspace, request, keep, run) {
+async function previewRead(reads, workspace, request, keep, name, changeName, archived, run) {
     const observe = new URL(request.url).searchParams.get('observe');
-    const attempt = async () => {
-        if (observe !== null && reads.applyObservation(workspace, observe)) {
-            reads.invalidate(workspace, keep);
+    if (observe !== null && reads.applyObservation(workspace, observe)) {
+        reads.invalidate(workspace, keep);
+    }
+    const excluded = () => {
+        if (archived) {
+            const rows = reads.lastConfirmed(workspace, 'rows');
+            return rows !== undefined && !rows.archived.some((row) => row.name === changeName);
         }
-        const version = reads.versionOf(workspace);
-        try {
-            const value = await run();
-            if (reads.versionOf(workspace) !== version)
-                return attempt();
-            return { version, value };
-        }
-        catch (error) {
-            if (reads.versionOf(workspace) !== version)
-                return attempt();
-            throw error;
-        }
+        const active = reads.lastConfirmed(workspace, 'activeRows') ??
+            reads.lastConfirmed(workspace, 'rows')?.changes;
+        return active !== undefined && !active.some((row) => row.name === changeName);
     };
-    return attempt();
+    const refuse = () => {
+        throw new UnreportedItemError(archived ? unreportedArchivedChangeMessage(changeName) : unreportedChangeMessage(changeName));
+    };
+    if (excluded())
+        refuse();
+    const result = await reads.preview(workspace, name, run);
+    if (excluded())
+        refuse();
+    return result;
 }
 /** The additive response fields every read route carries. */
 function readResponse(workspace, version) {
@@ -711,11 +728,13 @@ function registerRoutes(ctx) {
                 }
                 const archived = params.get('archived') === '1';
                 const family = archived ? 'archived' : 'active';
+                const observe = params.get('observe');
+                const vanished = observe !== null && observationHasAbsence(observe);
                 // Only a confirmed save refresh may read known text against the last
                 // confirmed membership while its replacement CLI list is still running.
                 // Manual Refresh, Retry, visibility returns and part reads must check
                 // the current family membership before any file access.
-                const saveUpdate = params.get('fresh') === '1' && params.get('observe') !== null;
+                const saveUpdate = params.get('fresh') === '1' && observe !== null;
                 const requestedArtifact = params.get('artifact');
                 const artifact = requestedArtifact === 'auto' || requestedArtifact === null
                     ? undefined
@@ -737,7 +756,7 @@ function registerRoutes(ctx) {
                     return active === undefined ? undefined : { changes: [...active], archived: [] };
                 };
                 const rowsFor = async (fresh, allowKnown) => {
-                    if (allowKnown) {
+                    if (allowKnown && !vanished) {
                         const known = confirmedRows();
                         const family = known === undefined ? undefined : archived ? known.archived : known.changes;
                         if (known !== undefined && family?.some((row) => row.name === name) === true) {
@@ -782,7 +801,7 @@ function registerRoutes(ctx) {
                             await requireCurrentMembership();
                         }
                         const result = saveUpdate
-                            ? await previewRead(reads, workspace, request, [], () => runFast(false))
+                            ? await previewRead(reads, workspace, request, [], `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, name, archived, () => runFast(false))
                             : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast);
                         return jsonResponse(200, {
                             ...result.value,
@@ -857,7 +876,7 @@ function registerRoutes(ctx) {
                             await requireCurrentMembership();
                         }
                         const result = saveUpdate
-                            ? await previewRead(reads, workspace, request, [], () => runPart(false))
+                            ? await previewRead(reads, workspace, request, [], `change-${part}:${family}:${name}`, name, archived, () => runPart(false))
                             : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart);
                         return jsonResponse(200, {
                             ...result.value,
@@ -1015,6 +1034,7 @@ function registerRoutes(ctx) {
                 if (change === undefined) {
                     return jsonResponse(409, {
                         error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
+                        code: 'absent',
                     });
                 }
                 if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {
