@@ -15,6 +15,7 @@ import {
   containedRecordTarget,
   isTerminalReviewError,
   preparedReviewDigest,
+  portableApprovalPath,
   publishReviewOutcome,
   type ResolvedReviewer,
   type ReviewAttemptHandle,
@@ -29,6 +30,11 @@ import {
   sectionReviewDigest,
   settleStoredReviewRound,
 } from './review.js'
+import {
+  beginPendingPublication,
+  priorApprovalBytes,
+  settlePendingPublication,
+} from '../shared/publication-journal.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
   type ClassifiedFailure,
@@ -474,6 +480,21 @@ export class ReviewScheduler {
         this.publicationWaiters.set(workspace, waiters)
       })
     }
+  }
+
+  /**
+   * Retry every held rollback for a workspace now, so a manual archive can
+   * complete pending exceptional-publication recovery before moving the change.
+   * Returns false while any held rollback remains (for example an unreadable
+   * destination): the caller must keep the archive refused and fail closed.
+   */
+  async settlePendingRollbacks(workspace: string): Promise<boolean> {
+    await this.loadPendingRestores(workspace)
+    for (const [key, pending] of [...this.pendingRestores]) {
+      if (pending.workspace !== workspace) continue
+      await this.retryPendingRestore(key).catch(() => undefined)
+    }
+    return !this.hasPendingRollback(workspace)
   }
 
   private beginPublication(workspace: string): () => void {
@@ -2060,6 +2081,50 @@ export class ReviewScheduler {
       }
     }
     const finalOutcome = teardownConfirmed ? outcome : withUnconfirmedTeardown(outcome)
+    // An owner-authorized exceptional unchanged round persists durable rollback
+    // data for every portable approval it may create or replace before its
+    // first portable write. Failure to persist it writes no approval at all and
+    // leaves the prior blocking verdict authoritative.
+    const exceptional =
+      typeof entry.request.run.context.ownerOverrideGrant === 'string' &&
+      finalOutcome.result.kind === 'verdict' &&
+      finalOutcome.result.verdict === 'PASS' &&
+      finalOutcome.record?.scope === 'task'
+    let journaled = false
+    if (exceptional && finalOutcome.record !== undefined) {
+      const record = finalOutcome.record
+      const taskIds =
+        record.section === undefined
+          ? record.taskId === undefined
+            ? []
+            : [record.taskId]
+          : (record.taskIds ?? [])
+      try {
+        await beginPendingPublication(entry.workspace, {
+          change: entry.change,
+          runId: entry.run.id,
+          paths: taskIds.map((taskId) => {
+            const path = portableApprovalPath(entry.change, taskId)
+            const prior = priorApprovalBytes(entry.workspace, path)
+            return prior === undefined ? { path } : { path, prior }
+          }),
+        })
+        journaled = true
+      } catch (error) {
+        const now = Date.now()
+        const reason = `the exceptional publication rollback data could not be persisted; no portable approval was written and the prior blocking verdict is preserved: ${error instanceof Error ? error.message : String(error)}`
+        const failedRun = setRunStatus(
+          settleStep(entry.run, entry.request.step.id, 'failed', { at: now, reason }),
+          'failed',
+          now,
+          reason,
+        )
+        await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined)
+        this.rememberSettled(entry, 'failed', undefined, new Date(now).toISOString())
+        await this.queue.complete(entry, 'failed')
+        return
+      }
+    }
     const endPublication = this.beginPublication(entry.workspace)
     let result: ReviewRunResult
     try {
@@ -2079,6 +2144,24 @@ export class ReviewScheduler {
           result.record?.verdict === 'ERROR',
           result.approvalRestores ?? [],
         )
+        if (journaled) {
+          await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
+            () => undefined,
+          )
+          journaled = false
+        }
+      }
+      if (
+        journaled &&
+        result.record !== undefined &&
+        result.recordPath !== undefined &&
+        result.discarded !== true
+      ) {
+        // The new local verdict record is committed: it is the journal's commit point.
+        await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
+          () => undefined,
+        )
+        journaled = false
       }
       // The fence can land while the record is being verified/written; remove
       // any surviving PASS for the settled run before reporting completion.
@@ -2090,6 +2173,12 @@ export class ReviewScheduler {
           result.record?.verdict === 'ERROR',
           result.approvalRestores ?? [],
         )
+        if (journaled) {
+          await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
+            () => undefined,
+          )
+          journaled = false
+        }
         await this.queue.complete(entry, 'discarded')
         endPublication()
         return

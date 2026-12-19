@@ -260,6 +260,7 @@ import {
   TASK_ID_PATTERN,
 } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
+import { readPendingPublications } from '../shared/publication-journal.js'
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js'
 import {
   publishedReviewRunId,
@@ -2395,6 +2396,34 @@ export function apply(
     workspace: string,
     change: string,
   ): Promise<ArchiveAuthorizationResult> {
+    // A manual archive settles pending exceptional-publication rollback for the
+    // change before moving its directory; an unreadable or unfinished rollback
+    // keeps the click refused instead of archiving unfinished evidence.
+    const rollbackSettled = await reviewScheduler
+      .settlePendingRollbacks(workspace)
+      .catch(() => false)
+    if (!rollbackSettled) {
+      return {
+        ok: false,
+        reason: `the archive of "${change}" is refused: a pending exceptional-publication rollback could not be completed; retry after recovery`,
+      }
+    }
+    const pendingPublications = readPendingPublications(workspace)
+    if (pendingPublications.kind === 'malformed') {
+      return {
+        ok: false,
+        reason: `the archive of "${change}" is refused: ${pendingPublications.error}`,
+      }
+    }
+    if (
+      pendingPublications.kind === 'ok' &&
+      pendingPublications.publications.some((publication) => publication.change === change)
+    ) {
+      return {
+        ok: false,
+        reason: `the archive of "${change}" is refused: an unfinished exceptional publication is pending rollback for this change; complete recovery before archiving`,
+      }
+    }
     const auth = storedAuth ?? (await ensureAuth())
     if (auth === undefined) {
       return {

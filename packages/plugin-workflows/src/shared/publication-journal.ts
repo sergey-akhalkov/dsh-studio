@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 /**
  * Durable pending exceptional-publication rollback data. An entry names the
@@ -154,4 +155,70 @@ export function stagedApprovalPending(
     }
   }
   return false
+}
+
+/** Serialize one workspace's pending publications. */
+function journalText(publications: readonly PendingPublication[]): string {
+  return `${JSON.stringify({ v: PENDING_PUBLICATION_VERSION, publications }, null, 2)}\n`
+}
+
+async function writeJournal(
+  workspace: string,
+  publications: readonly PendingPublication[],
+): Promise<void> {
+  const target = join(workspace, PENDING_PUBLICATION_FILE)
+  if (publications.length === 0) {
+    await unlink(target).catch(() => undefined)
+    return
+  }
+  await mkdir(dirname(target), { recursive: true })
+  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temporary, journalText(publications), 'utf8')
+  await rename(temporary, target)
+}
+
+/**
+ * Persist durable rollback data for one unfinished exceptional publication
+ * before its first portable approval write. A malformed existing journal is
+ * never overwritten: the caller fails closed and keeps the prior verdict.
+ */
+export async function beginPendingPublication(
+  workspace: string,
+  publication: PendingPublication,
+): Promise<void> {
+  const current = readPendingPublications(workspace)
+  if (current.kind === 'malformed') throw new Error(current.error)
+  const existing = current.kind === 'ok' ? current.publications : []
+  const publications = [
+    ...existing.filter(
+      (entry) => !(entry.change === publication.change && entry.runId === publication.runId),
+    ),
+    publication,
+  ]
+  await writeJournal(workspace, publications)
+}
+
+/** Clear one publication's journal entry after its local verdict commit or rollback. */
+export async function settlePendingPublication(
+  workspace: string,
+  change: string,
+  runId: string,
+): Promise<void> {
+  const current = readPendingPublications(workspace)
+  if (current.kind !== 'ok') return
+  const publications = current.publications.filter(
+    (entry) => !(entry.change === change && entry.runId === runId),
+  )
+  if (publications.length === current.publications.length) return
+  await writeJournal(workspace, publications)
+}
+
+/** Read the prior portable approval bytes for rollback, failing closed on unreadable files. */
+export function priorApprovalBytes(workspace: string, path: string): string | undefined {
+  try {
+    return readFileSync(join(workspace, path), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
 }
