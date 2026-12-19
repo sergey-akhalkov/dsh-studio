@@ -618,7 +618,13 @@ Workflows. See [docs/goal-controller.md](goal-controller.md) for the six
 states, ordered policy, structured blocker validation, verified completion,
 durable execution record, migration/rollback, and recorded feasibility limits.
 
-## Goal continuity
+## Goal continuity (legacy standalone and rollback)
+
+In the shipped setup, `@dsh-studio/plugin-goal-controller` owns automatic goal execution and mounts
+this package with `supervise: false` (checkpoint-only). Every continuation, Stop, assumption and
+block-review rule below applies only to standalone legacy installs or after a version downgrade;
+under the setup, Stop persists until explicit owner resume, ordinary messages never resume it, and
+the Goal Controller validates model blocker and completion proposals without this supervisor.
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor
 for a root-agent goal. It adopts a goal for an eligible substantial turn that has none, reconciles an

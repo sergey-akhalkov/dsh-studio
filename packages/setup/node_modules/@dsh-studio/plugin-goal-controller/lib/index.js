@@ -108,13 +108,16 @@ function isSubagent(agent) {
         return false;
     }
 }
-function sessionEvents(agent) {
+function trySessionEvents(agent) {
     try {
         return agent.session.snapshotEvents();
     }
     catch {
-        return [];
+        return undefined;
     }
+}
+function sessionEvents(agent) {
+    return trySessionEvents(agent) ?? [];
 }
 function goalRef(goal) {
     return { id: goal.id, revision: goal.revision };
@@ -128,6 +131,9 @@ function goalLike(goal) {
         ...(goal.blockedReason === undefined ? {} : { blockedReason: goal.blockedReason }),
         roundsStarted: goal.roundsStarted,
         maxGoalRounds: goal.maxGoalRounds,
+        ...(typeof goal.updatedAt === 'number'
+            ? { updatedAt: goal.updatedAt }
+            : {}),
     };
 }
 function goalMessage(attempt, text) {
@@ -178,10 +184,14 @@ export function inspectAttempt(agent, record) {
     const attempt = record.attempt;
     if (attempt === undefined)
         return undefined;
-    const events = sessionEvents(agent);
+    const events = trySessionEvents(agent);
+    if (events === undefined) {
+        return { state: 'unavailable', detail: 'session history is unavailable' };
+    }
     const index = findGoalMessageIndex(events, attempt);
     if (index < 0)
         return { state: 'not-admitted' };
+    const effects = inspectUncertainEffects(agent, index, events);
     for (let cursor = index + 1; cursor < events.length; cursor += 1) {
         const event = events[cursor];
         if (event?.type !== 'turn/end')
@@ -192,16 +202,19 @@ export function inspectAttempt(agent, record) {
             outcome: classified.outcome,
             ...(classified.detail === undefined ? {} : { detail: classified.detail }),
             evidence: inspectProgress(agent, index),
+            effects,
+            ...(classified.retryAfterMs === undefined ? {} : { retryAfterMs: classified.retryAfterMs }),
         };
     }
     if (agent.status === 'running') {
-        return { state: 'admitted' };
+        return { state: 'admitted', effects };
     }
     return {
         state: 'settled',
         outcome: 'unknown',
         detail: 'admitted attempt ended without a recorded turn/end',
         evidence: inspectProgress(agent, index),
+        effects,
     };
 }
 export function inspectProgress(agent, goalMessageIndex) {
@@ -242,6 +255,92 @@ export function inspectProgress(agent, goalMessageIndex) {
         result.push(`last assistant summary: ${lastAssistant}`);
     return result;
 }
+const SAFE_REPLAY_TOOLS = new Set([
+    'read',
+    'glob',
+    'grep',
+    'list',
+    'list_dir',
+    'get_goal',
+    'goal_get',
+    'update_goal',
+    'goal_controller_propose_completion',
+    'work_checkpoint',
+]);
+function stableArgs(value) {
+    let parsed = value;
+    if (typeof value === 'string') {
+        try {
+            parsed = JSON.parse(value);
+        }
+        catch {
+            return value.trim();
+        }
+    }
+    const seen = new Set();
+    const walk = (input) => {
+        if (input === null || typeof input !== 'object')
+            return input;
+        if (seen.has(input))
+            return '[circular]';
+        seen.add(input);
+        if (Array.isArray(input))
+            return input.map(walk);
+        const record = input;
+        return Object.fromEntries(Object.keys(record)
+            .sort()
+            .map((key) => [key, walk(record[key])]));
+    };
+    try {
+        return JSON.stringify(walk(parsed));
+    }
+    catch {
+        return String(value);
+    }
+}
+function toolFingerprint(name, args) {
+    return `${name}|${stableArgs(args)}`;
+}
+/** Successful non-idempotent tool calls from one admitted attempt. */
+function inspectUncertainEffects(agent, goalMessageIndex, knownEvents) {
+    const events = knownEvents ?? trySessionEvents(agent);
+    if (events === undefined)
+        return [];
+    const calls = new Map();
+    const outcome = new Map();
+    for (let index = Math.max(0, goalMessageIndex); index < events.length; index += 1) {
+        const event = events[index];
+        if (event === undefined)
+            continue;
+        if (event.type === 'tool/call') {
+            const data = event.data;
+            if (typeof data.callId !== 'string' || typeof data.name !== 'string')
+                continue;
+            calls.set(data.callId, { name: data.name, args: stableArgs(data.arguments) });
+        }
+        else if (event.type === 'tool/result') {
+            const message = event.data.message;
+            if (typeof message.toolCallId !== 'string')
+                continue;
+            outcome.set(message.toolCallId, message.isError !== true
+                ? 'ok'
+                : typeof message.id === 'string' && message.id.startsWith('interrupted-tool-result')
+                    ? 'interrupted'
+                    : 'failed');
+        }
+    }
+    const effects = [];
+    for (const [callId, call] of calls) {
+        // A call whose result never reached the journal may already have executed;
+        // treat only a recorded failure as safe to ignore.
+        if (outcome.get(callId) === 'failed')
+            continue;
+        if (SAFE_REPLAY_TOOLS.has(call.name))
+            continue;
+        effects.push(`${call.name}|${call.args}`);
+    }
+    return effects;
+}
 function argsObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value
@@ -250,7 +349,29 @@ function argsObject(value) {
 /** Detect an explicit owner-requested round limit from goal tool calls in the log. */
 export function detectExplicitRoundLimit(events) {
     let explicit;
-    let pendingCreateLimit;
+    let currentGoalId;
+    let lastCreateCallId;
+    const calls = new Map();
+    const applyResult = (callId, ok) => {
+        const call = calls.get(callId);
+        if (call === undefined)
+            return;
+        call.ok = ok;
+        if (!ok)
+            return;
+        const value = call.args?.max_goal_rounds;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0)
+            return;
+        if (call.name === 'update_goal' && call.args?.action === 'edit') {
+            if (currentGoalId === undefined || call.args?.goal_id === currentGoalId)
+                explicit = value;
+        }
+        else if (call.name === 'create_goal' &&
+            callId === lastCreateCallId &&
+            currentGoalId !== undefined) {
+            explicit = value;
+        }
+    };
     for (const event of events) {
         if (event.type === 'tool/call') {
             const data = event.data;
@@ -261,24 +382,34 @@ export function detectExplicitRoundLimit(events) {
             catch {
                 args = undefined;
             }
-            if (data.name === 'create_goal') {
-                const value = args?.max_goal_rounds;
-                pendingCreateLimit =
-                    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-            }
-            else if (data.name === 'update_goal' && args?.action === 'edit') {
-                const value = args?.max_goal_rounds;
-                if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
-                    explicit = value;
+            if (typeof data.callId !== 'string' || typeof data.name !== 'string')
+                continue;
+            calls.set(data.callId, { name: data.name, ...(args === undefined ? {} : { args }) });
+            if (data.name === 'create_goal')
+                lastCreateCallId = data.callId;
+        }
+        else if (event.type === 'tool/result') {
+            const message = event.data.message;
+            if (typeof message.toolCallId === 'string') {
+                applyResult(message.toolCallId, message.isError !== true);
             }
         }
         else if (event.type === 'goal/change') {
             const data = event.data;
             if (data.operation === 'create') {
-                explicit = pendingCreateLimit;
-                pendingCreateLimit = undefined;
+                currentGoalId = data.goal?.id;
+                const createCall = lastCreateCallId === undefined ? undefined : calls.get(lastCreateCallId);
+                const value = createCall?.args?.max_goal_rounds;
+                explicit =
+                    createCall?.ok === true &&
+                        typeof value === 'number' &&
+                        Number.isSafeInteger(value) &&
+                        value > 0
+                        ? value
+                        : undefined;
             }
-            else if (data.operation === 'clear') {
+            else if (data.operation === 'clear' || data.operation === 'complete') {
+                currentGoalId = undefined;
                 explicit = undefined;
             }
         }
@@ -288,11 +419,10 @@ export function detectExplicitRoundLimit(events) {
 /** Whether the latest goal round ended with an explicit owner Stop not lifted by resume. */
 export function detectOwnerStop(events) {
     let stopActive = false;
+    let goalPresent = false;
     let turnHasGoalRound = false;
-    let inTurn = false;
     for (const event of events) {
         if (event.type === 'turn/start') {
-            inTurn = true;
             turnHasGoalRound = false;
         }
         else if (event.type === 'user/message') {
@@ -302,19 +432,28 @@ export function detectOwnerStop(events) {
         }
         else if (event.type === 'turn/end') {
             const reason = event.data.reason;
-            if (inTurn &&
-                turnHasGoalRound &&
+            if ((goalPresent || turnHasGoalRound) &&
                 reason.kind === 'aborted' &&
                 reason.reason?.kind === 'user') {
                 stopActive = true;
             }
-            inTurn = false;
             turnHasGoalRound = false;
         }
         else if (event.type === 'goal/change') {
-            const operation = event.data.operation;
-            if (operation === 'resume' || operation === 'create' || operation === 'clear')
+            const data = event.data;
+            const operation = data.operation;
+            if (operation === 'clear' || data.goal?.phase === 'complete') {
+                goalPresent = false;
                 stopActive = false;
+            }
+            else if (operation === 'create' || operation === 'edit' || operation === 'resume') {
+                goalPresent = data.goal?.phase !== 'complete';
+                if (operation === 'resume' || operation === 'create')
+                    stopActive = false;
+            }
+            else if (operation === 'pause' || operation === 'block' || operation === 'change') {
+                goalPresent = data.goal?.phase !== 'complete';
+            }
         }
     }
     return stopActive;
@@ -332,19 +471,6 @@ export function coldSessionHasUnfinishedGoal(events) {
             current = data.goal;
     }
     return current?.phase === 'active' || current?.phase === 'blocked';
-}
-function hasGoalRoundInTurn(events, turnEndIndex) {
-    for (let index = turnEndIndex - 1; index >= 0; index -= 1) {
-        const event = events[index];
-        if (event?.type === 'turn/start')
-            return false;
-        if (event?.type === 'user/message') {
-            const source = event.data.source;
-            if (source?.kind === 'goal')
-                return true;
-        }
-    }
-    return false;
 }
 function touchGoalChange(state, change) {
     const operation = change.operation;
@@ -424,9 +550,9 @@ export async function verifyMechanicalEvidence(input) {
                 continue;
             if (entry.revision !== undefined && entry.revision !== input.goal.revision)
                 continue;
-            if (entry.criterion !== criterion && entry.criterion !== '*')
+            if (entry.criterion.trim() !== criterion.trim())
                 continue;
-            if (entry.evidence.trim().length === 0)
+            if (entry.evidence.trim().length < 4)
                 continue;
             if (entry.kind === 'file') {
                 const path = workspaceFilePath(input.workspace, entry.ref);
@@ -475,14 +601,20 @@ export class GoalControllerRuntime {
     config;
     states = new Map();
     storePromise;
+    storeOpening;
     store;
+    verifyingProposals = new Set();
     stopped = false;
     now;
     random;
     nextId;
     setTimer;
     clearTimer;
-    discoveryStarted = false;
+    discoveryServices;
+    discoveryInFlight = false;
+    discoveryComplete = false;
+    discoveryFailures = 0;
+    discoveryTimer;
     constructor(host, config = {}, deps = {}) {
         this.host = host;
         this.deps = deps;
@@ -506,9 +638,6 @@ export class GoalControllerRuntime {
         else if (deps.storePromise !== undefined) {
             this.storePromise = deps.storePromise;
         }
-        else {
-            this.storePromise = Promise.resolve(undefined);
-        }
     }
     async attachStore(store) {
         if (store === undefined)
@@ -521,7 +650,25 @@ export class GoalControllerRuntime {
     async ensureStore() {
         if (this.store !== undefined)
             return this.store;
-        this.store = await this.storePromise;
+        if (this.deps.storeFactory !== undefined) {
+            if (this.storeOpening === undefined) {
+                this.storeOpening = this.deps.storeFactory().then((opened) => {
+                    if (opened !== undefined)
+                        this.store = opened;
+                    return opened;
+                }, (error) => {
+                    this.host.logger?.warn?.(`goal-controller: durable record domain unavailable: ${String(error)}`);
+                    return undefined;
+                });
+                void this.storeOpening.finally(() => {
+                    this.storeOpening = undefined;
+                });
+            }
+            return this.storeOpening;
+        }
+        if (this.storePromise !== undefined) {
+            this.store = await this.storePromise;
+        }
         return this.store;
     }
     /** Attach one live agent and evaluate its durable obligation. */
@@ -598,6 +745,9 @@ export class GoalControllerRuntime {
     }
     dispose() {
         this.stopped = true;
+        if (this.discoveryTimer !== undefined)
+            this.clearTimer(this.discoveryTimer);
+        this.discoveryTimer = undefined;
         for (const state of this.states.values()) {
             state.disposed = true;
             if (state.timer !== undefined)
@@ -621,7 +771,19 @@ export class GoalControllerRuntime {
         if (store === undefined)
             return;
         try {
-            state.record = store.get(state.agent.id);
+            const stored = store.get(state.agent.id);
+            if (stored !== undefined &&
+                validatePersistedRecord(stored) &&
+                stored.sessionId === state.agent.id) {
+                state.record = stored;
+            }
+            else if (stored !== undefined) {
+                this.host.logger?.warn?.(`goal-controller: discarded invalid or foreign execution record for ${state.agent.id}`);
+                try {
+                    await store.delete(state.agent.id);
+                }
+                catch { }
+            }
         }
         catch (error) {
             this.host.logger?.warn?.(`goal-controller: could not read execution record: ${String(error)}`);
@@ -684,13 +846,17 @@ export class GoalControllerRuntime {
         const now = this.now();
         if (record.state === 'PAUSED' || record.state === 'COMPLETED')
             return undefined;
+        if (record.verification !== undefined && record.verification.result === undefined) {
+            return now + this.config.reconcileIntervalMs;
+        }
         if (record.state === 'RETRY_WAIT') {
             const due = record.nextDueAt ?? now;
             return Math.min(due, now + this.config.reconcileIntervalMs);
         }
         if (record.state === 'RUNNING') {
             const lease = record.attempt?.leaseExpiresAt;
-            return Math.min(lease ?? now + this.config.reconcileIntervalMs, now + this.config.reconcileIntervalMs);
+            const due = Math.min(lease ?? now + this.config.reconcileIntervalMs, now + this.config.reconcileIntervalMs);
+            return due > now ? due : now + this.config.reconcileIntervalMs;
         }
         if (record.state === 'WAITING_USER') {
             // Periodic re-evaluation only when a structured dependency resolver exists.
@@ -772,6 +938,7 @@ export class GoalControllerRuntime {
             retryDelaysMs: this.config.retryDelaysMs,
             roundCeilingIncrement: this.config.roundCeilingIncrement,
             leaseMs: this.config.leaseMs,
+            reconcileIntervalMs: this.config.reconcileIntervalMs,
             random: this.random,
             nextId: this.nextId,
             explicitRoundLimit,
@@ -780,6 +947,9 @@ export class GoalControllerRuntime {
             agentRunning: agent.status === 'running',
             ...(blockerResolved === undefined ? {} : { blockerResolved }),
             ...(blockerCheck === undefined ? {} : { blockerCheck }),
+            ...(trigger.options?.blockerResolved === undefined
+                ? {}
+                : { blockerResolved: blockerResolved ?? trigger.options.blockerResolved }),
             ...(trigger.options?.technicalWaitUntil === undefined
                 ? {}
                 : { technicalWaitUntil: trigger.options.technicalWaitUntil }),
@@ -822,12 +992,13 @@ export class GoalControllerRuntime {
         if (previousAttempt !== undefined && previousAttempt.id !== record.attempt?.id) {
             this.removeInboxMessage(agent, previousAttempt.messageId);
         }
+        const cancelCause = decision.cancelAttempt === true && record.state === 'PAUSED' ? 'user' : 'technical';
         if (decision.cancelAttempt === true ||
             (previousAttempt !== undefined && record.attempt === undefined)) {
             if (previousAttempt !== undefined)
                 this.removeInboxMessage(agent, previousAttempt.messageId);
             if (agent.status === 'running' && state.record?.attempt?.status === 'admitted')
-                this.cancelAgent(agent);
+                this.cancelAgent(agent, cancelCause);
         }
         if (decision.startAttempt && record.attempt !== undefined && goal !== undefined) {
             if (store === undefined) {
@@ -900,6 +1071,14 @@ export class GoalControllerRuntime {
             this.scheduleTimer(state, this.nextWakeAt(record));
             return;
         }
+        let projectedGoal;
+        if (decision.goalAction !== undefined && goal !== undefined) {
+            const updated = await this.applyGoalAction(agent, goal, decision.goalAction, record);
+            if (updated !== undefined) {
+                record = updated.record;
+                projectedGoal = updated.goal;
+            }
+        }
         if (store !== undefined && (decision.changed || record !== previousRecord)) {
             try {
                 await store.put(record);
@@ -909,26 +1088,12 @@ export class GoalControllerRuntime {
             }
         }
         state.record = record;
-        if (decision.goalAction !== undefined && goal !== undefined) {
-            const updated = this.applyGoalAction(agent, goal, decision.goalAction, record);
-            if (updated !== undefined) {
-                record = updated.record;
-                state.record = record;
-                if (store !== undefined) {
-                    try {
-                        await store.put(record);
-                    }
-                    catch (error) {
-                        this.host.logger?.warn?.(`goal-controller: could not persist projected record: ${String(error)}`);
-                    }
-                }
-                this.enqueue(state, { event: { kind: 'reconcile' } });
-            }
-        }
+        if (projectedGoal !== undefined)
+            this.enqueue(state, { event: { kind: 'reconcile' } });
         if (decision.verify === true &&
             record.verification !== undefined &&
             record.verification.result === undefined) {
-            void this.runVerification(state, record.goalId, record.revision, record.verification.proposalRevision);
+            void this.runVerification(state, record.goalId, record.revision, record.verification.proposalRevision, record.verification.proposalId);
         }
         if (decision.startAttempt === false &&
             record.state === 'READY' &&
@@ -954,15 +1119,17 @@ export class GoalControllerRuntime {
             // Disposed agents fail open.
         }
     }
-    cancelAgent(agent) {
+    cancelAgent(agent, cause = 'technical') {
         try {
-            agent.cancel({ kind: 'user' }, { keepInbox: true });
+            agent.cancel(cause === 'user'
+                ? { kind: 'user' }
+                : { kind: 'hook', reason: 'goal-controller: superseded goal execution' }, { keepInbox: true });
         }
         catch {
             // Disposed agents fail open.
         }
     }
-    applyGoalAction(agent, goal, action, record) {
+    async applyGoalAction(agent, goal, action, record) {
         const state = this.states.get(agent.id);
         if (state === undefined)
             return undefined;
@@ -973,7 +1140,7 @@ export class GoalControllerRuntime {
                 if (goal.phase === 'active') {
                     updated = this.host.goals.pause(agent, goalRef(goal));
                     if (agent.status === 'running')
-                        this.cancelAgent(agent);
+                        this.cancelAgent(agent, 'user');
                 }
             }
             else if (action.kind === 'block') {
@@ -986,6 +1153,24 @@ export class GoalControllerRuntime {
             }
             else if (action.kind === 'complete') {
                 if (goal.phase !== 'complete') {
+                    if (this.deps.completionGuard !== undefined) {
+                        const refusal = await this.deps.completionGuard({ agent, goal, record });
+                        if (refusal !== undefined) {
+                            return {
+                                record: {
+                                    ...record,
+                                    state: 'READY',
+                                    nextDueAt: this.now(),
+                                    nextAction: `Completion refused: ${refusal}`,
+                                    lastDecision: {
+                                        at: this.now(),
+                                        code: 'completion-refused',
+                                        reason: refusal,
+                                    },
+                                },
+                            };
+                        }
+                    }
                     updated = this.host.goals.complete(agent, goalRef(goal));
                 }
             }
@@ -1052,58 +1237,82 @@ export class GoalControllerRuntime {
             state.applyingGoalMutation -= 1;
         }
     }
-    async runVerification(state, goalId, revision, proposalRevision) {
+    async runVerification(state, goalId, revision, proposalRevision, proposalId) {
+        const key = `${goalId}:${revision}:${proposalId ?? proposalRevision}`;
+        if (this.verifyingProposals.has(key))
+            return;
+        this.verifyingProposals.add(key);
         const agent = state.agent;
-        const goal = this.readGoal(agent);
-        const record = state.record;
-        if (goal === undefined ||
-            record === undefined ||
-            goal.id !== goalId ||
-            record.revision !== revision)
-            return;
-        if (record.verification === undefined ||
-            record.verification.proposalRevision !== proposalRevision)
-            return;
-        const proposal = {
-            source: record.verification.source,
-            evidence: record.verification.evidence,
-            revision: record.verification.proposalRevision,
-            proposedAt: record.verification.requestedAt,
-        };
-        let result;
         try {
-            const external = this.deps.externalVerifier?.();
-            const verifier = external?.verify?.bind(external) ?? this.deps.verify;
-            result =
-                verifier !== undefined
-                    ? await this.withVerificationTimeout(Promise.resolve(verifier({
-                        goal,
-                        record,
-                        criteria: record.criteria,
-                        evidence: proposal.evidence,
-                        source: proposal.source,
-                    })))
-                    : await verifyMechanicalEvidence({
-                        workspace: agent.session.header?.cwd ??
-                            process.cwd(),
-                        goal: goalLike(goal),
-                        criteria: record.criteria,
-                        evidence: proposal.evidence,
-                    });
-            if (typeof result !== 'object' || result === null || typeof result.verified !== 'boolean') {
-                result = { verified: false, malformed: true, missing: ['malformed verification output'] };
+            const goal = this.readGoal(agent);
+            const record = state.record;
+            if (goal === undefined ||
+                record === undefined ||
+                goal.id !== goalId ||
+                record.revision !== revision ||
+                record.goalId !== goalId ||
+                record.verification === undefined ||
+                record.verification.proposalRevision !== proposalRevision ||
+                (proposalId !== undefined && record.verification.proposalId !== proposalId))
+                return;
+            const proposal = {
+                source: record.verification.source,
+                evidence: record.verification.evidence,
+                revision: record.verification.proposalRevision,
+                proposedAt: record.verification.requestedAt,
+            };
+            let result;
+            try {
+                const external = this.deps.externalVerifier?.();
+                const verifier = external?.verify?.bind(external) ?? this.deps.verify;
+                result =
+                    verifier !== undefined
+                        ? await this.withVerificationTimeout(Promise.resolve(verifier({
+                            goal,
+                            record,
+                            criteria: record.criteria,
+                            evidence: proposal.evidence,
+                            source: proposal.source,
+                        })))
+                        : await verifyMechanicalEvidence({
+                            workspace: agent.session.header?.cwd ??
+                                process.cwd(),
+                            goal: goalLike(goal),
+                            criteria: record.criteria,
+                            evidence: proposal.evidence,
+                        });
+                if (typeof result !== 'object' || result === null || typeof result.verified !== 'boolean') {
+                    result = { verified: false, malformed: true, missing: ['malformed verification output'] };
+                }
             }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                const unavailable = /quota|unavailable|timeout|exhaust|rate.?limit/i.test(message);
+                result = unavailable
+                    ? { verified: false, unavailable: true, missing: [`verifier unavailable: ${message}`] }
+                    : { verified: false, malformed: true, missing: [`verification failed: ${message}`] };
+            }
+            const current = state.record;
+            if (current === undefined ||
+                current.goalId !== goalId ||
+                current.revision !== revision ||
+                current.verification?.proposalRevision !== proposalRevision ||
+                (proposalId !== undefined && current.verification?.proposalId !== proposalId))
+                return;
+            this.enqueue(state, {
+                event: {
+                    kind: 'verification-result',
+                    goalId,
+                    revision,
+                    ...(proposalId === undefined ? {} : { proposalId }),
+                    proposalRevision,
+                    result,
+                },
+            });
         }
-        catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            const unavailable = /quota|unavailable|timeout|exhaust|rate.?limit/i.test(message);
-            result = unavailable
-                ? { verified: false, unavailable: true, missing: [`verifier unavailable: ${message}`] }
-                : { verified: false, malformed: true, missing: [`verification failed: ${message}`] };
+        finally {
+            this.verifyingProposals.delete(key);
         }
-        this.enqueue(state, {
-            event: { kind: 'verification-result', proposalRevision, result },
-        });
     }
     async withVerificationTimeout(verification) {
         let timer;
@@ -1190,11 +1399,47 @@ export class GoalControllerRuntime {
             }
             return decision;
         }
+        const currentGoal = this.readGoal(agent);
+        const currentRecord = state?.record;
+        const currentAttempt = currentRecord?.attempt;
+        const stillAuthorized = state !== undefined &&
+            !state.disposed &&
+            currentRecord !== undefined &&
+            currentGoal !== undefined &&
+            currentAttempt !== undefined &&
+            currentAttempt.id === attempt.id &&
+            currentAttempt.status === 'queued' &&
+            currentRecord.state === 'RUNNING' &&
+            currentRecord.blocker === undefined &&
+            currentGoal.id === source.goalId &&
+            currentGoal.revision === source.revision &&
+            currentGoal.phase === 'active';
+        if (!stillAuthorized) {
+            if (state !== undefined)
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            return { kind: 'reject' };
+        }
         return { ...decision, startsRequestSeries: true };
     }
     /** Mediate model-originated terminal goal transitions before the tool body runs. */
     async preTool(exec, next) {
-        if (exec.name !== 'update_goal' || exec.agent === undefined)
+        if (exec.agent === undefined || isSubagent(exec.agent))
+            return next();
+        const guardState = this.states.get(exec.agent.id);
+        if (guardState !== undefined) {
+            await this.ensureRecord(guardState);
+            const uncertain = guardState.record?.uncertainEffects;
+            if (uncertain !== undefined && uncertain.length > 0 && !SAFE_REPLAY_TOOLS.has(exec.name)) {
+                const fingerprint = toolFingerprint(exec.name, exec.arguments);
+                if (uncertain.includes(fingerprint)) {
+                    return {
+                        kind: 'deny',
+                        reason: `Goal Controller: this ${exec.name} call may repeat an uncertain external effect from an interrupted attempt. Inspect actual artifacts and results first, then use a different safe action instead of blindly repeating it.`,
+                    };
+                }
+            }
+        }
+        if (exec.name !== 'update_goal')
             return next();
         const args = argsObject(exec.arguments);
         if (args === undefined)
@@ -1203,8 +1448,6 @@ export class GoalControllerRuntime {
         if (action !== 'complete' && action !== 'blocked')
             return next();
         const agent = exec.agent;
-        if (isSubagent(agent))
-            return next();
         const state = this.states.get(agent.id);
         if (state === undefined)
             return next();
@@ -1315,6 +1558,9 @@ export class GoalControllerRuntime {
                     });
                 }
             }
+            else if (state.record?.state === 'WAITING_USER') {
+                this.enqueue(state, { event: { kind: 'owner-message' } });
+            }
             return;
         }
         if (event.type === 'turn/end') {
@@ -1323,10 +1569,29 @@ export class GoalControllerRuntime {
             const attempt = state.record?.attempt;
             const turn = event.data.turn;
             state.turnHasGoalRound = false;
+            if (classified.outcome === 'aborted-user') {
+                if (state.record !== undefined &&
+                    state.record.state !== 'PAUSED' &&
+                    state.record.state !== 'COMPLETED') {
+                    const goal = this.readGoal(state.agent);
+                    if (goal !== undefined && goal.phase === 'active') {
+                        this.enqueue(state, { event: { kind: 'owner-stop' } });
+                        return;
+                    }
+                }
+            }
             if (attempt !== undefined &&
                 attempt.status === 'admitted' &&
                 (attempt.turn === undefined || attempt.turn === turn)) {
-                const evidence = inspectProgress(state.agent, findGoalMessageIndex(sessionEvents(state.agent), attempt));
+                const events = trySessionEvents(state.agent);
+                const messageIndex = events === undefined ? -1 : findGoalMessageIndex(events, attempt);
+                const evidence = inspectProgress(state.agent, messageIndex);
+                const effects = events === undefined || messageIndex < 0
+                    ? []
+                    : inspectUncertainEffects(state.agent, messageIndex, events);
+                const retryAfterAt = classified.retryAfterMs !== undefined && classified.retryAfterMs > 0
+                    ? this.now() + classified.retryAfterMs
+                    : undefined;
                 this.enqueue(state, {
                     event: {
                         kind: 'round-end',
@@ -1334,21 +1599,11 @@ export class GoalControllerRuntime {
                         outcome: classified.outcome,
                         ...(classified.detail === undefined ? {} : { detail: classified.detail }),
                         evidence,
+                        ...(effects.length === 0 ? {} : { effects }),
+                        ...(retryAfterAt === undefined ? {} : { retryAfterAt }),
                     },
                 });
                 return;
-            }
-            // UI Stop during an admitted goal round whose admission notification was missed.
-            if (classified.outcome === 'aborted-user' &&
-                hasGoalRoundInTurn(sessionEvents(state.agent), sessionEvents(state.agent).length)) {
-                if (state.record !== undefined &&
-                    state.record.state !== 'PAUSED' &&
-                    state.record.state !== 'COMPLETED') {
-                    const goal = this.readGoal(state.agent);
-                    if (goal !== undefined && goal.phase === 'active') {
-                        this.enqueue(state, { event: { kind: 'owner-stop' } });
-                    }
-                }
             }
             return;
         }
@@ -1393,6 +1648,9 @@ export class GoalControllerRuntime {
             return this.enqueueWait(state, {
                 kind: event.kind,
                 ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+                ...(event.blockerResolved === undefined
+                    ? {}
+                    : { blockerResolved: event.blockerResolved }),
             }, event.blockerResolved === undefined
                 ? undefined
                 : { blockerResolved: event.blockerResolved });
@@ -1437,13 +1695,17 @@ export class GoalControllerRuntime {
     }
     /** Cold-session discovery and automatic restoration for Hosts exposing the Session controller. */
     async discoverUnfinishedSessions(services) {
-        if (this.discoveryStarted || this.stopped || !this.config.enabled)
+        if (this.stopped || !this.config.enabled)
             return 0;
-        this.discoveryStarted = true;
+        this.discoveryServices = services;
+        if (this.discoveryInFlight || this.discoveryComplete)
+            return 0;
         const controller = services.sessionController;
         if (controller === undefined)
             return 0;
+        this.discoveryInFlight = true;
         let resumed = 0;
+        let failed = false;
         const abort = new AbortController();
         try {
             const listed = await controller.list({}, abort.signal);
@@ -1473,7 +1735,8 @@ export class GoalControllerRuntime {
                         }
                     }
                     catch {
-                        unfinished = false;
+                        failed = true;
+                        continue;
                     }
                 }
                 if (!unfinished)
@@ -1486,12 +1749,31 @@ export class GoalControllerRuntime {
                     }
                 }
                 catch (error) {
+                    failed = true;
                     this.host.logger?.warn?.(`goal-controller: cold discovery could not restore session "${item.sessionId}": ${String(error)}`);
                 }
             }
         }
         catch (error) {
+            failed = true;
             this.host.logger?.warn?.(`goal-controller: cold discovery failed: ${String(error)}`);
+        }
+        this.discoveryInFlight = false;
+        if (failed) {
+            const delay = retryDelayMs(this.discoveryFailures, this.config.retryDelaysMs, this.random);
+            this.discoveryFailures += 1;
+            if (!this.stopped && this.discoveryTimer === undefined) {
+                this.discoveryTimer = this.setTimer(() => {
+                    this.discoveryTimer = undefined;
+                    if (this.discoveryServices !== undefined) {
+                        void this.discoverUnfinishedSessions(this.discoveryServices);
+                    }
+                }, delay);
+            }
+        }
+        else {
+            this.discoveryComplete = true;
+            this.discoveryFailures = 0;
         }
         return resumed;
     }
@@ -1511,21 +1793,6 @@ function createPlaceholder(agent) {
         retryCount: 0,
         repeatedFailureCount: 0,
     };
-}
-function registerGuidance(ctx) {
-    const injectable = ctx;
-    if (typeof injectable.inject !== 'function')
-        return;
-    injectable.inject(['systemPrompt'], (scope) => {
-        const prompt = scope.get('systemPrompt');
-        if (prompt?.section === undefined)
-            return;
-        prompt.section({
-            name: 'tool:goal-controller',
-            text: 'Goal Controller owns automatic goal execution. Continue authorized work while a technical issue or question is pending and use reversible in-scope defaults. Propose blocked only when every remaining path depends on one owner-only action in payment, login/MFA, physical access, owner-held data, or authority beyond a grant; provide blocked_reason as a JSON object with category, action, ownerOnlyReason, alternativesChecked (non-empty array), dependentWork (non-empty array), evidence (non-empty array), and independentWorkRemaining (boolean). Submit a completion proposal with goal_controller_propose_completion using current evidence for every accepted criterion: file evidence needs a workspace-relative ref to a non-empty artifact (optional sha256 digest); workflow evidence needs a ref under .dsh/workflows/records/ whose record verdict is PASS. Completion and blocker reports are proposals until the Goal Controller validates current evidence; update_goal complete/blocked and work_checkpoint done are proposals only. Omit max_goal_rounds unless the owner explicitly requests a round limit; never report a blocker or completion because an internal limit was reached.',
-            retirement: 'The Goal Controller is inactive; its goal execution guidance no longer applies.',
-        });
-    });
 }
 function parseCompletionEvidence(args) {
     const raw = args.evidence;
@@ -1645,27 +1912,29 @@ export function apply(ctx, config) {
     const resolved = resolveConfig(config);
     if (!resolved.enabled)
         return;
-    let resolveStore = () => undefined;
-    const storePromise = new Promise((resolve) => {
-        resolveStore = resolve;
-    });
-    const facility = ctx.get('storageDomain');
-    if (facility !== undefined) {
-        void DomainRecordStore.open(facility).then((opened) => {
-            resolveStore(opened);
-        }, (error) => {
-            ctx.logger?.warn?.(`goal-controller: durable record domain unavailable: ${String(error)}`);
-            resolveStore(undefined);
-        });
-    }
-    else {
-        resolveStore(undefined);
-    }
     const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
-        storePromise,
+        storeFactory: () => {
+            const facility = ctx.get('storageDomain');
+            return facility === undefined ? Promise.resolve(undefined) : DomainRecordStore.open(facility);
+        },
+        resolveBlocker: (input) => {
+            const resolver = ctx.get('goalControllerBlockerResolver');
+            if (resolver?.resolve === undefined)
+                return 'unknown';
+            return resolver.resolve(input);
+        },
+        blockerCheck: (input) => {
+            const checker = ctx.get('goalControllerBlockerVerifier');
+            if (checker?.verify === undefined)
+                return { ok: true };
+            return checker.verify(input);
+        },
+        completionGuard: (input) => {
+            const guard = (ctx.get('workflowsGoalGuard') ?? ctx.get('goalControllerCompletionGuard'));
+            return guard?.check?.(input);
+        },
         externalVerifier: () => ctx.get('goalControllerVerifier'),
     });
-    registerGuidance(ctx);
     const injectable = ctx;
     const service = {
         notify: (sessionId, event) => runtime.notify(sessionId, event),
@@ -1704,7 +1973,6 @@ export function apply(ctx, config) {
     });
     ctx.effect(() => () => {
         runtime.dispose();
-        void storePromise.then((store) => store?.close?.()).catch(() => undefined);
     }, 'goal-controller lifecycle');
     const startDiscovery = () => {
         const discovery = ctx.get('sessionController');

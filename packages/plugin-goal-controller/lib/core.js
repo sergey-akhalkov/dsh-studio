@@ -56,7 +56,16 @@ export function classifyTurnEnd(reason) {
         const error = reason.error;
         const code = typeof error?.code === 'string' ? error.code : 'UNKNOWN';
         const message = typeof error?.message === 'string' ? error.message : 'turn error';
-        return { outcome: 'provider-error', detail: `${code}: ${message}` };
+        const retryAfterMs = typeof error?.providerRetryAfterMs === 'number' &&
+            Number.isFinite(error.providerRetryAfterMs) &&
+            error.providerRetryAfterMs > 0
+            ? error.providerRetryAfterMs
+            : undefined;
+        return {
+            outcome: 'provider-error',
+            detail: `${code}: ${message}`,
+            ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+        };
     }
     return { outcome: 'unknown', detail: `turn ended with reason "${String(reason.kind)}"` };
 }
@@ -160,6 +169,14 @@ function nonEmptyString(value) {
 function nonEmptyStringArray(value) {
     return Array.isArray(value) && value.length > 0 && value.every(nonEmptyString);
 }
+function substantialString(value, minimum) {
+    return typeof value === 'string' && value.trim().length >= minimum;
+}
+function substantialStringArray(value, minimum) {
+    return (Array.isArray(value) &&
+        value.length > 0 &&
+        value.every((entry) => substantialString(entry, minimum)));
+}
 export function validateBlockerProposal(proposal, goal, now, check) {
     if (typeof proposal.revision === 'number' && proposal.revision !== goal.revision) {
         return {
@@ -177,35 +194,35 @@ export function validateBlockerProposal(proposal, goal, now, check) {
             nextAction: 'Continue diagnosis and authorized work; propose a blocker only for an eligible owner-only action.',
         };
     }
-    if (!nonEmptyString(proposal.action)) {
+    if (!substantialString(proposal.action, 8)) {
         return {
             ok: false,
             reason: 'blocker proposal is missing a concrete owner action',
             nextAction: 'Identify the exact owner action and continue independent work.',
         };
     }
-    if (!nonEmptyString(proposal.ownerOnlyReason)) {
+    if (!substantialString(proposal.ownerOnlyReason, 12)) {
         return {
             ok: false,
             reason: 'blocker proposal is missing why only the owner can perform the action',
             nextAction: 'Investigate authorized alternatives and provide concrete evidence.',
         };
     }
-    if (!nonEmptyStringArray(proposal.alternativesChecked)) {
+    if (!substantialStringArray(proposal.alternativesChecked, 6)) {
         return {
             ok: false,
             reason: 'blocker proposal is missing the alternatives checked',
             nextAction: 'Check authorized alternatives, record them, and continue the best authorized route.',
         };
     }
-    if (!nonEmptyStringArray(proposal.dependentWork)) {
+    if (!substantialStringArray(proposal.dependentWork, 6)) {
         return {
             ok: false,
             reason: 'blocker proposal is missing the remaining work that depends on the owner action',
             nextAction: 'List all remaining dependent work or continue the independent work.',
         };
     }
-    if (!nonEmptyStringArray(proposal.evidence)) {
+    if (!substantialStringArray(proposal.evidence, 8)) {
         return {
             ok: false,
             reason: 'blocker proposal is missing supporting evidence',
@@ -274,9 +291,13 @@ export function defaultVerify(goal, criteria, verification) {
                 return false;
             if (entry.revision !== undefined && entry.revision !== goal.revision)
                 return false;
-            if (entry.criterion !== criterion && entry.criterion !== '*')
+            if (entry.criterion.trim() !== criterion.trim())
                 return false;
-            return entry.evidence.trim().length > 0;
+            if (entry.evidence.trim().length < 4)
+                return false;
+            if ((entry.kind === 'file' || entry.kind === 'workflow') && !nonEmptyString(entry.ref))
+                return false;
+            return true;
         });
         if (!covered)
             missing.push(criterion);
@@ -378,7 +399,7 @@ function failureNextAction(goal, outcome, detail, repeated) {
     }
     return `Diagnose the unknown round outcome and inspect the session log and artifacts before taking the next safe step toward: ${goal.objective}`;
 }
-function applyFailureOutcome(record, goal, outcome, detail, now, options) {
+function applyFailureOutcome(record, goal, outcome, detail, now, options, effects) {
     const signature = outcomeFailureSignature(outcome, detail);
     const repeated = record.lastFailureSignature === signature;
     const repeatedFailureCount = repeated ? record.repeatedFailureCount + 1 : 1;
@@ -387,6 +408,9 @@ function applyFailureOutcome(record, goal, outcome, detail, now, options) {
     const knownDue = options.retryAfterAt;
     const dueAt = knownDue !== undefined && knownDue > now ? knownDue : now + delay;
     const nextAction = failureNextAction(goal, outcome, detail, repeated && repeatedFailureCount >= 2);
+    const uncertainEffects = effects === undefined || effects.length === 0
+        ? record.uncertainEffects
+        : [...new Set([...(record.uncertainEffects ?? []), ...effects])];
     return withDefined(record, {
         state: 'RETRY_WAIT',
         nextDueAt: dueAt,
@@ -394,6 +418,7 @@ function applyFailureOutcome(record, goal, outcome, detail, now, options) {
         retryCount,
         lastFailureSignature: signature,
         repeatedFailureCount,
+        ...(uncertainEffects === undefined ? {} : { uncertainEffects }),
         lastDecision: {
             at: now,
             code: 'technical-retry',
@@ -412,6 +437,7 @@ function applyCompletedOutcome(record, goal, now, evidence) {
         retryCount: 0,
         lastFailureSignature: undefined,
         repeatedFailureCount: 0,
+        uncertainEffects: undefined,
         progress,
         nextAction: record.verification !== undefined
             ? 'Verify the completion proposal against the accepted criteria for the current revision.'
@@ -451,25 +477,34 @@ function reconcileGoalState(previous, goal, event, options) {
     if (previous.revision !== goal.revision) {
         const operation = event.kind === 'goal-changed' ? event.operation : undefined;
         let record = revisionReset(previous, goal, now, options, operation, event.kind);
+        const cancelAttempt = previous.attempt !== undefined;
         if (goal.phase === 'blocked') {
-            // A controller-owned waiting-user block rebinds its validated blocker.
-            if (previous.state === 'WAITING_USER' &&
+            if (event.kind !== 'goal-changed' &&
+                previous.state === 'WAITING_USER' &&
                 previous.blocker !== undefined &&
+                previous.objective === goal.objective &&
                 goal.blockedReason?.code === 'owner-action-required') {
-                record = withDefined(record, {
-                    state: 'WAITING_USER',
-                    blocker: { ...previous.blocker, revision: goal.revision },
-                    nextAction: undefined,
-                    nextDueAt: undefined,
-                    lastDecision: {
-                        at: now,
-                        code: 'waiting-user',
-                        reason: 'validated owner-only dependency remains',
-                    },
-                });
-                return { record, changed: true };
+                return {
+                    record: withDefined(record, {
+                        state: 'WAITING_USER',
+                        blocker: { ...previous.blocker, revision: goal.revision },
+                        nextAction: undefined,
+                        nextDueAt: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'waiting-user',
+                            reason: 'validated owner-only dependency remains',
+                        },
+                    }),
+                    changed: true,
+                    ...(cancelAttempt ? { cancelAttempt: true } : {}),
+                };
             }
-            return reconcileBlockedGoal(record, goal, event, options, true);
+            const reconciled = reconcileBlockedGoal(record, goal, event, options, true);
+            return {
+                ...reconciled,
+                ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
+            };
         }
         if (goal.phase === 'paused') {
             return {
@@ -482,6 +517,7 @@ function reconcileGoalState(previous, goal, event, options) {
                 }),
                 changed: true,
                 goalAction: undefined,
+                ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
             };
         }
         if (goal.phase === 'complete') {
@@ -494,6 +530,7 @@ function reconcileGoalState(previous, goal, event, options) {
                     lastDecision: { at: now, code: 'completed', reason: 'goal is complete' },
                 }),
                 changed: true,
+                ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
             };
         }
         // Active revision. Only an explicit owner resume lifts an owner pause.
@@ -512,6 +549,7 @@ function reconcileGoalState(previous, goal, event, options) {
                 }),
                 changed: true,
                 goalAction: { kind: 'pause' },
+                ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
             };
         }
         if (previous.state === 'WAITING_USER' &&
@@ -540,9 +578,17 @@ function reconcileGoalState(previous, goal, event, options) {
                 };
             }
             record = withDefined(record, { state: 'READY', nextDueAt: now });
-            return { record, changed: true };
+            return {
+                record,
+                changed: true,
+                ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
+            };
         }
-        return { record, changed: true };
+        return {
+            record,
+            changed: true,
+            ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
+        };
     }
     // Same revision: project authoritative owner controls and phases.
     if (goal.phase === 'paused') {
@@ -589,9 +635,40 @@ function reconcileGoalState(previous, goal, event, options) {
         return reconcileBlockedGoal(previous, goal, event, options, false);
     }
     // goal.phase === 'active'
+    if (previous.state === 'COMPLETED') {
+        if (previous.verification?.result?.verified === true) {
+            return {
+                record: previous,
+                changed: false,
+                goalAction: { kind: 'complete' },
+                reason: 'resume pending completion projection',
+            };
+        }
+        return {
+            record: withDefined(previous, {
+                state: 'READY',
+                nextDueAt: now,
+                completedAt: undefined,
+                nextAction: 'Re-evaluate the current objective after the contradictory completion state.',
+                lastDecision: {
+                    at: now,
+                    code: 'recovered-contradictory-state',
+                    reason: 'persisted completion contradicted the authoritative active goal',
+                },
+            }),
+            changed: true,
+        };
+    }
     if (previous.state === 'PAUSED') {
-        if (event.kind === 'owner-resume') {
-            const resolved = event.blockerResolved ?? options.blockerResolved ?? true;
+        const resumeConfirmed = event.kind === 'owner-resume' ||
+            options.ownerResumeConfirmed === true ||
+            (goal.updatedAt !== undefined &&
+                previous.pausedAt !== undefined &&
+                goal.updatedAt > previous.pausedAt);
+        if (resumeConfirmed) {
+            const resolved = (event.kind === 'owner-resume' ? event.blockerResolved : undefined) ??
+                options.blockerResolved ??
+                true;
             if (previous.blocker !== undefined && !resolved) {
                 return {
                     record: previous,
@@ -851,20 +928,72 @@ export function decide(input) {
             reason: 'project the reconciled goal transition before admitting work',
         };
     }
+    if (record.state === 'WAITING_USER' && record.blocker === undefined) {
+        record = withDefined(record, {
+            state: goal.phase === 'active' ? 'READY' : record.state,
+            nextDueAt: goal.phase === 'active' ? now : record.nextDueAt,
+            nextAction: goal.phase === 'active'
+                ? 'Re-evaluate the current objective after discarding an invalid waiting record.'
+                : record.nextAction,
+            lastDecision: {
+                at: now,
+                code: 'recovered-invalid-wait',
+                reason: 'waiting state without a validated blocker was reconstructed',
+            },
+        });
+        changed = true;
+    }
     // 3. Explicit completion and verified completion.
     if (event.kind === 'completion-proposal') {
         if (goal.phase === 'complete' || record.state === 'COMPLETED') {
             return { record, changed, startAttempt: false, reason: 'goal is already complete' };
         }
         if (record.verification !== undefined && record.verification.result === undefined) {
+            const prior = record.verification;
+            const evidence = [...prior.evidence];
+            for (const entry of event.evidence) {
+                const duplicate = evidence.some((existing) => existing.criterion === entry.criterion &&
+                    existing.kind === entry.kind &&
+                    existing.ref === entry.ref &&
+                    existing.evidence === entry.evidence);
+                if (!duplicate)
+                    evidence.push(entry);
+            }
+            const source = prior.source === 'checkpoint' && event.source !== 'checkpoint' ? event.source : prior.source;
+            record = withDefined(record, {
+                verification: {
+                    ...prior,
+                    proposalId: options.nextId?.() ?? `proposal-${goal.revision}-${now}`,
+                    source,
+                    evidence,
+                    requestedAt: now,
+                    attempt: 1,
+                },
+                lastDecision: {
+                    at: now,
+                    code: 'completion-proposed',
+                    reason: `completion evidence updated via ${event.source}; verification required`,
+                },
+            });
+            changed = true;
+            if (record.attempt === undefined) {
+                record = withDefined(record, {
+                    state: 'READY',
+                    nextDueAt: now,
+                    nextAction: 'Verify the completion proposal against the accepted criteria for the current revision.',
+                });
+                verify = true;
+            }
             return {
                 record,
                 changed,
                 startAttempt: false,
-                reason: 'completion verification already pending',
+                ...(verify ? { verify: true } : {}),
+                reason: 'completion evidence updated; verification requested',
             };
         }
         const verification = {
+            proposalId: options.nextId?.() ?? `proposal-${goal.revision}-${now}`,
             proposalRevision: goal.revision,
             source: event.source,
             evidence: event.evidence,
@@ -897,7 +1026,10 @@ export function decide(input) {
         };
     }
     if (event.kind === 'verification-result') {
-        if (event.proposalRevision !== goal.revision || record.verification === undefined) {
+        if (event.proposalRevision !== goal.revision ||
+            record.verification === undefined ||
+            (event.goalId !== undefined && event.goalId !== goal.id) ||
+            (event.proposalId !== undefined && event.proposalId !== record.verification.proposalId)) {
             return { record, changed, startAttempt: false, reason: 'stale verification result ignored' };
         }
         const result = event.result;
@@ -1026,13 +1158,10 @@ export function decide(input) {
             }
             else {
                 const blocker = validation.blocker;
-                const released = record.attempt === undefined ? record : settleAttempt(record);
                 record = withDefined(record, {
                     state: 'WAITING_USER',
                     blocker,
                     outstandingDependency: undefined,
-                    attempt: released.attempt,
-                    lastAttemptId: released.lastAttemptId,
                     nextDueAt: undefined,
                     nextAction: undefined,
                     lastDecision: {
@@ -1060,7 +1189,8 @@ export function decide(input) {
         }
     }
     if (event.kind === 'dependency-cleared') {
-        const resolved = event.blockerResolved ?? true;
+        const resolved = (event.blockerResolved ?? options.blockerResolved ?? false) === true &&
+            (event.evidence?.length ?? 0) > 0;
         if (record.state !== 'WAITING_USER' || record.blocker === undefined) {
             return {
                 record,
@@ -1074,7 +1204,7 @@ export function decide(input) {
                 lastDecision: {
                     at: now,
                     code: 'dependency-unresolved',
-                    reason: 'dependency re-evaluated and remains unresolved',
+                    reason: 'dependency re-evaluated without verified resolution evidence; it remains unresolved',
                 },
             });
             return { record, changed: true, startAttempt: false, reason: 'dependency remains unresolved' };
@@ -1166,7 +1296,7 @@ export function decide(input) {
     }
     if (event.kind === 'owner-message' || event.kind === 'owner-input') {
         if (record.state === 'WAITING_USER') {
-            const resolved = options.blockerResolved ?? false;
+            const resolved = event.blockerResolved ?? options.blockerResolved ?? false;
             if (resolved) {
                 record = withDefined(record, {
                     state: 'READY',
@@ -1276,6 +1406,24 @@ export function decide(input) {
                     reason: 'durable owner Stop from aborted goal round',
                 };
             }
+            if (record.blocker !== undefined) {
+                record = withDefined(record, {
+                    state: 'WAITING_USER',
+                    nextDueAt: undefined,
+                    nextAction: undefined,
+                    lastDecision: {
+                        at: now,
+                        code: 'waiting-user',
+                        reason: 'validated owner-only dependency remains after the round ended',
+                    },
+                });
+                return {
+                    record,
+                    changed: true,
+                    startAttempt: false,
+                    reason: 'validated owner dependency remains; no automatic round starts',
+                };
+            }
             if (event.outcome === 'completed') {
                 record = applyCompletedOutcome(record, goal, now, event.evidence);
             }
@@ -1285,20 +1433,30 @@ export function decide(input) {
                 record = applyFailureOutcome(record, goal, event.outcome, detail, now, {
                     ...options,
                     ...(event.retryAfterAt === undefined ? {} : { retryAfterAt: event.retryAfterAt }),
-                });
+                }, event.effects);
             }
             else if (FAILURE_OUTCOMES.has(event.outcome)) {
                 record = applyFailureOutcome(record, goal, event.outcome, event.detail, now, {
                     ...options,
                     ...(event.retryAfterAt === undefined ? {} : { retryAfterAt: event.retryAfterAt }),
-                });
+                }, event.effects);
             }
             changed = true;
             // Fall through to verification/readiness.
         }
         else if (event.kind === 'reconcile' || event.kind === 'startup' || event.kind === 'timer') {
             const admission = options.admission;
-            if (admission?.state === 'not-admitted') {
+            if (admission?.state === 'unavailable') {
+                const due = now + (options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
+                return {
+                    record,
+                    changed,
+                    startAttempt: false,
+                    scheduleAt: due,
+                    reason: 'session history unavailable; claim retained until admission can be verified',
+                };
+            }
+            else if (admission?.state === 'not-admitted') {
                 // Retry an unaccepted intent safely: no admission exists in the session log.
                 // Keep the queued message while it remains pending in the live inbox.
                 if (options.agentRunning === true ||
@@ -1388,14 +1546,20 @@ export function decide(input) {
                     record = applyCompletedOutcome(record, goal, now, admission.evidence);
                 }
                 else {
-                    record = applyFailureOutcome(record, goal, outcome, detail, now, options);
+                    const retryAfterAt = admission.retryAfterMs !== undefined && admission.retryAfterMs > 0
+                        ? now + admission.retryAfterMs
+                        : undefined;
+                    record = applyFailureOutcome(record, goal, outcome, detail, now, {
+                        ...options,
+                        ...(retryAfterAt === undefined ? {} : { retryAfterAt }),
+                    }, admission.effects);
                 }
                 changed = true;
             }
             else if (attempt.status === 'admitted' && options.inboxHasMessage === false) {
                 // Admitted work without an observed closer: reconcile as interrupted and never resubmit it.
                 record = settleAttempt(record);
-                record = applyFailureOutcome(record, goal, 'unknown', 'admitted attempt has no recorded completion', now, options);
+                record = applyFailureOutcome(record, goal, 'unknown', 'admitted attempt has no recorded completion', now, options, options.admission?.effects);
                 changed = true;
             }
             else if (attempt.status === 'queued' &&
@@ -1769,22 +1933,93 @@ export function validatePersistedRecord(value) {
     const record = value;
     if (record.v !== 1)
         return false;
-    if (typeof record.sessionId !== 'string' || typeof record.goalId !== 'string')
+    if (!nonEmptyString(record.sessionId) || typeof record.goalId !== 'string')
         return false;
     if (typeof record.revision !== 'number' ||
         !Number.isSafeInteger(record.revision) ||
         record.revision < 1)
         return false;
-    if (typeof record.objective !== 'string' || !Array.isArray(record.criteria))
+    if (typeof record.objective !== 'string')
         return false;
-    if (!Array.isArray(record.corrections) || !Array.isArray(record.progress))
+    if (!Array.isArray(record.criteria) ||
+        record.criteria.length === 0 ||
+        !record.criteria.every((criterion) => nonEmptyString(criterion)))
+        return false;
+    if (!Array.isArray(record.corrections) ||
+        !record.corrections.every((entry) => typeof entry === 'string') ||
+        !Array.isArray(record.progress) ||
+        !record.progress.every((entry) => typeof entry === 'string'))
         return false;
     if (typeof record.state !== 'string' ||
         !EXECUTION_STATES.includes(record.state))
         return false;
-    if (typeof record.retryCount !== 'number' || typeof record.repeatedFailureCount !== 'number')
+    if (typeof record.retryCount !== 'number' ||
+        !Number.isSafeInteger(record.retryCount) ||
+        record.retryCount < 0 ||
+        typeof record.repeatedFailureCount !== 'number' ||
+        !Number.isSafeInteger(record.repeatedFailureCount) ||
+        record.repeatedFailureCount < 0)
         return false;
-    if (typeof record.lastDecision !== 'object' || record.lastDecision === null)
+    const decision = record.lastDecision;
+    if (typeof decision !== 'object' ||
+        decision === null ||
+        typeof decision.at !== 'number' ||
+        !nonEmptyString(decision.code) ||
+        !nonEmptyString(decision.reason))
         return false;
+    if (record.explicitRoundLimit !== undefined) {
+        if (typeof record.explicitRoundLimit !== 'number' ||
+            !Number.isSafeInteger(record.explicitRoundLimit) ||
+            record.explicitRoundLimit < 1)
+            return false;
+    }
+    if (record.blocker !== undefined) {
+        const blocker = record.blocker;
+        if (typeof blocker !== 'object' ||
+            blocker === null ||
+            typeof blocker.category !== 'string' ||
+            !BLOCKER_CATEGORIES.includes(blocker.category) ||
+            !nonEmptyString(blocker.action) ||
+            !nonEmptyString(blocker.ownerOnlyReason) ||
+            !nonEmptyStringArray(blocker.alternativesChecked) ||
+            !nonEmptyStringArray(blocker.dependentWork) ||
+            !nonEmptyStringArray(blocker.evidence) ||
+            typeof blocker.revision !== 'number' ||
+            typeof blocker.validatedAt !== 'number')
+            return false;
+    }
+    if (record.state === 'WAITING_USER' && record.blocker === undefined)
+        return false;
+    if (record.attempt !== undefined) {
+        const attempt = record.attempt;
+        if (typeof attempt !== 'object' ||
+            attempt === null ||
+            !nonEmptyString(attempt.id) ||
+            !nonEmptyString(attempt.messageId) ||
+            typeof attempt.goalId !== 'string' ||
+            typeof attempt.revision !== 'number' ||
+            typeof attempt.round !== 'number' ||
+            typeof attempt.claimedAt !== 'number' ||
+            typeof attempt.leaseExpiresAt !== 'number' ||
+            (attempt.status !== 'queued' && attempt.status !== 'admitted'))
+            return false;
+    }
+    if (record.verification !== undefined) {
+        const verification = record.verification;
+        if (typeof verification !== 'object' ||
+            verification === null ||
+            typeof verification.proposalRevision !== 'number' ||
+            !['model', 'checkpoint', 'semantic'].includes(String(verification.source)) ||
+            !Array.isArray(verification.evidence) ||
+            !verification.evidence.every((entry) => {
+                if (typeof entry !== 'object' || entry === null)
+                    return false;
+                const evidence = entry;
+                return (nonEmptyString(evidence.criterion) &&
+                    nonEmptyString(evidence.evidence) &&
+                    ['file', 'check', 'workflow', 'assessment', 'checkpoint'].includes(String(evidence.kind)));
+            }))
+            return false;
+    }
     return true;
 }

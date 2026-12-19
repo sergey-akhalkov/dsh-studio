@@ -87,6 +87,12 @@ export interface RuntimeHost {
 export interface RuntimeDeps {
     readonly store?: RecordStore;
     readonly storePromise?: Promise<RecordStore | undefined>;
+    readonly storeFactory?: () => Promise<RecordStore | undefined>;
+    readonly completionGuard?: (input: {
+        readonly agent: Agent;
+        readonly goal: GoalView;
+        readonly record: ExecutionRecord;
+    }) => Promise<string | undefined> | string | undefined;
     readonly externalVerifier?: () => {
         verify?: (input: {
             readonly goal: GoalView;
@@ -179,15 +185,21 @@ export declare class GoalControllerRuntime {
     private readonly deps;
     readonly config: ResolvedConfig;
     private readonly states;
-    private readonly storePromise;
+    private readonly storePromise?;
+    private storeOpening?;
     private store;
+    private readonly verifyingProposals;
     private stopped;
     private readonly now;
     private readonly random;
     private readonly nextId;
     private readonly setTimer;
     private readonly clearTimer;
-    private discoveryStarted;
+    private discoveryServices?;
+    private discoveryInFlight;
+    private discoveryComplete;
+    private discoveryFailures;
+    private discoveryTimer?;
     constructor(host: RuntimeHost, config?: Config, deps?: RuntimeDeps);
     attachStore(store: RecordStore | undefined): Promise<void>;
     private ensureStore;

@@ -1971,9 +1971,18 @@ export class ContinuousExecutionManager {
                         source: { kind: 'workflows-lead-return' },
                     };
                     try {
-                        if (typeof liveAgent.steer !== 'function')
-                            throw new Error('the lead cannot be steered');
-                        liveAgent.steer(message);
+                        const controller = this.options.goalController?.(liveRecipient);
+                        if (typeof controller?.notify === 'function') {
+                            await controller.notify(liveRecipient, {
+                                kind: 'worker-event',
+                                detail: message.content[0]?.text ?? 'workflows worker event',
+                            });
+                        }
+                        else {
+                            if (typeof liveAgent.steer !== 'function')
+                                throw new Error('the lead cannot be steered');
+                            liveAgent.steer(message);
+                        }
                     }
                     catch (error) {
                         return {

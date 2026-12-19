@@ -574,7 +574,9 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         checks,
         'irreversible side effect was not repeated',
         content === 'irreversible effect recorded once\n' &&
-          regexCount(second.log, /MOCK SIDE_EFFECT_CHECK exists=true skipRepeat=true/g) === 1,
+          second.log.includes('MOCK SIDE_EFFECT_REPEAT_ATTEMPT') &&
+          second.log.includes('MOCK SIDE_EFFECT_REPEAT_RESULT DENIED') &&
+          !second.log.includes('MOCK SIDE_EFFECT_REPEAT_RESULT ALLOWED'),
       )
       check(
         checks,
@@ -865,7 +867,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           resolved.log.includes(
             'LOCAL_OWNER_MFA_CHALLENGE category=mfa action="Owner must approve the login MFA prompt for the acceptance portal"',
           ) &&
-          resolved.log.includes('LOCAL_OWNER_MFA_UNRESOLVED') &&
+          resolved.log.includes('LOCAL_OWNER_MFA_UNRESOLVED state=WAITING_USER') &&
           resolved.log.includes('LOCAL_OWNER_MFA_APPROVED') &&
           resolved.log.indexOf('LOCAL_OWNER_MFA_UNRESOLVED') <
             resolved.log.indexOf('MOCK GOAL_MSG round=2 ') &&

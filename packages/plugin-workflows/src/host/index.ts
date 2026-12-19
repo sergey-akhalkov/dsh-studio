@@ -2162,6 +2162,28 @@ export function apply(
       leadContinuationAllowed === undefined
         ? true
         : leadContinuationAllowed(workspace, rootSessionId),
+    goalController: (sessionId) => {
+      try {
+        const controller = optionalService<{
+          status?: (id: string) => { state?: string }
+          notify?: (id: string, event: Record<string, unknown>) => Promise<void>
+        }>('goalController')
+        const status = controller?.status?.(sessionId)
+        if (
+          status?.state === undefined ||
+          status.state === 'absent' ||
+          status.state === 'COMPLETED' ||
+          status.state === 'PAUSED'
+        ) {
+          return undefined
+        }
+        return controller?.notify === undefined
+          ? undefined
+          : { notify: controller.notify.bind(controller) }
+      } catch {
+        return undefined
+      }
+    },
   })
   try {
     ctx.provide('workflowsExecution', executionService)
@@ -2315,6 +2337,67 @@ export function apply(
   } catch (error) {
     console.error(
       `workflows: the merge gate service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
+    )
+  }
+  try {
+    const goalGuardService = {
+      check: async (input: { agent: Agent; goal: { id: string } }): Promise<string | undefined> => {
+        const workspace = workspaceFor(services, input.agent.session)
+        if (workspace === undefined) {
+          return 'goal completion refused: the session workspace is unavailable; the goal stays active.'
+        }
+        const sessionId = String(input.agent.session.id)
+        const definitions = await definitionsFor(workspace)
+        const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
+        let goalEpoch: string | undefined
+        try {
+          const continuity = optionalService<{
+            epochFor?: (value: unknown) => unknown
+          }>('goalContinuityStatus')
+          const rawEpoch = continuity?.epochFor?.(input.agent)
+          if (
+            isRecord(rawEpoch) &&
+            typeof rawEpoch.goalId === 'string' &&
+            typeof rawEpoch.objectiveDigest === 'string' &&
+            typeof rawEpoch.materialCounter === 'number'
+          ) {
+            goalEpoch = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
+          }
+        } catch {
+          // Absence of a goal epoch leaves the session-linked execution guard active.
+        }
+        return goalCompletionRefusal({
+          workspace,
+          definitions,
+          involved: async () => {
+            const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
+            return snapshot.complete ? snapshot.changes : undefined
+          },
+          managedCompletion: async () =>
+            executionService.completionRefusal({
+              workspace,
+              sessionId,
+              turn,
+              checkpointId: checkpointIdFor(sessionId, turn),
+              callId: '',
+              outcome: 'done',
+              arguments: {},
+              legacyAutomation:
+                (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
+                  ?.automation === true,
+              ...(goalEpoch === undefined ? {} : { goalEpoch }),
+            }),
+          exec: {
+            name: 'update_goal',
+            arguments: { action: 'complete' },
+          },
+        })
+      },
+    }
+    ctx.provide('workflowsGoalGuard', goalGuardService)
+  } catch (error) {
+    console.error(
+      `workflows: the goal completion guard service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
     )
   }
   // The backlog monitor signs the standard adoption receipt for the owner's

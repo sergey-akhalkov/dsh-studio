@@ -21,6 +21,7 @@ export interface GoalLike {
     };
     readonly roundsStarted: number;
     readonly maxGoalRounds: number;
+    readonly updatedAt?: number;
 }
 export interface Attempt {
     readonly id: string;
@@ -75,6 +76,7 @@ export interface VerificationResult {
     readonly scopeChanges?: readonly string[];
 }
 export interface VerificationState {
+    readonly proposalId?: string;
     readonly proposalRevision: number;
     readonly source: 'model' | 'checkpoint' | 'semantic';
     readonly evidence: readonly CompletionEvidence[];
@@ -106,6 +108,7 @@ export interface ExecutionRecord {
     readonly corrections: readonly string[];
     readonly progress: readonly string[];
     readonly explicitRoundLimit?: number;
+    readonly uncertainEffects?: readonly string[];
     readonly retryCount: number;
     readonly lastFailureSignature?: string;
     readonly repeatedFailureCount: number;
@@ -124,11 +127,13 @@ export interface TurnEndLike {
     readonly error?: {
         readonly code?: string;
         readonly message?: string;
+        readonly providerRetryAfterMs?: number;
     };
 }
 export declare function classifyTurnEnd(reason: TurnEndLike): {
     outcome: OutcomeKind;
     detail?: string;
+    retryAfterMs?: number;
 };
 export interface ControllerEventBase {
     readonly goalId?: string;
@@ -139,6 +144,7 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly detail?: string;
     readonly evidence?: readonly string[];
     readonly technicalWaitUntil?: number;
+    readonly blockerResolved?: boolean;
 }) | (ControllerEventBase & {
     readonly kind: 'attempt-admitted';
     readonly attemptId?: string;
@@ -150,6 +156,7 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly detail?: string;
     readonly evidence?: readonly string[];
     readonly retryAfterAt?: number;
+    readonly effects?: readonly string[];
 }) | (ControllerEventBase & {
     readonly kind: 'completion-proposal';
     readonly source: 'model' | 'checkpoint' | 'semantic';
@@ -159,6 +166,7 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly raw: unknown;
 }) | (ControllerEventBase & {
     readonly kind: 'verification-result';
+    readonly proposalId?: string;
     readonly proposalRevision: number;
     readonly result: VerificationResult;
 }) | (ControllerEventBase & {
@@ -174,10 +182,12 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly blockerResolved?: boolean;
 });
 export interface AdmissionEvidence {
-    readonly state: 'not-admitted' | 'admitted' | 'settled';
+    readonly state: 'not-admitted' | 'admitted' | 'settled' | 'unavailable';
     readonly outcome?: OutcomeKind;
     readonly detail?: string;
     readonly evidence?: readonly string[];
+    readonly effects?: readonly string[];
+    readonly retryAfterMs?: number;
     readonly turn?: number;
     readonly settledAt?: number;
 }
@@ -197,6 +207,8 @@ export interface DecisionOptions {
     readonly blockerResolved?: boolean;
     readonly technicalWaitUntil?: number;
     readonly retryAfterAt?: number;
+    readonly reconcileIntervalMs?: number;
+    readonly ownerResumeConfirmed?: boolean;
 }
 export type GoalAction = {
     readonly kind: 'pause';
@@ -217,6 +229,7 @@ export interface Decision {
     readonly changed: boolean;
     readonly startAttempt: boolean;
     readonly cancelAttempt?: boolean;
+    readonly technicalCancel?: boolean;
     readonly goalAction?: GoalAction;
     readonly verify?: boolean;
     readonly scheduleAt?: number;

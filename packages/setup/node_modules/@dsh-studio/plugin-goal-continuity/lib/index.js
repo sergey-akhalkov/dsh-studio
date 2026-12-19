@@ -9334,14 +9334,13 @@ export function apply(ctx, config) {
     });
     if (!resolved.enabled)
         return;
-    if (resolved.supervise && resolved.blockReview.enabled) {
-        installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
-    }
+    // The read-only reviewer preset remains mounted for Workflows evidence, so its
+    // child tool allowlist and hidden roster entry stay enforced even when the
+    // legacy supervisor runs in checkpoint-only mode.
+    installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
     if (resolved.supervise)
         installBlockReview(ctx, resolved.blockReview);
     ctx.inject(['agentPresets'], (scope) => {
-        if (!resolved.supervise)
-            return;
         const service = scope.get('agentPresets');
         if (service === undefined || typeof service.remoteExportList !== 'function')
             return;
@@ -9354,8 +9353,7 @@ export function apply(ctx, config) {
             reviewerPresetAvailable = false;
         });
     });
-    if (resolved.supervise)
-        installReviewerPresetHiding(ctx);
+    installReviewerPresetHiding(ctx);
     const mountedAt = Date.now();
     if (resolved.checkpoint.enabled) {
         checkpointToolInstalled = installCheckpointTool(ctx, stateFor, resolved, effectiveDefaultOnPending);

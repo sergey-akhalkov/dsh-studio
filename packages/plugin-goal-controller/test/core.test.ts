@@ -1073,7 +1073,11 @@ describe('owner-only blockers', () => {
     const cleared = decide({
       goal: blockedGoal,
       previous: rebound,
-      event: { kind: 'dependency-cleared', evidence: ['payment cleared'] },
+      event: {
+        kind: 'dependency-cleared',
+        blockerResolved: true,
+        evidence: ['payment cleared'],
+      },
       options: options(T0 + 200),
     })
     expect(cleared.record?.state).toBe('READY')

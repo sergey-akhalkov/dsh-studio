@@ -320,7 +320,11 @@ export function apply(ctx) {
           `LOCAL_OWNER_MFA_CHALLENGE category=${blocker?.category ?? '-'} action="${blocker?.action ?? '-'}" nonce=${nonce}`,
         )
         await sleep(600)
-        log('LOCAL_OWNER_MFA_UNRESOLVED no_model_round_scheduled=true')
+        const waitingRecord = gc.record(agent.id)
+        const waitingStatus = gc.status(agent.id)
+        log(
+          `LOCAL_OWNER_MFA_UNRESOLVED state=${waitingRecord?.state ?? '-'} phase=${waitingStatus?.phase ?? '-'}`,
+        )
         writeFileSync(
           approvalFile,
           JSON.stringify({ nonce, approvedBy: 'local-owner', action: blocker?.action }),

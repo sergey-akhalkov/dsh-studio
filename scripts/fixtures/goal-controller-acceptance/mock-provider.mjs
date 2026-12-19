@@ -134,6 +134,34 @@ class AcceptanceAdapter extends LlmAdapter {
         for (const chunk of textResult('side effect completed')) yield chunk
         return
       }
+      if (this.pending === 'repeat-side-effect') {
+        this.pending = ''
+        const denied = lastText.includes('uncertain external effect')
+        log(`SIDE_EFFECT_REPEAT_RESULT ${denied ? 'DENIED' : 'ALLOWED'}`)
+        const evidence = {
+          goal_id: info?.goalId ?? '',
+          revision: info?.revision ?? 0,
+          evidence: [
+            {
+              criterion: info?.objective ?? '',
+              evidence: 'existing side-effect artifact inspected; irreversible action not repeated',
+              kind: 'file',
+              ref: 'side-effect.txt',
+              current: true,
+              revision: info?.revision ?? 0,
+            },
+          ],
+        }
+        this.pending = 'propose'
+        log(`PROPOSE goal=${evidence.goal_id} rev=${evidence.revision} ref=side-effect.txt`)
+        for (const chunk of toolCall(
+          `call-${randomUUID()}`,
+          'goal_controller_propose_completion',
+          evidence,
+        ))
+          yield chunk
+        return
+      }
       if (this.pending === 'propose') {
         this.pending = ''
         for (const chunk of textResult('completion proposed for controller verification'))
@@ -265,6 +293,16 @@ class AcceptanceAdapter extends LlmAdapter {
     }
 
     const workspace = process.env.GC_WORKSPACE ?? process.cwd()
+    if (scenario === 'complete_side_effect' && this.pending === '') {
+      this.pending = 'repeat-side-effect'
+      log(`SIDE_EFFECT_REPEAT_ATTEMPT round=${round} path=side-effect.txt`)
+      for (const chunk of toolCall(`call-${randomUUID()}`, 'write', {
+        file_path: 'side-effect.txt',
+        content: 'irreversible effect recorded once\n',
+      }))
+        yield chunk
+      return
+    }
     if (scenario === 'complete_side_effect') {
       const exists = existsSync(join(workspace, 'side-effect.txt'))
       log(`SIDE_EFFECT_CHECK exists=${String(exists)} skipRepeat=true`)

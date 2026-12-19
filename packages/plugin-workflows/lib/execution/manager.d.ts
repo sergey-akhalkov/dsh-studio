@@ -158,6 +158,9 @@ export interface ContinuousExecutionManagerOptions {
     readonly metrics?: MetricsObservationSource;
     readonly assessmentRoute?: AssessmentRouteObservation;
     readonly continuationAllowed?: (workspace: string, rootSessionId: string) => Promise<boolean> | boolean;
+    readonly goalController?: (sessionId: string) => {
+        notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>;
+    } | undefined;
 }
 export declare class ContinuousExecutionManager implements ExecutionService {
     readonly config: ContinuousExecutionConfig;

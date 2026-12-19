@@ -1300,11 +1300,19 @@ describe('goal-controller helpers', () => {
       {
         type: 'tool/call',
         data: {
+          callId: 'call-create',
           name: 'create_goal',
           arguments: JSON.stringify({ objective: 'x', max_goal_rounds: 4 }),
         },
       },
-      { type: 'goal/change', data: { operation: 'create', goal: { phase: 'active' } } },
+      {
+        type: 'tool/result',
+        data: { message: { toolCallId: 'call-create', isError: false } },
+      },
+      {
+        type: 'goal/change',
+        data: { operation: 'create', goal: { id: 'goal-1', phase: 'active' } },
+      },
     ] as never
     expect(detectExplicitRoundLimit(events)).toBe(4)
     const raised = [
@@ -1312,10 +1320,16 @@ describe('goal-controller helpers', () => {
       {
         type: 'tool/call',
         data: {
+          callId: 'call-edit',
           name: 'update_goal',
-          arguments: JSON.stringify({ action: 'edit', max_goal_rounds: 9 }),
+          arguments: JSON.stringify({
+            goal_id: 'goal-1',
+            action: 'edit',
+            max_goal_rounds: 9,
+          }),
         },
       },
+      { type: 'tool/result', data: { message: { toolCallId: 'call-edit', isError: false } } },
     ] as never
     expect(detectExplicitRoundLimit(raised)).toBe(9)
     const defaultCreate = [
