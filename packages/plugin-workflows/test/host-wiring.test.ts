@@ -19420,6 +19420,137 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(schema?.required ?? []).not.toContain('all')
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
+
+  it('starts only the section whose owned source changed after FINDINGS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    const { sectionRecordId } = await import('../src/host/tasks.ts')
+    await writeFile(
+      join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      [
+        '# Tasks',
+        '',
+        '## 1. Engine (owns `src/**`)',
+        '',
+        '- [x] 1.1 Engine task',
+        '- [x] 1.2 Second engine task',
+        '- [ ] 1.3 Later engine task',
+        '',
+        '## 2. Docs (owns `docs/**`)',
+        '',
+        '- [x] 2.1 Docs task',
+        '- [ ] 2.2 Later docs task',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    await writeFile(join(dir, 'docs', 'guide.md'), '# Guide\n', 'utf8')
+    await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const activations: string[] = []
+    const counts = new Map<string, number>()
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const key =
+          /- Review key: (\S+)/u.exec(instruction)?.[1] ?? `unknown-${String(activations.length)}`
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const count = (counts.get(key) ?? 0) + 1
+        counts.set(key, count)
+        const sectionReview = key === 'review:auth:section:1' || key === 'review:auth:section:2'
+        const verdict = sectionReview && count === 1 ? 'FINDINGS' : 'PASS'
+        const findings =
+          verdict === 'FINDINGS'
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict, findings })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const first = await runStart(host, { action: 'start', all: true })
+    expect(first).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    expect(first).toContain('auth task-review 2. Docs (owns `docs/**`): started')
+    const recordOf = (key: string): string =>
+      join(
+        dir,
+        '.dsh',
+        'workflows',
+        'records',
+        'task-review',
+        'auth',
+        'tasks',
+        `${sectionRecordId(key)}.json`,
+      )
+    await waitFor(async () => {
+      const one = JSON.parse(await readFile(recordOf('1'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      const two = JSON.parse(await readFile(recordOf('2'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return one.verdict === 'FINDINGS' && two.verdict === 'FINDINGS'
+    }, 30_000)
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await waitFor(async () => {
+      const settledRuns = (await listAuthenticatedRuns(dir, auth)).filter(
+        (run) => run.definition.id === 'task-review',
+      )
+      return (
+        settledRuns.length >= 2 &&
+        settledRuns.every((run) => {
+          const step = run.steps.find((entry) => entry.id === 'review')
+          return step !== undefined && step.state !== 'open'
+        })
+      )
+    }, 30_000)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // A source edit inside section 1's owned scope makes only that section due.
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+    const before = activations.length
+    const second = await runStart(host, { action: 'start', all: true })
+    expect(second).toContain('auth task-review 2. Docs (owns `docs/**`): suppressed (needs_repair:')
+    expect(second).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    await waitFor(() => activations.length > before, 30_000)
+    const added = activations.slice(before)
+    expect(added.every((instruction) => instruction.includes('review:auth:section:1'))).toBe(true)
+    expect(added.some((instruction) => instruction.includes('review:auth:section:2'))).toBe(false)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
 })
 
 describe('agent archive integration review requirement', () => {

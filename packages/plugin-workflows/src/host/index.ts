@@ -16603,6 +16603,18 @@ export function apply(
    * write unless the repository's pre-commit staged-approval guard is selected
    * and verifiable; a fresh clone without the hook gets the install remedy.
    */
+  const canonicalStagedApprovalHook = [
+    '#!/bin/sh',
+    '# Audit the archived changes this commit stages before the commit exists.',
+    '# The audit fails closed: an unreadable staged range or missing approval refuses',
+    '# the commit and points at `pnpm reviews:check --all`.',
+    'if ! command -v pnpm >/dev/null 2>&1; then',
+    '  echo "pre-commit: pnpm was not found; run \'pnpm reviews:check --all\' manually (fails closed)." >&2',
+    '  exit 1',
+    'fi',
+    'exec pnpm reviews:check --staged',
+    '',
+  ].join('\n')
   const stagedApprovalGuardAvailable = async (workspace: string): Promise<boolean> => {
     try {
       const configured = (await defaultGit(['config', '--get', 'core.hooksPath'], workspace))
@@ -16614,15 +16626,9 @@ export function apply(
       const expectedDir = resolve(workspace, '.githooks')
       if (hooksDir !== expectedDir) return false
       const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8')
-      const expected = await readFile(join(expectedDir, 'pre-commit'), 'utf8')
-      if (hook.replaceAll('\r\n', '\n') !== expected.replaceAll('\r\n', '\n')) return false
-      const executable = hook
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter((line) => line !== '' && !line.startsWith('#'))
-      // The canonical guard must end in the blocking exec of the audit, so
-      // an unreachable line or a suppressed audit result is never accepted.
-      return executable.at(-1) === 'exec pnpm reviews:check --staged'
+      // Compare full content with the independent trusted canonical hook: an
+      // early exit, unreachable audit line, or suppressed result is rejected.
+      return hook.replaceAll('\r\n', '\n') === canonicalStagedApprovalHook
     } catch {
       return false
     }
