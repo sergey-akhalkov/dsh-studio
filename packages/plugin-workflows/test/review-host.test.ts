@@ -2268,13 +2268,11 @@ describe('review round settlement', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      // The explicit round's verdict settles every later automatic close: the
-      // close is refused with the verdict and starts no second reviewer.
+      // The explicit round's verdict settles every later automatic close:
+      // current FINDINGS is a repair handoff and starts no second reviewer.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       const steers = host.steers.join('\n')
-      expect(steers).toContain('settled on FINDINGS')
-      expect(steers).not.toContain('start a fresh round')
-      expect(steers).toContain('concentrated classes: state-persistence (2)')
+      expect(steers).toBe('')
       expect(await stepState()).toBe('blocked')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
       await new Promise((resolve) => setTimeout(resolve, 200))
@@ -2625,7 +2623,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
       await writeRun(workspace, run, auth)
       await recordInvolvement(workspace, run.session, 'auth')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(host.steers.join('\n')).toContain('settled on FINDINGS')
+      expect(host.steers.join('\n')).toBe('')
       expect(host.digests).toHaveLength(0)
       // The reviewed artifacts move: exactly one round becomes eligible.
       await writeFile(
@@ -2979,7 +2977,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
       await writeRun(workspace, run, auth)
       await recordInvolvement(workspace, run.session, 'auth')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(host.steers.join('\n')).toContain('settled on FINDINGS')
+      expect(host.steers.join('\n')).toBe('')
       expect(enqueue).not.toHaveBeenCalled()
       expect(host.digests).toHaveLength(0)
       const stored = await readAuthenticatedRun(workspace, run.id, auth)

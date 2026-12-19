@@ -294,6 +294,25 @@ async function crashedReview(
     'tasks',
     `${sectionRecordId('1')}.json`,
   )
+  const { reviewInputTree } = await import('../src/host/review-snapshot.ts')
+  const { defaultGit } = await import('../src/host/git.ts')
+  const { sectionReviewDigest } = await import('../src/host/review.ts')
+  const { resolveSectionReview } = await import('../src/host/index.ts')
+  const specDigest = await currentSpecDigest(workspace, 'auth')
+  if (specDigest === undefined) throw new Error('the fixture change digest is missing')
+  const section = resolveSectionReview(
+    '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n',
+    { key: '1', taskIds: [TASK_ID], recordId: sectionRecordId('1') },
+    'auth',
+    false,
+  )
+  const tree = await reviewInputTree(
+    workspace,
+    { dir: join(workspace, 'openspec', 'changes', 'auth') },
+    defaultGit,
+    AbortSignal.timeout(30_000),
+  )
+  const digest = sectionReviewDigest(section, specDigest, tree)
   await mkdir(join(path, '..'), { recursive: true })
   await writeFile(
     path,
@@ -305,7 +324,7 @@ async function crashedReview(
       scope: 'task',
       taskId: sectionRecordId('1'),
       taskIds: [TASK_ID],
-      digest: 'a'.repeat(64),
+      digest,
       verdict: record.verdict,
       findings: record.findings ?? [],
       target: { provider: 'codex-subagent' },
@@ -422,7 +441,7 @@ describe('review recovery classes', { timeout: 300_000 }, () => {
     // The structured settlement is persisted by the initial recovery, so the
     // first unchanged close reuses it instead of demoting the step to failed.
     expect(review?.settlement?.verdict).toBe('FINDINGS')
-    expect(settled.reason).toContain(`section: "id:${sectionRecordId('1')}"`)
+    expect(settled.reason).toContain('record .dsh/workflows/records/task-review/auth/tasks/')
     expect(settled.reason).toContain('FINDINGS (2 P0/P1)')
     expect(settled.reason).toContain('state-persistence (2)')
     expect(settled.reason).toContain(
@@ -523,12 +542,13 @@ describe('review recovery classes', { timeout: 300_000 }, () => {
     })
     expect(settled.reason).toContain('invalid-output')
     expect(settled.reason).toContain('state-persistence (2)')
-    expect(settled.reason).toContain('fix the findings so the reviewed digest moves')
+    expect(settled.reason).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
     // The first recovery persists the ERROR settlement; the next unchanged
     // close must not demote it to a recordless failed state.
     expect(settled.steps.find((step) => step.id === 'review')?.settlement?.verdict).toBe('ERROR')
-    // The fresh-round remedy names the recovered section, not a bare change.
-    expect(settled.reason).toContain(`section: "id:${sectionRecordId('1')}"`)
+    expect(settled.reason).not.toContain('workflows(action: "start"')
     // The run belongs to the crashed session; its owning-session close must
     // exercise the ordinary advance branch, not a foreign-session refusal.
     const ownerAgent = {
@@ -628,7 +648,7 @@ describe('review recovery classes', { timeout: 300_000 }, () => {
     // The reason and the signature describe the same current publication.
     expect(review?.reason).toContain('state-persistence (2)')
     expect(review?.reason).not.toContain('api-contract (2)')
-    expect(review?.reason).toContain(`section: "id:${sectionRecordId('1')}"`)
+    expect(review?.reason).toContain('record .dsh/workflows/records/task-review/auth/tasks/')
     expect(review?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 2 })
     expect(review?.at).toBeGreaterThan(1_500)
     const firstReason = review?.reason

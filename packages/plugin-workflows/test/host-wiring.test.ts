@@ -6445,7 +6445,8 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
+    // Current FINDINGS is a repair handoff: the close is allowed silently.
+    expect(steered(host)).toBe('')
     // The trigger is suppressed instead of starting a reviewer-less run.
     const journalFile = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
     const rows = (await readFile(journalFile, 'utf8').catch(() => ''))
@@ -6801,7 +6802,7 @@ describe('turn-close lane dispatch', () => {
     expect(steered(host)).toContain('"other"')
   })
 
-  it('names a settled task FINDINGS with its concentrated class and both next actions', async () => {
+  it('accepts a settled task FINDINGS as repair handoff without starting a reviewer', async () => {
     const workspace = await gitGateWorkspace(`# Tasks
 
 - [x] 0.1 Lane findings task
@@ -6854,12 +6855,7 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    const text = steered(host)
-    expect(text).toContain(`task (${taskId}) is settled on FINDINGS`)
-    expect(text).toContain('concentrated classes: state-persistence (2)')
-    expect(text).toContain('design change')
-    expect(text).toContain('owner decision')
-    expect(text).toContain('filed issue')
+    expect(steered(host)).toBe('')
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 

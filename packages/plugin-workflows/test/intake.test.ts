@@ -792,7 +792,7 @@ describe('change-intake engine', () => {
       },
     })
     // A terminal invalid-output ERROR is a settled verdict: it keeps the unit
-    // due with the explicit fresh round and never starts an automatic retry.
+    // unapproved, suppresses unchanged ordinary rounds, and never retries.
     expect(reviewStarts).toBe(0)
     expect(result.completed).toBe(false)
     const review = result.run.steps.find((step) => step.id === 'review')
@@ -803,8 +803,10 @@ describe('change-intake engine', () => {
     expect(review?.settlement?.classes).toContain('missing-test (2)')
     expect(review?.reason).toContain('invalid-output')
     expect(review?.reason).toContain('missing-test (2)')
-    expect(review?.reason).toContain('workflows(action: "start"')
-    expect(review?.reason).toContain(`task: "${setup.taskId}"`)
+    expect(review?.reason).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
+    expect(review?.reason).not.toContain('workflows(action: "start"')
     expect(review?.reason).not.toContain('next close retries')
     expect(result.waiting?.stepId).toBe('review')
   })
