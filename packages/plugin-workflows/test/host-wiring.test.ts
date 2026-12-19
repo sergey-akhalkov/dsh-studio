@@ -8005,9 +8005,7 @@ describe('observational event fast lane', () => {
     }
     await withTimeout(
       Promise.all(
-        [host.agent, second].map((agent) =>
-          host.emit('agent/turn-stopping', { agent, turn: 1 }),
-        ),
+        [host.agent, second].map((agent) => host.emit('agent/turn-stopping', { agent, turn: 1 })),
       ),
       'multi-session close',
     )
