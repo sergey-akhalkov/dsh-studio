@@ -8012,6 +8012,36 @@ describe('observational event fast lane', () => {
       'multi-session close',
     )
   })
+
+  it('denies a stopped unmatched call without waiting for admission', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    const controller = new AbortController()
+    controller.abort()
+    try {
+      const decision = await withTimeout(
+        host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId: 'stopped-fast-read',
+            name: 'read',
+            arguments: {},
+            signal: controller.signal,
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+        'stopped unmatched call',
+      )
+      expect(decision).toMatchObject({ kind: 'deny' })
+    } finally {
+      await release()
+    }
+  })
 })
 
 describe('startup event capture', () => {
