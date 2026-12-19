@@ -383,7 +383,7 @@ function errorResponse(error: unknown, fallback: string): Response {
 /** The 400 for an item the CLI did not report, otherwise the readable 500. */
 function readErrorResponse(error: unknown, fallback: string): Response {
   if (error instanceof UnreportedItemError) {
-    return jsonResponse(400, { error: error.message })
+    return jsonResponse(400, { error: error.message, code: 'absent' })
   }
   return errorResponse(error, fallback)
 }
@@ -651,6 +651,20 @@ function routeRead<T>(
 }
 
 /**
+ * Whether one opaque observation batch reports a vanished file. A save batch
+ * may reuse last-confirmed membership only while every observed file is still
+ * present; a disappearance must be confirmed against the current family list.
+ */
+function observationHasAbsence(token: string): boolean {
+  return token.split('\n').some((part) => {
+    const at = part.lastIndexOf('@')
+    if (at < 0) return false
+    const observed = part.slice(at + 1)
+    return observed === 'absent' || observed.startsWith('absent:')
+  })
+}
+
+/**
  * Whether a request forces the source check at the workspace's current version.
  * A fresh request without a displayed version, or displaying the current one,
  * reconciles once; a request displaying an older version joins current work.
@@ -673,24 +687,34 @@ async function previewRead<T>(
   workspace: string,
   request: Request,
   keep: readonly string[],
+  name: string,
+  changeName: string,
+  archived: boolean,
   run: () => Promise<T>,
 ): Promise<VersionedRead<T>> {
   const observe = new URL(request.url).searchParams.get('observe')
-  const attempt = async (): Promise<VersionedRead<T>> => {
-    if (observe !== null && reads.applyObservation(workspace, observe)) {
-      reads.invalidate(workspace, keep)
-    }
-    const version = reads.versionOf(workspace)
-    try {
-      const value = await run()
-      if (reads.versionOf(workspace) !== version) return attempt()
-      return { version, value }
-    } catch (error) {
-      if (reads.versionOf(workspace) !== version) return attempt()
-      throw error
-    }
+  if (observe !== null && reads.applyObservation(workspace, observe)) {
+    reads.invalidate(workspace, keep)
   }
-  return attempt()
+  const excluded = (): boolean => {
+    if (archived) {
+      const rows = reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')
+      return rows !== undefined && !rows.archived.some((row) => row.name === changeName)
+    }
+    const active =
+      reads.lastConfirmed<readonly WorkspaceChangeRow[]>(workspace, 'activeRows') ??
+      reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')?.changes
+    return active !== undefined && !active.some((row) => row.name === changeName)
+  }
+  const refuse = (): never => {
+    throw new UnreportedItemError(
+      archived ? unreportedArchivedChangeMessage(changeName) : unreportedChangeMessage(changeName),
+    )
+  }
+  if (excluded()) refuse()
+  const result = await reads.preview(workspace, name, run)
+  if (excluded()) refuse()
+  return result
 }
 
 /** The additive response fields every read route carries. */
@@ -956,11 +980,13 @@ function registerRoutes(ctx: Context): void {
         }
         const archived = params.get('archived') === '1'
         const family = archived ? 'archived' : 'active'
+        const observe = params.get('observe')
+        const vanished = observe !== null && observationHasAbsence(observe)
         // Only a confirmed save refresh may read known text against the last
         // confirmed membership while its replacement CLI list is still running.
         // Manual Refresh, Retry, visibility returns and part reads must check
         // the current family membership before any file access.
-        const saveUpdate = params.get('fresh') === '1' && params.get('observe') !== null
+        const saveUpdate = params.get('fresh') === '1' && observe !== null
         const requestedArtifact = params.get('artifact')
         const artifact =
           requestedArtifact === 'auto' || requestedArtifact === null
@@ -987,7 +1013,7 @@ function registerRoutes(ctx: Context): void {
           fresh: boolean,
           allowKnown: boolean,
         ): Promise<{ readonly value: WorkspaceChangeRows; readonly known: boolean }> => {
-          if (allowKnown) {
+          if (allowKnown && !vanished) {
             const known = confirmedRows()
             const family =
               known === undefined ? undefined : archived ? known.archived : known.changes
@@ -1036,7 +1062,16 @@ function registerRoutes(ctx: Context): void {
               await requireCurrentMembership()
             }
             const result = saveUpdate
-              ? await previewRead(reads, workspace, request, [], () => runFast(false))
+              ? await previewRead(
+                  reads,
+                  workspace,
+                  request,
+                  [],
+                  `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
+                  name,
+                  archived,
+                  () => runFast(false),
+                )
               : await routeRead(
                   reads,
                   workspace,
@@ -1125,7 +1160,16 @@ function registerRoutes(ctx: Context): void {
               await requireCurrentMembership()
             }
             const result = saveUpdate
-              ? await previewRead(reads, workspace, request, [], () => runPart(false))
+              ? await previewRead(
+                  reads,
+                  workspace,
+                  request,
+                  [],
+                  `change-${part}:${family}:${name}`,
+                  name,
+                  archived,
+                  () => runPart(false),
+                )
               : await routeRead(
                   reads,
                   workspace,
@@ -1328,6 +1372,7 @@ function registerRoutes(ctx: Context): void {
         if (change === undefined) {
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
+            code: 'absent',
           })
         }
         if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {

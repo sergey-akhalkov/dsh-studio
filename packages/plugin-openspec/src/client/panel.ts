@@ -1301,7 +1301,15 @@ export function decodeReview(value: unknown): ChangeReviewSummary | undefined {
   const rawIntegration = value.integration
   if (rawIntegration === null) integration = null
   else if (rawIntegration !== undefined) {
-    integration = decodeReviewSpec(rawIntegration) ?? undefined
+    const required =
+      isRecord(rawIntegration) &&
+      typeof rawIntegration.current === 'boolean' &&
+      typeof rawIntegration.at === 'string' &&
+      rawIntegration.at !== '' &&
+      (rawIntegration.model === undefined ||
+        (typeof rawIntegration.model === 'string' && rawIntegration.model.trim() !== '')) &&
+      (rawIntegration.verdict !== 'FINDINGS' || (integer(rawIntegration.findings) ?? 0) > 0)
+    if (required) integration = decodeReviewSpec(rawIntegration) ?? undefined
   }
   return { spec, tasks, ...(integration === undefined ? {} : { integration }) }
 }
@@ -1811,6 +1819,9 @@ export class StaleBindingError extends Error {}
 /** The Host no longer knows the session; the view must clear its content. */
 export class SessionLostError extends Error {}
 
+/** The Host confirmed the item is absent from the requested family; clear its card. */
+export class AbsentItemError extends Error {}
+
 /** One central report of a session's binding being confirmed, rebound or lost. */
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
@@ -1837,6 +1848,8 @@ export type BindingNotice =
       readonly name: string
       /** A settled review invalidated the row's cached review facts. */
       readonly fresh?: boolean
+      /** Only the session that settled the review refreshes its own list. */
+      readonly sessionOnly?: boolean
     }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
@@ -1861,6 +1874,7 @@ export function notifyRowChanged(
   workspace: string | undefined,
   name: string,
   fresh = false,
+  sessionOnly = false,
 ): void {
   notifyBinding({
     kind: 'row',
@@ -1868,6 +1882,7 @@ export function notifyRowChanged(
     ...(workspace === undefined ? {} : { workspace }),
     name,
     ...(fresh ? { fresh: true } : {}),
+    ...(sessionOnly ? { sessionOnly: true } : {}),
   })
 }
 
@@ -1954,6 +1969,11 @@ export function forgetObservedVersion(address: string): void {
   observedVersions.delete(address)
 }
 
+/** Whether this address had a confirmed live version on this page. */
+export function hasObservedVersion(address: string): boolean {
+  return observedVersions.has(address)
+}
+
 /**
  * Whether every watched address currently has a live remembered version, so
  * a visible return needs no source recheck.
@@ -2038,10 +2058,22 @@ export interface ObservedFreshness {
   readonly observe: string
 }
 
+/** A deterministic opaque id for one workspace-relative path; sessions of a workspace agree. */
+function observationId(path: string): string {
+  let a = 0x811c9dc5
+  let b = 0x9e3779b9
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index)
+    a = Math.imul(a ^ code, 0x01000193) >>> 0
+    b = Math.imul(b ^ code, 0x85ebca6b) >>> 0
+  }
+  return `${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`
+}
+
 /**
  * Build one observation token from the live file versions that triggered a
- * view's batch. Paths are workspace-relative so two sessions observing one
- * save produce the same token.
+ * view's batch. Each address becomes a deterministic opaque id, so two
+ * sessions observing one save produce the same token without carrying paths.
  */
 export function observationFreshness(
   entries: readonly (readonly [string, string | undefined, string?])[],
@@ -2052,7 +2084,7 @@ export function observationFreshness(
       const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
       const observed =
         version ?? (previousVersion === undefined ? 'absent' : `absent:${previousVersion}`)
-      return `${match?.[1] ?? address}@${observed}`
+      return `${observationId(match?.[1] ?? address)}@${observed}`
     })
     .sort()
   return { observe: parts.join('\n') }
@@ -2183,6 +2215,10 @@ async function request<T>(
       if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
+    }
+    if (response.status === 400 && body?.code === 'absent') {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      throw new AbsentItemError(message)
     }
     throw new Error(message)
   }
@@ -2623,6 +2659,38 @@ export async function requestActiveRow(
   )
 }
 
+/**
+ * Patch the remembered Changes list with one confirmed active row. Used when a
+ * detail refreshes a settled review with no active list subscriber to own it,
+ * so reopening the list paints the updated row without another read.
+ */
+export function rememberActiveRow(
+  sessionId: string,
+  name: string,
+  row: ChangeRow | null,
+  workspace?: string,
+  version?: number,
+): void {
+  const confirmed = workspace ?? workspaceOf(sessionId)
+  if (confirmed === undefined) return
+  const key = readKey(confirmed, 'changes', '', false)
+  const current = lastReads.get(key) as ChangeListResponse | undefined
+  if (current === undefined) return
+  const changes =
+    row === null
+      ? current.changes.filter((entry) => entry.name !== name)
+      : current.changes.some((entry) => entry.name === name)
+        ? current.changes.map((entry) => (entry.name === name ? row : entry))
+        : [...current.changes, row]
+  lastReads.set(key, {
+    ...current,
+    changes,
+    counts: { ...current.counts, active: changes.length },
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
+  })
+}
+
 /** Read the workspace's capability inventory and the binding it confirmed. */
 export async function requestCapabilities(
   sessionId: string,
@@ -2809,6 +2877,10 @@ export async function requestArchive(
       if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       rebindSession(sessionId)
       throw new StaleBindingError(message)
+    }
+    if (response.status === 409 && record?.code === 'absent') {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      throw new AbsentItemError(message)
     }
     throw new Error(message)
   }

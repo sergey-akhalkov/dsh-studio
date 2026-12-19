@@ -33,6 +33,7 @@ import {
 import type { ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AbsentItemError,
   ARTIFACT_KINDS,
   type ArtifactKind,
   applyDraft,
@@ -70,6 +71,7 @@ import {
   forgetObservedVersion,
   type HistoryEntry,
   hasArtifact,
+  hasObservedVersion,
   holdSessionBinding,
   initialArtifact,
   initialRootSegment,
@@ -109,6 +111,7 @@ import {
   type RootSegment,
   readSegment,
   relativeLabel,
+  rememberActiveRow,
   rememberObservedVersion,
   repairDraft,
   requestActiveRow,
@@ -362,7 +365,8 @@ const EN: Record<string, string> = {
   'review.integrationUnit': 'AI code review ·',
   'review.waiting': 'Waiting for the AI reviewer',
   'review.passTooltip': 'AI spec review of the plan ·',
-  'review.staleTooltip': 'Click to ask the agent to refresh it: the plan changed after the review',
+  'review.staleTooltip':
+    'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
   'review.missingTooltip': 'No AI review yet for tasks',
   'review.missingSpecTooltip': 'Click to ask the agent to run it. Archive needs it',
   'review.findingsTooltip': 'Click to ask the agent to fix the findings and re-run the review',
@@ -883,6 +887,10 @@ function usePartialRead<T, F, X>(options: {
     busy.current = false
     if (error instanceof StaleBindingError) return
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof AbsentItemError) {
+      lose(message)
+      return
+    }
     if (error instanceof SessionLostError) {
       lose(message)
       return
@@ -991,7 +999,19 @@ const LIVE_DEBOUNCE_MS = 300
 interface WatchState {
   settled: boolean
   live: boolean
+  sawLoading: boolean
   baseline?: string
+}
+
+/** A watch on a directory (not a known file) whose failure reports no provider. */
+function isDirectoryWatch(address: string): boolean {
+  const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
+  const path = match?.[1] ?? address
+  return (
+    path === 'openspec/changes' ||
+    path.endsWith('/specs') ||
+    /^openspec\/changes\/[^/]+$/u.test(path)
+  )
 }
 
 /**
@@ -1009,7 +1029,7 @@ export function FileWatch(props: {
   change(version?: string, previousVersion?: string): void
 }): null {
   const file = props.useResource(props.address)
-  const state = useRef<WatchState>({ settled: false, live: false })
+  const state = useRef<WatchState>({ settled: false, live: false, sawLoading: false })
   const settled = useRef(props.settle)
   settled.current = props.settle
   const changed = useRef(props.change)
@@ -1018,14 +1038,25 @@ export function FileWatch(props: {
   const version = file.value?.version
   useEffect(() => {
     const current = state.current
-    if (status === 'loading') return
+    if (status === 'loading') {
+      current.sawLoading = true
+      return
+    }
     if (!current.settled) {
       current.settled = true
       current.baseline = version
       current.live = status === 'live'
       if (status !== 'live' || version === undefined) {
+        const previouslyObserved = hasObservedVersion(props.address)
         forgetObservedVersion(props.address)
-        settled.current(props.address, status === 'live', false)
+        settled.current(
+          props.address,
+          status === 'live' ||
+            (status === 'failed' &&
+              !isDirectoryWatch(props.address) &&
+              (current.sawLoading || previouslyObserved)),
+          false,
+        )
         return
       }
       const continuity = rememberObservedVersion(props.address, version)
@@ -1062,6 +1093,8 @@ export function FileWatch(props: {
 interface ObservationBatch {
   add(addresses: readonly string[]): void
   settle(address: string, observable: boolean, continuous: boolean): void
+  confirmed(): void
+  discard(): void
   clear(): void
 }
 
@@ -1078,8 +1111,17 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
   let observable = false
   let unproven = false
   let closed = true
+  const unconfirmed = new Set<string>()
   return {
     add(addresses) {
+      const present = new Set(addresses)
+      for (const address of [...known]) {
+        if (present.has(address)) continue
+        known.delete(address)
+        pending.delete(address)
+        unconfirmed.delete(address)
+        forgetObservedVersion(address)
+      }
       let added = false
       for (const address of addresses) {
         if (known.has(address)) continue
@@ -1092,7 +1134,12 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
     settle(address, live, continuous) {
       if (closed || !pending.delete(address)) return
       if (live) observable = true
-      if (!continuous) unproven = true
+      if (!continuous) {
+        unproven = true
+        unconfirmed.add(address)
+      } else {
+        unconfirmed.delete(address)
+      }
       if (pending.size > 0) return
       // One check when subscriptions became ready without proven continuity;
       // later changes report through the debounced reload, not this batch.
@@ -1101,6 +1148,13 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       unproven = false
       closed = true
       if (fire) reconcile()
+    },
+    confirmed() {
+      unconfirmed.clear()
+    },
+    discard() {
+      for (const address of unconfirmed) forgetObservedVersion(address)
+      unconfirmed.clear()
     },
     clear() {
       known.clear()
@@ -1117,6 +1171,7 @@ function useObservation(reconcile: () => void): {
   add(addresses: readonly string[]): void
   settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
+  confirmed(): void
 } {
   const batch = useRef<ObservationBatch | undefined>(undefined)
   if (batch.current === undefined) batch.current = createObservationBatch(reconcile)
@@ -1124,6 +1179,7 @@ function useObservation(reconcile: () => void): {
   useEffect(
     () => () => {
       disposed.current = true
+      batch.current?.discard()
       batch.current?.clear()
     },
     [],
@@ -1137,6 +1193,9 @@ function useObservation(reconcile: () => void): {
     },
     change() {
       if (!disposed.current) reconcile()
+    },
+    confirmed() {
+      batch.current?.confirmed()
     },
   }
 }
@@ -1173,6 +1232,7 @@ const LIVE_REVIEW_POLL_MS = 4000
 interface LiveReviewSubscriber {
   readonly role: 'list' | 'detail'
   active(): boolean
+  workspace?(): string | undefined
   publish(live: Readonly<Record<string, readonly ReviewLiveEntry[]>>): void
   settled(entries: readonly ReviewLiveEntry[]): void
 }
@@ -1204,6 +1264,16 @@ function liveReviewHub(sessionId: string): LiveReviewHub {
 
 function hubIsActive(hub: LiveReviewHub): boolean {
   for (const subscriber of hub.subscribers) if (subscriber.active()) return true
+  return false
+}
+
+/** Whether this session already has a mounted list owning settled-review row refreshes. */
+function hasActiveListSubscriber(sessionId: string): boolean {
+  const hub = liveReviewHubs.get(sessionId)
+  if (hub === undefined) return false
+  for (const subscriber of hub.subscribers) {
+    if (subscriber.role === 'list') return true
+  }
   return false
 }
 
@@ -1253,7 +1323,9 @@ async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<v
       const lists = active.filter((subscriber) => subscriber.role === 'list')
       // A visible list owns the one debounced row refresh; an open detail only
       // takes over when no visible list is polling.
-      for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done)
+      const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === 'list')
+      const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active
+      for (const subscriber of recipients) subscriber.settled(done)
     }
   } catch {
     // A failed read keeps the last state; the next tick retries.
@@ -1279,17 +1351,21 @@ function useLiveReviews(
   active: boolean,
   onSettled: (entries: readonly ReviewLiveEntry[]) => void,
   role: 'list' | 'detail' = 'list',
+  workspace?: string,
 ): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
   const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
   const settled = useRef(onSettled)
   settled.current = onSettled
   const activeRef = useRef(active)
   activeRef.current = active
+  const workspaceRef = useRef(workspace)
+  workspaceRef.current = workspace
   useEffect(() => {
     const hub = liveReviewHub(sessionId)
     const subscriber: LiveReviewSubscriber = {
       role,
       active: () => activeRef.current,
+      workspace: () => workspaceRef.current,
       publish: setLive,
       settled: (entries) => settled.current(entries),
     }
@@ -1356,6 +1432,7 @@ function changePartsFor(
  */
 function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   ensure(artifact?: ArtifactKind): void
+  absent(message: string): void
 } {
   const [state, setState] = useState<ReadState<ChangeDetail>>(LOADING)
   const [refreshing, setRefreshing] = useState(false)
@@ -1374,14 +1451,32 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   // The binding the retained parts and the painted header describe. A part from
   // another workspace or version never replaces the fresh selected artifact.
   const binding = useRef<{ workspace?: string; version?: number }>({})
+  // Last successful task files for this workspace, kept until a fresh tasks
+  // part replaces them so a recoverable save failure never blanks the content.
+  const staleTaskFiles = useRef<
+    | {
+        readonly taskFiles: NonNullable<ChangeDetail['taskFiles']>
+        readonly modified?: string
+      }
+    | undefined
+  >(undefined)
   const started = useRef(false)
   const busy = useRef(false)
   if (state.phase === 'ready') shown.current = state.value
   const publish = (): void => {
     if (base.current === undefined) return
     const merged = mergeChangeParts(base.current, parts.current)
-    shown.current = merged
-    setState({ phase: 'ready', value: merged })
+    const fallback = staleTaskFiles.current
+    const painted =
+      fallback !== undefined && parts.current.taskFiles === undefined
+        ? {
+            ...merged,
+            taskFiles: fallback.taskFiles,
+            ...(fallback.modified === undefined ? {} : { modified: fallback.modified }),
+          }
+        : merged
+    shown.current = painted
+    setState({ phase: 'ready', value: painted })
   }
   const lose = (message: string): void => {
     sequence.current += 1
@@ -1389,6 +1484,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     base.current = undefined
     parts.current = {}
     binding.current = {}
+    staleTaskFiles.current = undefined
     requested.current.clear()
     artifactRequests.current.clear()
     due.current.clear()
@@ -1403,6 +1499,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     busy.current = false
     if (error instanceof StaleBindingError) return
     const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof AbsentItemError) {
+      lose(message)
+      return
+    }
     if (error instanceof SessionLostError) {
       lose(message)
       return
@@ -1456,13 +1556,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             deltas: value.value as readonly Delta[],
             ...tagged,
           }
-        else if (part === 'tasks')
+        else if (part === 'tasks') {
+          staleTaskFiles.current = undefined
           parts.current = {
             ...parts.current,
             taskFiles: value.value as readonly TaskFile[],
             ...tagged,
           }
-        else if (part === 'progress')
+        } else if (part === 'progress')
           parts.current = {
             ...parts.current,
             progress: value.value as ChangeCliProgress,
@@ -1481,6 +1582,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       (error: unknown) => {
         if (sequence.current !== current) return
         if (error instanceof StaleBindingError) return
+        if (error instanceof AbsentItemError) {
+          fail(error)
+          return
+        }
         if (error instanceof SessionLostError) {
           fail(error)
           return
@@ -1546,6 +1651,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         (error: unknown) => {
           if (sequence.current !== current) return
           if (error instanceof StaleBindingError) return
+          if (error instanceof AbsentItemError) {
+            fail(error)
+            return
+          }
           if (error instanceof SessionLostError) {
             fail(error)
             return
@@ -1601,6 +1710,10 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       (error: unknown) => {
         if (sequence.current !== current) return
         if (error instanceof StaleBindingError) return
+        if (error instanceof AbsentItemError) {
+          fail(error)
+          return
+        }
         if (error instanceof SessionLostError) {
           fail(error)
           return
@@ -1633,7 +1746,21 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
             previous.version !== next.version)
         // Data retained for another workspace or version is obsolete: the fresh
         // header and its selected artifact replace it until its parts arrive.
-        if (moved) parts.current = {}
+        if (moved) {
+          parts.current = {}
+          staleTaskFiles.current = undefined
+          if (
+            previous.workspace !== undefined &&
+            previous.workspace === next.workspace &&
+            shown.current?.taskFiles !== undefined &&
+            shown.current.taskFiles.length > 0
+          ) {
+            staleTaskFiles.current = {
+              taskFiles: shown.current.taskFiles,
+              ...(shown.current.modified == null ? {} : { modified: shown.current.modified }),
+            }
+          }
+        }
         binding.current = next
         base.current = fast.change
         // Keep the previously merged parts visible while their replacement
@@ -1709,6 +1836,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     base.current = undefined
     parts.current = {}
     binding.current = {}
+    staleTaskFiles.current = undefined
     requested.current.clear()
     artifactRequests.current.clear()
     due.current.clear()
@@ -1739,6 +1867,9 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     failure,
     reload,
     reset,
+    absent(message: string) {
+      lose(message)
+    },
     apply(update) {
       if (shown.current === undefined) return
       const next = update(shown.current)
@@ -1801,10 +1932,17 @@ export function ChangeListObservation(props: {
   useEffect(
     () => () => {
       disposed.current = true
+      for (const address of batch.current.versions.keys()) forgetObservedVersion(address)
     },
     [],
   )
+  const observation = useObservation(() => {
+    // Subscriptions became ready without proven continuity: reconcile membership.
+    batch.current.membership = true
+    notify()
+  })
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const pending = batch.current
     batch.current = { names: new Set(), membership: false, versions: new Map() }
     const fresh = observationFreshness(
@@ -1817,11 +1955,6 @@ export function ChangeListObservation(props: {
       return
     }
     for (const name of pending.names) latest.current.refreshRow(name, fresh)
-  })
-  const observation = useObservation(() => {
-    // Subscriptions became ready without proven continuity: reconcile membership.
-    batch.current.membership = true
-    notify()
   })
   const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows)
   const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
@@ -1860,14 +1993,21 @@ export function DirectoryObservation(props: {
   reload(fresh?: ReadFreshness): void
 }): ReactNode {
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
     props.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const address = fileAddress(props.sessionId, props.path)
   observation.add([address])
   return (
@@ -2267,6 +2407,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
     sessionId,
     segment === 'changes' && tab.visible && enginePresent,
     onSettled,
+    'list',
+    changes.state.phase === 'ready' ? changes.state.value.workspace : undefined,
   )
   // A fresh list without the engine flag means the live route is gone too: a
   // retained entry must not render a spinner on the stale card.
@@ -2352,9 +2494,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
         }
         if (notice.kind === 'row') {
           const mine =
-            notice.workspace === undefined
+            notice.sessionOnly === true
               ? notice.sessionId === sessionId
-              : notice.workspace === workspaceOf(sessionId)
+              : notice.workspace === undefined
+                ? notice.sessionId === sessionId
+                : notice.workspace === workspaceOf(sessionId)
           if (mine) refreshRow(notice.name, notice.fresh === true ? 'verify' : false)
           return
         }
@@ -2406,6 +2550,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
           // The shared reset cleared the card and its workspace; a per-card
           // refusal would paint a cause belonging to the previous binding.
           setArchiveState({ busy: false })
+          return
+        }
+        if (error instanceof AbsentItemError) {
+          setArchiveState({ busy: false })
+          changes.reload('verify')
           return
         }
         setArchiveState({
@@ -2546,6 +2695,11 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           setArchiveState({ busy: false })
           return
         }
+        if (error instanceof AbsentItemError) {
+          setArchiveState({ busy: false })
+          read.absent(error.message)
+          return
+        }
         setArchiveState({
           busy: false,
           reason: error instanceof Error ? error.message : String(error),
@@ -2565,14 +2719,23 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     },
   )
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
+    // A disappeared file stays in the batch token, so the detail and list join
+    // one post-write read; the Host refuses last-confirmed membership for it.
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const changeWorkspace = workspaceOf(sessionId)
   const listSnapshot =
     changeWorkspace === undefined
@@ -2587,7 +2750,25 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     const names = [...settledNames.current]
     settledNames.current.clear()
     for (const settledName of names) {
-      notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true)
+      if (hasActiveListSubscriber(sessionId)) {
+        // The visible list owns the one forced row read for this session.
+        notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true)
+        continue
+      }
+      // With no active list, the detail refreshes the row itself and patches
+      // the remembered list so reopening Changes paints the new verdict.
+      void requestActiveRow(sessionId, settledName, 'verify').then(
+        (response) => {
+          rememberActiveRow(
+            sessionId,
+            settledName,
+            response.row,
+            response.workspace,
+            response.version,
+          )
+        },
+        () => undefined,
+      )
     }
   })
   useLiveReviews(
@@ -2782,20 +2963,27 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     },
   )
   const dirty = useRef(new Map<string, readonly [string | undefined, string | undefined]>())
+  useEffect(
+    () => () => {
+      for (const address of dirty.current.keys()) forgetObservedVersion(address)
+    },
+    [],
+  )
   const confirmed =
     read.state.phase === 'ready' &&
     (read.state.value.workspace === undefined ||
       workspaceOf(sessionId) === undefined ||
       read.state.value.workspace === workspaceOf(sessionId))
   const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : undefined
+  const observation = useObservation(() => notify())
   const notify = useLiveReload(() => {
+    observation.confirmed()
     const entries = [...dirty.current.entries()].map(
       ([address, [version, previous]]) => [address, version, previous] as const,
     )
     dirty.current.clear()
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const observation = useObservation(() => notify())
   const labels = useMarkdownLabels(t)
   observation.add(address === undefined ? [] : [address])
   const useResource = props.useResource ?? noResource

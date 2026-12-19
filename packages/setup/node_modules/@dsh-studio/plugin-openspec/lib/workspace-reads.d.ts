@@ -53,6 +53,13 @@ export declare class WorkspaceReads {
         readonly retry?: () => Promise<T>;
     }): Promise<VersionedRead<T>>;
     /**
+     * Join or start a provisional read without retaining its value. Two sessions
+     * reporting the same save share the running read by name and version; its
+     * result is never published into the confirmed cache, and a state or version
+     * change re-runs it against the current state.
+     */
+    preview<T>(workspace: string, name: string, run: () => Promise<T>, retry?: () => Promise<T>): Promise<VersionedRead<T>>;
+    /**
      * A write: advance the workspace version so retained and in-flight values
      * stop being current. A named value the write cannot have changed is carried
      * into the new version, so an unrelated save never repeats its read.

@@ -507,3 +507,25 @@ The owner explicitly accepted option A for task 2.8: accept the documented cold-
 remain within their targets) as a documented exception, instead of a quiet n=30 remeasurement or a
 scope/optimization change. This records the owner decision required by task 2.8; the integration
 gate in task 3.7 remains separate.
+
+## Integration gate (2026-12-18)
+
+On the pinned revision `5d3394d29` (main `7.4.0` merged with the spec-review and task-review fix
+commit `d85c4f50a`), with `VITEST_MAX_WORKERS` unset at the configured four-worker cap:
+
+- `pnpm check` — exit 0; typecheck, lint and build passed; **395 test files passed, 8,674 tests
+  passed, 17 skipped** (1,271.85 s). Earlier `pnpm check` attempts on `265f5bef1` and `d85c4f50a`
+  failed on timing-sensitive suites and the known review-host flake under shared host load; the
+  merged revision's run completed green and is the recorded integration result.
+- `pnpm gen:check` — exit 0 (`1068 generated files match`).
+- `pnpm validate:repo` — exit 0 (2,569 files scanned, no problems).
+- `openspec validate speed-up-openspec-panel --strict` — exit 0.
+- `pnpm exec vitest run packages/plugin-openspec/test --retry=0` — 9 files, **461 tests passed**.
+- `pnpm exec tsc -p packages/plugin-openspec/tsconfig.json --noEmit` — exit 0.
+
+The spec-review and task-review P0 repairs are in `d85c4f50a`: observation tokens carry only
+deterministic opaque identifiers and versions (no file paths); a Host-confirmed absent item clears
+the open card, parts and actions, and a vanished observed file forces a current membership check;
+closing a view before its debounced save reconciliation forgets the pending observed versions so
+reopening runs one source check and paints the saved text. The P1 observations stay recorded in
+the local review records as non-blocking follow-ups.

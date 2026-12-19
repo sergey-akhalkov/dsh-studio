@@ -646,7 +646,8 @@ window.__ModuleLoader__.load({
       const rawIntegration = value.integration;
       if (rawIntegration === null) integration = null;
       else if (rawIntegration !== void 0) {
-        integration = decodeReviewSpec(rawIntegration) ?? void 0;
+        const required = isRecord(rawIntegration) && typeof rawIntegration.current === "boolean" && typeof rawIntegration.at === "string" && rawIntegration.at !== "" && (rawIntegration.model === void 0 || typeof rawIntegration.model === "string" && rawIntegration.model.trim() !== "") && (rawIntegration.verdict !== "FINDINGS" || (integer(rawIntegration.findings) ?? 0) > 0);
+        if (required) integration = decodeReviewSpec(rawIntegration) ?? void 0;
       }
       return { spec, tasks, ...integration === void 0 ? {} : { integration } };
     }
@@ -1047,6 +1048,8 @@ window.__ModuleLoader__.load({
     };
     var SessionLostError = class extends Error {
     };
+    var AbsentItemError = class extends Error {
+    };
     var bindingListeners = /* @__PURE__ */ new Set();
     function onBindingNotice(listener) {
       bindingListeners.add(listener);
@@ -1055,13 +1058,14 @@ window.__ModuleLoader__.load({
     function notifyBinding(notice) {
       for (const listener of [...bindingListeners]) listener(notice);
     }
-    function notifyRowChanged(sessionId, workspace, name, fresh = false) {
+    function notifyRowChanged(sessionId, workspace, name, fresh = false, sessionOnly = false) {
       notifyBinding({
         kind: "row",
         sessionId,
         ...workspace === void 0 ? {} : { workspace },
         name,
-        ...fresh ? { fresh: true } : {}
+        ...fresh ? { fresh: true } : {},
+        ...sessionOnly ? { sessionOnly: true } : {}
       });
     }
     var sessionHolds = /* @__PURE__ */ new Map();
@@ -1098,6 +1102,9 @@ window.__ModuleLoader__.load({
     function forgetObservedVersion(address) {
       observedVersions.delete(address);
     }
+    function hasObservedVersion(address) {
+      return observedVersions.has(address);
+    }
     function observationContinuous(addresses) {
       return addresses.length > 0 && addresses.every((address) => observedVersions.has(address));
     }
@@ -1127,12 +1134,22 @@ window.__ModuleLoader__.load({
       if (version === void 0) return;
       if (version > (workspaceVersions.get(workspace) ?? 0)) workspaceVersions.set(workspace, version);
     }
+    function observationId(path) {
+      let a = 2166136261;
+      let b = 2654435769;
+      for (let index = 0; index < path.length; index += 1) {
+        const code = path.charCodeAt(index);
+        a = Math.imul(a ^ code, 16777619) >>> 0;
+        b = Math.imul(b ^ code, 2246822507) >>> 0;
+      }
+      return `${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`;
+    }
     function observationFreshness(entries) {
       if (entries.length === 0) return true;
       const parts = entries.map(([address, version, previousVersion]) => {
         const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
         const observed = version ?? (previousVersion === void 0 ? "absent" : `absent:${previousVersion}`);
-        return `${match?.[1] ?? address}@${observed}`;
+        return `${observationId(match?.[1] ?? address)}@${observed}`;
       }).sort();
       return { observe: parts.join("\n") };
     }
@@ -1202,6 +1219,10 @@ window.__ModuleLoader__.load({
           if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
           loseBinding(sessionId, message);
           throw new SessionLostError(message);
+        }
+        if (response.status === 400 && body2?.code === "absent") {
+          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
+          throw new AbsentItemError(message);
         }
         throw new Error(message);
       }
@@ -1510,6 +1531,21 @@ window.__ModuleLoader__.load({
         false
       );
     }
+    function rememberActiveRow(sessionId, name, row, workspace, version) {
+      const confirmed = workspace ?? workspaceOf(sessionId);
+      if (confirmed === void 0) return;
+      const key = readKey(confirmed, "changes", "", false);
+      const current = lastReads.get(key);
+      if (current === void 0) return;
+      const changes = row === null ? current.changes.filter((entry) => entry.name !== name) : current.changes.some((entry) => entry.name === name) ? current.changes.map((entry) => entry.name === name ? row : entry) : [...current.changes, row];
+      lastReads.set(key, {
+        ...current,
+        changes,
+        counts: { ...current.counts, active: changes.length },
+        ...workspace === void 0 ? {} : { workspace },
+        ...version === void 0 ? {} : { version }
+      });
+    }
     async function requestCapabilities(sessionId, fresh = false) {
       return request(
         sessionId,
@@ -1634,6 +1670,10 @@ window.__ModuleLoader__.load({
           if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
           rebindSession(sessionId);
           throw new StaleBindingError(message);
+        }
+        if (response.status === 409 && record?.code === "absent") {
+          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
+          throw new AbsentItemError(message);
         }
         throw new Error(message);
       }
@@ -1799,7 +1839,7 @@ window.__ModuleLoader__.load({
       "review.integrationUnit": "AI code review \xB7",
       "review.waiting": "Waiting for the AI reviewer",
       "review.passTooltip": "AI spec review of the plan \xB7",
-      "review.staleTooltip": "Click to ask the agent to refresh it: the plan changed after the review",
+      "review.staleTooltip": "Click to ask the agent to refresh it: the plan changed after the review, and archive needs it",
       "review.missingTooltip": "No AI review yet for tasks",
       "review.missingSpecTooltip": "Click to ask the agent to run it. Archive needs it",
       "review.findingsTooltip": "Click to ask the agent to fix the findings and re-run the review",
@@ -2093,6 +2133,10 @@ window.__ModuleLoader__.load({
         busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof AbsentItemError) {
+          lose(message);
+          return;
+        }
         if (error instanceof SessionLostError) {
           lose(message);
           return;
@@ -2187,9 +2231,14 @@ window.__ModuleLoader__.load({
       }, [tab.visible]);
     }
     var LIVE_DEBOUNCE_MS = 300;
+    function isDirectoryWatch(address) {
+      const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
+      const path = match?.[1] ?? address;
+      return path === "openspec/changes" || path.endsWith("/specs") || /^openspec\/changes\/[^/]+$/u.test(path);
+    }
     function FileWatch(props) {
       const file = props.useResource(props.address);
-      const state = (0, import_react.useRef)({ settled: false, live: false });
+      const state = (0, import_react.useRef)({ settled: false, live: false, sawLoading: false });
       const settled = (0, import_react.useRef)(props.settle);
       settled.current = props.settle;
       const changed = (0, import_react.useRef)(props.change);
@@ -2198,14 +2247,22 @@ window.__ModuleLoader__.load({
       const version = file.value?.version;
       (0, import_react.useEffect)(() => {
         const current = state.current;
-        if (status === "loading") return;
+        if (status === "loading") {
+          current.sawLoading = true;
+          return;
+        }
         if (!current.settled) {
           current.settled = true;
           current.baseline = version;
           current.live = status === "live";
           if (status !== "live" || version === void 0) {
+            const previouslyObserved = hasObservedVersion(props.address);
             forgetObservedVersion(props.address);
-            settled.current(props.address, status === "live", false);
+            settled.current(
+              props.address,
+              status === "live" || status === "failed" && !isDirectoryWatch(props.address) && (current.sawLoading || previouslyObserved),
+              false
+            );
             return;
           }
           const continuity = rememberObservedVersion(props.address, version);
@@ -2241,8 +2298,17 @@ window.__ModuleLoader__.load({
       let observable = false;
       let unproven = false;
       let closed = true;
+      const unconfirmed = /* @__PURE__ */ new Set();
       return {
         add(addresses) {
+          const present = new Set(addresses);
+          for (const address of [...known]) {
+            if (present.has(address)) continue;
+            known.delete(address);
+            pending.delete(address);
+            unconfirmed.delete(address);
+            forgetObservedVersion(address);
+          }
           let added = false;
           for (const address of addresses) {
             if (known.has(address)) continue;
@@ -2255,13 +2321,25 @@ window.__ModuleLoader__.load({
         settle(address, live, continuous) {
           if (closed || !pending.delete(address)) return;
           if (live) observable = true;
-          if (!continuous) unproven = true;
+          if (!continuous) {
+            unproven = true;
+            unconfirmed.add(address);
+          } else {
+            unconfirmed.delete(address);
+          }
           if (pending.size > 0) return;
           const fire = observable && unproven;
           observable = false;
           unproven = false;
           closed = true;
           if (fire) reconcile();
+        },
+        confirmed() {
+          unconfirmed.clear();
+        },
+        discard() {
+          for (const address of unconfirmed) forgetObservedVersion(address);
+          unconfirmed.clear();
         },
         clear() {
           known.clear();
@@ -2279,6 +2357,7 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(
         () => () => {
           disposed.current = true;
+          batch.current?.discard();
           batch.current?.clear();
         },
         []
@@ -2292,6 +2371,9 @@ window.__ModuleLoader__.load({
         },
         change() {
           if (!disposed.current) reconcile();
+        },
+        confirmed() {
+          batch.current?.confirmed();
         }
       };
     }
@@ -2338,6 +2420,14 @@ window.__ModuleLoader__.load({
       for (const subscriber of hub.subscribers) if (subscriber.active()) return true;
       return false;
     }
+    function hasActiveListSubscriber(sessionId) {
+      const hub = liveReviewHubs.get(sessionId);
+      if (hub === void 0) return false;
+      for (const subscriber of hub.subscribers) {
+        if (subscriber.role === "list") return true;
+      }
+      return false;
+    }
     function syncLiveReviewHub(hub, sessionId) {
       if (hub.stopped) return;
       if (!hubIsActive(hub)) {
@@ -2377,7 +2467,9 @@ window.__ModuleLoader__.load({
         if (done.length > 0) {
           const active = [...hub.subscribers].filter((subscriber) => subscriber.active());
           const lists = active.filter((subscriber) => subscriber.role === "list");
-          for (const subscriber of lists.length > 0 ? lists : active) subscriber.settled(done);
+          const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === "list");
+          const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active;
+          for (const subscriber of recipients) subscriber.settled(done);
         }
       } catch {
       } finally {
@@ -2390,17 +2482,20 @@ window.__ModuleLoader__.load({
         }
       }
     }
-    function useLiveReviews(sessionId, active, onSettled, role = "list") {
+    function useLiveReviews(sessionId, active, onSettled, role = "list", workspace) {
       const [live, setLive] = (0, import_react.useState)({});
       const settled = (0, import_react.useRef)(onSettled);
       settled.current = onSettled;
       const activeRef = (0, import_react.useRef)(active);
       activeRef.current = active;
+      const workspaceRef = (0, import_react.useRef)(workspace);
+      workspaceRef.current = workspace;
       (0, import_react.useEffect)(() => {
         const hub = liveReviewHub(sessionId);
         const subscriber = {
           role,
           active: () => activeRef.current,
+          workspace: () => workspaceRef.current,
           publish: setLive,
           settled: (entries) => settled.current(entries)
         };
@@ -2448,14 +2543,21 @@ window.__ModuleLoader__.load({
       const failures = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const servesParts = (0, import_react.useRef)(false);
       const binding = (0, import_react.useRef)({});
+      const staleTaskFiles = (0, import_react.useRef)(void 0);
       const started = (0, import_react.useRef)(false);
       const busy = (0, import_react.useRef)(false);
       if (state.phase === "ready") shown.current = state.value;
       const publish = () => {
         if (base.current === void 0) return;
         const merged = mergeChangeParts(base.current, parts.current);
-        shown.current = merged;
-        setState({ phase: "ready", value: merged });
+        const fallback = staleTaskFiles.current;
+        const painted = fallback !== void 0 && parts.current.taskFiles === void 0 ? {
+          ...merged,
+          taskFiles: fallback.taskFiles,
+          ...fallback.modified === void 0 ? {} : { modified: fallback.modified }
+        } : merged;
+        shown.current = painted;
+        setState({ phase: "ready", value: painted });
       };
       const lose = (message) => {
         sequence.current += 1;
@@ -2463,6 +2565,7 @@ window.__ModuleLoader__.load({
         base.current = void 0;
         parts.current = {};
         binding.current = {};
+        staleTaskFiles.current = void 0;
         requested.current.clear();
         artifactRequests.current.clear();
         due.current.clear();
@@ -2477,6 +2580,10 @@ window.__ModuleLoader__.load({
         busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof AbsentItemError) {
+          lose(message);
+          return;
+        }
         if (error instanceof SessionLostError) {
           lose(message);
           return;
@@ -2519,13 +2626,14 @@ window.__ModuleLoader__.load({
                 deltas: value.value,
                 ...tagged
               };
-            else if (part === "tasks")
+            else if (part === "tasks") {
+              staleTaskFiles.current = void 0;
               parts.current = {
                 ...parts.current,
                 taskFiles: value.value,
                 ...tagged
               };
-            else if (part === "progress")
+            } else if (part === "progress")
               parts.current = {
                 ...parts.current,
                 progress: value.value,
@@ -2544,6 +2652,10 @@ window.__ModuleLoader__.load({
           (error) => {
             if (sequence.current !== current) return;
             if (error instanceof StaleBindingError) return;
+            if (error instanceof AbsentItemError) {
+              fail(error);
+              return;
+            }
             if (error instanceof SessionLostError) {
               fail(error);
               return;
@@ -2595,6 +2707,10 @@ window.__ModuleLoader__.load({
             (error) => {
               if (sequence.current !== current2) return;
               if (error instanceof StaleBindingError) return;
+              if (error instanceof AbsentItemError) {
+                fail(error);
+                return;
+              }
               if (error instanceof SessionLostError) {
                 fail(error);
                 return;
@@ -2636,6 +2752,10 @@ window.__ModuleLoader__.load({
           (error) => {
             if (sequence.current !== current) return;
             if (error instanceof StaleBindingError) return;
+            if (error instanceof AbsentItemError) {
+              fail(error);
+              return;
+            }
             if (error instanceof SessionLostError) {
               fail(error);
               return;
@@ -2660,7 +2780,16 @@ window.__ModuleLoader__.load({
             const previous = binding.current;
             const next = { workspace: fast.change.workspace, version: fast.change.version };
             const moved = previous.workspace !== void 0 && next.workspace !== void 0 && previous.workspace !== next.workspace || previous.version !== void 0 && next.version !== void 0 && previous.version !== next.version;
-            if (moved) parts.current = {};
+            if (moved) {
+              parts.current = {};
+              staleTaskFiles.current = void 0;
+              if (previous.workspace !== void 0 && previous.workspace === next.workspace && shown.current?.taskFiles !== void 0 && shown.current.taskFiles.length > 0) {
+                staleTaskFiles.current = {
+                  taskFiles: shown.current.taskFiles,
+                  ...shown.current.modified == null ? {} : { modified: shown.current.modified }
+                };
+              }
+            }
             binding.current = next;
             base.current = fast.change;
             requested.current.clear();
@@ -2723,6 +2852,7 @@ window.__ModuleLoader__.load({
         base.current = void 0;
         parts.current = {};
         binding.current = {};
+        staleTaskFiles.current = void 0;
         requested.current.clear();
         artifactRequests.current.clear();
         due.current.clear();
@@ -2750,6 +2880,9 @@ window.__ModuleLoader__.load({
         failure,
         reload,
         reset,
+        absent(message) {
+          lose(message);
+        },
         apply(update) {
           if (shown.current === void 0) return;
           const next = update(shown.current);
@@ -2780,10 +2913,16 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(
         () => () => {
           disposed.current = true;
+          for (const address of batch.current.versions.keys()) forgetObservedVersion(address);
         },
         []
       );
+      const observation = useObservation(() => {
+        batch.current.membership = true;
+        notify();
+      });
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const pending = batch.current;
         batch.current = { names: /* @__PURE__ */ new Set(), membership: false, versions: /* @__PURE__ */ new Map() };
         const fresh = observationFreshness(
@@ -2796,10 +2935,6 @@ window.__ModuleLoader__.load({
           return;
         }
         for (const name of pending.names) latest.current.refreshRow(name, fresh);
-      });
-      const observation = useObservation(() => {
-        batch.current.membership = true;
-        notify();
       });
       const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows);
       const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows);
@@ -2829,14 +2964,21 @@ window.__ModuleLoader__.load({
     }
     function DirectoryObservation(props) {
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address2 of dirty.current.keys()) forgetObservedVersion(address2);
+        },
+        []
+      );
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address2, [version, previous]]) => [address2, version, previous]
         );
         dirty.current.clear();
         props.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const address = fileAddress(props.sessionId, props.path);
       observation.add([address]);
       return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -3123,7 +3265,9 @@ window.__ModuleLoader__.load({
       const live = useLiveReviews(
         sessionId,
         segment === "changes" && tab.visible && enginePresent,
-        onSettled
+        onSettled,
+        "list",
+        changes.state.phase === "ready" ? changes.state.value.workspace : void 0
       );
       const liveReviews = enginePresent ? live : {};
       const knownRows = (0, import_react.useRef)([]);
@@ -3193,7 +3337,7 @@ window.__ModuleLoader__.load({
             return;
           }
           if (notice.kind === "row") {
-            const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
+            const mine = notice.sessionOnly === true ? notice.sessionId === sessionId : notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
             if (mine) refreshRow(notice.name, notice.fresh === true ? "verify" : false);
             return;
           }
@@ -3231,6 +3375,11 @@ window.__ModuleLoader__.load({
           (error) => {
             if (error instanceof SessionLostError || error instanceof StaleBindingError) {
               setArchiveState({ busy: false });
+              return;
+            }
+            if (error instanceof AbsentItemError) {
+              setArchiveState({ busy: false });
+              changes.reload("verify");
               return;
             }
             setArchiveState({
@@ -3344,6 +3493,11 @@ window.__ModuleLoader__.load({
               setArchiveState({ busy: false });
               return;
             }
+            if (error instanceof AbsentItemError) {
+              setArchiveState({ busy: false });
+              read.absent(error.message);
+              return;
+            }
             setArchiveState({
               busy: false,
               reason: error instanceof Error ? error.message : String(error)
@@ -3362,14 +3516,21 @@ window.__ModuleLoader__.load({
         }
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address of dirty.current.keys()) forgetObservedVersion(address);
+        },
+        []
+      );
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address, [version, previous]]) => [address, version, previous]
         );
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const changeWorkspace = workspaceOf(sessionId);
       const listSnapshot = changeWorkspace === void 0 ? void 0 : lastReadForWorkspace(changeWorkspace, "changes");
       const enginePresent = read.state.phase === "ready" && read.state.value.reviewAvailable === true || listSnapshot?.reviewAvailable === true || listSnapshot?.changes.some((row) => row.archived !== true && row.review !== void 0) === true;
@@ -3378,7 +3539,22 @@ window.__ModuleLoader__.load({
         const names = [...settledNames.current];
         settledNames.current.clear();
         for (const settledName of names) {
-          notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true);
+          if (hasActiveListSubscriber(sessionId)) {
+            notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true);
+            continue;
+          }
+          void requestActiveRow(sessionId, settledName, "verify").then(
+            (response) => {
+              rememberActiveRow(
+                sessionId,
+                settledName,
+                response.row,
+                response.workspace,
+                response.version
+              );
+            },
+            () => void 0
+          );
         }
       });
       useLiveReviews(
@@ -3512,16 +3688,23 @@ window.__ModuleLoader__.load({
         }
       );
       const dirty = (0, import_react.useRef)(/* @__PURE__ */ new Map());
+      (0, import_react.useEffect)(
+        () => () => {
+          for (const address2 of dirty.current.keys()) forgetObservedVersion(address2);
+        },
+        []
+      );
       const confirmed = read.state.phase === "ready" && (read.state.value.workspace === void 0 || workspaceOf(sessionId) === void 0 || read.state.value.workspace === workspaceOf(sessionId));
       const address = confirmed ? fileAddress(sessionId, capabilitySpecPath(id)) : void 0;
+      const observation = useObservation(() => notify());
       const notify = useLiveReload(() => {
+        observation.confirmed();
         const entries = [...dirty.current.entries()].map(
           ([address2, [version, previous]]) => [address2, version, previous]
         );
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const observation = useObservation(() => notify());
       const labels = useMarkdownLabels(t);
       observation.add(address === void 0 ? [] : [address]);
       const useResource = props.useResource ?? noResource;

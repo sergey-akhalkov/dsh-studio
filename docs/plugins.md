@@ -1562,8 +1562,9 @@ work, and the unparameterized route remains the full read), and
 `fast=1` paints its header while `rest=1` or the full route supplies requirements and history).
 Every read response adds the Host-issued `workspace` and `version`; `fresh=1` asks for source
 reconciliation, a displayed `version` lets a post-write reload join the current version's work, and
-save-triggered reloads also send an opaque `observe` token built from the sorted workspace-relative
-paths and live file versions that triggered the batch. The one write route is
+save-triggered reloads also send an opaque `observe` token built from the sorted live file versions
+and deterministic opaque identifiers derived from the workspace-relative paths that triggered the
+batch; the token itself carries no file path. The one write route is
 `POST /api/plugins/dsh-studio-openspec/archive` with
 `{ session, name }`: it resolves the workspace from the live session, requires a CLI-reported active
 change whose tasks are all done, asks the engine gate when present, and runs the bounded
@@ -1591,6 +1592,12 @@ save-triggered refresh carrying an observation token (containment checks still r
 Refresh, Retry, hidden-to-visible return and part reads without that save context validate the
 current family membership, and a negative check never serves cached parts. A new name always waits
 for CLI membership confirmation, and a removed or archived name re-reads membership and is refused.
+A Host-confirmed absent item is its own 400 cause (`code: absent`): the client clears the open card,
+its parts and its actions instead of keeping stale content beside an error. When an observed file
+disappears, the batch token carries an absence marker: the Host refuses last-confirmed membership
+for that batch and checks current family membership, while the list and detail still join one
+post-write read. Closing a view before its pending debounce forgets unconfirmed versions so
+reopening proves continuity with one source check.
 Save-triggered previews produced from last-confirmed membership are not retained in the shared route
 cache. A forced fresh request invalidates first and checks the name against its single new CLI
 membership result; non-forced ordinary fast and named-part requests validate current family
@@ -1710,7 +1717,8 @@ text was 433.2 ms against 1 s; task save to CLI-confirmed progress was 3,346.3 m
 with both the Changes root tab and a change detail open. Cold open from a fresh Host and fresh page
 context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 of 30 samples above
 3.5 s); the dominant cost is the required cold `openspec list --json` Windows process startup. The
-cold target remains an open acceptance exception, not a claimed pass.
+owner accepted the documented cold-open p95 exception on 2026-12-18 while the 3.5 s target remains
+recorded as missed, not a claimed pass.
 
 ## OpenSpec workflow contribution
 

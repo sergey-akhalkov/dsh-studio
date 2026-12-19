@@ -2,17 +2,17 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, } from './evidence.js';
+import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, workspaceFilePresence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, resolveCommit } from './git.js';
 import { SESSION_ID } from './involvement.js';
-import { readMergeState, verifyCleanIntegrationCoverage } from './merge-authorization.js';
+import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
-import { reviewInputTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
+import { reviewInputTree, scopedCommitTree, scopedReviewTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
 import { RUN_ID, reviewDurationsView, sameWorkspace, } from './runs.js';
-import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf, } from './tasks.js';
+import { numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionRecordId, taskOf, } from './tasks.js';
 /**
  * The explicit start one due unit names, in the close gate's `reviewUnitText`
  * action format so the panel and the refusal steer agree. `selector` is a
@@ -266,10 +266,40 @@ async function readSpecState(workspace, change, currentDigest) {
     };
 }
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+async function cleanTransitionWorktreeCurrent(workspace, change, currentDigest, record, runGit) {
+    if (currentDigest === undefined)
+        return false;
+    const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
+    if (plan === undefined)
+        return false;
+    const scoped = typeof record.scopeDigest === 'string';
+    const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined;
+    if (scoped && (owned === undefined || owned.length === 0))
+        return false;
+    const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
+    if (head === undefined)
+        return false;
+    const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(() => undefined);
+    if (committedDigest === undefined || committedDigest !== currentDigest)
+        return false;
+    const changeDir = join(workspace, 'openspec', 'changes', change);
+    const signal = AbortSignal.timeout(60_000);
+    const worktree = owned === undefined
+        ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+        : await scopedReviewTree(workspace, changeDir, owned, runGit, signal);
+    const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal);
+    return worktree !== undefined && committed !== undefined && worktree === committed;
+}
+/**
  * The local integration record when it is a readable whole-scope record of the
- * installed definition, judged current at the digest the archive gate binds: the
- * record's scoped worktree digest when it carries one, otherwise the full
- * reviewed-input tree digest. A failed digest computation is not current.
+ * installed definition. A standard PASS uses the archive gate's shared
+ * integration coverage check; FINDINGS and ERROR use the digest the record binds
+ * (the scoped worktree digest when it carries one, otherwise the full
+ * reviewed-input tree digest). A failed computation is not current.
  */
 async function readIntegrationState(workspace, change, currentDigest, evidence, runGit) {
     const context = { workspace, values: { name: change } };
@@ -291,9 +321,11 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
     if (!path.ok)
         return undefined;
     const record = await readWorkspaceFile(workspace, path.text, MAX_REVIEW_RECORD_BYTES);
-    // The obligation exists but nothing has run: not run, never a failed review.
-    if (record === undefined)
-        return null;
+    if (record === undefined) {
+        // Only a confirmed absent record is "not run"; an unreadable or oversized
+        // record is a read failure and omits the unit without hiding the row.
+        return (await workspaceFilePresence(workspace, path.text)) === 'absent' ? null : undefined;
+    }
     let raw;
     try {
         raw = JSON.parse(record.text);
@@ -307,71 +339,53 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
         return undefined;
     if (raw.scope !== 'whole')
         return undefined;
+    if (canonicalTimestamp(raw.time) === undefined)
+        return undefined;
+    if (raw.reviewer !== undefined && nonEmpty(raw.reviewer) === undefined)
+        return undefined;
     let current = false;
-    if (currentDigest !== undefined) {
-        // The gate's two branches: a scoped record binds only the change's owned
-        // paths, an older record the full reviewed-input tree.
-        if (typeof raw.scopeDigest === 'string') {
-            const scoped = await scopedCurrentWorktreeDigest(workspace, change, currentDigest, runGit).catch(() => undefined);
-            current = scoped !== undefined && raw.scopeDigest === scoped;
-        }
-        else {
-            const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, runGit, AbortSignal.timeout(60_000)).catch(() => undefined);
-            const digest = tree === undefined
-                ? undefined
-                : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
-            current = digest !== undefined && raw.digest === digest;
+    if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
+        // The archive gate and managed merge share this decision: reviewer binding,
+        // scoped or full digest, a verified clean base update, and any outstanding
+        // review-required conflict resolution.
+        const coverage = await verifyIntegrationCoverage({ workspace, change, runGit }).catch(() => undefined);
+        if (coverage?.ok === true) {
+            const obligation = await conflictObligationStatus({ workspace, change, runGit }).catch(() => undefined);
+            current =
+                obligation?.covered === true &&
+                    (coverage.cleanTransition !== true ||
+                        (await cleanTransitionWorktreeCurrent(workspace, change, currentDigest, raw, runGit)));
         }
     }
-    const merge = await readMergeState(workspace, change).catch(() => undefined);
-    if (merge !== undefined && !merge.ok)
-        current = false;
-    if (merge?.ok === true && merge.state?.state === 'review-required') {
-        const conflict = merge.state.conflictAt;
-        const resolution = isRecord(raw.resolutionRevision) ? raw.resolutionRevision : undefined;
-        const identity = resolution !== undefined && isRecord(resolution.conflictAt)
-            ? resolution.conflictAt
-            : undefined;
-        const matches = conflict !== undefined &&
-            identity !== undefined &&
-            identity.baseHead === conflict.baseHead &&
-            identity.branchHead === conflict.branchHead &&
-            typeof resolution?.head === 'string' &&
-            raw.reviewedHead === resolution.head &&
-            raw.verdict === 'PASS';
-        if (!matches)
-            current = false;
-    }
-    let cleanTransition = false;
-    if (raw.verdict === 'PASS' && typeof raw.reviewedHead === 'string') {
-        const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
-        if (head !== undefined && head !== raw.reviewedHead) {
-            const clean = await verifyCleanIntegrationCoverage({
+    else {
+        if (currentDigest !== undefined) {
+            // The gate's two branches: a scoped record binds only the change's owned
+            // paths, an older record the full reviewed-input tree.
+            if (typeof raw.scopeDigest === 'string') {
+                const scoped = await scopedCurrentWorktreeDigest(workspace, change, currentDigest, runGit).catch(() => undefined);
+                current = scoped !== undefined && raw.scopeDigest === scoped;
+            }
+            else {
+                const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, runGit, AbortSignal.timeout(60_000)).catch(() => undefined);
+                const digest = tree === undefined
+                    ? undefined
+                    : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
+                current = digest !== undefined && raw.digest === digest;
+            }
+        }
+        // A record that names its reviewed revision must be backed by the branch's
+        // committed inputs, as the archive gate verifies, not only by a matching worktree.
+        if (current && evidence.digest === 'current-worktree' && raw.reviewedHead !== undefined) {
+            const reviewed = await reviewedRevisionError({
                 workspace,
                 change,
+                reviewedHead: raw.reviewedHead,
                 record: raw,
-                branchHead: head,
                 runGit,
-            }).catch(() => ({ ok: false }));
-            current = clean.ok;
-            cleanTransition = clean.ok;
+            });
+            if (reviewed !== undefined)
+                current = false;
         }
-    }
-    // A record that names its reviewed revision must be backed by the branch's
-    // committed inputs, as the archive gate verifies, not only by a matching worktree.
-    if (current &&
-        !cleanTransition &&
-        evidence.digest === 'current-worktree' &&
-        raw.reviewedHead !== undefined) {
-        const reviewed = await reviewedRevisionError({
-            workspace,
-            change,
-            reviewedHead: raw.reviewedHead,
-            record: raw,
-            runGit,
-        });
-        if (reviewed !== undefined)
-            current = false;
     }
     const target = isRecord(raw.target) ? raw.target : {};
     const model = nonEmpty(target.model);
