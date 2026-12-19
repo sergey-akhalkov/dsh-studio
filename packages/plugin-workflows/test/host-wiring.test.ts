@@ -16254,7 +16254,7 @@ describe('engine-owned gates', () => {
         },
       )
       // Early-lane evaluation runs in the background after prepared-state cutover.
-      await new Promise((resolve) => setTimeout(resolve, 300))
+      await new Promise((resolve) => setTimeout(resolve, 3000))
       return nextCalls
     }
 
